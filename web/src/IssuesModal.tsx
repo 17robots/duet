@@ -4,6 +4,7 @@ import { IconLink, IconSearch } from "./icons";
 import { RichText } from "./markdown";
 import { openInExternalBrowser } from "./PrCard";
 import type { IssueSummary } from "./types";
+import { safeHttpUrl } from "./urlSafety";
 
 export interface IssuesModalProps {
   open: boolean;
@@ -37,22 +38,28 @@ export function IssuesModal(props: IssuesModalProps) {
 
   // Mutations
   const [busy, setBusy] = createSignal(false);
+  const [confirmClose, setConfirmClose] = createSignal(false);
   const [feedback, setFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [commentBody, setCommentBody] = createSignal("");
   const [newLabel, setNewLabel] = createSignal("");
   const [newAssignee, setNewAssignee] = createSignal("");
 
   let searchRef: HTMLInputElement | undefined;
+  let listSeq = 0;
+  let detailSeq = 0;
 
   const issueIdKey = (it: IssueSummary) => `${it.source || "github"}:${it.key || it.number}`;
 
   const loadDetail = async (it: IssueSummary) => {
+    const seq = ++detailSeq;
     setSelectedIssue(it);
     setDetail(null);
+    setConfirmClose(false);
     setFeedback(null);
     setDetailLoading(true);
     try {
       const res = await api.issueDetail(String(it.number || it.key || ""), it.dir || props.dir);
+      if (seq !== detailSeq) return;
       if (res.ok && res.issue) {
         setDetail({
           issue: res.issue,
@@ -76,6 +83,7 @@ export function IssuesModal(props: IssuesModalProps) {
         });
       }
     } catch (err) {
+      if (seq !== detailSeq) return;
       setDetail({
         issue: {
           number: it.number,
@@ -92,15 +100,18 @@ export function IssuesModal(props: IssuesModalProps) {
         error: err instanceof Error ? err.message : "Could not load full issue details",
       });
     } finally {
-      setDetailLoading(false);
+      if (seq === detailSeq) setDetailLoading(false);
     }
   };
 
   const loadIssues = async () => {
+    const seq = ++listSeq;
+    const reqDir = props.dir;
     setListLoading(true);
     setListError("");
     try {
-      const res = await api.issuesList(props.dir);
+      const res = await api.issuesList(reqDir);
+      if (seq !== listSeq) return;
       if (res.error && (!res.items || res.items.length === 0)) {
         setListError(res.error);
       }
@@ -110,14 +121,19 @@ export function IssuesModal(props: IssuesModalProps) {
       if (cur) {
         const match = items.find((x) => issueIdKey(x) === issueIdKey(cur));
         if (match) void loadDetail(match);
+        else {
+          setSelectedIssue(null);
+          setDetail(null);
+        }
       } else if (items.length > 0) {
         void loadDetail(items[0]);
       }
     } catch (err) {
+      if (seq !== listSeq) return;
       setListError(err instanceof Error ? err.message : "Failed to load issues");
       setIssues([]);
     } finally {
-      setListLoading(false);
+      if (seq === listSeq) setListLoading(false);
     }
   };
 
@@ -189,11 +205,24 @@ export function IssuesModal(props: IssuesModalProps) {
     String(detail()?.issue?.state || selectedIssue()?.state || "OPEN").toUpperCase(),
   );
 
+  // Clear selection when repository dir changes
+  createEffect(
+    () => props.dir,
+    () => {
+      detailSeq += 1;
+      setSelectedIssue(null);
+      setDetail(null);
+      setConfirmClose(false);
+      setFeedback(null);
+    },
+  );
+
   // Load when modal opens
   createEffect(
     () => [props.open, props.dir] as const,
     ([isOpen]) => {
       if (!isOpen) return;
+      setConfirmClose(false);
       setFeedback(null);
       void loadIssues();
       requestAnimationFrame(() => searchRef?.focus());
@@ -208,20 +237,21 @@ export function IssuesModal(props: IssuesModalProps) {
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           props.onClose();
         }
       };
-      window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
 
   const runIssueMutation = async (
     action: string,
     opts?: { body?: string; value?: string; okMsg?: string },
-  ) => {
+  ): Promise<boolean> => {
     const sel = selectedIssue();
-    if (!sel || busy()) return;
+    if (!sel || busy()) return false;
     setBusy(true);
     setFeedback(null);
     try {
@@ -236,16 +266,20 @@ export function IssuesModal(props: IssuesModalProps) {
         url: sel.url,
       });
       if (res.ok) {
+        setConfirmClose(false);
         setFeedback({ ok: true, text: opts?.okMsg || `Issue ${action} succeeded` });
         await loadDetail(sel);
         if (action === "close" || action === "reopen" || action === "add_label" || action === "remove_label") {
           void loadIssues();
         }
+        return true;
       } else {
         setFeedback({ ok: false, text: res.error || `Issue ${action} failed` });
+        return false;
       }
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : `Issue ${action} failed` });
+      return false;
     } finally {
       setBusy(false);
     }
@@ -450,14 +484,16 @@ export function IssuesModal(props: IssuesModalProps) {
                         <h3 style="margin:0;font-size:15px;flex:1;min-width:200px;color:var(--text);">
                           {detail()?.issue?.title || sel().title}
                         </h3>
-                        <Show when={sel().url}>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            onClick={() => openInExternalBrowser(sel().url)}
-                          >
-                            Open ↗
-                          </button>
+                        <Show when={safeHttpUrl(sel().url)}>
+                          {(safeUrl) => (
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => openInExternalBrowser(safeUrl())}
+                            >
+                              Open ↗
+                            </button>
+                          )}
                         </Show>
                       </div>
 
@@ -489,18 +525,47 @@ export function IssuesModal(props: IssuesModalProps) {
                           <IconLink size={11} />
                           <span>Link to current thread</span>
                         </button>
-                        <button
-                          type="button"
-                          class={`mini-btn ${detailState() === "CLOSED" ? "active-pill" : "danger-text"}`}
-                          disabled={busy()}
-                          onClick={() =>
-                            void runIssueMutation(detailState() === "CLOSED" ? "reopen" : "close", {
-                              okMsg: detailState() === "CLOSED" ? "Issue reopened" : "Issue closed",
-                            })
+                        <Show
+                          when={detailState() !== "CLOSED" && confirmClose()}
+                          fallback={
+                            <button
+                              type="button"
+                              class={`mini-btn ${detailState() === "CLOSED" ? "active-pill" : "danger-text"}`}
+                              disabled={busy()}
+                              onClick={() => {
+                                if (detailState() === "CLOSED") {
+                                  void runIssueMutation("reopen", { okMsg: "Issue reopened" });
+                                } else {
+                                  setConfirmClose(true);
+                                }
+                              }}
+                            >
+                              {detailState() === "CLOSED" ? "Reopen Issue" : "Close Issue"}
+                            </button>
                           }
                         >
-                          {detailState() === "CLOSED" ? "Reopen Issue" : "Close Issue"}
-                        </button>
+                          <span style="display:inline-flex;align-items:center;gap:4px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                              disabled={busy()}
+                              onClick={() =>
+                                void runIssueMutation("close", { okMsg: "Issue closed" })
+                              }
+                            >
+                              Confirm Close?
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              disabled={busy()}
+                              onClick={() => setConfirmClose(false)}
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        </Show>
                       </div>
 
                       <Show when={(detail()?.linked_threads?.length ?? 0) > 0}>
@@ -553,8 +618,9 @@ export function IssuesModal(props: IssuesModalProps) {
                               e.preventDefault();
                               const v = newLabel().trim();
                               if (!v) return;
-                              setNewLabel("");
-                              void runIssueMutation("add_label", { value: v });
+                              void runIssueMutation("add_label", { value: v }).then((ok) => {
+                                if (ok) setNewLabel("");
+                              });
                             }}
                           >
                             <input
@@ -592,8 +658,9 @@ export function IssuesModal(props: IssuesModalProps) {
                               e.preventDefault();
                               const v = newAssignee().trim().replace(/^@/, "");
                               if (!v) return;
-                              setNewAssignee("");
-                              void runIssueMutation("add_assignee", { value: v });
+                              void runIssueMutation("add_assignee", { value: v }).then((ok) => {
+                                if (ok) setNewAssignee("");
+                              });
                             }}
                           >
                             <input
@@ -619,7 +686,7 @@ export function IssuesModal(props: IssuesModalProps) {
                         }
                       >
                         <div class="pr-peek-md">
-                          <RichText text={String(detail()!.issue.body)} />
+                          <RichText text={String(detail()!.issue.body)} allowHtmlRender={false} />
                         </div>
                       </Show>
                     </div>
@@ -639,7 +706,7 @@ export function IssuesModal(props: IssuesModalProps) {
                                   <span>{cm.createdAt ? cm.createdAt.slice(0, 10) : ""}</span>
                                 </div>
                                 <div class="pr-peek-md">
-                                  <RichText text={cm.body} />
+                                  <RichText text={cm.body} allowHtmlRender={false} />
                                 </div>
                               </div>
                             )}
@@ -654,8 +721,9 @@ export function IssuesModal(props: IssuesModalProps) {
                           e.preventDefault();
                           const b = commentBody().trim();
                           if (!b) return;
-                          setCommentBody("");
-                          void runIssueMutation("comment", { body: b, okMsg: "Posted comment" });
+                          void runIssueMutation("comment", { body: b, okMsg: "Posted comment" }).then((ok) => {
+                            if (ok) setCommentBody("");
+                          });
                         }}
                       >
                         <textarea

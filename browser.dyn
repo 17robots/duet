@@ -152,25 +152,132 @@ fn broadcast_browser_update(eng: *Engine, url: str, title: str, shot_url: str) i
   emit_event(eng, "", "", "browser_updated", payload)
 }
 
+fn is_safe_browser_nav_url(raw_url: str, duet_port: u16) bool in region {
+  u := strings.trim(raw_url)
+  if !is_safe_http_url(u) { return false }
+  rest: str = ""
+  if strings.starts_with(u, "https://") {
+    rest = u[8..]
+  } else if strings.starts_with(u, "http://") {
+    rest = u[7..]
+  } else {
+    return false
+  }
+  if rest.len == 0 { return false }
+  auth_end := rest.len
+  for i in 0..rest.len {
+    if rest[i] == '/' || rest[i] == '?' || rest[i] == '#' {
+      auth_end = i
+      break
+    }
+  }
+  auth := strings.ascii_lower(rest[..auth_end])
+  if auth.len == 0 || strings.contains(auth, "@") { return false }
+  // Extract host and optional port
+  host := auth
+  port_str: str = ""
+  if auth[0] == '[' {
+    rb := strings.find_byte(auth, ']') catch { return false }
+    host = auth[1..rb]
+    if rb + 1 < auth.len {
+      if auth[rb + 1] != ':' { return false }
+      port_str = auth[(rb + 2)..]
+    }
+  } else {
+    cidx := strings.find_byte(auth, ':') catch auth.len
+    if cidx < auth.len {
+      host = auth[..cidx]
+      port_str = auth[(cidx + 1)..]
+    }
+  }
+  if host.len == 0 { return false }
+  // Block cloud metadata & link-local addresses
+  if strings.starts_with(host, "169.254.") ||
+    strings.starts_with(host, "fe80:") ||
+    strings.contains(host, "169.254.") ||
+    host == "100.100.100.200" ||
+    host == "fd00:ec2::254" ||
+    host == "::ffff:a9fe:a9fe" ||
+    host == "0:0:0:0:0:ffff:a9fe:a9fe" ||
+    host == "metadata.google.internal" ||
+    strings.ends_with(host, ".metadata.google.internal") ||
+    host == "metadata.goog" ||
+    strings.ends_with(host, ".metadata.goog") ||
+    host == "0.0.0.0" ||
+    host == "0" ||
+    host == "::" ||
+    is_digits_only(host) ||
+    strings.starts_with(host, "0x") ||
+    strings.starts_with(host, "0251.")
+  {
+    return false
+  }
+  // Block navigating headless Chrome to Duet's own loopback API port (prevents localhost auth bypass)
+  is_loop := host == "localhost" || host == "127.0.0.1" || strings.starts_with(host, "127.") || host == "::1"
+  if is_loop {
+    eff_port: u16 = if port_str.len > 0 {
+      #cast(u16, parse.value<i64>(port_str) catch 0)
+    } else if strings.starts_with(u, "https://") {
+      443
+    } else {
+      80
+    }
+    if duet_port > 0 && eff_port == duet_port { return false }
+    if eff_port == 4321 || eff_port == 9229 { return false }
+  }
+  return true
+}
+
+fn is_allowed_browser_action(action: str) bool {
+  return action == "status" ||
+    action == "open" ||
+    action == "snapshot" ||
+    action == "click" ||
+    action == "fill" ||
+    action == "press" ||
+    action == "evaluate" ||
+    action == "screenshot" ||
+    action == "inspect_at" ||
+    action == "errors" ||
+    action == "close" ||
+    action == "stop"
+}
+
 fn run_browser_command(eng: *Engine, req: *const BrowserCommandRequest) BrowserCommandResponse in region {
   cmd := strings.trim(req.action)
   if cmd.len == 0 { cmd = "status" }
+  if !is_allowed_browser_action(cmd) {
+    return BrowserCommandResponse{
+      ok: false,
+      error: strings.format("Unsupported browser action `{}`", cmd),
+    }
+  }
 
   fs.make_directory_all(".duet/uploads") catch {}
-  shot_name := strings.format("browser_{}.png", unix_ms())
+  shot_name := strings.format("browser_{}_{}.png", unix_ms(), generate_random_hex(4))
   shot_rel := strings.format(".duet/uploads/{}", shot_name)
   shot_url: str = ""
 
   argv: [12]str
   argc: usize = 0
-  argv[argc] = cmd
+  script_cmd := if cmd == "stop" { "close" } else { cmd }
+  argv[argc] = script_cmd
   argc += 1
+
+  duet_port: u16 = 4321
+  if eng != nil { duet_port = eng_port(eng) }
 
   case cmd {
     "open" => {
+      if !is_safe_browser_nav_url(req.url, duet_port) {
+        return BrowserCommandResponse{
+          ok: false,
+          error: "Blocked browser URL: only http(s) URLs outside metadata/Duet loopback ports are allowed",
+        }
+      }
       argv[argc] = "--url"
       argc += 1
-      argv[argc] = req.url
+      argv[argc] = strings.trim(req.url)
       argc += 1
       argv[argc] = "--out"
       argc += 1

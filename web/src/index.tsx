@@ -1,14 +1,21 @@
 import { Errored, lazy, Loading } from "solid-js";
 import { render } from "@solidjs/web";
-import { App } from "./App";
 import { DRAFTS_STORAGE_KEY, LAYOUT_STORAGE_KEY } from "./stripState";
 import "./styles.css";
 
 const GuestThreadPage = lazy(() => import("./GuestView"), { export: "GuestThreadPage" });
+const App = lazy(() => import("./App"), { export: "App" });
 
 const initialGuestToken = (() => {
   try {
-    return (new URLSearchParams(window.location.search).get("guest") || "").trim();
+    const hashRaw = (window.location.hash || "").replace(/^#/, "");
+    const hashTok = (new URLSearchParams(hashRaw).get("guest") || "").trim();
+    const searchTok = (new URLSearchParams(window.location.search).get("guest") || "").trim();
+    const tok = hashTok || searchTok;
+    if (tok && typeof window.history?.replaceState === "function") {
+      window.history.replaceState(null, "", "/");
+    }
+    return tok;
   } catch {
     return "";
   }
@@ -234,7 +241,15 @@ try {
             <GuestThreadPage token={initialGuestToken} />
           </Loading>
         ) : (
-          <App />
+          <Loading
+            fallback={
+              <div style="display:flex;align-items:center;justify-content:center;height:100vh;background:var(--bg);color:var(--text-muted);font:13px var(--font-sans);">
+                Loading Duet…
+              </div>
+            }
+          >
+            <App />
+          </Loading>
         )}
       </Errored>
     ),

@@ -16,6 +16,11 @@ sudo useradd -r -s /usr/sbin/nologin duet || true
 sudo mkdir -p /opt/duet
 sudo chown -R duet:duet /opt/duet
 
+# Create the relay secret env file (required — relay fails closed if unset)
+echo "DUET_RELAY_SECRET=$(openssl rand -hex 32)" | sudo tee /etc/duet-relay.env >/dev/null
+sudo chmod 600 /etc/duet-relay.env
+
+# By default `duet relay` binds 127.0.0.1 (set --host or DUET_RELAY_HOST to override)
 sudo cp deploy/relay/duet-relay.service /etc/systemd/system/duet-relay.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now duet-relay.service

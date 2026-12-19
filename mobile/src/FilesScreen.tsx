@@ -1,13 +1,15 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { duetApi } from "./api";
@@ -23,6 +25,8 @@ interface FilesScreenProps {
   initialLine?: number;
 }
 
+const CODE_LINE_HEIGHT = 20;
+
 export function FilesScreen({
   host,
   workspaces,
@@ -32,6 +36,7 @@ export function FilesScreen({
   initialLine,
 }: FilesScreenProps) {
   const { theme } = useTheme();
+  const { width: winWidth } = useWindowDimensions();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(projectList[0] || "main");
 
@@ -40,6 +45,7 @@ export function FilesScreen({
       setSelectedWs(projectList[0]);
     }
   }, [workspaces.join(","), selectedWs]);
+
   const [overrideDir, setOverrideDir] = useState<string | null>(initialDir || null);
   const [tree, setTree] = useState<FileTreeEntry[]>([]);
   const [filter, setFilter] = useState("");
@@ -50,35 +56,64 @@ export function FilesScreen({
   const [loadingFile, setLoadingFile] = useState(false);
   const [copied, setCopied] = useState(false);
 
+  const mountedRef = useRef(true);
+  const treeSeqRef = useRef(0);
+  const fileSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const activeDir = overrideDir || workspaceDirs[selectedWs] || ".";
+  const activeDirRef = useRef(activeDir);
+  activeDirRef.current = activeDir;
 
   const loadTree = useCallback(async () => {
+    const seq = ++treeSeqRef.current;
     setLoadingTree(true);
     try {
       const items = await duetApi.filesTree(host, activeDir);
+      if (!mountedRef.current || treeSeqRef.current !== seq) return;
       setTree(items);
     } catch {
+      if (!mountedRef.current || treeSeqRef.current !== seq) return;
       setTree([]);
     } finally {
-      setLoadingTree(false);
+      if (mountedRef.current && treeSeqRef.current === seq) {
+        setLoadingTree(false);
+      }
     }
   }, [host, activeDir]);
 
   const openFile = useCallback(
-    async (path: string, line = 0) => {
+    async (path: string, line = 0, dirOverride?: string) => {
+      const seq = ++fileSeqRef.current;
+      const targetDir = dirOverride || activeDirRef.current;
       setSelectedPath(path);
       setHighlightLine(line);
       setLoadingFile(true);
       try {
-        const res = await duetApi.filesRead(host, path, activeDir);
+        const res = await duetApi.filesRead(host, path, targetDir);
+        if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(res);
       } catch {
+        if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(null);
       } finally {
-        setLoadingFile(false);
+        if (mountedRef.current && fileSeqRef.current === seq) {
+          setLoadingFile(false);
+        }
       }
     },
-    [host, activeDir],
+    [host],
   );
 
   useEffect(() => {
@@ -86,31 +121,86 @@ export function FilesScreen({
   }, [loadTree]);
 
   useEffect(() => {
-    if (initialDir) setOverrideDir(initialDir);
+    if (initialDir) {
+      setOverrideDir(initialDir);
+      activeDirRef.current = initialDir;
+    }
     if (initialPath) {
-      void openFile(initialPath, initialLine || 0);
+      void openFile(initialPath, initialLine || 0, initialDir);
     }
   }, [initialDir, initialPath, initialLine, openFile]);
 
   const visibleFiles = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const filesOnly = tree.filter((e) => !e.is_dir);
-    if (!q) return filesOnly.slice(0, 140);
-    return filesOnly.filter((e) => e.path.toLowerCase().includes(q)).slice(0, 120);
+    if (!q) return filesOnly.slice(0, 400);
+    return filesOnly.filter((e) => e.path.toLowerCase().includes(q)).slice(0, 250);
   }, [tree, filter]);
 
-  const lines = useMemo(() => {
-    if (!fileData?.content) return [];
-    return fileData.content.replace(/\r\n/g, "\n").split("\n").slice(0, 1200);
+  const { lines, totalLines } = useMemo(() => {
+    if (!fileData?.content) return { lines: [] as string[], totalLines: 0 };
+    const all = fileData.content.replace(/\r\n/g, "\n").split("\n");
+    return {
+      lines: all.length > 1200 ? all.slice(0, 1200) : all,
+      totalLines: all.length,
+    };
   }, [fileData]);
+
+  const codeCanvasWidth = useMemo(() => {
+    let maxCols = 48;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].length > maxCols) maxCols = lines[i].length;
+    }
+    return Math.max(winWidth, Math.min(2600, 64 + Math.ceil(maxCols * 7.6) + 24));
+  }, [lines, winWidth]);
 
   const handleCopy = async () => {
     if (!fileData?.content) return;
     await Clipboard.setStringAsync(fileData.content);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) setCopied(false);
+    }, 1400);
   };
+
+  const renderCodeLine = useCallback(
+    ({ item, index }: { item: string; index: number }) => {
+      const num = index + 1;
+      const hl = highlightLine > 0 && num === highlightLine;
+      return (
+        <View style={[styles.codeLine, hl && { backgroundColor: theme.accentBg }]}>
+          <Text style={[styles.lnNum, { color: hl ? theme.accent : theme.textDim }]}>{num}</Text>
+          <Text style={[styles.lnTxt, { color: theme.text }]} numberOfLines={1}>
+            {item || " "}
+          </Text>
+        </View>
+      );
+    },
+    [highlightLine, theme.accentBg, theme.accent, theme.textDim, theme.text],
+  );
+
+  const renderFileRow = useCallback(
+    ({ item: entry }: { item: FileTreeEntry }) => (
+      <Pressable
+        style={[styles.fileRow, { borderBottomColor: theme.border }]}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          void openFile(entry.path, 0);
+        }}
+      >
+        <Text style={[styles.rowName, { color: theme.text }]} numberOfLines={1}>
+          {entry.name}
+        </Text>
+        <Text style={[styles.rowPath, { color: theme.textDim }]} numberOfLines={1}>
+          {entry.path}
+        </Text>
+      </Pressable>
+    ),
+    [theme.border, theme.text, theme.textDim, openFile],
+  );
 
   // Code Viewer Mode when a file is open
   if (selectedPath) {
@@ -120,8 +210,10 @@ export function FilesScreen({
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync();
+              fileSeqRef.current += 1;
               setSelectedPath(null);
               setFileData(null);
+              setLoadingFile(false);
             }}
             style={styles.backBtn}
             hitSlop={10}
@@ -154,31 +246,35 @@ export function FilesScreen({
             <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>Binary file ({fileData.size} bytes)</Text>
           </View>
         ) : (
-          <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.codeScroll}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              <View>
-                {lines.map((ln, idx) => {
-                  const num = idx + 1;
-                  const hl = highlightLine > 0 && num === highlightLine;
-                  return (
-                    <View
-                      key={num}
-                      style={[
-                        styles.codeLine,
-                        hl && { backgroundColor: theme.accentBg },
-                      ]}
-                    >
-                      <Text style={[styles.lnNum, { color: hl ? theme.accent : theme.textDim }]}>
-                        {num}
-                      </Text>
-                      <Text style={[styles.lnTxt, { color: theme.text }]}>
-                        {ln || " "}
-                      </Text>
-                    </View>
-                  );
-                })}
-              </View>
-            </ScrollView>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1 }}>
+            <FlatList
+              data={lines}
+              keyExtractor={(_, idx) => String(idx)}
+              renderItem={renderCodeLine}
+              style={{ width: codeCanvasWidth }}
+              contentContainerStyle={styles.codeScroll}
+              getItemLayout={(_, index) => ({
+                length: CODE_LINE_HEIGHT,
+                offset: CODE_LINE_HEIGHT * index,
+                index,
+              })}
+              initialScrollIndex={
+                highlightLine > 3 && highlightLine <= lines.length ? highlightLine - 4 : undefined
+              }
+              initialNumToRender={40}
+              maxToRenderPerBatch={32}
+              windowSize={9}
+              removeClippedSubviews
+              ListFooterComponent={
+                totalLines > lines.length ? (
+                  <View style={[styles.truncNotice, { borderTopColor: theme.border }]}>
+                    <Text style={[styles.truncTxt, { color: theme.textMuted }]}>
+                      Showing first {lines.length.toLocaleString()} of {totalLines.toLocaleString()} lines (use Copy for full file)
+                    </Text>
+                  </View>
+                ) : undefined
+              }
+            />
           </ScrollView>
         )}
       </View>
@@ -241,30 +337,21 @@ export function FilesScreen({
           <ActivityIndicator color={theme.accent} />
         </View>
       ) : (
-        <ScrollView contentContainerStyle={styles.listContent}>
-          {visibleFiles.map((entry) => (
-            <Pressable
-              key={entry.path}
-              style={[styles.fileRow, { borderBottomColor: theme.border }]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                void openFile(entry.path, 0);
-              }}
-            >
-              <Text style={[styles.rowName, { color: theme.text }]} numberOfLines={1}>
-                {entry.name}
-              </Text>
-              <Text style={[styles.rowPath, { color: theme.textDim }]} numberOfLines={1}>
-                {entry.path}
-              </Text>
-            </Pressable>
-          ))}
-          {visibleFiles.length === 0 && (
+        <FlatList
+          data={visibleFiles}
+          keyExtractor={(item) => item.path}
+          renderItem={renderFileRow}
+          contentContainerStyle={styles.listContent}
+          initialNumToRender={24}
+          maxToRenderPerBatch={24}
+          windowSize={9}
+          removeClippedSubviews
+          ListEmptyComponent={
             <View style={styles.center}>
               <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>No matching files.</Text>
             </View>
-          )}
-        </ScrollView>
+          }
+        />
       )}
     </View>
   );
@@ -321,7 +408,12 @@ const styles = StyleSheet.create({
   },
   miniPillTxt: { fontSize: 11.5, fontWeight: "500" },
   codeScroll: { paddingVertical: 10, paddingHorizontal: 6 },
-  codeLine: { flexDirection: "row", paddingVertical: 1, paddingHorizontal: 6 },
+  codeLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: CODE_LINE_HEIGHT,
+    paddingHorizontal: 6,
+  },
   lnNum: {
     width: 38,
     textAlign: "right",
@@ -332,4 +424,11 @@ const styles = StyleSheet.create({
   lnTxt: { fontFamily: "monospace", fontSize: 12, lineHeight: 18 },
   center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 32 },
   emptyTxt: { fontSize: 13 },
+  truncNotice: {
+    marginTop: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  truncTxt: { fontSize: 11.5, fontFamily: "monospace" },
 });

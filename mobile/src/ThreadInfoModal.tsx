@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Linking,
@@ -166,7 +166,7 @@ export function ThreadInfoModal({
     if (!visible || prs.length === 0) return;
     let alive = true;
     for (const item of prs) {
-      if (!getCachedPr(prCacheKey(item.pr))) {
+      if (!getCachedPr(host.id, item.pr)) {
         void fetchPrInspectCached(host, item.pr, dir).then(() => {
           if (alive) setPrCacheTick((t) => t + 1);
         });
@@ -177,17 +177,44 @@ export function ThreadInfoModal({
     };
   }, [visible, host, dir, prs]);
 
+  const mountedRef = useRef(true);
+  const prLoadSeqRef = useRef(0);
+  const diffLoadSeqRef = useRef(0);
+  const rerunTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (rerunTimerRef.current) {
+        clearTimeout(rerunTimerRef.current);
+        rerunTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible && rerunTimerRef.current) {
+      clearTimeout(rerunTimerRef.current);
+      rerunTimerRef.current = null;
+    }
+  }, [visible]);
+
   const loadSelectedPr = useCallback(
     async (pr: PrReference, force = false, opts?: { diff?: boolean; logs?: boolean }) => {
+      const seq = ++prLoadSeqRef.current;
       setPrLoading(true);
       setPrErr("");
       try {
         const res = await fetchPrInspectCached(host, pr, dir, { force, ...opts });
+        if (!mountedRef.current || prLoadSeqRef.current !== seq) return;
         setPrCacheTick((t) => t + 1);
         if (!res) setPrErr("Could not reach host to inspect PR.");
         else if (!res.ok) setPrErr(res.error || "Could not load PR details.");
       } finally {
-        setPrLoading(false);
+        if (mountedRef.current && prLoadSeqRef.current === seq) {
+          setPrLoading(false);
+        }
       }
     },
     [host, dir],
@@ -204,17 +231,26 @@ export function ThreadInfoModal({
 
   const selectedPrInfo: PrInspectResponse | null = useMemo(() => {
     void prCacheTick;
-    return selectedPr ? getCachedPr(prCacheKey(selectedPr)) : null;
-  }, [selectedPr, prCacheTick]);
+    return selectedPr ? getCachedPr(host.id, selectedPr) : null;
+  }, [host.id, selectedPr, prCacheTick]);
 
   // Lazy-fetch diff when user taps Diff tab
   useEffect(() => {
     if (!visible || !selectedPr || prTab !== "diff") return;
     if (selectedPrInfo?.diff) return;
+    const seq = ++diffLoadSeqRef.current;
     setDiffLoading(true);
     void fetchPrInspectCached(host, selectedPr, dir, { force: true, diff: true })
-      .then(() => setPrCacheTick((t) => t + 1))
-      .finally(() => setDiffLoading(false));
+      .then(() => {
+        if (mountedRef.current && diffLoadSeqRef.current === seq) {
+          setPrCacheTick((t) => t + 1);
+        }
+      })
+      .finally(() => {
+        if (mountedRef.current && diffLoadSeqRef.current === seq) {
+          setDiffLoading(false);
+        }
+      });
   }, [visible, selectedPr, prTab, selectedPrInfo?.diff, host, dir]);
 
   const liveSubagents = useMemo(
@@ -279,8 +315,16 @@ export function ThreadInfoModal({
         number: selectedPr.number,
         dir,
       });
+      if (!mountedRef.current) return;
       setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Re-triggered failed checks." : res.error || "Rerun failed." });
-      if (res.ok) setTimeout(() => void loadSelectedPr(selectedPr, true), 1800);
+      if (res.ok) {
+        if (rerunTimerRef.current) clearTimeout(rerunTimerRef.current);
+        const targetPr = selectedPr;
+        rerunTimerRef.current = setTimeout(() => {
+          rerunTimerRef.current = null;
+          if (mountedRef.current) void loadSelectedPr(targetPr, true);
+        }, 1800);
+      }
     } catch (e) {
       setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Rerun failed" });
     } finally {
@@ -349,7 +393,10 @@ export function ThreadInfoModal({
       .filter((c) => c.bucket === "fail")
       .map((c) => `- ${c.name}${c.workflow ? ` (${c.workflow})` : ""}`)
       .join("\n");
-    const logTail = cur?.failed_logs ? `\n\nFailed CI log tail:\n\`\`\`\n${cur.failed_logs.slice(-2800)}\n\`\`\`` : "";
+    const safeLogTail = cur?.failed_logs
+      ? cur.failed_logs.slice(-2800).replace(/```/g, "` ` `")
+      : "";
+    const logTail = safeLogTail ? `\n\nFailed CI log tail:\n\`\`\`\n${safeLogTail}\n\`\`\`` : "";
     const prompt = `Fix the failing CI checks on PR #${selectedPr.number} (${cur?.url || selectedPr.url}):\n${failing || "- CI check failed"}${logTail}\n\nInvestigate the root cause, fix it, run local checks, and push the fix.`;
     onFixCi(prompt);
     onClose();
@@ -797,7 +844,7 @@ export function ThreadInfoModal({
                 ) : (
                   prs.map((item) => {
                     void prCacheTick;
-                    const info = getCachedPr(prCacheKey(item.pr));
+                    const info = getCachedPr(host.id, item.pr);
                     const kind = prStateKind(info, item.pr.draftHint);
                     const chk = prChecksSummary(info);
                     const title = info?.title || item.pr.titleHint || `Pull Request #${item.pr.number}`;

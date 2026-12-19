@@ -7,6 +7,7 @@ use "heap/strings"
 use "std/fs"
 use "std/net/socket"
 use "std/process"
+use "std/sync"
 use "std/thread"
 use "std/thread/posix"
 use "std/time"
@@ -35,36 +36,88 @@ fn is_safe_http_url(url: str) bool {
   return true
 }
 
-struct PairRateLimitState {
-  lock: sync.Mutex,
+const MaxPairRateLimitBuckets: usize = 64
+
+struct PairRateLimitBucket {
+  active: bool,
+  ip: [64]u8,
+  ip_len: usize,
   window_start_ms: i64,
   fail_count: i64,
 }
 
-g_pair_rl: PairRateLimitState
-
-fn pair_claim_rate_limited() bool {
-  now := unix_ms()
-  sync.lock(&g_pair_rl.lock)
-  defer sync.unlock(&g_pair_rl.lock)
-  if g_pair_rl.window_start_ms == 0 || now - g_pair_rl.window_start_ms > 60_000 {
-    g_pair_rl.window_start_ms = now
-    g_pair_rl.fail_count = 0
-    return false
-  }
-  return g_pair_rl.fail_count >= 10
+nocopy struct PairRateLimitState {
+  lock: sync.Mutex,
+  buckets: [MaxPairRateLimitBuckets]PairRateLimitBucket,
 }
 
-fn pair_claim_record_failure() {
+g_pair_rl: PairRateLimitState
+
+fn init_pair_rate_limiter() {
+  g_pair_rl.lock = sync.mutex()
+}
+
+fn pair_rl_key(peer_ip: str) str {
+  k := strings.trim(peer_ip)
+  if k.len == 0 { return "unknown" }
+  if k.len > 64 { return k[..64] }
+  return k
+}
+
+fn pair_claim_rate_limited(peer_ip: str) bool {
+  key := pair_rl_key(peer_ip)
   now := unix_ms()
   sync.lock(&g_pair_rl.lock)
   defer sync.unlock(&g_pair_rl.lock)
-  if g_pair_rl.window_start_ms == 0 || now - g_pair_rl.window_start_ms > 60_000 {
-    g_pair_rl.window_start_ms = now
-    g_pair_rl.fail_count = 1
-  } else {
-    g_pair_rl.fail_count += 1
+  for i in 0..MaxPairRateLimitBuckets {
+    b := &g_pair_rl.buckets[i]
+    if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
+      if b.window_start_ms == 0 || now - b.window_start_ms > 60_000 {
+        b.window_start_ms = now
+        b.fail_count = 0
+        return false
+      }
+      return b.fail_count >= 10
+    }
   }
+  return false
+}
+
+fn pair_claim_record_failure(peer_ip: str) {
+  key := pair_rl_key(peer_ip)
+  now := unix_ms()
+  sync.lock(&g_pair_rl.lock)
+  defer sync.unlock(&g_pair_rl.lock)
+  slot_idx: isize = -1
+  oldest_idx: usize = 0
+  oldest_ts: i64 = now
+  for i in 0..MaxPairRateLimitBuckets {
+    b := &g_pair_rl.buckets[i]
+    if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
+      if b.window_start_ms == 0 || now - b.window_start_ms > 60_000 {
+        b.window_start_ms = now
+        b.fail_count = 1
+      } else {
+        b.fail_count += 1
+      }
+      return
+    }
+    if !b.active && slot_idx < 0 {
+      slot_idx = #cast(isize, i)
+    } else if b.active && now - b.window_start_ms > 60_000 && slot_idx < 0 {
+      slot_idx = #cast(isize, i)
+    }
+    if b.active && b.window_start_ms < oldest_ts {
+      oldest_ts = b.window_start_ms
+      oldest_idx = i
+    }
+  }
+  target := if slot_idx >= 0 { #cast(usize, slot_idx) } else { oldest_idx }
+  b := &g_pair_rl.buckets[target]
+  b.active = true
+  b.ip_len = copy_fixed(b.ip[..], key)
+  b.window_start_ms = now
+  b.fail_count = 1
 }
 
 struct PeerInfo {
@@ -298,6 +351,27 @@ fn build_connect_urls(
   return out[..cnt]
 }
 
+fn url_encode_component(s: str) str in region {
+  hex := "0123456789ABCDEF"
+  b := strings.make_builder(s.len + 16)
+  for i in 0..s.len {
+    ch := s[i]
+    unreserved :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if unreserved {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[(ch >> 4) & 0x0f])
+      strings.push_byte(&b, hex[ch & 0x0f])
+    }
+  }
+  return strings.text(&b)
+}
+
 fn build_active_pairing(
   host_name: str,
   urls: []str,
@@ -315,7 +389,12 @@ fn build_active_pairing(
   qr_json := json.marshal<QrPairPayload>(qr_obj) catch ""
   primary: str = ""
   if urls.len > 0 { primary = urls[0] }
-  deep_link := strings.format("duet://pair?code={}&url={}&name={}", code, primary, host_name)
+  deep_link := strings.format(
+    "duet://pair?code={}&url={}&name={}",
+    url_encode_component(code),
+    url_encode_component(primary),
+    url_encode_component(host_name),
+  )
   return ActivePairingCode{
     code: code,
     expires_at: expires_at,
@@ -378,7 +457,7 @@ fn claim_pairing(
   req: *const ClaimPairingRequest,
   peer_ip: str,
 ) ClaimPairingResponse in region {
-  if pair_claim_rate_limited() {
+  if pair_claim_rate_limited(peer_ip) {
     return ClaimPairingResponse{ ok: false, error: "Too many failed pairing attempts — try again in a minute" }
   }
   code := strings.trim(req.code)
@@ -391,7 +470,7 @@ fn claim_pairing(
   dev_id := strings.format("dev-{}", generate_random_hex(8))
   token := generate_random_hex(32)
   if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
-    pair_claim_record_failure()
+    pair_claim_record_failure(peer_ip)
     return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
   }
 
@@ -408,6 +487,7 @@ fn claim_pairing(
     device_id: dev_id,
     token: token,
     host_name: net_info.host_name,
+    host_id: ensure_relay_machine_id(eng),
     primary_url: primary,
     urls: urls,
   }
@@ -490,16 +570,17 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     for *slot, i in eng.push_workers[..] {
       if !slot.active && !slot.starting {
         if slot.needs_join && slot.tmem.thread != nil {
+          slot.starting = true
           slot.needs_join = false
           sync.unlock(&eng.worker_lock)
           posix.join(slot.tmem.thread) catch {}
           sync.lock(&eng.worker_lock)
           slot.tmem.thread = nil
-        }
-        if !slot.active && !slot.starting {
           slot_idx = #cast(isize, i)
           break
         }
+        slot_idx = #cast(isize, i)
+        break
       }
     }
     if slot_idx < 0 {
@@ -739,8 +820,15 @@ fn launch_on_remote_host(
   }) catch ""
 
   endpoint := strings.format("{}/api/runs", url)
-  auth_hdr := strings.format("Authorization: Bearer {}", tok)
-  argv: [16]str = [
+  cfg_path := write_private_curl_cfg(strings.format(
+    "header = \"Content-Type: application/json\"\nheader = \"Authorization: Bearer {}\"\n",
+    curl_escape_cfg_val(tok),
+  ))
+  if cfg_path.len == 0 {
+    return RemoteLaunchResponse{ ok: false, error: "Failed preparing secure request config" }
+  }
+  defer fs.remove(cfg_path) catch {}
+  argv: [14]str = [
     curl,
     "-sS",
     "--proto",
@@ -749,10 +837,8 @@ fn launch_on_remote_host(
     "10",
     "-X",
     "POST",
-    "-H",
-    "Content-Type: application/json",
-    "-H",
-    auth_hdr,
+    "-K",
+    cfg_path,
     "-d",
     body,
     "--",

@@ -498,9 +498,21 @@ export function findKeybindConflicts(
   return conflicts;
 }
 
+function splitChordTokens(chord: string): string[] {
+  const raw = chord.trim();
+  if (!raw) return [];
+  // Handle chords ending in "+" (e.g. "Alt++" or "+") where "+" is the key token itself
+  if (raw === "+") return ["+"];
+  if (raw.endsWith("++")) {
+    const prefix = raw.slice(0, -2).split("+").map((t) => t.trim()).filter(Boolean);
+    return [...prefix, "+"];
+  }
+  return raw.split("+").map((t) => t.trim()).filter(Boolean);
+}
+
 export function matchChord(e: KeyboardEvent, chord: string): boolean {
   if (!chord) return false;
-  const tokens = chord.split("+").map((t) => t.trim()).filter(Boolean);
+  const tokens = splitChordTokens(chord);
   if (tokens.length === 0) return false;
 
   let wantMod = false;

@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconAlertTriangle, IconBranch, IconGitPr, IconLink } from "./icons";
 import { RichText } from "./markdown";
@@ -14,6 +14,7 @@ import {
   prStateLabel,
 } from "./PrCard";
 import type { PrCheckItem, PrFullResponse, PrReviewThread } from "./types";
+import { safeHttpUrl } from "./urlSafety";
 
 export interface PrPeekDrawerProps {
   pr: PrReference;
@@ -139,6 +140,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const [deleteBranch, setDeleteBranch] = createSignal(false);
   const [stripAgentCredits, setStripAgentCredits] = createSignal(true);
   const [confirmMerge, setConfirmMerge] = createSignal(false);
+  const [confirmMergeStack, setConfirmMergeStack] = createSignal(false);
+  const [confirmClosePr, setConfirmClosePr] = createSignal(false);
   const [checkoutUseWorktree, setCheckoutUseWorktree] = createSignal(true);
 
   // Review & Conversation state
@@ -164,11 +167,26 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const [activeStopIdx, setActiveStopIdx] = createSignal(0);
   const [guideSaving, setGuideSaving] = createSignal(false);
 
+  let fullLoadSeq = 0;
+  let infoLoadSeq = 0;
+  let rerunRefreshTimer: number | null = null;
+  const clearRerunRefreshTimer = () => {
+    if (rerunRefreshTimer !== null) {
+      window.clearTimeout(rerunRefreshTimer);
+      rerunRefreshTimer = null;
+    }
+  };
+  onCleanup(clearRerunRefreshTimer);
+
   const loadFullPr = async (resetHeadSha = false) => {
-    if (!props.pr.number) return;
+    const targetNum = props.pr.number;
+    const targetDir = props.dir;
+    if (!targetNum) return;
+    const seq = ++fullLoadSeq;
     setFullLoading(true);
     try {
-      const res = await api.prFull(props.pr.number, props.dir);
+      const res = await api.prFull(targetNum, targetDir);
+      if (seq !== fullLoadSeq || props.pr.number !== targetNum || props.dir !== targetDir) return;
       if (res && res.ok) {
         setFullData(res);
         setViewedFilesSet(new Set(res.viewed_files || []));
@@ -182,29 +200,33 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     } catch {
       // Keep inspect fallback
     } finally {
-      setFullLoading(false);
+      if (seq === fullLoadSeq) setFullLoading(false);
     }
   };
 
   const loadInfo = async (force = false, opts?: { diff?: boolean; logs?: boolean; resetSha?: boolean }) => {
+    const targetPr = props.pr;
+    const targetDir = props.dir;
+    const seq = ++infoLoadSeq;
     setLoading(true);
     setErrMsg("");
     try {
       const [res] = await Promise.all([
-        fetchPrInspectCached(props.pr, props.dir, {
+        fetchPrInspectCached(targetPr, targetDir, {
           force,
           diff: opts?.diff,
           logs: opts?.logs,
         }),
         loadFullPr(Boolean(opts?.resetSha)),
       ]);
+      if (seq !== infoLoadSeq || props.pr.number !== targetPr.number || props.dir !== targetDir) return;
       if (!res) {
         setErrMsg("Could not reach server to inspect PR.");
       } else if (!res.ok) {
         setErrMsg(res.error || "Could not load PR details.");
       }
     } finally {
-      setLoading(false);
+      if (seq === infoLoadSeq) setLoading(false);
     }
   };
 
@@ -296,11 +318,17 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   createEffect(
     () => [props.pr.url, props.pr.number, props.dir] as const,
     () => {
+      clearRerunRefreshTimer();
       setTab("checks");
       setConfirmMerge(false);
+      setConfirmMergeStack(false);
+      setConfirmClosePr(false);
       setActionFeedback(null);
       setLogsExpanded(false);
       setOpenedHeadSha("");
+      setFullData(null);
+      setViewedFilesSet(new Set<string>());
+      setGuideStops([]);
       setActiveStopIdx(0);
       setReplyOpenId(null);
       void loadInfo(false, { resetSha: true });
@@ -373,7 +401,11 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       if (res.ok) {
         setActionFeedback({ ok: true, text: res.message || "Re-triggered failed checks." });
         props.onNotify?.(res.message || "Re-triggered failed CI checks");
-        window.setTimeout(() => void loadInfo(true), 1800);
+        clearRerunRefreshTimer();
+        rerunRefreshTimer = window.setTimeout(() => {
+          rerunRefreshTimer = null;
+          void loadInfo(true);
+        }, 1800);
       } else {
         setActionFeedback({ ok: false, text: res.error || "Could not rerun failed checks." });
       }
@@ -386,9 +418,16 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
   const runPrMutation = async (
     action: string,
-    opts?: { value?: string; comment?: string; method?: string; strip_agent_credits?: boolean; okMsg?: string },
-  ) => {
-    if (actionBusy()) return;
+    opts?: {
+      value?: string;
+      comment?: string;
+      method?: string;
+      strip_agent_credits?: boolean;
+      delete_branch?: boolean;
+      okMsg?: string;
+    },
+  ): Promise<boolean> => {
+    if (actionBusy()) return false;
     setActionBusy(true);
     setActionFeedback(null);
     try {
@@ -399,17 +438,21 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         comment: opts?.comment || "",
         method: opts?.method || mergeMethod(),
         strip_agent_credits: opts?.strip_agent_credits ?? false,
+        delete_branch: opts?.delete_branch ?? false,
       });
       if (res.ok) {
         const msg = opts?.okMsg || res.output || `PR ${action} succeeded`;
         setActionFeedback({ ok: true, text: msg });
         props.onNotify?.(msg);
         await loadInfo(true, { resetSha: action === "update_branch" || action === "rebase_stack" });
+        return true;
       } else {
         setActionFeedback({ ok: false, text: res.error || `PR ${action} failed` });
+        return false;
       }
     } catch (e) {
       setActionFeedback({ ok: false, text: e instanceof Error ? e.message : `PR ${action} failed` });
+      return false;
     } finally {
       setActionBusy(false);
     }
@@ -425,6 +468,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       await runPrMutation("merge_clean", {
         method: mergeMethod(),
         strip_agent_credits: true,
+        delete_branch: deleteBranch(),
         okMsg: `Merged PR #${props.pr.number} (AI agent credits stripped)`,
       });
       return;
@@ -616,11 +660,18 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     }
   };
 
-  const saveGuideStops = async (stops: PrGuideStop[]) => {
+  const saveGuideStops = async (stops: PrGuideStop[]): Promise<boolean> => {
     setGuideStops(stops);
     setGuideSaving(true);
     try {
       await api.prGuideSave(props.pr.number, props.dir, JSON.stringify(stops));
+      return true;
+    } catch (e) {
+      setActionFeedback({
+        ok: false,
+        text: e instanceof Error ? e.message : "Failed to save guided tour",
+      });
+      return false;
     } finally {
       setGuideSaving(false);
     }
@@ -668,8 +719,10 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       };
     });
     setActiveStopIdx(0);
-    await saveGuideStops(stops);
-    setActionFeedback({ ok: true, text: `Generated ${stops.length}-stop guided tour.` });
+    const saved = await saveGuideStops(stops);
+    if (saved) {
+      setActionFeedback({ ok: true, text: `Generated ${stops.length}-stop guided tour.` });
+    }
   };
 
   const handleAskAgentFixCi = async () => {
@@ -719,7 +772,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     if (props.onSelectPr) {
       props.onSelectPr(ref);
     } else {
-      openInExternalBrowser(ref.url);
+      const safe = safeHttpUrl(ref.url);
+      if (safe) openInExternalBrowser(safe);
     }
   };
 
@@ -773,14 +827,18 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 ±
               </button>
             </Show>
-            <button
-              type="button"
-              class="pr-peek-open-btn"
-              title={`Open ${info()?.url || props.pr.url} in browser`}
-              onClick={() => openInExternalBrowser(info()?.url || props.pr.url)}
-            >
-              Open ↗
-            </button>
+            <Show when={safeHttpUrl(info()?.url || props.pr.url)}>
+              {(safeUrl) => (
+                <button
+                  type="button"
+                  class="pr-peek-open-btn"
+                  title={`Open ${safeUrl()} in browser`}
+                  onClick={() => openInExternalBrowser(safeUrl())}
+                >
+                  Open ↗
+                </button>
+              )}
+            </Show>
             <button
               type="button"
               class="icon-btn"
@@ -839,24 +897,50 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
             >
               Rebase stack
             </button>
-            <button
-              type="button"
-              class="primary-btn"
-              style="height:22px;padding:0 8px;font-size:11px;"
-              disabled={actionBusy()}
-              title="Enable auto-merge across the stack in layer order"
-              onClick={() =>
-                void runPrMutation("merge_stack", {
-                  value: stackLayers()
-                    .map((s) => s.number)
-                    .join(","),
-                  method: mergeMethod(),
-                  okMsg: "Queued auto-merge for PR stack",
-                })
+            <Show
+              when={confirmMergeStack()}
+              fallback={
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:22px;padding:0 8px;font-size:11px;"
+                  disabled={actionBusy()}
+                  title="Enable auto-merge across the stack in layer order"
+                  onClick={() => setConfirmMergeStack(true)}
+                >
+                  Merge stack
+                </button>
               }
             >
-              Merge stack
-            </button>
+              <span style="display:inline-flex;align-items:center;gap:4px;">
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:22px;padding:0 8px;font-size:11px;background:var(--err);border-color:var(--err);"
+                  disabled={actionBusy()}
+                  onClick={() => {
+                    setConfirmMergeStack(false);
+                    void runPrMutation("merge_stack", {
+                      value: stackLayers()
+                        .map((s) => s.number)
+                        .join(","),
+                      method: mergeMethod(),
+                      okMsg: "Queued auto-merge for PR stack",
+                    });
+                  }}
+                >
+                  Confirm merge {stackLayers().length} PRs?
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={actionBusy()}
+                  onClick={() => setConfirmMergeStack(false)}
+                >
+                  Cancel
+                </button>
+              </span>
+            </Show>
           </div>
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
             <For each={stackLayers()}>
@@ -1145,15 +1229,17 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                         <span class={`pr-check-state tone-${chk.bucket}`}>
                           {(chk.state || chk.bucket || "pending").toLowerCase()}
                         </span>
-                        <Show when={chk.link}>
-                          <button
-                            type="button"
-                            class="pr-check-ext"
-                            title="Open check details in browser"
-                            onClick={() => openInExternalBrowser(chk.link)}
-                          >
-                            ↗
-                          </button>
+                        <Show when={safeHttpUrl(chk.link)}>
+                          {(safeLink) => (
+                            <button
+                              type="button"
+                              class="pr-check-ext"
+                              title="Open check details in browser"
+                              onClick={() => openInExternalBrowser(safeLink())}
+                            >
+                              ↗
+                            </button>
+                          )}
                         </Show>
                       </div>
                     );
@@ -1248,6 +1334,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   disabled={actionBusy() || !reviewBody().trim()}
                   onClick={async () => {
                     setActionBusy(true);
+                    setActionFeedback(null);
                     try {
                       const res = await api.prReviewAction(props.pr.number, "comment", {
                         dir: props.dir,
@@ -1260,6 +1347,11 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       } else {
                         setActionFeedback({ ok: false, text: res.error || "Comment failed" });
                       }
+                    } catch (e) {
+                      setActionFeedback({
+                        ok: false,
+                        text: e instanceof Error ? e.message : "Comment failed",
+                      });
                     } finally {
                       setActionBusy(false);
                     }
@@ -1346,7 +1438,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                                   <span>{cm().created_at ? cm().created_at.slice(0, 10) : ""}</span>
                                 </div>
                                 <div class="pr-peek-md" style="font-size:12px;">
-                                  <RichText text={cm().body} />
+                                  <RichText text={cm().body} allowHtmlRender={false} />
                                 </div>
                                 {/* Reactions + Quick React */}
                                 <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:6px;">
@@ -1481,7 +1573,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                           </Show>
                         </div>
                         <div class="pr-peek-md">
-                          <RichText text={cm.body} />
+                          <RichText text={cm.body} allowHtmlRender={false} />
                         </div>
                       </div>
                     )}
@@ -1500,7 +1592,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
               fallback={<div class="pr-peek-empty">No description provided on this pull request.</div>}
             >
               <div class="pr-peek-md">
-                <RichText text={fullData()?.pr?.body || info()!.body} />
+                <RichText text={fullData()?.pr?.body || info()!.body} allowHtmlRender={false} />
               </div>
             </Show>
 
@@ -1533,8 +1625,9 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       e.preventDefault();
                       const v = newLabelInput().trim();
                       if (!v) return;
-                      setNewLabelInput("");
-                      void runPrMutation("add_label", { value: v });
+                      void runPrMutation("add_label", { value: v }).then((ok) => {
+                        if (ok) setNewLabelInput("");
+                      });
                     }}
                   >
                     <input
@@ -1573,8 +1666,9 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       e.preventDefault();
                       const v = newReviewerInput().trim().replace(/^@/, "");
                       if (!v) return;
-                      setNewReviewerInput("");
-                      void runPrMutation("add_reviewer", { value: v });
+                      void runPrMutation("add_reviewer", { value: v }).then((ok) => {
+                        if (ok) setNewReviewerInput("");
+                      });
                     }}
                   >
                     <input
@@ -1613,8 +1707,9 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       e.preventDefault();
                       const v = newAssigneeInput().trim().replace(/^@/, "");
                       if (!v) return;
-                      setNewAssigneeInput("");
-                      void runPrMutation("add_assignee", { value: v });
+                      void runPrMutation("add_assignee", { value: v }).then((ok) => {
+                        if (ok) setNewAssigneeInput("");
+                      });
                     }}
                   >
                     <input
@@ -1681,14 +1776,42 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   </button>
                 </Show>
                 <Show when={kind() === "open" || kind() === "draft"}>
-                  <button
-                    type="button"
-                    class="mini-btn danger-text"
-                    disabled={actionBusy()}
-                    onClick={() => void runPrMutation("close", { okMsg: `Closed PR #${props.pr.number}` })}
+                  <Show
+                    when={confirmClosePr()}
+                    fallback={
+                      <button
+                        type="button"
+                        class="mini-btn danger-text"
+                        disabled={actionBusy()}
+                        onClick={() => setConfirmClosePr(true)}
+                      >
+                        Close PR
+                      </button>
+                    }
                   >
-                    Close PR
-                  </button>
+                    <span style="display:inline-flex;align-items:center;gap:4px;">
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                        disabled={actionBusy()}
+                        onClick={() => {
+                          setConfirmClosePr(false);
+                          void runPrMutation("close", { okMsg: `Closed PR #${props.pr.number}` });
+                        }}
+                      >
+                        Confirm Close PR?
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        disabled={actionBusy()}
+                        onClick={() => setConfirmClosePr(false)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  </Show>
                 </Show>
                 <Show when={kind() === "closed"}>
                   <button

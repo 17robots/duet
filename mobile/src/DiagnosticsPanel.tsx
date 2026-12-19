@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
 import { useTheme } from "./theme";
@@ -26,7 +26,23 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
   const [err, setErr] = useState("");
   const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
 
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const killReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (killReloadTimerRef.current) {
+        clearTimeout(killReloadTimerRef.current);
+        killReloadTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const load = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setErr("");
     try {
@@ -34,12 +50,16 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
         duetApi.diagnosticsResources(host),
         duetApi.maintenanceStorage(host).catch(() => null),
       ]);
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setRes(r);
       if (s) setStorage(s);
     } catch (e) {
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setErr(e instanceof Error ? e.message : "Diagnostics unavailable");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [host]);
 
@@ -59,7 +79,11 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
       await duetApi.diagnosticsKill(host, pid, "SIGTERM");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setBusyMsg(`Sent SIGTERM to PID ${pid}`);
-      setTimeout(() => void load(), 600);
+      if (killReloadTimerRef.current) clearTimeout(killReloadTimerRef.current);
+      killReloadTimerRef.current = setTimeout(() => {
+        killReloadTimerRef.current = null;
+        if (mountedRef.current) void load();
+      }, 600);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Kill failed");
       setBusyMsg("");

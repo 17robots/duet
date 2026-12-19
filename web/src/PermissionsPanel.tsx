@@ -20,6 +20,8 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
   const [expandedProv, setExpandedProv] = createSignal("");
   const [auditOpen, setAuditOpen] = createSignal(false);
   const [auditLoading, setAuditLoading] = createSignal(false);
+  const [auditErr, setAuditErr] = createSignal("");
+  const [budgetErr, setBudgetErr] = createSignal("");
   const [auditData, setAuditData] = createSignal<PermissionAuditResponse>({
     entries: [],
     allowlists: [],
@@ -55,13 +57,40 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
 
   const refreshAudit = async () => {
     setAuditLoading(true);
+    setAuditErr("");
     try {
       setAuditData(await api.permissionsAudit());
-    } catch {
-      // ignore
+    } catch (err) {
+      setAuditErr(err instanceof Error ? err.message : "Failed to load audit log");
     } finally {
       setAuditLoading(false);
     }
+  };
+
+  const handleRevoke = async (target: string) => {
+    setAuditErr("");
+    try {
+      await api.permissionsRevoke(target);
+      await refreshAudit();
+    } catch (err) {
+      setAuditErr(err instanceof Error ? err.message : "Failed to update permissions");
+    }
+  };
+
+  const handleBudgetUpdate = (field: "daily_budget_usd" | "thread_budget_usd", raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setBudgetErr("");
+      props.onUpdate({ [field]: "" });
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setBudgetErr("Budget cap must be a non-negative number (or blank for unlimited).");
+      return;
+    }
+    setBudgetErr("");
+    props.onUpdate({ [field]: trimmed });
   };
 
   createEffect(
@@ -309,14 +338,18 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                   <button
                     type="button"
                     class="mini-btn"
-                    onClick={() =>
-                      void api.permissionsRevoke("__clear_audit__").then(() => refreshAudit())
-                    }
+                    onClick={() => void handleRevoke("__clear_audit__")}
                   >
                     Clear log
                   </button>
                 </Show>
               </div>
+
+              <Show when={auditErr()}>
+                <div class="turn-error" style="margin-bottom:6px;">
+                  {auditErr()}
+                </div>
+              </Show>
 
               <Show when={auditData().allowlists.length > 0}>
                 <div class="perm-allowlist-sec">
@@ -330,9 +363,7 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                         <button
                           type="button"
                           class="mini-btn danger"
-                          onClick={() =>
-                            void api.permissionsRevoke(al().run_id).then(() => refreshAudit())
-                          }
+                          onClick={() => void handleRevoke(al().run_id)}
                         >
                           Revoke
                         </button>
@@ -391,28 +422,33 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
             <label class="perm-field-row">
               <span>Daily cap (USD)</span>
               <input
-                type="text"
+                type="number"
+                min="0"
+                step="0.50"
                 class="settings-input"
                 placeholder="e.g. 25.00 (blank = unlimited)"
                 value={props.settings.daily_budget_usd || ""}
-                onChange={(e) =>
-                  props.onUpdate({ daily_budget_usd: e.currentTarget.value.trim() })
-                }
+                onChange={(e) => handleBudgetUpdate("daily_budget_usd", e.currentTarget.value)}
               />
             </label>
             <label class="perm-field-row">
               <span>Per-thread cap (USD)</span>
               <input
-                type="text"
+                type="number"
+                min="0"
+                step="0.25"
                 class="settings-input"
                 placeholder="e.g. 5.00 (blank = unlimited)"
                 value={props.settings.thread_budget_usd || ""}
-                onChange={(e) =>
-                  props.onUpdate({ thread_budget_usd: e.currentTarget.value.trim() })
-                }
+                onChange={(e) => handleBudgetUpdate("thread_budget_usd", e.currentTarget.value)}
               />
             </label>
           </div>
+          <Show when={budgetErr()}>
+            <div class="turn-error" style="margin-top:6px;">
+              {budgetErr()}
+            </div>
+          </Show>
         </div>
       </div>
     </>

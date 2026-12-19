@@ -51,10 +51,22 @@ function formatRelTime(ms: number): string {
   return `${months}mo ago`;
 }
 
+const MAX_JSON_PARSE_BYTES = 512 * 1024;
+const THREAD_PAGE_SIZE = 60;
+
 function detectPastedKind(raw: string): "mcp" | "chat-json" | "markdown" | "empty" {
   const t = raw.trim();
   if (!t) return "empty";
   if (t.startsWith("{") || t.startsWith("[")) {
+    // Skip expensive JSON.parse above 512 KB — prefix-sniff instead
+    if (t.length > MAX_JSON_PARSE_BYTES) {
+      const head = t.slice(0, 4096);
+      if (/["']mcpServers["']\s*:|["']mcp["']\s*:/.test(head)) return "mcp";
+      if (t.startsWith("[") || /["'](?:steps|messages|chat_messages)["']\s*:/.test(head)) {
+        return "chat-json";
+      }
+      return "markdown";
+    }
     try {
       const cleaned = t.replace(/^\s*\/\/.*$/gm, "");
       const parsed = JSON.parse(cleaned);
@@ -106,8 +118,11 @@ export function ImportModal(props: ImportModalProps) {
   const [fileKind, setFileKind] = createSignal<"auto" | "chat" | "mcp">("auto");
   const [fileWorkspace, setFileWorkspace] = createSignal("home");
   const [dragOver, setDragOver] = createSignal(false);
+  const [threadLimit, setThreadLimit] = createSignal(THREAD_PAGE_SIZE);
+  const [detectedFileKind, setDetectedFileKind] = createSignal<"mcp" | "chat-json" | "markdown" | "empty">("empty");
 
   let fileInputRef: HTMLInputElement | undefined;
+  let scanSeq = 0;
 
   const existingWsByPath = createMemo(() => {
     const map = new Map<string, string>();
@@ -119,10 +134,12 @@ export function ImportModal(props: ImportModalProps) {
   });
 
   const runScan = async (pickBestTab = false) => {
+    const seq = ++scanSeq;
     setLoading(true);
     setErrorMsg("");
     try {
       const res = await api.importScan();
+      if (seq !== scanSeq) return;
       setScan(res);
       if (pickBestTab) {
         if (props.initialSource) {
@@ -147,9 +164,10 @@ export function ImportModal(props: ImportModalProps) {
         }
       }
     } catch (err) {
+      if (seq !== scanSeq) return;
       setErrorMsg(err instanceof Error ? err.message : "Failed scanning local apps");
     } finally {
-      setLoading(false);
+      if (seq === scanSeq) setLoading(false);
     }
   };
 
@@ -160,13 +178,63 @@ export function ImportModal(props: ImportModalProps) {
       setStatusMsg("");
       setErrorMsg("");
       setQuery("");
+      setThreadLimit(THREAD_PAGE_SIZE);
       setSelectedProjectPaths({});
       setSelectedThreadRefs({});
       setSelectedMcpKeys({});
       setFileWorkspace(props.activeWorkspace || "home");
       void runScan(true);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
+
+  // Reset pagination when switching source or search query
+  createEffect(
+    () => [sourceTab(), query()] as const,
+    () => {
+      setThreadLimit(THREAD_PAGE_SIZE);
+    },
+  );
+
+  // Debounce pasted file kind detection so large pastes don't JSON.parse on every keystroke
+  createEffect(
+    () => fileText(),
+    (txt) => {
+      if (!txt.trim()) {
+        setDetectedFileKind("empty");
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        setDetectedFileKind(detectPastedKind(txt));
+      }, 180);
+      return () => window.clearTimeout(timer);
+    },
+  );
+
+  // Pre-index unimported threads once per scan by "source::cleanCwd" for O(1) project lookup
+  const unimportedThreadsByProject = createMemo(() => {
+    const map = new Map<string, ImportThreadItem[]>();
+    for (const t of scan()?.threads ?? []) {
+      if (t.already_imported) continue;
+      const clean = (t.cwd || "").replace(/\/+$/, "");
+      const key = `${t.source}::${clean}`;
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(t);
+    }
+    return map;
+  });
 
   const sources = createMemo<ImportSourceSummary[]>(() => scan()?.sources ?? []);
 
@@ -249,12 +317,7 @@ export function ImportModal(props: ImportModalProps) {
 
   const unimportedThreadsForProject = (source: string, path: string): ImportThreadItem[] => {
     const clean = path.replace(/\/+$/, "");
-    return (scan()?.threads ?? []).filter(
-      (t) =>
-        t.source === source &&
-        !t.already_imported &&
-        (t.cwd || "").replace(/\/+$/, "") === clean,
-    );
+    return unimportedThreadsByProject().get(`${source}::${clean}`) ?? [];
   };
 
   const selectAllNewInView = () => {
@@ -547,7 +610,7 @@ export function ImportModal(props: ImportModalProps) {
     }
   };
 
-  const detectedFileKind = createMemo(() => detectPastedKind(fileText()));
+  const visibleSourceThreads = createMemo(() => sourceThreads().slice(0, threadLimit()));
 
   const handleImportFile = async () => {
     const raw = fileText().trim();
@@ -839,6 +902,17 @@ export function ImportModal(props: ImportModalProps) {
                             );
                           }}
                         </For>
+                        <Show when={sourceThreads().length > visibleSourceThreads().length}>
+                          <div style="display:flex;justify-content:center;padding:8px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => setThreadLimit((n) => n + THREAD_PAGE_SIZE)}
+                            >
+                              Show more ({sourceThreads().length - visibleSourceThreads().length} remaining)
+                            </button>
+                          </div>
+                        </Show>
                       </Show>
                     </div>
                   </Show>
@@ -850,7 +924,7 @@ export function ImportModal(props: ImportModalProps) {
                         when={sourceThreads().length > 0}
                         fallback={<div class="import-empty">No recent threads found in {currentSource()?.label}.</div>}
                       >
-                        <For each={sourceThreads()} keyed={(t) => t.external_ref}>
+                        <For each={visibleSourceThreads()} keyed={(t) => t.external_ref}>
                           {(thread) => {
                             const checked = () => !!selectedThreadRefs()[thread().external_ref];
                             return (
@@ -940,6 +1014,17 @@ export function ImportModal(props: ImportModalProps) {
                             );
                           }}
                         </For>
+                        <Show when={sourceThreads().length > visibleSourceThreads().length}>
+                          <div style="display:flex;justify-content:center;padding:8px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => setThreadLimit((n) => n + THREAD_PAGE_SIZE)}
+                            >
+                              Show more ({sourceThreads().length - visibleSourceThreads().length} remaining)
+                            </button>
+                          </div>
+                        </Show>
                       </Show>
                     </div>
                   </Show>
@@ -988,6 +1073,17 @@ export function ImportModal(props: ImportModalProps) {
                             );
                           }}
                         </For>
+                        <Show when={sourceThreads().length > visibleSourceThreads().length}>
+                          <div style="display:flex;justify-content:center;padding:8px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => setThreadLimit((n) => n + THREAD_PAGE_SIZE)}
+                            >
+                              Show more ({sourceThreads().length - visibleSourceThreads().length} remaining)
+                            </button>
+                          </div>
+                        </Show>
                       </Show>
                     </div>
                   </Show>

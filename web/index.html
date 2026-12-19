@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
     <meta name="theme-color" content="#0c0c0d" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -43,9 +44,13 @@
         // Start /api/bootstrap (and focused thread detail from saved layout) immediately in
         // parallel with JS/CSS download & parse so App() mounts with data already in memory.
         try {
-          if (typeof fetch === "function") {
+          var isGuestMode =
+            /(?:^|[?&])guest=/.test(window.location.search || "") ||
+            /(?:^|[#&])guest=/.test(window.location.hash || "");
+          var isRelayPath = (window.location.pathname || "").indexOf("/m/") === 0;
+          if (!isGuestMode && !isRelayPath && typeof fetch === "function") {
             window.__duetBootstrapPromise = fetch("/api/bootstrap", {
-              headers: { "Content-Type": "application/json" }
+              headers: { Accept: "application/json" }
             }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; });
             var layoutRaw = localStorage.getItem("duet.strip.layout.v1");
             if (layoutRaw) {
@@ -58,11 +63,11 @@
                 var rids = (fcol && Array.isArray(fcol.runIds)) ? fcol.runIds : [];
                 var activePane = (fcol && typeof fcol.activePane === "number") ? fcol.activePane : 0;
                 var rid = rids[activePane] || rids[0] || "";
-                if (rid && !/^(draft|term|files|diff|preview|computer|img)-/.test(rid)) {
+                if (rid && !/^(draft|term|files|diff|preview|computer|img|pr|device)-/.test(rid)) {
                   window.__duetFocusedRunPreload = {
                     id: rid,
                     promise: fetch("/api/runs/" + encodeURIComponent(rid) + "?tail_steps=20&tail_events=300", {
-                      headers: { "Content-Type": "application/json" }
+                      headers: { Accept: "application/json" }
                     }).then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; })
                   };
                 }

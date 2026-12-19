@@ -101,9 +101,9 @@ recipes {
   }
 
   release {
-    doc = "Build optimized release binaries (duet + duet-desktop) and web UI"
-    deps = ["build-web"]
+    doc = "Build optimized release binaries (duet + duet-desktop) and clean web UI"
     sh = """
+      (cd web && DUET_CLEAN_DIST=1 {{bun}} run build)
       mkdir -p build
       {{dyn}} build . --release --output build/duet.new
       mv -f build/duet.new build/duet
@@ -173,8 +173,9 @@ recipes {
 
   "package-tarball" {
     doc = "Create a self-contained Linux release tarball in dist/duet-<version>-linux-<arch>.tar.gz"
-    deps = ["build-all"]
+    deps = ["build-bin", "build-desktop"]
     sh = """
+      (cd web && DUET_CLEAN_DIST=1 {{bun}} run build)
       VERSION="$(tr -d '[:space:]' < VERSION)"
       VERSION="${VERSION#v}"
       ARCH="$(uname -m)"

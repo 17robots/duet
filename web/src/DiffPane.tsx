@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import {
   IconAlertTriangle,
@@ -11,6 +11,7 @@ import {
   IconWrapText,
 } from "./icons";
 import { RichText } from "./markdown";
+import { safeHttpUrl } from "./urlSafety";
 import type {
   ColumnWidthPreset,
   ConflictRadarResponse,
@@ -40,10 +41,15 @@ let hlLoader: Promise<typeof import("./highlighter")> | null = null;
 let cachedHl: typeof import("./highlighter") | null = null;
 function loadHighlighter() {
   if (!hlLoader) {
-    hlLoader = import("./highlighter").then((mod) => {
-      cachedHl = mod;
-      return mod;
-    });
+    hlLoader = import("./highlighter")
+      .then((mod) => {
+        cachedHl = mod;
+        return mod;
+      })
+      .catch((err) => {
+        hlLoader = null;
+        throw err;
+      });
   }
   return hlLoader;
 }
@@ -108,6 +114,7 @@ function escapeHtml(raw: string): string {
 function highlightTextHtml(text: string, lang: string, hlReady: boolean): string {
   if (!text) return "";
   if (hlReady && cachedHl && lang && text.length <= 2000) {
+    void cachedHl.highlighterGrammarVersion();
     const out = cachedHl.highlightLine(text, lang);
     if (out) return out;
   }
@@ -495,10 +502,54 @@ function UnifiedDiffView(props: {
   onHunkAction?: (patch: string, action: "stage" | "discard") => void;
 }) {
   const [activeKey, setActiveKey] = createSignal<string | null>(null);
+  const activeKeyMap = createProjection<Record<string, boolean>>(
+    (draft) => {
+      const cur = activeKey();
+      for (const k of Object.keys(draft)) {
+        if (k !== cur) delete draft[k];
+      }
+      if (cur) draft[cur] = true;
+    },
+    {},
+  );
+  const isActiveKey = (k: string) => Boolean(activeKeyMap[k]);
   const [commentText, setCommentText] = createSignal("");
+  const [confirmDiscardHunkIdx, setConfirmDiscardHunkIdx] = createSignal<number | null>(null);
   const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
   const [rangeStartIdx, setRangeStartIdx] = createSignal<number | null>(null);
   const [rangeEndIdx, setRangeEndIdx] = createSignal<number | null>(null);
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [viewportH, setViewportH] = createSignal(800);
+  const DIFF_ROW_PX = 20;
+  const DIFF_WINDOW_THRESHOLD = 300;
+  const DIFF_WINDOW_OVERSCAN = 60;
+  let scrollRaf = 0;
+
+  onCleanup(() => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+  });
+
+  const handleDiffScroll = (el: HTMLDivElement) => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      setScrollTop(el.scrollTop);
+      if (el.clientHeight > 0 && Math.abs(el.clientHeight - viewportH()) > 40) {
+        setViewportH(el.clientHeight);
+      }
+    });
+  };
+
+  createEffect(
+    () => [props.diff, props.mode] as const,
+    () => {
+      setScrollTop(0);
+      setConfirmDiscardHunkIdx(null);
+    },
+  );
 
   createEffect(
     () => hlReady(),
@@ -508,8 +559,10 @@ function UnifiedDiffView(props: {
     },
   );
 
-  const rawLines = createMemo(() => (props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : []));
-  const parsedLines = createMemo(() => buildUnifiedRows(rawLines()));
+  const rawLines = createMemo(() =>
+    props.mode !== "split" && props.diff ? props.diff.replace(/\r\n/g, "\n").split("\n") : [],
+  );
+  const parsedLines = createMemo(() => (props.mode !== "split" ? buildUnifiedRows(rawLines()) : []));
 
   const findingsByFileLine = createMemo(() => {
     const map = new Map<string, DiffAuditFinding[]>();
@@ -525,6 +578,38 @@ function UnifiedDiffView(props: {
   });
 
   const splitRows = createMemo(() => (props.mode === "split" ? buildSplitRows(props.diff) : []));
+
+  const windowedUnified = createMemo(() => {
+    const all = parsedLines();
+    if (props.wrapLines || all.length <= DIFF_WINDOW_THRESHOLD) {
+      return { items: all, topPad: 0, bottomPad: 0 };
+    }
+    const top = Math.max(0, scrollTop());
+    const vh = Math.max(400, viewportH());
+    const startIdx = Math.max(0, Math.floor(top / DIFF_ROW_PX) - DIFF_WINDOW_OVERSCAN);
+    const endIdx = Math.min(all.length, Math.ceil((top + vh) / DIFF_ROW_PX) + DIFF_WINDOW_OVERSCAN);
+    return {
+      items: all.slice(startIdx, endIdx),
+      topPad: startIdx * DIFF_ROW_PX,
+      bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
+    };
+  });
+
+  const windowedSplit = createMemo(() => {
+    const all = splitRows();
+    if (props.wrapLines || all.length <= DIFF_WINDOW_THRESHOLD) {
+      return { items: all, topPad: 0, bottomPad: 0 };
+    }
+    const top = Math.max(0, scrollTop());
+    const vh = Math.max(400, viewportH());
+    const startIdx = Math.max(0, Math.floor(top / DIFF_ROW_PX) - DIFF_WINDOW_OVERSCAN);
+    const endIdx = Math.min(all.length, Math.ceil((top + vh) / DIFF_ROW_PX) + DIFF_WINDOW_OVERSCAN);
+    return {
+      items: all.slice(startIdx, endIdx),
+      topPad: startIdx * DIFF_ROW_PX,
+      bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
+    };
+  });
 
   const selectedRangeBounds = createMemo(() => {
     const s = rangeStartIdx();
@@ -616,8 +701,15 @@ function UnifiedDiffView(props: {
       <Show
         when={props.mode === "split"}
         fallback={
-          <div class="diff-scroll" style={props.wrapLines ? "overflow-x:hidden;" : undefined}>
-            <For each={parsedLines()}>
+          <div
+            class="diff-scroll"
+            style={`${props.wrapLines ? "overflow-x:hidden;" : ""}${parsedLines().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : ""}`}
+            onScroll={(e) => handleDiffScroll(e.currentTarget)}
+          >
+            <Show when={windowedUnified().topPad > 0}>
+              <div style={{ height: `${windowedUnified().topPad}px` }} aria-hidden="true" />
+            </Show>
+            <For each={windowedUnified().items}>
               {(row) => {
                 const key = `u-${row.idx}`;
                 const filePath = () => row.file || props.fileHint || "";
@@ -692,24 +784,53 @@ function UnifiedDiffView(props: {
                             title="Stage just this hunk (git apply --cached)"
                             onClick={(e) => {
                               e.stopPropagation();
+                              setConfirmDiscardHunkIdx(null);
                               const p = extractSingleHunkPatch(rawLines(), row.idx);
                               if (p) props.onHunkAction?.(p, "stage");
                             }}
                           >
                             + Stage hunk
                           </button>
-                          <button
-                            type="button"
-                            class="diff-hunk-btn danger"
-                            title="Discard just this hunk (git apply -R)"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              const p = extractSingleHunkPatch(rawLines(), row.idx);
-                              if (p) props.onHunkAction?.(p, "discard");
-                            }}
+                          <Show
+                            when={confirmDiscardHunkIdx() === row.idx}
+                            fallback={
+                              <button
+                                type="button"
+                                class="diff-hunk-btn danger"
+                                title="Discard just this hunk (git apply -R)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDiscardHunkIdx(row.idx);
+                                }}
+                              >
+                                ↺ Discard
+                              </button>
+                            }
                           >
-                            ↺ Discard
-                          </button>
+                            <button
+                              type="button"
+                              class="diff-hunk-btn danger"
+                              style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDiscardHunkIdx(null);
+                                const p = extractSingleHunkPatch(rawLines(), row.idx);
+                                if (p) props.onHunkAction?.(p, "discard");
+                              }}
+                            >
+                              Confirm discard?
+                            </button>
+                            <button
+                              type="button"
+                              class="diff-hunk-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDiscardHunkIdx(null);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </Show>
                         </span>
                       </Show>
                     </div>
@@ -748,7 +869,7 @@ function UnifiedDiffView(props: {
                         </For>
                       )}
                     </Show>
-                    <Show when={activeKey() === key}>
+                    <Show when={isActiveKey(key)}>
                       {(() => {
                         const ctx = () => buildRangeContext(row);
                         return (
@@ -805,11 +926,21 @@ function UnifiedDiffView(props: {
                 );
               }}
             </For>
+            <Show when={windowedUnified().bottomPad > 0}>
+              <div style={{ height: `${windowedUnified().bottomPad}px` }} aria-hidden="true" />
+            </Show>
           </div>
         }
       >
-        <div class="diff-scroll diff-split-scroll">
-          <For each={splitRows()}>
+        <div
+          class="diff-scroll diff-split-scroll"
+          style={splitRows().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : undefined}
+          onScroll={(e) => handleDiffScroll(e.currentTarget)}
+        >
+          <Show when={windowedSplit().topPad > 0}>
+            <div style={{ height: `${windowedSplit().topPad}px` }} aria-hidden="true" />
+          </Show>
+          <For each={windowedSplit().items}>
             {(row) => {
               const key = `s-${row.idx}`;
               const filePath = () => row.file || props.fileHint || "";
@@ -871,7 +1002,7 @@ function UnifiedDiffView(props: {
                         </Show>
                       </div>
                     </div>
-                    <Show when={activeKey() === key}>
+                    <Show when={isActiveKey(key)}>
                       <form
                         class="diff-inline-comment"
                         onSubmit={(e) => {
@@ -921,6 +1052,9 @@ function UnifiedDiffView(props: {
               );
             }}
           </For>
+          <Show when={windowedSplit().bottomPad > 0}>
+            <div style={{ height: `${windowedSplit().bottomPad}px` }} aria-hidden="true" />
+          </Show>
         </div>
       </Show>
     </Show>
@@ -930,11 +1064,15 @@ function UnifiedDiffView(props: {
 interface DiffFileChunk {
   file: string;
   diff: string;
+  lineCount: number;
   additions: number;
   deletions: number;
   isTest: boolean;
   isGenerated: boolean;
 }
+
+const HUGE_DIFF_LINE_LIMIT = 500;
+let diffPaneUidCounter = 0;
 
 function splitDiffByFile(rawDiff: string): DiffFileChunk[] {
   if (!rawDiff.trim()) return [];
@@ -950,6 +1088,7 @@ function splitDiffByFile(rawDiff: string): DiffFileChunk[] {
       out.push({
         file: f,
         diff: buf.join("\n"),
+        lineCount: buf.length,
         additions: adds,
         deletions: dels,
         isTest: isTestFile(f),
@@ -1028,6 +1167,8 @@ export interface DiffPaneProps {
 type DiffScope = "uncommitted" | "commits" | "base_vs_head";
 
 export function DiffPane(props: DiffPaneProps) {
+  const paneUid = `dp-${++diffPaneUidCounter}`;
+  const cardDomId = (file: string) => `${paneUid}-diff-card-${encodeURIComponent(file)}`;
   const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints" | "radar">("diff");
   const [radar, setRadar] = createSignal<ConflictRadarResponse | null>(null);
   const [radarLoading, setRadarLoading] = createSignal(false);
@@ -1049,7 +1190,9 @@ export function DiffPane(props: DiffPaneProps) {
   const [showFailedLogs, setShowFailedLogs] = createSignal(false);
   const [rerunningCi, setRerunningCi] = createSignal(false);
   const [ciMsg, setCiMsg] = createSignal("");
-  const [loading, setLoading] = createSignal(false);
+  const [gitLoading, setGitLoading] = createSignal(false);
+  const [jjLoading, setJjLoading] = createSignal(false);
+  const [prsLoading, setPrsLoading] = createSignal(false);
   const [fileActBusy, setFileActBusy] = createSignal(false);
   const [confirmDiscardFile, setConfirmDiscardFile] = createSignal("");
   const [fileActMsg, setFileActMsg] = createSignal("");
@@ -1082,6 +1225,8 @@ export function DiffPane(props: DiffPaneProps) {
   const [hideTests, setHideTests] = createSignal(false);
   const [showFileTree, setShowFileTree] = createSignal(true);
   const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(new Set());
+  const [expandedFiles, setExpandedFiles] = createSignal<Set<string>>(new Set());
+  const [expandedPrFiles, setExpandedPrFiles] = createSignal<Set<string>>(new Set());
   const [fileCommentOpen, setFileCommentOpen] = createSignal<string | null>(null);
   const [fileCommentNote, setFileCommentNote] = createSignal("");
   const [copiedPath, setCopiedPath] = createSignal("");
@@ -1094,27 +1239,49 @@ export function DiffPane(props: DiffPaneProps) {
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipFeedback, setShipFeedback] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
-  const [diffMode, setDiffMode] = createSignal<"unified" | "split">(
-    localStorage.getItem("duet.diff.mode") === "split" ? "split" : "unified",
-  );
+  const [diffMode, setDiffMode] = createSignal<"unified" | "split">((() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("duet.diff.mode") === "split"
+        ? "split"
+        : "unified";
+    } catch {
+      return "unified";
+    }
+  })());
   const [reviewQueue, setReviewQueue] = createSignal<QueuedReviewComment[]>([]);
   const [reviewedFiles, setReviewedFiles] = createSignal<Record<string, boolean>>({});
   const [auditBusy, setAuditBusy] = createSignal(false);
   const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
   const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
 
+  let syncStatusSeq = 0;
+  let commitsListSeq = 0;
+  let scopedDiffSeq = 0;
+  let shipLoadSeq = 0;
+  let gitLoadSeq = 0;
+  let branchesLoadSeq = 0;
+  let jjLoadSeq = 0;
+  let radarLoadSeq = 0;
+
   const loadSyncStatus = async () => {
+    const seq = ++syncStatusSeq;
+    const dir = props.dir;
     try {
-      const st = await api.gitSyncStatus(props.dir);
+      const st = await api.gitSyncStatus(dir);
+      if (seq !== syncStatusSeq || props.dir !== dir) return;
       setSyncStatus(st);
     } catch {
+      if (seq !== syncStatusSeq || props.dir !== dir) return;
       setSyncStatus(null);
     }
   };
 
   const loadCommitsList = async () => {
+    const seq = ++commitsListSeq;
+    const dir = props.dir;
     try {
-      const res = await api.gitCommits(props.dir);
+      const res = await api.gitCommits(dir);
+      if (seq !== commitsListSeq || props.dir !== dir) return [] as GitCommitItem[];
       const list = res.commits || [];
       setCommitsList(list);
       if (list.length > 0 && !selectedCommitSha()) {
@@ -1122,12 +1289,15 @@ export function DiffPane(props: DiffPaneProps) {
       }
       return list;
     } catch {
+      if (seq !== commitsListSeq || props.dir !== dir) return [] as GitCommitItem[];
       setCommitsList([]);
       return [] as GitCommitItem[];
     }
   };
 
   const loadScopedDiff = async (scope = diffScope(), sha = selectedCommitSha(), ws = ignoreWs()) => {
+    const seq = ++scopedDiffSeq;
+    const dir = props.dir;
     if (scope === "uncommitted" && !ws) {
       setScopedDiff("");
       return;
@@ -1138,56 +1308,70 @@ export function DiffPane(props: DiffPaneProps) {
         let targetSha = sha;
         if (!targetSha) {
           const list = await loadCommitsList();
+          if (seq !== scopedDiffSeq || props.dir !== dir) return;
           targetSha = list[0]?.sha || "";
         }
         if (!targetSha) {
           setScopedDiff("");
           return;
         }
-        const res = await api.gitCommitDiff({ dir: props.dir, sha: targetSha, ignoreWs: ws });
+        const res = await api.gitCommitDiff({ dir, sha: targetSha, ignoreWs: ws });
+        if (seq !== scopedDiffSeq || props.dir !== dir) return;
         setScopedDiff(res.ok ? res.diff : "");
       } else if (scope === "base_vs_head") {
         const base = syncStatus()?.default_branch || "main";
-        const res = await api.gitCommitDiff({ dir: props.dir, base, ignoreWs: ws });
+        const res = await api.gitCommitDiff({ dir, base, ignoreWs: ws });
+        if (seq !== scopedDiffSeq || props.dir !== dir) return;
         setScopedDiff(res.ok ? res.diff : "");
       } else {
-        const res = await api.gitCommitDiff({ dir: props.dir, ignoreWs: ws });
+        const res = await api.gitCommitDiff({ dir, ignoreWs: ws });
+        if (seq !== scopedDiffSeq || props.dir !== dir) return;
         setScopedDiff(res.ok ? res.diff : "");
       }
     } catch {
+      if (seq !== scopedDiffSeq || props.dir !== dir) return;
       setScopedDiff("");
     } finally {
-      setScopedDiffLoading(false);
+      if (seq === scopedDiffSeq) setScopedDiffLoading(false);
     }
   };
 
   const loadShip = async () => {
+    const seq = ++shipLoadSeq;
+    const dir = props.dir;
     try {
-      setShipStatus(await api.vcsShipStatus(props.dir));
+      const res = await api.vcsShipStatus(dir);
+      if (seq !== shipLoadSeq || props.dir !== dir) return;
+      setShipStatus(res);
     } catch {
+      if (seq !== shipLoadSeq || props.dir !== dir) return;
       setShipStatus(null);
     }
   };
 
-  let gitLoadSeq = 0;
-  let jjLoadSeq = 0;
-  let radarLoadSeq = 0;
-
-  const loadGit = async () => {
+  const loadGit = async (opts?: { preserveSelection?: boolean }) => {
     const seq = ++gitLoadSeq;
     const dir = props.dir;
-    setLoading(true);
+    setGitLoading(true);
     try {
       const ov = await api.gitOverview(dir);
       if (seq !== gitLoadSeq || props.dir !== dir) return;
       setGit(ov);
-      setSelectedFile("");
-      setFileDiff("");
+      if (opts?.preserveSelection) {
+        const curSel = selectedFile();
+        if (curSel && !(ov.changed || []).some((c) => c.path === curSel)) {
+          setSelectedFile("");
+          setFileDiff("");
+        }
+      } else {
+        setSelectedFile("");
+        setFileDiff("");
+      }
     } catch {
       if (seq !== gitLoadSeq || props.dir !== dir) return;
       setGit(null);
     } finally {
-      if (seq === gitLoadSeq) setLoading(false);
+      if (seq === gitLoadSeq) setGitLoading(false);
     }
     void loadSyncStatus();
     if (diffScope() !== "uncommitted" || ignoreWs()) {
@@ -1196,14 +1380,18 @@ export function DiffPane(props: DiffPaneProps) {
   };
 
   const loadBranches = async () => {
+    const seq = ++branchesLoadSeq;
+    const dir = props.dir;
     try {
       const [br, sync] = await Promise.all([
-        api.gitBranches(props.dir).catch(() => null),
-        api.gitSyncStatus(props.dir).catch(() => null),
+        api.gitBranches(dir).catch(() => null),
+        api.gitSyncStatus(dir).catch(() => null),
       ]);
+      if (seq !== branchesLoadSeq || props.dir !== dir) return;
       setBranchesData(br);
       if (sync) setSyncStatus(sync);
     } catch {
+      if (seq !== branchesLoadSeq || props.dir !== dir) return;
       setBranchesData(null);
     }
   };
@@ -1309,19 +1497,22 @@ export function DiffPane(props: DiffPaneProps) {
 
   const runHunkAction = async (patch: string, action: "stage" | "discard") => {
     if (fileActBusy()) return;
+    const dir = props.dir;
+    const sfBefore = selectedFile();
     setFileActBusy(true);
     setFileActMsg("");
     try {
-      const res = await api.gitHunkAction(props.dir, patch, action);
+      const res = await api.gitHunkAction(dir, patch, action);
       if (!res.ok) {
         setFileActMsg(res.error || `Hunk ${action} failed`);
       } else {
         setFileActMsg(action === "stage" ? "Hunk staged" : "Hunk discarded");
-        await loadGit();
-        const sf = selectedFile();
-        if (sf) {
-          const fresh = await api.gitFileDiff(sf, props.dir).catch(() => ({ diff: "" }));
-          setFileDiff(fresh.diff);
+        await loadGit({ preserveSelection: true });
+        if (sfBefore && selectedFile() === sfBefore && props.dir === dir) {
+          const fresh = await api.gitFileDiff(sfBefore, dir).catch(() => ({ diff: "" }));
+          if (props.dir === dir && selectedFile() === sfBefore) {
+            setFileDiff(fresh.diff);
+          }
         }
       }
     } catch (e) {
@@ -1480,21 +1671,47 @@ export function DiffPane(props: DiffPaneProps) {
     void api.editorsOpen(joinWorkspacePath(props.dir, file), "auto", 0, 0).catch(() => {});
   };
 
-  const toggleCollapseFile = (file: string) => {
-    setCollapsedFiles((prev) => {
-      const next = new Set(prev);
-      if (next.has(file)) next.delete(file);
-      else next.add(file);
-      return next;
-    });
+  const isAutoCollapsedChunk = (c: DiffFileChunk) =>
+    c.isGenerated || c.lineCount > HUGE_DIFF_LINE_LIMIT;
+
+  const isChunkCollapsed = (c: DiffFileChunk) =>
+    collapsedFiles().has(c.file) || (isAutoCollapsedChunk(c) && !expandedFiles().has(c.file));
+
+  const toggleCollapseFile = (c: DiffFileChunk) => {
+    const currentlyCollapsed = isChunkCollapsed(c);
+    if (currentlyCollapsed) {
+      setCollapsedFiles((prev) => {
+        const next = new Set(prev);
+        next.delete(c.file);
+        return next;
+      });
+      setExpandedFiles((prev) => {
+        const next = new Set(prev);
+        next.add(c.file);
+        return next;
+      });
+    } else {
+      setCollapsedFiles((prev) => {
+        const next = new Set(prev);
+        next.add(c.file);
+        return next;
+      });
+      setExpandedFiles((prev) => {
+        const next = new Set(prev);
+        next.delete(c.file);
+        return next;
+      });
+    }
   };
 
   const collapseAllFiles = () => {
     setCollapsedFiles(new Set(visibleDiffChunks().map((c) => c.file)));
+    setExpandedFiles(new Set<string>());
   };
 
   const expandAllFiles = () => {
     setCollapsedFiles(new Set<string>());
+    setExpandedFiles(new Set(visibleDiffChunks().map((c) => c.file)));
   };
 
   const runAiAudit = async () => {
@@ -1598,7 +1815,7 @@ export function DiffPane(props: DiffPaneProps) {
   const loadJj = async (rev = selectedRev(), autoSwitch = false) => {
     const seq = ++jjLoadSeq;
     const dir = props.dir;
-    setLoading(true);
+    setJjLoading(true);
     try {
       const st = await api.jjStatus(dir, rev);
       if (seq !== jjLoadSeq || props.dir !== dir) return;
@@ -1610,39 +1827,52 @@ export function DiffPane(props: DiffPaneProps) {
       if (seq !== jjLoadSeq || props.dir !== dir) return;
       setJj(null);
     } finally {
-      if (seq === jjLoadSeq) setLoading(false);
+      if (seq === jjLoadSeq) setJjLoading(false);
     }
   };
 
+  let prsLoadSeq = 0;
+  let openPrSeq = 0;
+  let fileDiffSeq = 0;
+
   const loadPrs = async () => {
-    setLoading(true);
+    const seq = ++prsLoadSeq;
+    const dir = props.dir;
+    setPrsLoading(true);
     try {
-      const res = await api.prsList(props.dir);
+      const res = await api.prsList(dir);
+      if (seq !== prsLoadSeq || props.dir !== dir) return;
       setPrs(res);
     } catch {
+      if (seq !== prsLoadSeq || props.dir !== dir) return;
       setPrs({ available: false, error: "Failed to query pull requests", prs: [] });
     } finally {
-      setLoading(false);
+      if (seq === prsLoadSeq) setPrsLoading(false);
     }
   };
 
   const openPr = async (num: string) => {
-    setLoading(true);
+    const seq = ++openPrSeq;
+    const dir = props.dir;
+    setPrsLoading(true);
     setCiMsg("");
     setShowFailedLogs(false);
+    setExpandedPrFiles(new Set<string>());
     try {
       const [detail, viewedRes, checksRes] = await Promise.all([
-        api.prDetail(num, props.dir),
-        api.prViewedGet(num, props.dir).catch(() => ({ pr_number: num, files: [] as string[] })),
-        api.prChecks(num, props.dir).catch(() => null),
+        api.prDetail(num, dir),
+        api.prViewedGet(num, dir).catch(() => ({ pr_number: num, files: [] as string[] })),
+        api.prChecks(num, dir).catch(() => null),
       ]);
+      if (seq !== openPrSeq || props.dir !== dir) return;
       setSelectedPr(detail);
       setPrViewed(new Set(viewedRes.files));
       setPrChecks(checksRes);
     } catch {
+      if (seq !== openPrSeq || props.dir !== dir) return;
       setSelectedPr(null);
     } finally {
-      setLoading(false);
+      if (seq === openPrSeq) setPrsLoading(false);
     }
   };
 
@@ -1677,17 +1907,21 @@ export function DiffPane(props: DiffPaneProps) {
   };
 
   const selectChangedFile = async (path: string) => {
+    const seq = ++fileDiffSeq;
     if (selectedFile() === path) {
       setSelectedFile("");
       setFileDiff("");
       return;
     }
+    const dir = props.dir;
     setSelectedFile(path);
     setDiffScope("uncommitted");
     try {
-      const res = await api.gitFileDiff(path, props.dir);
+      const res = await api.gitFileDiff(path, dir);
+      if (seq !== fileDiffSeq || props.dir !== dir || selectedFile() !== path) return;
       setFileDiff(res.diff);
     } catch {
+      if (seq !== fileDiffSeq || props.dir !== dir) return;
       setFileDiff("");
     }
   };
@@ -1770,9 +2004,34 @@ export function DiffPane(props: DiffPaneProps) {
   createEffect(
     () => props.dir,
     () => {
+      // Invalidate any in-flight requests from the previous directory and clear stale state
+      prsLoadSeq++;
+      openPrSeq++;
+      fileDiffSeq++;
+      syncStatusSeq++;
+      commitsListSeq++;
+      scopedDiffSeq++;
+      shipLoadSeq++;
+      branchesLoadSeq++;
       setSelectedRev("@");
       setJjFeedback(null);
       setSyncFeedback(null);
+      setSyncStatus(null);
+      setPrs(null);
+      setSelectedPr(null);
+      setPrChecks(null);
+      setPrViewed(new Set<string>());
+      setBranchesData(null);
+      setBranchMsg("");
+      setShipStatus(null);
+      setShipFeedback(null);
+      setCommitsList([]);
+      setAuditRes(null);
+      setSelectedFile("");
+      setFileDiff("");
+      setCollapsedFiles(new Set<string>());
+      setExpandedFiles(new Set<string>());
+      setExpandedPrFiles(new Set<string>());
       setDiffScope("uncommitted");
       setSelectedCommitSha("");
       setScopedDiff("");
@@ -1807,6 +2066,7 @@ export function DiffPane(props: DiffPaneProps) {
     setSelectedFile("");
     setFileDiff("");
     setCollapsedFiles(new Set<string>());
+    setExpandedFiles(new Set<string>());
     if (next === "commits") {
       void loadCommitsList().then((list) => {
         const sha = selectedCommitSha() || list[0]?.sha || "";
@@ -2226,12 +2486,12 @@ export function DiffPane(props: DiffPaneProps) {
               <Show when={shipStatus()?.has_changes}>
                 <span class="conn-badge warn">{shipStatus()!.changed_count} changed</span>
               </Show>
-              <Show when={shipStatus()?.pr_number}>
+              <Show when={shipStatus()?.pr_number && safeHttpUrl(shipStatus()!.pr_url)}>
                 <a
                   class="conn-badge ok ship-pr-link"
-                  href={shipStatus()!.pr_url}
+                  href={safeHttpUrl(shipStatus()!.pr_url)!}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                 >
                   PR #{shipStatus()!.pr_number} ↗
                 </a>
@@ -2367,8 +2627,8 @@ export function DiffPane(props: DiffPaneProps) {
             {(f) => (
               <div class={`ship-feedback ${f().ok ? "ok" : "err"}`}>
                 <span>{f().text}</span>
-                <Show when={f().url}>
-                  <a href={f().url} target="_blank" rel="noreferrer">
+                <Show when={safeHttpUrl(f().url)}>
+                  <a href={safeHttpUrl(f().url)!} target="_blank" rel="noopener noreferrer">
                     {f().url} ↗
                   </a>
                 </Show>
@@ -2384,7 +2644,7 @@ export function DiffPane(props: DiffPaneProps) {
           when={jj()?.is_jj}
           fallback={
             <div class="files-empty">
-              {loading() ? "Loading jj status…" : "Not a Jujutsu (.jj) repository."}
+              {jjLoading() ? "Loading jj status…" : "Not a Jujutsu (.jj) repository."}
             </div>
           }
         >
@@ -2626,7 +2886,7 @@ export function DiffPane(props: DiffPaneProps) {
           when={git()?.is_repo}
           fallback={
             <div class="files-empty">
-              {loading() ? "Loading git status…" : "Not a Git repository."}
+              {gitLoading() ? "Loading git status…" : "Not a Git repository."}
             </div>
           }
         >
@@ -3047,7 +3307,7 @@ export function DiffPane(props: DiffPaneProps) {
                             {(f) => {
                               const base = () => f.file.split("/").pop() || f.file;
                               const isRev = () => Boolean(reviewedFiles()[f.file]);
-                              const isCollapsed = () => collapsedFiles().has(f.file);
+                              const isCollapsed = () => isChunkCollapsed(f);
                               return (
                                 <button
                                   type="button"
@@ -3055,8 +3315,8 @@ export function DiffPane(props: DiffPaneProps) {
                                   style={`width:100%;justify-content:space-between;text-align:left;padding:3px 6px;margin-top:2px;font-family:var(--mono);font-size:11px;opacity:${isRev() ? 0.6 : 1};`}
                                   title={f.file}
                                   onClick={() => {
-                                    if (isCollapsed()) toggleCollapseFile(f.file);
-                                    const el = document.getElementById(`diff-card-${encodeURIComponent(f.file)}`);
+                                    if (isCollapsed()) toggleCollapseFile(f);
+                                    const el = document.getElementById(cardDomId(f.file));
                                     el?.scrollIntoView({ behavior: "smooth", block: "start" });
                                   }}
                                 >
@@ -3101,13 +3361,13 @@ export function DiffPane(props: DiffPaneProps) {
                   >
                     <For each={visibleDiffChunks()} keyed={(c) => c.file}>
                       {(chunk) => {
-                        const isCollapsed = () => collapsedFiles().has(chunk().file);
+                        const isCollapsed = () => isChunkCollapsed(chunk());
                         const isRev = () => Boolean(reviewedFiles()[chunk().file]);
                         return (
                           <div
-                            id={`diff-card-${encodeURIComponent(chunk().file)}`}
+                            id={cardDomId(chunk().file)}
                             class="pr-file-card"
-                            style="margin:6px 8px;border:1px solid var(--border);border-radius:8px;overflow:hidden;flex-shrink:0;"
+                            style="margin:6px 8px;border:1px solid var(--border);border-radius:8px;overflow:hidden;flex-shrink:0;content-visibility:auto;contain-intrinsic-size:auto 240px;"
                           >
                             <div
                               class="pr-file-head"
@@ -3118,14 +3378,14 @@ export function DiffPane(props: DiffPaneProps) {
                                 class="icon-btn"
                                 style="width:20px;height:20px;font-size:10px;"
                                 title={isCollapsed() ? "Expand file" : "Collapse file"}
-                                onClick={() => toggleCollapseFile(chunk().file)}
+                                onClick={() => toggleCollapseFile(chunk())}
                               >
                                 {isCollapsed() ? "▸" : "▾"}
                               </button>
                               <span
                                 class="pr-file-name"
                                 style="font-family:var(--mono);font-size:11.5px;font-weight:500;cursor:pointer;"
-                                onClick={() => toggleCollapseFile(chunk().file)}
+                                onClick={() => toggleCollapseFile(chunk())}
                               >
                                 {chunk().file}
                               </span>
@@ -3230,7 +3490,27 @@ export function DiffPane(props: DiffPaneProps) {
                               </form>
                             </Show>
 
-                            <Show when={!isCollapsed()}>
+                            <Show
+                              when={!isCollapsed()}
+                              fallback={
+                                <Show when={isAutoCollapsedChunk(chunk()) && !collapsedFiles().has(chunk().file)}>
+                                  <div style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--text-muted);background:var(--surface-2);">
+                                    <span>
+                                      {chunk().isGenerated
+                                        ? `Generated file hidden by default (${chunk().lineCount} lines)`
+                                        : `Large diff hidden by default (${chunk().lineCount} lines)`}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      class="mini-btn"
+                                      onClick={() => toggleCollapseFile(chunk())}
+                                    >
+                                      Expand diff ({chunk().lineCount} lines)
+                                    </button>
+                                  </div>
+                                </Show>
+                              }
+                            >
                               <UnifiedDiffView
                                 diff={chunk().diff}
                                 fileHint={chunk().file}
@@ -3302,12 +3582,12 @@ export function DiffPane(props: DiffPaneProps) {
                           {pr().head_ref} → {pr().base_ref}
                         </span>
                         <span class="tp-tag">@{pr().author}</span>
-                        <Show when={pr().url}>
+                        <Show when={safeHttpUrl(pr().url)}>
                           <a
                             class="pr-ext-link"
-                            href={pr().url}
+                            href={safeHttpUrl(pr().url)!}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                           >
                             GitHub ↗
                           </a>
@@ -3342,19 +3622,37 @@ export function DiffPane(props: DiffPaneProps) {
                                   : chk().bucket === "fail"
                                     ? "err"
                                     : "warn";
+                              const safeLink = () => safeHttpUrl(chk().link);
                               return (
-                                <a
-                                  class={`pr-check-pill ${cls()}`}
-                                  href={chk().link || undefined}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  title={`${chk().name}: ${chk().state}`}
+                                <Show
+                                  when={safeLink()}
+                                  fallback={
+                                    <span
+                                      class={`pr-check-pill ${cls()}`}
+                                      title={`${chk().name}: ${chk().state}`}
+                                    >
+                                      <span>
+                                        {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
+                                      </span>
+                                      <span>{chk().name}</span>
+                                    </span>
+                                  }
                                 >
-                                  <span>
-                                    {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
-                                  </span>
-                                  <span>{chk().name}</span>
-                                </a>
+                                  {(url) => (
+                                    <a
+                                      class={`pr-check-pill ${cls()}`}
+                                      href={url()}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      title={`${chk().name}: ${chk().state}`}
+                                    >
+                                      <span>
+                                        {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
+                                      </span>
+                                      <span>{chk().name}</span>
+                                    </a>
+                                  )}
+                                </Show>
                               );
                             }}
                           </For>
@@ -3420,8 +3718,13 @@ export function DiffPane(props: DiffPaneProps) {
                             <For each={chunks()} keyed={(c) => c.file}>
                               {(chunk) => {
                                 const isViewed = () => prViewed().has(chunk().file);
+                                const isAutoCollapsed = () =>
+                                  isAutoCollapsedChunk(chunk()) && !expandedPrFiles().has(chunk().file);
                                 return (
-                                  <div class={`pr-file-card ${isViewed() ? "viewed" : ""}`}>
+                                  <div
+                                    class={`pr-file-card ${isViewed() ? "viewed" : ""}`}
+                                    style="content-visibility:auto;contain-intrinsic-size:auto 240px;"
+                                  >
                                     <div class="pr-file-head">
                                       <span class="pr-file-name">{chunk().file}</span>
                                       <span style="font-family:var(--mono);font-size:10.5px;display:inline-flex;gap:4px;">
@@ -3455,14 +3758,40 @@ export function DiffPane(props: DiffPaneProps) {
                                       </label>
                                     </div>
                                     <Show when={!isViewed()}>
-                                      <UnifiedDiffView
-                                        diff={chunk().diff}
-                                        fileHint={chunk().file}
-                                        mode={diffMode()}
-                                        wrapLines={wrapLines()}
-                                        onCommentLine={handleLineComment}
-                                        onQueueComment={handleQueueComment}
-                                      />
+                                      <Show
+                                        when={!isAutoCollapsed()}
+                                        fallback={
+                                          <div style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--text-muted);background:var(--surface-2);">
+                                            <span>
+                                              {chunk().isGenerated
+                                                ? `Generated file hidden by default (${chunk().lineCount} lines)`
+                                                : `Large diff hidden by default (${chunk().lineCount} lines)`}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              class="mini-btn"
+                                              onClick={() =>
+                                                setExpandedPrFiles((prev) => {
+                                                  const next = new Set(prev);
+                                                  next.add(chunk().file);
+                                                  return next;
+                                                })
+                                              }
+                                            >
+                                              Expand diff ({chunk().lineCount} lines)
+                                            </button>
+                                          </div>
+                                        }
+                                      >
+                                        <UnifiedDiffView
+                                          diff={chunk().diff}
+                                          fileHint={chunk().file}
+                                          mode={diffMode()}
+                                          wrapLines={wrapLines()}
+                                          onCommentLine={handleLineComment}
+                                          onQueueComment={handleQueueComment}
+                                        />
+                                      </Show>
                                     </Show>
                                   </div>
                                 );
@@ -3478,7 +3807,7 @@ export function DiffPane(props: DiffPaneProps) {
             }
           >
             <Show
-              when={prs()}
+              when={!prsLoading() && prs()}
               fallback={
                 <div class="files-empty">
                   <span class="mini-spinner" />

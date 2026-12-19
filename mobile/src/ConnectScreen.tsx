@@ -1,9 +1,10 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -12,14 +13,16 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { claimPairingOnUrls, normalizeBaseUrl, parseQrOrDeepLink, pickReachableUrl } from "./hosts";
+import { claimPairingOnUrls, parseQrOrDeepLink, pickReachableUrl, sanitizeUrls } from "./hosts";
 import { MOBILE_THEME_LIST, useTheme } from "./theme";
-import type { PairedHost } from "./types";
+import type { PairedHost, QrPairPayload } from "./types";
 
 interface ConnectScreenProps {
   hosts: PairedHost[];
   activeHostId: string | null;
   connected: boolean;
+  pendingDeepLink?: QrPairPayload | null;
+  onClearPendingDeepLink?: () => void;
   onSelectHost: (host: PairedHost) => void;
   onHostAdded: (host: PairedHost) => void;
   onRemoveHost: (hostId: string) => void;
@@ -31,6 +34,8 @@ export function ConnectScreen({
   hosts,
   activeHostId,
   connected,
+  pendingDeepLink,
+  onClearPendingDeepLink,
   onSelectHost,
   onHostAdded,
   onRemoveHost,
@@ -41,6 +46,7 @@ export function ConnectScreen({
   const [permission, requestPermission] = useCameraPermissions();
   const [scanning, setScanning] = useState(false);
   const [scannedLock, setScannedLock] = useState(false);
+  const [pendingPair, setPendingPair] = useState<QrPairPayload | null>(pendingDeepLink ?? null);
   const [manualOpen, setManualOpen] = useState(hosts.length === 0);
   const [manualUrl, setManualUrl] = useState("");
   const [manualCode, setManualCode] = useState("");
@@ -49,6 +55,14 @@ export function ConnectScreen({
   const [probingId, setProbingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
+
+  useEffect(() => {
+    if (pendingDeepLink) {
+      setScanning(false);
+      setScannedLock(true);
+      setPendingPair(pendingDeepLink);
+    }
+  }, [pendingDeepLink]);
 
   const openScanner = async () => {
     setErrorMsg("");
@@ -64,12 +78,15 @@ export function ConnectScreen({
     setScanning(true);
   };
 
-  const handleBarcodeScanned = async ({ data }: { data: string }) => {
-    if (scannedLock || pairing) return;
-    const parsed = parseQrOrDeepLink(data);
-    if (!parsed) return;
-    setScannedLock(true);
-    setScanning(false);
+  const dismissPendingPair = () => {
+    setPendingPair(null);
+    setScannedLock(false);
+    onClearPendingDeepLink?.();
+  };
+
+  const executeQrPair = async (parsed: QrPairPayload) => {
+    setPendingPair(null);
+    onClearPendingDeepLink?.();
     setPairing(true);
     setErrorMsg("");
     setInfoMsg(`Connecting to ${parsed.name || "desktop"}…`);
@@ -85,14 +102,25 @@ export function ConnectScreen({
       setInfoMsg("");
     } finally {
       setPairing(false);
+      setScannedLock(false);
     }
   };
 
+  const handleBarcodeScanned = ({ data }: { data: string }) => {
+    if (scannedLock || pairing || pendingPair) return;
+    const parsed = parseQrOrDeepLink(data);
+    if (!parsed) return;
+    setScannedLock(true);
+    setScanning(false);
+    setPendingPair(parsed);
+  };
+
   const handleManualPair = async () => {
-    const cleanUrl = normalizeBaseUrl(manualUrl);
+    const validUrls = sanitizeUrls([manualUrl]);
+    const cleanUrl = validUrls[0] || "";
     const code = manualCode.trim().toUpperCase();
     if (!cleanUrl || !code) {
-      setErrorMsg("Enter desktop URL and 6-character pairing code.");
+      setErrorMsg("Enter a valid http:// or https:// desktop URL and 6-character pairing code.");
       return;
     }
     setPairing(true);
@@ -117,7 +145,10 @@ export function ConnectScreen({
     setProbingId(host.id);
     setErrorMsg("");
     try {
-      const best = await pickReachableUrl(host.urls);
+      const best = await pickReachableUrl(host.urls, {
+        currentUrl: host.activeUrl,
+        expectedHostId: host.hostId,
+      });
       if (!best) {
         setErrorMsg(`Could not reach ${host.name} on Tailscale or Wi-Fi.`);
       } else {
@@ -151,7 +182,7 @@ export function ConnectScreen({
   return (
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <View style={[styles.topHead, { borderBottomColor: theme.border }]}>
         <Text style={[styles.topTitle, { color: theme.text }]}>Machines &amp; Theme</Text>
@@ -321,6 +352,64 @@ export function ConnectScreen({
           </View>
         </View>
       </ScrollView>
+
+      {/* Explicit Confirmation Modal for Scanned QR / Deep Link Pairing */}
+      <Modal
+        visible={Boolean(pendingPair)}
+        transparent
+        animationType="fade"
+        onRequestClose={dismissPendingPair}
+      >
+        <View style={styles.confirmBackdrop}>
+          <View style={[styles.confirmCard, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
+            <Text style={[styles.confirmTitle, { color: theme.text }]}>
+              Pair with {pendingPair?.name || "duet host"}?
+            </Text>
+            <Text style={[styles.confirmSub, { color: theme.textMuted }]}>
+              Verify the host URLs below before pairing your device.
+            </Text>
+            <View style={[styles.confirmUrlBox, { backgroundColor: theme.bgInput, borderColor: theme.border }]}>
+              {(pendingPair?.urls ?? []).map((u) => {
+                const isHttp = /^http:\/\//i.test(u);
+                return (
+                  <Text
+                    key={u}
+                    style={[styles.confirmUrlTxt, { color: isHttp ? theme.warn : theme.text }]}
+                    numberOfLines={2}
+                  >
+                    {isHttp ? "⚠ " : "🔒 "}
+                    {u}
+                  </Text>
+                );
+              })}
+            </View>
+            {(pendingPair?.urls ?? []).some((u) => /^http:\/\//i.test(u)) ? (
+              <View style={[styles.warnBox, { backgroundColor: theme.warnBg, borderColor: theme.warn }]}>
+                <Text style={[styles.warnTxt, { color: theme.warn }]}>
+                  Warning: One or more URLs use unencrypted cleartext HTTP. Only proceed on a trusted network or Tailscale.
+                </Text>
+              </View>
+            ) : null}
+            <View style={styles.confirmActions}>
+              <Pressable
+                style={[styles.confirmCancelBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                onPress={dismissPendingPair}
+              >
+                <Text style={[styles.confirmBtnTxt, { color: theme.textSoft }]}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.confirmPairBtn, { backgroundColor: theme.accent }]}
+                disabled={pairing || !pendingPair}
+                onPress={() => {
+                  if (pendingPair) void executeQrPair(pendingPair);
+                }}
+              >
+                <Text style={[styles.confirmBtnTxt, { color: theme.accentText }]}>Confirm &amp; Pair</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </KeyboardAvoidingView>
   );
 }
@@ -419,4 +508,48 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.16)",
   },
   scannerCancelTxt: { color: "#fff", fontSize: 14, fontWeight: "600" },
+  confirmBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.6)",
+    justifyContent: "center",
+    padding: 20,
+  },
+  confirmCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 10,
+  },
+  confirmTitle: { fontSize: 16, fontWeight: "700" },
+  confirmSub: { fontSize: 12.5, lineHeight: 17 },
+  confirmUrlBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 10,
+    gap: 5,
+  },
+  confirmUrlTxt: { fontSize: 11.5, fontFamily: "monospace" },
+  warnBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 9,
+  },
+  warnTxt: { fontSize: 11.5, lineHeight: 16, fontWeight: "600" },
+  confirmActions: { flexDirection: "row", gap: 8, marginTop: 4 },
+  confirmCancelBtn: {
+    flex: 1,
+    height: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmPairBtn: {
+    flex: 1.4,
+    height: 40,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmBtnTxt: { fontSize: 13.5, fontWeight: "700" },
 });

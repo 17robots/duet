@@ -1,7 +1,8 @@
 import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { duetApi } from "./api";
+import { isInsecureSecretTransport } from "./hosts";
 import { useTheme } from "./theme";
 import type { PairedHost, SecretListResponse } from "./types";
 
@@ -33,10 +34,22 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
     void load();
   }, [load]);
 
-  const handleSave = async () => {
-    const k = keyInput.trim();
-    const v = valInput.trim();
-    if (!k || !v || saving) return;
+  // Clear unsaved secret value from memory when backgrounded or unmounted
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state !== "active") {
+        setValInput("");
+      }
+    });
+    return () => {
+      sub.remove();
+      setValInput("");
+    };
+  }, []);
+
+  const insecureRemoteHttp = isInsecureSecretTransport(host.activeUrl);
+
+  const performSave = async (k: string, v: string) => {
     setSaving(true);
     setErr("");
     setStatusMsg("");
@@ -53,6 +66,28 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = () => {
+    const k = keyInput.trim();
+    const v = valInput;
+    if (!k || v.length === 0 || saving) return;
+    if (insecureRemoteHttp && !v.startsWith("op://")) {
+      Alert.alert(
+        "Unencrypted HTTP Connection",
+        `This host (${host.activeUrl}) uses cleartext HTTP over a non-private network. Sending secrets without HTTPS exposes them to interception.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Send Anyway",
+            style: "destructive",
+            onPress: () => void performSave(k, v),
+          },
+        ],
+      );
+      return;
+    }
+    void performSave(k, v);
   };
 
   const handleTest = async (key: string) => {
@@ -88,6 +123,13 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
       <Text style={[styles.secLabel, { color: theme.textMuted }]}>
         ADD OR ROTATE SECRET (WRITE-ONLY 0600 VAULT)
       </Text>
+      {insecureRemoteHttp ? (
+        <View style={[styles.card, { backgroundColor: theme.warnBg, borderColor: theme.warn, padding: 10 }]}>
+          <Text style={[styles.hintTxt, { color: theme.warn, fontWeight: "700" }]}>
+            Warning: {host.activeUrl} uses cleartext HTTP on a non-private network. Switch to HTTPS or Tailscale before sending raw secrets.
+          </Text>
+        </View>
+      ) : null}
       <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 8 }]}>
         <TextInput
           style={[styles.input, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
@@ -114,15 +156,15 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
         <Pressable
           style={[
             styles.saveBtn,
-            { backgroundColor: keyInput.trim() && valInput.trim() ? theme.accent : theme.bgElevated },
+            { backgroundColor: keyInput.trim().length > 0 && valInput.length > 0 ? theme.accent : theme.bgElevated },
           ]}
-          disabled={!keyInput.trim() || !valInput.trim() || saving}
-          onPress={() => void handleSave()}
+          disabled={keyInput.trim().length === 0 || valInput.length === 0 || saving}
+          onPress={() => handleSave()}
         >
           <Text
             style={[
               styles.saveBtnTxt,
-              { color: keyInput.trim() && valInput.trim() ? theme.accentText : theme.textMuted },
+              { color: keyInput.trim().length > 0 && valInput.length > 0 ? theme.accentText : theme.textMuted },
             ]}
           >
             {saving ? "Saving…" : "Save to Vault"}

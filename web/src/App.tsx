@@ -1,5 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
-import { api, resolveStreamUrl, setApiTarget } from "./api";
+import { api, openEventStream, setApiTarget } from "./api";
 import {
   IconAlertTriangle,
   IconBranch,
@@ -31,7 +31,7 @@ import {
   saveKeybinds,
 } from "./keybinds";
 import { MachineSwitcher } from "./MachineSwitcher";
-import { ThreadTabsSidebar, type VerticalTabsFilter } from "./ThreadTabsSidebar";
+import type { VerticalTabsFilter } from "./ThreadTabsSidebar";
 import {
   BASE_WORKSPACES,
   type ClosedPaneEntry,
@@ -79,7 +79,31 @@ import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMe
 import { VoiceInputButton } from "./VoiceInput";
 
 // Lazy-loaded heavy modals & secondary panes to cut initial JS parse/eval roughly in half
+const ThreadTabsSidebar = lazy(() => import("./ThreadTabsSidebar"), { export: "ThreadTabsSidebar" });
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSafeFloatingPreviewUrl(raw: string | null | undefined): boolean {
+  const s = (raw || "").trim();
+  if (!/^https?:\/\//i.test(s)) return false;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 const DiffPane = lazy(() => import("./DiffPane"), { export: "DiffPane" });
 const FilesPane = lazy(() => import("./FilesPane"), { export: "FilesPane" });
 const PreviewPane = lazy(() => import("./PreviewPane"), { export: "PreviewPane" });
@@ -109,6 +133,7 @@ const BroadcastModal = lazy(() => import("./BroadcastModal"), { export: "Broadca
 import type { BroadcastTarget } from "./BroadcastModal";
 import { ContextMenu } from "./ContextMenu";
 import { ReconnectBanner } from "./ReconnectBanner";
+import { safeHttpUrl } from "./urlSafety";
 import {
   importSourceLabel,
   type BudgetStatusResponse,
@@ -131,11 +156,39 @@ import {
 } from "./types";
 
 export function App() {
+  const guestUrlToken = (() => {
+    try {
+      return new URLSearchParams(window.location.search).get("guest") || "";
+    } catch {
+      return "";
+    }
+  })();
+
+  if (guestUrlToken) {
+    return (
+      <Loading fallback={<div class="parity-modal-backdrop"><span class="mini-spinner" /></div>}>
+        <GuestThreadPage token={guestUrlToken} />
+      </Loading>
+    );
+  }
+
+  return <AppMain />;
+}
+
+function AppMain() {
   const [connected, setConnected] = createSignal(false);
   const [initialBootDone, setInitialBootDone] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
   const [offlineSteerQueue, setOfflineSteerQueue] = createSignal<
-    Array<{ runId: string; note: string; prov: string; model: string; effort: string; mode: string }>
+    Array<{
+      machineId: string;
+      runId: string;
+      note: string;
+      prov: string;
+      model: string;
+      effort: string;
+      mode: string;
+    }>
   >([]);
   const [budgetStatus, setBudgetStatus] = createSignal<BudgetStatusResponse | null>(null);
   const [repoConfigByDir, setRepoConfigByDir] = createSignal<Record<string, RepoDuetConfig>>({});
@@ -184,7 +237,72 @@ export function App() {
   const [workflows, setWorkflows] = createSignal<WorkflowFileInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = createSignal("claude");
   const [runs, setRuns] = createSignal<RunRecord[]>([]);
-  const [detailsMap, setDetailsMap] = createSignal<Record<string, RunDetailResponse>>({});
+  let latestDetailsSnapshot: Record<string, RunDetailResponse> = {};
+  const [detailsMap, _setDetailsMap] = createSignal<Record<string, RunDetailResponse>>(
+    latestDetailsSnapshot,
+  );
+  const [runStatusVersion, setRunStatusVersion] = createSignal(0);
+  const detailsCache = new Map<string, RunDetailResponse>();
+  const runDetailSignals = new Map<
+    string,
+    ReturnType<typeof createSignal<RunDetailResponse | undefined>>
+  >();
+
+  const ensureRunDetailSignal = (rid: string) => {
+    let sig = runDetailSignals.get(rid);
+    if (!sig) {
+      sig = createSignal<RunDetailResponse | undefined>(detailsCache.get(rid));
+      runDetailSignals.set(rid, sig);
+    }
+    return sig;
+  };
+
+  const getRunDetail = (rid: string): RunDetailResponse | undefined => {
+    if (!rid) return undefined;
+    return ensureRunDetailSignal(rid)[0]();
+  };
+
+  const patchRunDetailFine = (rid: string, next: RunDetailResponse, bumpStatusMeta: boolean) => {
+    detailsCache.set(rid, next);
+    latestDetailsSnapshot[rid] = next;
+    const sig = runDetailSignals.get(rid);
+    if (sig) sig[1](next);
+    if (bumpStatusMeta) {
+      setRunStatusVersion((v) => v + 1);
+    }
+  };
+
+  const setDetailsMap = (
+    updater:
+      | Record<string, RunDetailResponse>
+      | ((prev: Record<string, RunDetailResponse>) => Record<string, RunDetailResponse>),
+  ) => {
+    const prev = latestDetailsSnapshot;
+    const next = typeof updater === "function" ? updater(prev) : updater;
+    if (next === prev) return;
+    const prevKeys = Object.keys(prev);
+    for (let i = 0; i < prevKeys.length; i++) {
+      const k = prevKeys[i];
+      if (!(k in next)) {
+        detailsCache.delete(k);
+        const sig = runDetailSignals.get(k);
+        if (sig) sig[1](undefined);
+      }
+    }
+    const nextKeys = Object.keys(next);
+    for (let i = 0; i < nextKeys.length; i++) {
+      const k = nextKeys[i];
+      const val = next[k];
+      if (detailsCache.get(k) !== val) {
+        detailsCache.set(k, val);
+        const sig = runDetailSignals.get(k);
+        if (sig) sig[1](val);
+      }
+    }
+    latestDetailsSnapshot = next;
+    _setDetailsMap(next);
+    setRunStatusVersion((v) => v + 1);
+  };
 
   const savedLayout = loadSavedLayout();
 
@@ -336,7 +454,7 @@ export function App() {
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
   const [railPeekOpen, setRailPeekOpen] = createSignal(false);
   const [railHidden, setRailHidden] = createSignal(
-    localStorage.getItem("duet.ui.railHidden") === "1",
+    safeStorageGet("duet.ui.railHidden") === "1",
   );
   let railPeekTimer: number | null = null;
   let railPeekSuppressUntil = 0;
@@ -372,7 +490,7 @@ export function App() {
   };
 
   const [topbarHidden, setTopbarHidden] = createSignal(
-    localStorage.getItem("duet.ui.topbarHidden") === "1",
+    safeStorageGet("duet.ui.topbarHidden") === "1",
   );
   const [topbarPeekOpen, setTopbarPeekOpen] = createSignal(false);
   let topbarPeekTimer: number | null = null;
@@ -440,13 +558,6 @@ export function App() {
   const [recentOverlayOpen, setRecentOverlayOpen] = createSignal(false);
   const [recentSelectedIdx, setRecentSelectedIdx] = createSignal(0);
   const [recentRunIds, setRecentRunIds] = createSignal<string[]>([]);
-  const guestUrlToken = (() => {
-    try {
-      return new URLSearchParams(window.location.search).get("guest") || "";
-    } catch {
-      return "";
-    }
-  })();
   const [linkedRemotes, setLinkedRemotes] = createSignal<LinkedRemoteHost[]>([]);
   const [activeRemote, setActiveRemote] = createSignal<{
     id: string;
@@ -998,7 +1109,7 @@ export function App() {
     }
   };
   const [notifyEnabled, setNotifyEnabled] = createSignal<boolean>(
-    localStorage.getItem("duet.notify") === "1",
+    safeStorageGet("duet.notify") === "1",
   );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>(loadSavedDrafts());
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
@@ -1039,10 +1150,10 @@ export function App() {
   const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
   const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
   const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
-    localStorage.getItem("duet.home.mode") === "default" ? "default" : "conductor",
+    safeStorageGet("duet.home.mode") === "default" ? "default" : "conductor",
   );
   const [autoTileWorkers, setAutoTileWorkers] = createSignal<boolean>(
-    localStorage.getItem("duet.conductor.autoTile") === "1",
+    safeStorageGet("duet.conductor.autoTile") === "1",
   );
   const toggleAutoTileWorkers = () => {
     setAutoTileWorkers((v) => {
@@ -1117,10 +1228,10 @@ export function App() {
 
   // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
   const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(
-    localStorage.getItem("duet.ui.vtabsPinned") === "1",
+    safeStorageGet("duet.ui.vtabsPinned") === "1",
   );
   const [vtabsPinned, setVtabsPinned] = createSignal(
-    localStorage.getItem("duet.ui.vtabsPinned") === "1",
+    safeStorageGet("duet.ui.vtabsPinned") === "1",
   );
   const toggleVtabsPinned = () => {
     setVtabsPinned((v) => {
@@ -1361,72 +1472,89 @@ export function App() {
     return map;
   });
 
-  const liveStatusById = createMemo<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    const det = detailsMap();
-    for (const r of runs()) {
-      out[r.id] = det[r.id]?.run.status ?? r.status;
+  const shallowRecordEquals = (a: Record<string, string>, b: Record<string, string>) => {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    for (let i = 0; i < aKeys.length; i++) {
+      const k = aKeys[i];
+      if (a[k] !== b[k]) return false;
     }
-    return out;
-  });
+    return true;
+  };
+
+  const liveStatusById = createMemo<Record<string, string>>(
+    () => {
+      void runStatusVersion();
+      const out: Record<string, string> = {};
+      for (const r of runs()) {
+        out[r.id] = detailsCache.get(r.id)?.run.status ?? r.status;
+      }
+      return out;
+    },
+    { equals: shallowRecordEquals },
+  );
 
   // Compact 1-line live activity preview per active thread (used in Mission Rail & Overview cards)
-  const liveActivityById = createMemo<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
-    const det = detailsMap();
-    const hints = liveActivityHints();
-    const stMap = liveStatusById();
-    for (const r of runs()) {
-      if (r.archived || r.thread_kind === "subagent") continue;
-      const st = stMap[r.id] ?? r.status;
-      if (st !== "running" && st !== "waiting_input" && st !== "waiting_approval" && st !== "rate_limited") {
-        continue;
-      }
-      const d = det[r.id];
-      if (st === "waiting_input") {
-        const pendingPrm = (d?.prompts ?? []).find((p) => p.status === "pending");
-        let qText = pendingPrm?.title || "Input requested";
-        if (pendingPrm?.spec_json) {
-          try {
-            const parsed = JSON.parse(pendingPrm.spec_json) as { questions?: Array<{ question?: string }> };
-            const firstQ = parsed?.questions?.[0]?.question?.trim();
-            if (firstQ) qText = firstQ;
-          } catch {}
-        }
-        out[r.id] = qText.slice(0, 76);
-        continue;
-      }
-      if (st === "waiting_approval") {
-        out[r.id] = "Waiting for command approval";
-        continue;
-      }
-      if (st === "rate_limited") {
-        out[r.id] = (d?.run.rate_limit_msg || r.rate_limit_msg || "Rate limited").slice(0, 72);
-        continue;
-      }
-      if (d && d.events.length > 0) {
-        let line = "";
-        for (let i = d.events.length - 1; i >= 0; i--) {
-          const ev = d.events[i];
-          if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
-            const txt = (ev.text || "").replace(/\s+/g, " ").trim();
-            if (!txt) continue;
-            const prefix = ev.kind === "command" ? "$ " : "";
-            line = `${prefix}${txt.slice(0, 72)}`;
-            break;
-          }
-        }
-        if (line) {
-          out[r.id] = line;
+  const liveActivityById = createMemo<Record<string, string>>(
+    () => {
+      void runStatusVersion();
+      const out: Record<string, string> = {};
+      const hints = liveActivityHints();
+      const stMap = liveStatusById();
+      for (const r of runs()) {
+        if (r.archived || r.thread_kind === "subagent") continue;
+        const st = stMap[r.id] ?? r.status;
+        if (st !== "running" && st !== "waiting_input" && st !== "waiting_approval" && st !== "rate_limited") {
           continue;
         }
+        const d = detailsCache.get(r.id);
+        if (st === "waiting_input") {
+          const pendingPrm = (d?.prompts ?? []).find((p) => p.status === "pending");
+          let qText = pendingPrm?.title || "Input requested";
+          if (pendingPrm?.spec_json) {
+            try {
+              const parsed = JSON.parse(pendingPrm.spec_json) as { questions?: Array<{ question?: string }> };
+              const firstQ = parsed?.questions?.[0]?.question?.trim();
+              if (firstQ) qText = firstQ;
+            } catch {}
+          }
+          out[r.id] = qText.slice(0, 76);
+          continue;
+        }
+        if (st === "waiting_approval") {
+          out[r.id] = "Waiting for command approval";
+          continue;
+        }
+        if (st === "rate_limited") {
+          out[r.id] = (d?.run.rate_limit_msg || r.rate_limit_msg || "Rate limited").slice(0, 72);
+          continue;
+        }
+        if (d && d.events.length > 0) {
+          let line = "";
+          for (let i = d.events.length - 1; i >= 0; i--) {
+            const ev = d.events[i];
+            if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "thought") {
+              const txt = (ev.text || "").replace(/\s+/g, " ").trim();
+              if (!txt) continue;
+              const prefix = ev.kind === "command" ? "$ " : "";
+              line = `${prefix}${txt.slice(0, 72)}`;
+              break;
+            }
+          }
+          if (line) {
+            out[r.id] = line;
+            continue;
+          }
+        }
+        if (hints[r.id]) {
+          out[r.id] = hints[r.id];
+        }
       }
-      if (hints[r.id]) {
-        out[r.id] = hints[r.id];
-      }
-    }
-    return out;
-  });
+      return out;
+    },
+    { equals: shallowRecordEquals },
+  );
 
   const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
@@ -3623,8 +3751,11 @@ export function App() {
     focusColumn(newColId, ws);
   };
 
+  const detailPrCache = new WeakMap<RunDetailResponse, PrReference[]>();
   const extractPrsFromDetail = (d: RunDetailResponse | undefined): PrReference[] => {
     if (!d) return [];
+    const cached = detailPrCache.get(d);
+    if (cached) return cached;
     const out: PrReference[] = [];
     const seen = new Set<string>();
     const push = (ref: PrReference) => {
@@ -3655,73 +3786,114 @@ export function App() {
         for (const r of extractPrReferences(st.output)) push(r);
       }
     }
+    detailPrCache.set(d, out);
     return out;
   };
 
-  const sideChatsForParent = (parentId: string): SideChatSummaryItem[] => {
+  const EMPTY_SUBAGENT_RUNS: RunRecord[] = [];
+  const EMPTY_SIDE_CHATS: SideChatSummaryItem[] = [];
+  const EMPTY_SIDE_CHAT_PRS: ThreadInfoPrItem[] = [];
+
+  const subagentsByParentMap = createMemo(() => {
+    const map = new Map<string, RunRecord[]>();
+    for (const r of runs()) {
+      if (r.thread_kind === "subagent" && r.parent_run_id) {
+        const list = map.get(r.parent_run_id);
+        if (list) list.push(r);
+        else map.set(r.parent_run_id, [r]);
+      }
+    }
+    return map;
+  });
+
+  const sideChatDraftEntries = createMemo<Array<{ id: string; parentRunId: string; title: string }>>(
+    () => {
+      const out: Array<{ id: string; parentRunId: string; title: string }> = [];
+      for (const [did, d] of Object.entries(drafts())) {
+        if (!d.sideOf?.parentRunId) continue;
+        const trimmed = d.prompt.trim();
+        if (!trimmed) continue;
+        out.push({ id: did, parentRunId: d.sideOf.parentRunId, title: trimmed.slice(0, 56) });
+      }
+      return out;
+    },
+    {
+      equals: (a, b) => {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i].id !== b[i].id || a[i].parentRunId !== b[i].parentRunId || a[i].title !== b[i].title) {
+            return false;
+          }
+        }
+        return true;
+      },
+    },
+  );
+
+  const sideChatsByParentMap = createMemo(() => {
+    const map = new Map<string, SideChatSummaryItem[]>();
     const minSet = new Set(minimizedSideIds());
-    const allRuns = runs();
-    const out: SideChatSummaryItem[] = [];
-    for (const r of allRuns) {
+    const meta = sideMeta();
+    const subMap = subagentsByParentMap();
+
+    for (const r of runs()) {
       if (r.archived) continue;
-      const isSide =
-        (r.thread_kind === "side" && r.parent_run_id === parentId) ||
-        sideMeta()[r.id]?.parentRunId === parentId;
-      if (!isSide) continue;
-      const detail = detailsMap()[r.id];
-      const liveSt = detail?.run.status ?? r.status;
-      const sidePrs = extractPrsFromDetail(detail);
-      const subIds = new Set<string>();
+      const parentId =
+        r.thread_kind === "side" && r.parent_run_id
+          ? r.parent_run_id
+          : meta[r.id]?.parentRunId || "";
+      if (!parentId) continue;
+      const subs = subMap.get(r.id) ?? EMPTY_SUBAGENT_RUNS;
       let liveSubs = 0;
-      for (const sr of allRuns) {
-        if (sr.thread_kind === "subagent" && sr.parent_run_id === r.id) {
-          subIds.add(sr.id);
-          const sst = detailsMap()[sr.id]?.run.status ?? sr.status;
-          if (sst === "running" || sst === "pending" || sst === "waiting_approval" || sst === "waiting_input") {
-            liveSubs += 1;
-          }
+      for (const sr of subs) {
+        if (
+          sr.status === "running" ||
+          sr.status === "pending" ||
+          sr.status === "waiting_approval" ||
+          sr.status === "waiting_input"
+        ) {
+          liveSubs += 1;
         }
       }
-      for (const ch of detail?.children ?? []) {
-        if (ch.run.thread_kind === "subagent" && !subIds.has(ch.run.id)) {
-          subIds.add(ch.run.id);
-          const sst = ch.run.status;
-          if (sst === "running" || sst === "pending" || sst === "waiting_approval" || sst === "waiting_input") {
-            liveSubs += 1;
-          }
-        }
-      }
-      out.push({
+      const item: SideChatSummaryItem = {
         id: r.id,
         title: (r.title || "").trim() || cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
-        status: liveSt,
+        status: r.status,
         minimized: minSet.has(r.id),
-        prCount: sidePrs.length,
-        subagentCount: subIds.size,
+        prCount: 0,
+        subagentCount: subs.length,
         liveSubagents: liveSubs,
-      });
+      };
+      const list = map.get(parentId);
+      if (list) list.push(item);
+      else map.set(parentId, [item]);
     }
-    // Only include side-chat drafts that actually have content typed in them
-    for (const [did, d] of Object.entries(drafts())) {
-      const trimmed = d.prompt.trim();
-      if (d.sideOf?.parentRunId === parentId && trimmed.length > 0) {
-        out.push({
-          id: did,
-          title: trimmed.slice(0, 56),
-          status: "draft",
-          minimized: minSet.has(did),
-        });
-      }
-    }
-    return out;
-  };
 
-  const sideChatPrsForParent = (parentId: string): ThreadInfoPrItem[] => {
+    for (const d of sideChatDraftEntries()) {
+      const item: SideChatSummaryItem = {
+        id: d.id,
+        title: d.title,
+        status: "draft",
+        minimized: minSet.has(d.id),
+      };
+      const list = map.get(d.parentRunId);
+      if (list) list.push(item);
+      else map.set(d.parentRunId, [item]);
+    }
+    return map;
+  });
+
+  const sideChatsForParent = (parentId: string): SideChatSummaryItem[] =>
+    sideChatsByParentMap().get(parentId) ?? EMPTY_SIDE_CHATS;
+
+  const sideChatPrsForList = (sideList: SideChatSummaryItem[]): ThreadInfoPrItem[] => {
+    if (sideList.length === 0) return EMPTY_SIDE_CHAT_PRS;
+    void runStatusVersion();
     const out: ThreadInfoPrItem[] = [];
     const seen = new Set<string>();
-    for (const sc of sideChatsForParent(parentId)) {
+    for (const sc of sideList) {
       if (isVirtualPaneId(sc.id)) continue;
-      const d = detailsMap()[sc.id];
+      const d = detailsCache.get(sc.id);
       for (const pr of extractPrsFromDetail(d)) {
         const k = prCacheKey(pr);
         if (seen.has(k)) continue;
@@ -3730,6 +3902,12 @@ export function App() {
       }
     }
     return out;
+  };
+
+  const sideChatPrsForParent = (parentId: string): ThreadInfoPrItem[] => {
+    const sideList = sideChatsByParentMap().get(parentId);
+    if (!sideList || sideList.length === 0) return EMPTY_SIDE_CHAT_PRS;
+    return sideChatPrsForList(sideList);
   };
 
   const toggleThreadInfoForRun = (targetRunId?: string) => {
@@ -3830,6 +4008,7 @@ export function App() {
   };
 
   const focusedThreadInfoSummary = createMemo(() => {
+    void runStatusVersion();
     const fCol = focusedCol();
     const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
     let targetRunId = fPane && !isVirtualPaneId(fPane) ? fPane : "";
@@ -3837,21 +4016,19 @@ export function App() {
       targetRunId = prPanesMap()[fPane]?.sourceRunId || "";
     }
     if (!targetRunId) return null;
-    const detail = detailsMap()[targetRunId];
+    const detail = detailsCache.get(targetRunId);
     const sideList = sideChatsForParent(targetRunId);
     const prKeys = new Set<string>();
     for (const p of extractPrsFromDetail(detail)) prKeys.add(prCacheKey(p));
-    for (const sp of sideChatPrsForParent(targetRunId)) prKeys.add(prCacheKey(sp.pr));
+    for (const sp of sideChatPrsForList(sideList)) prKeys.add(prCacheKey(sp.pr));
 
     const subIds = new Set<string>();
     let liveSubs = 0;
-    for (const r of runs()) {
-      if (r.thread_kind === "subagent" && r.parent_run_id === targetRunId) {
-        subIds.add(r.id);
-        const st = detailsMap()[r.id]?.run.status ?? r.status;
-        if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
-          liveSubs += 1;
-        }
+    for (const r of subagentsByParentMap().get(targetRunId) ?? EMPTY_SUBAGENT_RUNS) {
+      subIds.add(r.id);
+      const st = detailsCache.get(r.id)?.run.status ?? r.status;
+      if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
+        liveSubs += 1;
       }
     }
     for (const ch of detail?.children ?? []) {
@@ -4802,9 +4979,13 @@ export function App() {
     },
   );
 
-  const loadBootstrap = async () => {
+  let machineSwitchSeq = 0;
+
+  const loadBootstrap = async (expectedSeq = machineSwitchSeq) => {
+    const seq = expectedSeq;
     try {
       const data = await api.bootstrap();
+      if (seq !== machineSwitchSeq) return;
       setProviders(data.providers);
       setWorkflows(data.workflows);
       setRuns(data.runs);
@@ -4813,6 +4994,7 @@ export function App() {
       void api
         .settingsGet()
         .then((s) => {
+          if (seq !== machineSwitchSeq) return;
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
@@ -4828,15 +5010,20 @@ export function App() {
         .catch(() => {});
       // Defer secondary metadata calls slightly so focused thread paint gets full CPU/IO priority
       window.setTimeout(() => {
+        if (seq !== machineSwitchSeq) return;
         void api
           .connectionsList()
-          .then((res) =>
-            setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
-          )
+          .then((res) => {
+            if (seq !== machineSwitchSeq) return;
+            setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled));
+          })
           .catch(() => {});
         void api
           .usageSummary()
-          .then((u) => setUsageSummary(u))
+          .then((u) => {
+            if (seq !== machineSwitchSeq) return;
+            setUsageSummary(u);
+          })
           .catch(() => {});
       }, 150);
 
@@ -4862,15 +5049,19 @@ export function App() {
           .filter((id) => !isVirtualPaneId(id));
         if (focusedRunIds.length > 0) {
           await Promise.all(focusedRunIds.map((id) => ensureRunDetail(id, false)));
+          if (seq !== machineSwitchSeq) return;
         }
         if (neighborRunIds.length > 0) {
           requestAnimationFrame(() => {
+            if (seq !== machineSwitchSeq) return;
             for (const id of neighborRunIds) void ensureRunDetail(id, false);
           });
         }
       } else {
         spawnDraftColumn("quick", activeWorkspace());
       }
+
+      if (seq !== machineSwitchSeq) return;
 
       // Honor deep-link query params (?run=<id>&turn=<stepId>) copied via Copy Link buttons
       try {
@@ -4879,15 +5070,20 @@ export function App() {
         const linkRunId = (qs.get("run") || popoutRunId).trim();
         const linkTurnId = (qs.get("turn") || "").trim();
         if (linkRunId) {
-          const targetRun = runs().find((r) => r.id === linkRunId);
+          const targetRun = data.runs.find((r) => r.id === linkRunId);
           if (targetRun) {
             jumpToRun(targetRun);
             if (popoutRunId) {
               setZenFocusMode(true);
             }
             if (linkTurnId) {
+              const targetWs = targetRun.workspace || "main";
               const scrollTurn = (tries = 0) => {
-                const el = document.querySelector(`[data-turn-id="${CSS.escape(linkTurnId)}"]`);
+                const targetCol = (columnsByWs()[targetWs] ?? []).find((c) =>
+                  c.runIds.includes(targetRun.id),
+                );
+                const scopeEl = targetCol ? colElementRefs.get(targetCol.id) : undefined;
+                const el = scopeEl?.querySelector(`[data-turn-id="${CSS.escape(linkTurnId)}"]`);
                 if (el) {
                   el.scrollIntoView({ behavior: "smooth", block: "center" });
                 } else if (tries < 20) {
@@ -4931,6 +5127,7 @@ export function App() {
     setWsMenuOpen(false);
     setNewMenuOpen(false);
     if (hostId === (activeRemote()?.id ?? null)) return;
+    const seq = ++machineSwitchSeq;
     setSwitchingMachine(true);
     setConnected(false);
     try {
@@ -4951,12 +5148,34 @@ export function App() {
       detailReqSeq.clear();
       lastSseRunEventAt.clear();
       pendingDbConfirmAfterComplete.clear();
+      setLiveActivityHints({});
       clearThreadColumnCaches();
+      // Reset per-machine transient state & virtual pane maps so zero data leaks across machines
+      setQueuedByRun({});
+      setDrafts({});
+      setSideMeta({});
+      setMinimizedSideIds([]);
+      setMinimizedThreadIds([]);
+      setUnreadRunIds([]);
+      setUnreadStartIdxByRun({});
+      setRecentRunIds([]);
+      setClosedHistory([]);
+      setRepoConfigByDir({});
+      setQuoteInbox({});
+      setTerminalsMap({});
+      setFilesPanesMap({});
+      setDiffPanesMap({});
+      setPreviewPanesMap({});
+      setImagePanesMap({});
+      setPrPanesMap({});
+      setDetailsMap({});
+      for (const sig of runDetailSignals.values()) sig[1](undefined);
+      runDetailSignals.clear();
+      detailsCache.clear();
       if (!hostId) {
         setApiTarget(null);
         setActiveRemote(null);
         const restored = loadSavedLayout();
-        setDetailsMap({});
         setRuns([]);
         setWorkspaces(
           ensureHomeAtTop(restored?.workspaces?.length ? restored.workspaces : BASE_WORKSPACES),
@@ -4966,11 +5185,13 @@ export function App() {
         setFocusedColByWs(restored?.focusedColByWs ?? {});
         setWorkspaceDirs({ ...(restored?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" });
         setStreamEpoch((n) => n + 1);
-        await loadBootstrap();
+        await loadBootstrap(seq);
+        if (seq !== machineSwitchSeq) return;
         bootstrapSyncFromServer(true);
         showToast("Switched back to Local machine");
       } else {
         const sess = await api.connectRemoteSession(hostId);
+        if (seq !== machineSwitchSeq) return;
         setApiTarget({
           id: sess.id,
           name: sess.name,
@@ -4978,7 +5199,6 @@ export function App() {
           token: sess.token,
         });
         setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
-        setDetailsMap({});
         setRuns([]);
         setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
         setActiveWorkspace("main");
@@ -4986,29 +5206,41 @@ export function App() {
         setFocusedColByWs({});
         setWorkspaceDirs({ [HOME_WS]: "", main: "." });
         setStreamEpoch((n) => n + 1);
-        await loadBootstrap();
+        await loadBootstrap(seq);
+        if (seq !== machineSwitchSeq) return;
         bootstrapSyncFromServer(false);
         showToast(`Connected to ${sess.name}`);
       }
     } catch (err) {
+      if (seq !== machineSwitchSeq) return;
       setApiTarget(null);
       setActiveRemote(null);
       setStreamEpoch((n) => n + 1);
       bootstrapSyncFromServer(true);
       showError(err instanceof Error ? err.message : "Failed to switch machine");
     } finally {
-      setSwitchingMachine(false);
+      if (seq === machineSwitchSeq) setSwitchingMachine(false);
     }
   };
+
+  // Persist boot_id per active machine across SSE reconnects so server restarts during disconnect are detected
+  let seenBootId = 0;
+  let seenBootMachineId = "";
 
   // Live SSE stream bound to active machine (Local or Remote) — reconnects whenever streamEpoch bumps
   createEffect(
     () => streamEpoch(),
     () => {
-      const es = new EventSource(resolveStreamUrl("/api/stream"));
-      let seenBootId = 0;
+      const curMach = activeRemote()?.id ?? "local";
+      if (curMach !== seenBootMachineId) {
+        seenBootMachineId = curMach;
+        seenBootId = 0;
+      }
       let seenSyncVersion = -1;
       let readyCount = 0;
+      let closedReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      const subagentTimers = new Set<ReturnType<typeof setTimeout>>();
+      let onDuetEvent: (rawData: string) => void = () => {};
       const reconcileOnReconnect = (remoteSyncVer?: number) => {
         api.clearRunsEtagCache();
         void refreshRunsAndUsage(true);
@@ -5031,66 +5263,96 @@ export function App() {
           void ensureRunDetail(id, true);
         }
       };
-      es.addEventListener("ping", () => {
-        lastSseActivityAt = Date.now();
-        if (!connected()) setConnected(true);
-      });
-      es.addEventListener("ready", (msg) => {
-        lastSseActivityAt = Date.now();
-        setConnected(true);
-        readyCount += 1;
-        refreshBudgetStatus();
-        let readyBootId = 0;
-        let readySyncVer: number | undefined;
-        let readyResync = false;
-        try {
-          const raw = (msg as MessageEvent).data;
-          if (typeof raw === "string" && raw.trim().startsWith("{")) {
-            const parsed = JSON.parse(raw) as {
-              boot_id?: number;
-              sync_version?: number;
-              resync?: boolean;
-            };
-            if (typeof parsed.boot_id === "number" && parsed.boot_id > 0) readyBootId = parsed.boot_id;
-            if (typeof parsed.sync_version === "number") readySyncVer = parsed.sync_version;
-            if (parsed.resync) readyResync = true;
+      const es = openEventStream("/api/stream", {
+        events: ["ping", "ready", "duet"],
+        onOpen: () => {
+          lastSseActivityAt = Date.now();
+          if (closedReconnectTimer !== null) {
+            clearTimeout(closedReconnectTimer);
+            closedReconnectTimer = null;
           }
-        } catch {}
-        if (readyBootId > 0) {
-          if (seenBootId === 0) seenBootId = readyBootId;
-          else if (readyBootId !== seenBootId) {
-            seenBootId = readyBootId;
-            setServerUpdated(true);
+        },
+        onMessage: (eventName, raw) => {
+          if (eventName === "ping") {
+            lastSseActivityAt = Date.now();
+            if (!connected()) setConnected(true);
+            return;
           }
-        } else {
-          void api
-            .health()
-            .then((h) => {
-              if (!h.boot_id) return;
-              if (seenBootId === 0) seenBootId = h.boot_id;
-              else if (h.boot_id !== seenBootId) {
-                seenBootId = h.boot_id;
+          if (eventName === "ready") {
+            lastSseActivityAt = Date.now();
+            setConnected(true);
+            readyCount += 1;
+            refreshBudgetStatus();
+            let readyBootId = 0;
+            let readySyncVer: number | undefined;
+            let readyResync = false;
+            try {
+              if (typeof raw === "string" && raw.trim().startsWith("{")) {
+                const parsed = JSON.parse(raw) as {
+                  boot_id?: number;
+                  sync_version?: number;
+                  resync?: boolean;
+                };
+                if (typeof parsed.boot_id === "number" && parsed.boot_id > 0) readyBootId = parsed.boot_id;
+                if (typeof parsed.sync_version === "number") readySyncVer = parsed.sync_version;
+                if (parsed.resync) readyResync = true;
+              }
+            } catch {}
+            if (readyBootId > 0) {
+              if (seenBootId === 0) seenBootId = readyBootId;
+              else if (readyBootId !== seenBootId) {
+                seenBootId = readyBootId;
                 setServerUpdated(true);
               }
-            })
-            .catch(() => {});
-        }
-        if (readyCount > 1 || readyResync) {
-          reconcileOnReconnect(readySyncVer);
-        } else if (readySyncVer !== undefined) {
-          seenSyncVersion = readySyncVer;
-        }
+            } else {
+              void api
+                .health()
+                .then((h) => {
+                  if (!h.boot_id) return;
+                  if (seenBootId === 0) seenBootId = h.boot_id;
+                  else if (h.boot_id !== seenBootId) {
+                    seenBootId = h.boot_id;
+                    setServerUpdated(true);
+                  }
+                })
+                .catch(() => {});
+            }
+            if (readyCount > 1 || readyResync) {
+              reconcileOnReconnect(readySyncVer);
+            } else if (readySyncVer !== undefined) {
+              seenSyncVersion = readySyncVer;
+            }
+            return;
+          }
+          if (eventName === "duet") {
+            onDuetEvent(raw);
+          }
+        },
+        onError: () => {
+          setConnected(false);
+          if (closedReconnectTimer === null) {
+            closedReconnectTimer = setTimeout(() => {
+              closedReconnectTimer = null;
+              if (!connected()) {
+                api.clearRunsEtagCache();
+                setStreamEpoch((v) => v + 1);
+              }
+            }, 3500);
+          }
+        },
       });
-      es.onerror = () => setConnected(false);
 
       const pendingRuns = new Set<string>();
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
-      // Coalesce high-frequency streaming SSE events on native vsync (requestAnimationFrame)
-      // so token streaming & UI updates run at the monitor's exact refresh rate (60/120/144/240Hz).
+      // Coalesce high-frequency streaming SSE events at ~30fps (~33ms) so 120-240Hz monitors
+      // do not burn CPU on redundant markdown re-parses while keeping token streaming butter-smooth.
+      const LIVE_EVENTS_CAP = 600;
+      const STREAM_FLUSH_MIN_MS = 33;
       const pendingStreamByRun = new Map<string, EventRecord[]>();
-      const seenChunkEventIds = new Set<number>();
+      const lastChunkEventIdByRun = new Map<string, number>();
       let streamFlushRaf: number | null = null;
       let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let lastStreamFlushAt = 0;
 
       const flushStreamBatch = () => {
         if (streamFlushRaf !== null) {
@@ -5102,6 +5364,7 @@ export function App() {
           streamFlushFallbackTimer = null;
         }
         if (pendingStreamByRun.size === 0) return;
+        lastStreamFlushAt = performance.now();
         const batch = Array.from(pendingStreamByRun.entries());
         pendingStreamByRun.clear();
         // Capture compact 1-line live activity hints for unhydrated threads too
@@ -5126,7 +5389,16 @@ export function App() {
         }
         if (hintPatch) {
           const patch = hintPatch;
-          setLiveActivityHints((prev) => ({ ...prev, ...patch }));
+          setLiveActivityHints((prev) => {
+            let changed = false;
+            for (const k of Object.keys(patch)) {
+              if (prev[k] !== patch[k]) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? { ...prev, ...patch } : prev;
+          });
         }
         const missingStepRuns = new Set<string>();
         const missingHydratedRuns = new Set<string>();
@@ -5154,7 +5426,14 @@ export function App() {
           if (fresh.length === 0 && chunkDeltas.size === 0) return null;
           // Preserve exact events[] array reference on pure token chunks so eventsByStep /
           // htmlRendersByStep / latestTasks / ActivityWindow never re-scan on streamed tokens.
-          const nextEvents = fresh.length > 0 ? events.concat(fresh) : events;
+          let nextEvents = fresh.length > 0 ? events.concat(fresh) : events;
+          if (
+            fresh.length > 0 &&
+            !fullHistoryLoaded.has(runId) &&
+            nextEvents.length > LIVE_EVENTS_CAP
+          ) {
+            nextEvents = nextEvents.slice(nextEvents.length - LIVE_EVENTS_CAP);
+          }
           let nextSteps = steps;
           if (chunkDeltas.size > 0) {
             const matched = new Set<string>();
@@ -5201,43 +5480,48 @@ export function App() {
           return { nextEvents, nextSteps };
         };
         const hydNow = hydratedRunIds();
-        setDetailsMap((prev) => {
-          let nextMap: Record<string, RunDetailResponse> | null = null;
-          for (const [runId, incoming] of batch) {
-            if (incoming.length === 0) continue;
-            const mapNow = nextMap ?? prev;
-            const cur = mapNow[runId];
-            if (cur) {
-              const merged = mergeIntoEventsAndSteps(runId, cur.events, cur.steps, incoming);
-              if (merged) {
-                if (!nextMap) nextMap = { ...prev };
-                nextMap[runId] = { ...cur, steps: merged.nextSteps, events: merged.nextEvents };
-              }
-            } else if (hydNow.has(runId)) {
-              missingHydratedRuns.add(runId);
+        let metaChanged = false;
+        for (const [runId, incoming] of batch) {
+          if (incoming.length === 0) continue;
+          const cur = detailsCache.get(runId);
+          if (cur) {
+            const merged = mergeIntoEventsAndSteps(runId, cur.events, cur.steps, incoming);
+            if (merged) {
+              const structuralChange =
+                merged.nextEvents !== cur.events || merged.nextSteps.length !== cur.steps.length;
+              if (structuralChange) metaChanged = true;
+              patchRunDetailFine(
+                runId,
+                { ...cur, steps: merged.nextSteps, events: merged.nextEvents },
+                false,
+              );
             }
-            // Also live-patch any loaded parent thread whose children[] contains this subagent
-            const currentMap = nextMap ?? prev;
-            for (const parentId of Object.keys(currentMap)) {
-              const parent = currentMap[parentId];
-              if (!parent.children || parent.children.length === 0) continue;
-              const childIdx = parent.children.findIndex((c) => c.run.id === runId);
-              if (childIdx < 0) continue;
-              const child = parent.children[childIdx];
-              const merged = mergeIntoEventsAndSteps(runId, child.events, child.steps, incoming);
-              if (!merged) continue;
-              if (!nextMap) nextMap = { ...prev };
-              const nextChildren = parent.children.slice();
-              nextChildren[childIdx] = {
-                ...child,
-                steps: merged.nextSteps,
-                events: merged.nextEvents,
-              };
-              nextMap[parentId] = { ...parent, children: nextChildren };
-            }
+          } else if (hydNow.has(runId)) {
+            missingHydratedRuns.add(runId);
           }
-          return nextMap ?? prev;
-        });
+          // Also live-patch any loaded parent thread whose children[] contains this subagent
+          for (const [parentId, parent] of detailsCache.entries()) {
+            if (!parent.children || parent.children.length === 0) continue;
+            const childIdx = parent.children.findIndex((c) => c.run.id === runId);
+            if (childIdx < 0) continue;
+            const child = parent.children[childIdx];
+            const merged = mergeIntoEventsAndSteps(runId, child.events, child.steps, incoming);
+            if (!merged) continue;
+            if (merged.nextEvents !== child.events || merged.nextSteps.length !== child.steps.length) {
+              metaChanged = true;
+            }
+            const nextChildren = parent.children.slice();
+            nextChildren[childIdx] = {
+              ...child,
+              steps: merged.nextSteps,
+              events: merged.nextEvents,
+            };
+            patchRunDetailFine(parentId, { ...parent, children: nextChildren }, false);
+          }
+        }
+        if (metaChanged) {
+          setRunStatusVersion((v) => v + 1);
+        }
         for (const rid of missingStepRuns) {
           void ensureRunDetail(rid, true);
         }
@@ -5248,9 +5532,16 @@ export function App() {
 
       const enqueueStreamEvent = (ev: EventRecord) => {
         if (ev.kind === "chunk") {
-          if (seenChunkEventIds.has(ev.id)) return;
-          seenChunkEventIds.add(ev.id);
-          if (seenChunkEventIds.size > 4096) seenChunkEventIds.clear();
+          const prevHighWater = lastChunkEventIdByRun.get(ev.run_id) ?? -1;
+          if (ev.id <= prevHighWater) return;
+          lastChunkEventIdByRun.delete(ev.run_id);
+          lastChunkEventIdByRun.set(ev.run_id, ev.id);
+          if (lastChunkEventIdByRun.size > 512) {
+            const oldestRun = lastChunkEventIdByRun.keys().next().value;
+            if (oldestRun !== undefined && oldestRun !== ev.run_id) {
+              lastChunkEventIdByRun.delete(oldestRun);
+            }
+          }
         }
         const list = pendingStreamByRun.get(ev.run_id);
         if (list) list.push(ev);
@@ -5259,7 +5550,17 @@ export function App() {
           if (typeof document !== "undefined" && document.hidden) {
             streamFlushFallbackTimer = setTimeout(flushStreamBatch, 100);
           } else {
-            streamFlushRaf = requestAnimationFrame(flushStreamBatch);
+            const elapsed = performance.now() - lastStreamFlushAt;
+            if (elapsed >= STREAM_FLUSH_MIN_MS) {
+              streamFlushRaf = requestAnimationFrame(flushStreamBatch);
+            } else {
+              streamFlushFallbackTimer = setTimeout(() => {
+                streamFlushFallbackTimer = null;
+                if (pendingStreamByRun.size > 0 && streamFlushRaf === null) {
+                  streamFlushRaf = requestAnimationFrame(flushStreamBatch);
+                }
+              }, Math.max(1, Math.ceil(STREAM_FLUSH_MIN_MS - elapsed)));
+            }
           }
         }
       };
@@ -5345,7 +5646,14 @@ export function App() {
       ): T | null => {
         const lastId = cur.events.length > 0 ? cur.events[cur.events.length - 1].id : -1;
         const alreadyHasEvent = ev.id <= lastId && cur.events.some((e) => e.id === ev.id);
-        const nextEvents = alreadyHasEvent ? cur.events : cur.events.concat(ev);
+        let nextEvents = alreadyHasEvent ? cur.events : cur.events.concat(ev);
+        if (
+          !alreadyHasEvent &&
+          !fullHistoryLoaded.has(cur.run.id) &&
+          nextEvents.length > LIVE_EVENTS_CAP
+        ) {
+          nextEvents = nextEvents.slice(nextEvents.length - LIVE_EVENTS_CAP);
+        }
 
         let nextRun = cur.run;
         let nextSteps = cur.steps;
@@ -5480,11 +5788,11 @@ export function App() {
         return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
       };
 
-      es.addEventListener("duet", (msg) => {
+      onDuetEvent = (rawData: string) => {
         lastSseActivityAt = Date.now();
         setConnected(true);
         try {
-          const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
+          const ev = JSON.parse(rawData) as EventRecord;
           if (ev.run_id) {
             lastSseRunEventAt.set(ev.run_id, Date.now());
             if (
@@ -5582,11 +5890,22 @@ export function App() {
                 spawnFilesColumn(targetWs, targetDir, req.target || "", 0);
                 showToast(`Conductor opened ${req.target || "Files"}`);
               } else if (k === "preview") {
-                spawnPreviewColumn(targetWs, req.target || "");
-                showToast("Conductor opened Preview");
+                const validatedUrl = safeHttpUrl(req.target) || "";
+                spawnPreviewColumn(targetWs, validatedUrl);
+                showToast(
+                  validatedUrl
+                    ? "Conductor opened Preview"
+                    : "Conductor opened Preview (blocked invalid URL)",
+                );
               } else if (k === "terminal") {
-                void spawnTerminalColumn(targetWs, targetDir, "", req.target || "");
-                showToast("Conductor opened Terminal");
+                // Never auto-execute arbitrary shell commands from SSE open_pane events
+                const requestedCmd = (req.target || "").trim();
+                void spawnTerminalColumn(targetWs, targetDir, "", "");
+                showToast(
+                  requestedCmd
+                    ? `Conductor opened Terminal (suggested: ${requestedCmd.slice(0, 80)})`
+                    : "Conductor opened Terminal",
+                );
               } else if (k === "thread" && req.target) {
                 const found = runsById().get(req.target);
                 if (found) {
@@ -5638,17 +5957,35 @@ export function App() {
             // invoke_subagent returns; schedule follow-up detail reconciles so cards appear immediately.
             if (ev.kind === "tool" && ev.run_id && (ev.text || "").includes("invoke_subagent")) {
               const rid = ev.run_id;
-              setTimeout(() => {
-                if (hydratedRunIds().has(rid)) void ensureRunDetail(rid, true);
-              }, 2200);
-              setTimeout(() => {
-                if (hydratedRunIds().has(rid)) void ensureRunDetail(rid, true);
-              }, 6500);
+              for (const delay of [2200, 6500]) {
+                const tid = setTimeout(() => {
+                  subagentTimers.delete(tid);
+                  if (hydratedRunIds().has(rid)) void ensureRunDetail(rid, true);
+                }, delay);
+                subagentTimers.add(tid);
+              }
             }
             return;
           }
           // Flush any pending streaming tokens before lifecycle events so order stays exact
           flushStreamBatch();
+
+          // Prune stale liveActivityHints when a run finishes or is deleted
+          if (
+            ev.run_id &&
+            (ev.kind === "run_completed" ||
+              ev.kind === "run_failed" ||
+              ev.kind === "run_cancelled" ||
+              ev.kind === "run_deleted")
+          ) {
+            const finishedId = ev.run_id;
+            setLiveActivityHints((prev) => {
+              if (!(finishedId in prev)) return prev;
+              const next = { ...prev };
+              delete next[finishedId];
+              return next;
+            });
+          }
 
           // Instant 0ms run_created upsert when backend emits full RunRecord JSON
           let createdRunInstant: RunRecord | null = null;
@@ -5905,13 +6242,31 @@ export function App() {
               if (qList && qList.length > 0) {
                 const [nextMsg, ...rest] = qList;
                 setQueuedByRun((prev) => ({ ...prev, [ev.run_id]: rest }));
-                const detail = detailsMap()[ev.run_id];
+                const detail = detailsCache.get(ev.run_id);
                 const prov = detail?.steps[0]?.provider || defaultProvider();
                 const mod = detail?.steps[0]?.model || "";
+                const eff = detail?.run.effort || "";
+                const mode = detail?.run.interaction_mode || "";
+                const reqMachineId = activeRemote()?.id ?? "local";
                 void api
-                  .steerRun(ev.run_id, nextMsg, prov, mod, detail?.run.effort || "", detail?.run.interaction_mode || "")
+                  .steerRun(ev.run_id, nextMsg, prov, mod, eff, mode)
                   .then(() => ensureRunDetail(ev.run_id))
-                  .catch((err) => showError(err.message));
+                  .catch((err) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    if (!connected() || /failed to fetch|networkerror|load failed|fetch|aborted|offline/i.test(msg)) {
+                      setOfflineSteerQueue((q) => [
+                        ...q,
+                        { machineId: reqMachineId, runId: ev.run_id, note: nextMsg, prov, model: mod, effort: eff, mode },
+                      ]);
+                      showToast("Server offline — queued message will auto-send on reconnect");
+                    } else {
+                      setQueuedByRun((prev) => ({
+                        ...prev,
+                        [ev.run_id]: [nextMsg, ...(prev[ev.run_id] ?? [])],
+                      }));
+                      showError(msg);
+                    }
+                  });
               }
             }
             if (
@@ -5971,13 +6326,16 @@ export function App() {
         } catch {
           // Ignore malformed event
         }
-      });
+      };
 
       return () => {
         if (flushTimer) clearTimeout(flushTimer);
         if (syncFlushTimer) clearTimeout(syncFlushTimer);
         if (streamFlushRaf !== null) cancelAnimationFrame(streamFlushRaf);
         if (streamFlushFallbackTimer !== null) clearTimeout(streamFlushFallbackTimer);
+        if (closedReconnectTimer !== null) clearTimeout(closedReconnectTimer);
+        for (const tid of subagentTimers) clearTimeout(tid);
+        subagentTimers.clear();
         es.close();
       };
     },
@@ -6056,8 +6414,8 @@ export function App() {
         if (active) setNowMs(Date.now());
         reconcileTick = (reconcileTick + 1) % 60;
         const now = Date.now();
-        // SSE liveness watchdog: server emits `event: ping` every 15s; if silent > 38s, revive stream
-        if (connected() && now - lastSseActivityAt > 38_000) {
+        // SSE liveness watchdog: server emits `event: ping` every 15s; if silent > 38s (or disconnected > 12s), revive stream
+        if ((connected() && now - lastSseActivityAt > 38_000) || (!connected() && now - lastSseActivityAt > 12_000)) {
           lastSseActivityAt = now;
           setConnected(false);
           api.clearRunsEtagCache();
@@ -6940,12 +7298,24 @@ export function App() {
     }));
   };
 
-  const startColumnResize = (e: MouseEvent, colId: string, ws = activeWorkspace()) => {
+  let activeColResizeCleanup: (() => void) | null = null;
+  onCleanup(() => {
+    activeColResizeCleanup?.();
+    activeColResizeCleanup = null;
+  });
+
+  const startColumnResize = (e: PointerEvent, colId: string, ws = activeWorkspace()) => {
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    activeColResizeCleanup?.();
     const colEl = colElementRefs.get(colId);
     if (!colEl) return;
+    const handleEl = e.currentTarget as HTMLElement | null;
+    const pointerId = e.pointerId;
+    try {
+      handleEl?.setPointerCapture?.(pointerId);
+    } catch {}
     const startX = e.clientX;
     const startW = colEl.getBoundingClientRect().width;
     const maxW = Math.max(480, window.innerWidth - 48);
@@ -6953,19 +7323,40 @@ export function App() {
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
 
-    const onMove = (ev: MouseEvent) => {
-      const nextW = Math.max(320, Math.min(maxW, Math.round(startW + (ev.clientX - startX))));
+    let rafId = 0;
+    let latestX = startX;
+    const applyWidth = () => {
+      rafId = 0;
+      const nextW = Math.max(320, Math.min(maxW, Math.round(startW + (latestX - startX))));
       setColumnCustomWidth(colId, nextW, ws);
     };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+
+    const onMove = (ev: PointerEvent) => {
+      latestX = ev.clientX;
+      if (!rafId) rafId = requestAnimationFrame(applyWidth);
+    };
+    const cleanup = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      try {
+        handleEl?.releasePointerCapture?.(pointerId);
+      } catch {}
       setResizingColId(null);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (activeColResizeCleanup === cleanup) activeColResizeCleanup = null;
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    activeColResizeCleanup = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const toggleColumnFullHalf = (colId: string, ws = activeWorkspace()) => {
@@ -8283,7 +8674,7 @@ export function App() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       showError(`Exported ${res.filename}`);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Export failed");
@@ -8323,50 +8714,127 @@ export function App() {
     const msg = list[index];
     if (!msg) return;
     removeQueuedMessage(runId, index);
-    const detail = detailsMap()[runId];
+    const detail = detailsCache.get(runId);
     const prov = detail?.steps[0]?.provider || defaultProvider();
     const mod = detail?.steps[0]?.model || "";
+    const eff = detail?.run.effort || "";
+    const mode = detail?.run.interaction_mode || "";
+    const reqMachineId = activeRemote()?.id ?? "local";
     try {
       if (detail?.run.status === "running" || detail?.run.status === "waiting_input") {
         await api.cancelRun(runId).catch(() => {});
       }
-      await api.steerRun(
-        runId,
-        msg,
-        prov,
-        mod,
-        detail?.run.effort || "",
-        detail?.run.interaction_mode || "",
-      );
+      await api.steerRun(runId, msg, prov, mod, eff, mode);
       await ensureRunDetail(runId, true);
     } catch (err) {
-      showError(err instanceof Error ? err.message : "Failed sending queued message");
+      const errMsg = err instanceof Error ? err.message : "Failed sending queued message";
+      if (!connected() || /failed to fetch|networkerror|load failed|fetch|aborted|offline/i.test(errMsg)) {
+        setOfflineSteerQueue((q) => [
+          ...q,
+          { machineId: reqMachineId, runId, note: msg, prov, model: mod, effort: eff, mode },
+        ]);
+        showToast("Server offline — queued message will auto-send on reconnect");
+      } else {
+        setQueuedByRun((prev) => ({
+          ...prev,
+          [runId]: [msg, ...(prev[runId] ?? [])],
+        }));
+        showError(errMsg);
+      }
+    }
+  };
+
+  const activeMachineOfflineSteerCount = createMemo(() => {
+    const curId = activeRemote()?.id ?? "local";
+    let count = 0;
+    for (const item of offlineSteerQueue()) {
+      if (item.machineId === curId) count += 1;
+    }
+    return count;
+  });
+
+  let offlineFlushInFlight = false;
+  let offlineRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let offlineRetryAttempts = 0;
+
+  const clearOfflineRetryTimer = () => {
+    if (offlineRetryTimer !== null) {
+      clearTimeout(offlineRetryTimer);
+      offlineRetryTimer = null;
+    }
+  };
+
+  onCleanup(() => {
+    clearOfflineRetryTimer();
+  });
+
+  const flushOfflineSteerQueue = async () => {
+    if (!connected() || offlineFlushInFlight) return;
+    const curMachineId = activeRemote()?.id ?? "local";
+    const pending = offlineSteerQueue();
+    const toSend = pending.filter((it) => it.machineId === curMachineId);
+    if (toSend.length === 0) {
+      offlineRetryAttempts = 0;
+      clearOfflineRetryTimer();
+      return;
+    }
+    clearOfflineRetryTimer();
+    setOfflineSteerQueue((prev) => prev.filter((it) => it.machineId !== curMachineId));
+    offlineFlushInFlight = true;
+    let sent = 0;
+    const failed: typeof toSend = [];
+    try {
+      for (const item of toSend) {
+        if ((activeRemote()?.id ?? "local") !== item.machineId) {
+          failed.push(item);
+          continue;
+        }
+        try {
+          await api.steerRun(item.runId, item.note, item.prov, item.model, item.effort, item.mode);
+          await ensureRunDetail(item.runId, true);
+          sent += 1;
+        } catch {
+          failed.push(item);
+        }
+      }
+    } finally {
+      offlineFlushInFlight = false;
+    }
+    if (failed.length > 0) {
+      setOfflineSteerQueue((prev) => [...failed, ...prev]);
+      offlineRetryAttempts += 1;
+      if (connected() && offlineRetryAttempts <= 6) {
+        const delayMs = Math.min(30_000, 1500 * 2 ** (offlineRetryAttempts - 1));
+        offlineRetryTimer = setTimeout(() => {
+          offlineRetryTimer = null;
+          void flushOfflineSteerQueue();
+        }, delayMs);
+      }
+    } else {
+      offlineRetryAttempts = 0;
+    }
+    if (sent > 0) {
+      showToast(`Reconnected — sent ${sent} queued message${sent === 1 ? "" : "s"}`);
     }
   };
 
   // Auto-flush any steer messages queued while duet.service was restarting/offline
   createEffect(
-    () => connected(),
-    (isConn) => {
-      if (!isConn) return;
-      const pending = offlineSteerQueue();
-      if (pending.length === 0) return;
-      setOfflineSteerQueue([]);
-      void (async () => {
-        let sent = 0;
-        for (const item of pending) {
-          try {
-            await api.steerRun(item.runId, item.note, item.prov, item.model, item.effort, item.mode);
-            await ensureRunDetail(item.runId, true);
-            sent += 1;
-          } catch {
-            setOfflineSteerQueue((prev) => [...prev, item]);
-          }
-        }
-        if (sent > 0) {
-          showToast(`Reconnected — sent ${sent} queued message${sent === 1 ? "" : "s"}`);
-        }
-      })();
+    () => [connected(), activeRemote()?.id ?? "local", activeMachineOfflineSteerCount()] as const,
+    ([isConn, _machineId, count]) => {
+      if (!isConn) {
+        clearOfflineRetryTimer();
+        offlineRetryAttempts = 0;
+        return;
+      }
+      if (count === 0) {
+        clearOfflineRetryTimer();
+        offlineRetryAttempts = 0;
+        return;
+      }
+      if (!offlineFlushInFlight && offlineRetryTimer === null && offlineRetryAttempts === 0) {
+        void flushOfflineSteerQueue();
+      }
     },
   );
 
@@ -9002,6 +9470,7 @@ export function App() {
                         <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                           <ComputerUsePane
                             paneId={rid()}
+                            hidden={!isVisibleWs()}
                             focused={isFocusedPane()}
                             overviewMode={false}
                             columnWidth={col().width}
@@ -9024,7 +9493,14 @@ export function App() {
                               <PreviewPane
                                 initialUrl={pinfo().url}
                                 sharedBrowser={sharedBrowser()}
-                                onFloatPreview={(url) => setFloatingPreviewUrl(url)}
+                                hidden={!isVisibleWs()}
+                                onFloatPreview={(url) => {
+                                  if (isSafeFloatingPreviewUrl(url)) {
+                                    setFloatingPreviewUrl(url);
+                                  } else {
+                                    showToast("Blocked unsafe or same-origin URL in floating preview");
+                                  }
+                                }}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen}
                                 overviewMode={false}
@@ -9057,9 +9533,9 @@ export function App() {
                                         showToast("Sent preview context to active thread");
                                         void ensureRunDetail(targetRunId, true);
                                       })
-                                      .catch(() => spawnDraftColumn(ws(), prompt));
+                                      .catch(() => spawnDraftColumn("quick", ws(), prompt));
                                   } else {
-                                    spawnDraftColumn(ws(), prompt);
+                                    spawnDraftColumn("quick", ws(), prompt);
                                   }
                                 }}
                                 onClosePane={() => {
@@ -9695,97 +10171,107 @@ export function App() {
               {(() => {
                 const shouldHydrate = () =>
                   isZen || hydratedColIds().has(col().id);
-                const runRec = () => detailsMap()[rid()]?.run ?? runsById().get(rid());
-                const renderLightweightShell = () => {
-                  const rec = runRec();
-                  const st = rec?.status || "completed";
-                  const title =
+                const hydratedDetail = createMemo(() =>
+                  shouldHydrate() ? getRunDetail(rid()) : undefined,
+                );
+                const shellRec = createMemo(() => runsById().get(rid()));
+                const shellStatus = () => liveStatusById()[rid()] ?? shellRec()?.status ?? "completed";
+                const shellTitle = () => {
+                  const rec = shellRec();
+                  return (
                     (rec?.title || "").trim() ||
                     cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread") ||
-                    "Thread";
-                  const snippet = cleanPromptText(rec?.prompt || "", "").slice(0, 260);
-                  const realWs = (rec?.workspace || "").trim() || ws();
-                  const wsLabel = realWs === HOME_WS ? "Home" : `/${realWs}`;
-                  const isLiveCol = col().id.startsWith("live-");
-                  const srcTag = importSourceLabel(rec?.external_ref, rec?.workflow_name);
-                  const loadingNow = shouldHydrate() && !detailsMap()[rid()];
-                  return (
-                    <article
-                      class={`thread-pane virtual-shell ${isFocusedPane() ? "focused" : ""}`}
-                      onMouseDown={() => {
-                        focusPane(col().id, paneIdx(), ws());
-                        if (!detailsMap()[rid()]) void ensureRunDetail(rid(), false);
-                      }}
-                    >
-                      <header class="tp-header">
-                        <div class="tp-title-group">
-                          <span
-                            class={`t-dot ${
-                              st === "running"
-                                ? "running"
-                                : st === "waiting_approval" || st === "waiting_input" || st === "rate_limited"
-                                  ? "warn"
-                                  : st === "failed" || st === "rejected"
-                                    ? "err"
-                                    : "ok"
-                            }`}
-                          />
-                          <span class="tp-title">{title}</span>
-                          <Show
-                            when={isLiveCol && realWs !== HOME_WS}
-                            fallback={<span class="tp-tag proj-tag">{wsLabel}</span>}
-                          >
-                            <button
-                              type="button"
-                              class="tp-tag proj-tag live-jump-tag"
-                              title={`Jump to this thread in /${realWs}`}
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (rec) jumpToRun(rec);
-                              }}
-                            >
-                              {wsLabel} ↗
-                            </button>
-                          </Show>
-                          <Show when={srcTag}>
-                            <span class="tp-tag">{srcTag}</span>
-                          </Show>
-                        </div>
-                      </header>
-                      <div class="virtual-shell-body">
-                        <Show when={liveActivityById()[rid()]}>
-                          {(act) => (
-                            <div
-                              class={`virtual-shell-live ${
-                                st === "waiting_input" || st === "waiting_approval" ? "warn" : ""
-                              }`}
-                            >
-                              {act()}
-                            </div>
-                          )}
-                        </Show>
-                        <Show when={snippet}>
-                          <div class="virtual-shell-prompt">{snippet}</div>
-                        </Show>
-                        <Show when={loadingNow}>
-                          <div class="virtual-shell-loading">
-                            <span class="mini-spinner" />
-                            <span>Loading thread…</span>
-                          </div>
-                        </Show>
-                      </div>
-                    </article>
+                    "Thread"
                   );
+                };
+                const shellSnippet = () => cleanPromptText(shellRec()?.prompt || "", "").slice(0, 260);
+                const shellRealWs = () => (shellRec()?.workspace || "").trim() || ws();
+                const shellWsLabel = () => (shellRealWs() === HOME_WS ? "Home" : `/${shellRealWs()}`);
+                const shellSrcTag = () => {
+                  const rec = shellRec();
+                  return importSourceLabel(rec?.external_ref, rec?.workflow_name);
                 };
                 return (
                   <Show
-                    when={shouldHydrate() && detailsMap()[rid()]}
-                    fallback={renderLightweightShell()}
+                    when={hydratedDetail()}
+                    fallback={
+                      <article
+                        class={`thread-pane virtual-shell ${isFocusedPane() ? "focused" : ""}`}
+                        onMouseDown={() => {
+                          focusPane(col().id, paneIdx(), ws());
+                          if (!detailsMap()[rid()]) void ensureRunDetail(rid(), false);
+                        }}
+                      >
+                        <header class="tp-header">
+                          <div class="tp-title-group">
+                            <span
+                              class={`t-dot ${
+                                shellStatus() === "running"
+                                  ? "running"
+                                  : shellStatus() === "waiting_approval" ||
+                                      shellStatus() === "waiting_input" ||
+                                      shellStatus() === "rate_limited"
+                                    ? "warn"
+                                    : shellStatus() === "failed" || shellStatus() === "rejected"
+                                      ? "err"
+                                      : "ok"
+                              }`}
+                            />
+                            <span class="tp-title">{shellTitle()}</span>
+                            <Show
+                              when={col().id.startsWith("live-") && shellRealWs() !== HOME_WS}
+                              fallback={<span class="tp-tag proj-tag">{shellWsLabel()}</span>}
+                            >
+                              <button
+                                type="button"
+                                class="tp-tag proj-tag live-jump-tag"
+                                title={`Jump to this thread in /${shellRealWs()}`}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const rec = shellRec();
+                                  if (rec) jumpToRun(rec);
+                                }}
+                              >
+                                {shellWsLabel()} ↗
+                              </button>
+                            </Show>
+                            <Show when={shellSrcTag()}>
+                              <span class="tp-tag">{shellSrcTag()}</span>
+                            </Show>
+                          </div>
+                        </header>
+                        <div class="virtual-shell-body">
+                          <Show when={liveActivityById()[rid()]}>
+                            {(act) => (
+                              <div
+                                class={`virtual-shell-live ${
+                                  shellStatus() === "waiting_input" || shellStatus() === "waiting_approval"
+                                    ? "warn"
+                                    : ""
+                                }`}
+                              >
+                                {act()}
+                              </div>
+                            )}
+                          </Show>
+                          <Show when={shellSnippet()}>
+                            <div class="virtual-shell-prompt">{shellSnippet()}</div>
+                          </Show>
+                          <Show when={shouldHydrate() && !hydratedDetail()}>
+                            <div class="virtual-shell-loading">
+                              <span class="mini-spinner" />
+                              <span>Loading thread…</span>
+                            </div>
+                          </Show>
+                        </div>
+                      </article>
+                    }
                   >
                     {(detail) => (
                       <ThreadPane
                     detail={detail()}
+                    sendShortcut={appearance().sendShortcut}
                     onOpenGuestShare={(runId, title) => setGuestShareTarget({ runId, title })}
                     onMarkUnread={(runId) => markRunUnread(runId)}
                     onMoveWorkspace={(runId, targetWs) => moveRunToWorkspaceAction(runId, col().id, ws(), targetWs)}
@@ -9816,11 +10302,13 @@ export function App() {
                     }
                     defaultProvider={defaultProvider()}
                     sideOf={sideMeta()[rid()] ?? null}
-                    extraSubagentRuns={runs().filter(
-                      (r) => r.thread_kind === "subagent" && r.parent_run_id === rid(),
-                    )}
-                    sideChats={sideChatsForParent(rid())}
-                    sideChatPrs={sideChatPrsForParent(rid())}
+                    extraSubagentRuns={subagentsByParentMap().get(rid()) ?? EMPTY_SUBAGENT_RUNS}
+                    sideChats={sideChatsByParentMap().get(rid()) ?? EMPTY_SIDE_CHATS}
+                    sideChatPrs={
+                      threadInfoOpenByRun()[rid()]
+                        ? sideChatPrsForParent(rid())
+                        : EMPTY_SIDE_CHAT_PRS
+                    }
                     infoDrawerOpen={Boolean(threadInfoOpenByRun()[rid()])}
                     onToggleInfoDrawer={() => toggleThreadInfoForRun(rid())}
                     onCloseInfoDrawer={() =>
@@ -10023,10 +10511,11 @@ export function App() {
                       const clean = hashPos >= 0 ? raw.slice(0, hashPos).trim() : raw;
                       const turnId = hashPos >= 0 ? raw.slice(hashPos + 1).trim() : "";
                       if (!clean) return;
-                      const scrollToTurnIfAny = () => {
+                      const scrollToTurnIfAny = (targetColId: string) => {
                         if (!turnId) return;
                         const tryScroll = (n = 0) => {
-                          const el = document.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`);
+                          const colEl = colElementRefs.get(targetColId);
+                          const el = colEl?.querySelector(`[data-turn-id="${CSS.escape(turnId)}"]`);
                           if (el) {
                             el.scrollIntoView({ behavior: "smooth", block: "center" });
                           } else if (n < 20) {
@@ -10054,7 +10543,7 @@ export function App() {
                       );
                       if (existing) {
                         focusColumn(existing.id, ws());
-                        scrollToTurnIfAny();
+                        scrollToTurnIfAny(existing.id);
                         return;
                       }
                       const newColId = makeColId();
@@ -10072,7 +10561,7 @@ export function App() {
                       });
                       setZenFocusMode(false);
                       focusColumn(newColId, ws());
-                      scrollToTurnIfAny();
+                      scrollToTurnIfAny(newColId);
                     }}
                     onCancelSubagent={(subRunId) =>
                       void api.cancelRun(subRunId).then(() => ensureRunDetail(rid()))
@@ -10177,7 +10666,7 @@ export function App() {
                         .then((res) => {
                           const srcTitle = detailsMap()[rid()]?.run.title || "Previous thread";
                           const handoffPrompt = `Continuing from "${srcTitle}" (fresh context window).\n\nSummary of prior progress:\n${res.summary || "See prior thread."}\n\nNext step: `;
-                          spawnDraftColumn(ws(), handoffPrompt);
+                          spawnDraftColumn("quick", ws(), handoffPrompt);
                           showToast("Opened fresh thread with compacted handoff summary");
                         })
                         .catch((err) => showError(err instanceof Error ? err.message : "Auto-handoff failed"));
@@ -10230,7 +10719,15 @@ export function App() {
                       const enqueueOffline = () => {
                         setOfflineSteerQueue((q) => [
                           ...q,
-                          { runId: rid(), note, prov, model, effort: eff ?? "", mode: mode ?? "" },
+                          {
+                            machineId: activeRemote()?.id ?? "local",
+                            runId: rid(),
+                            note,
+                            prov,
+                            model,
+                            effort: eff ?? "",
+                            mode: mode ?? "",
+                          },
                         ]);
                         showToast("Server offline — message queued and will auto-send on reconnect");
                       };
@@ -10287,14 +10784,6 @@ export function App() {
     formatChord(chord)
       .replace(/^Alt\+/i, "")
       .replace(/^Shift\+/i, "⇧");
-
-  if (guestUrlToken) {
-    return (
-      <Loading fallback={<div class="parity-modal-backdrop"><span class="mini-spinner" /></div>}>
-        <GuestThreadPage token={guestUrlToken} />
-      </Loading>
-    );
-  }
 
   return (
     <div
@@ -11623,8 +12112,10 @@ export function App() {
           </div>
         </nav>
 
-        {/* Left Multi-Project Mission Rail — Live strip, project-grouped working/parked/settled tree */}
-        <ThreadTabsSidebar
+        {/* Left Multi-Project Mission Rail — lazy-loaded & mounted only when open or pinned */}
+        <Show when={settledDrawerOpen() || vtabsPinned()}>
+          <Loading fallback={null}>
+            <ThreadTabsSidebar
           open={settledDrawerOpen()}
           pinned={vtabsPinned()}
           tab={settledTab()}
@@ -11707,7 +12198,15 @@ export function App() {
           onApproveRun={(id) => void approveRunGate(id, false)}
           onSweepAll={() => void settleAllAction(activeWorkspace())}
           onDeleteRun={(id) =>
-            void api.deleteRun(id).then(() => refreshRunsAndUsage())
+            void api.deleteRun(id).then(() => {
+              setLiveActivityHints((prev) => {
+                if (!(id in prev)) return prev;
+                const next = { ...prev };
+                delete next[id];
+                return next;
+              });
+              return refreshRunsAndUsage();
+            })
           }
           onRefreshRuns={() => void refreshRunsAndUsage()}
           onMarkUnread={(id) => markRunUnread(id)}
@@ -11763,6 +12262,8 @@ export function App() {
             sidebarJumpFn = fn;
           }}
         />
+          </Loading>
+        </Show>
 
         {/* View 1: Frameless Workspace Expanded-Out Overview (layered smoothly over kept-warm strip) */}
         <Show when={overviewMounted()}>
@@ -12466,9 +12967,9 @@ export function App() {
                                         </span>
                                         <a
                                           class="home-issue-title"
-                                          href={iss().url}
+                                          href={safeHttpUrl(iss().url) || undefined}
                                           target="_blank"
-                                          rel="noreferrer"
+                                          rel="noopener noreferrer"
                                           title={iss().title}
                                         >
                                           {iss().title}
@@ -12670,7 +13171,7 @@ export function App() {
                         <div
                           class="col-resize-handle"
                           title="Drag to resize column width · Double-click to reset to preset"
-                          onMouseDown={(e) => startColumnResize(e, col().id, stripWs())}
+                          onPointerDown={(e) => startColumnResize(e, col().id, stripWs())}
                           onDblClick={(e) => {
                             e.stopPropagation();
                             setColumnCustomWidth(col().id, undefined, stripWs());
@@ -13537,6 +14038,7 @@ export function App() {
           <div class="parity-modal" onClick={(e) => e.stopPropagation()} style="height: 82vh;">
             <Loading fallback={<div class="parity-modal-body">Loading Device Hub…</div>}>
               <DevicePane
+                hidden={!deviceHubOpen()}
                 onClose={() => setDeviceHubOpen(false)}
                 onSendPrompt={(prompt) => {
                   setDeviceHubOpen(false);
@@ -13549,7 +14051,12 @@ export function App() {
       </Show>
 
       {/* Floating Preview Mini-Player (PiP over chat) */}
-      <Show when={floatingPreviewUrl()}>
+      <Show
+        when={(() => {
+          const u = floatingPreviewUrl();
+          return u && isSafeFloatingPreviewUrl(u) ? u : null;
+        })()}
+      >
         {(url) => (
           <div class="floating-mini-player">
             <div class="floating-mini-head">
@@ -13559,7 +14066,7 @@ export function App() {
                 class="mini-btn"
                 onClick={() => {
                   const u = url();
-                  if (/^https?:\/\//i.test(u)) {
+                  if (isSafeFloatingPreviewUrl(u)) {
                     window.open(u, "_blank", "width=1024,height=760,noopener,noreferrer");
                   }
                 }}
@@ -13572,7 +14079,8 @@ export function App() {
               </button>
             </div>
             <iframe
-              src={/^https?:\/\//i.test(url()) ? url() : "about:blank"}
+              src={isSafeFloatingPreviewUrl(url()) ? url() : "about:blank"}
+              referrerpolicy="no-referrer"
               sandbox="allow-scripts allow-forms allow-popups"
               style="flex:1;border:0;width:100%;background:#fff;"
             />
@@ -13585,9 +14093,17 @@ export function App() {
 
       {/* Graceful Reconnect Banner + Queued Prompt Auto-Retry */}
       <ReconnectBanner
-        visible={initialBootDone() && !connected()}
-        queuedCount={offlineSteerQueue().length}
-        onRetryNow={() => setStreamEpoch((n) => n + 1)}
+        visible={initialBootDone() && (!connected() || activeMachineOfflineSteerCount() > 0)}
+        queuedCount={activeMachineOfflineSteerCount()}
+        onRetryNow={() => {
+          if (!connected()) {
+            setStreamEpoch((n) => n + 1);
+          } else {
+            offlineRetryAttempts = 0;
+            clearOfflineRetryTimer();
+            void flushOfflineSteerQueue();
+          }
+        }}
       />
 
       {/* Floating Right-Click Context Menu */}

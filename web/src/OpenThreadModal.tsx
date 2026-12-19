@@ -128,15 +128,27 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
   });
 
   const localRuns = createMemo(() =>
-    props.runs.filter((r) => r.thread_kind !== "subagent"),
+    props.runs
+      .filter((r) => r.thread_kind !== "subagent")
+      .map((run) => {
+        const title = cleanTitle(run);
+        const sourceLabel = importSourceLabel(run.external_ref, run.workflow_name);
+        return {
+          run,
+          title,
+          titleLow: title.toLowerCase(),
+          sourceLabel,
+          sourceLabelLow: sourceLabel.toLowerCase(),
+        };
+      }),
   );
 
   const counts = createMemo(() => {
     const all = localRuns();
     let working = 0;
     let settled = 0;
-    for (const r of all) {
-      if (r.archived) settled += 1;
+    for (const item of all) {
+      if (item.run.archived) settled += 1;
       else working += 1;
     }
     const extRefs = importedRefSet();
@@ -148,8 +160,8 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
 
   const workspaceOptions = createMemo(() => {
     const set = new Set<string>();
-    for (const r of localRuns()) {
-      set.add(r.workspace || "main");
+    for (const item of localRuns()) {
+      set.add(item.run.workspace || "main");
     }
     const list = Array.from(set);
     list.sort((a, b) => {
@@ -176,42 +188,41 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
 
     if (activeTab !== "external") {
       const matchingLocal = localRuns()
-        .filter((r) => {
+        .filter((item) => {
+          const r = item.run;
           if (activeTab === "working" && r.archived) return false;
           if (activeTab === "settled" && !r.archived) return false;
           const ws = r.workspace || "main";
           if (wsf !== "__all__" && ws !== wsf) return false;
           if (!q) return true;
-          const title = cleanTitle(r).toLowerCase();
-          const src = importSourceLabel(r.external_ref, r.workflow_name).toLowerCase();
           return (
-            title.includes(q) ||
+            item.titleLow.includes(q) ||
             ws.toLowerCase().includes(q) ||
             (r.worktree_branch || "").toLowerCase().includes(q) ||
             (r.workflow_name || "").toLowerCase().includes(q) ||
             (r.settle_note || "").toLowerCase().includes(q) ||
-            src.includes(q)
+            item.sourceLabelLow.includes(q)
           );
         })
         .sort((a, b) => {
           // Boost active (non-settled) and current workspace when browsing without a query
           if (!q && activeTab === "all") {
-            if (!!a.archived !== !!b.archived) return a.archived ? 1 : -1;
-            const aHere = (a.workspace || "main") === curWs ? 1 : 0;
-            const bHere = (b.workspace || "main") === curWs ? 1 : 0;
+            if (!!a.run.archived !== !!b.run.archived) return a.run.archived ? 1 : -1;
+            const aHere = (a.run.workspace || "main") === curWs ? 1 : 0;
+            const bHere = (b.run.workspace || "main") === curWs ? 1 : 0;
             if (aHere !== bHere) return bHere - aHere;
           }
-          return (b.updated_at || 0) - (a.updated_at || 0);
+          return (b.run.updated_at || 0) - (a.run.updated_at || 0);
         });
 
       const cap = q ? 80 : 100;
-      for (const r of matchingLocal.slice(0, cap)) {
+      for (const item of matchingLocal.slice(0, cap)) {
         out.push({
           kind: "local",
-          key: `local:${r.id}`,
-          run: r,
-          title: cleanTitle(r),
-          sourceLabel: importSourceLabel(r.external_ref, r.workflow_name),
+          key: `local:${item.run.id}`,
+          run: item.run,
+          title: item.title,
+          sourceLabel: item.sourceLabel,
         });
       }
     }

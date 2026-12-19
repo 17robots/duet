@@ -2,7 +2,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import { duetApi } from "./api";
+import { type AuthImageSource, duetApi } from "./api";
 import { MarkdownView } from "./MarkdownView";
 import { useTheme } from "./theme";
 import type { PairedHost } from "./types";
@@ -88,7 +88,7 @@ interface ProposedPlanCardProps {
   runId: string;
   onImplement: (content: string) => void;
   onOpenFile?: (path: string, line?: number) => void;
-  onPreviewImage?: (uri: string, name: string) => void;
+  onPreviewImage?: (source: AuthImageSource, alt: string) => void;
 }
 
 export function ProposedPlanCard({

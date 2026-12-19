@@ -3769,7 +3769,7 @@ button.msg-att-chip:hover,
 }
 
 .md-composer-backdrop-inner {
-  will-change: transform;
+  transform: translateZ(0);
 }
 
 .tp-input.md-live-ta {
@@ -4492,4 +4492,39 @@ button.msg-att-chip:hover,
   background: #ffffff;
   border-color: rgba(15, 23, 42, 0.14);
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+}
+
+/* Ctrl+F non-destructive CSS Custom Highlight API styles + isolated fallback marks */
+::highlight(duet-find) {
+  background-color: rgba(250, 204, 21, 0.32);
+  color: inherit;
+}
+
+::highlight(duet-find-active) {
+  background-color: rgba(250, 204, 21, 0.72);
+  color: #111;
+}
+
+mark.duet-find-mark {
+  background-color: rgba(250, 204, 21, 0.32);
+  color: inherit;
+  border-radius: 2px;
+}
+
+mark.duet-find-mark.active {
+  background-color: rgba(250, 204, 21, 0.72);
+  color: #111;
+}
+
+.md-prose .md-source-toggle-bar {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast, 120ms) ease;
+}
+
+.md-prose:hover .md-source-toggle-bar,
+.md-prose:focus-within .md-source-toggle-bar,
+.md-prose .md-source-toggle-bar.is-pinned {
+  opacity: 1;
+  pointer-events: auto;
 }

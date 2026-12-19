@@ -9,8 +9,9 @@ User=duet
 Group=duet
 WorkingDirectory=/opt/duet
 # IMPORTANT: Set DUET_RELAY_SECRET in /etc/duet-relay.env (chmod 600) — relay fails closed if empty!
+# Relay binds 127.0.0.1 by default (override via --host or DUET_RELAY_HOST only if not behind a local reverse proxy).
 EnvironmentFile=-/etc/duet-relay.env
-ExecStart=/opt/duet/duet relay --port 8787
+ExecStart=/opt/duet/duet relay --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true

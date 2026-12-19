@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api } from "./api";
+import { api, fetchAuthorizedBlobUrl, isRemoteApiTarget, resolveAssetUrl } from "./api";
 import { IconCheck, IconChevronDown, IconRefresh, IconSparkles } from "./icons";
 import type {
   ColumnWidthPreset,
@@ -9,6 +9,7 @@ import type {
 
 export interface ComputerUsePaneProps {
   paneId: string;
+  hidden?: boolean;
   focused: boolean;
   overviewMode: boolean;
   columnWidth: ColumnWidthPreset;
@@ -25,6 +26,49 @@ type ActiveToolDrawer = null | "type" | "launch" | "log" | "setup";
 export function ComputerUsePane(props: ComputerUsePaneProps) {
   const [status, setStatus] = createSignal<ComputerStatusResponse | null>(null);
   const [shot, setShot] = createSignal<ComputerScreenshotResponse | null>(null);
+  const [shotDisplayUrl, setShotDisplayUrl] = createSignal("");
+  let shotRevoke: (() => void) | null = null;
+  const revokeShotUrl = () => {
+    if (shotRevoke) {
+      shotRevoke();
+      shotRevoke = null;
+    }
+  };
+  onCleanup(revokeShotUrl);
+
+  createEffect(
+    () => shot()?.url ?? "",
+    (rawUrl) => {
+      revokeShotUrl();
+      if (!rawUrl) {
+        setShotDisplayUrl("");
+        return;
+      }
+      if (!isRemoteApiTarget() || /^(?:https?:|blob:|data:)/i.test(rawUrl)) {
+        setShotDisplayUrl(resolveAssetUrl(rawUrl));
+        return;
+      }
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void fetchAuthorizedBlobUrl(rawUrl, { signal: ctrl?.signal })
+        .then((res) => {
+          if (cancelled) {
+            res.revoke();
+            return;
+          }
+          shotRevoke = res.revoke;
+          setShotDisplayUrl(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setShotDisplayUrl("");
+        });
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        revokeShotUrl();
+      };
+    },
+  );
   const [selectedWindowId, setSelectedWindowId] = createSignal<number>(0);
   const [capturing, setCapturing] = createSignal(false);
   const [liveWatch, setLiveWatch] = createSignal(false);
@@ -42,6 +86,8 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
 
   let imgRef: HTMLImageElement | undefined;
   let watchTimer = 0;
+  let hoverRafId = 0;
+  let pendingHoverCoord: { x: number; y: number } | null = null;
 
   const refreshStatus = async () => {
     try {
@@ -52,8 +98,11 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
     }
   };
 
+  let captureInFlight = false;
+
   const captureNow = async (winId = selectedWindowId()) => {
-    if (capturing()) return;
+    if (captureInFlight || capturing()) return;
+    captureInFlight = true;
     setCapturing(true);
     setErrorMsg("");
     try {
@@ -64,6 +113,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Screenshot failed");
     } finally {
+      captureInFlight = false;
       setCapturing(false);
     }
   };
@@ -78,7 +128,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   );
 
   createEffect(
-    () => liveWatch() && !props.overviewMode,
+    () => liveWatch() && !props.overviewMode && !props.hidden,
     (active) => {
       if (watchTimer) {
         window.clearInterval(watchTimer);
@@ -86,13 +136,18 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
       }
       if (!active) return;
       watchTimer = window.setInterval(() => {
-        if (!capturing()) void captureNow(selectedWindowId());
+        if ((typeof document !== "undefined" && document.hidden) || props.hidden) return;
+        if (!captureInFlight && !capturing()) void captureNow(selectedWindowId());
       }, 1600);
     },
   );
 
   onCleanup(() => {
     if (watchTimer) window.clearInterval(watchTimer);
+    if (hoverRafId) {
+      cancelAnimationFrame(hoverRafId);
+      hoverRafId = 0;
+    }
   });
 
   const primaryOutput = createMemo(() => status()?.outputs?.[0] ?? null);
@@ -124,7 +179,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
     setErrorMsg("");
     setActionMsg("");
     try {
-      const res = await api.computerAction(payload);
+      const res = await api.computerAction({ ...payload, confirmed: true });
       if (res.ok) {
         const msg = res.output ? `${res.detail}: ${res.output.slice(0, 120)}` : res.detail;
         setActionMsg(msg);
@@ -401,7 +456,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
               title="Open full-resolution view"
               onClick={() => {
                 const s = shot();
-                if (s?.url) props.onPreviewImage?.(s.url, `Desktop (${s.target})`);
+                if (s?.url) props.onPreviewImage?.(shotDisplayUrl() || resolveAssetUrl(s.url), `Desktop (${s.target})`);
               }}
             >
               Zoom
@@ -427,11 +482,31 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
               ref={(el) => {
                 imgRef = el;
               }}
-              src={shot()!.url}
+              src={shotDisplayUrl() || resolveAssetUrl(shot()!.url)}
               alt={`Desktop (${shot()!.target})`}
+              referrerpolicy="no-referrer"
               class="cu-stage-img"
-              onMouseMove={(e) => setHoverCoord(computeImageCoords(e))}
-              onMouseLeave={() => setHoverCoord(null)}
+              onMouseMove={(e) => {
+                pendingHoverCoord = computeImageCoords(e);
+                if (hoverRafId) return;
+                hoverRafId = requestAnimationFrame(() => {
+                  hoverRafId = 0;
+                  const next = pendingHoverCoord;
+                  setHoverCoord((prev) => {
+                    if (!next) return null;
+                    if (prev && prev.x === next.x && prev.y === next.y) return prev;
+                    return next;
+                  });
+                });
+              }}
+              onMouseLeave={() => {
+                pendingHoverCoord = null;
+                if (hoverRafId) {
+                  cancelAnimationFrame(hoverRafId);
+                  hoverRafId = 0;
+                }
+                setHoverCoord(null);
+              }}
               onClick={handleViewportClick}
             />
             <Show when={showGrid()}>
@@ -621,7 +696,10 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
                       title={act().detail}
                       onClick={() => {
                         if (act().screenshot_url) {
-                          props.onPreviewImage?.(act().screenshot_url, `${act().action} ${act().target}`);
+                          props.onPreviewImage?.(
+                            resolveAssetUrl(act().screenshot_url),
+                            `${act().action} ${act().target}`,
+                          );
                         }
                       }}
                     >

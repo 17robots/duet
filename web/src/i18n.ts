@@ -96,14 +96,18 @@ const [screenReaderSignal, setScreenReaderSignal] = createSignal<ScreenReaderMod
   initialI18n.screenReaderMode,
 );
 
-function persistI18n(): void {
+function persistI18n(overrides?: {
+  locale?: LocaleCode;
+  timeFormat?: TimeFormatPref;
+  screenReaderMode?: ScreenReaderMode;
+}): void {
   try {
     localStorage.setItem(
       I18N_STORAGE_KEY,
       JSON.stringify({
-        locale: localeSignal(),
-        timeFormat: timeFormatSignal(),
-        screenReaderMode: screenReaderSignal(),
+        locale: overrides?.locale ?? localeSignal(),
+        timeFormat: overrides?.timeFormat ?? timeFormatSignal(),
+        screenReaderMode: overrides?.screenReaderMode ?? screenReaderSignal(),
       }),
     );
   } catch {
@@ -121,7 +125,7 @@ export function setLocale(code: string): void {
   if (typeof document !== "undefined") {
     document.documentElement.lang = next;
   }
-  persistI18n();
+  persistI18n({ locale: next });
 }
 
 export function timeFormat(): TimeFormatPref {
@@ -131,7 +135,7 @@ export function timeFormat(): TimeFormatPref {
 export function setTimeFormat(fmt: TimeFormatPref): void {
   const next: TimeFormatPref = fmt === "12h" || fmt === "24h" ? fmt : "locale";
   setTimeFormatSignal(next);
-  persistI18n();
+  persistI18n({ timeFormat: next });
 }
 
 export function screenReaderMode(): ScreenReaderMode {
@@ -141,7 +145,7 @@ export function screenReaderMode(): ScreenReaderMode {
 export function setScreenReaderMode(mode: ScreenReaderMode): void {
   const next: ScreenReaderMode = mode === "basic" || mode === "all" ? mode : "off";
   setScreenReaderSignal(next);
-  persistI18n();
+  persistI18n({ screenReaderMode: next });
 }
 
 type Dict = Record<string, string>;

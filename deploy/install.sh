@@ -24,6 +24,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  echo "error: --port must be a valid TCP port (1-65535), got '${PORT}'" >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -55,8 +60,13 @@ else
 fi
 
 if [[ -f "${ROOT_DIR}/desktop/duet.desktop" ]]; then
-  sed "s|^Exec=duet-desktop|Exec=${PREFIX}/bin/duet-desktop|" "${ROOT_DIR}/desktop/duet.desktop" \
-    > "${PREFIX}/share/applications/duet.desktop"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" == "Exec=duet-desktop"* ]]; then
+      printf 'Exec=%s/bin/duet-desktop%s\n' "${PREFIX}" "${line#Exec=duet-desktop}"
+    else
+      printf '%s\n' "${line}"
+    fi
+  done < "${ROOT_DIR}/desktop/duet.desktop" > "${PREFIX}/share/applications/duet.desktop"
   chmod 644 "${PREFIX}/share/applications/duet.desktop"
 fi
 
@@ -78,9 +88,9 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${WORKDIR}
+WorkingDirectory="${WORKDIR}"
 Environment="PATH=${PATH}"
-ExecStart=${PREFIX}/bin/duet serve --port ${PORT}
+ExecStart="${PREFIX}/bin/duet" serve --port ${PORT}
 Restart=on-failure
 RestartSec=2
 

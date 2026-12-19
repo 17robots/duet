@@ -1,8 +1,8 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { memo, useMemo, useState } from "react";
+import React, { memo, useMemo, useRef, useState } from "react";
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { authAssetUrl } from "./api";
+import { type AuthImageSource, authImageSource, openSafeExternalUrl } from "./api";
 import { useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
@@ -314,6 +314,344 @@ const VisualCardBlock = memo(function VisualCardBlock({
   );
 });
 
+function blockEqual(a: Block, b: Block): boolean {
+  if (a === b) return true;
+  if (a.type !== b.type) return false;
+  switch (a.type) {
+    case "hr":
+      return true;
+    case "code":
+      return b.type === "code" && a.lang === b.lang && a.text === b.text;
+    case "visual_card":
+      return b.type === "visual_card" && a.label === b.label && a.lang === b.lang && a.code === b.code;
+    case "heading":
+      return b.type === "heading" && a.level === b.level && a.text === b.text;
+    case "quote":
+      return b.type === "quote" && a.text === b.text;
+    case "paragraph":
+      return b.type === "paragraph" && a.text === b.text;
+    case "image":
+      return b.type === "image" && a.alt === b.alt && a.url === b.url;
+    case "duet_ask":
+      return (
+        b.type === "duet_ask" &&
+        a.title === b.title &&
+        a.questions.length === b.questions.length &&
+        a.questions.every((q, i) => q === b.questions[i])
+      );
+    case "list":
+      return (
+        b.type === "list" &&
+        a.items.length === b.items.length &&
+        a.items.every(
+          (it, i) =>
+            it.depth === b.items[i].depth &&
+            it.marker === b.items[i].marker &&
+            it.text === b.items[i].text,
+        )
+      );
+    case "table":
+      return (
+        b.type === "table" &&
+        a.headers.length === b.headers.length &&
+        a.rows.length === b.rows.length &&
+        a.headers.every((h, i) => h === b.headers[i]) &&
+        a.rows.every(
+          (r, ri) =>
+            r.length === b.rows[ri].length && r.every((c, ci) => c === b.rows[ri][ci]),
+        )
+      );
+  }
+}
+
+function renderInlineNodes(
+  input: string,
+  theme: ReturnType<typeof useTheme>["theme"],
+  onOpenFile?: (path: string, line?: number) => void,
+  hostActiveUrl?: string,
+): React.ReactNode[] {
+  const parts = input.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
+    if (linkMatch) {
+      const label = linkMatch[1].replace(/^`|`$/g, "");
+      const href = linkMatch[2];
+      const local = parseLocalHref(href);
+      if (local && onOpenFile) {
+        return (
+          <Text
+            key={idx}
+            style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenFile(local.path, local.line);
+            }}
+          >
+            {` ${label} `}
+          </Text>
+        );
+      }
+      if (/^https?:\/\//i.test(href.trim())) {
+        return (
+          <Text
+            key={idx}
+            style={[styles.linkText, { color: theme.accent }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              void openSafeExternalUrl(href, hostActiveUrl);
+            }}
+          >
+            {label}
+          </Text>
+        );
+      }
+      return (
+        <Text key={idx} style={[styles.linkText, { color: theme.accent }]}>
+          {label}
+        </Text>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      const inner = part.slice(1, -1);
+      const fm = FILE_REF_RE.exec(inner.trim());
+      if (fm && onOpenFile) {
+        return (
+          <Text
+            key={idx}
+            style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenFile(fm[1], fm[2] ? Number(fm[2]) : 0);
+            }}
+          >
+            {` ${inner} `}
+          </Text>
+        );
+      }
+      return (
+        <Text
+          key={idx}
+          style={[
+            styles.inlineCode,
+            {
+              color: theme.text,
+              backgroundColor:
+                theme.mode === "light" ? "rgba(15,23,42,0.07)" : "rgba(255,255,255,0.08)",
+            },
+          ]}
+        >
+          {inner}
+        </Text>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <Text key={idx} style={[styles.bold, { color: theme.text }]}>
+          {part.slice(2, -2)}
+        </Text>
+      );
+    }
+    return <Text key={idx}>{part}</Text>;
+  });
+}
+
+function formatExternalImageHost(rawUrl: string): string {
+  try {
+    const p = new URL(rawUrl);
+    return p.host + (p.pathname.length > 1 ? p.pathname.slice(0, 32) : "");
+  } catch {
+    return rawUrl.slice(0, 48);
+  }
+}
+
+const MarkdownBlockView = memo(
+  function MarkdownBlockView({
+    block: b,
+    theme,
+    host,
+    onOpenFile,
+    onPreviewImage,
+  }: {
+    block: Block;
+    theme: ReturnType<typeof useTheme>["theme"];
+    host?: PairedHost;
+    onOpenFile?: (path: string, line?: number) => void;
+    onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  }) {
+    const renderInline = (input: string) =>
+      renderInlineNodes(input, theme, onOpenFile, host?.activeUrl);
+
+    if (b.type === "code") {
+      return <CodeBlock lang={b.lang} code={b.text} />;
+    }
+    if (b.type === "duet_ask") {
+      return (
+        <View
+          style={[styles.askSummaryCard, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+        >
+          <Text style={[styles.askSummaryTitle, { color: theme.accent }]}>? {b.title}</Text>
+          {b.questions.map((q, qi) => (
+            <Text key={qi} style={[styles.askSummaryQ, { color: theme.textSoft }]}>
+              {b.questions.length > 1 ? `${qi + 1}. ` : ""}
+              {q}
+            </Text>
+          ))}
+        </View>
+      );
+    }
+    if (b.type === "visual_card") {
+      return <VisualCardBlock label={b.label} lang={b.lang} code={b.code} />;
+    }
+    if (b.type === "table") {
+      return (
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={false}
+          style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+          onTouchStart={() => lockHorizontalSwipe(true)}
+          onTouchEnd={() => lockHorizontalSwipe(false)}
+          onTouchCancel={() => lockHorizontalSwipe(false)}
+          onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+          onScrollEndDrag={() => lockHorizontalSwipe(false)}
+        >
+          <View>
+            <View style={[styles.tableRow, { backgroundColor: theme.bgElevated, borderBottomColor: theme.border }]}>
+              {b.headers.map((h, hi) => (
+                <Text key={hi} style={[styles.tableHeadCell, { color: theme.text }]}>
+                  {renderInline(h)}
+                </Text>
+              ))}
+            </View>
+            {b.rows.map((row, ri) => (
+              <View
+                key={ri}
+                style={[
+                  styles.tableRow,
+                  ri < b.rows.length - 1 && { borderBottomColor: theme.border },
+                ]}
+              >
+                {b.headers.map((_h, ci) => (
+                  <Text key={ci} style={[styles.tableCell, { color: theme.textSoft }]}>
+                    {renderInline(row[ci] ?? "")}
+                  </Text>
+                ))}
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      );
+    }
+    if (b.type === "hr") {
+      return <View style={[styles.hr, { backgroundColor: theme.border }]} />;
+    }
+    if (b.type === "quote") {
+      return (
+        <View style={[styles.quoteBox, { borderLeftColor: theme.borderStrong }]}>
+          <Text style={[styles.quoteTxt, { color: theme.textSoft }]}>
+            {renderInline(b.text)}
+          </Text>
+        </View>
+      );
+    }
+    if (b.type === "image") {
+      const thumbSrc = authImageSource(host, b.url, 640);
+      const fullSrc = authImageSource(host, b.url);
+      if (thumbSrc && fullSrc) {
+        return (
+          <Pressable
+            style={[styles.imgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+            onPress={() => onPreviewImage?.(fullSrc, b.alt)}
+          >
+            <Image source={thumbSrc} style={styles.imgPreview} resizeMode="contain" />
+          </Pressable>
+        );
+      }
+      // Do not auto-fetch arbitrary external images; render a tap-to-open placeholder instead
+      return (
+        <Pressable
+          style={[styles.extImgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            void openSafeExternalUrl(b.url, host?.activeUrl);
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={[styles.extImgTitle, { color: theme.text }]} numberOfLines={1}>
+              {b.alt || "External Image"}
+            </Text>
+            <Text style={[styles.extImgUrl, { color: theme.textMuted }]} numberOfLines={1}>
+              {formatExternalImageHost(b.url)}
+            </Text>
+          </View>
+          <Text style={[styles.extImgAction, { color: theme.accent }]}>Open ↗</Text>
+        </Pressable>
+      );
+    }
+    if (b.type === "heading") {
+      return (
+        <Text
+          style={[
+            styles.heading,
+            { color: theme.text },
+            b.level === 1 ? styles.h1 : b.level === 2 ? styles.h2 : styles.h3,
+          ]}
+        >
+          {renderInline(b.text)}
+        </Text>
+      );
+    }
+    if (b.type === "list") {
+      return (
+        <View style={styles.list}>
+          {b.items.map((item, li) => (
+            <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
+              <Text style={[styles.bullet, { color: theme.textMuted }]}>{item.marker}</Text>
+              <Text style={[styles.body, { color: theme.text, flex: 1 }]}>
+                {renderInline(item.text)}
+              </Text>
+            </View>
+          ))}
+        </View>
+      );
+    }
+    return (
+      <Text style={[styles.body, { color: theme.text }]}>
+        {renderInline(b.text)}
+      </Text>
+    );
+  },
+  (prev, next) =>
+    prev.theme === next.theme &&
+    prev.host?.id === next.host?.id &&
+    prev.host?.activeUrl === next.host?.activeUrl &&
+    prev.host?.token === next.host?.token &&
+    prev.onOpenFile === next.onOpenFile &&
+    prev.onPreviewImage === next.onPreviewImage &&
+    blockEqual(prev.block, next.block),
+);
+
+function findSafePrefixSplit(cleaned: string): number {
+  let inFence = false;
+  let lastBlankSplit = 0;
+  let pos = 0;
+  while (pos < cleaned.length) {
+    const nl = cleaned.indexOf("\n", pos);
+    const end = nl >= 0 ? nl : cleaned.length;
+    const line = cleaned.slice(pos, end);
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inFence = !inFence;
+    } else if (!inFence && trimmed === "" && pos > 0) {
+      lastBlankSplit = end + (nl >= 0 ? 1 : 0);
+    }
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return lastBlankSplit;
+}
+
 export const MarkdownView = memo(function MarkdownView({
   text,
   host,
@@ -323,210 +661,50 @@ export const MarkdownView = memo(function MarkdownView({
   text: string;
   host?: PairedHost;
   onOpenFile?: (path: string, line?: number) => void;
-  onPreviewImage?: (url: string, alt: string) => void;
+  onPreviewImage?: (source: AuthImageSource, alt: string) => void;
 }) {
   const { theme } = useTheme();
-  const blocks = useMemo(() => parseBlocks(text || ""), [text]);
-  if (blocks.length === 0) return null;
+  const prefixCacheRef = useRef<{ prefix: string; blocks: Block[] }>({ prefix: "", blocks: [] });
 
-  const renderInline = (input: string): React.ReactNode[] => {
-    const parts = input.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
-    return parts.map((part, idx) => {
-      if (!part) return null;
-      const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
-      if (linkMatch) {
-        const label = linkMatch[1].replace(/^`|`$/g, "");
-        const href = linkMatch[2];
-        const local = parseLocalHref(href);
-        if (local && onOpenFile) {
-          return (
-            <Text
-              key={idx}
-              style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onOpenFile(local.path, local.line);
-              }}
-            >
-              {` ${label} `}
-            </Text>
-          );
-        }
-        return (
-          <Text key={idx} style={[styles.linkText, { color: theme.accent }]}>
-            {label}
-          </Text>
-        );
+  const blocks = useMemo(() => {
+    const cleaned = (text || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+    if (!cleaned) {
+      prefixCacheRef.current = { prefix: "", blocks: [] };
+      return [];
+    }
+    const splitAt = findSafePrefixSplit(cleaned);
+    if (splitAt > 0 && splitAt < cleaned.length) {
+      const prefix = cleaned.slice(0, splitAt);
+      const tail = cleaned.slice(splitAt);
+      let prefixBlocks: Block[];
+      if (prefixCacheRef.current.prefix === prefix) {
+        prefixBlocks = prefixCacheRef.current.blocks;
+      } else {
+        prefixBlocks = parseBlocks(prefix);
+        prefixCacheRef.current = { prefix, blocks: prefixBlocks };
       }
-      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-        const inner = part.slice(1, -1);
-        const fm = FILE_REF_RE.exec(inner.trim());
-        if (fm && onOpenFile) {
-          return (
-            <Text
-              key={idx}
-              style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onOpenFile(fm[1], fm[2] ? Number(fm[2]) : 0);
-              }}
-            >
-              {` ${inner} `}
-            </Text>
-          );
-        }
-        return (
-          <Text
-            key={idx}
-            style={[
-              styles.inlineCode,
-              {
-                color: theme.text,
-                backgroundColor:
-                  theme.mode === "light" ? "rgba(15,23,42,0.07)" : "rgba(255,255,255,0.08)",
-              },
-            ]}
-          >
-            {inner}
-          </Text>
-        );
-      }
-      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-        return (
-          <Text key={idx} style={[styles.bold, { color: theme.text }]}>
-            {part.slice(2, -2)}
-          </Text>
-        );
-      }
-      return <Text key={idx}>{part}</Text>;
-    });
-  };
+      const tailBlocks = parseBlocks(tail);
+      return tailBlocks.length > 0 ? [...prefixBlocks, ...tailBlocks] : prefixBlocks;
+    }
+    const all = parseBlocks(cleaned);
+    prefixCacheRef.current = { prefix: cleaned, blocks: all };
+    return all;
+  }, [text]);
+
+  if (blocks.length === 0) return null;
 
   return (
     <View style={styles.container}>
-      {blocks.map((b, idx) => {
-        if (b.type === "code") {
-          return <CodeBlock key={idx} lang={b.lang} code={b.text} />;
-        }
-        if (b.type === "duet_ask") {
-          return (
-            <View
-              key={idx}
-              style={[styles.askSummaryCard, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
-            >
-              <Text style={[styles.askSummaryTitle, { color: theme.accent }]}>? {b.title}</Text>
-              {b.questions.map((q, qi) => (
-                <Text key={qi} style={[styles.askSummaryQ, { color: theme.textSoft }]}>
-                  {b.questions.length > 1 ? `${qi + 1}. ` : ""}
-                  {q}
-                </Text>
-              ))}
-            </View>
-          );
-        }
-        if (b.type === "visual_card") {
-          return <VisualCardBlock key={idx} label={b.label} lang={b.lang} code={b.code} />;
-        }
-        if (b.type === "table") {
-          return (
-            <ScrollView
-              key={idx}
-              horizontal
-              nestedScrollEnabled
-              showsHorizontalScrollIndicator={false}
-              style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-              onTouchStart={() => lockHorizontalSwipe(true)}
-              onTouchEnd={() => lockHorizontalSwipe(false)}
-              onTouchCancel={() => lockHorizontalSwipe(false)}
-              onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-              onScrollEndDrag={() => lockHorizontalSwipe(false)}
-            >
-              <View>
-                <View style={[styles.tableRow, { backgroundColor: theme.bgElevated, borderBottomColor: theme.border }]}>
-                  {b.headers.map((h, hi) => (
-                    <Text key={hi} style={[styles.tableHeadCell, { color: theme.text }]}>
-                      {renderInline(h)}
-                    </Text>
-                  ))}
-                </View>
-                {b.rows.map((row, ri) => (
-                  <View
-                    key={ri}
-                    style={[
-                      styles.tableRow,
-                      ri < b.rows.length - 1 && { borderBottomColor: theme.border },
-                    ]}
-                  >
-                    {b.headers.map((_h, ci) => (
-                      <Text key={ci} style={[styles.tableCell, { color: theme.textSoft }]}>
-                        {renderInline(row[ci] ?? "")}
-                      </Text>
-                    ))}
-                  </View>
-                ))}
-              </View>
-            </ScrollView>
-          );
-        }
-        if (b.type === "hr") {
-          return <View key={idx} style={[styles.hr, { backgroundColor: theme.border }]} />;
-        }
-        if (b.type === "quote") {
-          return (
-            <View key={idx} style={[styles.quoteBox, { borderLeftColor: theme.borderStrong }]}>
-              <Text style={[styles.quoteTxt, { color: theme.textSoft }]}>
-                {renderInline(b.text)}
-              </Text>
-            </View>
-          );
-        }
-        if (b.type === "image") {
-          const thumbUri = host ? authAssetUrl(host, b.url, 640) : b.url;
-          const fullUri = host ? authAssetUrl(host, b.url) : b.url;
-          return (
-            <Pressable
-              key={idx}
-              style={[styles.imgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-              onPress={() => onPreviewImage?.(fullUri, b.alt)}
-            >
-              <Image source={{ uri: thumbUri }} style={styles.imgPreview} resizeMode="contain" />
-            </Pressable>
-          );
-        }
-        if (b.type === "heading") {
-          return (
-            <Text
-              key={idx}
-              style={[
-                styles.heading,
-                { color: theme.text },
-                b.level === 1 ? styles.h1 : b.level === 2 ? styles.h2 : styles.h3,
-              ]}
-            >
-              {renderInline(b.text)}
-            </Text>
-          );
-        }
-        if (b.type === "list") {
-          return (
-            <View key={idx} style={styles.list}>
-              {b.items.map((item, li) => (
-                <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
-                  <Text style={[styles.bullet, { color: theme.textMuted }]}>{item.marker}</Text>
-                  <Text style={[styles.body, { color: theme.text, flex: 1 }]}>
-                    {renderInline(item.text)}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          );
-        }
-        return (
-          <Text key={idx} style={[styles.body, { color: theme.text }]}>
-            {renderInline(b.text)}
-          </Text>
-        );
-      })}
+      {blocks.map((b, idx) => (
+        <MarkdownBlockView
+          key={idx}
+          block={b}
+          theme={theme}
+          host={host}
+          onOpenFile={onOpenFile}
+          onPreviewImage={onPreviewImage}
+        />
+      ))}
     </View>
   );
 });
@@ -657,5 +835,26 @@ const styles = StyleSheet.create({
   imgPreview: {
     width: "100%",
     height: 210,
+  },
+  extImgCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  extImgTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  extImgUrl: {
+    fontSize: 11,
+    fontFamily: "monospace",
+  },
+  extImgAction: {
+    fontSize: 12,
+    fontWeight: "600",
   },
 });

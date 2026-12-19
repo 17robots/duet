@@ -1,6 +1,7 @@
 import { Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import type { ThreadGroupRecord } from "./types";
+import { safeCssColor } from "./urlSafety";
 
 const GROUP_EMOJIS = [
   "📁", "🔥", "⚡", "🚀", "🐛", "✨", "🎯", "📌",
@@ -71,6 +72,15 @@ export function ThreadGroupModal(props: ThreadGroupModalProps) {
       setColor(group?.color || "#6366f1");
       setTint(Boolean(group?.tint));
       requestAnimationFrame(() => nameInputRef?.focus());
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
 
@@ -155,14 +165,14 @@ export function ThreadGroupModal(props: ThreadGroupModalProps) {
           <form class="proj-create-form" onSubmit={(e) => void handleSave(e)}>
             {/* Preview Banner */}
             <div
-              style={`display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:9px;border:1px solid ${hexToRgba(color(), 0.35)};background:${tint() ? hexToRgba(color(), 0.14) : "var(--surface-2)"};border-left:3px solid ${color()};`}
+              style={`display:flex;align-items:center;gap:8px;padding:8px 11px;border-radius:9px;border:1px solid ${hexToRgba(color(), 0.35)};background:${tint() ? hexToRgba(color(), 0.14) : "var(--surface-2)"};border-left:3px solid ${safeCssColor(color()) || "#6366f1"};`}
             >
               <span style="font-size:14px;">{icon() || "📁"}</span>
               <span style="font-size:12.5px;font-weight:560;color:var(--text);">
                 {name().trim() || "Group Preview"}
               </span>
               <span
-                style={`margin-left:auto;width:8px;height:8px;border-radius:999px;background:${color()};`}
+                style={`margin-left:auto;width:8px;height:8px;border-radius:999px;background:${safeCssColor(color()) || "#6366f1"};`}
               />
             </div>
 

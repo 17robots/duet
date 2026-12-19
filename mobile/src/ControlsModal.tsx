@@ -1,7 +1,8 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -15,13 +16,14 @@ import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SecretsVaultPanel } from "./SecretsVaultPanel";
 import { useTheme } from "./theme";
 import { UsagePanel } from "./UsagePanel";
-import type {
-  MobileAppSettings,
-  PairedHost,
-  PermissionAuditResponse,
-  PermissionPolicy,
-  RunRecord,
-  ScheduleRecord,
+import {
+  isRunActiveOnStage,
+  type MobileAppSettings,
+  type PairedHost,
+  type PermissionAuditResponse,
+  type PermissionPolicy,
+  type RunRecord,
+  type ScheduleRecord,
 } from "./types";
 
 export type ControlsTab = "controls" | "usage" | "diagnostics" | "vault";
@@ -70,7 +72,11 @@ export function ControlsModal({
     allowlists: [],
   });
 
+  const loadSeqRef = useRef(0);
+  const loadedHostKeyRef = useRef("");
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [s, sch, aud] = await Promise.all([
@@ -78,33 +84,80 @@ export function ControlsModal({
         duetApi.listSchedules(host).catch(() => []),
         duetApi.permissionsAudit(host).catch(() => ({ entries: [], allowlists: [] })),
       ]);
+      if (loadSeqRef.current !== seq) return;
       if (s) setSettings(s);
       setSchedules(Array.isArray(sch) ? sch : []);
       if (aud) setAuditData(aud);
+      loadedHostKeyRef.current = `${host.id}:${host.activeUrl}`;
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [host]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    const hostKey = `${host.id}:${host.activeUrl}`;
+    if (activeTab === "controls" && loadedHostKeyRef.current !== hostKey) {
+      void loadAll();
+    }
+  }, [activeTab, host.id, host.activeUrl, loadAll]);
 
   const patchSettings = async (patch: Partial<MobileAppSettings>) => {
     if (!settings) return;
+    const prev = settings;
     const next: MobileAppSettings = { ...settings, ...patch };
     setSettings(next);
     setSaving(true);
     setStatusMsg("");
     try {
-      await duetApi.saveSettings(host, next);
+      const saved = await duetApi.saveSettings(host, next);
+      if (saved) setSettings(saved);
       void Haptics.selectionAsync();
       setStatusMsg("Saved permissions");
     } catch (e: unknown) {
+      setSettings(prev);
       setStatusMsg(e instanceof Error ? e.message : "Failed to save settings");
     } finally {
       setSaving(false);
     }
+  };
+
+  const requestPolicyChange = (policy: PermissionPolicy) => {
+    if (policy === curPolicy) return;
+    if (policy === "full_auto") {
+      Alert.alert(
+        "Enable Full Auto?",
+        "Agents will execute edits and shell commands automatically without prompting you for approval.",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Enable Full Auto",
+            style: "destructive",
+            onPress: () => void patchSettings({ permission_policy: "full_auto" }),
+          },
+        ],
+      );
+      return;
+    }
+    void patchSettings({ permission_policy: policy });
+  };
+
+  const requestGuardToggle = (nextVal: boolean) => {
+    if (!nextVal && curGuard) {
+      Alert.alert(
+        "Disable Dangerous Command Guard?",
+        "Destructive commands like rm -rf, force push, sudo, and git reset --hard will no longer require explicit approval.",
+        [
+          { text: "Keep Enabled", style: "cancel" },
+          {
+            text: "Disable Guard",
+            style: "destructive",
+            onPress: () => void patchSettings({ dangerous_cmd_guard: false }),
+          },
+        ],
+      );
+      return;
+    }
+    void patchSettings({ dangerous_cmd_guard: nextVal });
   };
 
   const toggleSched = async (sched: ScheduleRecord) => {
@@ -142,7 +195,7 @@ export function ControlsModal({
   };
 
   const wsTargets = activeRuns.filter(
-    (r) => !r.archived && (r.workspace || "home") === (workspace || "home"),
+    (r) => isRunActiveOnStage(r) && (r.workspace || "home") === (workspace || "home"),
   );
 
   const sendBroadcast = async () => {
@@ -285,7 +338,7 @@ export function ControlsModal({
                         borderColor: active ? theme.accentBorder : theme.border,
                       },
                     ]}
-                    onPress={() => void patchSettings({ permission_policy: p.id })}
+                    onPress={() => requestPolicyChange(p.id)}
                   >
                     <Text
                       style={[
@@ -311,7 +364,7 @@ export function ControlsModal({
               </View>
               <Switch
                 value={curGuard}
-                onValueChange={(v) => void patchSettings({ dangerous_cmd_guard: v })}
+                onValueChange={(v) => requestGuardToggle(v)}
                 trackColor={{ false: theme.bgElevated, true: theme.accent }}
                 thumbColor={theme.bgCard}
               />
@@ -445,11 +498,16 @@ export function ControlsModal({
                   <Pressable
                     style={[styles.smallBtn, { backgroundColor: theme.errBg, borderColor: theme.err }]}
                     onPress={() => {
-                      void duetApi.permissionsRevoke(host, al.run_id).then(() => {
-                        void Haptics.selectionAsync();
-                        setStatusMsg(`Revoked allowlist for ${al.run_id}`);
-                        void loadAll();
-                      });
+                      void duetApi
+                        .permissionsRevoke(host, al.run_id)
+                        .then(() => {
+                          void Haptics.selectionAsync();
+                          setStatusMsg(`Revoked allowlist for ${al.run_id}`);
+                          void loadAll();
+                        })
+                        .catch((e: unknown) => {
+                          setStatusMsg(e instanceof Error ? e.message : "Failed to revoke allowlist");
+                        });
                     }}
                   >
                     <Text style={[styles.smallBtnTxt, { color: theme.err }]}>Revoke</Text>

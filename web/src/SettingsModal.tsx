@@ -1,4 +1,4 @@
-import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api } from "./api";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { PermissionsPanel } from "./PermissionsPanel";
@@ -450,6 +450,12 @@ export function SettingsModal(props: SettingsModalProps) {
   const [secretBusy, setSecretBusy] = createSignal(false);
   const [secretTestingKey, setSecretTestingKey] = createSignal("");
   const [secretTestResults, setSecretTestResults] = createSignal<Record<string, SecretTestResponse>>({});
+  const [confirmDeleteSecretKey, setConfirmDeleteSecretKey] = createSignal("");
+  const [confirmWipeIntegId, setConfirmWipeIntegId] = createSignal("");
+  const [confirmDeleteConnId, setConfirmDeleteConnId] = createSignal("");
+  const [confirmDeleteProvId, setConfirmDeleteProvId] = createSignal("");
+  const [confirmDeleteSchId, setConfirmDeleteSchId] = createSignal("");
+  const [integDraft, setIntegDraft] = createSignal<Partial<AppSettings>>({});
 
   // Archive Vault
   const [archivedRuns, setArchivedRuns] = createSignal<ArchivedRunItem[]>([]);
@@ -507,19 +513,23 @@ export function SettingsModal(props: SettingsModalProps) {
     setKnowledgeDraft(doc?.content ?? "");
   };
 
+  let knowledgeLoadSeq = 0;
   const loadKnowledgeForWs = async (ws: string) => {
+    const seq = ++knowledgeLoadSeq;
     setKnowledgeWs(ws);
     setKnowledgeLoading(true);
     setKnowledgeMsg("");
     try {
       const dir = props.workspaceDirs[ws] || ".";
       const res = await api.knowledgeGet(dir, ws);
+      if (seq !== knowledgeLoadSeq) return;
       setKnowledgeData(res);
       syncKnowledgeDraft(res, knowledgeTab());
     } catch {
+      if (seq !== knowledgeLoadSeq) return;
       setKnowledgeData(null);
     } finally {
-      setKnowledgeLoading(false);
+      if (seq === knowledgeLoadSeq) setKnowledgeLoading(false);
     }
   };
 
@@ -908,9 +918,7 @@ export function SettingsModal(props: SettingsModalProps) {
           interval_mins: fullPayload.interval_mins,
         });
         if (created?.id) {
-          try {
-            await api.scheduleUpdate(created.id, fullPayload);
-          } catch {}
+          await api.scheduleUpdate(created.id, fullPayload);
           const nextCache = { ...schExtendedCache(), [created.id]: cacheEntry };
           setSchExtendedCache(nextCache);
           saveScheduleMetaCache(nextCache);
@@ -994,6 +1002,7 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const deleteSecretEntry = async (key: string) => {
+    setConfirmDeleteSecretKey("");
     setSecretBusy(true);
     try {
       await api.secretsDelete(key);
@@ -1012,15 +1021,28 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   // Archive Vault loaders & actions
+  let archiveLoadSeq = 0;
+  let archiveSearchTimer: number | null = null;
+  const clearArchiveSearchTimer = () => {
+    if (archiveSearchTimer !== null) {
+      window.clearTimeout(archiveSearchTimer);
+      archiveSearchTimer = null;
+    }
+  };
+  onCleanup(clearArchiveSearchTimer);
+
   const loadArchivedRuns = async (q = archiveQuery()) => {
+    const seq = ++archiveLoadSeq;
     setArchiveLoading(true);
     try {
       const res = await api.vaultArchivedList(q.trim());
+      if (seq !== archiveLoadSeq) return;
       setArchivedRuns((res.runs ?? []) as ArchivedRunItem[]);
     } catch {
+      if (seq !== archiveLoadSeq) return;
       setArchivedRuns([]);
     } finally {
-      setArchiveLoading(false);
+      if (seq === archiveLoadSeq) setArchiveLoading(false);
     }
   };
 
@@ -1190,15 +1212,20 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   // Scope repo config & external editors loader
+  let scopeMetaSeq = 0;
   const loadScopeMetadata = async (scope: string) => {
+    const seq = ++scopeMetaSeq;
     if (scope === "global") {
       setScopeRepoConfig(null);
       return;
     }
     const dir = props.workspaceDirs[scope] || ".";
     try {
-      setScopeRepoConfig(await api.projectConfig(dir));
+      const cfg = await api.projectConfig(dir);
+      if (seq !== scopeMetaSeq) return;
+      setScopeRepoConfig(cfg);
     } catch {
+      if (seq !== scopeMetaSeq) return;
       setScopeRepoConfig(null);
     }
   };
@@ -1337,20 +1364,45 @@ export function SettingsModal(props: SettingsModalProps) {
     } catch {}
   };
 
-  const persistAppSettings = async (patch: Partial<AppSettings>) => {
+  let pendingSettingsPatch: Partial<AppSettings> | null = null;
+  let activeSettingsSavePromise: Promise<boolean> | null = null;
+  let settingsSaveVersion = 0;
+
+  const persistAppSettings = async (patch: Partial<AppSettings>): Promise<boolean> => {
     const next = { ...appSettings(), ...patch };
     setAppSettings(next);
-    try {
-      const saved = await api.settingsSave(next);
-      setAppSettings(saved);
-      props.onSettingsChanged?.(saved);
-      setSaveMsg({ ok: true, text: "Settings saved." });
-    } catch (err) {
-      setSaveMsg({
-        ok: false,
-        text: err instanceof Error ? err.message : "Failed saving settings",
-      });
+    pendingSettingsPatch = { ...(pendingSettingsPatch ?? {}), ...patch };
+    settingsSaveVersion += 1;
+    if (activeSettingsSavePromise) {
+      return activeSettingsSavePromise;
     }
+    const run = (async (): Promise<boolean> => {
+      try {
+        while (pendingSettingsPatch) {
+          const versionAtStart = settingsSaveVersion;
+          pendingSettingsPatch = null;
+          const snapshot = appSettings();
+          const saved = await api.settingsSave(snapshot);
+          if (settingsSaveVersion === versionAtStart) {
+            setAppSettings(saved);
+            props.onSettingsChanged?.(saved);
+          }
+        }
+        setSaveMsg({ ok: true, text: "Settings saved." });
+        return true;
+      } catch (err) {
+        pendingSettingsPatch = null;
+        setSaveMsg({
+          ok: false,
+          text: err instanceof Error ? err.message : "Failed saving settings",
+        });
+        return false;
+      } finally {
+        activeSettingsSavePromise = null;
+      }
+    })();
+    activeSettingsSavePromise = run;
+    return run;
   };
 
   const refreshProvidersList = async () => {
@@ -1371,12 +1423,27 @@ export function SettingsModal(props: SettingsModalProps) {
         setRecordingExtraId(null);
         setAddingConn(false);
         setAddMenuOpen(false);
+        setEditingIntegId("");
+        setIntegDraft({});
+        setConfirmDeleteSecretKey("");
+        setConfirmWipeIntegId("");
+        setConfirmDeleteConnId("");
+        setConfirmDeleteProvId("");
+        setConfirmDeleteSchId("");
         // Lightweight settings fetch only; heavy tabs lazy-load on visit
         void loadAppSettings();
         if (detectedEditors().length === 0) void loadDetectedEditors();
       } else {
+        clearArchiveSearchTimer();
         setRecordingId(null);
         setRecordingExtraId(null);
+        setEditingIntegId("");
+        setIntegDraft({});
+        setConfirmDeleteSecretKey("");
+        setConfirmWipeIntegId("");
+        setConfirmDeleteConnId("");
+        setConfirmDeleteProvId("");
+        setConfirmDeleteSchId("");
       }
     },
   );
@@ -1393,7 +1460,11 @@ export function SettingsModal(props: SettingsModalProps) {
     () => ({ open: props.open, t: tab() }),
     ({ open, t }) => {
       if (!open) return;
-      if (t === "connections") {
+      if (t === "prompts") {
+        loadAnalyticsAndPrompts();
+      } else if (t === "vcs") {
+        void loadConnections();
+      } else if (t === "connections") {
         void loadConnections();
         void loadProviderInstances();
         void loadDiscoveredMcps();
@@ -1608,6 +1679,7 @@ export function SettingsModal(props: SettingsModalProps) {
         return;
       }
 
+      const wasEditing = Boolean(editingConnId());
       await api.connectionSave({
         id: editingConnId() || undefined,
         kind: cKind(),
@@ -1625,7 +1697,7 @@ export function SettingsModal(props: SettingsModalProps) {
       setAddingConn(false);
       await loadConnections();
       if (cKind() === "provider") await refreshProvidersList();
-      setSaveMsg({ ok: true, text: editingConnId() ? "Connection updated." : "Connection saved." });
+      setSaveMsg({ ok: true, text: wasEditing ? "Connection updated." : "Connection saved." });
     } catch (err) {
       setSaveMsg({
         ok: false,
@@ -1750,12 +1822,56 @@ export function SettingsModal(props: SettingsModalProps) {
     setIntegNote((prev) => ({ ...prev, [id]: { ok, text } }));
   };
 
+  const closeIntegrationDrawer = () => {
+    setEditingIntegId("");
+    setIntegDraft({});
+  };
+
+  const openIntegrationDrawer = (id: string) => {
+    if (editingIntegId() === id) {
+      closeIntegrationDrawer();
+      return;
+    }
+    const s = appSettings();
+    setConfirmWipeIntegId("");
+    if (id === "github") {
+      setIntegDraft({ github_token: s.github_token || "", github_repos: s.github_repos || "" });
+    } else if (id === "linear") {
+      setIntegDraft({ linear_api_key: s.linear_api_key || "", linear_team_key: s.linear_team_key || "" });
+    } else if (id === "gitlab") {
+      setIntegDraft({ gitlab_url: s.gitlab_url || "https://gitlab.com", gitlab_token: s.gitlab_token || "" });
+    } else if (id === "jira") {
+      setIntegDraft({ jira_url: s.jira_url || "", jira_email: s.jira_email || "", jira_token: s.jira_token || "" });
+    } else if (id === "telegram") {
+      setIntegDraft({ telegram_bot_token: s.telegram_bot_token || "", telegram_chat_id: s.telegram_chat_id || "" });
+    } else if (id === "discord") {
+      setIntegDraft({
+        discord_bot_token: s.discord_bot_token || "",
+        discord_channel_id: s.discord_channel_id || "",
+        discord_webhook_url: s.discord_webhook_url || "",
+      });
+    } else if (id === "webhook-trigger") {
+      setIntegDraft({
+        webhook_trigger_label: s.webhook_trigger_label || "duet",
+        webhook_trigger_secret: s.webhook_trigger_secret || "",
+      });
+    } else {
+      setIntegDraft({});
+    }
+    setEditingIntegId(id);
+  };
+
   const saveIntegrationPatch = async (id: string, patch: Partial<AppSettings>, note = "Saved ✓") => {
     setIntegBusyId(id);
+    setConfirmWipeIntegId("");
     try {
-      await persistAppSettings(patch);
+      const ok = await persistAppSettings(patch);
+      if (!ok) {
+        setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+        return;
+      }
       setIntegStatus(id, true, note);
-      setEditingIntegId("");
+      closeIntegrationDrawer();
     } catch (err) {
       setIntegStatus(id, false, err instanceof Error ? err.message : "Save failed");
     } finally {
@@ -1766,7 +1882,13 @@ export function SettingsModal(props: SettingsModalProps) {
   const syncIssueTracker = async (id: string, patch?: Partial<AppSettings>) => {
     setIntegBusyId(id);
     try {
-      if (patch) await persistAppSettings(patch);
+      if (patch) {
+        const ok = await persistAppSettings(patch);
+        if (!ok) {
+          setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+          return;
+        }
+      }
       const res = await api.issuesList();
       const matched = res.items.filter((it) => (it.source || "github") === id);
       if (matched.length > 0) {
@@ -1786,7 +1908,13 @@ export function SettingsModal(props: SettingsModalProps) {
   const testMessagingBridge = async (id: string, patch?: Partial<AppSettings>) => {
     setIntegBusyId(id);
     try {
-      if (patch) await persistAppSettings(patch);
+      if (patch) {
+        const ok = await persistAppSettings(patch);
+        if (!ok) {
+          setIntegStatus(id, false, saveMsg()?.text || "Save failed");
+          return;
+        }
+      }
       const r = await api.bridgeTest();
       setIntegStatus(
         id,
@@ -1985,7 +2113,6 @@ export function SettingsModal(props: SettingsModalProps) {
                           style="flex-direction:column;align-items:flex-start;gap:1px;padding:5px 8px;height:auto;"
                           onClick={() => {
                             setTab(entry.tab);
-                            if (entry.tab === "prompts") loadAnalyticsAndPrompts();
                           }}
                         >
                           <span style="font-size:11.5px;font-weight:500;line-height:1.25;">
@@ -2060,10 +2187,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "prompts" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("prompts");
-                    loadAnalyticsAndPrompts();
-                  }}
+                  onClick={() => setTab("prompts")}
                 >
                   <IconFlask size={13} />
                   <span>Prompts &amp; Stats</span>
@@ -2094,10 +2218,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("vcs");
-                    void loadConnections();
-                  }}
+                  onClick={() => setTab("vcs")}
                 >
                   <IconBranch size={13} />
                   <span>VCS</span>
@@ -2107,10 +2228,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "connections" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("connections");
-                    void loadConnections();
-                  }}
+                  onClick={() => setTab("connections")}
                 >
                   <IconGlobe size={13} />
                   <span>Connections</span>
@@ -2123,10 +2241,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "schedules" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("schedules");
-                    void loadSchedules();
-                  }}
+                  onClick={() => setTab("schedules")}
                 >
                   <IconSliders size={13} />
                   <span>Schedules</span>
@@ -2139,10 +2254,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "secrets" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("secrets");
-                    void loadSecrets();
-                  }}
+                  onClick={() => setTab("secrets")}
                 >
                   <IconLock size={13} />
                   <span>Secrets</span>
@@ -2159,10 +2271,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button
                   type="button"
                   class={`settings-nav-btn ${tab() === "archive" ? "active" : ""}`}
-                  onClick={() => {
-                    setTab("archive");
-                    void loadArchivedRuns();
-                  }}
+                  onClick={() => setTab("archive")}
                 >
                   <IconFolder size={13} />
                   <span>Archive Vault</span>
@@ -4429,25 +4538,65 @@ export function SettingsModal(props: SettingsModalProps) {
                                       checked={conn().enabled}
                                       label={`Toggle ${conn().name}`}
                                       onChange={() =>
-                                        void api.connectionToggle(conn().id).then(async () => {
-                                          await loadConnections();
-                                          if (conn().kind === "provider") await refreshProvidersList();
-                                        })
+                                        void api
+                                          .connectionToggle(conn().id)
+                                          .then(async () => {
+                                            await loadConnections();
+                                            if (conn().kind === "provider") await refreshProvidersList();
+                                          })
+                                          .catch((err) =>
+                                            notifyUser(
+                                              err instanceof Error ? err.message : "Failed toggling connection",
+                                              false,
+                                            ),
+                                          )
                                       }
                                     />
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title={`Delete ${conn().name}`}
-                                      onClick={() =>
-                                        void api.connectionDelete(conn().id).then(async () => {
-                                          await loadConnections();
-                                          if (conn().kind === "provider") await refreshProvidersList();
-                                        })
+                                    <Show
+                                      when={confirmDeleteConnId() === conn().id}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title={`Delete ${conn().name}`}
+                                          onClick={() => setConfirmDeleteConnId(conn().id)}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        onClick={() => {
+                                          const id = conn().id;
+                                          const kind = conn().kind;
+                                          setConfirmDeleteConnId("");
+                                          void api
+                                            .connectionDelete(id)
+                                            .then(async () => {
+                                              await loadConnections();
+                                              if (kind === "provider") await refreshProvidersList();
+                                            })
+                                            .catch((err) =>
+                                              notifyUser(
+                                                err instanceof Error ? err.message : "Failed deleting connection",
+                                                false,
+                                              ),
+                                            );
+                                        }}
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmDeleteConnId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </div>
                                 </div>
                                 <Show when={conn().detail}>
@@ -4597,15 +4746,41 @@ export function SettingsModal(props: SettingsModalProps) {
                                       onChange={() => toggleProviderInPicker(p().id)}
                                     />
                                     <Show when={builtinProviders().length > 1}>
-                                      <button
-                                        type="button"
-                                        class="conn-del-btn"
-                                        title={`Remove ${p().label}`}
-                                        disabled={saving()}
-                                        onClick={() => void deleteBuiltinProvider(p().id, p().label)}
+                                      <Show
+                                        when={confirmDeleteProvId() === `builtin:${p().id}`}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="conn-del-btn"
+                                            title={`Remove ${p().label}`}
+                                            disabled={saving()}
+                                            onClick={() => setConfirmDeleteProvId(`builtin:${p().id}`)}
+                                          >
+                                            ×
+                                          </button>
+                                        }
                                       >
-                                        ×
-                                      </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                          disabled={saving()}
+                                          onClick={() => {
+                                            setConfirmDeleteProvId("");
+                                            void deleteBuiltinProvider(p().id, p().label);
+                                          }}
+                                        >
+                                          Confirm?
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          disabled={saving()}
+                                          onClick={() => setConfirmDeleteProvId("")}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </Show>
                                     </Show>
                                   </div>
                                 </div>
@@ -4959,15 +5134,41 @@ export function SettingsModal(props: SettingsModalProps) {
                                       >
                                         Edit
                                       </button>
-                                      <button
-                                        type="button"
-                                        class="conn-del-btn"
-                                        title={`Remove ${inst().display_name}`}
-                                        disabled={saving()}
-                                        onClick={() => void deleteProviderInstance(inst().id, inst().display_name)}
+                                      <Show
+                                        when={confirmDeleteProvId() === `inst:${inst().id}`}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="conn-del-btn"
+                                            title={`Remove ${inst().display_name}`}
+                                            disabled={saving()}
+                                            onClick={() => setConfirmDeleteProvId(`inst:${inst().id}`)}
+                                          >
+                                            ×
+                                          </button>
+                                        }
                                       >
-                                        ×
-                                      </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                          disabled={saving()}
+                                          onClick={() => {
+                                            setConfirmDeleteProvId("");
+                                            void deleteProviderInstance(inst().id, inst().display_name);
+                                          }}
+                                        >
+                                          Confirm?
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          disabled={saving()}
+                                          onClick={() => setConfirmDeleteProvId("")}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </Show>
                                     </div>
                                   </div>
                                 </div>
@@ -5319,7 +5520,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : ""}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "github")}
+                                    onClick={() => openIntegrationDrawer("github")}
                                   >
                                     {isEditing() ? "Done" : hasApi() ? "Edit" : "Configure"}
                                   </button>
@@ -5334,20 +5535,42 @@ export function SettingsModal(props: SettingsModalProps) {
                                     </button>
                                   </Show>
                                   <Show when={hasApi()}>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Clear GitHub API credentials"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "github",
-                                          { github_token: "", github_repos: "" },
-                                          "Cleared API config",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "github"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Clear GitHub API credentials"
+                                          onClick={() => setConfirmWipeIntegId("github")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "github"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "github",
+                                            { github_token: "", github_repos: "" },
+                                            "Cleared API config",
+                                          )
+                                        }
+                                      >
+                                        Confirm clear?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -5362,8 +5585,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("github", {
-                                      github_token: s().github_token || "",
-                                      github_repos: s().github_repos || "",
+                                      github_token: integDraft().github_token || "",
+                                      github_repos: integDraft().github_repos || "",
                                     });
                                   }}
                                 >
@@ -5374,9 +5597,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="ghp_… (for private repos or without gh CLI)"
-                                        value={s().github_token || ""}
+                                        value={integDraft().github_token || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             github_token: e.currentTarget.value,
                                           }))
@@ -5389,9 +5612,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="owner/repo1, owner/repo2"
-                                        value={s().github_repos || ""}
+                                        value={integDraft().github_repos || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             github_repos: e.currentTarget.value,
                                           }))
@@ -5406,7 +5629,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -5416,8 +5639,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "github"}
                                       onClick={() =>
                                         void syncIssueTracker("github", {
-                                          github_token: s().github_token || "",
-                                          github_repos: s().github_repos || "",
+                                          github_token: integDraft().github_token || "",
+                                          github_repos: integDraft().github_repos || "",
                                         })
                                       }
                                     >
@@ -5460,7 +5683,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "linear")}
+                                    onClick={() => openIntegrationDrawer("linear")}
                                   >
                                     {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
                                   </button>
@@ -5473,20 +5696,42 @@ export function SettingsModal(props: SettingsModalProps) {
                                     >
                                       {integBusyId() === "linear" ? "…" : "Sync"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Disconnect Linear"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "linear",
-                                          { linear_api_key: "", linear_team_key: "" },
-                                          "Disconnected",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "linear"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Disconnect Linear"
+                                          onClick={() => setConfirmWipeIntegId("linear")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "linear"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "linear",
+                                            { linear_api_key: "", linear_team_key: "" },
+                                            "Disconnected",
+                                          )
+                                        }
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -5501,8 +5746,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("linear", {
-                                      linear_api_key: s().linear_api_key || "",
-                                      linear_team_key: s().linear_team_key || "",
+                                      linear_api_key: integDraft().linear_api_key || "",
+                                      linear_team_key: integDraft().linear_team_key || "",
                                     });
                                   }}
                                 >
@@ -5513,9 +5758,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="lin_api_…"
-                                        value={s().linear_api_key || ""}
+                                        value={integDraft().linear_api_key || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             linear_api_key: e.currentTarget.value,
                                           }))
@@ -5528,9 +5773,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="e.g. ENG"
-                                        value={s().linear_team_key || ""}
+                                        value={integDraft().linear_team_key || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             linear_team_key: e.currentTarget.value,
                                           }))
@@ -5545,7 +5790,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -5555,8 +5800,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "linear"}
                                       onClick={() =>
                                         void syncIssueTracker("linear", {
-                                          linear_api_key: s().linear_api_key || "",
-                                          linear_team_key: s().linear_team_key || "",
+                                          linear_api_key: integDraft().linear_api_key || "",
+                                          linear_team_key: integDraft().linear_team_key || "",
                                         })
                                       }
                                     >
@@ -5594,7 +5839,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "gitlab")}
+                                    onClick={() => openIntegrationDrawer("gitlab")}
                                   >
                                     {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
                                   </button>
@@ -5607,20 +5852,42 @@ export function SettingsModal(props: SettingsModalProps) {
                                     >
                                       {integBusyId() === "gitlab" ? "…" : "Sync"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Disconnect GitLab"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "gitlab",
-                                          { gitlab_token: "" },
-                                          "Disconnected",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "gitlab"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Disconnect GitLab"
+                                          onClick={() => setConfirmWipeIntegId("gitlab")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "gitlab"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "gitlab",
+                                            { gitlab_token: "" },
+                                            "Disconnected",
+                                          )
+                                        }
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -5635,8 +5902,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("gitlab", {
-                                      gitlab_url: s().gitlab_url || "https://gitlab.com",
-                                      gitlab_token: s().gitlab_token || "",
+                                      gitlab_url: integDraft().gitlab_url || "https://gitlab.com",
+                                      gitlab_token: integDraft().gitlab_token || "",
                                     });
                                   }}
                                 >
@@ -5647,9 +5914,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="https://gitlab.com"
-                                        value={s().gitlab_url || ""}
+                                        value={integDraft().gitlab_url || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             gitlab_url: e.currentTarget.value,
                                           }))
@@ -5662,9 +5929,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="glpat-… (read_api scope)"
-                                        value={s().gitlab_token || ""}
+                                        value={integDraft().gitlab_token || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             gitlab_token: e.currentTarget.value,
                                           }))
@@ -5679,7 +5946,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -5689,8 +5956,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "gitlab"}
                                       onClick={() =>
                                         void syncIssueTracker("gitlab", {
-                                          gitlab_url: s().gitlab_url || "https://gitlab.com",
-                                          gitlab_token: s().gitlab_token || "",
+                                          gitlab_url: integDraft().gitlab_url || "https://gitlab.com",
+                                          gitlab_token: integDraft().gitlab_token || "",
                                         })
                                       }
                                     >
@@ -5727,7 +5994,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "jira")}
+                                    onClick={() => openIntegrationDrawer("jira")}
                                   >
                                     {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
                                   </button>
@@ -5740,20 +6007,42 @@ export function SettingsModal(props: SettingsModalProps) {
                                     >
                                       {integBusyId() === "jira" ? "…" : "Sync"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Disconnect Jira"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "jira",
-                                          { jira_url: "", jira_email: "", jira_token: "" },
-                                          "Disconnected",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "jira"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Disconnect Jira"
+                                          onClick={() => setConfirmWipeIntegId("jira")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "jira"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "jira",
+                                            { jira_url: "", jira_email: "", jira_token: "" },
+                                            "Disconnected",
+                                          )
+                                        }
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -5768,9 +6057,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("jira", {
-                                      jira_url: s().jira_url || "",
-                                      jira_email: s().jira_email || "",
-                                      jira_token: s().jira_token || "",
+                                      jira_url: integDraft().jira_url || "",
+                                      jira_email: integDraft().jira_email || "",
+                                      jira_token: integDraft().jira_token || "",
                                     });
                                   }}
                                 >
@@ -5781,9 +6070,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="https://org.atlassian.net"
-                                        value={s().jira_url || ""}
+                                        value={integDraft().jira_url || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             jira_url: e.currentTarget.value,
                                           }))
@@ -5796,9 +6085,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="you@company.com"
-                                        value={s().jira_email || ""}
+                                        value={integDraft().jira_email || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             jira_email: e.currentTarget.value,
                                           }))
@@ -5811,9 +6100,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="Atlassian API token"
-                                        value={s().jira_token || ""}
+                                        value={integDraft().jira_token || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             jira_token: e.currentTarget.value,
                                           }))
@@ -5828,7 +6117,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -5838,9 +6127,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "jira"}
                                       onClick={() =>
                                         void syncIssueTracker("jira", {
-                                          jira_url: s().jira_url || "",
-                                          jira_email: s().jira_email || "",
-                                          jira_token: s().jira_token || "",
+                                          jira_url: integDraft().jira_url || "",
+                                          jira_email: integDraft().jira_email || "",
+                                          jira_token: integDraft().jira_token || "",
                                         })
                                       }
                                     >
@@ -5872,7 +6161,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           <IconChevronDown size={11} class="conn-group-chev" />
                           <span>Messaging Bridges</span>
                         </span>
-                        <span class="conn-group-meta">Home Conductor · {connCounts().bridges}/2 connected</span>
+                        <span class="conn-group-meta">Home Conductor · {connCounts().bridges}/3 connected</span>
                       </button>
                       <Show when={!isSectionCollapsed("bridges")}>
                       <div class="conn-list-card">
@@ -5900,7 +6189,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "telegram")}
+                                    onClick={() => openIntegrationDrawer("telegram")}
                                   >
                                     {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
                                   </button>
@@ -5913,20 +6202,42 @@ export function SettingsModal(props: SettingsModalProps) {
                                     >
                                       {integBusyId() === "telegram" ? "…" : "Test"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Disconnect Telegram"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "telegram",
-                                          { telegram_bot_token: "", telegram_chat_id: "" },
-                                          "Disconnected",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "telegram"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Disconnect Telegram"
+                                          onClick={() => setConfirmWipeIntegId("telegram")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "telegram"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "telegram",
+                                            { telegram_bot_token: "", telegram_chat_id: "" },
+                                            "Disconnected",
+                                          )
+                                        }
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -5941,8 +6252,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("telegram", {
-                                      telegram_bot_token: s().telegram_bot_token || "",
-                                      telegram_chat_id: s().telegram_chat_id || "",
+                                      telegram_bot_token: integDraft().telegram_bot_token || "",
+                                      telegram_chat_id: integDraft().telegram_chat_id || "",
                                     });
                                   }}
                                 >
@@ -5953,9 +6264,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="123456:ABC… (from @BotFather)"
-                                        value={s().telegram_bot_token || ""}
+                                        value={integDraft().telegram_bot_token || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             telegram_bot_token: e.currentTarget.value,
                                           }))
@@ -5968,9 +6279,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="Auto-learns on first message if blank"
-                                        value={s().telegram_chat_id || ""}
+                                        value={integDraft().telegram_chat_id || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             telegram_chat_id: e.currentTarget.value,
                                           }))
@@ -5985,7 +6296,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -5995,8 +6306,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "telegram"}
                                       onClick={() =>
                                         void testMessagingBridge("telegram", {
-                                          telegram_bot_token: s().telegram_bot_token || "",
-                                          telegram_chat_id: s().telegram_chat_id || "",
+                                          telegram_bot_token: integDraft().telegram_bot_token || "",
+                                          telegram_chat_id: integDraft().telegram_chat_id || "",
                                         })
                                       }
                                     >
@@ -6039,7 +6350,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                                    onClick={() => setEditingIntegId(isEditing() ? "" : "discord")}
+                                    onClick={() => openIntegrationDrawer("discord")}
                                   >
                                     {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
                                   </button>
@@ -6052,24 +6363,46 @@ export function SettingsModal(props: SettingsModalProps) {
                                     >
                                       {integBusyId() === "discord" ? "…" : "Test"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="conn-del-btn"
-                                      title="Disconnect Discord"
-                                      onClick={() =>
-                                        void saveIntegrationPatch(
-                                          "discord",
-                                          {
-                                            discord_webhook_url: "",
-                                            discord_bot_token: "",
-                                            discord_channel_id: "",
-                                          },
-                                          "Disconnected",
-                                        )
+                                    <Show
+                                      when={confirmWipeIntegId() === "discord"}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="conn-del-btn"
+                                          title="Disconnect Discord"
+                                          onClick={() => setConfirmWipeIntegId("discord")}
+                                        >
+                                          ×
+                                        </button>
                                       }
                                     >
-                                      ×
-                                    </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                        disabled={integBusyId() === "discord"}
+                                        onClick={() =>
+                                          void saveIntegrationPatch(
+                                            "discord",
+                                            {
+                                              discord_webhook_url: "",
+                                              discord_bot_token: "",
+                                              discord_channel_id: "",
+                                            },
+                                            "Disconnected",
+                                          )
+                                        }
+                                      >
+                                        Confirm?
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="conn-act-btn"
+                                        onClick={() => setConfirmWipeIntegId("")}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
                                   </Show>
                                 </div>
                               </div>
@@ -6084,9 +6417,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("discord", {
-                                      discord_bot_token: s().discord_bot_token || "",
-                                      discord_channel_id: s().discord_channel_id || "",
-                                      discord_webhook_url: s().discord_webhook_url || "",
+                                      discord_bot_token: integDraft().discord_bot_token || "",
+                                      discord_channel_id: integDraft().discord_channel_id || "",
+                                      discord_webhook_url: integDraft().discord_webhook_url || "",
                                     });
                                   }}
                                 >
@@ -6097,9 +6430,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="Bot token (Message Content Intent enabled)"
-                                        value={s().discord_bot_token || ""}
+                                        value={integDraft().discord_bot_token || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             discord_bot_token: e.currentTarget.value,
                                           }))
@@ -6112,9 +6445,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="e.g. 123456789012345678"
-                                        value={s().discord_channel_id || ""}
+                                        value={integDraft().discord_channel_id || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             discord_channel_id: e.currentTarget.value,
                                           }))
@@ -6126,11 +6459,11 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <span>Outbound Webhook URL (optional)</span>
                                     <input
                                       class="ws-slim-input"
-                                      type="text"
+                                      type="password"
                                       placeholder="https://discord.com/api/webhooks/…"
-                                      value={s().discord_webhook_url || ""}
+                                      value={integDraft().discord_webhook_url || ""}
                                       onInput={(e) =>
-                                        setAppSettings((prev) => ({
+                                        setIntegDraft((prev) => ({
                                           ...prev,
                                           discord_webhook_url: e.currentTarget.value,
                                         }))
@@ -6144,7 +6477,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -6154,9 +6487,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                       disabled={integBusyId() === "discord"}
                                       onClick={() =>
                                         void testMessagingBridge("discord", {
-                                          discord_bot_token: s().discord_bot_token || "",
-                                          discord_channel_id: s().discord_channel_id || "",
-                                          discord_webhook_url: s().discord_webhook_url || "",
+                                          discord_bot_token: integDraft().discord_bot_token || "",
+                                          discord_channel_id: integDraft().discord_channel_id || "",
+                                          discord_webhook_url: integDraft().discord_webhook_url || "",
                                         })
                                       }
                                     >
@@ -6180,10 +6513,11 @@ export function SettingsModal(props: SettingsModalProps) {
                           const triggerUrl = () => {
                             const origin =
                               typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
+                            return `${origin}/api/webhooks/trigger`;
+                          };
+                          const secretHeaderLine = () => {
                             const sec = (s().webhook_trigger_secret || "").trim();
-                            return sec
-                              ? `${origin}/api/webhooks/trigger?secret=${encodeURIComponent(sec)}`
-                              : `${origin}/api/webhooks/trigger`;
+                            return sec ? `X-Duet-Secret: ${sec}` : "";
                           };
                           return (
                             <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
@@ -6208,12 +6542,23 @@ export function SettingsModal(props: SettingsModalProps) {
                                   >
                                     Copy URL
                                   </button>
+                                  <Show when={secretHeaderLine()}>
+                                    <button
+                                      type="button"
+                                      class="conn-act-btn quiet"
+                                      title="Copy X-Duet-Secret header"
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(secretHeaderLine());
+                                        setIntegStatus("webhook-trigger", true, "Copied X-Duet-Secret header ✓");
+                                      }}
+                                    >
+                                      Copy Header
+                                    </button>
+                                  </Show>
                                   <button
                                     type="button"
                                     class={`conn-act-btn ${isEditing() ? "active" : ""}`}
-                                    onClick={() =>
-                                      setEditingIntegId(isEditing() ? "" : "webhook-trigger")
-                                    }
+                                    onClick={() => openIntegrationDrawer("webhook-trigger")}
                                   >
                                     {isEditing() ? "Done" : "Configure"}
                                   </button>
@@ -6230,8 +6575,8 @@ export function SettingsModal(props: SettingsModalProps) {
                                   onSubmit={(e) => {
                                     e.preventDefault();
                                     void saveIntegrationPatch("webhook-trigger", {
-                                      webhook_trigger_label: s().webhook_trigger_label || "duet",
-                                      webhook_trigger_secret: s().webhook_trigger_secret || "",
+                                      webhook_trigger_label: integDraft().webhook_trigger_label || "duet",
+                                      webhook_trigger_secret: integDraft().webhook_trigger_secret || "",
                                     });
                                   }}
                                 >
@@ -6242,9 +6587,9 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input"
                                         type="text"
                                         placeholder="duet"
-                                        value={s().webhook_trigger_label || ""}
+                                        value={integDraft().webhook_trigger_label || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             webhook_trigger_label: e.currentTarget.value,
                                           }))
@@ -6252,14 +6597,14 @@ export function SettingsModal(props: SettingsModalProps) {
                                       />
                                     </label>
                                     <label class="ws-preset-field">
-                                      <span>Shared Secret (X-Duet-Secret / ?secret=)</span>
+                                      <span>Shared Secret (pass via X-Duet-Secret header)</span>
                                       <input
                                         class="ws-slim-input"
                                         type="password"
                                         placeholder="Optional shared secret"
-                                        value={s().webhook_trigger_secret || ""}
+                                        value={integDraft().webhook_trigger_secret || ""}
                                         onInput={(e) =>
-                                          setAppSettings((prev) => ({
+                                          setIntegDraft((prev) => ({
                                             ...prev,
                                             webhook_trigger_secret: e.currentTarget.value,
                                           }))
@@ -6275,7 +6620,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                     <button
                                       type="button"
                                       class="mini-btn"
-                                      onClick={() => setEditingIntegId("")}
+                                      onClick={() => closeIntegrationDrawer()}
                                     >
                                       Cancel
                                     </button>
@@ -6538,8 +6883,8 @@ export function SettingsModal(props: SettingsModalProps) {
                         </div>
                         <Show when={schWebhookSecret().trim()}>
                           <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
-                            <span>Secret preview:</span>
-                            <RedactedText text={schWebhookSecret()} mono />
+                            <span>HMAC secret set:</span>
+                            <span class="mono">•••••••••••• (masked)</span>
                           </div>
                         </Show>
                       </Show>
@@ -6748,28 +7093,66 @@ export function SettingsModal(props: SettingsModalProps) {
                                 type="button"
                                 class="mini-btn"
                                 onClick={() =>
-                                  void api.scheduleToggle(sch().id).then(() => loadSchedules())
+                                  void api
+                                    .scheduleToggle(sch().id)
+                                    .then(() => loadSchedules())
+                                    .catch((err) =>
+                                      notifyUser(
+                                        err instanceof Error ? err.message : "Failed toggling schedule",
+                                        false,
+                                      ),
+                                    )
                                 }
                               >
                                 {sch().enabled ? "Pause" : "Resume"}
                               </button>
-                              <button
-                                type="button"
-                                class="mini-btn"
-                                onClick={() =>
-                                  void api.scheduleDelete(sch().id).then(() => {
-                                    const delId = sch().id;
-                                    const nextCache = { ...schExtendedCache() };
-                                    delete nextCache[delId];
-                                    setSchExtendedCache(nextCache);
-                                    saveScheduleMetaCache(nextCache);
-                                    if (editingSchId() === delId) resetScheduleForm();
-                                    void loadSchedules();
-                                  })
+                              <Show
+                                when={confirmDeleteSchId() === sch().id}
+                                fallback={
+                                  <button
+                                    type="button"
+                                    class="mini-btn"
+                                    onClick={() => setConfirmDeleteSchId(sch().id)}
+                                  >
+                                    Delete
+                                  </button>
                                 }
                               >
-                                Delete
-                              </button>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                  onClick={() => {
+                                    const delId = sch().id;
+                                    setConfirmDeleteSchId("");
+                                    void api
+                                      .scheduleDelete(delId)
+                                      .then(() => {
+                                        const nextCache = { ...schExtendedCache() };
+                                        delete nextCache[delId];
+                                        setSchExtendedCache(nextCache);
+                                        saveScheduleMetaCache(nextCache);
+                                        if (editingSchId() === delId) resetScheduleForm();
+                                        void loadSchedules();
+                                      })
+                                      .catch((err) =>
+                                        notifyUser(
+                                          err instanceof Error ? err.message : "Failed deleting schedule",
+                                          false,
+                                        ),
+                                      );
+                                  }}
+                                >
+                                  Confirm delete?
+                                </button>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() => setConfirmDeleteSchId("")}
+                                >
+                                  Cancel
+                                </button>
+                              </Show>
                             </div>
                             <div class="settings-prov-detail">{sch().prompt}</div>
 
@@ -7677,7 +8060,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           onInput={(e) => {
                             const v = e.currentTarget.value;
                             setSecretVal(v);
-                            if (v.trim().startsWith("op://")) setSecretSource("one_password");
+                            setSecretSource(v.trim().startsWith("op://") ? "one_password" : "stored");
                           }}
                         />
                       </label>
@@ -7745,7 +8128,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                         when={isOp() && sec().op_ref}
                                         fallback={<span>•••••••••••• (write-only)</span>}
                                       >
-                                        <RedactedText text={sec().op_ref} mono />
+                                        <RedactedText text={sec().op_ref} mono autoHideMs={15000} />
                                       </Show>
                                     </span>
                                     <Show when={sec().updated_at}>
@@ -7773,15 +8156,38 @@ export function SettingsModal(props: SettingsModalProps) {
                                       >
                                         Rotate
                                       </button>
-                                      <button
-                                        type="button"
-                                        class="conn-del-btn"
-                                        title={`Delete ${sec().key}`}
-                                        disabled={secretBusy()}
-                                        onClick={() => void deleteSecretEntry(sec().key)}
+                                      <Show
+                                        when={confirmDeleteSecretKey() === sec().key}
+                                        fallback={
+                                          <button
+                                            type="button"
+                                            class="conn-del-btn"
+                                            title={`Delete ${sec().key}`}
+                                            disabled={secretBusy()}
+                                            onClick={() => setConfirmDeleteSecretKey(sec().key)}
+                                          >
+                                            ×
+                                          </button>
+                                        }
                                       >
-                                        ×
-                                      </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                                          disabled={secretBusy()}
+                                          onClick={() => void deleteSecretEntry(sec().key)}
+                                        >
+                                          Confirm?
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="conn-act-btn"
+                                          disabled={secretBusy()}
+                                          onClick={() => setConfirmDeleteSecretKey("")}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </Show>
                                     </div>
                                   </div>
                                   <Show when={testRes()}>
@@ -7821,7 +8227,11 @@ export function SettingsModal(props: SettingsModalProps) {
                       onInput={(e) => {
                         const q = e.currentTarget.value;
                         setArchiveQuery(q);
-                        void loadArchivedRuns(q);
+                        clearArchiveSearchTimer();
+                        archiveSearchTimer = window.setTimeout(() => {
+                          archiveSearchTimer = null;
+                          void loadArchivedRuns(q);
+                        }, 200);
                       }}
                     />
                     <span class="tp-tag">{archivedRuns().length} archived</span>

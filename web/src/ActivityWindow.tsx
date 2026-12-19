@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { IconChevronDown, IconTerminal } from "./icons";
 import type { EventRecord, RunPromptRecord } from "./types";
 
@@ -15,7 +15,25 @@ export function getSavedToolVisibility(): ToolVisibilityMode {
   return "all";
 }
 
+const [sharedToolVis, setSharedToolVis] = createSignal<ToolVisibilityMode>(getSavedToolVisibility());
+let sharedVisListenersAttached = false;
+
+function ensureSharedVisListeners(): void {
+  if (sharedVisListenersAttached || typeof window === "undefined") return;
+  sharedVisListenersAttached = true;
+  window.addEventListener(TOOL_VISIBILITY_EVENT, (e: Event) => {
+    const detail = (e as CustomEvent<ToolVisibilityMode>).detail;
+    if (detail === "all" || detail === "hide_ok" || detail === "zen") {
+      setSharedToolVis(detail);
+    }
+  });
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (e.key === TOOL_VISIBILITY_KEY) setSharedToolVis(getSavedToolVisibility());
+  });
+}
+
 export function setSavedToolVisibility(mode: ToolVisibilityMode): void {
+  setSharedToolVis(mode);
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(TOOL_VISIBILITY_KEY, mode);
@@ -62,27 +80,46 @@ function summarizeApprovalPrompt(p: RunPromptRecord): {
 }
 
 function latestSummaryLine(text: string): string {
-  const lines = text.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const clean = lines[i].trim();
-    if (clean) {
-      return clean.length > 140 ? `${clean.slice(0, 140)}…` : clean;
+  let end = text.length;
+  while (end > 0) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const line = text.slice(nl + 1, end).trim();
+    if (line) {
+      return line.length > 140 ? `${line.slice(0, 140)}…` : line;
+    }
+    if (nl < 0) break;
+    end = nl;
+  }
+  return "";
+}
+
+function firstSummaryLine(text: string): string {
+  const nl = text.indexOf("\n");
+  const first = (nl >= 0 ? text.slice(0, nl) : text).trim();
+  return first.length > 140 ? `${first.slice(0, 140)}…` : first;
+}
+
+function lastNonWhitespaceChar(text: string): string {
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+      return ch;
     }
   }
   return "";
 }
 
-function parseEntryMeta(category: TimelineEntry["category"], text: string): {
+function parseEntryMeta(category: TimelineEntry["category"], text: string, computeSummary = true): {
   summary: string;
   failed: boolean;
   exitCode: number | null;
   mcpServer: string;
 } {
-  const firstLine =
-    category === "thought"
+  const summary = !computeSummary
+    ? ""
+    : category === "thought"
       ? latestSummaryLine(text)
-      : (text.split("\n")[0] || "").trim();
-  const summary = firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine;
+      : firstSummaryLine(text);
 
   let exitCode: number | null = null;
   const exitMatch = text.match(/\bexit(?:ed)?(?:\s+(?:code|status|with))?\s*[:=]?\s*(-?\d+)\b/i);
@@ -111,6 +148,22 @@ function parseEntryMeta(category: TimelineEntry["category"], text: string): {
 
 function normalizeTimeline(events: EventRecord[], approvals?: RunPromptRecord[]): TimelineEntry[] {
   const out: TimelineEntry[] = [];
+  let activeThoughtParts: string[] | null = null;
+  let activeThoughtLen = 0;
+  let activeThoughtTailChar = "";
+
+  const flushThought = () => {
+    if (!activeThoughtParts) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.category === "thought") {
+      prev.text = activeThoughtParts.length === 1 ? activeThoughtParts[0] : activeThoughtParts.join("");
+      prev.summary = latestSummaryLine(prev.text);
+    }
+    activeThoughtParts = null;
+    activeThoughtLen = 0;
+    activeThoughtTailChar = "";
+  };
+
   for (const ev of events) {
     const isCommand =
       ev.kind === "command" ||
@@ -121,16 +174,45 @@ function normalizeTimeline(events: EventRecord[], approvals?: RunPromptRecord[])
     // Merge consecutive streamed native thought deltas smoothly while preserving distinct
     // full reasoning blocks (e.g. T3 Code reasoning items) as clean separate paragraphs.
     const prev = out[out.length - 1];
-    if (category === "thought" && prev && prev.category === "thought") {
-      const bothFullBlocks = prev.text.length > 40 && ev.text.length > 40;
+    if (category === "thought" && prev && prev.category === "thought" && activeThoughtParts) {
+      const bothFullBlocks = activeThoughtLen > 40 && ev.text.length > 40;
       const needsBreak =
         bothFullBlocks ||
         (ev.ts - prev.ts > 220 &&
-          prev.text.length > 24 &&
-          /[.!?:\n]$/.test(prev.text.trim()));
-      prev.text = needsBreak ? `${prev.text}\n\n${ev.text}` : `${prev.text}${ev.text}`;
-      prev.summary = latestSummaryLine(prev.text) || prev.summary;
+          activeThoughtLen > 24 &&
+          (activeThoughtTailChar === "." ||
+            activeThoughtTailChar === "!" ||
+            activeThoughtTailChar === "?" ||
+            activeThoughtTailChar === ":"));
+      if (needsBreak) {
+        activeThoughtParts.push("\n\n", ev.text);
+        activeThoughtLen += 2 + ev.text.length;
+      } else {
+        activeThoughtParts.push(ev.text);
+        activeThoughtLen += ev.text.length;
+      }
+      const nextTail = lastNonWhitespaceChar(ev.text);
+      if (nextTail) activeThoughtTailChar = nextTail;
       prev.ts = ev.ts;
+      continue;
+    }
+
+    flushThought();
+
+    if (category === "thought") {
+      activeThoughtParts = [ev.text];
+      activeThoughtLen = ev.text.length;
+      activeThoughtTailChar = lastNonWhitespaceChar(ev.text);
+      out.push({
+        key: `${out.length}-thought`,
+        category: "thought",
+        text: ev.text,
+        summary: "",
+        ts: ev.ts,
+        failed: false,
+        exitCode: null,
+        mcpServer: "",
+      });
       continue;
     }
 
@@ -146,6 +228,8 @@ function normalizeTimeline(events: EventRecord[], approvals?: RunPromptRecord[])
       mcpServer: meta.mcpServer,
     });
   }
+
+  flushThought();
 
   if (approvals && approvals.length > 0) {
     for (const p of approvals) {
@@ -225,41 +309,27 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const [userToggled, setUserToggled] = createSignal(false);
   const [taller, setTaller] = createSignal(false);
   const [filter, setFilter] = createSignal<"all" | "thought" | "command" | "approval">("all");
-  const [localVis, setLocalVis] = createSignal<ToolVisibilityMode>(getSavedToolVisibility());
   const [expandedRowKeys, setExpandedRowKeys] = createSignal<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = createSignal("");
   let scrollRef: HTMLDivElement | undefined;
   let livePeekRef: HTMLDivElement | undefined;
+  let scrollRafId = 0;
 
-  const toolVis = () => props.toolVisibility ?? localVis();
+  ensureSharedVisListeners();
+
+  onCleanup(() => {
+    if (scrollRafId) {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = 0;
+    }
+  });
+
+  const toolVis = () => props.toolVisibility ?? sharedToolVis();
 
   const updateToolVis = (mode: ToolVisibilityMode) => {
-    setLocalVis(mode);
     setSavedToolVisibility(mode);
     props.onToolVisibilityChange?.(mode);
   };
-
-  // Sync visibility changes from other ActivityWindow instances or Settings
-  createEffect(
-    () => true,
-    () => {
-      const onVis = (e: Event) => {
-        const detail = (e as CustomEvent<ToolVisibilityMode>).detail;
-        if (detail === "all" || detail === "hide_ok" || detail === "zen") {
-          setLocalVis(detail);
-        }
-      };
-      const onStorage = (e: StorageEvent) => {
-        if (e.key === TOOL_VISIBILITY_KEY) setLocalVis(getSavedToolVisibility());
-      };
-      window.addEventListener(TOOL_VISIBILITY_EVENT, onVis);
-      window.addEventListener("storage", onStorage);
-      return () => {
-        window.removeEventListener(TOOL_VISIBILITY_EVENT, onVis);
-        window.removeEventListener("storage", onStorage);
-      };
-    },
-  );
 
   // Auto-collapse into quiet "Worked for X.Xs" once finished unless the user manually toggled it open.
   createEffect(
@@ -287,11 +357,26 @@ export function ActivityWindow(props: ActivityWindowProps) {
     },
   });
 
-  const thoughtCount = createMemo(() => items().filter((i) => i.category === "thought").length);
-  const cmdCount = createMemo(() => items().filter((i) => i.category === "command").length);
-  const toolCount = createMemo(() => items().filter((i) => i.category === "tool").length);
-  const approvalCount = createMemo(() => items().filter((i) => i.category === "approval").length);
-  const failedCount = createMemo(() => items().filter((i) => i.failed).length);
+  const counts = createMemo(() => {
+    let thought = 0;
+    let cmd = 0;
+    let tool = 0;
+    let approval = 0;
+    let failed = 0;
+    for (const item of items()) {
+      if (item.category === "thought") thought += 1;
+      else if (item.category === "command") cmd += 1;
+      else if (item.category === "tool") tool += 1;
+      else if (item.category === "approval") approval += 1;
+      if (item.failed) failed += 1;
+    }
+    return { thought, cmd, tool, approval, failed };
+  });
+  const thoughtCount = () => counts().thought;
+  const cmdCount = () => counts().cmd;
+  const toolCount = () => counts().tool;
+  const approvalCount = () => counts().approval;
+  const failedCount = () => counts().failed;
 
   const visibilityFilteredItems = createMemo(() => {
     const mode = toolVis();
@@ -362,11 +447,13 @@ export function ActivityWindow(props: ActivityWindowProps) {
     return items().length > 0 ? `${head} · ${items().length} steps` : head;
   });
 
-  // Auto-scroll live peek or expanded window while streaming
+  // Auto-scroll live peek or expanded window while streaming (deduplicated RAF)
   createEffect(
     () => [expanded(), visibleItems().length, props.events.length] as const,
     ([isOpen]) => {
-      requestAnimationFrame(() => {
+      if (scrollRafId) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = 0;
         const el = isOpen ? scrollRef : livePeekRef;
         if (!el) return;
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;

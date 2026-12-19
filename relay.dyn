@@ -18,7 +18,68 @@ use "std/time"
 
 const MaxRelayMachines: usize = 32
 const MaxRelayPending: usize = 48
-const MaxStaticAssets: usize = 512
+const MaxStaticAssets: usize = 2048
+const MaxRelayLocalRespBytes: usize = 2 * MiB
+
+nocopy struct UniqueTmpSeq {
+  lock: sync.Mutex,
+  seq: u64,
+}
+
+g_tmp_seq: UniqueTmpSeq
+
+fn next_unique_seq() u64 {
+  sync.lock(&g_tmp_seq.lock)
+  g_tmp_seq.seq += 1
+  val := g_tmp_seq.seq
+  sync.unlock(&g_tmp_seq.lock)
+  return val
+}
+
+fn ensure_private_tmp_dir() bool {
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    if !fs.exists(".duet") { return false }
+  }
+  _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
+    if !fs.exists(".duet/tmp") { return false }
+  }
+  return true
+}
+
+fn write_private_bytes(path: str, data: []const u8) bool {
+  _ = fs.remove(path) catch {}
+  f := fs.create_private(path) catch { return false }
+  defer fs.close(&f)
+  fs.set_permissions(&f, 0o600) catch {}
+  fs.write(&f, data) catch { return false }
+  return true
+}
+
+fn curl_config_escape(s: str) str in region {
+  b := strings.make_builder(s.len + 8)
+  for i in 0..s.len {
+    c := s[i]
+    if c == '\r' || c == '\n' || c == 0 { continue }
+    if c == '\\' || c == '"' {
+      strings.push_byte(&b, '\\')
+    }
+    strings.push_byte(&b, c)
+  }
+  return strings.text(&b)
+}
+
+fn write_curl_headers_config(path: str, headers: []const str) bool {
+  region {
+    b := strings.make_builder(256)
+    for h in headers {
+      if h.len == 0 { continue }
+      strings.push(&b, `header = "`)
+      strings.push(&b, curl_config_escape(h))
+      strings.push(&b, "\"\n")
+    }
+    return write_private_text(path, strings.text(&b))
+  }
+}
 
 // ============================================================
 // BASE64 ENCODER (complements decode_base64 in files.dyn)
@@ -236,20 +297,49 @@ fn relay_exec_local_request(
     eff_path = strings.format("{}{}once=1", eff_path, sep)
   }
   local_url := strings.format("http://127.0.0.1:{}{}", local_port, eff_path)
-  _ = fs.make_directory_all(".duet/tmp") catch {}
-  rand_tag := generate_random_hex(8)
+  _ = ensure_private_tmp_dir()
+  rand_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
   body_tmp := strings.format(".duet/tmp/rly-body-{}.bin", rand_tag)
   in_tmp := strings.format(".duet/tmp/rly-in-{}.bin", rand_tag)
+  cfg_tmp := strings.format(".duet/tmp/rly-cfg-{}.cfg", rand_tag)
   defer {
     _ = fs.remove(body_tmp) catch {}
     _ = fs.remove(in_tmp) catch {}
+    _ = fs.remove(cfg_tmp) catch {}
   }
 
-  argv_buf: [24]str
+  // Pre-create output file with 0600 permissions so response body is never world-readable
+  _ = write_private_text(body_tmp, "")
+
+  // Put headers (including Authorization) into a 0600 curl config file so secrets never leak in argv
+  hdrs_buf: [3]str
+  hc: usize = 0
+  hdrs_buf[hc] = "X-Duet-Proxied: 1"
+  hc += 1
+  if poll.content_type.len > 0 {
+    hdrs_buf[hc] = strings.format("Content-Type: {}", poll.content_type)
+    hc += 1
+  }
+  if poll.auth_header.len > 0 {
+    hdrs_buf[hc] = strings.format("Authorization: {}", poll.auth_header)
+    hc += 1
+  }
+  if !write_curl_headers_config(cfg_tmp, hdrs_buf[..hc]) {
+    return RelayRespondRequest{
+      req_id: poll.req_id,
+      status: 500,
+      content_type: "application/json",
+      body_b64: encode_base64(`{"error":"failed to write private curl config"}`),
+    }
+  }
+
+  argv_buf: [25]str
   ac: usize = 0
   argv_buf[ac] = curl
   ac += 1
   argv_buf[ac] = "-sS"
+  ac += 1
+  argv_buf[ac] = "--globoff"
   ac += 1
   argv_buf[ac] = "--proto"
   ac += 1
@@ -258,6 +348,10 @@ fn relay_exec_local_request(
   argv_buf[ac] = "--max-time"
   ac += 1
   argv_buf[ac] = "20"
+  ac += 1
+  argv_buf[ac] = "-K"
+  ac += 1
+  argv_buf[ac] = cfg_tmp
   ac += 1
   argv_buf[ac] = "-X"
   ac += 1
@@ -271,27 +365,17 @@ fn relay_exec_local_request(
   ac += 1
   argv_buf[ac] = "%{http_code}\n%{content_type}"
   ac += 1
-  // Always mark relayed requests so local duet server enforces paired-device authentication!
-  argv_buf[ac] = "-H"
-  ac += 1
-  argv_buf[ac] = "X-Duet-Proxied: 1"
-  ac += 1
-  if poll.content_type.len > 0 {
-    argv_buf[ac] = "-H"
-    ac += 1
-    argv_buf[ac] = strings.format("Content-Type: {}", poll.content_type)
-    ac += 1
-  }
-  if poll.auth_header.len > 0 {
-    argv_buf[ac] = "-H"
-    ac += 1
-    argv_buf[ac] = strings.format("Authorization: {}", poll.auth_header)
-    ac += 1
-  }
   if poll.body_b64.len > 0 {
     raw_in := decode_base64(poll.body_b64)
     if raw_in.len > 0 {
-      _ = fs.write_all(in_tmp, raw_in) catch {}
+      if !write_private_bytes(in_tmp, raw_in) {
+        return RelayRespondRequest{
+          req_id: poll.req_id,
+          status: 500,
+          content_type: "application/json",
+          body_b64: encode_base64(`{"error":"failed to write private request body"}`),
+        }
+      }
       argv_buf[ac] = "--data-binary"
       ac += 1
       argv_buf[ac] = strings.format("@{}", in_tmp)
@@ -333,8 +417,21 @@ fn relay_exec_local_request(
     rest_ct := strings.trim(cap.output[nl + 1..])
     if rest_ct.len > 0 { ct = rest_ct }
   }
+  meta_ok := true
+  binfo := fs.metadata(body_tmp) catch {
+    meta_ok = false
+    break fs.Metadata{}
+  }
+  if meta_ok && binfo.size > MaxRelayLocalRespBytes {
+    return RelayRespondRequest{
+      req_id: poll.req_id,
+      status: 413,
+      content_type: "application/json",
+      body_b64: encode_base64(`{"error":"local response exceeds relay 2 MiB limit"}`),
+    }
+  }
   empty_body: []u8
-  raw_body := fs.read_all(body_tmp, 12 * MiB) catch empty_body
+  raw_body := fs.read_all(body_tmp, MaxRelayLocalRespBytes) catch empty_body
   return RelayRespondRequest{
     req_id: poll.req_id,
     status: status_code,
@@ -346,11 +443,25 @@ fn relay_exec_local_request(
 fn relay_tunnel_entry(args: *RelayTunnelArgs) {
   eng := args.eng
   local_port := args.local_port
+  last_reg_ms: i64 = 0
+  backoff_secs: i64 = 2
+  mtok_buf: [64]u8
+  mtok_len: usize = 0
+  last_url_buf: [256]u8
+  last_url_len: usize = 0
+  last_mid_buf: [64]u8
+  last_mid_len: usize = 0
+  last_sec_buf: [256]u8
+  last_sec_len: usize = 0
+
   for {
     sleep_secs: i64 = 0
     region {
       st := load_relay_status(eng)
       if !st.enabled || st.url.len == 0 {
+        mtok_len = 0
+        last_reg_ms = 0
+        backoff_secs = 2
         sleep_secs = 3
       } else {
         secret := strings.trim(get_kv_setting_db(eng, "relay_secret"))
@@ -365,66 +476,195 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
           relay_rt_set_state(false, "Relay URL must start with http:// or https://")
           sleep_secs = 10
         } else {
-          // 1. Register / heartbeat machine
-          reg_body := json.marshal<RelayRegisterRequest>(RelayRegisterRequest{
-            machine_id: st.machine_id,
-            name: st.machine_name,
-            secret: secret,
-          }) catch ""
-          reg_url := strings.format("{}/api/relay/register", st.url)
-          reg_argv: [14]str = [
-            curl, "-sS", "--proto", "=http,https", "--max-time", "8", "-X", "POST",
-            "-H", "Content-Type: application/json",
-            "-d", reg_body, "--", reg_url,
-          ]
+          _ = ensure_private_tmp_dir()
+          // Reset registration state if target URL, machine_id, or secret changed
+          prev_url := strings.from_bytes(last_url_buf[..last_url_len])
+          prev_mid := strings.from_bytes(last_mid_buf[..last_mid_len])
+          prev_sec := strings.from_bytes(last_sec_buf[..last_sec_len])
+          if prev_url != st.url || prev_mid != st.machine_id || prev_sec != secret {
+            mtok_len = 0
+            last_reg_ms = 0
+            backoff_secs = 2
+            last_url_len = copy_fixed(last_url_buf[..], st.url)
+            last_mid_len = copy_fixed(last_mid_buf[..], st.machine_id)
+            last_sec_len = copy_fixed(last_sec_buf[..], secret)
+          }
+
+          now_ms := unix_ms()
+          need_reg := mtok_len == 0 || (now_ms - last_reg_ms) >= 15_000
           reg_ok := true
-          reg_cap := run_lab_cmd_timeout(curl, reg_argv[..], ".", 64 * KiB, 10) catch {
-            relay_rt_set_state(false, "Cannot reach relay server")
-            reg_ok = false
-            sleep_secs = 5
-            break CmdCaptured{}
-          }
-          if reg_ok && reg_cap.exit.code != 0 {
-            relay_rt_set_state(false, "Relay registration failed")
-            reg_ok = false
-            sleep_secs = 5
-          }
-          if reg_ok {
-            relay_rt_set_state(true, "")
-            // 2. Long-poll for proxied HTTP requests (secret in Authorization header, never URL)
-            poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
-            poll_auth := strings.format("Authorization: Bearer {}", secret)
-            poll_argv: [10]str = [
-              curl, "-sS", "--proto", "=http,https", "--max-time", "22",
-              "-H", poll_auth, "--", poll_url,
-            ]
-            poll_ok := true
-            poll_cap := run_lab_cmd_timeout(curl, poll_argv[..], ".", 4 * MiB, 25) catch {
-              relay_rt_set_state(false, "Relay poll connection dropped")
-              poll_ok = false
-              sleep_secs = 3
-              break CmdCaptured{}
+          if need_reg {
+            // 1. Register / heartbeat machine (secret & machine token in 0600 curl config, never argv)
+            reg_body := json.marshal<RelayRegisterRequest>(RelayRegisterRequest{
+              machine_id: st.machine_id,
+              name: st.machine_name,
+              secret: "",
+            }) catch ""
+            reg_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
+            reg_body_tmp := strings.format(".duet/tmp/rly-reg-{}.json", reg_tag)
+            reg_cfg_tmp := strings.format(".duet/tmp/rly-reg-{}.cfg", reg_tag)
+            defer {
+              _ = fs.remove(reg_body_tmp) catch {}
+              _ = fs.remove(reg_cfg_tmp) catch {}
             }
-            if poll_ok && poll_cap.exit.code == 0 && strings.trim(poll_cap.output).len > 0 {
-              parsed := json.unmarshal<RelayPollResponse>(poll_cap.output) catch {
-                break RelayPollResponse{}
+            reg_hdrs: [3]str
+            rhc: usize = 0
+            reg_hdrs[rhc] = "Content-Type: application/json"
+            rhc += 1
+            if secret.len > 0 {
+              reg_hdrs[rhc] = strings.format("X-Relay-Secret: {}", secret)
+              rhc += 1
+            }
+            if mtok_len > 0 {
+              reg_hdrs[rhc] = strings.format("X-Machine-Token: {}", strings.from_bytes(mtok_buf[..mtok_len]))
+              rhc += 1
+            }
+            if !write_private_text(reg_body_tmp, reg_body) || !write_curl_headers_config(reg_cfg_tmp, reg_hdrs[..rhc]) {
+              relay_rt_set_state(false, "Failed to write private relay registration files")
+              reg_ok = false
+              sleep_secs = backoff_secs
+              if backoff_secs < 30 { backoff_secs *= 2 }
+              if backoff_secs > 30 { backoff_secs = 30 }
+            } else {
+              reg_url := strings.format("{}/api/relay/register", st.url)
+              reg_argv: [15]str = [
+                curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "8",
+                "-K", reg_cfg_tmp, "-X", "POST",
+                "--data-binary", strings.format("@{}", reg_body_tmp),
+                "--",
+              ]
+              // Append URL cleanly
+              reg_full: [16]str
+              for i in 0..15 { reg_full[i] = reg_argv[i] }
+              reg_full[15] = reg_url
+              reg_cap := run_lab_cmd_timeout(curl, reg_full[..], ".", 64 * KiB, 10) catch {
+                relay_rt_set_state(false, "Cannot reach relay server")
+                reg_ok = false
+                mtok_len = 0
+                last_reg_ms = 0
+                sleep_secs = backoff_secs
+                if backoff_secs < 30 { backoff_secs *= 2 }
+                if backoff_secs > 30 { backoff_secs = 30 }
+                break CmdCaptured{}
               }
-              if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
-                resp := relay_exec_local_request(curl, local_port, &parsed)
-                resp.secret = secret
-                resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
-                _ = fs.make_directory_all(".duet/tmp") catch {}
-                resp_tmp := strings.format(".duet/tmp/rly-rsp-{}.json", generate_random_hex(8))
-                _ = fs.write_text(resp_tmp, resp_json) catch {}
-                resp_url := strings.format("{}/api/relay/respond", st.url)
-                resp_argv: [14]str = [
-                  curl, "-sS", "--proto", "=http,https", "--max-time", "15", "-X", "POST",
-                  "-H", "Content-Type: application/json",
-                  "--data-binary", strings.format("@{}", resp_tmp),
-                  "--", resp_url,
-                ]
-                _ = run_lab_cmd_timeout(curl, resp_argv[..], ".", 64 * KiB, 18) catch { break CmdCaptured{} }
-                _ = fs.remove(resp_tmp) catch {}
+              if reg_ok {
+                if reg_cap.timed_out || reg_cap.exit.code != 0 {
+                  relay_rt_set_state(false, "Relay registration rejected (check secret/URL)")
+                  reg_ok = false
+                  mtok_len = 0
+                  last_reg_ms = 0
+                  sleep_secs = backoff_secs
+                  if backoff_secs < 30 { backoff_secs *= 2 }
+                  if backoff_secs > 30 { backoff_secs = 30 }
+                } else {
+                  reg_resp := json.unmarshal<RelayRegisterResponse>(reg_cap.output) catch {
+                    break RelayRegisterResponse{}
+                  }
+                  if !reg_resp.ok || reg_resp.machine_token.len == 0 {
+                    relay_rt_set_state(false, "Invalid relay registration response")
+                    reg_ok = false
+                    mtok_len = 0
+                    last_reg_ms = 0
+                    sleep_secs = backoff_secs
+                    if backoff_secs < 30 { backoff_secs *= 2 }
+                    if backoff_secs > 30 { backoff_secs = 30 }
+                  } else {
+                    mtok_len = copy_fixed(mtok_buf[..], reg_resp.machine_token)
+                    last_reg_ms = unix_ms()
+                    backoff_secs = 2
+                    relay_rt_set_state(true, "")
+                  }
+                }
+              }
+            }
+          }
+
+          if reg_ok && mtok_len > 0 {
+            cur_mtok := strings.from_bytes(mtok_buf[..mtok_len])
+            // 2. Long-poll for proxied HTTP requests (credentials in 0600 curl config, never argv/URL)
+            poll_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
+            poll_cfg_tmp := strings.format(".duet/tmp/rly-poll-{}.cfg", poll_tag)
+            defer { _ = fs.remove(poll_cfg_tmp) catch {} }
+            poll_hdrs: [2]str
+            phc: usize = 0
+            if secret.len > 0 {
+              poll_hdrs[phc] = strings.format("X-Relay-Secret: {}", secret)
+              phc += 1
+            }
+            poll_hdrs[phc] = strings.format("X-Machine-Token: {}", cur_mtok)
+            phc += 1
+            if !write_curl_headers_config(poll_cfg_tmp, poll_hdrs[..phc]) {
+              relay_rt_set_state(false, "Failed to write private relay poll config")
+              sleep_secs = backoff_secs
+              if backoff_secs < 30 { backoff_secs *= 2 }
+              if backoff_secs > 30 { backoff_secs = 30 }
+            } else {
+              poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
+              poll_argv: [12]str = [
+                curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "22",
+                "-K", poll_cfg_tmp, "--", poll_url,
+              ]
+              poll_ok := true
+              poll_cap := run_lab_cmd_timeout(curl, poll_argv[..], ".", 4 * MiB, 25) catch {
+                relay_rt_set_state(false, "Relay poll connection dropped")
+                poll_ok = false
+                mtok_len = 0
+                last_reg_ms = 0
+                sleep_secs = backoff_secs
+                if backoff_secs < 30 { backoff_secs *= 2 }
+                if backoff_secs > 30 { backoff_secs = 30 }
+                break CmdCaptured{}
+              }
+              if poll_ok {
+                if poll_cap.timed_out || poll_cap.exit.code != 0 {
+                  relay_rt_set_state(false, "Relay poll rejected or failed")
+                  mtok_len = 0
+                  last_reg_ms = 0
+                  sleep_secs = backoff_secs
+                  if backoff_secs < 30 { backoff_secs *= 2 }
+                  if backoff_secs > 30 { backoff_secs = 30 }
+                } else {
+                  backoff_secs = 2
+                  relay_rt_set_state(true, "")
+                  if strings.trim(poll_cap.output).len > 0 {
+                    parsed := json.unmarshal<RelayPollResponse>(poll_cap.output) catch {
+                      break RelayPollResponse{}
+                    }
+                    if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
+                      resp := relay_exec_local_request(curl, local_port, &parsed)
+                      resp.machine_id = st.machine_id
+                      resp.secret = ""
+                      resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
+                      rsp_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
+                      resp_tmp := strings.format(".duet/tmp/rly-rsp-{}.json", rsp_tag)
+                      resp_cfg := strings.format(".duet/tmp/rly-rsp-{}.cfg", rsp_tag)
+                      defer {
+                        _ = fs.remove(resp_tmp) catch {}
+                        _ = fs.remove(resp_cfg) catch {}
+                      }
+                      rsp_hdrs: [3]str
+                      rshc: usize = 0
+                      rsp_hdrs[rshc] = "Content-Type: application/json"
+                      rshc += 1
+                      if secret.len > 0 {
+                        rsp_hdrs[rshc] = strings.format("X-Relay-Secret: {}", secret)
+                        rshc += 1
+                      }
+                      rsp_hdrs[rshc] = strings.format("X-Machine-Token: {}", cur_mtok)
+                      rshc += 1
+                      if write_private_text(resp_tmp, resp_json) && write_curl_headers_config(resp_cfg, rsp_hdrs[..rshc]) {
+                        resp_url := strings.format("{}/api/relay/respond", st.url)
+                        resp_argv: [16]str = [
+                          curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "15",
+                          "-K", resp_cfg, "-X", "POST",
+                          "--data-binary", strings.format("@{}", resp_tmp),
+                          "--", resp_url,
+                        ]
+                        _ = run_lab_cmd_timeout(curl, resp_argv[..], ".", 64 * KiB, 18) catch { break CmdCaptured{} }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -456,6 +696,8 @@ struct RelayMachineSlot {
   id_len: usize,
   name: [96]u8,
   name_len: usize,
+  token: [64]u8,
+  token_len: usize,
   last_seen: i64,
 }
 
@@ -512,13 +754,56 @@ fn copy_fixed(dst: []u8, src: str) usize {
   return n
 }
 
-fn relay_cors_headers() [4]http.Header {
-  return [
-    http.Header{ name: "Access-Control-Allow-Origin", value: "*" },
-    http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
-    http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token" },
-    http.Header{ name: "Access-Control-Max-Age", value: "86400" },
-  ]
+fn relay_is_allowed_origin(request: *const http.Request, origin: str) bool {
+  if !is_valid_origin_header(origin) { return false }
+  region {
+    o := strings.ascii_lower(trim_trailing_slash(strings.trim(origin)))
+    if is_loopback_origin(o) { return true }
+    host := strings.trim(http.request_header(request, "Host") catch "")
+    if host.len > 0 && origin_matches_host(o, host) { return true }
+  }
+  return false
+}
+
+fn relay_build_headers(request: *const http.Request, dst: []http.Header) usize {
+  n: usize = 0
+  dst[n] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+  n += 1
+  dst[n] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+  n += 1
+  dst[n] = http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" }
+  n += 1
+  origin := strings.trim(http.request_header(request, "Origin") catch "")
+  if relay_is_allowed_origin(request, origin) {
+    dst[n] = http.Header{ name: "Access-Control-Allow-Origin", value: origin }
+    n += 1
+    dst[n] = http.Header{ name: "Vary", value: "Origin" }
+    n += 1
+    dst[n] = http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" }
+    n += 1
+    dst[n] = http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, X-Relay-Secret, X-Machine-Token" }
+    n += 1
+    dst[n] = http.Header{ name: "Access-Control-Max-Age", value: "86400" }
+    n += 1
+  }
+  return n
+}
+
+fn relay_has_query_secret(request: *const http.Request) bool {
+  qbuf: [16]u8
+  qsec := http.query_or(request, "secret", qbuf[..], "") catch ""
+  if qsec.len > 0 { return true }
+  return strings.starts_with(request.query, "secret=") || strings.contains(request.query, "&secret=")
+}
+
+fn relay_extract_header_secret(request: *const http.Request) str {
+  hdr := strings.trim(http.request_header(request, "X-Relay-Secret") catch "")
+  if hdr.len > 0 { return hdr }
+  auth := strings.trim(http.request_header(request, "Authorization") catch "")
+  if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
+    return strings.trim(auth[7..])
+  }
+  return ""
 }
 
 fn relay_check_secret(app: *RelayServerApp, supplied: str) bool {
@@ -528,23 +813,29 @@ fn relay_check_secret(app: *RelayServerApp, supplied: str) bool {
 }
 
 fn relay_api_health(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
-  _ = request
   _ = app
-  hdrs := relay_cors_headers()
+  hdrs: [8]http.Header
+  hn := relay_build_headers(request, hdrs[..])
   try http.respond(
     response,
     `{"ok":true,"service":"duet-relay"}`,
-    http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] },
+    http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] },
   )
 }
 
 fn relay_api_register(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   region {
+    if relay_has_query_secret(request) {
+      try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
+      return
+    }
     req := json.unmarshal_bytes<RelayRegisterRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    if !relay_check_secret(app, req.secret) {
+    supplied := relay_extract_header_secret(request)
+    if supplied.len == 0 { supplied = req.secret }
+    if !relay_check_secret(app, supplied) {
       try send_api_error(response, 401, "invalid relay secret")
       return
     }
@@ -555,14 +846,18 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
     }
     mname := strings.trim(req.name)
     if mname.len == 0 { mname = mid }
+    presented_mtok := strings.trim(http.request_header(request, "X-Machine-Token") catch "")
     now := unix_ms()
+    fresh_tok := generate_random_hex(24)
 
     sync.lock(&app.lock)
     slot_idx: isize = -1
     stale_idx: isize = -1
+    existing_match := false
     for i in 0..MaxRelayMachines {
       if app.machines[i].active && strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]) == mid {
         slot_idx = #cast(isize, i)
+        existing_match = true
         break
       }
       if !app.machines[i].active && slot_idx < 0 {
@@ -577,25 +872,50 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 503, "relay machine registry full")
       return
     }
+    issued_buf: [64]u8
+    issued_len: usize = 0
     si := #cast(usize, slot_idx)
+    if existing_match && app.machines[si].token_len > 0 {
+      existing_tok := strings.from_bytes(app.machines[si].token[..app.machines[si].token_len])
+      if presented_mtok.len > 0 {
+        if !constant_time_eq(presented_mtok, existing_tok) {
+          sync.unlock(&app.lock)
+          try send_api_error(response, 401, "machine token mismatch")
+          return
+        }
+        issued_len = copy_fixed(issued_buf[..], existing_tok)
+      } else {
+        app.machines[si].token_len = copy_fixed(app.machines[si].token[..], fresh_tok)
+        issued_len = copy_fixed(issued_buf[..], fresh_tok)
+      }
+    } else {
+      app.machines[si].token_len = copy_fixed(app.machines[si].token[..], fresh_tok)
+      issued_len = copy_fixed(issued_buf[..], fresh_tok)
+    }
     app.machines[si].active = true
     app.machines[si].id_len = copy_fixed(app.machines[si].id[..], mid)
     app.machines[si].name_len = copy_fixed(app.machines[si].name[..], mname)
     app.machines[si].last_seen = now
     sync.unlock(&app.lock)
+    issued_token := #clone(strings.from_bytes(issued_buf[..issued_len]))
 
-    try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json" })
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
+    body := json.marshal<RelayRegisterResponse>(RelayRegisterResponse{
+      ok: true,
+      machine_token: issued_token,
+    }) catch `{"ok":true,"machine_token":""}`
+    try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
 fn relay_api_machines(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   region {
-    qbuf: [128]u8
-    supplied := http.query_or(request, "secret", qbuf[..], "") catch ""
-    if supplied.len == 0 {
-      auth := http.request_header(request, "Authorization") catch ""
-      if strings.starts_with(auth, "Bearer ") { supplied = strings.trim(auth[7..]) }
+    if relay_has_query_secret(request) {
+      try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
+      return
     }
+    supplied := relay_extract_header_secret(request)
     if !relay_check_secret(app, supplied) {
       try send_api_error(response, 401, "invalid relay secret")
       return
@@ -626,47 +946,64 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
       }
     }
 
-    hdrs := relay_cors_headers()
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
     body := json.marshal<RelayMachinesResponse>(RelayMachinesResponse{
       service: "duet-relay",
       machines: list[..cnt],
     }) catch ""
     if body.len == 0 { body = `{"service":"duet-relay","machines":[]}` }
-    try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..] })
+    try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
 fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   region {
-    mbuf: [128]u8
-    sbuf: [128]u8
-    mid := strings.trim(http.query_or(request, "machine_id", mbuf[..], "") catch "")
-    sec := ""
-    auth_hdr := http.request_header(request, "Authorization") catch ""
-    if strings.starts_with(auth_hdr, "Bearer ") || strings.starts_with(auth_hdr, "bearer ") {
-      sec = strings.trim(auth_hdr[7..])
-    }
-    if sec.len == 0 {
-      sec = strings.trim(http.query_or(request, "secret", sbuf[..], "") catch "")
-    }
-    if !relay_check_secret(app, sec) {
-      try send_api_error(response, 401, "invalid relay secret")
+    if relay_has_query_secret(request) {
+      try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
     }
+    mbuf: [128]u8
+    mid := strings.trim(http.query_or(request, "machine_id", mbuf[..], "") catch "")
     if !is_safe_relay_id(mid, 64) {
       try send_api_error(response, 400, "valid machine_id required")
       return
     }
+    hdr_secret := relay_extract_header_secret(request)
+    mtok := strings.trim(http.request_header(request, "X-Machine-Token") catch "")
+    if hdr_secret.len > 0 && !relay_check_secret(app, hdr_secret) {
+      // Allow Authorization: Bearer <machine_token> if X-Machine-Token wasn't set
+      if mtok.len == 0 {
+        mtok = hdr_secret
+      } else {
+        try send_api_error(response, 401, "invalid relay secret")
+        return
+      }
+    }
 
     deadline := unix_ms() + 18000
     sync.lock(&app.lock)
-    // Refresh machine heartbeat on poll
+    // Verify per-machine token ownership for `mid`
+    mach_idx: isize = -1
     for i in 0..MaxRelayMachines {
       if app.machines[i].active && strings.from_bytes(app.machines[i].id[..app.machines[i].id_len]) == mid {
-        app.machines[i].last_seen = unix_ms()
+        mach_idx = #cast(isize, i)
         break
       }
     }
+    if mach_idx < 0 {
+      sync.unlock(&app.lock)
+      try send_api_error(response, 401, "machine not registered")
+      return
+    }
+    mslot := &app.machines[#cast(usize, mach_idx)]
+    if mslot.token_len == 0 || !constant_time_eq(mtok, strings.from_bytes(mslot.token[..mslot.token_len])) {
+      sync.unlock(&app.lock)
+      try send_api_error(response, 401, "invalid machine token")
+      return
+    }
+    mslot.last_seen = unix_ms()
+
     found_idx: isize = -1
     for {
       for i in 0..MaxRelayPending {
@@ -684,6 +1021,8 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
       _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
     }
     sync.unlock(&app.lock)
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
     if found_idx >= 0 {
       p := &app.pending[#cast(usize, found_idx)]
       out := RelayPollResponse{
@@ -699,34 +1038,80 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
       p.polling = false
       sync.condition_broadcast(&app.cond)
       sync.unlock(&app.lock)
-      try send_json_value<RelayPollResponse>(response, 200, out)
+      body := json.marshal<RelayPollResponse>(out) catch `{"has_request":false}`
+      try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
       return
     }
-    try send_json_value<RelayPollResponse>(response, 200, RelayPollResponse{ has_request: false })
+    try http.respond(response, `{"has_request":false}`, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
 fn relay_api_respond(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   region {
+    if relay_has_query_secret(request) {
+      try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
+      return
+    }
     req := json.unmarshal_bytes<RelayRespondRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    if !relay_check_secret(app, req.secret) {
-      try send_api_error(response, 401, "invalid relay secret")
+    hdr_secret := relay_extract_header_secret(request)
+    mtok := strings.trim(http.request_header(request, "X-Machine-Token") catch "")
+    if hdr_secret.len > 0 && !relay_check_secret(app, hdr_secret) {
+      if mtok.len == 0 {
+        mtok = hdr_secret
+      } else {
+        try send_api_error(response, 401, "invalid relay secret")
+        return
+      }
+    }
+    if mtok.len == 0 {
+      try send_api_error(response, 401, "missing X-Machine-Token")
       return
     }
+
+    // Identify caller's machine_id strictly from its per-machine token and verify req_id ownership!
     slot_idx: isize = -1
+    wrong_owner := false
+    caller_mid_buf: [64]u8
+    caller_mid_len: usize = 0
     sync.lock(&app.lock)
+    for i in 0..MaxRelayMachines {
+      m := &app.machines[i]
+      if m.active && m.token_len > 0 && constant_time_eq(mtok, strings.from_bytes(m.token[..m.token_len])) {
+        caller_mid_len = copy_fixed(caller_mid_buf[..], strings.from_bytes(m.id[..m.id_len]))
+        break
+      }
+    }
+    if caller_mid_len == 0 {
+      sync.unlock(&app.lock)
+      try send_api_error(response, 401, "invalid machine token")
+      return
+    }
+    caller_mid := strings.from_bytes(caller_mid_buf[..caller_mid_len])
+    if req.machine_id.len > 0 && req.machine_id != caller_mid {
+      sync.unlock(&app.lock)
+      try send_api_error(response, 403, "machine_id does not match machine token")
+      return
+    }
     for i in 0..MaxRelayPending {
       p := &app.pending[i]
       if p.active && p.ready && !p.done && !p.responding && !p.releasing && strings.from_bytes(p.req_id[..p.req_id_len]) == req.req_id {
+        if strings.from_bytes(p.machine_id[..p.machine_id_len]) != caller_mid {
+          wrong_owner = true
+          break
+        }
         p.responding = true
         slot_idx = #cast(isize, i)
         break
       }
     }
     sync.unlock(&app.lock)
+    if wrong_owner {
+      try send_api_error(response, 403, "req_id does not belong to this machine")
+      return
+    }
     if slot_idx >= 0 {
       p := &app.pending[#cast(usize, slot_idx)]
       p.resp_status = req.status
@@ -741,7 +1126,9 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
       sync.condition_broadcast(&app.cond)
       sync.unlock(&app.lock)
     }
-    try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json" })
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
+    try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
@@ -798,14 +1185,19 @@ fn relay_proxy_machine_request(
       try send_api_error(response, 503, "target machine is offline or unknown")
       return
     }
+    // Enforce per-machine pending quota (max 16) so one target cannot starve all MaxRelayPending slots
+    mach_pending: usize = 0
     slot_idx: isize = -1
     for i in 0..MaxRelayPending {
-      if !app.pending[i].active {
+      if app.pending[i].active {
+        if strings.from_bytes(app.pending[i].machine_id[..app.pending[i].machine_id_len]) == mid {
+          mach_pending += 1
+        }
+      } else if slot_idx < 0 {
         slot_idx = #cast(isize, i)
-        break
       }
     }
-    if slot_idx < 0 {
+    if slot_idx < 0 || mach_pending >= 16 {
       sync.unlock(&app.lock)
       try send_api_error(response, 503, "relay busy")
       return
@@ -889,18 +1281,33 @@ fn relay_proxy_machine_request(
     slot.machine_id_len = 0
     sync.unlock(&app.lock)
 
-    hdrs := relay_cors_headers()
+    hdrs: [10]http.Header
+    hn := relay_build_headers(request, hdrs[..8])
     if !done {
       try http.respond(
         response,
         `{"error":"machine tunnel timed out — ensure duet serve is connected to relay"}`,
-        http.ResponseOptions{ status: 504, content_type: "application/json", headers: hdrs[..] },
+        http.ResponseOptions{ status: 504, content_type: "application/json", headers: hdrs[..hn] },
       )
       return
     }
     raw_out := decode_base64(rb64)
     if rct.len == 0 { rct = "application/json" }
-    try http.respond(response, raw_out, http.ResponseOptions{ status: st, content_type: rct, headers: hdrs[..] })
+    // Always enforce sandbox CSP (no allow-scripts) for proxied uploads, raw files, or HTML/SVG/XML content
+    // so untrusted artifacts can never execute JS on the Relay Web UI origin.
+    // (X-Content-Type-Options: nosniff and Referrer-Policy: no-referrer are already set by relay_build_headers.)
+    rct_low := strings.ascii_lower(rct)
+    needs_sandbox :=
+      strings.starts_with(sub_path, "/api/uploads/") ||
+      strings.starts_with(sub_path, "/api/files/raw") ||
+      strings.contains(rct_low, "text/html") ||
+      strings.contains(rct_low, "svg") ||
+      strings.contains(rct_low, "xml")
+    if needs_sandbox && hn < hdrs.len {
+      hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: "sandbox" }
+      hn += 1
+    }
+    try http.respond(response, raw_out, http.ResponseOptions{ status: st, content_type: rct, headers: hdrs[..hn] })
   }
 }
 
@@ -924,10 +1331,12 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
     return
   }
   if !app.has_assets {
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
     try http.respond(
       response,
       `<!doctype html><html><body style="font-family:system-ui;background:#0c0c0d;color:#f2f2f3;padding:3rem"><h1>duet online relay</h1><p>Relay is active. Build web UI with <code>deck run build-web</code>.</p></body></html>`,
-      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8" },
+      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..hn] },
     )
     return
   }
@@ -949,11 +1358,178 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
 fn relay_handle_request(response: *http.Response, request: *const http.Request) !io.IoErr {
   app := #cast(*RelayServerApp, request.context)
   if request.method == "OPTIONS" {
-    hdrs := relay_cors_headers()
-    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: hdrs[..] })
+    hdrs: [8]http.Header
+    hn := relay_build_headers(request, hdrs[..])
+    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: hdrs[..hn] })
     return
   }
   try http.dispatch<RelayServerApp>(&app.router, response, request)
+}
+
+fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, app: *RelayServerApp) {
+  max_req_bytes: usize = 4 * MiB
+  used: usize = 0
+  ended := false
+
+  for {
+    head_res := http.FrameResult{}
+    head_ready := false
+    for !head_ready {
+      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        return
+      }
+      if fr.status == .Ready {
+        head_res = fr
+        head_ready = true
+        break
+      }
+      if ended {
+        if used == 0 { return }
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "incomplete HTTP request") catch {}
+        return
+      }
+      if used >= base_storage.len {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 431, "request headers too large") catch {}
+        return
+      }
+      n := io.read(input, base_storage[used..]) catch { return }
+      if n == 0 {
+        ended = true
+      } else {
+        used += n
+      }
+    }
+
+    if head_res.expect_continue {
+      _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
+    }
+
+    if !head_res.chunked && (head_res.body_length > max_req_bytes || head_res.consumed > max_req_bytes - head_res.body_length) {
+      err_resp := http.Response{ output: output, closing: true }
+      send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
+      return
+    }
+
+    needed := head_res.consumed + head_res.body_length
+    if !head_res.chunked && head_res.body_length <= base_storage.len && needed <= base_storage.len {
+      for used < needed {
+        if ended { return }
+        n := io.read(input, base_storage[used..]) catch { return }
+        if n == 0 {
+          ended = true
+          return
+        }
+        used += n
+      }
+      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        return
+      }
+      if framed.status != .Ready { return }
+      req := framed.request
+      req.context = #cast(rawptr, app)
+      resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+      relay_handle_request(&resp, &req) catch {
+        if !resp.started {
+          resp.closing = true
+          send_api_error(&resp, 500, "internal server error") catch {}
+        }
+        return
+      }
+      shift_buf_left(base_storage, &used, framed.consumed)
+      if !req.keep_alive || resp.closing { return }
+      continue
+    }
+
+    if !head_res.chunked && (head_res.body_length > max_req_bytes || needed > max_req_bytes) {
+      err_resp := http.Response{ output: output, closing: true }
+      send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
+      return
+    }
+
+    big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
+    if big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
+    if big_cap > max_req_bytes { big_cap = max_req_bytes }
+    keep := false
+    region {
+      big_buf := #alloc([]u8, big_cap)
+      big_used := used
+      if big_used > big_cap {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
+        return
+      }
+      for i in 0..big_used { big_buf[i] = base_storage[i] }
+      used = 0
+
+      framed_big := http.FrameResult{}
+      big_ready := false
+      for !big_ready {
+        fr := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+          return
+        }
+        if fr.status == .Ready {
+          framed_big = fr
+          big_ready = true
+          break
+        }
+        if ended {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 413, "incomplete request body") catch {}
+          return
+        }
+        if big_used >= big_cap {
+          if big_cap >= max_req_bytes {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
+            return
+          }
+          next_cap := big_cap * 2
+          if next_cap > max_req_bytes { next_cap = max_req_bytes }
+          next_buf := #alloc([]u8, next_cap)
+          for i in 0..big_used { next_buf[i] = big_buf[i] }
+          big_buf = next_buf
+          big_cap = next_cap
+        }
+        n := io.read(input, big_buf[big_used..]) catch { return }
+        if n == 0 {
+          ended = true
+        } else {
+          big_used += n
+        }
+      }
+
+      req := framed_big.request
+      req.context = #cast(rawptr, app)
+      resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+      handle_ok := true
+      relay_handle_request(&resp, &req) catch {
+        handle_ok = false
+        if !resp.started {
+          resp.closing = true
+          send_api_error(&resp, 500, "internal server error") catch {}
+        }
+      }
+      keep = handle_ok && req.keep_alive && !resp.closing
+      if keep && framed_big.consumed < big_used {
+        rem := big_used - framed_big.consumed
+        if rem <= base_storage.len {
+          for i in 0..rem { base_storage[i] = big_buf[framed_big.consumed + i] }
+          used = rem
+        } else {
+          keep = false
+        }
+      }
+    }
+    if !keep { return }
+  }
 }
 
 fn relay_conn_worker(slot: *RelayConnSlot) {
@@ -965,19 +1541,22 @@ fn relay_conn_worker(slot: *RelayConnSlot) {
     slot.active = false
     sync.unlock(&app.conn_lock)
   }
+  // Enforce per-socket read/write timeouts (35s > 24s max proxy wait & 18s long-poll)
+  socket.receive_timeout(conn.descriptor, 35 * time.Second) catch {}
+  socket.send_timeout(conn.descriptor, 35 * time.Second) catch {}
   region {
-    storage := #alloc([]u8, 4 * MiB)
-    http.serve_stream(
+    // Start with 64 KiB per connection and grow on-demand up to 4 MiB only for large requests
+    storage := #alloc([]u8, 64 * KiB)
+    relay_serve_dynamic_http(
       net.connection_reader(&conn),
       net.connection_writer(&conn),
       storage,
-      relay_handle_request,
-      #cast(rawptr, app),
-    ) catch {}
+      app,
+    )
   }
 }
 
-fn run_relay_server(port: u16, secret: str, web_dir: str) !io.IoErr in region {
+fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr in region {
   asset_storage := #alloc([]http.Asset, MaxStaticAssets)
   assets := http.Assets{}
   has_assets := false
@@ -1006,11 +1585,18 @@ fn run_relay_server(port: u16, secret: str, web_dir: str) !io.IoErr in region {
   app.router = http.router<RelayServerApp>(routes[..], app)
   app.router.fallback = relay_fallback
 
-  address := socket.ipv4(0, 0, 0, 0, port)
+  bind_host := strings.trim(host)
+  if bind_host.len == 0 { bind_host = "127.0.0.1" }
+  address := socket.ipv4(127, 0, 0, 1, port)
+  if bind_host == "0.0.0.0" || bind_host == "*" {
+    address = socket.ipv4(0, 0, 0, 0, port)
+  } else {
+    address = try socket.parse_ipv4(strings.format("{}:{}", bind_host, port))
+  }
   listener := try net.listen_tcp_ipv4(&address, 64)
   defer net.listener_close(&listener)
 
-  console.println("duet online relay listening on http://0.0.0.0:{}", port)
+  console.println("duet online relay listening on http://{}:{}", bind_host, port)
   if app.has_assets {
     console.println("serving Duet Online web UI from {} ({} assets)", web_dir, assets.count)
   }

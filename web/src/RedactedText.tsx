@@ -65,11 +65,10 @@ export function RedactedText(props: RedactedTextProps) {
       };${props.mono ? "font-family:var(--mono);" : ""}`}
     >
       <span
-        style={`filter:${revealed() ? "none" : "blur(5px)"};user-select:${
-          revealed() ? "text" : "none"
-        };`}
+        aria-hidden={!revealed() ? "true" : undefined}
+        style={`user-select:${revealed() ? "text" : "none"};`}
       >
-        {props.text ?? props.children}
+        {revealed() ? (props.text ?? props.children) : "••••••••••••"}
       </span>
     </span>
   );

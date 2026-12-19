@@ -296,6 +296,11 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
     (isOpen) => {
       if (!isOpen) return;
       setStep(1);
+      setProjQuery("");
+      setCloneUrl("");
+      setCloneDest("");
+      setCloneName("");
+      setAddedProjPath("");
       setCloneMsg(null);
       void loadDiscovery(false);
       void loadProjects("");

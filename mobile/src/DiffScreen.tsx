@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  FlatList,
   Modal,
   Platform,
   Pressable,
@@ -10,6 +11,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -43,6 +45,7 @@ export function DiffScreen({
   onFixInThread,
 }: DiffScreenProps) {
   const { theme } = useTheme();
+  const { width: winWidth } = useWindowDimensions();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(
     initialWorkspace && initialWorkspace !== "home"
@@ -81,8 +84,23 @@ export function DiffScreen({
   const [auditBusy, setAuditBusy] = useState(false);
   const [auditRes, setAuditRes] = useState<DiffAuditResponse | null>(null);
 
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const fileDiffSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const activeDir = workspaceDirs[selectedWs] || ".";
+
   const runAiAudit = async () => {
     if (auditBusy) return;
+    const seq = ++auditSeqRef.current;
     setAuditBusy(true);
     setErrMsg("");
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -91,15 +109,17 @@ export function DiffScreen({
         dir: activeDir,
         diff: selectedFile ? fileDiff : overview?.diff || "",
       });
+      if (!mountedRef.current || auditSeqRef.current !== seq) return;
       setAuditRes(res);
     } catch (err) {
+      if (!mountedRef.current || auditSeqRef.current !== seq) return;
       setErrMsg(err instanceof Error ? err.message : "AI audit failed");
     } finally {
-      setAuditBusy(false);
+      if (mountedRef.current && auditSeqRef.current === seq) {
+        setAuditBusy(false);
+      }
     }
   };
-
-  const activeDir = workspaceDirs[selectedWs] || ".";
 
   const prsLoadedKeyRef = useRef("");
   const radarLoadedKeyRef = useRef("");
@@ -109,9 +129,9 @@ export function DiffScreen({
     prsLoadedKeyRef.current = key;
     try {
       const prData = await duetApi.prsList(host, activeDir).catch(() => null);
-      if (prsLoadedKeyRef.current === key) setPrs(prData);
+      if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(prData);
     } catch {
-      if (prsLoadedKeyRef.current === key) setPrs(null);
+      if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(null);
     }
   }, [host, activeDir]);
 
@@ -120,39 +140,49 @@ export function DiffScreen({
     radarLoadedKeyRef.current = key;
     try {
       const radarData = await duetApi.vcsConflicts(host, activeDir, selectedWs).catch(() => null);
-      if (radarLoadedKeyRef.current === key) setRadar(radarData);
+      if (mountedRef.current && radarLoadedKeyRef.current === key) setRadar(radarData);
     } catch {
-      if (radarLoadedKeyRef.current === key) setRadar(null);
+      if (mountedRef.current && radarLoadedKeyRef.current === key) setRadar(null);
     }
   }, [host, activeDir, selectedWs]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    fileDiffSeqRef.current += 1;
+    auditSeqRef.current += 1;
     setLoading(true);
     setErrMsg("");
     prsLoadedKeyRef.current = "";
     radarLoadedKeyRef.current = "";
     setPrs(null);
     setRadar(null);
+    setSelectedPrNum(null);
+    setAuditRes(null);
+    setAuditBusy(false);
     try {
       const [git, syncData] = await Promise.all([
         duetApi.gitOverview(host, activeDir),
         duetApi.gitSyncStatus(host, activeDir).catch(() => null),
       ]);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setOverview(git);
       setSyncStatus(syncData);
       setSelectedFile(null);
       setFileDiff("");
       setPushGuardOpen(false);
     } catch (err) {
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setErrMsg(err instanceof Error ? err.message : "Failed loading diff");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [host, activeDir]);
 
   const runGitSync = async (
     action: "fetch" | "pull" | "push" | "rebase",
-    opts?: { bypassGuard?: boolean; newBranch?: string },
+    opts?: { bypassGuard?: boolean; newBranch?: string; approveHooks?: boolean },
   ) => {
     if (syncBusy) return;
     if (
@@ -175,7 +205,7 @@ export function DiffScreen({
         dir: activeDir,
         new_branch: opts?.newBranch || "",
         onto: syncStatus?.default_branch ? `origin/${syncStatus.default_branch}` : "origin/main",
-        approve_hooks: true,
+        approve_hooks: Boolean(opts?.approveHooks),
       });
       if (!res.ok) {
         setErrMsg(res.error || `Git ${action} failed`);
@@ -280,6 +310,7 @@ export function DiffScreen({
 
   const openFileDiff = async (path: string) => {
     void Haptics.selectionAsync();
+    const seq = ++fileDiffSeqRef.current;
     if (selectedFile === path) {
       setSelectedFile(null);
       setFileDiff("");
@@ -288,8 +319,10 @@ export function DiffScreen({
     setSelectedFile(path);
     try {
       const res = await duetApi.gitFileDiff(host, activeDir, path);
+      if (!mountedRef.current || fileDiffSeqRef.current !== seq) return;
       setFileDiff(res.diff || "");
     } catch {
+      if (!mountedRef.current || fileDiffSeqRef.current !== seq) return;
       setFileDiff("");
     }
   };
@@ -319,8 +352,43 @@ export function DiffScreen({
 
   const diffToRender = selectedFile ? fileDiff : overview?.diff || "";
   const diffLines = useMemo(
-    () => (diffToRender ? diffToRender.split("\n").slice(0, 400) : []),
+    () => (diffToRender ? diffToRender.split("\n").slice(0, 800) : []),
     [diffToRender],
+  );
+  const diffCanvasWidth = useMemo(() => {
+    let maxCols = 44;
+    for (let i = 0; i < diffLines.length; i++) {
+      if (diffLines[i].length > maxCols) maxCols = diffLines[i].length;
+    }
+    return Math.max(winWidth - 28, Math.min(2400, Math.ceil(maxCols * 7.2) + 28));
+  }, [diffLines, winWidth]);
+
+  const renderDiffLine = useCallback(
+    ({ item: line }: { item: string }) => {
+      const isAdd = line.startsWith("+") && !line.startsWith("+++");
+      const isDel = line.startsWith("-") && !line.startsWith("---");
+      const isHunk = line.startsWith("@@");
+      return (
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.diffLine,
+            {
+              color: isAdd
+                ? theme.ok
+                : isDel
+                  ? theme.err
+                  : isHunk
+                    ? theme.accent
+                    : theme.textSoft,
+            },
+          ]}
+        >
+          {line || " "}
+        </Text>
+      );
+    },
+    [theme.ok, theme.err, theme.accent, theme.textSoft],
   );
 
   return (
@@ -601,7 +669,13 @@ export function DiffScreen({
                           { backgroundColor: theme.accent, borderColor: theme.accent, opacity: pushNewBranch.trim() ? 1 : 0.45 },
                         ]}
                         disabled={!pushNewBranch.trim() || Boolean(syncBusy)}
-                        onPress={() => void runGitSync("push", { bypassGuard: true, newBranch: pushNewBranch.trim() })}
+                        onPress={() =>
+                          void runGitSync("push", {
+                            bypassGuard: true,
+                            newBranch: pushNewBranch.trim(),
+                            approveHooks: Boolean(syncStatus?.has_pre_push_hook),
+                          })
+                        }
                       >
                         <Text style={[styles.syncBtnTxt, { color: theme.accentText }]}>Push Branch</Text>
                       </Pressable>
@@ -609,7 +683,12 @@ export function DiffScreen({
                     <View style={styles.syncBtnRow}>
                       <Pressable
                         style={[styles.syncBtn, { backgroundColor: theme.warn, borderColor: theme.warn }]}
-                        onPress={() => void runGitSync("push", { bypassGuard: true })}
+                        onPress={() =>
+                          void runGitSync("push", {
+                            bypassGuard: true,
+                            approveHooks: true,
+                          })
+                        }
                       >
                         <Text style={[styles.syncBtnTxt, { color: "#fff" }]}>
                           Confirm Push to {syncStatus?.branch || "default"}
@@ -703,32 +782,19 @@ export function DiffScreen({
             {diffToRender ? (
               <View style={[styles.diffBox, { backgroundColor: theme.bgCode, borderColor: theme.border }]}>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                  <View style={{ padding: 10 }}>
-                    {diffLines.map((line, i) => {
-                      const isAdd = line.startsWith("+") && !line.startsWith("+++");
-                      const isDel = line.startsWith("-") && !line.startsWith("---");
-                      const isHunk = line.startsWith("@@");
-                      return (
-                        <Text
-                          key={i}
-                          style={[
-                            styles.diffLine,
-                            {
-                              color: isAdd
-                                ? theme.ok
-                                : isDel
-                                  ? theme.err
-                                  : isHunk
-                                    ? theme.accent
-                                    : theme.textSoft,
-                            },
-                          ]}
-                        >
-                          {line || " "}
-                        </Text>
-                      );
-                    })}
-                  </View>
+                  <FlatList
+                    data={diffLines}
+                    keyExtractor={(_, i) => String(i)}
+                    renderItem={renderDiffLine}
+                    nestedScrollEnabled
+                    style={{ width: diffCanvasWidth, maxHeight: 460 }}
+                    contentContainerStyle={{ padding: 10 }}
+                    getItemLayout={(_, index) => ({ length: 17, offset: 17 * index, index })}
+                    initialNumToRender={36}
+                    maxToRenderPerBatch={36}
+                    windowSize={7}
+                    removeClippedSubviews
+                  />
                 </ScrollView>
               </View>
             ) : !loading ? (

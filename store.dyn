@@ -406,7 +406,7 @@ fn init_engine(
   workflow_schema: str,
   web_dir: str,
 ) *Engine!io.IoErr in region {
-  return try init_engine_with_db_path(config_path, providers_schema, workflow_schema, web_dir, "")
+  return try init_engine_with_opts(config_path, providers_schema, workflow_schema, web_dir, "", false)
 }
 
 fn init_engine_with_db_path(
@@ -415,6 +415,31 @@ fn init_engine_with_db_path(
   workflow_schema: str,
   web_dir: str,
   db_path_override: str,
+) *Engine!io.IoErr in region {
+  return try init_engine_with_opts(config_path, providers_schema, workflow_schema, web_dir, db_path_override, true)
+}
+
+fn another_duet_serve_alive() bool {
+  region {
+    raw := strings.trim(read_text_capped(".duet/serve.pid", 64) catch "")
+    if raw.len == 0 { return false }
+    pid := parse.value<u64>(raw) catch 0
+    if pid == 0 { return false }
+    self_pid := strings.trim(fs.read_link("/proc/self") catch "")
+    if self_pid.len > 0 && self_pid == raw { return false }
+    cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid), 512) catch ""
+    if cmdline.len == 0 { return false }
+    return strings.contains(cmdline, "duet") && strings.contains(cmdline, "serve")
+  }
+}
+
+fn init_engine_with_opts(
+  config_path: str,
+  providers_schema: str,
+  workflow_schema: str,
+  web_dir: str,
+  db_path_override: str,
+  recover_orphans: bool,
 ) *Engine!io.IoErr in region {
   cfg := try load_config(config_path, providers_schema)
   if cfg.workflows_dir.len > 0 && !strings.starts_with(cfg.workflows_dir, "/") && !fs.exists(cfg.workflows_dir) {
@@ -771,59 +796,63 @@ fn init_engine_with_db_path(
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_ins AFTER INSERT ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_upd AFTER UPDATE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_del AFTER DELETE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
-  // Startup crash recovery: mark any orphaned running runs/steps from a previous server exit as interrupted.
-  sq_execute(
-    db,
-    "UPDATE run_steps SET status = 'failed', error = 'Interrupted by server restart — click Retry to continue' WHERE status = 'running';",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'waiting_input');",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending' AND id NOT LIKE 't3prm_%';",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
-    schema_buf[..],
-  ) catch {}
-  // Reconcile any previously failed runs whose latest follow-up message succeeded.
-  sq_execute(
-    db,
-    `UPDATE runs SET status = 'completed', error = ''
-     WHERE status = 'failed'
-       AND EXISTS (
-         SELECT 1 FROM run_steps s
-         WHERE s.run_id = runs.id
-           AND s.seq = (SELECT MAX(s2.seq) FROM run_steps s2 WHERE s2.run_id = runs.id)
-           AND s.step_id LIKE 'steer_%'
-           AND s.status = 'completed'
-       );`,
-    schema_buf[..],
-  ) catch {}
+  // Startup crash recovery: only run when starting the primary `duet serve` daemon (or in-memory tests),
+  // NEVER when invoking CLI subcommands (`duet providers`, `duet run`, etc.) while `duet serve` is live.
+  should_recover := recover_orphans && (db_path == ":memory:" || !another_duet_serve_alive())
+  if should_recover {
+    sq_execute(
+      db,
+      "UPDATE run_steps SET status = 'failed', error = 'Interrupted by server restart — click Retry to continue' WHERE status = 'running';",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'waiting_input');",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending' AND id NOT LIKE 't3prm_%';",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+      schema_buf[..],
+    ) catch {}
+    // Reconcile any previously failed runs whose latest follow-up message succeeded.
+    sq_execute(
+      db,
+      `UPDATE runs SET status = 'completed', error = ''
+       WHERE status = 'failed'
+         AND EXISTS (
+           SELECT 1 FROM run_steps s
+           WHERE s.run_id = runs.id
+             AND s.seq = (SELECT MAX(s2.seq) FROM run_steps s2 WHERE s2.run_id = runs.id)
+             AND s.step_id LIKE 'steer_%'
+             AND s.status = 'completed'
+         );`,
+      schema_buf[..],
+    ) catch {}
 
-  // Storage hygiene: prune persisted streaming token chunks from finished runs and historical sync noise.
-  sq_execute(
-    db,
-    "DELETE FROM events WHERE kind = 'chunk' AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    "DELETE FROM events WHERE kind = 'run_synced';",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    "DELETE FROM events WHERE kind = 'sync_state' AND id NOT IN (SELECT id FROM events WHERE kind = 'sync_state' ORDER BY id DESC LIMIT 1);",
-    schema_buf[..],
-  ) catch {}
-  sq_execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
+    // Storage hygiene: prune persisted streaming token chunks from finished runs and historical sync noise.
+    sq_execute(
+      db,
+      "DELETE FROM events WHERE kind = 'chunk' AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "DELETE FROM events WHERE kind = 'run_synced';",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "DELETE FROM events WHERE kind = 'sync_state' AND id NOT IN (SELECT id FROM events WHERE kind = 'sync_state' ORDER BY id DESC LIMIT 1);",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
+  }
 
   eng := #alloc(Engine)
   eng.config_lock = sync.mutex()
@@ -2386,12 +2415,7 @@ fn ring_read_after_into_locked(
   return oi
 }
 
-fn ring_read_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
-  rcap: usize = #cast(usize, limit)
-  if rcap > 32 { rcap = 32 }
-  tcap: usize = rcap * 128
-  if tcap < 512 { tcap = 512 }
-  if tcap > 4096 { tcap = 4096 }
+fn ring_read_after_attempt(eng: *Engine, after_id: i64, limit: i64, rcap: usize, tcap: usize, out_total: *usize, out_need: *usize) []EventRecord in region {
   rows := #alloc([]EventRecord, rcap)
   tbuf := #alloc([]u8, tcap)
   tb := tb_init(tbuf)
@@ -2399,19 +2423,34 @@ fn ring_read_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in reg
   sync.lock(&eng.lock)
   got := ring_read_after_into_locked(eng, after_id, limit, rows, &tb, &total)
   sync.unlock(&eng.lock)
-  if total == 0 {
+  out_total.* = total
+  out_need.* = tb.need
+  if total == 0 || total > rows.len || tb.need > tbuf.len {
     empty: []EventRecord
     return empty
   }
-  if total <= rows.len && tb.need <= tbuf.len { return rows[..got] }
-  rows2 := if total > rows.len { #alloc([]EventRecord, total) } else { rows }
-  tbuf2 := if tb.need > tbuf.len { #alloc([]u8, tb.need) } else { tbuf }
-  tb2 := tb_init(tbuf2)
-  total2: usize = 0
-  sync.lock(&eng.lock)
-  got2 := ring_read_after_into_locked(eng, after_id, limit, rows2, &tb2, &total2)
-  sync.unlock(&eng.lock)
-  return rows2[..got2]
+  return rows[..got]
+}
+
+fn ring_read_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
+  rcap: usize = #cast(usize, limit)
+  if rcap > 32 { rcap = 32 }
+  tcap: usize = rcap * 128
+  if tcap < 512 { tcap = 512 }
+  if tcap > 4096 { tcap = 4096 }
+
+  // Retry sizing loop under concurrent writes so tb_copy() never silently emits empty fields on overflow.
+  total: usize = 0
+  need: usize = 0
+  res1 := ring_read_after_attempt(eng, after_id, limit, rcap, tcap, &total, &need)
+  if total == 0 || (total <= rcap && need <= tcap) { return res1 }
+  rcap2 := if total > rcap { total + 8 } else { rcap }
+  tcap2 := if need > tcap { need + 2048 } else { tcap }
+  res2 := ring_read_after_attempt(eng, after_id, limit, rcap2, tcap2, &total, &need)
+  if total == 0 || (total <= rcap2 && need <= tcap2) { return res2 }
+  rcap3 := if total > rcap2 { total + 16 } else { rcap2 }
+  tcap3 := if need > tcap2 { need + 8192 } else { tcap2 }
+  return ring_read_after_attempt(eng, after_id, limit, rcap3, tcap3, &total, &need)
 }
 
 fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
@@ -2500,7 +2539,7 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
   prep := sq_prepare(
     eng.db,
     `SELECT id, name, workspace, workflow, provider, model, prompt, cwd,
-            interval_mins, enabled, last_run_at, next_run_at, created_at
+            interval_mins, enabled, last_run_at, next_run_at, created_at, COALESCE(schedule_type, 'interval')
      FROM schedules ORDER BY created_at DESC`,
   ) catch { return rows[..0] }
   stmt := prep.statement
@@ -2523,6 +2562,7 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
       last_run_at: sqlite.integer(&stmt, 10),
       next_run_at: sqlite.integer(&stmt, 11),
       created_at: sqlite.integer(&stmt, 12),
+      schedule_type: sq_text(&stmt, 13),
     }
     idx += 1
   }
@@ -2590,6 +2630,19 @@ fn toggle_schedule_db(eng: *Engine, id: str) bool {
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, now, id) catch { return false }
   return true
+}
+
+fn mark_schedule_once_triggered(eng: *Engine, id: str) {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "UPDATE schedules SET enabled = 0, last_run_at = ?1, next_run_at = 0 WHERE id = ?2",
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, now, id) catch {}
 }
 
 fn mark_schedule_triggered(eng: *Engine, id: str, interval_mins: i64) {
@@ -2857,7 +2910,13 @@ fn set_setting_raw(eng: *Engine, key: str, value: str) {
   sqlite.run(&stmt, key, value, now) catch {}
 }
 
-fn load_app_settings(eng: *Engine) AppSettings in region {
+fn secret_raw_or_fallback(key: str, fallback: str) str in region {
+  raw := secret_read_raw(key)
+  if raw.len > 0 { return raw }
+  return fallback
+}
+
+fn load_app_settings_impl(eng: *Engine, resolve_op: bool) AppSettings in region {
   out := AppSettings{
     vcs_preferred: "auto",
     vcs_auto_cleanup: true,
@@ -2934,15 +2993,34 @@ fn load_app_settings(eng: *Engine) AppSettings in region {
   sqlite.finalize(&stmt)
   sqlite.checkin(&eng.db_gate)
 
-  out.telegram_bot_token = secret_resolve("telegram_bot_token", fb_tg)
-  out.discord_webhook_url = secret_resolve("discord_webhook_url", fb_dw)
-  out.github_token = secret_resolve("github_token", fb_gh)
-  out.linear_api_key = secret_resolve("linear_api_key", fb_lin)
-  out.gitlab_token = secret_resolve("gitlab_token", fb_gl)
-  out.jira_token = secret_resolve("jira_token", fb_jira)
-  out.discord_bot_token = secret_resolve("discord_bot_token", fb_dbot)
-  out.webhook_trigger_secret = secret_resolve("webhook_trigger_secret", fb_wh)
+  if resolve_op {
+    out.telegram_bot_token = secret_resolve("telegram_bot_token", fb_tg)
+    out.discord_webhook_url = secret_resolve("discord_webhook_url", fb_dw)
+    out.github_token = secret_resolve("github_token", fb_gh)
+    out.linear_api_key = secret_resolve("linear_api_key", fb_lin)
+    out.gitlab_token = secret_resolve("gitlab_token", fb_gl)
+    out.jira_token = secret_resolve("jira_token", fb_jira)
+    out.discord_bot_token = secret_resolve("discord_bot_token", fb_dbot)
+    out.webhook_trigger_secret = secret_resolve("webhook_trigger_secret", fb_wh)
+  } else {
+    out.telegram_bot_token = secret_raw_or_fallback("telegram_bot_token", fb_tg)
+    out.discord_webhook_url = secret_raw_or_fallback("discord_webhook_url", fb_dw)
+    out.github_token = secret_raw_or_fallback("github_token", fb_gh)
+    out.linear_api_key = secret_raw_or_fallback("linear_api_key", fb_lin)
+    out.gitlab_token = secret_raw_or_fallback("gitlab_token", fb_gl)
+    out.jira_token = secret_raw_or_fallback("jira_token", fb_jira)
+    out.discord_bot_token = secret_raw_or_fallback("discord_bot_token", fb_dbot)
+    out.webhook_trigger_secret = secret_raw_or_fallback("webhook_trigger_secret", fb_wh)
+  }
   return out
+}
+
+fn load_app_settings(eng: *Engine) AppSettings in region {
+  return load_app_settings_impl(eng, true)
+}
+
+fn load_app_settings_raw(eng: *Engine) AppSettings in region {
+  return load_app_settings_impl(eng, false)
 }
 
 fn parse_compact_pct_setting(raw: str) i64 {
@@ -5049,7 +5127,7 @@ fn delete_linked_host_db(eng: *Engine, id: str) bool {
 // ============================================================
 fn create_run_prompt_db(eng: *Engine, run_id: str, req: *const CreatePromptRequest) RunPromptRecord in region {
   now := unix_ms()
-  pid := strings.format("prm_{}", now)
+  pid := strings.format("prm_{}_{}", now, generate_random_hex(4))
   title := strings.trim(req.title)
   if title.len == 0 { title = "Agent Question" }
   spec := strings.trim(req.spec_json)
@@ -5113,6 +5191,18 @@ fn get_run_prompt_db(eng: *Engine, run_id: str, prompt_id: str) RunPromptRecord 
     created_at: sqlite.integer(&stmt, 9),
     answered_at: sqlite.integer(&stmt, 10),
   }
+}
+
+fn redact_run_prompt_response_db(eng: *Engine, run_id: str, prompt_id: str) {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `UPDATE run_prompts SET response_json = '{"redacted":true}' WHERE id = ?1 AND run_id = ?2 AND is_secret = 1 AND status = 'answered'`,
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, prompt_id, run_id) catch {}
 }
 
 fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {

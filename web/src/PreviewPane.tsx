@@ -1,6 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-import { api, resolveAssetUrl } from "./api";
+import {
+  api,
+  fetchAuthorizedBlobUrl,
+  isRemoteApiTarget,
+  resolveAssetUrl,
+  stripAuthTokenFromUrl,
+} from "./api";
 import type { ColumnWidthPreset, DiscoveredPortItem } from "./types";
+import { safeExternalOpenUrl, safeHttpUrl } from "./urlSafety";
 
 interface BrowserConsoleError {
   source: string;
@@ -96,7 +103,6 @@ const QUICK_URLS = [
   { label: ":5173", url: "http://127.0.0.1:5173" },
   { label: ":3000", url: "http://127.0.0.1:3000" },
   { label: ":8080", url: "http://127.0.0.1:8080" },
-  { label: ":4321", url: "http://127.0.0.1:4321" },
 ];
 
 const RECENT_URLS_KEY = "duet.preview.recentUrls";
@@ -106,15 +112,22 @@ function loadRecentUrls(): string[] {
     const raw = localStorage.getItem(RECENT_URLS_KEY);
     if (!raw) return [];
     const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string").slice(0, 6) : [];
+    if (!Array.isArray(arr)) return [];
+    const cleaned = arr
+      .filter((x): x is string => typeof x === "string")
+      .map((u) => stripAuthTokenFromUrl(u))
+      .filter((u) => Boolean(u) && isSafePreviewUrl(u));
+    return Array.from(new Set(cleaned)).slice(0, 6);
   } catch {
     return [];
   }
 }
 
 function saveRecentUrl(url: string): string[] {
-  const prev = loadRecentUrls().filter((u) => u !== url);
-  const next = [url, ...prev].slice(0, 6);
+  const cleanUrl = stripAuthTokenFromUrl(url);
+  if (!cleanUrl || !isSafePreviewUrl(cleanUrl)) return loadRecentUrls();
+  const prev = loadRecentUrls().filter((u) => u !== cleanUrl);
+  const next = [cleanUrl, ...prev].slice(0, 6);
   try {
     localStorage.setItem(RECENT_URLS_KEY, JSON.stringify(next));
   } catch {}
@@ -155,6 +168,7 @@ export interface SharedBrowserUpdate {
 export interface PreviewPaneProps {
   initialUrl?: string;
   sharedBrowser?: SharedBrowserUpdate | null;
+  hidden?: boolean;
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -171,8 +185,24 @@ export interface PreviewPaneProps {
   onClosePane: () => void;
 }
 
+function isSafePreviewUrl(u: string): boolean {
+  const valid = safeHttpUrl(u);
+  if (!valid) return false;
+  try {
+    const parsed = new URL(valid);
+    parsed.pathname = parsed.pathname.replace(/\/{2,}/g, "/");
+    if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function PreviewPane(props: PreviewPaneProps) {
-  const startUrl = props.initialUrl ? normalizeUrl(props.initialUrl) : "";
+  const rawStartUrl = props.initialUrl ? stripAuthTokenFromUrl(normalizeUrl(props.initialUrl)) : "";
+  const startUrl = rawStartUrl && isSafePreviewUrl(rawStartUrl) ? rawStartUrl : "";
   const [inputUrl, setInputUrl] = createSignal(startUrl || "http://127.0.0.1:5173");
   const [activeUrl, setActiveUrl] = createSignal(startUrl);
   const [presetId, setPresetId] = createSignal<string>("full");
@@ -180,10 +210,46 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [customH, setCustomH] = createSignal<number>(844);
   const [zoomPct, setZoomPct] = createSignal<number>(100);
   const [schemeOverride, setSchemeOverride] = createSignal<ColorSchemeOverride>("auto");
-  const [reloadNonce, setReloadNonce] = createSignal(0);
   const [mode, setMode] = createSignal<"iframe" | "agent">("iframe");
   const [agentBusy, setAgentBusy] = createSignal(false);
   const [agentShotUrl, setAgentShotUrl] = createSignal("");
+  const [agentShotDisplayUrl, setAgentShotDisplayUrl] = createSignal("");
+  createEffect(
+    () => agentShotUrl(),
+    (raw) => {
+      if (!raw) {
+        setAgentShotDisplayUrl("");
+        return;
+      }
+      if (!isRemoteApiTarget() || /^(?:https?:|blob:|data:)/i.test(raw)) {
+        setAgentShotDisplayUrl(resolveAssetUrl(raw));
+        return;
+      }
+      let cancelled = false;
+      let revoke: (() => void) | null = null;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void fetchAuthorizedBlobUrl(raw, { signal: ctrl?.signal })
+        .then((res) => {
+          if (cancelled) {
+            res.revoke();
+            return;
+          }
+          revoke = res.revoke;
+          setAgentShotDisplayUrl(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setAgentShotDisplayUrl("");
+        });
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        if (revoke) {
+          revoke();
+          revoke = null;
+        }
+      };
+    },
+  );
   const [agentTitle, setAgentTitle] = createSignal("");
   const [agentSnapshot, setAgentSnapshot] = createSignal("");
   const [agentErr, setAgentErr] = createSignal("");
@@ -223,6 +289,15 @@ export function PreviewPane(props: PreviewPaneProps) {
   let recFrameTimer = 0;
   let recCanvas: HTMLCanvasElement | null = null;
   let portScanTimer = 0;
+  let reloadTimer = 0;
+  let disposed = false;
+
+  const safeScannedPorts = createMemo(() =>
+    scannedPorts().filter((p) => isSafePreviewUrl(p.url)),
+  );
+  const safeQuickUrls = createMemo(() =>
+    QUICK_URLS.filter((q) => isSafePreviewUrl(q.url)),
+  );
 
   const isFullViewport = createMemo(() => presetId() === "full");
 
@@ -556,11 +631,16 @@ export function PreviewPane(props: PreviewPaneProps) {
         if (ev.data && ev.data.size > 0) recChunks.push(ev.data);
       };
       mr.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        if (disposed) {
+          recChunks = [];
+          return;
+        }
         const blob = new Blob(recChunks, { type: "video/webm" });
+        recChunks = [];
         if (blob.size > 0) {
           setRecordedUrl(URL.createObjectURL(blob));
         }
-        stream.getTracks().forEach((t) => t.stop());
       };
       mr.start(250);
       mediaRecorder = mr;
@@ -568,12 +648,14 @@ export function PreviewPane(props: PreviewPaneProps) {
       setRecSecs(0);
       recTimer = window.setInterval(() => setRecSecs((s) => s + 1), 1000);
       recFrameTimer = window.setInterval(() => {
+        if (document.hidden) return;
         drawFrame();
         if (mode() === "agent" && !agentBusy()) {
           void captureSharedBrowser();
         }
       }, 400);
     } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
       setRecNotice(err instanceof Error ? err.message : "Unable to start recording");
     }
   };
@@ -594,8 +676,11 @@ export function PreviewPane(props: PreviewPaneProps) {
   };
 
   const openInSharedBrowser = async (raw: string) => {
-    const normalized = normalizeUrl(raw);
-    if (!normalized) return;
+    const normalized = stripAuthTokenFromUrl(normalizeUrl(raw));
+    if (!normalized || !isSafePreviewUrl(normalized)) {
+      setAgentErr("Blocked unsafe or same-origin URL in preview.");
+      return;
+    }
     setInputUrl(normalized);
     setActiveUrl(normalized);
     setRecentUrls(saveRecentUrl(normalized));
@@ -704,60 +789,59 @@ export function PreviewPane(props: PreviewPaneProps) {
     );
   };
 
+  const frameSrc = () => {
+    const base = activeUrl();
+    if (!base || !isSafePreviewUrl(base)) return "";
+    return base;
+  };
+
+  const reloadFrame = () => {
+    const current = frameSrc();
+    if (!current || !isSafePreviewUrl(current)) {
+      const candidate = stripAuthTokenFromUrl(normalizeUrl(inputUrl()));
+      if (candidate && isSafePreviewUrl(candidate)) {
+        navigate(candidate);
+      }
+      return;
+    }
+    if (reloadTimer) {
+      window.clearTimeout(reloadTimer);
+      reloadTimer = 0;
+    }
+    if (iframeRef) {
+      iframeRef.src = "about:blank";
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = 0;
+        if (disposed) return;
+        const nextSrc = frameSrc();
+        if (iframeRef && nextSrc && isSafePreviewUrl(nextSrc)) {
+          iframeRef.src = nextSrc;
+        }
+      }, 20);
+    }
+  };
+
   const navigate = (raw: string) => {
     if (mode() === "agent") {
       void openInSharedBrowser(raw);
       return;
     }
-    const normalized = normalizeUrl(raw);
-    if (!normalized) return;
+    const normalized = stripAuthTokenFromUrl(normalizeUrl(raw));
+    if (!normalized || !isSafePreviewUrl(normalized)) return;
     setInputUrl(normalized);
-    setActiveUrl(normalized);
     setRecentUrls(saveRecentUrl(normalized));
-    setReloadNonce((n) => n + 1);
-  };
-
-  const isSafePreviewUrl = (u: string): boolean => {
-    if (!/^https?:\/\//i.test(u)) return false;
-    try {
-      const parsed = new URL(u);
-      if (parsed.origin === window.location.origin) {
-        // Never allow untrusted local file/upload endpoints to share Duet's origin inside PreviewPane
-        if (parsed.pathname.startsWith("/api/files/raw") || parsed.pathname.startsWith("/api/uploads/")) {
-          return false;
-        }
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  const frameSrc = () => {
-    const base = activeUrl();
-    if (!base || !isSafePreviewUrl(base)) return "";
-    const n = reloadNonce();
-    return n >= 0 ? base : base;
-  };
-
-  const reloadFrame = () => {
-    if (!activeUrl()) {
-      navigate(inputUrl());
+    if (normalized === activeUrl()) {
+      reloadFrame();
       return;
     }
-    if (iframeRef) {
-      const current = activeUrl();
-      iframeRef.src = "about:blank";
-      setTimeout(() => {
-        if (iframeRef) iframeRef.src = current;
-      }, 20);
-    }
+    setActiveUrl(normalized);
   };
 
   const popOutWindow = () => {
-    const url = activeUrl() || normalizeUrl(inputUrl());
-    if (!url || !/^https?:\/\//i.test(url)) return;
-    window.open(url, "_blank", "width=1024,height=760,noopener,noreferrer");
+    const raw = stripAuthTokenFromUrl(activeUrl() || normalizeUrl(inputUrl()));
+    const safeUrl = safeExternalOpenUrl(raw);
+    if (!safeUrl || !isSafePreviewUrl(safeUrl)) return;
+    window.open(safeUrl, "_blank", "width=1024,height=760,noopener,noreferrer");
   };
 
   createEffect(
@@ -780,7 +864,7 @@ export function PreviewPane(props: PreviewPaneProps) {
   );
 
   createEffect(
-    () => !props.overviewMode,
+    () => !props.overviewMode && !props.hidden,
     (active) => {
       if (portScanTimer) {
         window.clearInterval(portScanTimer);
@@ -789,8 +873,26 @@ export function PreviewPane(props: PreviewPaneProps) {
       if (!active) return;
       void scanPorts();
       portScanTimer = window.setInterval(() => {
-        if (!document.hidden) void scanPorts();
+        if (document.hidden || props.hidden) return;
+        void scanPorts();
       }, 15000);
+    },
+  );
+
+  createEffect(
+    () => annotateOpen(),
+    (open) => {
+      if (!open) return;
+      requestAnimationFrame(() => {
+        syncAnnotCanvasSize();
+        redrawAnnotations();
+      });
+      if (typeof ResizeObserver === "undefined" || !stageRef) return;
+      const ro = new ResizeObserver(() => {
+        syncAnnotCanvasSize();
+      });
+      ro.observe(stageRef);
+      return () => ro.disconnect();
     },
   );
 
@@ -799,7 +901,6 @@ export function PreviewPane(props: PreviewPaneProps) {
     ({ open }) => {
       if (open) {
         requestAnimationFrame(() => {
-          syncAnnotCanvasSize();
           redrawAnnotations();
         });
       }
@@ -807,7 +908,9 @@ export function PreviewPane(props: PreviewPaneProps) {
   );
 
   onCleanup(() => {
+    disposed = true;
     if (portScanTimer) window.clearInterval(portScanTimer);
+    if (reloadTimer) window.clearTimeout(reloadTimer);
     stopRecording();
     if (recordedUrl()) URL.revokeObjectURL(recordedUrl());
   });
@@ -913,7 +1016,10 @@ export function PreviewPane(props: PreviewPaneProps) {
                 title="Float over chat (PiP mini-player)"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onFloatPreview?.(activeUrl() || normalizeUrl(inputUrl()));
+                  const u = stripAuthTokenFromUrl(activeUrl() || normalizeUrl(inputUrl()));
+                  if (u && isSafePreviewUrl(u)) {
+                    props.onFloatPreview?.(u);
+                  }
                 }}
               >
                 ⧉ Float
@@ -1160,9 +1266,9 @@ export function PreviewPane(props: PreviewPaneProps) {
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--border);background:var(--surface);font-size:11px;">
           <span style="color:var(--text-dim);font-weight:500;">Local servers:</span>
           <Show
-            when={scannedPorts().length > 0}
+            when={safeScannedPorts().length > 0}
             fallback={
-              <For each={QUICK_URLS}>
+              <For each={safeQuickUrls()}>
                 {(q) => (
                   <button
                     type="button"
@@ -1175,7 +1281,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               </For>
             }
           >
-            <For each={scannedPorts()}>
+            <For each={safeScannedPorts()}>
               {(p) => (
                 <button
                   type="button"
@@ -1476,8 +1582,9 @@ export function PreviewPane(props: PreviewPaneProps) {
                   <img
                     ref={agentImgRef}
                     class="shared-browser-img"
-                    src={resolveAssetUrl(agentShotUrl())}
+                    src={agentShotDisplayUrl() || resolveAssetUrl(agentShotUrl())}
                     alt={agentTitle() || "Shared Browser"}
+                    referrerpolicy="no-referrer"
                     onClick={(e) => void handleInspectClick(e)}
                   />
                   <Show when={inspectedEl()}>
@@ -1508,7 +1615,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                   <code>:5173</code>, <code>:3000</code>) to preview beside your agent chat.
                 </p>
                 <div class="preview-empty-actions">
-                  <For each={scannedPorts().length > 0 ? scannedPorts().map((p) => ({ label: `:${p.port} ${p.label}`, url: p.url })) : QUICK_URLS.map((q) => ({ label: `localhost${q.label}`, url: q.url }))}>
+                  <For each={safeScannedPorts().length > 0 ? safeScannedPorts().map((p) => ({ label: `:${p.port} ${p.label}`, url: p.url })) : safeQuickUrls().map((q) => ({ label: `localhost${q.label}`, url: q.url }))}>
                     {(item) => (
                       <button
                         type="button"
@@ -1529,6 +1636,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                 class="preview-iframe"
                 src={frameSrc()}
                 title="Live Dev Preview"
+                referrerpolicy="no-referrer"
                 sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
               />
             </div>

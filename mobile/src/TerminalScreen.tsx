@@ -2,7 +2,9 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Dimensions,
+  AppState,
+  type AppStateStatus,
+  FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -11,6 +13,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -24,6 +27,8 @@ interface TerminalScreenProps {
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
 }
+
+const MAX_TERMINAL_LINES = 600;
 
 function cleanTerminalEscapes(raw: string): string {
   return raw
@@ -41,12 +46,12 @@ function cleanTerminalEscapes(raw: string): string {
     .replace(/\r\n/g, "\n");
 }
 
-function applyTerminalChunk(prev: string, raw: string): string {
+function applyTerminalChunkLines(prevLines: string[], raw: string): string[] {
   const clean = cleanTerminalEscapes(raw);
-  if (!clean) return prev;
-  const lastNl = prev.lastIndexOf("\n");
-  const lines: string[] = lastNl >= 0 ? [prev.slice(0, lastNl)] : [];
-  let curLine = lastNl >= 0 ? prev.slice(lastNl + 1) : prev;
+  if (!clean) return prevLines;
+
+  const lines = prevLines.length > 0 ? prevLines.slice(0, -1) : [];
+  let curLine = prevLines.length > 0 ? prevLines[prevLines.length - 1] : "";
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -62,8 +67,10 @@ function applyTerminalChunk(prev: string, raw: string): string {
     }
   }
   lines.push(curLine);
-  const next = lines.join("\n");
-  return next.length > 32_000 ? next.slice(-28_000) : next;
+  if (lines.length > MAX_TERMINAL_LINES) {
+    return lines.slice(-MAX_TERMINAL_LINES);
+  }
+  return lines;
 }
 
 export function TerminalScreen({
@@ -74,6 +81,10 @@ export function TerminalScreen({
 }: TerminalScreenProps) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
+  const { height: winHeight } = useWindowDimensions();
+  const winHeightRef = useRef(winHeight);
+  winHeightRef.current = winHeight;
+
   const [selectedWs, setSelectedWs] = useState(
     initialWorkspace && workspaces.includes(initialWorkspace)
       ? initialWorkspace
@@ -81,18 +92,63 @@ export function TerminalScreen({
   );
   const [term, setTerm] = useState<TerminalInfo | null>(null);
   const [termWs, setTermWs] = useState<string>("");
-  const [output, setOutput] = useState("");
+  const [outputLines, setOutputLines] = useState<string[]>([]);
   const [cmdInput, setCmdInput] = useState("");
   const [starting, setStarting] = useState(false);
   const [exited, setExited] = useState(false);
-  const [streamState, setStreamState] = useState<"idle" | "connecting" | "connected" | "polling" | "reconnecting">("idle");
+  const [streamState, setStreamState] = useState<
+    "idle" | "connecting" | "connected" | "polling" | "reconnecting"
+  >("idle");
   const [errMsg, setErrMsg] = useState("");
   const [androidKbPad, setAndroidKbPad] = useState(0);
+  const [appState, setAppState] = useState<AppStateStatus>(
+    () => (AppState.currentState as AppStateStatus) || "active",
+  );
 
   const subRef = useRef<TerminalStreamHandle | null>(null);
-  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const listRef = useRef<FlatList<string>>(null);
   const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
   const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
+  const mountedRef = useRef(true);
+  const startSeqRef = useRef(0);
+  const pendingChunksRef = useRef("");
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const termRef = useRef<TerminalInfo | null>(null);
+  termRef.current = term;
+  const termWsRef = useRef("");
+  termWsRef.current = termWs;
+  const exitedRef = useRef(false);
+  exitedRef.current = exited;
+  const selectedWsRef = useRef(selectedWs);
+  selectedWsRef.current = selectedWs;
+  const workspaceDirsRef = useRef(workspaceDirs);
+  workspaceDirsRef.current = workspaceDirs;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      subRef.current?.close();
+      subRef.current = null;
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      if (scrollTimerRef.current) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+      pendingChunksRef.current = "";
+    };
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppState(next);
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
@@ -101,13 +157,13 @@ export function TerminalScreen({
       const kbH = e.endCoordinates?.height ?? 0;
       const measure = () => {
         wrapRef.current?.measureInWindow((_x: number, y: number, _w: number, h: number) => {
-          if (!h) return;
+          if (!h || !mountedRef.current) return;
           const bottomEdge = y + h;
           let overlap = 0;
           if (kbTop > 0 && bottomEdge > kbTop + 2) {
             overlap = bottomEdge - kbTop;
           } else if (kbTop === 0 && kbH > 0) {
-            const winH = Dimensions.get("window").height;
+            const winH = winHeightRef.current;
             if (h > winH - kbH + 40) overlap = kbH;
           }
           setAndroidKbPad(Math.max(0, Math.round(overlap)));
@@ -115,7 +171,7 @@ export function TerminalScreen({
       };
       measure();
       requestAnimationFrame(measure);
-      requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: false }));
+      requestAnimationFrame(() => listRef.current?.scrollToEnd({ animated: false }));
     });
     const subHide = Keyboard.addListener("keyboardDidHide", () => {
       setAndroidKbPad(0);
@@ -126,8 +182,15 @@ export function TerminalScreen({
     };
   }, []);
 
-  const pendingChunksRef = useRef("");
-  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleScrollBottom = useCallback(() => {
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      scrollTimerRef.current = null;
+      if (mountedRef.current) {
+        listRef.current?.scrollToEnd({ animated: false });
+      }
+    }, 24);
+  }, []);
 
   const flushPendingChunks = useCallback(() => {
     if (flushTimerRef.current) {
@@ -135,25 +198,26 @@ export function TerminalScreen({
       flushTimerRef.current = null;
     }
     const batch = pendingChunksRef.current;
-    if (!batch) return;
+    if (!batch || !mountedRef.current) return;
     pendingChunksRef.current = "";
-    setOutput((prev) => applyTerminalChunk(prev, batch));
-    setTimeout(() => scrollRef.current?.scrollToEnd({ animated: false }), 24);
-  }, []);
+    setOutputLines((prev) => applyTerminalChunkLines(prev, batch));
+    scheduleScrollBottom();
+  }, [scheduleScrollBottom]);
 
-  const attachTerminal = useCallback(
-    (info: TerminalInfo, wsName: string) => {
+  const openStreamForTerminal = useCallback(
+    (info: TerminalInfo, resetOutput: boolean) => {
       subRef.current?.close();
+      subRef.current = null;
       if (flushTimerRef.current) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
       pendingChunksRef.current = "";
-      setTerm(info);
-      setTermWs(wsName);
-      setExited(Boolean(info.exited));
-      setErrMsg("");
-      setOutput("");
+      if (resetOutput) setOutputLines([]);
+      if (AppState.currentState !== "active") {
+        setStreamState("idle");
+        return;
+      }
       setStreamState("connecting");
       subRef.current = subscribeTerminalStream(host, info.id, {
         onChunk: (chunk) => {
@@ -166,40 +230,75 @@ export function TerminalScreen({
         },
         onExit: (code) => {
           flushPendingChunks();
+          if (!mountedRef.current) return;
           setExited(true);
           setStreamState("idle");
-          setOutput((prev) => `${prev}${prev.endsWith("\n") || !prev ? "" : "\n"}[exited ${code}]\n`);
+          setOutputLines((prev) => [...prev, `[exited ${code}]`].slice(-MAX_TERMINAL_LINES));
+          scheduleScrollBottom();
         },
         onStatus: (st) => {
+          if (!mountedRef.current) return;
           setStreamState(st);
           if (st === "connected" || st === "polling") {
             setErrMsg("");
           }
         },
         onError: (msg) => {
-          setErrMsg(msg);
+          if (mountedRef.current) setErrMsg(msg);
         },
       });
     },
-    [host, flushPendingChunks],
+    [host, flushPendingChunks, scheduleScrollBottom],
   );
+
+  const attachTerminal = useCallback(
+    (info: TerminalInfo, wsName: string) => {
+      setTerm(info);
+      setTermWs(wsName);
+      setExited(Boolean(info.exited));
+      setErrMsg("");
+      openStreamForTerminal(info, true);
+    },
+    [openStreamForTerminal],
+  );
+
+  // Suspend terminal streaming while app is backgrounded; reattach cleanly when active again
+  useEffect(() => {
+    if (appState !== "active") {
+      subRef.current?.close();
+      subRef.current = null;
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      if (termRef.current && !exitedRef.current) {
+        setStreamState("idle");
+      }
+      return;
+    }
+    if (termRef.current && !exitedRef.current && !subRef.current) {
+      openStreamForTerminal(termRef.current, true);
+    }
+  }, [appState, openStreamForTerminal]);
 
   // Reattach to an existing live shell on this host when returning to the Shell tool
   useEffect(() => {
     let cancelled = false;
+    const seq = ++startSeqRef.current;
     void duetApi
       .listTerminals(host)
       .then((list) => {
-        if (cancelled || !Array.isArray(list)) return;
+        if (cancelled || !mountedRef.current || startSeqRef.current !== seq || !Array.isArray(list)) return;
         const alive = list.filter((t) => !t.exited);
         if (alive.length === 0) return;
-        const wantDir = selectedWs === "home" ? "." : workspaceDirs[selectedWs] || "";
+        const wantDir =
+          selectedWsRef.current === "home" ? "." : workspaceDirsRef.current[selectedWsRef.current] || "";
         const match =
           (wantDir ? alive.find((t) => t.cwd === wantDir) : undefined) ?? alive[alive.length - 1];
         if (!match) return;
         const matchedWs =
-          Object.entries(workspaceDirs).find(([, dir]) => dir === match.cwd)?.[0] ||
-          (match.cwd === "." ? "home" : selectedWs);
+          Object.entries(workspaceDirsRef.current).find(([, dir]) => dir === match.cwd)?.[0] ||
+          (match.cwd === "." ? "home" : selectedWsRef.current);
         setSelectedWs(matchedWs);
         attachTerminal(match, matchedWs);
       })
@@ -209,32 +308,46 @@ export function TerminalScreen({
     return () => {
       cancelled = true;
       subRef.current?.close();
+      subRef.current = null;
       if (flushTimerRef.current) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
+      if (scrollTimerRef.current) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
       pendingChunksRef.current = "";
     };
-  }, [host]);
+  }, [host, attachTerminal]);
 
   const startTerminal = async (wsOverride?: string) => {
     const targetWs = wsOverride || selectedWs;
+    const seq = ++startSeqRef.current;
     setStarting(true);
     setExited(false);
     setErrMsg("");
-    setOutput("");
+    setOutputLines([]);
     subRef.current?.close();
+    subRef.current = null;
     try {
       const cwd = targetWs === "home" ? "." : workspaceDirs[targetWs] || ".";
       const info = await duetApi.createTerminal(host, cwd, 80, 24);
+      if (!mountedRef.current || startSeqRef.current !== seq) {
+        void duetApi.deleteTerminal(host, info.id).catch(() => {});
+        return;
+      }
       attachTerminal(info, targetWs);
     } catch (err) {
+      if (!mountedRef.current || startSeqRef.current !== seq) return;
       setTerm(null);
       setTermWs("");
       setStreamState("idle");
       setErrMsg(`Failed starting shell: ${err instanceof Error ? err.message : "error"}`);
     } finally {
-      setStarting(false);
+      if (mountedRef.current && startSeqRef.current === seq) {
+        setStarting(false);
+      }
     }
   };
 
@@ -243,9 +356,11 @@ export function TerminalScreen({
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
       await duetApi.terminalInput(host, term.id, data);
+      if (!mountedRef.current) return;
       setErrMsg("");
       subRef.current?.nudge();
     } catch (err) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed sending input";
       setErrMsg(msg);
       if (/NotFound|InvalidInput|not found/i.test(msg)) {
@@ -263,16 +378,36 @@ export function TerminalScreen({
 
   const killTerminal = async () => {
     if (!term) return;
+    startSeqRef.current += 1;
     subRef.current?.close();
+    subRef.current = null;
     const id = term.id;
     setTerm(null);
     setTermWs("");
-    setOutput("");
+    setOutputLines([]);
     setExited(false);
     setStreamState("idle");
     setErrMsg("");
     await duetApi.deleteTerminal(host, id).catch(() => {});
   };
+
+  const renderTermLine = useCallback(
+    ({ item }: { item: string }) => (
+      <Text style={[styles.termText, { color: theme.text }]} numberOfLines={1}>
+        {item || " "}
+      </Text>
+    ),
+    [theme.text],
+  );
+
+  const getTermItemLayout = useCallback(
+    (_: ArrayLike<string> | null | undefined, index: number) => ({
+      length: 18,
+      offset: 18 * index,
+      index,
+    }),
+    [],
+  );
 
   const shellName = term?.shell ? term.shell.split("/").pop() || "shell" : "shell";
   const statusDotColor = exited
@@ -290,6 +425,7 @@ export function TerminalScreen({
           ? "Reconnecting…"
           : "Connecting…";
   const wsDiffers = Boolean(term && termWs && selectedWs !== termWs);
+  const displayLines = term && outputLines.length === 0 ? [`$ ${term.cwd}`] : outputLines;
 
   return (
     <View
@@ -396,18 +532,24 @@ export function TerminalScreen({
           </Pressable>
         ) : null}
 
-        <ScrollView
-          ref={scrollRef}
-          style={[styles.termView, { backgroundColor: theme.bgCode }]}
-          contentContainerStyle={styles.termContent}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-        >
-          {term ? (
-            <Text style={[styles.termText, { color: theme.text }]}>
-              {output || `$ ${term.cwd}\n`}
-            </Text>
-          ) : (
+        {term ? (
+          <FlatList
+            ref={listRef}
+            data={displayLines}
+            keyExtractor={(_, idx) => String(idx)}
+            renderItem={renderTermLine}
+            getItemLayout={getTermItemLayout}
+            style={[styles.termView, { backgroundColor: theme.bgCode }]}
+            contentContainerStyle={styles.termContent}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="interactive"
+            initialNumToRender={40}
+            maxToRenderPerBatch={32}
+            windowSize={9}
+            removeClippedSubviews
+          />
+        ) : (
+          <View style={[styles.termView, { backgroundColor: theme.bgCode }]}>
             <View style={styles.empty}>
               <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
                 Tap Start Shell to open a live PTY on {host.name}
@@ -418,8 +560,8 @@ export function TerminalScreen({
                 </Text>
               ) : null}
             </View>
-          )}
-        </ScrollView>
+          </View>
+        )}
 
         {term && !exited && (
           <View style={[styles.inputArea, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
@@ -442,7 +584,7 @@ export function TerminalScreen({
                   key={k.label}
                   style={[styles.qKey, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                   onPress={() => {
-                    if (k.clearLocal) setOutput("");
+                    if (k.clearLocal) setOutputLines([]);
                     void sendRaw(k.data);
                   }}
                 >

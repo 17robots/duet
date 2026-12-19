@@ -125,13 +125,14 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   const [storage, setStorage] = createSignal<StorageMaintenanceResponse | null>(null);
   const [storageBusy, setStorageBusy] = createSignal<string>("");
-  const [storageMsg, setStorageMsg] = createSignal<string>("");
+  const [storageMsg, setStorageMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [pendingCleanup, setPendingCleanup] = createSignal<"worktrees" | "browser" | "logs" | null>(null);
 
   const [powerProfile, setPowerProfile] = createSignal<PowerProfile>(loadPowerProfile());
 
   const [about, setAbout] = createSignal<AboutInfoResponse | null>(null);
   const [installingCli, setInstallingCli] = createSignal(false);
-  const [cliMsg, setCliMsg] = createSignal("");
+  const [cliMsg, setCliMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [licensesOpen, setLicensesOpen] = createSignal(false);
   const [labFlags, setLabFlags] = createSignal<Record<string, boolean>>(loadLabFlags());
 
@@ -182,17 +183,20 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   const handleVacuum = async () => {
     setStorageBusy("vacuum");
-    setStorageMsg("");
+    setStorageMsg(null);
+    setPendingCleanup(null);
     try {
       const res = await api.maintenanceVacuum();
       if (res.ok) {
-        setStorageMsg("SQLite VACUUM complete.");
+        setStorageMsg({ ok: true, text: "SQLite VACUUM complete." });
         props.onToast?.("Reclaimed database space (VACUUM)");
         await refreshStorage();
+      } else {
+        setStorageMsg({ ok: false, text: "VACUUM failed." });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "VACUUM failed";
-      setStorageMsg(msg);
+      setStorageMsg({ ok: false, text: msg });
       props.onToast?.(msg);
     } finally {
       setStorageBusy("");
@@ -204,19 +208,20 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     label: string,
     days: number,
   ) => {
+    setPendingCleanup(null);
     setStorageBusy(target);
-    setStorageMsg("");
+    setStorageMsg(null);
     try {
       const res = await api.maintenanceCleanup(target, days);
       const freed = fmtBytes(res.freed_bytes || 0);
       const count = (res.removed ?? []).length;
       const summary = `${label}: removed ${count} item(s), freed ${freed}.`;
-      setStorageMsg(summary);
+      setStorageMsg({ ok: true, text: summary });
       props.onToast?.(summary);
       await refreshStorage();
     } catch (err) {
       const msg = err instanceof Error ? err.message : `${label} failed`;
-      setStorageMsg(msg);
+      setStorageMsg({ ok: false, text: msg });
       props.onToast?.(msg);
     } finally {
       setStorageBusy("");
@@ -238,19 +243,19 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   const handleInstallCli = async () => {
     setInstallingCli(true);
-    setCliMsg("");
+    setCliMsg(null);
     try {
       const res = await api.cliInstallPath();
       if (res.ok) {
-        setCliMsg("Installed `duet` into PATH.");
+        setCliMsg({ ok: true, text: "Installed `duet` into PATH." });
         props.onToast?.("Installed duet CLI to PATH");
         await refreshAbout();
       } else {
-        setCliMsg("Could not install CLI to PATH.");
+        setCliMsg({ ok: false, text: "Could not install CLI to PATH." });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "CLI install failed";
-      setCliMsg(msg);
+      setCliMsg({ ok: false, text: msg });
       props.onToast?.(msg);
     } finally {
       setInstallingCli(false);
@@ -297,11 +302,12 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
 
   // Auto-refresh polling
   createEffect(
-    () => autoRefresh(),
-    (active) => {
+    () => [autoRefresh(), powerProfile()] as const,
+    ([active, profile]) => {
       if (!active) return;
-      const intervalMs = powerProfile() === "battery" ? 6000 : 3000;
+      const intervalMs = profile === "battery" ? 6000 : 3000;
       const timer = window.setInterval(() => {
+        if (document.hidden || resLoading()) return;
         void sampleResources();
       }, intervalMs);
       return () => window.clearInterval(timer);
@@ -623,34 +629,98 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                 ? "Running VACUUM…"
                 : t("diag.vacuum", "Reclaim DB Space (VACUUM)")}
             </button>
-            <button
-              type="button"
-              class="mini-btn"
-              disabled={storageBusy() !== ""}
-              onClick={() => void handleCleanup("worktrees", "Unused Worktrees", 7)}
+            <Show
+              when={pendingCleanup() === "worktrees"}
+              fallback={
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => setPendingCleanup("worktrees")}
+                >
+                  {storageBusy() === "worktrees" ? "Cleaning…" : "Clean Unused Worktrees"}
+                </button>
+              }
             >
-              {storageBusy() === "worktrees" ? "Cleaning…" : "Clean Unused Worktrees"}
-            </button>
-            <button
-              type="button"
-              class="mini-btn"
-              disabled={storageBusy() !== ""}
-              onClick={() => void handleCleanup("browser", "Browser Cache", 0)}
+              <span style="display:inline-flex;gap:4px;align-items:center;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => void handleCleanup("worktrees", "Unused Worktrees", 7)}
+                >
+                  Confirm clean worktrees?
+                </button>
+                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
+                  Cancel
+                </button>
+              </span>
+            </Show>
+            <Show
+              when={pendingCleanup() === "browser"}
+              fallback={
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => setPendingCleanup("browser")}
+                >
+                  {storageBusy() === "browser" ? "Clearing…" : "Clear Browser Cache"}
+                </button>
+              }
             >
-              {storageBusy() === "browser" ? "Clearing…" : "Clear Browser Cache"}
-            </button>
-            <button
-              type="button"
-              class="mini-btn"
-              disabled={storageBusy() !== ""}
-              onClick={() => void handleCleanup("logs", "Audit Logs", 7)}
+              <span style="display:inline-flex;gap:4px;align-items:center;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => void handleCleanup("browser", "Browser Cache", 0)}
+                >
+                  Confirm clear cache?
+                </button>
+                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
+                  Cancel
+                </button>
+              </span>
+            </Show>
+            <Show
+              when={pendingCleanup() === "logs"}
+              fallback={
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => setPendingCleanup("logs")}
+                >
+                  {storageBusy() === "logs" ? "Trimming…" : "Trim Logs"}
+                </button>
+              }
             >
-              {storageBusy() === "logs" ? "Trimming…" : "Trim Logs"}
-            </button>
+              <span style="display:inline-flex;gap:4px;align-items:center;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                  disabled={storageBusy() !== ""}
+                  onClick={() => void handleCleanup("logs", "Audit Logs", 7)}
+                >
+                  Confirm trim logs?
+                </button>
+                <button type="button" class="mini-btn" onClick={() => setPendingCleanup(null)}>
+                  Cancel
+                </button>
+              </span>
+            </Show>
           </div>
 
           <Show when={storageMsg()}>
-            <div style="font-size:11.5px;color:var(--ok);">{storageMsg()}</div>
+            {(msg) => (
+              <div style={`font-size:11.5px;color:${msg().ok ? "var(--ok)" : "var(--err)"};`}>
+                {msg().text}
+              </div>
+            )}
           </Show>
 
           {/* Power / Background Activity Policy */}
@@ -752,7 +822,11 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
                 </div>
 
                 <Show when={cliMsg()}>
-                  <div style="font-size:11.5px;color:var(--ok);">{cliMsg()}</div>
+                  {(msg) => (
+                    <div style={`font-size:11.5px;color:${msg().ok ? "var(--ok)" : "var(--err)"};`}>
+                      {msg().text}
+                    </div>
+                  )}
                 </Show>
               </>
             )}

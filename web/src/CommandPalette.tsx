@@ -182,6 +182,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [sources, setSources] = createSignal<Record<string, string>>({ ...LAB_STARTERS });
   const [labResult, setLabResult] = createSignal<LabRunResponse | null>(null);
   const [running, setRunning] = createSignal(false);
+  const [debouncedMermaid, setDebouncedMermaid] = createSignal(LAB_STARTERS.mermaid);
   let inputRef: HTMLInputElement | undefined;
 
   createEffect(
@@ -244,6 +245,18 @@ export function CommandPalette(props: CommandPaletteProps) {
   const setCurrentSource = (val: string) =>
     setSources((prev) => ({ ...prev, [activeLang()]: val }));
 
+  // Debounce Mermaid diagram re-rendering so typing in Code Lab stays smooth
+  createEffect(
+    () => [props.open && props.mode === "lab" && activeLang() === "mermaid", sources().mermaid ?? ""] as const,
+    ([isMermaid, src]) => {
+      if (!isMermaid) return;
+      const timer = window.setTimeout(() => {
+        setDebouncedMermaid(src);
+      }, 250);
+      return () => window.clearTimeout(timer);
+    },
+  );
+
   const currentLangInfo = createMemo(
     () => labLanguages().find((l) => l.id === activeLang()) ?? null,
   );
@@ -283,16 +296,18 @@ export function CommandPalette(props: CommandPaletteProps) {
     props.onSpawnDraft("quick", prompt);
   };
 
-  const items = createMemo(() => {
-    const q = query().trim().toLowerCase();
-    const list: Array<{
-      id: string;
-      group: string;
-      title: string;
-      sub: string;
-      shortcut?: string;
-      run: () => void;
-    }> = [
+  type PaletteItem = {
+    id: string;
+    group: string;
+    title: string;
+    sub: string;
+    shortcut?: string;
+    run: () => void;
+  };
+
+  // Static actions + workflows + workspaces separated from query filtering
+  const baseItems = createMemo<PaletteItem[]>(() => {
+    const list: PaletteItem[] = [
       ...(props.onOpenThreadPicker
         ? [
             {
@@ -390,7 +405,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Code Lab (All Languages)",
         sub: "Run & check Dyn, DCF, TypeScript, Python, Rust, Go, C, Zig, Lua, Bash, Mermaid",
-        shortcut: "Alt+B",
+        shortcut: "Alt+Shift+E",
         run: () => props.onOpenLab(),
       },
       {
@@ -977,6 +992,13 @@ export function CommandPalette(props: CommandPaletteProps) {
       });
     }
 
+    return list;
+  });
+
+  const items = createMemo<PaletteItem[]>(() => {
+    const q = query().trim().toLowerCase();
+    const list: PaletteItem[] = [...baseItems()];
+
     const runPool = q ? props.runs : props.runs.slice(0, 25);
     for (const r of runPool) {
       if (r.thread_kind === "subagent") continue;
@@ -1124,7 +1146,9 @@ export function CommandPalette(props: CommandPaletteProps) {
                   onKeyDown={(e) => {
                     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                       e.preventDefault();
-                      void runLab("run");
+                      if (!running() && currentLangInfo()?.available && activeLang() !== "mermaid") {
+                        void runLab("run");
+                      }
                     }
                   }}
                 />
@@ -1134,7 +1158,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                     when={activeLang() !== "mermaid"}
                     fallback={
                       <RichText
-                        text={`\`\`\`mermaid\n${currentSource()}\n\`\`\``}
+                        text={`\`\`\`mermaid\n${debouncedMermaid()}\n\`\`\``}
                       />
                     }
                   >

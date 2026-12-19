@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconBranch, IconCommand, IconFileCode, IconPaperclip, IconSparkles } from "./icons";
 import { type PromptSnippet, loadPromptSnippets } from "./snippets";
@@ -432,6 +432,7 @@ interface MentionTrigger {
   query: string;
   start: number;
   end: number;
+  segIdx?: number;
 }
 
 function detectTrigger(text: string, caret: number): MentionTrigger | null {
@@ -716,6 +717,39 @@ export function MentionComposer(props: MentionComposerProps) {
   let lastTaLen = 0;
   let lastTaLines = 1;
   let syncHeightRaf: number | null = null;
+  let disposed = false;
+  const pendingRafs = new Set<number>();
+  const pendingTimers = new Set<number>();
+
+  const scheduleRaf = (fn: () => void) => {
+    if (disposed) return;
+    const id = requestAnimationFrame(() => {
+      pendingRafs.delete(id);
+      if (!disposed) fn();
+    });
+    pendingRafs.add(id);
+  };
+
+  const scheduleTimeout = (fn: () => void, ms: number) => {
+    if (disposed) return;
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      if (!disposed) fn();
+    }, ms);
+    pendingTimers.add(id);
+  };
+
+  onCleanup(() => {
+    disposed = true;
+    if (syncHeightRaf !== null) {
+      cancelAnimationFrame(syncHeightRaf);
+      syncHeightRaf = null;
+    }
+    for (const id of pendingRafs) cancelAnimationFrame(id);
+    pendingRafs.clear();
+    for (const id of pendingTimers) window.clearTimeout(id);
+    pendingTimers.clear();
+  });
 
   const syncBackdropScroll = () => {
     if (!taRef) return;
@@ -796,7 +830,7 @@ export function MentionComposer(props: MentionComposerProps) {
         return;
       }
       syncBackdropScroll();
-      requestAnimationFrame(syncBackdropScroll);
+      scheduleRaf(syncBackdropScroll);
       if (syncHeightRaf === null) {
         syncHeightRaf = requestAnimationFrame(syncHeight);
       }
@@ -833,9 +867,9 @@ export function MentionComposer(props: MentionComposerProps) {
         el.setSelectionRange(p, p);
         return;
       }
-      if (tries < 6) requestAnimationFrame(() => attempt(tries + 1));
+      if (tries < 6) scheduleRaf(() => attempt(tries + 1));
     };
-    requestAnimationFrame(() => attempt(0));
+    scheduleRaf(() => attempt(0));
   };
 
   const focusSegmentText = (segIdx: number, pos?: number) => {
@@ -848,9 +882,9 @@ export function MentionComposer(props: MentionComposerProps) {
         el.setSelectionRange(p, p);
         return;
       }
-      if (tries < 6) requestAnimationFrame(() => attempt(tries + 1));
+      if (tries < 6) scheduleRaf(() => attempt(tries + 1));
     };
-    requestAnimationFrame(() => attempt(0));
+    scheduleRaf(() => attempt(0));
   };
 
   const insertCodeBlockInSegment = (segIdx: number, beforeText: string, lang: string, afterText: string) => {
@@ -883,7 +917,9 @@ export function MentionComposer(props: MentionComposerProps) {
   };
 
   const ensureLoaded = () => {
-    void loadDirContext(props.dir).then((ctx) => {
+    const reqDir = props.dir;
+    void loadDirContext(reqDir).then((ctx) => {
+      if (disposed || props.dir !== reqDir) return;
       setFiles(ctx.files);
       setSkills(ctx.skills);
       setCommands(ctx.commands);
@@ -912,13 +948,35 @@ export function MentionComposer(props: MentionComposerProps) {
       const mode = props.forceOpenSignal?.mode ?? "all";
       const sym = mode === "slash" ? "/" : "@";
       ensureLoaded();
+      if (hasCodeBlocks()) {
+        const curSegs = segments().map((s) => ({ ...s })) as ComposerSegment[];
+        let targetIdx = curSegs.length - 1;
+        while (targetIdx >= 0 && curSegs[targetIdx].kind !== "text") targetIdx -= 1;
+        if (targetIdx >= 0 && curSegs[targetIdx].kind === "text") {
+          const seg = curSegs[targetIdx] as { kind: "text"; text: string };
+          const needsSpace = seg.text.length > 0 && !/\s$/.test(seg.text);
+          const nextSegText = `${seg.text}${needsSpace ? " " : ""}${sym}`;
+          seg.text = nextSegText;
+          updateSegments(curSegs);
+          setTrigger({
+            mode,
+            query: "",
+            start: nextSegText.length - 1,
+            end: nextSegText.length,
+            segIdx: targetIdx,
+          });
+          setSelectedIdx(0);
+          focusSegmentText(targetIdx, nextSegText.length);
+          return;
+        }
+      }
       const cur = props.value;
       const needsSpace = cur.length > 0 && !/\s$/.test(cur);
       const next = `${cur}${needsSpace ? " " : ""}${sym}`;
       props.onValueChange(next);
       setTrigger({ mode, query: "", start: next.length - 1, end: next.length });
       setSelectedIdx(0);
-      setTimeout(() => {
+      scheduleTimeout(() => {
         if (taRef) {
           taRef.focus();
           taRef.selectionStart = taRef.selectionEnd = next.length;
@@ -1065,9 +1123,29 @@ export function MentionComposer(props: MentionComposerProps) {
     const tr = trigger();
     const cur = props.value;
 
+    const replaceInTarget = (replacement: string): { caret: number; segIdx?: number; fullText: string } => {
+      if (tr && tr.segIdx !== undefined && hasCodeBlocks()) {
+        const curSegs = segments().map((s) => ({ ...s })) as ComposerSegment[];
+        const target = curSegs[tr.segIdx];
+        if (target && target.kind === "text") {
+          target.text = target.text.slice(0, tr.start) + replacement + target.text.slice(tr.end);
+          return {
+            caret: tr.start + replacement.length,
+            segIdx: tr.segIdx,
+            fullText: serializeComposerSegments(curSegs),
+          };
+        }
+      }
+      const next = tr ? cur.slice(0, tr.start) + replacement + cur.slice(tr.end) : replacement;
+      return {
+        caret: (tr ? tr.start : 0) + replacement.length,
+        fullText: next,
+      };
+    };
+
     if (item.kind === "builtin") {
       // Remove the `/query` token cleanly and execute right away!
-      const cleaned = tr ? (cur.slice(0, tr.start) + cur.slice(tr.end)).trim() : cur.trim();
+      const cleaned = tr ? replaceInTarget("").fullText.trim() : cur.trim();
       setTrigger(null);
       setSelectedIdx(0);
       if (item.cmd.id === "clear") {
@@ -1082,17 +1160,20 @@ export function MentionComposer(props: MentionComposerProps) {
 
     if (item.kind === "snippet") {
       const body = item.snippet.body;
-      const next = tr ? cur.slice(0, tr.start) + body + cur.slice(tr.end) : body;
-      props.onValueChange(next);
+      const res = replaceInTarget(body);
+      props.onValueChange(res.fullText);
       setTrigger(null);
       setSelectedIdx(0);
-      const nextCaret = (tr ? tr.start : 0) + body.length;
-      setTimeout(() => {
-        if (taRef) {
-          taRef.focus();
-          taRef.selectionStart = taRef.selectionEnd = nextCaret;
-        }
-      }, 10);
+      if (res.segIdx !== undefined) {
+        focusSegmentText(res.segIdx, res.caret);
+      } else {
+        scheduleTimeout(() => {
+          if (taRef) {
+            taRef.focus();
+            taRef.selectionStart = taRef.selectionEnd = res.caret;
+          }
+        }, 10);
+      }
       return;
     }
 
@@ -1106,15 +1187,18 @@ export function MentionComposer(props: MentionComposerProps) {
             : `/${item.skill.name} `;
 
     if (tr) {
-      const next = cur.slice(0, tr.start) + token + cur.slice(tr.end);
-      props.onValueChange(next);
-      const nextCaret = tr.start + token.length;
-      setTimeout(() => {
-        if (taRef) {
-          taRef.focus();
-          taRef.selectionStart = taRef.selectionEnd = nextCaret;
-        }
-      }, 10);
+      const res = replaceInTarget(token);
+      props.onValueChange(res.fullText);
+      if (res.segIdx !== undefined) {
+        focusSegmentText(res.segIdx, res.caret);
+      } else {
+        scheduleTimeout(() => {
+          if (taRef) {
+            taRef.focus();
+            taRef.selectionStart = taRef.selectionEnd = res.caret;
+          }
+        }, 10);
+      }
     }
 
     const newTag: ContextTag =
@@ -1193,9 +1277,9 @@ export function MentionComposer(props: MentionComposerProps) {
     }
   };
 
-  const syncTriggerFromCaret = (val: string, caret: number) => {
+  const syncTriggerFromCaret = (val: string, caret: number, segIdx?: number) => {
     const detected = detectTrigger(val, caret);
-    setTrigger(detected);
+    setTrigger(detected ? { ...detected, segIdx } : null);
     if (detected) {
       ensureLoaded();
       setSelectedIdx(0);
@@ -1593,7 +1677,7 @@ export function MentionComposer(props: MentionComposerProps) {
                             if (target && target.kind === "code") {
                               target.code = nextCode;
                               updateSegments(cur);
-                              requestAnimationFrame(() => ta.setSelectionRange(nextPos, nextPos));
+                              scheduleRaf(() => ta.setSelectionRange(nextPos, nextPos));
                             }
                             return;
                           }
@@ -1632,7 +1716,7 @@ export function MentionComposer(props: MentionComposerProps) {
                             if (target && target.kind === "code") {
                               target.code = nextCode;
                               updateSegments(cur);
-                              requestAnimationFrame(() => ta.setSelectionRange(nextStart, nextEnd));
+                              scheduleRaf(() => ta.setSelectionRange(nextStart, nextEnd));
                             }
                             return;
                           }
@@ -1699,9 +1783,47 @@ export function MentionComposer(props: MentionComposerProps) {
                           target.text = nextTxt;
                           updateSegments(cur);
                         }
-                        syncTriggerFromCaret(nextTxt, e.currentTarget.selectionStart ?? nextTxt.length);
+                        syncTriggerFromCaret(
+                          nextTxt,
+                          e.currentTarget.selectionStart ?? nextTxt.length,
+                          segIdx(),
+                        );
+                      }}
+                      onClick={(e) => {
+                        syncTriggerFromCaret(
+                          e.currentTarget.value,
+                          e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                          segIdx(),
+                        );
+                      }}
+                      onBlur={() => {
+                        scheduleTimeout(() => setTrigger(null), 120);
                       }}
                       onKeyDown={(e) => {
+                        const list = items();
+                        if (trigger() && list.length > 0) {
+                          if (e.key === "ArrowDown") {
+                            e.preventDefault();
+                            setSelectedIdx((i) => (i + 1) % list.length);
+                            return;
+                          }
+                          if (e.key === "ArrowUp") {
+                            e.preventDefault();
+                            setSelectedIdx((i) => (i - 1 + list.length) % list.length);
+                            return;
+                          }
+                          if (e.key === "Enter" || e.key === "Tab") {
+                            e.preventDefault();
+                            const chosen = list[selectedIdx()] ?? list[0];
+                            if (chosen) pickItem(chosen);
+                            return;
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setTrigger(null);
+                            return;
+                          }
+                        }
                         const ta = e.currentTarget;
                         const val = ta.value;
                         const start = ta.selectionStart ?? val.length;
@@ -1829,7 +1951,7 @@ export function MentionComposer(props: MentionComposerProps) {
           syncBackdropScroll();
         }}
         onBlur={() => {
-          setTimeout(() => setTrigger(null), 120);
+          scheduleTimeout(() => setTrigger(null), 120);
         }}
         onKeyDown={(e) => {
           const list = items();
@@ -1892,7 +2014,7 @@ export function MentionComposer(props: MentionComposerProps) {
                 wrapTok +
                 props.value.slice(end);
               props.onValueChange(nextVal);
-              requestAnimationFrame(() => {
+              scheduleRaf(() => {
                 if (!taRef) return;
                 if (selected.length > 0) {
                   taRef.setSelectionRange(start + wrapTok.length, end + wrapTok.length);
@@ -1942,7 +2064,7 @@ export function MentionComposer(props: MentionComposerProps) {
                   props.value.slice(0, lineStart) + "  " + beforeCaret + " " + props.value.slice(start);
                 const nextPos = start + 3;
                 props.onValueChange(nextVal);
-                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                scheduleRaf(() => taRef?.setSelectionRange(nextPos, nextPos));
                 return;
               }
             }
@@ -1965,11 +2087,11 @@ export function MentionComposer(props: MentionComposerProps) {
                   const nextVal = props.value.slice(0, lineStart) + reduced + props.value.slice(start);
                   const nextPos = lineStart + reduced.length;
                   props.onValueChange(nextVal);
-                  requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                  scheduleRaf(() => taRef?.setSelectionRange(nextPos, nextPos));
                 } else {
                   const nextVal = props.value.slice(0, lineStart) + props.value.slice(start);
                   props.onValueChange(nextVal);
-                  requestAnimationFrame(() => taRef?.setSelectionRange(lineStart, lineStart));
+                  scheduleRaf(() => taRef?.setSelectionRange(lineStart, lineStart));
                 }
                 return;
               }
@@ -1990,13 +2112,13 @@ export function MentionComposer(props: MentionComposerProps) {
                   const nextVal = props.value.slice(0, lineStart) + curLine.slice(strip) + props.value.slice(lineEnd);
                   const nextPos = Math.max(lineStart, pos - strip);
                   props.onValueChange(nextVal);
-                  requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                  scheduleRaf(() => taRef?.setSelectionRange(nextPos, nextPos));
                 }
               } else {
                 const nextVal = props.value.slice(0, lineStart) + "  " + curLine + props.value.slice(lineEnd);
                 const nextPos = pos + 2;
                 props.onValueChange(nextVal);
-                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                scheduleRaf(() => taRef?.setSelectionRange(nextPos, nextPos));
               }
               return;
             }
@@ -2016,12 +2138,12 @@ export function MentionComposer(props: MentionComposerProps) {
                 const nextVal = props.value.slice(0, lineStart) + reduced + props.value.slice(pos);
                 const nextPos = lineStart + reduced.length;
                 props.onValueChange(nextVal);
-                requestAnimationFrame(() => taRef?.setSelectionRange(nextPos, nextPos));
+                scheduleRaf(() => taRef?.setSelectionRange(nextPos, nextPos));
               } else {
                 // Exit top-level list cleanly
                 const nextVal = props.value.slice(0, lineStart) + props.value.slice(pos);
                 props.onValueChange(nextVal);
-                requestAnimationFrame(() => taRef?.setSelectionRange(lineStart, lineStart));
+                scheduleRaf(() => taRef?.setSelectionRange(lineStart, lineStart));
               }
               return;
             }
@@ -2034,7 +2156,7 @@ export function MentionComposer(props: MentionComposerProps) {
                 : `\n${numM![1]}${Number(numM![2]) + 1}. `;
               const nextVal = props.value.slice(0, pos) + prefix + props.value.slice(pos);
               props.onValueChange(nextVal);
-              requestAnimationFrame(() => {
+              scheduleRaf(() => {
                 if (taRef) taRef.setSelectionRange(pos + prefix.length, pos + prefix.length);
               });
               return;

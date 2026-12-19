@@ -2,6 +2,8 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
+  type AppStateStatus,
   Image,
   KeyboardAvoidingView,
   Modal,
@@ -13,7 +15,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { authAssetUrl, duetApi } from "./api";
+import { authImageSource, duetApi } from "./api";
 import { useTheme } from "./theme";
 import type {
   ComputerScreenshotResponse,
@@ -89,13 +91,26 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     void capture(0, false);
   }, [loadStatus, capture]);
 
+  const [appState, setAppState] = useState<AppStateStatus>(
+    () => (AppState.currentState as AppStateStatus) || "active",
+  );
+
   useEffect(() => {
-    if (!watching) return;
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppState(next);
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!watching || appState !== "active") return;
     const t = setInterval(() => {
-      void capture(targetWinIdRef.current, true);
+      if (AppState.currentState === "active") {
+        void capture(targetWinIdRef.current, true);
+      }
     }, 2600);
     return () => clearInterval(t);
-  }, [watching, capture]);
+  }, [watching, appState, capture]);
 
   const targetLabel = () => {
     if (targetWinId === 0) {
@@ -120,12 +135,16 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   };
 
   const shotTs = shot?.ts || shot?.captured_at || shotFetchedAt;
-  const shotUri = shot?.url ? authAssetUrl(host, `${shot.url}?t=${shotTs}`) : "";
+  const shotPath = shot?.url
+    ? `${shot.url}${shot.url.includes("?") ? "&" : "?"}t=${encodeURIComponent(String(shotTs))}`
+    : "";
+  const previewSource = shotPath ? authImageSource(host, shotPath, 1024) : null;
+  const fullSource = shotPath ? authImageSource(host, shotPath) : null;
 
   return (
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
-      behavior={Platform.OS === "ios" ? "padding" : "height"}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       {/* Slim Header Bar */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
@@ -223,9 +242,9 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           <Text style={[styles.errTxt, { color: theme.err }]}>{errMsg}</Text>
         ) : null}
 
-        {shotUri ? (
+        {previewSource ? (
           <Pressable style={styles.imgWrap} onPress={() => setZoomOpen(true)}>
-            <Image source={{ uri: shotUri }} style={styles.img} resizeMode="contain" />
+            <Image source={previewSource} style={styles.img} resizeMode="contain" />
             <View style={[styles.zoomHint, { backgroundColor: "rgba(0,0,0,0.62)" }]}>
               <Text style={styles.zoomHintTxt}>Tap to zoom</Text>
             </View>
@@ -279,8 +298,8 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
             horizontal
             contentContainerStyle={{ alignItems: "center", justifyContent: "center" }}
           >
-            {shotUri ? (
-              <Image source={{ uri: shotUri }} style={styles.modalImg} resizeMode="contain" />
+            {fullSource ? (
+              <Image source={fullSource} style={styles.modalImg} resizeMode="contain" />
             ) : null}
           </ScrollView>
         </View>

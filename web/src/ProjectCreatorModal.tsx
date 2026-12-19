@@ -27,6 +27,14 @@ export interface ProjectCreatorModalProps {
   onCreated?: (name: string, dir: string) => void;
 }
 
+function readSavedParentDir(): string {
+  try {
+    return localStorage.getItem(PARENT_DIR_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
 export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
   const [tab, setTab] = createSignal<"open" | "create" | "clone">("open");
   const [query, setQuery] = createSignal("");
@@ -34,7 +42,7 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
   const [loading, setLoading] = createSignal(false);
 
   const [newName, setNewName] = createSignal("");
-  const [parentDir, setParentDir] = createSignal(localStorage.getItem(PARENT_DIR_KEY) || "");
+  const [parentDir, setParentDir] = createSignal(readSavedParentDir());
   const [vcs, setVcs] = createSignal<"none" | "git" | "jj">("git");
   const [creating, setCreating] = createSignal(false);
   const [errMsg, setErrMsg] = createSignal("");
@@ -83,18 +91,22 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
     return slug ? `${p}/${slug}` : `${p}/…`;
   });
 
+  let discoverSeq = 0;
   const loadDiscover = async (q: string) => {
+    const seq = ++discoverSeq;
     setLoading(true);
     try {
       const res = await api.projectsDiscover(q);
+      if (seq !== discoverSeq) return;
       setProjects(res.projects ?? []);
       if (!parentDir().trim() && res.default_parent) {
         setParentDir(res.default_parent);
       }
     } catch {
+      if (seq !== discoverSeq) return;
       setProjects([]);
     } finally {
-      setLoading(false);
+      if (seq === discoverSeq) setLoading(false);
     }
   };
 
@@ -115,7 +127,9 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
       setMetaColor("");
       setMetaWorktreeRoot("");
       setTab(startTab);
-      void loadDiscover("");
+      if (startTab !== "open") {
+        void loadDiscover("");
+      }
       requestAnimationFrame(() => {
         if (startTab === "create") nameInputRef?.focus();
         else if (startTab === "clone") cloneUrlRef?.focus();

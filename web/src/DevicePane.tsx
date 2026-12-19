@@ -18,6 +18,7 @@ interface GestureFeedback {
 }
 
 export interface DevicePaneProps {
+  hidden?: boolean;
   focused?: boolean;
   zenFocused?: boolean;
   overviewMode?: boolean;
@@ -87,12 +88,28 @@ export function DevicePane(props: DevicePaneProps) {
       .join("\n");
   });
 
+  let flashTimer = 0;
+  let captureAfterTimer = 0;
+  let unmounted = false;
   const flashStatus = (msg: string) => {
+    if (flashTimer) window.clearTimeout(flashTimer);
     setStatusMsg(msg);
-    window.setTimeout(() => {
-      if (statusMsg() === msg) setStatusMsg("");
+    flashTimer = window.setTimeout(() => {
+      flashTimer = 0;
+      if (!unmounted && statusMsg() === msg) setStatusMsg("");
     }, 2400);
   };
+  onCleanup(() => {
+    unmounted = true;
+    if (flashTimer) {
+      window.clearTimeout(flashTimer);
+      flashTimer = 0;
+    }
+    if (captureAfterTimer) {
+      window.clearTimeout(captureAfterTimer);
+      captureAfterTimer = 0;
+    }
+  });
 
   const captureScreen = async (serialOverride?: string) => {
     const serial = serialOverride ?? selectedSerial();
@@ -100,6 +117,7 @@ export function DevicePane(props: DevicePaneProps) {
     setCapturing(true);
     try {
       const res = await api.deviceAction({ serial, action: "screenshot" });
+      if (unmounted || serial !== selectedSerial()) return;
       if (res.ok && res.image_b64) {
         setShotB64(res.image_b64);
         setErrMsg("");
@@ -107,9 +125,10 @@ export function DevicePane(props: DevicePaneProps) {
         setErrMsg(res.error || "Screenshot capture failed");
       }
     } catch (err) {
+      if (unmounted || serial !== selectedSerial()) return;
       setErrMsg(err instanceof Error ? err.message : "Screenshot capture failed");
     } finally {
-      setCapturing(false);
+      if (!unmounted) setCapturing(false);
     }
   };
 
@@ -163,7 +182,13 @@ export function DevicePane(props: DevicePaneProps) {
       } else {
         flashStatus(res.output ? `${label}: ${res.output.slice(0, 64)}` : label);
         if (refreshAfter) {
-          window.setTimeout(() => void captureScreen(serial), 320);
+          if (captureAfterTimer) window.clearTimeout(captureAfterTimer);
+          captureAfterTimer = window.setTimeout(() => {
+            captureAfterTimer = 0;
+            if (!unmounted && serial === selectedSerial()) {
+              void captureScreen(serial);
+            }
+          }, 320);
         }
       }
     } catch (err) {
@@ -297,16 +322,27 @@ export function DevicePane(props: DevicePaneProps) {
   );
 
   createEffect(
-    () => ({ live: liveStream(), serial: selectedSerial(), overview: Boolean(props.overviewMode) }),
-    ({ live, serial, overview }) => {
+    () => ({
+      live: liveStream(),
+      serial: selectedSerial(),
+      overview: Boolean(props.overviewMode),
+      hidden: Boolean(props.hidden),
+    }),
+    ({ live, serial, overview, hidden }) => {
       if (streamTimer) {
         window.clearInterval(streamTimer);
         streamTimer = 0;
       }
-      if (!live || !serial || overview) return;
+      if (!live || !serial || overview || hidden) return;
+      let inFlight = false;
       void captureScreen(serial);
       streamTimer = window.setInterval(() => {
-        if (!capturing()) void captureScreen(serial);
+        if ((typeof document !== "undefined" && document.hidden) || props.hidden) return;
+        if (inFlight || capturing()) return;
+        inFlight = true;
+        void captureScreen(serial).finally(() => {
+          inFlight = false;
+        });
       }, 1200);
     },
   );

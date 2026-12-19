@@ -1,6 +1,7 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { api } from "./api";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { api, fetchAuthorizedBlobUrl, getApiTarget, isRemoteApiTarget, resolveAssetUrl } from "./api";
 import { IconDownload, IconEdit } from "./icons";
+import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
 
 export interface ImageLightboxModalProps {
   url: string;
@@ -141,8 +142,8 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
   const [tool, setTool] = createSignal<DrawTool>("freehand");
   const [color, setColor] = createSignal(STROKE_COLORS[1].hex);
   const [ops, setOps] = createSignal<AnnotationOp[]>([]);
-  const [draftOp, setDraftOp] = createSignal<AnnotationOp | null>(null);
   const [imgSize, setImgSize] = createSignal({ w: 0, h: 0 });
+  const [imgCrossOrigin, setImgCrossOrigin] = createSignal<"anonymous" | undefined>("anonymous");
   const [textDraft, setTextDraft] = createSignal<{ x: number; y: number; leftPct: number; topPct: number; value: string } | null>(null);
   const [attachBusy, setAttachBusy] = createSignal(false);
 
@@ -154,11 +155,92 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
   let pinchStartDist = 0;
   let pinchStartScale = 1;
 
+  // Mutable ref for incremental canvas drawing without cloning points or replaying 4K canvas on every pointermove
+  let activeDraft: AnnotationOp | null = null;
+  let activeLastDrawnIdx = 0;
+  let drawRafId: number | null = null;
+
+  const cancelDrawRaf = () => {
+    if (drawRafId !== null) {
+      cancelAnimationFrame(drawRafId);
+      drawRafId = null;
+    }
+  };
+  onCleanup(cancelDrawRaf);
+
+  // Sync galleryIdx when props.initialIndex changes
+  createEffect(
+    () => [props.initialIndex, props.images?.length ?? 1, props.url] as const,
+    ([initIdx, len]) => {
+      const clamped = Math.max(0, Math.min(initIdx ?? 0, Math.max(0, len - 1)));
+      setGalleryIdx(clamped);
+    },
+  );
+
   const currentUrl = createMemo(() => {
     const list = gallery();
     const idx = Math.max(0, Math.min(galleryIdx(), list.length - 1));
     return list[idx] || props.url;
   });
+
+  const [displayUrl, setDisplayUrl] = createSignal("");
+  let activeBlobRevoke: (() => void) | null = null;
+  const revokeActiveBlob = () => {
+    if (activeBlobRevoke) {
+      activeBlobRevoke();
+      activeBlobRevoke = null;
+    }
+  };
+  onCleanup(revokeActiveBlob);
+
+  createEffect(
+    () => safeImageUrl(currentUrl()),
+    (safe) => {
+      revokeActiveBlob();
+      if (!safe) {
+        setDisplayUrl("");
+        return;
+      }
+      const isAlreadyInline = /^(?:blob:|data:)/i.test(safe);
+      const isHttp = /^https?:\/\//i.test(safe);
+      const activeTarget = getApiTarget();
+      const isTargetAsset = !isHttp || Boolean(activeTarget && safe.startsWith(`${activeTarget.url}/`));
+      const isSvg = /\.svg(?:[?#]|$)/i.test(safe);
+      const needsBlob = !isAlreadyInline && isTargetAsset && (isRemoteApiTarget() || isSvg);
+      if (!needsBlob) {
+        setDisplayUrl(resolveAssetUrl(safe));
+        return;
+      }
+      setDisplayUrl("");
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void fetchAuthorizedBlobUrl(safe, { signal: ctrl?.signal })
+        .then((res) => {
+          if (cancelled) {
+            res.revoke();
+            return;
+          }
+          activeBlobRevoke = res.revoke;
+          setDisplayUrl(res.url);
+        })
+        .catch(() => {
+          if (!cancelled) setDisplayUrl("");
+        });
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+        revokeActiveBlob();
+      };
+    },
+  );
+
+  // Reset CORS fallback state whenever displayUrl changes
+  createEffect(
+    () => displayUrl(),
+    (u) => {
+      setImgCrossOrigin(/^https?:\/\//i.test(u) || u.startsWith("/") ? "anonymous" : undefined);
+    },
+  );
 
   const currentName = createMemo(() => {
     const list = gallery();
@@ -176,24 +258,75 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
   const goGallery = (delta: number) => {
     const list = gallery();
     if (list.length <= 1) return;
+    cancelDrawRaf();
+    activeDraft = null;
+    activeLastDrawnIdx = 0;
     setGalleryIdx((i) => (i + delta + list.length) % list.length);
     resetView();
     setOps([]);
-    setDraftOp(null);
     setTextDraft(null);
   };
 
   const handleClose = () => {
+    cancelDrawRaf();
+    activeDraft = null;
+    activeLastDrawnIdx = 0;
     resetView();
     setDrawMode(false);
     setTextDraft(null);
     props.onClose();
   };
 
-  // Redraw overlay canvas whenever ops, draftOp, or image natural size changes
+  const flushIncrementalDraw = () => {
+    drawRafId = null;
+    const c = canvasRef;
+    const d = activeDraft;
+    const sz = imgSize();
+    if (!c || !d || sz.w <= 0 || sz.h <= 0) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+
+    if (d.kind === "freehand" || d.kind === "erase") {
+      const pts = d.points;
+      if (pts.length === 0) return;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      if (d.kind === "freehand") {
+        ctx.globalCompositeOperation = "source-over";
+        ctx.strokeStyle = d.color;
+      } else {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.strokeStyle = "rgba(0,0,0,1)";
+      }
+      ctx.lineWidth = d.width;
+      const startIdx = Math.max(0, activeLastDrawnIdx - 1);
+      ctx.beginPath();
+      ctx.moveTo(pts[startIdx].x, pts[startIdx].y);
+      if (pts.length === 1) {
+        ctx.lineTo(pts[0].x + 0.5, pts[0].y + 0.5);
+      } else {
+        for (let i = startIdx + 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+      activeLastDrawnIdx = pts.length;
+    } else if (d.kind === "arrow") {
+      renderAnnotationOps(ctx, [...ops(), d], sz.w, sz.h);
+    }
+  };
+
+  const scheduleIncrementalDraw = () => {
+    if (drawRafId !== null) return;
+    drawRafId = requestAnimationFrame(flushIncrementalDraw);
+  };
+
+  // Redraw overlay canvas whenever committed ops or image natural size changes
   createEffect(
-    () => ({ list: ops(), draft: draftOp(), sz: imgSize(), open: drawMode() }),
-    ({ list, draft, sz }) => {
+    () => ({ list: ops(), sz: imgSize(), open: drawMode() }),
+    ({ list, sz }) => {
       const c = canvasRef;
       if (!c || sz.w <= 0 || sz.h <= 0) return;
       if (c.width !== sz.w || c.height !== sz.h) {
@@ -202,12 +335,11 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
       }
       const ctx = c.getContext("2d");
       if (!ctx) return;
-      const all = draft ? [...list, draft] : list;
-      renderAnnotationOps(ctx, all, sz.w, sz.h);
+      renderAnnotationOps(ctx, list, sz.w, sz.h);
     },
   );
 
-  // Keyboard shortcuts: Esc, +, -, 0, gallery arrows, draw tools (D/A/T/E), Ctrl+Z undo
+  // Keyboard shortcuts: Esc (capture phase), +, -, 0, gallery arrows, draw tools (D/A/T/E), Ctrl+Z undo
   createEffect(
     () => true,
     () => {
@@ -216,6 +348,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
         const inInput = tag === "INPUT" || tag === "TEXTAREA";
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           if (textDraft()) {
             setTextDraft(null);
             return;
@@ -251,8 +384,8 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
           else if (k === "e") setTool("erase");
         }
       };
-      window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
+      return () => window.removeEventListener("keydown", onKey, true);
     },
   );
 
@@ -435,7 +568,12 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
                     props.onError(err instanceof Error ? err.message : "Could not open image externally"),
                   );
               } else {
-                window.open(url, "_blank", "noopener,noreferrer");
+                const safeOpen = safeExternalOpenUrl(url);
+                if (safeOpen) {
+                  window.open(safeOpen, "_blank", "noopener,noreferrer");
+                } else {
+                  props.onError("Blocked opening non-HTTP(S) image URL");
+                }
               }
             }}
           >
@@ -521,8 +659,10 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
                 class="mini-btn"
                 disabled={ops().length === 0}
                 onClick={() => {
+                  cancelDrawRaf();
+                  activeDraft = null;
+                  activeLastDrawnIdx = 0;
                   setOps([]);
-                  setDraftOp(null);
                   setTextDraft(null);
                 }}
                 title="Clear all annotations"
@@ -619,18 +759,35 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
           <div
             style={`position:relative;display:inline-flex;align-items:center;justify-content:center;transform:translate(${pan().x}px, ${pan().y}px) scale(${scale()});transform-origin:center center;`}
           >
-            <img
-              ref={imgRef}
-              class="lightbox-img"
-              crossorigin="anonymous"
-              draggable="false"
-              src={currentUrl()}
-              alt={props.name}
-              onLoad={(e) => {
-                const el = e.currentTarget;
-                setImgSize({ w: el.naturalWidth || el.width, h: el.naturalHeight || el.height });
-              }}
-            />
+            <Show
+              when={displayUrl()}
+              fallback={
+                <div class="tinfo-empty" style="padding:24px;">
+                  {safeImageUrl(currentUrl()) ? "Loading image…" : "Unsupported or unsafe image URL."}
+                </div>
+              }
+            >
+              {(src) => (
+                <img
+                  ref={imgRef}
+                  class="lightbox-img"
+                  crossorigin={imgCrossOrigin()}
+                  referrerpolicy="no-referrer"
+                  draggable="false"
+                  src={src()}
+                  alt={props.name}
+                  onLoad={(e) => {
+                    const el = e.currentTarget;
+                    setImgSize({ w: el.naturalWidth || el.width, h: el.naturalHeight || el.height });
+                  }}
+                  onError={() => {
+                    if (imgCrossOrigin() !== undefined) {
+                      setImgCrossOrigin(undefined);
+                    }
+                  }}
+                />
+              )}
+            </Show>
 
             <Show when={imgSize().w > 0 && (drawMode() || ops().length > 0)}>
               <canvas
@@ -653,35 +810,57 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
                   }
                   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
                   const w = strokeWidthForImage();
+                  activeLastDrawnIdx = 0;
                   if (t === "freehand") {
-                    setDraftOp({ kind: "freehand", color: color(), width: w, points: [{ x: pt.x, y: pt.y }] });
+                    activeDraft = { kind: "freehand", color: color(), width: w, points: [{ x: pt.x, y: pt.y }] };
                   } else if (t === "erase") {
-                    setDraftOp({ kind: "erase", width: w * 4, points: [{ x: pt.x, y: pt.y }] });
+                    activeDraft = { kind: "erase", width: w * 4, points: [{ x: pt.x, y: pt.y }] };
                   } else if (t === "arrow") {
-                    setDraftOp({ kind: "arrow", color: color(), width: w, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+                    activeDraft = { kind: "arrow", color: color(), width: w, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
                   }
+                  scheduleIncrementalDraw();
                 }}
                 onPointerMove={(e) => {
-                  const d = draftOp();
+                  const d = activeDraft;
                   if (!d) return;
                   e.stopPropagation();
                   const pt = canvasPointFromEvent(e);
                   if (!pt) return;
                   if (d.kind === "freehand" || d.kind === "erase") {
-                    setDraftOp({ ...d, points: [...d.points, { x: pt.x, y: pt.y }] });
+                    d.points.push({ x: pt.x, y: pt.y });
                   } else if (d.kind === "arrow") {
-                    setDraftOp({ ...d, x2: pt.x, y2: pt.y });
+                    d.x2 = pt.x;
+                    d.y2 = pt.y;
                   }
+                  scheduleIncrementalDraw();
                 }}
                 onPointerUp={(e) => {
-                  const d = draftOp();
+                  const d = activeDraft;
                   if (!d) return;
                   e.stopPropagation();
+                  cancelDrawRaf();
+                  activeDraft = null;
+                  activeLastDrawnIdx = 0;
                   try {
                     (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
                   } catch {}
                   setOps((prev) => [...prev, d]);
-                  setDraftOp(null);
+                }}
+                onPointerCancel={(e) => {
+                  if (!activeDraft) return;
+                  e.stopPropagation();
+                  cancelDrawRaf();
+                  activeDraft = null;
+                  activeLastDrawnIdx = 0;
+                  try {
+                    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+                  } catch {}
+                  const c = canvasRef;
+                  const sz = imgSize();
+                  const ctx = c?.getContext("2d");
+                  if (ctx && sz.w > 0 && sz.h > 0) {
+                    renderAnnotationOps(ctx, ops(), sz.w, sz.h);
+                  }
                 }}
               />
             </Show>

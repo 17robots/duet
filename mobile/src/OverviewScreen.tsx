@@ -759,7 +759,16 @@ export const OverviewScreen = memo(
     </View>
   );
   },
-  (prev, next) => !prev.isVisible && !next.isVisible,
+  (prev, next) => {
+    if (!prev.isVisible && !next.isVisible) return true;
+    return (
+      prev.isVisible === next.isVisible &&
+      prev.runs === next.runs &&
+      prev.workspaces === next.workspaces &&
+      prev.activeRunId === next.activeRunId &&
+      prev.refreshing === next.refreshing
+    );
+  },
 );
 
 const styles = StyleSheet.create({

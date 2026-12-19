@@ -225,11 +225,23 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const [localAnswers, setLocalAnswers] = createSignal<Record<string, unknown> | null>(null);
   const [answeredExpanded, setAnsweredExpanded] = createSignal(false);
 
-  // Initialize default values once when spec loads
+  // Reset local form state and initialize defaults whenever specJson changes
   createEffect(
-    () => spec(),
-    (s) => {
-      if (!s) return;
+    () => props.specJson,
+    () => {
+      const s = spec();
+      setStepIdx(0);
+      setLocalDone("pending");
+      setLocalAnswers(null);
+      setRevealSecret({});
+      setOtherActive({});
+      setOtherText({});
+      setConfirmNote({});
+      setAnsweredExpanded(false);
+      if (!s) {
+        setAnswers({});
+        return;
+      }
       const init: Record<string, unknown> = {};
       for (const q of s.questions) {
         if (q.defaultValue !== undefined) {
@@ -240,7 +252,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
           init[q.id] = [];
         }
       }
-      setAnswers((prev) => ({ ...init, ...prev }));
+      setAnswers(init);
     },
   );
 
@@ -298,12 +310,21 @@ export function PromptInputCard(props: PromptInputCardProps) {
   };
   const submitQuickDecision = async (q: PromptQuestion, value: string) => {
     if (submitting()) return;
+    const secret = isSecretCard();
     const finalAns: Record<string, unknown> = { [q.id]: value };
-    const formatted = formatAnswersMarkdown(questions(), finalAns, isSecretCard());
+    const formatted = formatAnswersMarkdown(questions(), finalAns, secret);
     setSubmitting(true);
     try {
       await props.onSubmit(finalAns, formatted);
-      setLocalAnswers(finalAns);
+      if (secret) {
+        setAnswers({});
+        setRevealSecret({});
+        setOtherText({});
+        setConfirmNote({});
+        setLocalAnswers({ [q.id]: "••••••••" });
+      } else {
+        setLocalAnswers(finalAns);
+      }
       setLocalDone("answered");
     } finally {
       setSubmitting(false);
@@ -351,12 +372,25 @@ export function PromptInputCard(props: PromptInputCardProps) {
 
   const handleSubmit = async () => {
     if (submitting()) return;
+    const secret = isSecretCard();
     const finalAns = buildFinalAnswers();
-    const formatted = formatAnswersMarkdown(questions(), finalAns, isSecretCard());
+    const formatted = formatAnswersMarkdown(questions(), finalAns, secret);
     setSubmitting(true);
     try {
       await props.onSubmit(finalAns, formatted);
-      setLocalAnswers(finalAns);
+      if (secret) {
+        const redacted: Record<string, unknown> = {};
+        for (const key of Object.keys(finalAns)) {
+          redacted[key] = "••••••••";
+        }
+        setAnswers({});
+        setRevealSecret({});
+        setOtherText({});
+        setConfirmNote({});
+        setLocalAnswers(redacted);
+      } else {
+        setLocalAnswers(finalAns);
+      }
       setLocalDone("answered");
     } finally {
       setSubmitting(false);

@@ -134,9 +134,15 @@ select {
   }
 }
 
-.doc-hidden *,
-.doc-hidden *::before,
-.doc-hidden *::after {
+.doc-hidden .t-dot.running,
+.doc-hidden .t-dot.warn,
+.doc-hidden .mini-spinner,
+.doc-hidden .shimmer-text,
+.doc-hidden .shimmer-text-soft,
+.doc-hidden .wave-dots span,
+.doc-hidden .zen-stage,
+.doc-hidden .streaming-cursor,
+.doc-hidden .codex-voice-dot {
   animation-play-state: paused !important;
 }
 
@@ -281,7 +287,6 @@ select {
   pointer-events: none;
   transform: translate3d(0, -100%, 0);
   transition: transform 115ms var(--ease-neovide), opacity 95ms var(--ease);
-  will-change: transform, opacity;
 }
 
 .chrome-bar.is-hidden.peek-open {
@@ -741,7 +746,6 @@ body.is-pointer-dragging * {
   justify-content: center;
   background: var(--canvas);
   animation: zen-in 135ms var(--ease-neovide);
-  will-change: transform, opacity;
 }
 
 .ws-strip-shell.zen-behind {

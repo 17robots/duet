@@ -49,7 +49,10 @@ function dcfQuote(s: string): string {
   return `"${esc}"`;
 }
 
+const DCF_RESERVED_LITERALS = new Set(["true", "false", "null"]);
+
 function dcfIdentOrQuote(s: string): string {
+  if (DCF_RESERVED_LITERALS.has(s.toLowerCase())) return dcfQuote(s);
   return /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(s) ? s : dcfQuote(s);
 }
 
@@ -154,6 +157,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const [list, setList] = createSignal<WorkflowFileInfo[]>([]);
   const [loading, setLoading] = createSignal(false);
   const [originalFile, setOriginalFile] = createSignal("");
+  const [loadedWorkflowName, setLoadedWorkflowName] = createSignal("");
   const [wfName, setWfName] = createSignal("custom-flow");
   const [wfDesc, setWfDesc] = createSignal("");
   const [wfCwd, setWfCwd] = createSignal(".");
@@ -161,6 +165,9 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const [selectedUid, setSelectedUid] = createSignal<string>("");
   const [viewMode, setViewMode] = createSignal<"visual" | "dcf">("visual");
   const [rawDcf, setRawDcf] = createSignal("");
+  const [rawDcfDirty, setRawDcfDirty] = createSignal(false);
+  const [confirmSwitchVisual, setConfirmSwitchVisual] = createSignal(false);
+  const [confirmDelete, setConfirmDelete] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [deleting, setDeleting] = createSignal(false);
   const [status, setStatus] = createSignal<{ ok: boolean; text: string } | null>(null);
@@ -173,6 +180,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
 
   const loadWorkflowItem = (item: WorkflowFileInfo) => {
     setOriginalFile(item.file);
+    setLoadedWorkflowName(item.workflow.name || "");
     setWfName(item.workflow.name || "");
     setWfDesc(item.workflow.description || "");
     setWfCwd(item.workflow.cwd || ".");
@@ -187,6 +195,9 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
         mapped,
       ),
     );
+    setRawDcfDirty(false);
+    setConfirmSwitchVisual(false);
+    setConfirmDelete(false);
     setViewMode("visual");
     setStatus(null);
   };
@@ -225,6 +236,10 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const applyPreset = (preset: "blank" | "plan-build-review" | "parallel" | "build-test-fix") => {
     setPresetMenuOpen(false);
     setOriginalFile("");
+    setLoadedWorkflowName("");
+    setRawDcfDirty(false);
+    setConfirmSwitchVisual(false);
+    setConfirmDelete(false);
     setStatus(null);
     const p1 = primaryProv();
     const p2 = secondProv();
@@ -422,10 +437,17 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   };
 
   const renameStepId = (uid: string, nextRawId: string) => {
-    const oldStep = steps().find((s) => s.uid === uid);
+    const cur = steps();
+    const oldStep = cur.find((s) => s.uid === uid);
     if (!oldStep) return;
     const oldId = oldStep.id;
     const clean = slugifyId(nextRawId, oldId);
+    if (clean === oldId) return;
+    if (cur.some((s) => s.uid !== uid && s.id === clean)) {
+      setStatus({ ok: false, text: `Step ID "${clean}" is already in use by another step.` });
+      return;
+    }
+    setStatus(null);
     setSteps((prev) =>
       prev.map((s) => {
         if (s.uid === uid) return { ...s, id: clean };
@@ -518,6 +540,8 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
         setStatus({ ok: false, text: res.error || "Workflow failed DCF schema validation" });
         return;
       }
+      setRawDcfDirty(false);
+      setConfirmSwitchVisual(false);
       setStatus({ ok: true, text: `Saved ${res.file} ✓ (validated against workflow.schema.dcf)` });
       await refreshList(res.workflow.workflow.name || name);
       props.onWorkflowsChanged?.();
@@ -530,19 +554,25 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
 
   const deleteCurrentWorkflow = async () => {
     if (!originalFile() || deleting()) return;
+    const targetName = loadedWorkflowName() || wfName();
+    if (!targetName) return;
     setDeleting(true);
+    setConfirmDelete(false);
     setStatus(null);
     try {
-      const res = await api.workflowDelete(wfName());
+      const res = await api.workflowDelete(targetName);
       if (!res.ok) {
         setStatus({ ok: false, text: "Could not delete workflow file." });
         return;
       }
       setOriginalFile("");
+      setLoadedWorkflowName("");
+      setRawDcfDirty(false);
+      setConfirmSwitchVisual(false);
       setSteps([]);
       await refreshList();
       props.onWorkflowsChanged?.();
-      setStatus({ ok: true, text: "Deleted workflow." });
+      setStatus({ ok: true, text: `Deleted workflow "${targetName}".` });
     } catch (err) {
       setStatus({ ok: false, text: err instanceof Error ? err.message : "Delete failed" });
     } finally {
@@ -602,7 +632,14 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
           <button
             type="button"
             class={`wf-mode-btn ${viewMode() === "visual" ? "active" : ""}`}
-            onClick={() => setViewMode("visual")}
+            onClick={() => {
+              if (viewMode() === "dcf" && rawDcfDirty()) {
+                setConfirmSwitchVisual(true);
+                return;
+              }
+              setConfirmSwitchVisual(false);
+              setViewMode("visual");
+            }}
           >
             Visual Builder
           </button>
@@ -610,11 +647,14 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
             type="button"
             class={`wf-mode-btn ${viewMode() === "dcf" ? "active" : ""}`}
             onClick={() => {
-              setRawDcf(generatedDcf());
+              setConfirmSwitchVisual(false);
+              if (!rawDcfDirty()) {
+                setRawDcf(generatedDcf());
+              }
               setViewMode("dcf");
             }}
           >
-            .dcf Source
+            .dcf Source{rawDcfDirty() ? " •" : ""}
           </button>
         </div>
         <div class="wf-toolbar-right">
@@ -622,20 +662,45 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
             <button
               type="button"
               class="mini-btn"
-              onClick={() => props.onRunWorkflow?.(wfName())}
+              onClick={() => props.onRunWorkflow?.(loadedWorkflowName() || wfName())}
             >
               ▶ Run
             </button>
           </Show>
           <Show when={originalFile()}>
-            <button
-              type="button"
-              class="mini-btn danger"
-              disabled={deleting()}
-              onClick={() => void deleteCurrentWorkflow()}
+            <Show
+              when={confirmDelete()}
+              fallback={
+                <button
+                  type="button"
+                  class="mini-btn danger"
+                  disabled={deleting()}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  Delete
+                </button>
+              }
             >
-              Delete
-            </button>
+              <span style="display:inline-flex;align-items:center;gap:4px;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
+                  disabled={deleting()}
+                  onClick={() => void deleteCurrentWorkflow()}
+                >
+                  {deleting() ? "Deleting…" : `Confirm delete "${loadedWorkflowName() || wfName()}"?`}
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={deleting()}
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </button>
+              </span>
+            </Show>
           </Show>
           <button
             type="button"
@@ -647,6 +712,45 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
           </button>
         </div>
       </div>
+
+      <Show when={confirmSwitchVisual()}>
+        <div
+          class="wf-status-banner err"
+          style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"
+        >
+          <span style="flex:1;">
+            You have unsaved manual edits in <code>.dcf Source</code>. Switching to Visual Builder does not parse raw .dcf edits (your .dcf draft will remain preserved until you regenerate or save).
+          </span>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => {
+              setConfirmSwitchVisual(false);
+              setViewMode("visual");
+            }}
+          >
+            Switch &amp; keep .dcf draft
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => {
+              setRawDcfDirty(false);
+              setConfirmSwitchVisual(false);
+              setViewMode("visual");
+            }}
+          >
+            Discard .dcf edits
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setConfirmSwitchVisual(false)}
+          >
+            Stay in .dcf
+          </button>
+        </div>
+      </Show>
 
       <Show when={status()}>
         {(st) => (
@@ -706,15 +810,32 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
         when={viewMode() === "visual"}
         fallback={
           <div class="wf-dcf-wrap">
-            <div class="settings-group-desc">
-              Live generated <code>.dcf</code> file (automatically validated against{" "}
-              <code>schemas/workflow.schema.dcf</code> on save).
+            <div class="settings-group-desc" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span>
+                Live generated <code>.dcf</code> file (automatically validated against{" "}
+                <code>schemas/workflow.schema.dcf</code> on save).
+              </span>
+              <Show when={rawDcfDirty()}>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => {
+                    setRawDcf(generatedDcf());
+                    setRawDcfDirty(false);
+                  }}
+                >
+                  Regenerate from Visual
+                </button>
+              </Show>
             </div>
             <textarea
               class="settings-path-input wf-dcf-editor"
               rows={18}
               value={rawDcf()}
-              onInput={(e) => setRawDcf(e.currentTarget.value)}
+              onInput={(e) => {
+                setRawDcf(e.currentTarget.value);
+                setRawDcfDirty(true);
+              }}
             />
           </div>
         }

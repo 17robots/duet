@@ -51,6 +51,7 @@ let state: MobileTtsState = {
 const listeners = new Set<(next: MobileTtsState) => void>();
 let sessionSeq = 0;
 let currentChunks: string[] = [];
+let currentRawMarkdown = "";
 let activeUtteranceId = "";
 let nativeSubDone: { remove?: () => void } | null = null;
 let nativeSubStop: { remove?: () => void } | null = null;
@@ -142,6 +143,7 @@ export function stopTts(): void {
   sessionSeq += 1;
   activeUtteranceId = "";
   currentChunks = [];
+  currentRawMarkdown = "";
   clearNativeListeners();
   try {
     void nativeSpeech?.stop?.();
@@ -150,6 +152,16 @@ export function stopTts(): void {
     getWebSpeech()?.cancel();
   } catch {}
   emit({ speaking: false, activeId: null, chunkIndex: 0, chunkCount: 0 });
+}
+
+async function stopEnginesAsync(): Promise<void> {
+  clearNativeListeners();
+  try {
+    await nativeSpeech?.stop?.();
+  } catch {}
+  try {
+    getWebSpeech()?.cancel();
+  } catch {}
 }
 
 function speakChunkAt(seq: number, idx: number): void {
@@ -175,7 +187,7 @@ function speakChunkAt(seq: number, idx: number): void {
       nativeSubErr = nativeSpeech.addListener("Exponent.speakingError", (ev) => {
         if (seq !== sessionSeq) return;
         if (ev?.id && ev.id !== activeUtteranceId) return;
-        speakChunkAt(seq, idx + 1);
+        stopTts();
       });
       nativeSubStop = nativeSpeech.addListener("Exponent.speakingStopped", (ev) => {
         if (seq !== sessionSeq) return;
@@ -200,7 +212,7 @@ function speakChunkAt(seq: number, idx: number): void {
       const u = new Utter(chunk);
       u.rate = state.rate;
       u.onend = () => speakChunkAt(seq, idx + 1);
-      u.onerror = () => speakChunkAt(seq, idx + 1);
+      u.onerror = () => stopTts();
       web.speak(u);
     } catch {
       stopTts();
@@ -217,15 +229,22 @@ export function speakMessage(id: string, rawMarkdown: string): boolean {
     stopTts();
     return true;
   }
-  stopTts();
   const cleaned = cleanTextForSpeech(rawMarkdown, state.skipCode);
   const chunks = splitChunks(cleaned);
-  if (chunks.length === 0) return false;
+  if (chunks.length === 0) {
+    stopTts();
+    return false;
+  }
   sessionSeq += 1;
   const seq = sessionSeq;
+  activeUtteranceId = "";
+  currentRawMarkdown = rawMarkdown;
   currentChunks = chunks;
   emit({ speaking: true, activeId: id, chunkIndex: 0, chunkCount: chunks.length });
-  speakChunkAt(seq, 0);
+  void stopEnginesAsync().then(() => {
+    if (seq !== sessionSeq) return;
+    speakChunkAt(seq, 0);
+  });
   return true;
 }
 
@@ -239,5 +258,29 @@ export function cycleTtsSpeed(): number {
 export function toggleTtsSkipCode(): boolean {
   const next = !state.skipCode;
   emit({ skipCode: next });
+  if (state.speaking && state.activeId && currentRawMarkdown) {
+    const activeId = state.activeId;
+    const prevIdx = state.chunkIndex;
+    const prevCount = Math.max(1, state.chunkCount);
+    const cleaned = cleanTextForSpeech(currentRawMarkdown, next);
+    const chunks = splitChunks(cleaned);
+    if (chunks.length === 0) {
+      stopTts();
+      return next;
+    }
+    const nextIdx = Math.min(
+      chunks.length - 1,
+      Math.max(0, Math.floor((prevIdx / prevCount) * chunks.length)),
+    );
+    sessionSeq += 1;
+    const seq = sessionSeq;
+    activeUtteranceId = "";
+    currentChunks = chunks;
+    emit({ speaking: true, activeId, chunkIndex: nextIdx, chunkCount: chunks.length });
+    void stopEnginesAsync().then(() => {
+      if (seq !== sessionSeq) return;
+      speakChunkAt(seq, nextIdx);
+    });
+  }
   return next;
 }
