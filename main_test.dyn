@@ -1692,3 +1692,20 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
     testing.expect(etag_before != etag_after, "runs_list_etag must change when a run transitions status")
   }
 }
+
+fn test_run_lab_cmd_inherits_parent_environment() {
+  region {
+    parent_home := process.environment_or("HOME", "")
+    if parent_home.len == 0 { return }
+    sh := process.find_executable("sh") catch ""
+    testing.expect(sh.len > 0, "sh should be available on PATH")
+    if sh.len == 0 { return }
+    argv: [3]str = [sh, "-c", "printf '%s' \"$HOME\""]
+    cap := run_lab_cmd(sh, argv[..], ".") catch {
+      testing.expect(false, "run_lab_cmd should succeed")
+      return
+    }
+    testing.expect(cap.exit.code == 0, "sh -c should exit 0")
+    testing.expect(cap.output == parent_home, "run_lab_cmd must pass parent environment (HOME) to child processes")
+  }
+}
