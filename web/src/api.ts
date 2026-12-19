@@ -268,18 +268,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ source }),
     }),
-  runs: async (): Promise<RunRecord[]> => {
+  clearRunsEtagCache: () => {
+    runsEtagCache = null;
+  },
+  runs: async (force = false): Promise<RunRecord[]> => {
     const targetKey = activeApiTarget ? activeApiTarget.url : "";
     const fullUrl = activeApiTarget ? `${activeApiTarget.url}/api/runs` : "/api/runs";
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (activeApiTarget && activeApiTarget.token) {
       headers.Authorization = `Bearer ${activeApiTarget.token}`;
     }
-    if (runsEtagCache && runsEtagCache.targetKey === targetKey && runsEtagCache.etag) {
+    if (!force && runsEtagCache && runsEtagCache.targetKey === targetKey && runsEtagCache.etag) {
       headers["If-None-Match"] = runsEtagCache.etag;
     }
     const res = await fetchWithTimeout(fullUrl, { headers }, 15_000);
-    if (res.status === 304 && runsEtagCache && runsEtagCache.targetKey === targetKey) {
+    if (!force && res.status === 304 && runsEtagCache && runsEtagCache.targetKey === targetKey) {
       return runsEtagCache.data;
     }
     const data = await res.json();

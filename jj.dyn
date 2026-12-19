@@ -2,6 +2,7 @@
 // (jj workspace add / git worktree add), jj op restore rewind, and live
 // connection health checks (Providers, MCP servers, Remote SSH / duet peers, Webhooks).
 
+use "core/fmt"
 use "core/io"
 use "heap/encoding/json"
 use "heap/strings"
@@ -11,7 +12,7 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-fn run_jj_raw(cwd: str, args: []str) CmdCaptured!io.IoErr in region {
+fn run_jj_raw_limited(cwd: str, args: []str, output_limit: usize) CmdCaptured!io.IoErr in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   jj_bin := process.find_executable("jj") catch ""
@@ -23,13 +24,21 @@ fn run_jj_raw(cwd: str, args: []str) CmdCaptured!io.IoErr in region {
   for a, i in args {
     argv[i + 3] = a
   }
-  return try run_lab_cmd(jj_bin, argv[..], dir)
+  return try run_lab_cmd_limited(jj_bin, argv[..], dir, output_limit)
+}
+
+fn run_jj_raw(cwd: str, args: []str) CmdCaptured!io.IoErr in region {
+  return try run_jj_raw_limited(cwd, args, 512 * KiB)
+}
+
+fn run_jj_capture_limited(cwd: str, args: []str, output_limit: usize) str in region {
+  cap := run_jj_raw_limited(cwd, args, output_limit) catch { return "" }
+  if cap.exit.code != 0 && !cap.limit_reached { return "" }
+  return cap.output
 }
 
 fn run_jj_capture(cwd: str, args: []str) str in region {
-  cap := run_jj_raw(cwd, args) catch { return "" }
-  if cap.exit.code != 0 { return "" }
-  return cap.output
+  return run_jj_capture_limited(cwd, args, 512 * KiB)
 }
 
 fn first_line_trimmed(s: str) str {
@@ -66,12 +75,40 @@ fn detect_vcs_tools() VcsToolsStatus in region {
   }
 }
 
+fn has_jj_ancestor(cwd: str) bool {
+  buf: [2048]u8
+  region scratch(buf[..]) {
+    dir := cwd
+    if dir.len == 0 || dir == "." {
+      dir = process.current_directory() catch "."
+    } else if !strings.starts_with(dir, "/") {
+      base := process.current_directory() catch ""
+      if base.len > 0 {
+        dir = strings.format("{}/{}", trim_trailing_slash(base), dir)
+      }
+    }
+    cur := trim_trailing_slash(dir)
+    cand_buf: [1024]u8
+    for _ in 0..32 {
+      if cur.len == 0 { return fs.exists("/.jj") }
+      cand := fmt.format_to(cand_buf[..], "{}/.jj", cur) catch ""
+      if cand.len > 0 && fs.exists(cand) { return true }
+      slash := strings.find_last_byte(cur, '/') catch { return false }
+      if slash == 0 { return fs.exists("/.jj") }
+      cur = cur[..slash]
+    }
+    return false
+  }
+}
+
 fn detect_jj_root(cwd: str) str in region {
+  if !has_jj_ancestor(cwd) { return "" }
   args: [1]str = ["root"]
   return strings.trim(run_jj_capture(cwd, args[..]))
 }
 
 fn capture_jj_op_id(cwd: str) str in region {
+  if !has_jj_ancestor(cwd) { return "" }
   args: [7]str = ["op", "log", "--no-graph", "--limit", "1", "-T", `id.short(12) ++ "\n"`]
   return first_line_trimmed(run_jj_capture(cwd, args[..]))
 }
@@ -145,7 +182,7 @@ fn capture_vcs_diff_snapshot(cwd: str) str in region {
   root := detect_jj_root(cwd)
   if root.len > 0 {
     args: [2]str = ["diff", "--git"]
-    d := run_jj_capture(cwd, args[..])
+    d := run_jj_capture_limited(cwd, args[..], 33 * KiB)
     if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
     return d
   }
@@ -533,54 +570,49 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   if mcp_count == 0 { return "" }
 
   fs.make_directory_all(".duet") catch {}
-  b := strings.make_builder(1024)
-  strings.push(&b, `{"mcpServers":{`)
-  first := true
+  w := json.region_writer(1024)
+  json.object_begin(&w)
+  json.key(&w, "mcpServers")
+  json.object_begin(&w)
   if duet_bin.len > 0 {
-    first = false
-    strings.push(&b, `"duet":{"command":`)
-    strings.push(&b, marshal_json_str(duet_bin, `"duet"`))
-    strings.push(&b, `,"args":["mcp"]}`)
+    json.key(&w, "duet")
+    json.object_begin(&w)
+    json.field(&w, "command", duet_bin)
+    json.key(&w, "args")
+    json.array_begin(&w)
+    json.text(&w, "mcp")
+    json.array_end(&w)
+    json.object_end(&w)
   }
   for c in conns {
     if !c.enabled || c.kind != "mcp" { continue }
     if workspace.len > 0 && c.scope.len > 0 && c.scope != "global" && c.scope != workspace { continue }
-    if !first { strings.push(&b, ",") }
-    first = false
-    name_json := marshal_json_str(c.name, `"mcp"`)
-    strings.push(&b, name_json)
-    strings.push(&b, ":")
+    json.key(&w, c.name)
+    json.object_begin(&w)
     if c.command.len > 0 {
-      cmd_json := marshal_json_str(c.command, `""`)
-      strings.push(&b, `{"command":`)
-      strings.push(&b, cmd_json)
-      strings.push(&b, `,"args":[`)
-      if c.args.len > 0 {
-        ap: usize = 0
-        afirst := true
-        for ap < c.args.len {
-          for ap < c.args.len && (c.args[ap] == ' ' || c.args[ap] == '\t') { ap += 1 }
-          if ap >= c.args.len { break }
-          start := ap
-          for ap < c.args.len && c.args[ap] != ' ' && c.args[ap] != '\t' { ap += 1 }
-          tok := c.args[start..ap]
-          if !afirst { strings.push(&b, ",") }
-          afirst = false
-          tok_json := marshal_json_str(tok, `""`)
-          strings.push(&b, tok_json)
-        }
+      json.field(&w, "command", c.command)
+      json.key(&w, "args")
+      json.array_begin(&w)
+      ap: usize = 0
+      for ap < c.args.len {
+        for ap < c.args.len && (c.args[ap] == ' ' || c.args[ap] == '\t') { ap += 1 }
+        if ap >= c.args.len { break }
+        start := ap
+        for ap < c.args.len && c.args[ap] != ' ' && c.args[ap] != '\t' { ap += 1 }
+        json.text(&w, c.args[start..ap])
       }
-      strings.push(&b, `]}`)
+      json.array_end(&w)
     } else {
-      url_json := marshal_json_str(c.endpoint, `""`)
-      strings.push(&b, `{"type":"http","url":`)
-      strings.push(&b, url_json)
-      strings.push(&b, `}`)
+      json.field(&w, "type", "http")
+      json.field(&w, "url", c.endpoint)
     }
+    json.object_end(&w)
   }
-  strings.push(&b, `}}`)
+  json.object_end(&w)
+  json.object_end(&w)
+  encoded := json.finish(&w) catch { return "" }
   path := ".duet/mcp-runtime.json"
-  fs.write_text(path, strings.text(&b)) catch { return "" }
+  fs.write_text(path, encoded) catch { return "" }
   return path
 }
 
@@ -664,47 +696,43 @@ fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
 fn refresh_providers_cache(eng: *Engine) []ProviderStatus in region {
   fresh := detect_all_providers_uncached(eng)
   encoded: str = json.marshal<[]ProviderStatus>(fresh) catch ""
-  sync.lock(&eng.providers_lock)
-  if encoded.len > 0 {
-    #clear(&eng.providers_cache.mem)
-    in eng.providers_cache.mem {
-      eng.providers_cache.json = #clone(encoded)
-      eng.providers_cache_at = unix_ms()
-    }
-  }
-  eng.providers_refreshing = false
-  sync.unlock(&eng.providers_lock)
+  eng_store_providers_cache(eng, encoded)
   return fresh
 }
 
 // Stale-while-revalidate provider cache: HTTP requests return in <0.1ms and never block 300ms on subprocess probes.
 fn detect_all_providers(eng: *Engine) []ProviderStatus in region {
-  sync.lock(&eng.providers_lock)
-  if eng.providers_cache.json.len > 0 {
-    cached := #clone(eng.providers_cache.json)
-    sync.unlock(&eng.providers_lock)
+  cached := json_cache_read(
+    &eng.providers_lock,
+    &eng.providers_cache,
+    &eng.providers_cache_len,
+    &eng.providers_cache_at,
+    0,
+    0,
+  )
+  if cached.len > 0 {
     parsed := json.unmarshal<[]ProviderStatus>(cached) catch {
       return refresh_providers_cache(eng)
     }
     return parsed
   }
-  sync.unlock(&eng.providers_lock)
   return refresh_providers_cache(eng)
 }
 
 fn get_providers_cached_json(eng: *Engine) str in region {
-  sync.lock(&eng.providers_lock)
-  if eng.providers_cache.json.len > 0 {
-    cached := #clone(eng.providers_cache.json)
-    sync.unlock(&eng.providers_lock)
-    return cached
-  }
-  sync.unlock(&eng.providers_lock)
-  _ = refresh_providers_cache(eng)
-  sync.lock(&eng.providers_lock)
-  out := #clone(eng.providers_cache.json)
-  sync.unlock(&eng.providers_lock)
-  return out
+  cached := json_cache_read(
+    &eng.providers_lock,
+    &eng.providers_cache,
+    &eng.providers_cache_len,
+    &eng.providers_cache_at,
+    0,
+    0,
+  )
+  if cached.len > 0 { return cached }
+  fresh := detect_all_providers_uncached(eng)
+  encoded: str = json.marshal<[]ProviderStatus>(fresh) catch ""
+  eng_store_providers_cache(eng, encoded)
+  return encoded
 }
 
 // ============================================================

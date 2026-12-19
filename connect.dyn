@@ -382,6 +382,7 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
 }
 
 fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
+  if !has_active_push_tokens_db(eng) { return }
   region {
     tokens := list_active_push_tokens_db(eng)
     if tokens.len == 0 { return }

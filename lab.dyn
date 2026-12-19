@@ -60,12 +60,23 @@ struct CmdCaptured {
   limit_reached: bool,
 }
 
-fn run_lab_cmd(
+fn run_lab_cmd_limited(
   exe: str,
   argv: []str,
   cwd: str,
+  output_limit: usize,
 ) CmdCaptured!io.IoErr in region {
-  env := inherit_environment()
+  env: []str
+  has_claudecode := false
+  {
+    ebuf: [256]u8
+    region scratch(ebuf[..]) {
+      has_claudecode = process.environment_or("CLAUDECODE", "").len > 0
+    }
+  }
+  if has_claudecode {
+    env = inherit_environment()
+  }
   dev_null_open := false
   dev_null := fs.open("/dev/null") catch { break fs.File{} }
   if fs.is_open(&dev_null) { dev_null_open = true }
@@ -85,8 +96,8 @@ fn run_lab_cmd(
     },
     process.CaptureOptions{
       timeout: 12 * time.Second,
-      output_limit: 512 * KiB,
-      error_limit: 512 * KiB,
+      output_limit: output_limit,
+      error_limit: output_limit,
     },
   )
   return CmdCaptured{
@@ -96,6 +107,14 @@ fn run_lab_cmd(
     timed_out: raw.timed_out,
     limit_reached: raw.limit_reached,
   }
+}
+
+fn run_lab_cmd(
+  exe: str,
+  argv: []str,
+  cwd: str,
+) CmdCaptured!io.IoErr in region {
+  return try run_lab_cmd_limited(exe, argv, cwd, 512 * KiB)
 }
 
 fn cleanup_lab_files(dir: str, file1: str, file2: str) {

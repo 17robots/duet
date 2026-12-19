@@ -191,45 +191,59 @@ fn list_workflows(dir_path: str, schema_path: str) []WorkflowFileInfo in region 
 fn list_workflows_cached(eng: *Engine) []WorkflowFileInfo in region {
   now := unix_ms()
   wf_dir := eng_workflows_dir(eng)
-  sync.lock(&eng.workflows_lock)
-  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache.json.len > 0 {
-    cached := #clone(eng.workflows_cache.json)
-    sync.unlock(&eng.workflows_lock)
+  cached := json_cache_read(
+    &eng.workflows_lock,
+    &eng.workflows_cache,
+    &eng.workflows_cache_len,
+    &eng.workflows_cache_at,
+    15000,
+    now,
+  )
+  if cached.len > 0 {
     parsed := json.unmarshal<[]WorkflowFileInfo>(cached) catch {
       return list_workflows(wf_dir, eng.workflow_schema)
     }
     return parsed
   }
-  sync.unlock(&eng.workflows_lock)
 
   fresh := list_workflows(wf_dir, eng.workflow_schema)
   encoded: str = json.marshal<[]WorkflowFileInfo>(fresh) catch ""
   if encoded.len > 0 {
-    sync.lock(&eng.workflows_lock)
-    #clear(&eng.workflows_cache.mem)
-    in eng.workflows_cache.mem {
-      eng.workflows_cache.json = #clone(encoded)
-      eng.workflows_cache_at = unix_ms()
-    }
-    sync.unlock(&eng.workflows_lock)
+    json_cache_store(
+      &eng.workflows_lock,
+      &eng.workflows_cache,
+      &eng.workflows_cache_len,
+      &eng.workflows_cache_at,
+      encoded,
+    )
   }
   return fresh
 }
 
 fn get_workflows_cached_json(eng: *Engine) str in region {
   now := unix_ms()
-  sync.lock(&eng.workflows_lock)
-  if eng.workflows_cache_at > 0 && now - eng.workflows_cache_at < 15000 && eng.workflows_cache.json.len > 0 {
-    cached := #clone(eng.workflows_cache.json)
-    sync.unlock(&eng.workflows_lock)
-    return cached
+  cached := json_cache_read(
+    &eng.workflows_lock,
+    &eng.workflows_cache,
+    &eng.workflows_cache_len,
+    &eng.workflows_cache_at,
+    15000,
+    now,
+  )
+  if cached.len > 0 { return cached }
+  wf_dir := eng_workflows_dir(eng)
+  fresh := list_workflows(wf_dir, eng.workflow_schema)
+  encoded: str = json.marshal<[]WorkflowFileInfo>(fresh) catch ""
+  if encoded.len > 0 {
+    json_cache_store(
+      &eng.workflows_lock,
+      &eng.workflows_cache,
+      &eng.workflows_cache_len,
+      &eng.workflows_cache_at,
+      encoded,
+    )
   }
-  sync.unlock(&eng.workflows_lock)
-  _ = list_workflows_cached(eng)
-  sync.lock(&eng.workflows_lock)
-  out := #clone(eng.workflows_cache.json)
-  sync.unlock(&eng.workflows_lock)
-  return out
+  return encoded
 }
 
 fn find_workflow_by_name_cached(eng: *Engine, name: str) WorkflowDef!io.IoErr in region {

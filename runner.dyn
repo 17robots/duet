@@ -1,6 +1,7 @@
 // Parallel DAG scheduler, prompt template interpolation, approval gates, retries,
 // cancellation, and live steering.
 
+use "core/fmt"
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
@@ -308,12 +309,12 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         cwd,
       )
       if res.ok {
-        update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
         diff_snap := capture_vcs_diff_snapshot(cwd)
         if diff_snap.len > 0 {
           set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
         }
         emit_event(eng, run_id, step_id, "step_completed", strings.format("Completed {}", step.title))
+        update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
         return
       }
       if res.rate_limited {
@@ -326,8 +327,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         return
       }
       if is_run_cancelled(eng, run_id) {
-        update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
         emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+        update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
         return
       }
       if attempt < max_attempts {
@@ -340,8 +341,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         )
         time.sleep(400 * time.Millisecond)
       } else {
-        update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
         emit_event(eng, run_id, step_id, "step_failed", res.error)
+        update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
         return
       }
     }
@@ -425,10 +426,20 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
       rate_limited_count: usize = 0
       pending_count: usize = 0
 
+      now_loop := unix_ms()
       for s in steps {
         case s.status {
           "running" => {
-            running_count += 1
+            if s.started_at > 0 &&
+              now_loop - s.started_at > 15_000 &&
+              !has_active_step_worker(eng, run_id, s.step_id) &&
+              !has_local_running_child(eng, run_id) {
+              update_step_state(eng, run_id, s.step_id, "failed", s.attempt, s.output, "Step worker exited unexpectedly", false, true)
+              emit_event(eng, run_id, s.step_id, "step_failed", "Step worker exited unexpectedly")
+              launched_any = true
+            } else {
+              running_count += 1
+            }
           }
           "waiting_approval" => {
             waiting_count += 1
@@ -495,15 +506,20 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
           if should_mark_run_failed(steps) {
             update_run_status(eng, run_id, "failed", "One or more steps failed", true)
             emit_event(eng, run_id, "", "run_failed", "Run finished with failures")
-            has_end := true
-            r_end := get_run(eng, run_id) catch {
-              has_end = false
-              break RunRecord{}
-            }
-            if has_end {
-              fire_webhooks(eng, "failed", &r_end)
-              fire_mobile_push(eng, "failed", &r_end)
-              notify_messaging_bridge(eng, &r_end, false)
+            need_notify := has_enabled_webhooks_db(eng) ||
+              has_active_push_tokens_db(eng) ||
+              (run.workspace == "home" && run.interaction_mode == "conductor")
+            if need_notify {
+              has_end := true
+              r_end := get_run(eng, run_id) catch {
+                has_end = false
+                break RunRecord{}
+              }
+              if has_end {
+                fire_webhooks(eng, "failed", &r_end)
+                fire_mobile_push(eng, "failed", &r_end)
+                notify_messaging_bridge(eng, &r_end, false)
+              }
             }
           } else {
             // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
@@ -584,15 +600,20 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
 
             update_run_status(eng, run_id, "completed", "", true)
             emit_event(eng, run_id, "", "run_completed", "Run completed")
-            has_end := true
-            r_end := get_run(eng, run_id) catch {
-              has_end = false
-              break RunRecord{}
-            }
-            if has_end {
-              fire_webhooks(eng, "completed", &r_end)
-              fire_mobile_push(eng, "completed", &r_end)
-              notify_messaging_bridge(eng, &r_end, true)
+            need_notify := has_enabled_webhooks_db(eng) ||
+              has_active_push_tokens_db(eng) ||
+              (run.workspace == "home" && run.interaction_mode == "conductor")
+            if need_notify {
+              has_end := true
+              r_end := get_run(eng, run_id) catch {
+                has_end = false
+                break RunRecord{}
+              }
+              if has_end {
+                fire_webhooks(eng, "completed", &r_end)
+                fire_mobile_push(eng, "completed", &r_end)
+                notify_messaging_bridge(eng, &r_end, true)
+              }
             }
           }
           if run.parent_run_id.len > 0 {
@@ -604,14 +625,16 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
         if waiting_count > 0 && running_count == 0 {
           if run.status != "waiting_approval" {
             update_run_status(eng, run_id, "waiting_approval", "", false)
-            has_ap := true
-            r_ap := get_run(eng, run_id) catch {
-              has_ap = false
-              break RunRecord{}
-            }
-            if has_ap {
-              fire_webhooks(eng, "approval", &r_ap)
-              fire_mobile_push(eng, "approval", &r_ap)
+            if has_enabled_webhooks_db(eng) || has_active_push_tokens_db(eng) {
+              has_ap := true
+              r_ap := get_run(eng, run_id) catch {
+                has_ap = false
+                break RunRecord{}
+              }
+              if has_ap {
+                fire_webhooks(eng, "approval", &r_ap)
+                fire_mobile_push(eng, "approval", &r_ap)
+              }
             }
           }
         } else if run.status != "running" {
@@ -866,7 +889,16 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
   }
 
   if background {
-    try spawn_run_coordinator(eng, run_id)
+    spawn_run_coordinator(eng, run_id) catch err {
+      err_msg := strings.format("Failed to start run coordinator: {}", err)
+      fail_orphaned_run_steps(eng, run_id, err_msg)
+      update_run_status(eng, run_id, "failed", err_msg, true)
+      emit_event(eng, run_id, "", "run_failed", err_msg)
+      if req.parent_run_id.len > 0 {
+        emit_event(eng, req.parent_run_id, "", "subagent_done", run_id)
+      }
+      fail err
+    }
   } else {
     run_coordinator_loop(eng, run_id)
   }
@@ -966,10 +998,9 @@ fn cleanup_stale_secret_files(now_ms: i64) in region {
     mid := name[12..name.len - 4]
     ts := parse.value<i64>(mid) catch 0
     if ts > 0 && now_ms - ts > max_age_ms {
-      region scratch {
-        full := strings.format("/tmp/{}", name)
-        fs.remove(full) catch {}
-      }
+      pbuf: [512]u8
+      full := fmt.format_to(pbuf[..], "/tmp/{}", name) catch ""
+      if full.len > 0 { fs.remove(full) catch {} }
     }
   }
 }
@@ -1364,16 +1395,43 @@ fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
   entries := fs.list(".duet/uploads") catch empty_entries
   max_age_ms: i64 = 24 * 60 * 60 * 1000
   for ent in entries {
-    region scratch {
-      name := ent.name
-      if !strings.starts_with(name, "cu-") || !strings.ends_with(name, ".png") { continue }
-      mid := name[3..name.len - 4]
-      ts := parse.value<i64>(mid) catch 0
-      if ts > 0 && now_ms - ts > max_age_ms {
-        fs.remove(strings.format(".duet/uploads/{}", name)) catch {}
-      }
+    name := ent.name
+    if !strings.starts_with(name, "cu-") || !strings.ends_with(name, ".png") { continue }
+    mid := name[3..name.len - 4]
+    ts := parse.value<i64>(mid) catch 0
+    if ts > 0 && now_ms - ts > max_age_ms {
+      pbuf: [512]u8
+      full := fmt.format_to(pbuf[..], ".duet/uploads/{}", name) catch ""
+      if full.len > 0 { fs.remove(full) catch {} }
     }
   }
+}
+
+fn reconcile_orphaned_running_runs(eng: *Engine, now_ms: i64) usize in region {
+  cutoff := now_ms - 15_000
+  if cutoff <= 0 { return 0 }
+  stale_ids := list_stale_running_local_runs(eng, cutoff)
+  reaped: usize = 0
+  for rid in stale_ids {
+    if has_active_coordinator(eng, rid) ||
+      has_active_step_worker(eng, rid, "") ||
+      has_local_running_child(eng, rid) {
+      continue
+    }
+    run := get_run(eng, rid) catch { continue }
+    if run.status != "running" && run.status != "queued" { continue }
+    if run.workflow_name == "import" || run.external_ref.len > 0 { continue }
+    if now_ms - run.updated_at < 15_000 { continue }
+    msg := "Interrupted — worker exited unexpectedly"
+    fail_orphaned_run_steps(eng, rid, msg)
+    update_run_status(eng, rid, "failed", msg, true)
+    emit_event(eng, rid, "", "run_failed", msg)
+    if run.parent_run_id.len > 0 {
+      emit_event(eng, run.parent_run_id, "", "subagent_done", rid)
+    }
+    reaped += 1
+  }
+  return reaped
 }
 
 fn scheduler_loop_entry(args: *SchedulerArgs) {
@@ -1433,6 +1491,11 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
       if tick % 9 == 0 {
         poll_telegram_bridge(eng, &last_tg_update_id)
         poll_discord_bridge(eng)
+      }
+
+      // 2c. Reap any orphaned local runs left stuck in 'running'/'queued' with no live coordinator or worker (~12s).
+      if tick % 30 == 0 {
+        _ = reconcile_orphaned_running_runs(eng, now)
       }
 
       // 3. Evaluate recurring schedules every ~10 seconds.

@@ -1,6 +1,7 @@
 // Native Dyn HTTP REST API, live Server-Sent Events (/api/stream), and Solid 2.0
 // static asset server.
 
+use "core/fmt"
 use "core/io"
 use "core/parse"
 use "heap/encoding/json"
@@ -68,10 +69,9 @@ fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
 }
 
 fn api_health(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
-    body := strings.format(`{{"ok":true,"service":"duet","boot_id":{}}}`, app.eng.boot_id)
-    try http.json(response, 200, body)
-  }
+  buf: [128]u8
+  body := fmt.format_to(buf[..], `{{"ok":true,"service":"duet","boot_id":{}}}`, app.eng.boot_id) catch ""
+  try http.json(response, 200, body)
 }
 
 fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -990,11 +990,13 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
     for w in ws_list {
       if w.workspace == "home" || w.cwd.len == 0 || w.cwd == "." { continue }
       if seen_cnt >= 4 || total >= 36 { break }
-      is_repo := false
-      region scratch {
-        git_dir := strings.format("{}/.git", trim_trailing_slash(w.cwd))
-        jj_dir := strings.format("{}/.jj", trim_trailing_slash(w.cwd))
-        is_repo = fs.exists(git_dir) || fs.exists(jj_dir)
+      pbuf: [1024]u8
+      base := trim_trailing_slash(w.cwd)
+      git_dir := fmt.format_to(pbuf[..], "{}/.git", base) catch ""
+      is_repo := git_dir.len > 0 && fs.exists(git_dir)
+      if !is_repo {
+        jj_dir := fmt.format_to(pbuf[..], "{}/.jj", base) catch ""
+        is_repo = jj_dir.len > 0 && fs.exists(jj_dir)
       }
       if !is_repo { continue }
       dup := false
@@ -2809,25 +2811,23 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, _app
         if b_count >= 64 { break }
         line := strings.trim(raw)
         if line.len == 0 { continue }
-        region scratch {
-          cols := strings.split(raw, "\t")
-          if cols.len < 2 { continue }
-          is_cur := strings.trim(cols[0]) == "*"
-          bname := strings.trim(cols[1])
-          if bname.len == 0 { continue }
-          up := ""
-          if cols.len >= 3 { up = strings.trim(cols[2]) }
-          subj := ""
-          if cols.len >= 4 { subj = strings.trim(cols[3]) }
-          if is_cur { cur_branch = bname }
-          b_list[b_count] = GitBranchInfo{
-            name: bname,
-            current: is_cur,
-            upstream: up,
-            subject: subj,
-          }
-          b_count += 1
+        pos: usize = 0
+        c0 := next_tab_field(raw, &pos)
+        c1 := next_tab_field(raw, &pos)
+        if c1.len == 0 { continue }
+        is_cur := strings.trim(c0) == "*"
+        bname := strings.trim(c1)
+        if bname.len == 0 { continue }
+        up := strings.trim(next_tab_field(raw, &pos))
+        subj := strings.trim(next_tab_field(raw, &pos))
+        if is_cur { cur_branch = bname }
+        b_list[b_count] = GitBranchInfo{
+          name: bname,
+          current: is_cur,
+          upstream: up,
+          subject: subj,
         }
+        b_count += 1
       }
     }
     argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
@@ -3875,7 +3875,8 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
           sync.unlock(&app.eng.term_lock)
           safe_text := sanitize_terminal_utf8(strings.from_bytes(chunk_buf[..n]))
           encoded := json.marshal<TerminalChunkEvent>(TerminalChunkEvent{ data: safe_text }) catch { continue }
-          id_text := strings.format("{}", cursor)
+          id_buf: [32]u8
+          id_text := #cast(str, fmt.u64_decimal_to(id_buf[..], cursor))
           frame := http.sse_event(frame_buf, "data", id_text, encoded) catch { continue }
           io.write(writer, frame) catch { return }
           if once_mode {
@@ -3993,7 +3994,8 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         if events.len > 0 {
           for ev in events {
             region scratch {
-              id_text := strings.format_i64(ev.id)
+              id_buf: [32]u8
+              id_text := #cast(str, fmt.i64_decimal_to(id_buf[..], ev.id))
               encoded := json.marshal<EventRecord>(ev) catch {
                 cursor = ev.id
                 continue
@@ -4046,12 +4048,12 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
           if once_mode {
             waited_once = true
             if wait_res == .TimedOut {
-              io.write(writer, ": ping\n\n") catch {}
+              io.write(writer, "event: ping\ndata: {}\n\n") catch {}
               return
             }
           } else if wait_res == .TimedOut {
-            // SSE heartbeat comment keeps proxies and browsers alive.
-            io.write(writer, ": ping\n\n") catch { return }
+            // Named SSE ping event lets both desktop EventSource and mobile XHR detect live sockets.
+            io.write(writer, "event: ping\ndata: {}\n\n") catch { return }
           }
         } else {
           // Never busy-spin if no events were returned despite last_event_id > cursor.

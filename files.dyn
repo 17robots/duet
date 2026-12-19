@@ -251,7 +251,7 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   }
 }
 
-fn run_git_capture(cwd: str, args: []str) str in region {
+fn run_git_capture_limited(cwd: str, args: []str, output_limit: usize) str in region {
   git_b := process.find_executable("git") catch ""
   if git_b.len == 0 { return "" }
   argv := #alloc([]str, args.len + 1)
@@ -259,9 +259,13 @@ fn run_git_capture(cwd: str, args: []str) str in region {
   for a, i in args {
     argv[i + 1] = a
   }
-  cap := run_lab_cmd(git_b, argv, cwd) catch { return "" }
-  if cap.exit.code != 0 { return "" }
+  cap := run_lab_cmd_limited(git_b, argv, cwd, output_limit) catch { return "" }
+  if cap.exit.code != 0 && !cap.limit_reached { return "" }
   return cap.output
+}
+
+fn run_git_capture(cwd: str, args: []str) str in region {
+  return run_git_capture_limited(cwd, args, 512 * KiB)
 }
 
 fn get_git_overview(cwd: str) GitOverviewResponse in region {
@@ -746,7 +750,7 @@ fn capture_git_diff_snapshot(cwd: str) str in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   d_args: [2]str = ["diff", "HEAD"]
-  d := run_git_capture(dir, d_args[..])
+  d := run_git_capture_limited(dir, d_args[..], 33 * KiB)
   if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
   return d
 }

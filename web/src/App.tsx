@@ -2401,6 +2401,9 @@ export function App() {
   const detailRetryCounts = new Map<string, number>();
   const detailRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastSseRunEventAt = new Map<string, number>();
+  let lastSseActivityAt = Date.now();
+  let lastRunsReconcileAt = 0;
+  let runsReconcileInFlight = false;
   const pendingDbConfirmAfterComplete = new Set<string>();
   const MAX_CACHED_RUN_DETAILS = 32;
 
@@ -2656,22 +2659,63 @@ export function App() {
   };
 
   // Reconcile any currently hydrated thread whose server-side run metadata advanced
-  // (e.g. finished while SSE was quiet, or updated while in another workspace).
+  // (e.g. finished while SSE was quiet, or updated while in another workspace), and
+  // keep non-hydrated cached details free of stale 'running' steps.
   const reconcileHydratedRunsFromList = (list: RunRecord[]) => {
     const hyd = hydratedRunIds();
-    if (hyd.size === 0) return;
     const det = detailsMap();
     const byId = new Map<string, RunRecord>();
     for (const r of list) byId.set(r.id, r);
+    const staleUnhydratedIds: string[] = [];
+    for (const [id, d] of Object.entries(det)) {
+      if (hyd.has(id)) continue;
+      const r = byId.get(id);
+      if (!r) {
+        staleUnhydratedIds.push(id);
+        continue;
+      }
+      const hasStaleStep =
+        r.status !== "running" &&
+        r.status !== "queued" &&
+        d.steps.some((s) => s.status === "running" || s.status === "pending");
+      if (
+        d.run.status !== r.status ||
+        (r.updated_at || 0) > (d.run.updated_at || 0) ||
+        (r.finished_at || 0) > (d.run.finished_at || 0) ||
+        hasStaleStep
+      ) {
+        staleUnhydratedIds.push(id);
+      }
+    }
+    if (staleUnhydratedIds.length > 0) {
+      setDetailsMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of staleUnhydratedIds) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    if (hyd.size === 0) return;
     for (const id of hyd) {
       const r = byId.get(id);
       if (!r) continue;
       const d = det[id];
+      const hasStaleStep =
+        Boolean(d) &&
+        r.status !== "running" &&
+        r.status !== "queued" &&
+        d.steps.some((s) => s.status === "running" || s.status === "pending");
       if (
         !d ||
         d.run.status !== r.status ||
         (r.updated_at || 0) > (d.run.updated_at || 0) ||
         (r.finished_at || 0) > (d.run.finished_at || 0) ||
+        hasStaleStep ||
         pendingDbConfirmAfterComplete.has(id)
       ) {
         void ensureRunDetail(id, true);
@@ -4900,7 +4944,8 @@ export function App() {
       let seenSyncVersion = -1;
       let readyCount = 0;
       const reconcileOnReconnect = (remoteSyncVer?: number) => {
-        void refreshRunsAndUsage();
+        api.clearRunsEtagCache();
+        void refreshRunsAndUsage(true);
         if (remoteSyncVer === undefined || remoteSyncVer !== seenSyncVersion) {
           void api
             .syncStateGet()
@@ -4917,7 +4962,12 @@ export function App() {
           void ensureRunDetail(id, true);
         }
       };
+      es.addEventListener("ping", () => {
+        lastSseActivityAt = Date.now();
+        if (!connected()) setConnected(true);
+      });
       es.addEventListener("ready", (msg) => {
+        lastSseActivityAt = Date.now();
         setConnected(true);
         readyCount += 1;
         refreshBudgetStatus();
@@ -5362,6 +5412,7 @@ export function App() {
       };
 
       es.addEventListener("duet", (msg) => {
+        lastSseActivityAt = Date.now();
         setConnected(true);
         try {
           const ev = JSON.parse((msg as MessageEvent).data) as EventRecord;
@@ -5921,10 +5972,32 @@ export function App() {
       let reconcileTick = 0;
       const clock = setInterval(() => {
         if (document.hidden) return;
-        const active = runs().some((r) => r.status === "running" || r.status === "rate_limited");
+        const curRuns = runs();
+        const active = curRuns.some(
+          (r) =>
+            r.status === "running" ||
+            r.status === "queued" ||
+            r.status === "waiting_approval" ||
+            r.status === "waiting_input" ||
+            r.status === "rate_limited",
+        );
         if (active) setNowMs(Date.now());
-        reconcileTick = (reconcileTick + 1) % 12;
+        reconcileTick = (reconcileTick + 1) % 60;
         const now = Date.now();
+        // SSE liveness watchdog: server emits `event: ping` every 15s; if silent > 38s, revive stream
+        if (connected() && now - lastSseActivityAt > 38_000) {
+          lastSseActivityAt = now;
+          setConnected(false);
+          api.clearRunsEtagCache();
+          setStreamEpoch((v) => v + 1);
+          void reconcileRunsLight(true);
+        }
+        // Lightweight ETag-backed /api/runs reconciliation (0-byte 304 when unchanged) so
+        // sidebar badges, Overview, and other workspaces never keep stale 'running' state.
+        const runsPollMs = !connected() || active ? 6_000 : 15_000;
+        if (now - lastRunsReconcileAt >= runsPollMs) {
+          void reconcileRunsLight(false);
+        }
         // Every 3s: auto-heal any hydrated column whose initial detail load transiently failed
         if (reconcileTick % 3 === 0) {
           const det = detailsMap();
@@ -6492,6 +6565,7 @@ export function App() {
           const activeId = curC.runIds[curC.activePane] ?? curC.runIds[0];
           if (activeId) markRunRead(activeId);
         }
+        runWakeCatchUp(false);
       };
 
       const clearModifierPeeks = () => {
@@ -7974,9 +8048,28 @@ export function App() {
     }
   };
 
-  const refreshRunsAndUsage = async () => {
+  const reconcileRunsLight = async (force = false) => {
+    if (runsReconcileInFlight && !force) return;
+    runsReconcileInFlight = true;
     try {
-      const [all, u] = await Promise.all([api.runs(), api.usageSummary()]);
+      const all = await api.runs(force);
+      lastRunsReconcileAt = Date.now();
+      if (all !== runs()) {
+        setRuns(all);
+        syncRunsIntoColumns(all);
+      }
+      reconcileHydratedRunsFromList(all);
+    } catch {
+      /* ignore transient poll error */
+    } finally {
+      runsReconcileInFlight = false;
+    }
+  };
+
+  const refreshRunsAndUsage = async (force = false) => {
+    try {
+      const [all, u] = await Promise.all([api.runs(force), api.usageSummary()]);
+      lastRunsReconcileAt = Date.now();
       if (all !== runs()) {
         setRuns(all);
         syncRunsIntoColumns(all);

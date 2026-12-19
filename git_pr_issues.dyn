@@ -8,7 +8,6 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
-use "std/sync"
 use "vendor/sqlite"
 
 // ============================================================
@@ -690,21 +689,21 @@ fn api_prs_link(response: *http.Response, request: *const http.Request, app: *Se
       return
     }
     now := unix_ms()
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO thread_pr_links(run_id, pr_number, pr_url, repo_dir, title, created_at)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6)
        ON CONFLICT(run_id, pr_number) DO UPDATE SET pr_url=excluded.pr_url, title=excluded.title`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "link failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, req.run_id, req.pr_number, req.pr_url, req.repo_dir, req.title, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
   }
 }
@@ -717,21 +716,21 @@ fn api_prs_guide_save(response: *http.Response, request: *const http.Request, ap
       return
     }
     now := unix_ms()
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO pr_review_guides(repo_dir, pr_number, guide_json, updated_at)
        VALUES(?1, ?2, ?3, ?4)
        ON CONFLICT(repo_dir, pr_number) DO UPDATE SET guide_json=excluded.guide_json, updated_at=excluded.updated_at`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "failed to save guide")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, req.repo_dir, num, req.guide_json, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: num })
   }
 }
@@ -801,21 +800,21 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
     }
     if req.action == "link" {
       now := unix_ms()
-      sync.lock(&app.eng.lock)
+      sqlite.checkout(&app.eng.db_gate)
       prep := sq_prepare(
         app.eng.db,
         `INSERT INTO thread_issue_links(run_id, issue_key, issue_url, title, created_at)
          VALUES(?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(run_id, issue_key) DO UPDATE SET title=excluded.title`,
       ) catch {
-        sync.unlock(&app.eng.lock)
+        sqlite.checkin(&app.eng.db_gate)
         try send_api_error(response, 500, "link failed")
         return
       }
       stmt := prep.statement
       sqlite.run(&stmt, req.run_id, req.number, req.url, req.title, now) catch {}
       sqlite.finalize(&stmt)
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
       return
     }

@@ -1,6 +1,5 @@
 use "std/fs"
 use "std/process"
-use "std/sync"
 use "vendor/sqlite"
 use "heap/strings"
 
@@ -111,7 +110,7 @@ fn compute_budget_status(eng: *Engine) BudgetStatusResponse in region {
   s := load_app_settings(eng)
   since_ms := unix_ms() - 86_400_000
   today_micros: i64 = 0
-  sync.lock(&eng.lock)
+  sqlite.checkout(&eng.db_gate)
   p_ok := true
   prep := sq_prepare(
     eng.db,
@@ -127,7 +126,7 @@ fn compute_budget_status(eng: *Engine) BudgetStatusResponse in region {
       today_micros = sqlite.integer(&stmt, 0)
     }
   }
-  sync.unlock(&eng.lock)
+  sqlite.checkin(&eng.db_gate)
 
   daily_limit_micros := parse_usd_to_micros(s.daily_budget_usd)
   over_daily := daily_limit_micros > 0 && today_micros >= daily_limit_micros
