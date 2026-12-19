@@ -552,6 +552,7 @@ struct WebhookPayload {
 }
 
 fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
+  if !has_enabled_webhooks_db(eng) { return }
   region {
     conns := list_connections(eng)
     body := json.marshal<WebhookPayload>(

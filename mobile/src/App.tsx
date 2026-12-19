@@ -1133,12 +1133,19 @@ function DuetMobileInner() {
       if (curOpenId) {
         const freshOpen = byId.get(curOpenId);
         const cachedOpen = detailsMapRef.current[curOpenId];
+        const openHasStaleStep =
+          Boolean(cachedOpen) &&
+          Boolean(freshOpen) &&
+          freshOpen!.status !== "running" &&
+          freshOpen!.status !== "queued" &&
+          cachedOpen.steps.some((s) => s.status === "running" || s.status === "pending");
         if (
           freshOpen &&
           (!cachedOpen ||
             cachedOpen.run.status !== freshOpen.status ||
             (freshOpen.updated_at || 0) > (cachedOpen.run.updated_at || 0) ||
-            (freshOpen.finished_at || 0) !== (cachedOpen.run.finished_at || 0))
+            (freshOpen.finished_at || 0) !== (cachedOpen.run.finished_at || 0) ||
+            openHasStaleStep)
         ) {
           openNeedsDetailReload = true;
         }
@@ -1148,14 +1155,31 @@ function DuetMobileInner() {
         const next: Record<string, RunDetailResponse> = { ...prev };
         for (const [rid, cur] of Object.entries(prev)) {
           const fresh = byId.get(rid);
-          if (!fresh) continue;
-          if (
+          if (!fresh) {
+            if (rid !== curOpenId) {
+              delete next[rid];
+              changed = true;
+            }
+            continue;
+          }
+          const hasStaleStep =
+            fresh.status !== "running" &&
+            fresh.status !== "queued" &&
+            cur.steps.some((s) => s.status === "running" || s.status === "pending");
+          const metadataChanged =
             cur.run.status !== fresh.status ||
             cur.run.title !== fresh.title ||
             cur.run.archived !== fresh.archived ||
             cur.run.workspace !== fresh.workspace ||
-            (fresh.updated_at || 0) > (cur.run.updated_at || 0)
-          ) {
+            (fresh.updated_at || 0) > (cur.run.updated_at || 0) ||
+            (fresh.finished_at || 0) !== (cur.run.finished_at || 0);
+          if (rid !== curOpenId && (cur.run.status !== fresh.status || hasStaleStep || (fresh.updated_at || 0) > (cur.run.updated_at || 0))) {
+            // Evict stale non-open cached detail so swiping to it fetches fresh steps instead of flashing old 'running' state
+            delete next[rid];
+            changed = true;
+            continue;
+          }
+          if (metadataChanged) {
             next[rid] = { ...cur, run: { ...cur.run, ...fresh } };
             changed = true;
           }
@@ -1190,6 +1214,7 @@ function DuetMobileInner() {
 
   const fetchHostData = useCallback(
     async (host: PairedHost) => {
+      duetApi.clearRunsCache(host);
       try {
         const [boot, sync, iss, wfList] = await Promise.all([
           duetApi.bootstrap(host),
@@ -1283,10 +1308,17 @@ function DuetMobileInner() {
       const curOpenId = openRunIdRef.current;
       if (curOpenId) {
         const cached = detailsMapRef.current[curOpenId];
-        const runStatus = cached?.run.status ?? runsRef.current.find((r) => r.id === curOpenId)?.status;
+        const listRun = runsRef.current.find((r) => r.id === curOpenId);
+        const runStatus = listRun?.status ?? cached?.run.status;
         const hasPendingOpt = Boolean(cached?.steps.some((s) => s.step_id.startsWith("opt-")));
+        const hasStaleStep =
+          Boolean(cached) &&
+          runStatus !== "running" &&
+          runStatus !== "queued" &&
+          cached.steps.some((s) => s.status === "running" || s.status === "pending");
         const isLive =
           runStatus === "running" ||
+          runStatus === "queued" ||
           runStatus === "pending" ||
           runStatus === "waiting_approval" ||
           runStatus === "waiting_input";
@@ -1294,6 +1326,7 @@ function DuetMobileInner() {
         const silentMs = now - lastEvAt;
         if (
           !cached ||
+          hasStaleStep ||
           (hasPendingOpt && silentMs > 2_000) ||
           (isLive && silentMs > 3_500) ||
           (!connectedRef.current && silentMs > 4_000)
@@ -1301,8 +1334,19 @@ function DuetMobileInner() {
           void loadRunDetail(curOpenId);
         }
       }
+      const anyRunActive = runsRef.current.some(
+        (r) =>
+          r.status === "running" ||
+          r.status === "queued" ||
+          r.status === "pending" ||
+          r.status === "waiting_approval" ||
+          r.status === "waiting_input" ||
+          r.status === "rate_limited",
+      );
       const runsIntervalMs =
-        !connectedRef.current || overviewOpenRef.current || drawerOpenRef.current ? 4_500 : 10_000;
+        !connectedRef.current || anyRunActive || overviewOpenRef.current || drawerOpenRef.current
+          ? 4_500
+          : 10_000;
       if (now - lastRunsRefreshAtRef.current >= runsIntervalMs) {
         void reconcileRuns(activeHost);
       }
@@ -1552,6 +1596,7 @@ function DuetMobileInner() {
           seenBootIdRef.current = info.boot_id;
         }
         if (isReconnect || bootChanged) {
+          duetApi.clearRunsCache(activeHost);
           void fetchHostData(activeHost);
           if (openRunIdRef.current) {
             void loadRunDetail(openRunIdRef.current);

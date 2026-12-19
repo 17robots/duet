@@ -9,7 +9,6 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
-use "std/sync"
 use "vendor/sqlite"
 
 // ============================================================
@@ -104,19 +103,19 @@ fn api_run_snooze(response: *http.Response, request: *const http.Request, app: *
       until = now + mins * 60000
     }
     auto_res: i64 = if req.limit_auto_resume { 1 } else { 0 }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, limit_auto_resume = ?3, updated_at = ?2 WHERE id = ?4",
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "snooze failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, until, now, auto_res, id) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     emit_event(app.eng, id, "", "run_snoozed", strings.format("{}", until))
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
   }
@@ -126,19 +125,19 @@ fn api_run_wake(response: *http.Response, request: *const http.Request, app: *Se
   region {
     id := try http.param(request, "id")
     now := unix_ms()
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, limit_auto_resume = 0, updated_at = ?1 WHERE id = ?2",
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "wake failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, now, id) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     emit_event(app.eng, id, "", "run_woke", id)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
   }
@@ -151,19 +150,19 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
     now := unix_ms()
     v_at: i64 = if unarchive { 0 } else { now }
     arch_i: i64 = if unarchive { 0 } else { 1 }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       "UPDATE runs SET vault_archived_at = ?1, archived = ?2, updated_at = ?3 WHERE id = ?4",
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "vault update failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, v_at, arch_i, now, id) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
   }
 }
@@ -223,10 +222,10 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         count += 1
         continue
       }
-      sync.lock(&app.eng.lock)
+      sqlite.checkout(&app.eng.db_gate)
       if req.action == "settle" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 1, settled_at = ?1, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -234,7 +233,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "reopen" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 0, vault_archived_at = 0, snoozed_until = 0, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -242,7 +241,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "pin" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -250,7 +249,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "unpin" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 0, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -263,7 +262,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
           until = now + mins * 60000
         }
         prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, updated_at = ?2 WHERE id = ?3") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -271,7 +270,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "wake" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -279,7 +278,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "group" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = ?1, updated_at = ?2 WHERE id = ?3") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -287,7 +286,7 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "ungroup" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = '', updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
@@ -295,14 +294,14 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
         sqlite.finalize(&stmt)
       } else if req.action == "vault_archive" {
         prep := sq_prepare(app.eng.db, "UPDATE runs SET vault_archived_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sync.unlock(&app.eng.lock)
+          sqlite.checkin(&app.eng.db_gate)
           continue
         }
         stmt := prep.statement
         sqlite.run(&stmt, now, rid) catch {}
         sqlite.finalize(&stmt)
       }
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       count += 1
     }
     try http.json(response, 200, strings.format(`{{"ok":true,"count":{}}}`, count))
@@ -459,9 +458,9 @@ fn api_thread_groups_list(response: *http.Response, _request: *const http.Reques
   region {
     rows := #alloc([]ThreadGroupItem, 512)
     cnt: usize = 0
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "SELECT id, name, icon, color, tint, created_at FROM thread_groups ORDER BY created_at ASC") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"groups":[]}`)
       return
     }
@@ -478,7 +477,7 @@ fn api_thread_groups_list(response: *http.Response, _request: *const http.Reques
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ThreadGroupsListResponse>(response, 200, ThreadGroupsListResponse{ groups: rows[..cnt] })
   }
 }
@@ -496,20 +495,20 @@ fn api_thread_groups_upsert(response: *http.Response, request: *const http.Reque
     now := unix_ms()
     gid := if req.id.len > 0 { req.id } else { strings.format("grp_{}", now) }
     tint_i: i64 = if req.tint { 1 } else { 0 }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO thread_groups(id, name, icon, color, tint, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
        ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, tint=excluded.tint`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "failed to save group")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, gid, strings.trim(req.name), req.icon, req.color, tint_i, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
   }
 }
@@ -517,9 +516,9 @@ fn api_thread_groups_upsert(response: *http.Response, request: *const http.Reque
 fn api_thread_groups_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     gid := try http.param(request, "id")
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     p1 := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = '' WHERE thread_group_id = ?1") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "err")
       return
     }
@@ -527,14 +526,14 @@ fn api_thread_groups_delete(response: *http.Response, request: *const http.Reque
     sqlite.run(&s1, gid) catch {}
     sqlite.finalize(&s1)
     p2 := sq_prepare(app.eng.db, "DELETE FROM thread_groups WHERE id = ?1") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "err")
       return
     }
     s2 := p2.statement
     sqlite.run(&s2, gid) catch {}
     sqlite.finalize(&s2)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
   }
 }
@@ -561,9 +560,9 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
     } else {
       "SELECT id, kind, name, filters_json, updated_at FROM saved_views ORDER BY updated_at DESC"
     }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, sql) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"views":[]}`)
       return
     }
@@ -580,7 +579,7 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<SavedViewsListResponse>(response, 200, SavedViewsListResponse{ views: rows[..cnt] })
   }
 }
@@ -593,20 +592,20 @@ fn api_saved_views_upsert(response: *http.Response, request: *const http.Request
     }
     now := unix_ms()
     vid := if req.id.len > 0 { req.id } else { strings.format("view_{}", now) }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO saved_views(id, kind, name, filters_json, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
        ON CONFLICT(id) DO UPDATE SET name=excluded.name, filters_json=excluded.filters_json, updated_at=excluded.updated_at`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "save failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, vid, req.kind, req.name, req.filters_json, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
   }
 }
@@ -614,16 +613,16 @@ fn api_saved_views_upsert(response: *http.Response, request: *const http.Request
 fn api_saved_views_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     vid := try http.param(request, "id")
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "DELETE FROM saved_views WHERE id = ?1") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "err")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, vid) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
   }
 }
@@ -649,9 +648,9 @@ fn api_project_meta_list(response: *http.Response, _request: *const http.Request
   region {
     rows := #alloc([]ProjectMetaItem, 512)
     cnt: usize = 0
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "SELECT workspace, icon, color, favicon, pinned, archived, custom_title, scripts_json, defaults_json, worktree_root FROM project_meta") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"projects":[]}`)
       return
     }
@@ -672,7 +671,7 @@ fn api_project_meta_list(response: *http.Response, _request: *const http.Request
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ProjectMetaListResponse>(response, 200, ProjectMetaListResponse{ projects: rows[..cnt] })
   }
 }
@@ -690,7 +689,7 @@ fn api_project_meta_upsert(response: *http.Response, request: *const http.Reques
     now := unix_ms()
     pin_i: i64 = if req.pinned { 1 } else { 0 }
     arch_i: i64 = if req.archived { 1 } else { 0 }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO project_meta(workspace, icon, color, favicon, pinned, archived, custom_title, scripts_json, defaults_json, worktree_root, updated_at)
@@ -701,14 +700,14 @@ fn api_project_meta_upsert(response: *http.Response, request: *const http.Reques
          scripts_json=excluded.scripts_json, defaults_json=excluded.defaults_json,
          worktree_root=excluded.worktree_root, updated_at=excluded.updated_at`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "save failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, req.workspace, req.icon, req.color, req.favicon, pin_i, arch_i, req.custom_title, req.scripts_json, req.defaults_json, req.worktree_root, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.workspace })
   }
 }
@@ -909,7 +908,7 @@ fn api_usage_pricing_save(response: *http.Response, request: *const http.Request
       return
     }
     now := unix_ms()
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO model_pricing(model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m, updated_at)
@@ -918,14 +917,14 @@ fn api_usage_pricing_save(response: *http.Response, request: *const http.Request
          map_to=excluded.map_to, input_per_m=excluded.input_per_m, output_per_m=excluded.output_per_m,
          cache_read_per_m=excluded.cache_read_per_m, cache_write_per_m=excluded.cache_write_per_m, updated_at=excluded.updated_at`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "save failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, strings.trim(req.model_id), req.map_to, req.input_per_m, req.output_per_m, req.cache_read_per_m, req.cache_write_per_m, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.model_id })
   }
 }
@@ -967,9 +966,9 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
   region {
     rows := #alloc([]ProviderInstanceItem, 512)
     cnt: usize = 0
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "SELECT id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at FROM provider_instances ORDER BY created_at ASC") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"instances":[]}`)
       return
     }
@@ -990,7 +989,7 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ProviderInstancesListResponse>(response, 200, ProviderInstancesListResponse{ instances: rows[..cnt] })
   }
 }
@@ -1003,7 +1002,7 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
     }
     now := unix_ms()
     iid := if req.id.len > 0 { req.id } else { strings.format("{}-{}", req.driver, now % 10000) }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `INSERT INTO provider_instances(id, driver, display_name, instance_label, accent_color, shadow_home, cli_args, env_json, model, created_at)
@@ -1013,14 +1012,14 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
          accent_color=excluded.accent_color, shadow_home=excluded.shadow_home, cli_args=excluded.cli_args,
          env_json=excluded.env_json, model=excluded.model`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "save failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, iid, req.driver, req.display_name, req.instance_label, req.accent_color, req.shadow_home, req.cli_args, req.env_json, req.model, now) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
   }
 }
@@ -1028,16 +1027,16 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
 fn api_provider_instances_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     iid := try http.param(request, "id")
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "DELETE FROM provider_instances WHERE id = ?1") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "err")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, iid) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
   }
 }
@@ -1131,7 +1130,7 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
     tmode := if req.thread_mode.len > 0 { req.thread_mode } else { "new" }
     wmode := if req.workspace_mode.len > 0 { req.workspace_mode } else { "checkout" }
     wf := if req.workflow.len > 0 { req.workflow } else { "quick" }
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `UPDATE schedules SET
@@ -1141,14 +1140,14 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
          webhook_filter=?17, coalesce_secs=?18
        WHERE id=?19`,
     ) catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "schedule update failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, id) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
   }
 }
@@ -1172,9 +1171,9 @@ fn api_schedules_deliveries(response: *http.Response, request: *const http.Reque
     id := try http.param(request, "id")
     rows := #alloc([]ScheduleDeliveryItem, 32)
     cnt: usize = 0
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "SELECT id, status, signature_ok, payload_preview, rendered_prompt, run_id, created_at FROM schedule_deliveries WHERE schedule_id = ?1 ORDER BY created_at DESC LIMIT 30") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"deliveries":[]}`)
       return
     }
@@ -1193,7 +1192,7 @@ fn api_schedules_deliveries(response: *http.Response, request: *const http.Reque
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ScheduleDeliveriesResponse>(response, 200, ScheduleDeliveriesResponse{ deliveries: rows[..cnt] })
   }
 }
@@ -1229,9 +1228,9 @@ fn api_workflow_questions_list(response: *http.Response, _request: *const http.R
   region {
     rows := #alloc([]WorkflowQuestionItem, 64)
     cnt: usize = 0
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "SELECT id, run_id, workflow_name, kind, title, body, choices_json, status, answer_choice, answer_reason, created_at FROM workflow_questions ORDER BY created_at DESC LIMIT 64") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"questions":[]}`)
       return
     }
@@ -1253,7 +1252,7 @@ fn api_workflow_questions_list(response: *http.Response, _request: *const http.R
       cnt += 1
     }
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<WorkflowQuestionsListResponse>(response, 200, WorkflowQuestionsListResponse{ questions: rows[..cnt] })
   }
 }
@@ -1266,16 +1265,16 @@ fn api_workflow_question_answer(response: *http.Response, request: *const http.R
       return
     }
     now := unix_ms()
-    sync.lock(&app.eng.lock)
+    sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, "UPDATE workflow_questions SET status = 'answered', answer_choice = ?1, answer_reason = ?2, answered_at = ?3 WHERE id = ?4") catch {
-      sync.unlock(&app.eng.lock)
+      sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "answer failed")
       return
     }
     stmt := prep.statement
     sqlite.run(&stmt, req.choice, req.reason, now, qid) catch {}
     sqlite.finalize(&stmt)
-    sync.unlock(&app.eng.lock)
+    sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: qid })
   }
 }

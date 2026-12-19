@@ -6,12 +6,16 @@ on:
       - "v*"
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 env:
-  DYN_VERSION: 0.1.0-preview.80
-  DCF_VERSION: 0.18.1
+  DYN_VERSION: 0.1.0-preview.83
+  DCF_VERSION: 0.18.3
 
 jobs:
   web:
@@ -34,6 +38,7 @@ jobs:
         with:
           name: web-dist
           path: web/dist
+          retention-days: 1
 
   build:
     needs: web
@@ -192,6 +197,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: duet-${{ matrix.label }}
+          retention-days: 1
           path: |
             dist/duet-*.tar.gz
             dist/duet-*.tar.gz.sha256

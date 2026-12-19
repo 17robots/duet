@@ -1601,3 +1601,94 @@ fn test_eng_persist_config_atomic() {
     testing.expect(eng_default_provider(eng) == "mock", "eng_persist_config should update in-memory config")
   }
 }
+
+fn test_orphan_running_reconcile_and_etag_status_change() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+
+    now := unix_ms()
+    old_ts := now - 60_000
+    empty_needs: []str
+
+    orphan_steps := #alloc([]StepRecord, 1)
+    orphan_steps[0] = StepRecord{
+      run_id: "run-orphan-1",
+      step_id: "step-1",
+      title: "Agent",
+      kind: "agent",
+      provider: "mock",
+      needs: empty_needs,
+      prompt: "orphan",
+      status: "running",
+      started_at: old_ts,
+      seq: 0,
+    }
+    insert_run(eng, RunRecord{
+      id: "run-orphan-1",
+      workspace: "duet",
+      workflow_name: "quick",
+      title: "Orphan Worker",
+      prompt: "orphan",
+      status: "running",
+      cwd: ".",
+      created_at: old_ts,
+      updated_at: old_ts,
+    }, orphan_steps) catch {
+      testing.expect(false, "insert_run orphan should succeed")
+      return
+    }
+
+    fresh_steps := #alloc([]StepRecord, 1)
+    fresh_steps[0] = StepRecord{
+      run_id: "run-fresh-1",
+      step_id: "step-1",
+      title: "Agent",
+      kind: "agent",
+      provider: "mock",
+      needs: empty_needs,
+      prompt: "fresh",
+      status: "running",
+      started_at: now,
+      seq: 0,
+    }
+    insert_run(eng, RunRecord{
+      id: "run-fresh-1",
+      workspace: "duet",
+      workflow_name: "quick",
+      title: "Fresh Worker",
+      prompt: "fresh",
+      status: "running",
+      cwd: ".",
+      created_at: now,
+      updated_at: now,
+    }, fresh_steps) catch {
+      testing.expect(false, "insert_run fresh should succeed")
+      return
+    }
+
+    etag_before := runs_list_etag(eng, 1000)
+    reaped := reconcile_orphaned_running_runs(eng, now)
+    testing.expect(reaped == 1, "reconcile_orphaned_running_runs should reap only the stale orphaned run")
+
+    r_orphan := get_run(eng, "run-orphan-1") catch {
+      testing.expect(false, "orphan run should still exist")
+      return
+    }
+    testing.expect(r_orphan.status == "failed", "orphaned run should be marked failed")
+    st_orphan := get_run_steps(eng, "run-orphan-1")
+    testing.expect(st_orphan.len == 1 && st_orphan[0].status == "failed", "orphaned step should be marked failed")
+
+    r_fresh := get_run(eng, "run-fresh-1") catch {
+      testing.expect(false, "fresh run should still exist")
+      return
+    }
+    testing.expect(r_fresh.status == "running", "brand-new run within grace window should remain running")
+
+    etag_after := runs_list_etag(eng, 1000)
+    testing.expect(etag_before != etag_after, "runs_list_etag must change when a run transitions status")
+  }
+}

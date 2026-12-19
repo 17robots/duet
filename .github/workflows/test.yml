@@ -3,14 +3,24 @@ name: test
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  DYN_VERSION: 0.1.0-preview.80
-  DCF_VERSION: 0.18.1
+  DYN_VERSION: 0.1.0-preview.83
+  DCF_VERSION: 0.18.3
 
 jobs:
   linux:

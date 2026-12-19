@@ -130,6 +130,13 @@ export function authAssetUrl(host: PairedHost, rawUrl: string, thumbWidth?: numb
 const mobileRunsEtagCache = new Map<string, { etag: string; runs: RunRecord[] }>();
 
 export const duetApi = {
+  clearRunsCache: (host?: PairedHost) => {
+    if (!host) {
+      mobileRunsEtagCache.clear();
+      return;
+    }
+    mobileRunsEtagCache.delete(`${host.id}:${host.activeUrl}`);
+  },
   bootstrap: (host: PairedHost) => hostFetch<BootstrapResponse>(host, "/api/bootstrap"),
   runs: async (host: PairedHost, force = false): Promise<RunRecord[]> => {
     const cacheKey = `${host.id}:${host.activeUrl}`;
@@ -1220,6 +1227,9 @@ export function subscribeDuetStream(
           const isReconnect = wasDisconnected || gapDetected || (!isRelayTarget && readyCount > 1);
           wasDisconnected = false;
           handlers.onReady?.(info, isReconnect);
+        } else if (evName === "ping") {
+          retryDelay = 450;
+          handlers.onStatus(true);
         } else if (evName === "duet" && dataLines.length > 0) {
           retryDelay = 450;
           handlers.onStatus(true);
