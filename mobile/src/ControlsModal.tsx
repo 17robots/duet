@@ -182,7 +182,7 @@ export function ControlsModal({
         prompt: sched.prompt,
         provider: sched.provider || settings?.default_provider || "claude",
         model: sched.model || "",
-        cwd: sched.cwd || ".",
+        cwd: sched.cwd && sched.cwd.trim() !== "." ? sched.cwd.trim() : "",
       });
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       onRunTriggered(res.run.id);

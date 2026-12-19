@@ -2053,31 +2053,83 @@ fn set_run_verify_loop_db(eng: *Engine, run_id: str, max_iters: i64, cmd: str) b
   return true
 }
 
+fn resolve_workspace_cwd(eng: *Engine, workspace: str, requested_cwd: str) str in region {
+  req_cwd := strings.trim(requested_cwd)
+  if req_cwd.len > 0 && req_cwd != "." {
+    return req_cwd
+  }
+  ws := strings.trim(workspace)
+  if ws.len == 0 || ws == "home" {
+    return "."
+  }
+  // 1. Primary source of truth: sync_state.workspace_dirs_json
+  sync_st := get_sync_state_db(eng)
+  dirs_raw := strings.trim(sync_st.workspace_dirs_json)
+  if dirs_raw.len > 2 {
+    root := json.parse(dirs_raw) catch nil
+    if root != nil && json.is_object(root) {
+      node := json.object_get(root, ws)
+      if node != nil && node.kind == .String {
+        mapped := strings.trim(node.text)
+        if mapped.len > 0 && mapped != "." {
+          return mapped
+        }
+      }
+    }
+  }
+  // 2. Fallback: most recent non-worktree run in this workspace with a real cwd
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT cwd FROM runs
+     WHERE workspace = ?1 AND cwd != '' AND cwd != '.' AND worktree_path = ''
+     ORDER BY created_at DESC LIMIT 1`,
+  ) catch { return "." }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, ws) catch false {
+    found := strings.trim(sq_text(&stmt, 0))
+    if found.len > 0 && found != "." {
+      return found
+    }
+  }
+  return "."
+}
+
 fn move_run_workspace(eng: *Engine, run_id: str, workspace: str, new_cwd: str) bool {
   ws := strings.trim(workspace)
   if ws.len == 0 { ws = "main" }
-  target_cwd := strings.trim(new_cwd)
-  now := unix_ms()
-  sqlite.checkout(&eng.db_gate)
-  defer sqlite.checkin(&eng.db_gate)
-  if target_cwd.len > 0 && (target_cwd != "." || ws == "home") {
-    prep := sq_prepare(
-      eng.db,
-      `UPDATE runs
-       SET workspace = ?1,
-           session_id = CASE WHEN cwd != ?2 THEN '' ELSE session_id END,
-           cwd = ?2,
-           updated_at = ?3
-       WHERE id = ?4`,
-    ) catch { return false }
-    stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    sqlite.run(&stmt, ws, target_cwd, now, run_id) catch { return false }
-  } else {
-    prep := sq_prepare(eng.db, "UPDATE runs SET workspace = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
-    stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    sqlite.run(&stmt, ws, now, run_id) catch { return false }
+  region {
+    target_cwd := strings.trim(new_cwd)
+    if ws != "home" && (target_cwd.len == 0 || target_cwd == ".") {
+      resolved := resolve_workspace_cwd(eng, ws, "")
+      if resolved.len > 0 && resolved != "." {
+        target_cwd = resolved
+      }
+    }
+    now := unix_ms()
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    if target_cwd.len > 0 && (target_cwd != "." || ws == "home") {
+      prep := sq_prepare(
+        eng.db,
+        `UPDATE runs
+         SET workspace = ?1,
+             session_id = CASE WHEN cwd != ?2 THEN '' ELSE session_id END,
+             cwd = ?2,
+             updated_at = ?3
+         WHERE id = ?4`,
+      ) catch { return false }
+      stmt := prep.statement
+      defer sqlite.finalize(&stmt)
+      sqlite.run(&stmt, ws, target_cwd, now, run_id) catch { return false }
+    } else {
+      prep := sq_prepare(eng.db, "UPDATE runs SET workspace = ?1, updated_at = ?2 WHERE id = ?3") catch { return false }
+      stmt := prep.statement
+      defer sqlite.finalize(&stmt)
+      sqlite.run(&stmt, ws, now, run_id) catch { return false }
+    }
   }
   notify_events(eng)
   return true

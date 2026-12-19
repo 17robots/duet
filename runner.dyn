@@ -421,6 +421,14 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
         return
       }
 
+      if run.workspace.len > 0 && run.workspace != "home" && (run.cwd.len == 0 || run.cwd == ".") {
+        healed_cwd := resolve_workspace_cwd(eng, run.workspace, run.cwd)
+        if healed_cwd.len > 0 && healed_cwd != "." {
+          _ = move_run_workspace(eng, run_id, run.workspace, healed_cwd)
+          run.cwd = healed_cwd
+        }
+      }
+
       steps := get_run_steps(eng, run_id)
       running_count: usize = 0
       waiting_count: usize = 0
@@ -843,8 +851,9 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
     }
   }
 
-  ws := req.workspace
+  ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "main" }
+  cwd = resolve_workspace_cwd(eng, ws, cwd)
   kind := req.thread_kind
   if kind.len == 0 { kind = "main" }
   imode := req.mode
@@ -931,7 +940,9 @@ fn spawn_subagent_run(
   target_ws := strings.trim(req.workspace)
   if target_ws.len == 0 { target_ws = parent.workspace }
   target_cwd := strings.trim(req.cwd)
-  if target_cwd.len == 0 { target_cwd = parent.cwd }
+  if target_cwd.len == 0 && target_ws == parent.workspace {
+    target_cwd = parent.cwd
+  }
   // Subagents execute their assigned slice directly rather than recursively entering Conductor mode.
   child_mode := parent.interaction_mode
   if child_mode == "conductor" {

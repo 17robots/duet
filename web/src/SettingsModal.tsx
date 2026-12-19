@@ -7054,7 +7054,11 @@ export function SettingsModal(props: SettingsModalProps) {
                                 title="Trigger this scheduled prompt immediately"
                                 onClick={() => {
                                   const s = sch();
-                                  const dir = props.workspaceDirs[s.workspace] || ".";
+                                  const rawDir = (s.cwd || "").trim();
+                                  const dir =
+                                    rawDir && rawDir !== "."
+                                      ? rawDir
+                                      : (props.workspaceDirs[s.workspace] || "").trim();
                                   void api
                                     .createRun({
                                       workflow: s.workflow || "quick",

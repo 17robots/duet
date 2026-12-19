@@ -2408,3 +2408,131 @@ fn test_pr7_audit_blocker_regressions() {
     testing.expect(is_allowed_workspace_dir_cached(ws_tmp), "cache must contain workspace_dirs_json entry after warm")
   }
 }
+
+fn test_workspace_cwd_resolution_and_subagent_delegation() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to initialize in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    sync_p := SyncStatePayload{
+      workspaces_json: `["home","door","duet"]`,
+      workspace_dirs_json: `{"home":"","door":"/tmp/fake-door-repo","duet":"/tmp/fake-duet-repo"}`,
+      active_workspace: "door",
+      read_cursors_json: "{}",
+    }
+    _ = save_sync_state_db(eng, &sync_p)
+
+    // 1. resolve_workspace_cwd resolves mapped dir when requested cwd is empty or "."
+    testing.expect(
+      resolve_workspace_cwd(eng, "door", "") == "/tmp/fake-door-repo",
+      "empty cwd in door workspace must resolve to mapped door directory",
+    )
+    testing.expect(
+      resolve_workspace_cwd(eng, "door", ".") == "/tmp/fake-door-repo",
+      "dot cwd in door workspace must resolve to mapped door directory",
+    )
+    testing.expect(
+      resolve_workspace_cwd(eng, "door", "/tmp/explicit-override") == "/tmp/explicit-override",
+      "explicit non-dot cwd must be preserved",
+    )
+    testing.expect(
+      resolve_workspace_cwd(eng, "home", ".") == ".",
+      "home workspace must keep dot cwd",
+    )
+
+    // 2. Fallback to most recent non-worktree run when workspace is not in sync_state
+    now := unix_ms()
+    empty_steps: []StepRecord
+    _ = insert_run(
+      eng,
+      RunRecord{
+        id: "run-ws-fallback-1",
+        workspace: "legacy",
+        workflow_name: "quick",
+        title: "Legacy run",
+        prompt: "hi",
+        status: "completed",
+        cwd: "/tmp/legacy-repo",
+        created_at: now,
+        updated_at: now,
+        finished_at: now,
+      },
+      empty_steps,
+    ) catch {}
+    testing.expect(
+      resolve_workspace_cwd(eng, "legacy", ".") == "/tmp/legacy-repo",
+      "unmapped workspace should fall back to recent non-worktree run cwd",
+    )
+
+    // 3. start_run resolves "." and "" cwd for mapped workspace before persisting
+    rid_dot := start_run(
+      eng,
+      CreateRunRequest{
+        workspace: "door",
+        workflow: "quick",
+        prompt: "Audit door",
+        provider: "mock",
+        cwd: ".",
+      },
+      false,
+    ) catch ""
+    testing.expect(rid_dot.len > 0, "start_run with dot cwd in door should succeed")
+    r_dot := get_run(eng, rid_dot) catch {
+      testing.expect(false, "get_run(rid_dot) failed")
+      return
+    }
+    testing.expect(
+      r_dot.cwd == "/tmp/fake-door-repo",
+      "start_run must save mapped door directory instead of dot",
+    )
+
+    // 4. move_run_workspace into mapped workspace with empty cwd resolves mapped dir & clears session
+    set_run_session_id(eng, "run-ws-fallback-1", "sess-old")
+    ok_move := move_run_workspace(eng, "run-ws-fallback-1", "door", "")
+    testing.expect(ok_move, "move_run_workspace to door should succeed")
+    r_moved := get_run(eng, "run-ws-fallback-1") catch {
+      testing.expect(false, "get_run(run-ws-fallback-1) failed")
+      return
+    }
+    testing.expect(r_moved.workspace == "door", "workspace should update to door")
+    testing.expect(r_moved.cwd == "/tmp/fake-door-repo", "moving into mapped workspace must resolve its cwd")
+    testing.expect(r_moved.session_id == "", "changing cwd on workspace move must clear stale session_id")
+
+    // 5. Cross-workspace subagent delegation resolves target workspace cwd instead of parent cwd
+    home_rid := start_run(
+      eng,
+      CreateRunRequest{
+        workspace: "home",
+        workflow: "quick",
+        prompt: "Coordinate",
+        provider: "mock",
+        cwd: ".",
+      },
+      false,
+    ) catch ""
+    testing.expect(home_rid.len > 0, "home parent run should succeed")
+    sub_rid := spawn_subagent_run(
+      eng,
+      home_rid,
+      DelegateRequest{
+        role: "Door Auditor",
+        prompt: "Audit door",
+        provider: "mock",
+        workspace: "door",
+      },
+    ) catch ""
+    testing.expect(sub_rid.len > 0, "subagent delegation to door should succeed")
+    r_sub := get_run(eng, sub_rid) catch {
+      testing.expect(false, "get_run(sub_rid) failed")
+      return
+    }
+    testing.expect(r_sub.workspace == "door", "subagent workspace should be door")
+    testing.expect(
+      r_sub.cwd == "/tmp/fake-door-repo",
+      "subagent delegated from home to door must resolve door directory, not dot",
+    )
+  }
+}

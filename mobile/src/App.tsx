@@ -2850,7 +2850,8 @@ function DuetMobileInner() {
   }) => {
     if (!activeHost) return;
     const ws = payload.workspace || "home";
-    const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
+    const cwd = ws === "home" ? "." : mappedDir && mappedDir !== "." ? mappedDir : "";
     const created = await duetApi.createRun(activeHost, {
       workspace: ws,
       workflow: payload.workflow || "quick",
@@ -2887,7 +2888,8 @@ function DuetMobileInner() {
   }) => {
     if (!activeHost || payload.providers.length < 2) return;
     const ws = payload.workspace || "home";
-    const cwd = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
+    const cwd = ws === "home" ? "." : mappedDir && mappedDir !== "." ? mappedDir : "";
     const settled = await Promise.allSettled(
       payload.providers.map((prov) =>
         duetApi.createRun(activeHost, {
@@ -2959,7 +2961,7 @@ function DuetMobileInner() {
     const losers = members.filter((id) => id !== winnerRunId);
     const wRun = detailsMap[winnerRunId]?.run ?? runs.find((r) => r.id === winnerRunId);
     const ws = wRun?.workspace || draftWorkspace || "home";
-    const baseDir = ws === "home" ? "." : workspaceDirs[ws] || ".";
+    const baseDir = ws === "home" ? "." : workspaceDirsRef.current[ws] || workspaceDirs[ws] || ".";
     setRaceAdoptingId(winnerRunId);
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     try {
