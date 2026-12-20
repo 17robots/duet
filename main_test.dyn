@@ -1769,6 +1769,86 @@ fn test_runs_list_etag_tracks_snooze_and_vault_archive() {
   }
 }
 
+fn test_wake_due_snoozed_runs_wakes_expired_and_leaves_future() {
+  region {
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "init_engine_with_db_path should succeed")
+      return
+    }
+    defer close_engine(eng)
+    now := unix_ms()
+    steps: []StepRecord
+
+    insert_run(eng, RunRecord{
+      id: "run-snooze-due",
+      workspace: "main",
+      workflow_name: "quick",
+      prompt: "Expired snooze thread",
+      status: "completed",
+      cwd: ".",
+      created_at: now - 60000,
+      updated_at: now - 60000,
+    }, steps) catch {
+      testing.expect(false, "insert due run should succeed")
+      return
+    }
+
+    insert_run(eng, RunRecord{
+      id: "run-snooze-future",
+      workspace: "main",
+      workflow_name: "quick",
+      prompt: "Future snooze thread",
+      status: "completed",
+      cwd: ".",
+      created_at: now - 60000,
+      updated_at: now - 60000,
+    }, steps) catch {
+      testing.expect(false, "insert future run should succeed")
+      return
+    }
+
+    sqlite.checkout(&eng.db_gate)
+    p1 := sq_prepare(eng.db, "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0 WHERE id = ?3") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare snooze update")
+      return
+    }
+    s1 := p1.statement
+    sqlite.run(&s1, now - 1000, now - 5000, "run-snooze-due") catch {}
+    sqlite.reset(&s1) catch {}
+    sqlite.run(&s1, now + 3600000, now - 5000, "run-snooze-future") catch {}
+    sqlite.finalize(&s1)
+    sqlite.checkin(&eng.db_gate)
+
+    woke := wake_due_snoozed_runs(eng, now)
+    testing.expect(woke.len == 1, "exactly one expired snooze should wake")
+    testing.expect(woke[0].id == "run-snooze-due", "expired snooze id should match")
+
+    due_after := get_run(eng, "run-snooze-due") catch {
+      testing.expect(false, "get due run after wake")
+      return
+    }
+    testing.expect(due_after.snoozed_until == 0, "woken run should clear snoozed_until")
+    testing.expect(due_after.woke_from_snooze, "woken run should set woke_from_snooze")
+
+    future_after := get_run(eng, "run-snooze-future") catch {
+      testing.expect(false, "get future run after wake")
+      return
+    }
+    testing.expect(future_after.snoozed_until > now, "future snooze should stay asleep")
+    testing.expect(!future_after.woke_from_snooze, "future snooze should not be marked woke")
+
+    // Steering a woken run should clear woke_from_snooze
+    sid := append_steer_step(eng, "run-snooze-due", "Pick this back up", "mock", "")
+    testing.expect(sid.len > 0, "steer step should append")
+    steered_after := get_run(eng, "run-snooze-due") catch {
+      testing.expect(false, "get steered run")
+      return
+    }
+    testing.expect(!steered_after.woke_from_snooze, "steering should clear woke_from_snooze")
+  }
+}
+
 fn is_valid_utf8_bytes(s: str) bool {
   i: usize = 0
   for i < s.len {
@@ -2788,5 +2868,178 @@ fn test_v0_1_15_audit_remediation() {
     mid := ensure_relay_machine_id(eng)
     dash := strings.find_last_byte(mid, '-') catch mid.len
     testing.expect(dash < mid.len && (mid.len - dash - 1) >= 16, "relay machine_id must have >= 16 hex chars (64-bit) suffix")
+  }
+}
+
+fn test_perf_memory_optimizations() {
+  region {
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to init in-memory engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // 1. Streaming thought coalescing: rapid deltas go to RAM ring immediately, coalesce into 1 SQLite row
+    sync.lock(&eng.lock)
+    base_id := eng.last_event_id
+    sync.unlock(&eng.lock)
+    emit_event(eng, "run-th-1", "s1", "thought", "Step ")
+    emit_event(eng, "run-th-1", "s1", "thought", "one ")
+    emit_event(eng, "run-th-1", "s1", "thought", "done.")
+    testing.expect(has_pending_thoughts(eng), "rapid thought deltas should stay buffered before flush")
+
+    ring_evs := ring_read_after(eng, base_id, 10)
+    testing.expect(ring_evs.len == 3, "live SSE RAM ring must immediately expose all 3 thought deltas")
+
+    // Verify 0 thought rows in SQLite prior to flush
+    sqlite.checkout(&eng.db_gate)
+    p_pre := sq_prepare(eng.db, "SELECT COUNT(*) FROM events WHERE run_id = 'run-th-1' AND kind = 'thought'") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare pre-flush count failed")
+      return
+    }
+    s_pre := p_pre.statement
+    pre_cnt: i64 = -1
+    if sqlite.first(&s_pre) catch false { pre_cnt = sqlite.integer(&s_pre, 0) }
+    sqlite.finalize(&s_pre)
+    sqlite.checkin(&eng.db_gate)
+    testing.expect(pre_cnt == 0, "thought deltas must not commit per-token SQLite transactions")
+
+    // Non-thought event flushes the coalesced thought row before itself
+    emit_event(eng, "run-th-1", "s1", "tool", "read_file")
+    testing.expect(!has_pending_thoughts(eng), "non-thought event must flush buffered thoughts for run")
+    evs := get_run_events(eng, "run-th-1", 0, 10)
+    testing.expect(evs.len == 2, "expected 1 coalesced thought row + 1 tool row")
+    testing.expect(evs[0].kind == "thought" && evs[0].text == "Step one done.", "coalesced thought text mismatch")
+    testing.expect(evs[1].kind == "tool" && evs[1].text == "read_file", "tool event must follow coalesced thought")
+
+    // Deleting a run discards buffered thoughts cleanly
+    emit_event(eng, "run-th-del", "s1", "thought", "ephemeral")
+    testing.expect(has_pending_thoughts(eng), "run-th-del should have buffered thought")
+    _ = delete_run_db(eng, "run-th-del")
+    testing.expect(!has_pending_thoughts(eng), "delete_run_db must discard buffered thoughts for deleted run")
+
+    // 2. O(1) FTS5 run_steps_fts incremental indexing (insert, update, delete)
+    now := unix_ms()
+    fts_steps: [2]StepRecord = [
+      StepRecord{
+        run_id: "run-fts-inc-1",
+        step_id: "s1",
+        title: "Plan",
+        kind: "agent",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        prompt: "calibrate warpdrive",
+        output: "nebula calibration complete",
+        status: "completed",
+        seq: 1,
+      },
+      StepRecord{
+        run_id: "run-fts-inc-1",
+        step_id: "s2",
+        title: "Build",
+        kind: "agent",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        prompt: "compile thruster",
+        output: "initial_quasar_token",
+        status: "completed",
+        seq: 2,
+      },
+    ]
+    _ = insert_run(eng, RunRecord{
+      id: "run-fts-inc-1",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Starship Maintenance",
+      prompt: "check hull integrity",
+      status: "completed",
+      cwd: ".",
+      thread_kind: "main",
+      input_tokens: 100000,
+      output_tokens: 50000,
+      cache_read_tokens: 20000,
+      created_at: now,
+      updated_at: now,
+    }, fts_steps[..]) catch {}
+
+    h_title := search_runs_db(eng, "Starship", 10)
+    testing.expect(h_title.len == 1 && h_title[0].run.id == "run-fts-inc-1", "messages_fts must match run title")
+    h_s1 := search_runs_db(eng, "nebula", 10)
+    testing.expect(h_s1.len == 1 && h_s1[0].run.id == "run-fts-inc-1", "run_steps_fts must match step 1 output")
+    h_s2 := search_runs_db(eng, "initial_quasar_token", 10)
+    testing.expect(h_s2.len == 1 && h_s2[0].run.id == "run-fts-inc-1", "run_steps_fts must match step 2 output")
+
+    update_step_state(eng, "run-fts-inc-1", "s2", "completed", 1, "updated_supernova_token", "", false, true)
+    h_old := search_runs_db(eng, "initial_quasar_token", 10)
+    testing.expect(h_old.len == 0, "updating step output must remove stale term from run_steps_fts")
+    h_new := search_runs_db(eng, "updated_supernova_token", 10)
+    testing.expect(h_new.len == 1 && h_new[0].run.id == "run-fts-inc-1", "updating step output must index new term in run_steps_fts")
+
+    // 3. JSONL transcript stat cache skips unchanged files and detects modifications
+    tmp_jsonl := strings.format("/tmp/duet-test-jsonl-{}.jsonl", time.monotonic_ns())
+    _ = fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n") catch {}
+    defer { _ = fs.remove(tmp_jsonl) catch {} }
+    jsonl_stat_clear_all()
+    m1 := fs.metadata(tmp_jsonl) catch fs.Metadata{}
+    jsonl_stat_store("claude:test-sess", tmp_jsonl, m1.size, m1.modified_seconds, m1.modified_nanoseconds)
+    hint1: str = ""
+    testing.expect(jsonl_file_unchanged("claude:test-sess", false, &hint1), "unchanged JSONL file must hit stat cache")
+    testing.expect(hint1 == tmp_jsonl, "stat cache must return cached file path")
+    testing.expect(!jsonl_file_unchanged("claude:test-sess", true, &hint1), "force=true must bypass stat cache")
+    _ = fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n") catch {}
+    testing.expect(!jsonl_file_unchanged("claude:test-sess", false, &hint1), "modified JSONL file must miss stat cache")
+
+    // 4. O(W*F) compute_vcs_conflicts accuracy & deduplication
+    f0: [3]str = ["a.dyn", "shared.dyn", "shared.dyn"]
+    f1: [2]str = ["b.dyn", "all.dyn"]
+    f2: [2]str = ["shared.dyn", "all.dyn"]
+    f3: [1]str = ["isolated.dyn"]
+    wts: [4]WorktreeThreadItem = [
+      WorktreeThreadItem{ run_id: "r0", title: "T0", branch: "b0", files: f0[..], overlapping: false },
+      WorktreeThreadItem{ run_id: "r1", title: "T1", branch: "b1", files: f1[..], overlapping: false },
+      WorktreeThreadItem{ run_id: "r2", title: "T2", branch: "b2", files: f2[..], overlapping: false },
+      WorktreeThreadItem{ run_id: "r3", title: "T3", branch: "b3", files: f3[..], overlapping: false },
+    ]
+    overlaps := compute_vcs_conflicts(wts[..])
+    testing.expect(overlaps.len == 2, "expected exactly 2 overlapping files")
+    testing.expect(overlaps[0].file == "shared.dyn" && overlaps[0].run_ids.len == 2, "shared.dyn should have 2 distinct worktrees")
+    testing.expect(overlaps[0].run_ids[0] == "r0" && overlaps[0].run_ids[1] == "r2", "shared.dyn worktree order mismatch")
+    testing.expect(overlaps[1].file == "all.dyn" && overlaps[1].run_ids.len == 2, "all.dyn should have 2 distinct worktrees")
+    testing.expect(wts[0].overlapping && wts[1].overlapping && wts[2].overlapping && !wts[3].overlapping, "overlapping flags mismatch")
+
+    // 5. O(N) incremental chunked-encoding scanner
+    chunked := #cast([]const u8, "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n")
+    cpos: usize = 0
+    in_tr := false
+    testing.expect(advance_chunked_scan(chunked, 5, &cpos, &in_tr) == 0, "partial first chunk must request more bytes")
+    testing.expect(advance_chunked_scan(chunked, 12, &cpos, &in_tr) == 0, "mid second chunk must request more bytes")
+    testing.expect(cpos == 9, "cursor should advance past completed first chunk")
+    testing.expect(advance_chunked_scan(chunked, chunked.len - 1, &cpos, &in_tr) == 0, "incomplete final CRLF must request more bytes")
+    testing.expect(advance_chunked_scan(chunked, chunked.len, &cpos, &in_tr) == 1, "complete chunked body must return ready")
+    bad_chunk := #cast([]const u8, "ZZZZ\r\n")
+    bpos: usize = 0
+    btr := false
+    testing.expect(advance_chunked_scan(bad_chunk, bad_chunk.len, &bpos, &btr) == -1, "malformed chunk size must return error")
+
+    // 6. Native Dyn usage dashboard JSON (zero python3 subprocess)
+    add_run_usage(eng, "run-fts-inc-1", 100000, 50000, 0)
+    dash_json := build_usage_dashboard_json(eng, "7d")
+    droot := json.parse(dash_json) catch {
+      testing.expect(false, "usage dashboard JSON must be valid")
+      return
+    }
+    testing.expect(json_value_to_string(json.object_get(droot, "ok")) == "true", "usage dashboard ok must be true")
+    totals := json.object_get(droot, "totals")
+    testing.expect(json.object_get(totals, "runs").text == "1", "usage dashboard should count 1 run")
+    testing.expect(json.object_get(totals, "input_tokens").text == "100000", "usage dashboard input_tokens mismatch")
+    by_p := json.object_get(droot, "by_provider")
+    testing.expect(json.is_array(by_p) && json.count(by_p) == 1, "usage dashboard should aggregate 1 provider")
   }
 }

@@ -1983,6 +1983,88 @@
   margin-top: 6px;
 }
 
+.vtabs-inbox-clear {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 11px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.vtabs-inbox-clear-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.vtabs-inbox-clear-copy strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.vtabs-inbox-clear-copy span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.vtabs-inbox-sec.is-shelf {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.015);
+  padding: 3px;
+}
+
+.vtabs-inbox-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.vtabs-inbox-shelf-toggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: left;
+  border-radius: 6px;
+}
+
+.vtabs-inbox-shelf-toggle:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-soft);
+}
+
+.vtabs-inbox-shelf-toggle .vtabs-group-cnt {
+  margin-left: auto;
+}
+
+.vtabs-filters-drawer {
+  margin: 0 10px 8px;
+  padding: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .vtabs-group-head {
   display: flex;
   align-items: center;
@@ -2507,13 +2589,23 @@
 }
 
 .vtab-acts {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex;
   align-items: center;
   gap: 2px;
-  padding-right: 6px;
+  padding: 2px 3px 2px 16px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, transparent, var(--surface-2) 22%, var(--surface-2));
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease);
+}
+
+.vtab-row.focused .vtab-acts {
+  background: linear-gradient(90deg, transparent, var(--surface-3) 22%, var(--surface-3));
 }
 
 .vtab-row:hover .vtab-acts,

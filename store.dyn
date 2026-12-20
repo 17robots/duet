@@ -19,6 +19,30 @@ const MaxPushWorkers: usize = 32
 const MaxNotifyWorkers: usize = 24
 const EventRingHalf: usize = 1024
 const EventRingCap: usize = 2048
+const MaxThoughtBufs: usize = 32
+const ThoughtFlushMs: i64 = 350
+const ThoughtFlushBytes: usize = 4096
+
+struct ThoughtBufSlot {
+  active: bool,
+  run_id_buf: [64]u8,
+  run_id_len: usize,
+  step_id_buf: [64]u8,
+  step_id_len: usize,
+  last_id: i64,
+  first_ts: i64,
+  last_ts: i64,
+  text_buf: [ThoughtFlushBytes]u8,
+  text_len: usize,
+}
+
+struct FlushedThought {
+  id: i64,
+  run_id: str,
+  step_id: str,
+  text: str,
+  ts: i64,
+}
 
 struct ActiveChild {
   active: bool,
@@ -156,6 +180,12 @@ nocopy struct Engine {
   term_cond: sync.Condition,
   term_seq: u64,
   terminals: [MaxTerminals]TerminalSlot,
+  thought_lock: sync.Mutex,
+  thought_bufs: [MaxThoughtBufs]ThoughtBufSlot,
+  pending_thought_count: atomic.AtomicU64,
+  sched_lock: sync.Mutex,
+  sched_cond: sync.Condition,
+  sched_wake_seq: u64,
 }
 
 fn json_cache_read(
@@ -515,6 +545,7 @@ fn init_engine_with_opts(
   init_relay_globals()
   init_import_globals()
   init_secrets_globals()
+  init_discovery_globals()
   if db_path != ":memory:" {
     slash := strings.find_last_byte(db_path, '/') catch db_path.len
     if slash < db_path.len && slash > 0 {
@@ -831,8 +862,9 @@ fn init_engine_with_opts(
   sq_execute(db, `CREATE TABLE IF NOT EXISTS schedule_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', signature_ok INTEGER NOT NULL DEFAULT 1, payload_preview TEXT NOT NULL DEFAULT '', rendered_prompt TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE TABLE IF NOT EXISTS workflow_questions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, workflow_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'decision', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', choices_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', answer_choice TEXT NOT NULL DEFAULT '', answer_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, answered_at INTEGER NOT NULL DEFAULT 0);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(run_id UNINDEXED, title, content, tokenize='unicode61');`, schema_buf[..]) catch {}
-  // Drop legacy triggers that scanned `WHERE run_id = ?` (O(N) full-table FTS5 scan under eng.db_gate)
-  // and install O(log N) rowid-keyed triggers using runs.rowid as messages_fts.rowid.
+  sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS run_steps_fts USING fts5(run_id UNINDEXED, content, tokenize='unicode61');`, schema_buf[..]) catch {}
+  // Install O(1) per-row rowid-keyed FTS5 triggers: runs -> messages_fts, run_steps -> run_steps_fts.
+  // Eliminates O(K^2) full-thread group_concat FTS re-indexing on every step insert/update.
   sq_execute(db, `DROP TRIGGER IF EXISTS trg_runs_fts_ins; DROP TRIGGER IF EXISTS trg_runs_fts_upd; DROP TRIGGER IF EXISTS trg_runs_fts_del; DROP TRIGGER IF EXISTS trg_steps_fts_ins; DROP TRIGGER IF EXISTS trg_steps_fts_upd; DROP TRIGGER IF EXISTS trg_steps_fts_del;`, schema_buf[..]) catch {}
   sq_execute(
     db,
@@ -847,7 +879,7 @@ fn init_engine_with_opts(
     `CREATE TRIGGER trg_runs_fts_upd AFTER UPDATE OF title, prompt, settle_note ON runs BEGIN
        DELETE FROM messages_fts WHERE rowid = OLD.rowid;
        INSERT INTO messages_fts(rowid, run_id, title, content)
-       VALUES (NEW.rowid, NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note || ' ' || COALESCE((SELECT group_concat(prompt || ' ' || output, ' ') FROM run_steps WHERE run_id = NEW.id), ''));
+       VALUES (NEW.rowid, NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note);
      END;`,
     schema_buf[..],
   ) catch {}
@@ -861,50 +893,61 @@ fn init_engine_with_opts(
   sq_execute(
     db,
     `CREATE TRIGGER trg_steps_fts_ins AFTER INSERT ON run_steps BEGIN
-       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = NEW.run_id);
-       INSERT INTO messages_fts(rowid, run_id, title, content)
-       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
-       FROM runs r WHERE r.id = NEW.run_id;
+       DELETE FROM run_steps_fts WHERE rowid = NEW.rowid;
+       INSERT INTO run_steps_fts(rowid, run_id, content) VALUES (NEW.rowid, NEW.run_id, NEW.prompt || ' ' || NEW.output);
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
     `CREATE TRIGGER trg_steps_fts_upd AFTER UPDATE OF prompt, output ON run_steps BEGIN
-       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = NEW.run_id);
-       INSERT INTO messages_fts(rowid, run_id, title, content)
-       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
-       FROM runs r WHERE r.id = NEW.run_id;
+       DELETE FROM run_steps_fts WHERE rowid = OLD.rowid;
+       INSERT INTO run_steps_fts(rowid, run_id, content) VALUES (NEW.rowid, NEW.run_id, NEW.prompt || ' ' || NEW.output);
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER trg_steps_fts_del AFTER DELETE ON run_steps
-     WHEN EXISTS (SELECT 1 FROM runs WHERE id = OLD.run_id) BEGIN
-       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = OLD.run_id);
-       INSERT INTO messages_fts(rowid, run_id, title, content)
-       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
-       FROM runs r WHERE r.id = OLD.run_id;
+    `CREATE TRIGGER trg_steps_fts_del AFTER DELETE ON run_steps BEGIN
+       DELETE FROM run_steps_fts WHERE rowid = OLD.rowid;
      END;`,
     schema_buf[..],
   ) catch {}
-  // One-time migration/backfill so messages_fts.rowid matches runs.rowid cleanly
+  // One-time migration/backfill so messages_fts (runs) and run_steps_fts (run_steps) match rowids cleanly
   sq_execute(
     db,
     `DELETE FROM messages_fts
      WHERE EXISTS (
        SELECT 1 FROM messages_fts f LEFT JOIN runs r ON r.rowid = f.rowid
        WHERE r.id IS NULL OR r.id != f.run_id LIMIT 1
+     ) OR (
+       NOT EXISTS (SELECT 1 FROM run_steps_fts LIMIT 1) AND EXISTS (SELECT 1 FROM run_steps LIMIT 1)
      );`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
     `INSERT INTO messages_fts(rowid, run_id, title, content)
-     SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
+     SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note
      FROM runs r
      WHERE NOT EXISTS (SELECT 1 FROM messages_fts LIMIT 1);`,
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    `DELETE FROM run_steps_fts
+     WHERE EXISTS (
+       SELECT 1 FROM run_steps_fts f LEFT JOIN run_steps s ON s.rowid = f.rowid
+       WHERE s.run_id IS NULL OR s.run_id != f.run_id LIMIT 1
+     );`,
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    `INSERT INTO run_steps_fts(rowid, run_id, content)
+     SELECT s.rowid, s.run_id, s.prompt || ' ' || s.output
+     FROM run_steps s
+     WHERE NOT EXISTS (SELECT 1 FROM run_steps_fts LIMIT 1);`,
     schema_buf[..],
   ) catch {}
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
@@ -1027,6 +1070,11 @@ fn init_engine_with_opts(
   eng.term_lock = sync.mutex()
   eng.term_cond = sync.condition()
   eng.term_seq = 0
+  eng.thought_lock = sync.mutex()
+  atomic.store_u64(&eng.pending_thought_count, 0, atomic.Release)
+  eng.sched_lock = sync.mutex()
+  eng.sched_cond = sync.condition()
+  eng.sched_wake_seq = 0
   eng.last_event_id = query_max_event_id(eng)
   return eng
 }
@@ -1047,12 +1095,21 @@ fn cfg_mutate_gate_leave(eng: *Engine) {
   sync.unlock(&eng.cfg_mutate_lock)
 }
 
+fn wake_scheduler(eng: *Engine) {
+  sync.lock(&eng.sched_lock)
+  eng.sched_wake_seq += 1
+  sync.condition_broadcast(&eng.sched_cond)
+  sync.unlock(&eng.sched_lock)
+}
+
 fn invalidate_providers_cache(eng: *Engine) {
   sync.lock(&eng.providers_lock)
   eng.providers_cache_at = 0
   eng.providers_cache.json = ""
   atomic.store_u64(&eng.providers_cache_len, 0, atomic.Release)
   sync.unlock(&eng.providers_lock)
+  invalidate_agy_auth_cache()
+  wake_scheduler(eng)
 }
 
 fn invalidate_workflows_cache(eng: *Engine) {
@@ -1132,6 +1189,13 @@ fn close_engine(eng: *Engine) {
     }
   }
   sync.unlock(&eng.worker_lock)
+  flush_pending_thoughts(eng, "")
+  sync.lock(&eng.thought_lock)
+  for *tb in eng.thought_bufs[..] {
+    tb.* = ThoughtBufSlot{}
+  }
+  atomic.store_u64(&eng.pending_thought_count, 0, atomic.Release)
+  sync.unlock(&eng.thought_lock)
   eng.config_box = ConfigBox{}
   eng.providers_cache = JsonCache{}
   eng.workflows_cache = JsonCache{}
@@ -1442,6 +1506,289 @@ fn ring_valid_window_locked(eng: *Engine, out_start: *usize) usize {
   return valid_count
 }
 
+fn recount_pending_thoughts_locked(eng: *Engine) u64 {
+  cnt: u64 = 0
+  for *slot in eng.thought_bufs[..] {
+    if slot.active { cnt += 1 }
+  }
+  atomic.store_u64(&eng.pending_thought_count, cnt, atomic.Release)
+  return cnt
+}
+
+fn thought_slot_extract_into(slot: *ThoughtBufSlot, tb: *TextBuf) FlushedThought {
+  rid := tb_copy(tb, slot.run_id_buf[..slot.run_id_len])
+  sid := tb_copy(tb, slot.step_id_buf[..slot.step_id_len])
+  txt := tb_copy(tb, slot.text_buf[..slot.text_len])
+  res := FlushedThought{
+    id: slot.last_id,
+    run_id: rid,
+    step_id: sid,
+    text: txt,
+    ts: slot.last_ts,
+  }
+  slot.text_len = 0
+  slot.active = false
+  return res
+}
+
+fn write_flushed_thoughts_db_locked(eng: *Engine, items: []const FlushedThought) {
+  if items.len == 0 { return }
+  use_tx := items.len > 1
+  tx_buf: [64]u8
+  if use_tx {
+    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { use_tx = false }
+  }
+  prep := sq_prepare(
+    eng.db,
+    "INSERT OR REPLACE INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, 'thought', ?4, ?5)",
+  ) catch {
+    if use_tx { sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {} }
+    return
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  for item in items {
+    sqlite.run(&stmt, item.id, item.run_id, item.step_id, item.text, item.ts) catch {}
+  }
+  if use_tx {
+    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    }
+  }
+}
+
+fn flush_pending_thoughts_with_db(eng: *Engine, run_id: str, max_age_ms: i64, now_ms: i64) {
+  if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return }
+  region {
+    // Pre-allocate scratch outside the mutex so the critical section is strictly allocation-free.
+    max_slots: usize = if run_id.len > 0 { 4 } else { MaxThoughtBufs }
+    tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
+    tb := tb_init(tbuf)
+    flushed: [MaxThoughtBufs]FlushedThought
+    fc: usize = 0
+    sync.lock(&eng.thought_lock)
+    for *slot in eng.thought_bufs[..] {
+      if !slot.active { continue }
+      if run_id.len > 0 && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) != run_id {
+        continue
+      }
+      if max_age_ms > 0 && now_ms - slot.first_ts < max_age_ms {
+        continue
+      }
+      need := slot.run_id_len + slot.step_id_len + slot.text_len
+      if tb.pos + need > tb.buf.len { break }
+      flushed[fc] = thought_slot_extract_into(slot, &tb)
+      fc += 1
+    }
+    if fc > 0 {
+      _ = recount_pending_thoughts_locked(eng)
+    }
+    sync.unlock(&eng.thought_lock)
+    if fc > 0 {
+      write_flushed_thoughts_db_locked(eng, flushed[..fc])
+    }
+  }
+}
+
+fn flush_pending_thoughts(eng: *Engine, run_id: str) {
+  if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return }
+  region {
+    max_slots: usize = if run_id.len > 0 { 4 } else { MaxThoughtBufs }
+    tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
+    tb := tb_init(tbuf)
+    flushed: [MaxThoughtBufs]FlushedThought
+    fc: usize = 0
+    sync.lock(&eng.thought_lock)
+    for *slot in eng.thought_bufs[..] {
+      if !slot.active { continue }
+      if run_id.len > 0 && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) != run_id {
+        continue
+      }
+      need := slot.run_id_len + slot.step_id_len + slot.text_len
+      if tb.pos + need > tb.buf.len { break }
+      flushed[fc] = thought_slot_extract_into(slot, &tb)
+      fc += 1
+    }
+    if fc > 0 {
+      _ = recount_pending_thoughts_locked(eng)
+    }
+    sync.unlock(&eng.thought_lock)
+    if fc > 0 {
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      write_flushed_thoughts_db_locked(eng, flushed[..fc])
+    }
+  }
+}
+
+fn has_pending_thoughts(eng: *Engine) bool {
+  return atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) > 0
+}
+
+fn flush_stale_thoughts(eng: *Engine, now_ms: i64) usize {
+  if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return 0 }
+  region {
+    tbuf := #alloc([]u8, MaxThoughtBufs * (ThoughtFlushBytes + 128))
+    tb := tb_init(tbuf)
+    flushed: [MaxThoughtBufs]FlushedThought
+    fc: usize = 0
+    sync.lock(&eng.thought_lock)
+    for *slot in eng.thought_bufs[..] {
+      if !slot.active { continue }
+      if now_ms - slot.first_ts < ThoughtFlushMs { continue }
+      need := slot.run_id_len + slot.step_id_len + slot.text_len
+      if tb.pos + need > tb.buf.len { break }
+      flushed[fc] = thought_slot_extract_into(slot, &tb)
+      fc += 1
+    }
+    if fc > 0 {
+      _ = recount_pending_thoughts_locked(eng)
+    }
+    sync.unlock(&eng.thought_lock)
+    if fc > 0 {
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      write_flushed_thoughts_db_locked(eng, flushed[..fc])
+    }
+    return fc
+  }
+}
+
+fn discard_pending_thoughts_for_run(eng: *Engine, run_id: str) {
+  if run_id.len == 0 || atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return }
+  sync.lock(&eng.thought_lock)
+  changed := false
+  for *slot in eng.thought_bufs[..] {
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+      slot.text_len = 0
+      slot.active = false
+      changed = true
+    }
+  }
+  if changed {
+    _ = recount_pending_thoughts_locked(eng)
+  }
+  sync.unlock(&eng.thought_lock)
+}
+
+fn buffer_thought_delta(eng: *Engine, id: i64, run_id: str, step_id: str, text: str, ts: i64) {
+  if run_id.len == 0 || run_id.len > 64 || step_id.len > 64 {
+    item: [1]FlushedThought = [FlushedThought{ id: id, run_id: run_id, step_id: step_id, text: text, ts: ts }]
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    write_flushed_thoughts_db_locked(eng, item[..])
+    return
+  }
+  region {
+    // Pre-allocate scratch outside the mutex so the critical section is strictly allocation-free.
+    tbuf := #alloc([]u8, ThoughtFlushBytes + text.len + 256)
+    tb := tb_init(tbuf)
+    to_write: [2]FlushedThought
+    wc: usize = 0
+    woke_first := false
+
+    sync.lock(&eng.thought_lock)
+    match_idx: isize = -1
+    free_idx: isize = -1
+    oldest_idx: isize = -1
+    oldest_ts: i64 = 0
+    for *slot, i in eng.thought_bufs[..] {
+      if slot.active {
+        if strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id &&
+          strings.from_bytes(slot.step_id_buf[..slot.step_id_len]) == step_id {
+          match_idx = #cast(isize, i)
+          break
+        }
+        if oldest_idx < 0 || slot.first_ts < oldest_ts {
+          oldest_idx = #cast(isize, i)
+          oldest_ts = slot.first_ts
+        }
+      } else if free_idx < 0 {
+        free_idx = #cast(isize, i)
+      }
+    }
+
+    if match_idx >= 0 {
+      slot := &eng.thought_bufs[#cast(usize, match_idx)]
+      combined_len := slot.text_len + text.len
+      if combined_len >= ThoughtFlushBytes || (ts - slot.first_ts) >= ThoughtFlushMs {
+        start := tb.pos
+        if slot.text_len > 0 {
+          _ = slice.copy<u8>(tb.buf[tb.pos..tb.pos + slot.text_len], slot.text_buf[..slot.text_len])
+          tb.pos += slot.text_len
+        }
+        if text.len > 0 {
+          _ = slice.copy<u8>(tb.buf[tb.pos..tb.pos + text.len], text)
+          tb.pos += text.len
+        }
+        comb_str := #cast(str, tb.buf[start..tb.pos])
+        to_write[wc] = FlushedThought{
+          id: id,
+          run_id: tb_str(&tb, run_id),
+          step_id: tb_str(&tb, step_id),
+          text: comb_str,
+          ts: ts,
+        }
+        wc += 1
+        slot.text_len = 0
+        slot.active = false
+        _ = recount_pending_thoughts_locked(eng)
+      } else {
+        if text.len > 0 {
+          _ = slice.copy<u8>(slot.text_buf[slot.text_len..combined_len], text)
+          slot.text_len = combined_len
+        }
+        slot.last_id = id
+        slot.last_ts = ts
+      }
+    } else if text.len >= ThoughtFlushBytes {
+      to_write[wc] = FlushedThought{
+        id: id,
+        run_id: tb_str(&tb, run_id),
+        step_id: tb_str(&tb, step_id),
+        text: tb_str(&tb, text),
+        ts: ts,
+      }
+      wc += 1
+    } else {
+      target_idx := free_idx
+      if target_idx < 0 {
+        target_idx = oldest_idx
+        if target_idx >= 0 {
+          to_write[wc] = thought_slot_extract_into(&eng.thought_bufs[#cast(usize, target_idx)], &tb)
+          wc += 1
+        }
+      }
+      if target_idx >= 0 {
+        slot := &eng.thought_bufs[#cast(usize, target_idx)]
+        slot.run_id_len = copy_fixed(slot.run_id_buf[..], run_id)
+        slot.step_id_len = copy_fixed(slot.step_id_buf[..], step_id)
+        if text.len > 0 {
+          _ = slice.copy<u8>(slot.text_buf[..text.len], text)
+        }
+        slot.text_len = text.len
+        slot.last_id = id
+        slot.first_ts = ts
+        slot.last_ts = ts
+        slot.active = true
+        prev_cnt := atomic.load_u64(&eng.pending_thought_count, atomic.Acquire)
+        _ = recount_pending_thoughts_locked(eng)
+        if prev_cnt == 0 { woke_first = true }
+      }
+    }
+    sync.unlock(&eng.thought_lock)
+
+    if woke_first {
+      wake_scheduler(eng)
+    }
+    if wc > 0 {
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      write_flushed_thoughts_db_locked(eng, to_write[..wc])
+    }
+  }
+}
+
 fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   if kind == "config_reloaded" {
     invalidate_providers_cache(eng)
@@ -1458,9 +1805,26 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
     sync.unlock(&eng.lock)
     return
   }
+  // Coalesced path: streaming thought deltas go straight to the RAM ring for live SSE,
+  // while SQLite persistence is coalesced in memory (flushed on interval, size, or step/event boundary).
+  if kind == "thought" {
+    sync.lock(&eng.lock)
+    id := eng.last_event_id + 1
+    eng.last_event_id = id
+    push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
+    sync.condition_broadcast(&eng.event_cond)
+    sync.unlock(&eng.lock)
+    buffer_thought_delta(eng, id, run_id, step_id, text, ts)
+    return
+  }
 
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+
+  // Flush any buffered thought deltas for this run before persisting a non-thought event.
+  if run_id.len > 0 {
+    flush_pending_thoughts_with_db(eng, run_id, 0, ts)
+  }
 
   // Keep at most 1 row for high-frequency sync notifications so SQLite never accumulates noise rows.
   if kind == "run_synced" {
@@ -1738,8 +2102,9 @@ fn update_step_state(
   stmt := prep.statement
   sqlite.run(&stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
   sqlite.finalize(&stmt)
-  // Once a step finishes, its final output is persisted in run_steps.output — prune transient streaming chunk rows.
+  // Once a step finishes, flush any buffered thoughts and prune transient streaming chunk rows.
   if status == "completed" || status == "failed" || status == "cancelled" || status == "rejected" {
+    flush_pending_thoughts_with_db(eng, run_id, 0, now)
     p_clean := sq_prepare(
       eng.db,
       "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
@@ -2052,7 +2417,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
 
   prep_upd := sq_prepare(
     eng.db,
-    "UPDATE runs SET status = 'running', archived = 0, updated_at = ?1 WHERE id = ?2",
+    "UPDATE runs SET status = 'running', archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
   ) catch { break sqlite.Prepared{} }
   if prep_upd.statement.handle != nil {
     stmt_upd := prep_upd.statement
@@ -2217,6 +2582,7 @@ fn move_run_workspace(eng: *Engine, run_id: str, workspace: str, new_cwd: str) b
 
 fn delete_run_db(eng: *Engine, run_id: str) bool {
   kill_run_children(eng, run_id)
+  discard_pending_thoughts_for_run(eng, run_id)
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   tx_buf: [256]u8
@@ -2558,6 +2924,7 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   }
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+  flush_pending_thoughts_with_db(eng, run_id, 0, unix_ms())
   cnt_sql := if after_id == 0 {
     "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND kind NOT IN ('chunk', 'run_synced')"
   } else {
@@ -2782,6 +3149,7 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
   }
 
   sqlite.checkout(&eng.db_gate)
+  flush_pending_thoughts_with_db(eng, "", 0, unix_ms())
   prep := sq_prepare(
     eng.db,
     "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
@@ -2939,6 +3307,21 @@ fn toggle_schedule_db(eng: *Engine, id: str) bool {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, now, id) catch { return false }
+  return true
+}
+
+fn set_schedule_enabled_db(eng: *Engine, id: str, enabled: bool) bool {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  en_int: i64 = if enabled { 1 } else { 0 }
+  prep := sq_prepare(
+    eng.db,
+    "UPDATE schedules SET enabled = ?1, next_run_at = CASE WHEN ?1 = 1 THEN ?2 + interval_mins * 60000 ELSE next_run_at END WHERE id = ?3",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, en_int, now, id) catch { return false }
   return true
 }
 
@@ -3581,6 +3964,69 @@ fn list_due_rate_limited_runs(eng: *Engine, now_ms: i64) []str in region {
   return out[..idx]
 }
 
+struct DueSnoozeRun {
+  id: str,
+  status: str,
+  auto_resume: bool,
+}
+
+fn wake_due_snoozed_runs(eng: *Engine, now_ms: i64) []DueSnoozeRun in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep_cnt := sq_prepare(
+    eng.db,
+    "SELECT COUNT(*) FROM runs WHERE archived = 0 AND snoozed_until > 0 AND snoozed_until <= ?1",
+  ) catch {
+    empty: []DueSnoozeRun
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, now_ms) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []DueSnoozeRun
+    return empty
+  }
+  out := #alloc([]DueSnoozeRun, total)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT id, status, COALESCE(limit_auto_resume, 0) FROM runs WHERE archived = 0 AND snoozed_until > 0 AND snoozed_until <= ?1",
+  ) catch { return out[..0] }
+  stmt := prep.statement
+  sqlite.query(&stmt, now_ms) catch {
+    sqlite.finalize(&stmt)
+    return out[..0]
+  }
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < out.len {
+    out[idx] = DueSnoozeRun{
+      id: sq_text(&stmt, 0),
+      status: sq_text(&stmt, 1),
+      auto_resume: sqlite.integer(&stmt, 2) != 0,
+    }
+    idx += 1
+  }
+  sqlite.done(&stmt)
+  sqlite.finalize(&stmt)
+
+  if idx > 0 {
+    prep_upd := sq_prepare(
+      eng.db,
+      "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, limit_auto_resume = 0, updated_at = ?1 WHERE id = ?2",
+    ) catch { return out[..0] }
+    stmt_upd := prep_upd.statement
+    for item in out[..idx] {
+      sqlite.run(&stmt_upd, now_ms, item.id) catch {}
+      sqlite.reset(&stmt_upd) catch {}
+    }
+    sqlite.finalize(&stmt_upd)
+  }
+  return out[..idx]
+}
+
 fn add_run_usage(eng: *Engine, run_id: str, in_tok: i64, out_tok: i64, cost_micros: i64) {
   if in_tok <= 0 && out_tok <= 0 && cost_micros <= 0 { return }
   ctx_tok := in_tok + out_tok
@@ -3697,7 +4143,11 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
               COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?2 OR s.prompt LIKE ?2) LIMIT 1), '') AS matched_step
        FROM runs r
        WHERE r.thread_kind != 'subagent'
-         AND r.id IN (SELECT DISTINCT run_id FROM messages_fts WHERE messages_fts MATCH ?1)
+         AND r.id IN (
+           SELECT run_id FROM messages_fts WHERE messages_fts MATCH ?1
+           UNION
+           SELECT run_id FROM run_steps_fts WHERE run_steps_fts MATCH ?1
+         )
        ORDER BY r.pinned DESC, r.updated_at DESC
        LIMIT ?3`,
     ) catch {

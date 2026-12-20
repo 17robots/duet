@@ -481,7 +481,7 @@ def gh(*args):
 
 rc, out, err = gh(
     "pr", "view", num, "--json",
-    "number,title,body,state,isDraft,url,headRefName,baseRefName,headRefOid,author,labels,assignees,reviewRequests,reviews,comments,commits,additions,deletions,changedFiles,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files"
+    "number,title,body,state,isDraft,url,headRefName,baseRefName,headRefOid,author,labels,assignees,reviewRequests,reviewDecision,reviews,comments,commits,additions,deletions,changedFiles,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files"
 )
 if rc != 0 or not out:
     print(json.dumps({"ok": False, "error": err or "gh pr view failed"}))
@@ -646,15 +646,37 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       return
     }
     res_flag := if req.resolved { "1" } else { "0" }
+    line_s := strings.format("{}", req.line)
     script := `
 import sys, subprocess, json
-d, num, mode, body, event, tid, cid, react, res_flag = sys.argv[1:10]
+d, num, mode, body, event, tid, cid, react, res_flag, cpath, cline = sys.argv[1:12]
 def gh(*args):
     r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
     return r.returncode, (r.stdout + "\n" + r.stderr).strip()
 
 if mode == "comment":
-    rc, out = gh("pr", "comment", num, "--body", body)
+    if cpath and int(cline or "0") > 0:
+        rc_r, repo_out = gh("repo", "view", "--json", "nameWithOwner")
+        rc_p, pr_out = gh("pr", "view", num, "--json", "headRefOid")
+        owner_repo = ""
+        head_oid = ""
+        try: owner_repo = json.loads(repo_out).get("nameWithOwner", "")
+        except Exception: pass
+        try: head_oid = json.loads(pr_out).get("headRefOid", "")
+        except Exception: pass
+        if "/" in owner_repo and head_oid:
+            rc, out = gh(
+                "api", "-X", "POST", f"repos/{owner_repo}/pulls/{num}/comments",
+                "-f", f"body={body}",
+                "-f", f"commit_id={head_oid}",
+                "-f", f"path={cpath}",
+                "-F", f"line={int(cline)}",
+                "-f", "side=RIGHT",
+            )
+        else:
+            rc, out = gh("pr", "comment", num, "--body", f"{cpath}:{cline}\n\n{body}")
+    else:
+        rc, out = gh("pr", "comment", num, "--body", body)
 elif mode == "review":
     flag = "--comment"
     if event == "APPROVE": flag = "--approve"
@@ -676,7 +698,7 @@ else:
     rc, out = 1, "unknown mode"
 print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
 `
-    argv: [12]str = [py, "-c", script, dir, num, mode, req.body, req.event, req.thread_id, req.comment_id, req.reaction, res_flag]
+    argv: [14]str = [py, "-c", script, dir, num, mode, req.body, req.event, req.thread_id, req.comment_id, req.reaction, res_flag, req.path, line_s]
     cap := run_lab_cmd(py, argv[..], ".") catch {
       try send_api_error(response, 500, "PR review action failed")
       return
@@ -1599,6 +1621,17 @@ elif action == "url":
         sys.exit(0)
     r = subprocess.run(base + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shlex.quote(val)], capture_output=True, text=True, timeout=10)
     print(json.dumps({"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()}))
+elif action == "boot_avd":
+    avd_name = val or pkg
+    if not re.match(r"^[A-Za-z0-9._-]+$", avd_name or ""):
+        print(json.dumps({"ok": False, "error": "invalid AVD name"}))
+        sys.exit(0)
+    emu = shutil.which("emulator")
+    if not emu:
+        print(json.dumps({"ok": False, "error": "Android emulator binary not found in PATH"}))
+        sys.exit(0)
+    subprocess.Popen([emu, "-avd", avd_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print(json.dumps({"ok": True, "output": f"Starting emulator {avd_name}"}))
 elif action == "launch":
     target_pkg = pkg or val
     if not re.match(r"^[A-Za-z0-9._]+$", target_pkg or ""):

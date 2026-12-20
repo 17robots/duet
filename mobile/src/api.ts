@@ -1,21 +1,46 @@
 import { Linking } from "react-native";
 import type {
+  AboutInfoResponse,
+  AnalyticsResponse,
+  BoardNoteRecord,
   BootstrapResponse,
+  BrowserCommandResponse,
+  BudgetStatusResponse,
+  CommandInfo,
+  ComputerActionResponse,
   ComputerScreenshotResponse,
   ComputerStatusResponse,
   ConflictRadarResponse,
+  ConnectionsListResponse,
+  DeviceInfo,
   DiagnosticsResourcesResponse,
   DiffAuditResponse,
+  DiscoveredMcpServer,
+  DiscoveredPortItem,
+  DiscoveryResponse,
   EventRecord,
   FileReadResponse,
+  FileSearchResponse,
   FileTreeEntry,
+  FileWriteResponse,
+  GitBranchesResponse,
+  GitCommitItem,
   GitCommitMsgResponse,
   GitOverviewResponse,
   GitSyncStatusResponse,
   GuestMessageItem,
   GuestShareItem,
+  HandoffRunResponse,
+  HtmlPreviewResponse,
+  ImportApplyResponse,
+  ImportScanResponse,
   IssueDetailResponse,
   IssuesListResponse,
+  JjActionResponse,
+  JjStatusResponse,
+  KnowledgeListResponse,
+  LabLanguageInfo,
+  LabRunResponse,
   MergeWorktreeResponse,
   MobileAppSettings,
   PairedHost,
@@ -24,23 +49,40 @@ import type {
   PrFullResponse,
   PrInspectResponse,
   PrListResponse,
+  PrViewedFilesResponse,
+  ProjectContextResponse,
+  ProjectMemoryRecord,
+  ProjectMetaRecord,
+  ProjectVerifyResponse,
+  ProviderInstanceRecord,
   RaceAdoptResponse,
   RaceScorecardResponse,
   RunDetailResponse,
+  RunExportResponse,
   RunPromptRecord,
   RunRecord,
   RunSearchHit,
+  SavedViewRecord,
   ScheduleRecord,
   SecretListResponse,
   SecretTestResponse,
+  SettleAllResponse,
+  SettleInfoResponse,
+  SettleRunResponse,
+  SkillInfo,
+  SshHostItem,
   StorageMaintenanceResponse,
   SyncStatePayload,
   TerminalInfo,
   TerminalReadResponse,
+  ThreadGroupRecord,
   UploadResponse,
   UsageDashboardResponse,
+  VcsPrCreateResponse,
+  VcsShipStatusResponse,
   VoiceTranscribeResponse,
   WorkflowFileInfo,
+  WorkflowQuestionRecord,
 } from "./types";
 
 export async function fetchWithTimeout(
@@ -189,7 +231,10 @@ export function authImageSource(
   const search = qIdx >= 0 ? pathWithQuery.slice(qIdx) : "";
 
   const isAllowedAsset =
-    pathname.startsWith("/api/uploads/") || pathname.startsWith("/api/computer/");
+    pathname.startsWith("/api/uploads/") ||
+    pathname.startsWith("/api/computer/") ||
+    pathname.startsWith("/api/browser/") ||
+    pathname === "/api/files/raw";
   if (!isAllowedAsset) return null;
   const segments = pathname.split("/");
   if (segments.some((s) => s === ".." || s === "." || /%2e%2e|%2f|%5c/i.test(s))) {
@@ -295,6 +340,11 @@ export const duetApi = {
       { method: "POST", body: "{}" },
     ),
   syncState: (host: PairedHost) => hostFetch<SyncStatePayload>(host, "/api/sync/state"),
+  syncStateSave: (host: PairedHost, payload: Omit<SyncStatePayload, "updated_at">) =>
+    hostFetch<SyncStatePayload>(host, "/api/sync/state", {
+      method: "PUT",
+      body: JSON.stringify({ ...payload, updated_at: 0 }),
+    }),
   createRun: (
     host: PairedHost,
     payload: {
@@ -352,7 +402,7 @@ export const duetApi = {
   steerRun: (
     host: PairedHost,
     runId: string,
-    payload: { note: string; provider?: string; model?: string; effort?: string },
+    payload: { note: string; provider?: string; model?: string; effort?: string; mode?: string },
   ) =>
     hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/steer`, {
       method: "POST",
@@ -361,7 +411,7 @@ export const duetApi = {
         provider: payload.provider ?? "",
         model: payload.model ?? "",
         effort: payload.effort ?? "",
-        mode: "default",
+        mode: payload.mode ?? "default",
       }),
     }),
   cancelRun: (host: PairedHost, runId: string) =>
@@ -369,10 +419,111 @@ export const duetApi = {
       method: "POST",
       body: "{}",
     }),
-  settleRun: (host: PairedHost, runId: string) =>
-    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/settle`, {
+  settleInfo: (host: PairedHost, runId: string) =>
+    hostFetch<SettleInfoResponse>(host, `/api/runs/${encodeURIComponent(runId)}/settle-info`),
+  settleRun: (
+    host: PairedHost,
+    runId: string,
+    payload?: { note?: string; cleanup_worktree?: boolean; commit_message?: string },
+  ) =>
+    hostFetch<SettleRunResponse>(host, `/api/runs/${encodeURIComponent(runId)}/settle`, {
       method: "POST",
-      body: JSON.stringify({ note: "", cleanup_worktree: false, commit_message: "" }),
+      body: JSON.stringify({
+        note: payload?.note ?? "",
+        cleanup_worktree: payload?.cleanup_worktree ?? false,
+        commit_message: payload?.commit_message ?? "",
+      }),
+    }),
+  settleAll: (host: PairedHost, workspace = "", note = "") =>
+    hostFetch<SettleAllResponse>(host, "/api/runs/settle-all", {
+      method: "POST",
+      body: JSON.stringify({ workspace, note }),
+    }),
+  deleteRun: (host: PairedHost, runId: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}`, {
+      method: "DELETE",
+    }),
+  updateRunMeta: (host: PairedHost, runId: string, patch: { title?: string; pinned?: boolean }) =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/meta`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: patch.title ?? "",
+        set_title: patch.title !== undefined,
+        pinned: patch.pinned ?? false,
+        set_pinned: patch.pinned !== undefined,
+      }),
+    }),
+  forkRun: (host: PairedHost, runId: string, stepId = "", workspace = "") =>
+    hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(runId)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ step_id: stepId, workspace }),
+    }),
+  exportRun: (host: PairedHost, runId: string) =>
+    hostFetch<RunExportResponse>(host, `/api/runs/${encodeURIComponent(runId)}/export`),
+  resumeRun: (host: PairedHost, runId: string, provider = "", model = "") =>
+    hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify({ provider, model }),
+    }),
+  delegateRun: (
+    host: PairedHost,
+    parentId: string,
+    payload: {
+      role: string;
+      prompt: string;
+      provider?: string;
+      model?: string;
+      use_worktree?: boolean;
+      effort?: string;
+    },
+  ) =>
+    hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(parentId)}/delegate`, {
+      method: "POST",
+      body: JSON.stringify({
+        role: payload.role,
+        prompt: payload.prompt,
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        use_worktree: payload.use_worktree ?? false,
+        effort: payload.effort ?? "",
+      }),
+    }),
+  promoteRun: (host: PairedHost, runId: string, workspace = "", cwd = "") =>
+    hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(runId)}/promote`, {
+      method: "POST",
+      body: JSON.stringify({ workspace, cwd }),
+    }),
+  handoffRun: (host: PairedHost, runId: string, connectionId: string) =>
+    hostFetch<HandoffRunResponse>(host, `/api/runs/${encodeURIComponent(runId)}/handoff`, {
+      method: "POST",
+      body: JSON.stringify({ connection_id: connectionId }),
+    }),
+  rewindBranchRun: (
+    host: PairedHost,
+    runId: string,
+    payload: {
+      step_id?: string;
+      prev_step_id?: string;
+      prompt: string;
+      rewind_code: boolean;
+      op_id?: string;
+      provider?: string;
+      model?: string;
+      workspace?: string;
+    },
+  ) =>
+    hostFetch<RunDetailResponse>(host, `/api/runs/${encodeURIComponent(runId)}/rewind-branch`, {
+      method: "POST",
+      body: JSON.stringify({
+        step_id: payload.step_id ?? "",
+        prev_step_id: payload.prev_step_id ?? "",
+        prompt: payload.prompt,
+        rewind_code: payload.rewind_code,
+        op_id: payload.op_id ?? "",
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        workspace: payload.workspace ?? "",
+      }),
     }),
   unarchiveRun: (host: PairedHost, runId: string) =>
     hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/unarchive`, {
@@ -402,10 +553,10 @@ export const duetApi = {
       `/api/runs/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/retry`,
       { method: "POST", body: "{}" },
     ),
-  rewindRun: (host: PairedHost, runId: string) =>
+  rewindRun: (host: PairedHost, runId: string, opId = "") =>
     hostFetch<{ ok: boolean }>(host, `/api/runs/${encodeURIComponent(runId)}/rewind`, {
       method: "POST",
-      body: JSON.stringify({ op_id: "" }),
+      body: JSON.stringify({ op_id: opId }),
     }),
   compactRun: (host: PairedHost, runId: string, focus = "") =>
     hostFetch<{ ok: boolean; run_id: string; summary: string; compacted_turns?: number }>(
@@ -529,22 +680,46 @@ export const duetApi = {
       action: string;
       x?: number;
       y?: number;
+      delta_y?: number;
       text?: string;
+      key?: string;
       window_id?: number;
-      command?: string;
+      capture_after?: boolean;
       confirmed?: boolean;
     },
   ) =>
-    hostFetch<{ ok: boolean; output: string; error: string }>(host, "/api/computer/action", {
+    hostFetch<ComputerActionResponse>(host, "/api/computer/action", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        action: payload.action,
+        window_id: payload.window_id ?? 0,
+        x: payload.x ?? 0,
+        y: payload.y ?? 0,
+        delta_y: payload.delta_y ?? 0,
+        text: payload.text ?? "",
+        key: payload.key ?? "",
+        capture_after: payload.capture_after ?? false,
+        confirmed: payload.confirmed ?? false,
+      }),
+    }),
+  computerSafety: (host: PairedHost, safetyMode: string, halted: boolean) =>
+    hostFetch<ComputerStatusResponse>(host, "/api/computer/safety", {
+      method: "POST",
+      body: JSON.stringify({ safety_mode: safetyMode, halted }),
     }),
   listTerminals: (host: PairedHost) => hostFetch<TerminalInfo[]>(host, "/api/terminals"),
-  createTerminal: (host: PairedHost, cwd = ".", cols = 80, rows = 24) =>
+  createTerminal: (host: PairedHost, cwd = ".", cols = 80, rows = 24, sshTarget = "") =>
     hostFetch<TerminalInfo>(host, "/api/terminals", {
       method: "POST",
-      body: JSON.stringify({ cwd, cols, rows, ssh_target: "" }),
+      body: JSON.stringify({ cwd, cols, rows, ssh_target: sshTarget }),
     }),
+  terminalTail: (host: PairedHost, opts?: { id?: string; dir?: string }) =>
+    hostFetch<{ id: string; cwd: string; output: string }>(
+      host,
+      `/api/terminals/tail?id=${encodeURIComponent(opts?.id ?? "")}&dir=${encodeURIComponent(opts?.dir ?? "")}`,
+    ),
+  sshHostsList: (host: PairedHost) =>
+    hostFetch<{ hosts: SshHostItem[] }>(host, "/api/ssh-hosts"),
   terminalRead: (host: PairedHost, id: string, after = 0, waitMs = 0) =>
     hostFetch<TerminalReadResponse>(
       host,
@@ -786,6 +961,8 @@ export const duetApi = {
       comment_id?: string;
       reaction?: string;
       resolved?: boolean;
+      path?: string;
+      line?: number;
     },
   ) =>
     hostFetch<{ ok: boolean; output?: string; error?: string }>(
@@ -801,8 +978,8 @@ export const duetApi = {
           comment_id: payload.comment_id || "",
           reaction: payload.reaction || "THUMBS_UP",
           resolved: payload.resolved ?? true,
-          path: "",
-          line: 0,
+          path: payload.path || "",
+          line: payload.line || 0,
         }),
       },
     ),
@@ -816,6 +993,7 @@ export const duetApi = {
       comment?: string;
       method?: string;
       strip_agent_credits?: boolean;
+      delete_branch?: boolean;
     },
   ) =>
     hostFetch<{ ok: boolean; output?: string; error?: string }>(
@@ -830,9 +1008,32 @@ export const duetApi = {
           comment: payload.comment || "",
           method: payload.method || "squash",
           strip_agent_credits: payload.strip_agent_credits ?? false,
+          delete_branch: payload.delete_branch ?? false,
         }),
       },
     ),
+  prViewedGet: (host: PairedHost, number: string, dir = ".") =>
+    hostFetch<PrViewedFilesResponse>(
+      host,
+      `/api/prs/${encodeURIComponent(number)}/viewed?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  prViewedSet: (host: PairedHost, number: string, dir: string, path: string, viewed: boolean) =>
+    hostFetch<PrViewedFilesResponse>(host, `/api/prs/${encodeURIComponent(number)}/viewed`, {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", path, viewed }),
+    }),
+  prLinkThread: (
+    host: PairedHost,
+    run_id: string,
+    pr_number: string,
+    pr_url = "",
+    repo_dir = ".",
+    title = "",
+  ) =>
+    hostFetch<{ ok: boolean }>(host, "/api/prs/link", {
+      method: "POST",
+      body: JSON.stringify({ run_id, pr_number, pr_url, repo_dir, title }),
+    }),
   issueDetail: (host: PairedHost, number: string, dir = ".") =>
     hostFetch<IssueDetailResponse>(
       host,
@@ -925,6 +1126,570 @@ export const duetApi = {
       `/api/guest/messages/${mid}/${approve ? "approve" : "deny"}`,
       { method: "POST", body: "{}" },
     ),
+
+  // ============================================================
+  // FULL DESKTOP PARITY ENDPOINTS
+  // ============================================================
+
+  // Blackboard, Memory, Knowledge, Context & Verify
+  runBoardList: (host: PairedHost, runId: string) =>
+    hostFetch<BoardNoteRecord[]>(host, `/api/runs/${encodeURIComponent(runId)}/board`),
+  runBoardPost: (
+    host: PairedHost,
+    runId: string,
+    payload: { author?: string; topic?: string; content: string; files?: string },
+  ) =>
+    hostFetch<BoardNoteRecord>(host, `/api/runs/${encodeURIComponent(runId)}/board`, {
+      method: "POST",
+      body: JSON.stringify({
+        author: payload.author ?? "user",
+        topic: payload.topic ?? "note",
+        content: payload.content,
+        files: payload.files ?? "",
+      }),
+    }),
+  memoryGet: (host: PairedHost, workspace: string) =>
+    hostFetch<ProjectMemoryRecord>(
+      host,
+      `/api/memory?workspace=${encodeURIComponent(workspace || "home")}`,
+    ),
+  memorySave: (host: PairedHost, payload: { workspace: string; cwd?: string; content: string }) =>
+    hostFetch<ProjectMemoryRecord>(host, "/api/memory", {
+      method: "PUT",
+      body: JSON.stringify({
+        workspace: payload.workspace || "home",
+        cwd: payload.cwd ?? "",
+        content: payload.content,
+      }),
+    }),
+  knowledgeGet: (host: PairedHost, dir = ".", workspace = "home") =>
+    hostFetch<KnowledgeListResponse>(
+      host,
+      `/api/knowledge?dir=${encodeURIComponent(dir || ".")}&workspace=${encodeURIComponent(workspace || "home")}`,
+    ),
+  knowledgeSave: (
+    host: PairedHost,
+    payload: { workspace: string; dir: string; path: string; content: string },
+  ) =>
+    hostFetch<{ ok: boolean; path?: string; error?: string }>(host, "/api/knowledge", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  projectsContext: (host: PairedHost, dir = ".") =>
+    hostFetch<ProjectContextResponse>(
+      host,
+      `/api/projects/context?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  projectsVerify: (host: PairedHost, cwd: string, command = "") =>
+    hostFetch<ProjectVerifyResponse>(
+      host,
+      "/api/projects/verify",
+      {
+        method: "POST",
+        body: JSON.stringify({ cwd: cwd || ".", command }),
+      },
+      120_000,
+    ),
+
+  // Skills & Commands
+  skillsList: (host: PairedHost, dir = ".") =>
+    hostFetch<SkillInfo[]>(host, `/api/skills?dir=${encodeURIComponent(dir || ".")}`),
+  commandsList: (host: PairedHost, dir = ".") =>
+    hostFetch<CommandInfo[]>(host, `/api/commands?dir=${encodeURIComponent(dir || ".")}`),
+
+  // Files Parity: Search, Write, Ops, Inspect
+  filesSearch: (host: PairedHost, dir: string, q: string) =>
+    hostFetch<FileSearchResponse>(
+      host,
+      `/api/files/search?dir=${encodeURIComponent(dir || ".")}&q=${encodeURIComponent(q)}`,
+    ),
+  filesWrite: (host: PairedHost, dir: string, path: string, content: string) =>
+    hostFetch<FileWriteResponse>(host, "/api/files/write", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", path, content }),
+    }),
+  filesOps: (
+    host: PairedHost,
+    dir: string,
+    action: "create_file" | "create_dir" | "rename" | "delete",
+    path: string,
+    new_path = "",
+  ) =>
+    hostFetch<{ ok: boolean; error?: string }>(host, "/api/files/ops", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", action, path, new_path }),
+    }),
+  filesInspect: (
+    host: PairedHost,
+    opts: { dir?: string; path: string; kind?: string; entry?: string; table?: string; offset?: number },
+  ) => {
+    const qs = new URLSearchParams({ dir: opts.dir || ".", path: opts.path });
+    if (opts.kind) qs.set("kind", opts.kind);
+    if (opts.entry) qs.set("entry", opts.entry);
+    if (opts.table) qs.set("table", opts.table);
+    if (opts.offset) qs.set("offset", String(opts.offset));
+    return hostFetch<Record<string, unknown>>(host, `/api/files/inspect?${qs.toString()}`);
+  },
+
+  // Git, Stash, Commits, Ship/PR Create, Jujutsu (jj)
+  gitFileAction: (
+    host: PairedHost,
+    dir: string,
+    path: string,
+    action: "stage" | "unstage" | "discard",
+  ) =>
+    hostFetch<{ ok: boolean; error: string }>(host, "/api/git/file-action", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", path, action }),
+    }),
+  gitHunkAction: (host: PairedHost, dir: string, patch: string, action: "stage" | "discard") =>
+    hostFetch<{ ok: boolean; error: string }>(host, "/api/git/hunk-action", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", patch, action }),
+    }),
+  gitBranches: (host: PairedHost, dir = ".") =>
+    hostFetch<GitBranchesResponse>(
+      host,
+      `/api/git/branches?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  gitStashAction: (
+    host: PairedHost,
+    dir: string,
+    action: "push" | "pop",
+    message = "",
+    ref_name = "",
+  ) =>
+    hostFetch<{ ok: boolean; error: string }>(host, "/api/git/stash", {
+      method: "POST",
+      body: JSON.stringify({ dir: dir || ".", action, message, ref_name }),
+    }),
+  gitCommits: (host: PairedHost, dir = ".") =>
+    hostFetch<{ commits: GitCommitItem[] }>(
+      host,
+      `/api/git/commits?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  gitCommitDiff: (
+    host: PairedHost,
+    opts: { dir?: string; sha?: string; base?: string; ignoreWs?: boolean },
+  ) => {
+    const qs = new URLSearchParams({ dir: opts.dir || "." });
+    if (opts.sha) qs.set("sha", opts.sha);
+    if (opts.base) qs.set("base", opts.base);
+    if (opts.ignoreWs) qs.set("ignore_ws", "1");
+    return hostFetch<{ ok: boolean; diff: string; error?: string }>(
+      host,
+      `/api/git/commit-diff?${qs.toString()}`,
+    );
+  },
+  vcsShipStatus: (host: PairedHost, dir = ".") =>
+    hostFetch<VcsShipStatusResponse>(
+      host,
+      `/api/vcs/ship-status?dir=${encodeURIComponent(dir || ".")}`,
+    ),
+  vcsPrCreate: (
+    host: PairedHost,
+    payload: {
+      cwd: string;
+      title: string;
+      body?: string;
+      draft?: boolean;
+      base?: string;
+      run_id?: string;
+      step_id?: string;
+    },
+  ) =>
+    hostFetch<VcsPrCreateResponse>(host, "/api/vcs/pr-create", {
+      method: "POST",
+      body: JSON.stringify({
+        cwd: payload.cwd || ".",
+        title: payload.title,
+        body: payload.body ?? "",
+        draft: payload.draft ?? false,
+        base: payload.base ?? "",
+        run_id: payload.run_id ?? "",
+        step_id: payload.step_id ?? "",
+      }),
+    }),
+  jjStatus: (host: PairedHost, dir = ".", rev = "@") =>
+    hostFetch<JjStatusResponse>(
+      host,
+      `/api/jj/status?dir=${encodeURIComponent(dir || ".")}&rev=${encodeURIComponent(rev || "@")}`,
+    ),
+  jjAction: (
+    host: PairedHost,
+    payload: { cwd: string; action: string; rev?: string; message?: string },
+  ) =>
+    hostFetch<JjActionResponse>(host, "/api/jj/action", {
+      method: "POST",
+      body: JSON.stringify({
+        cwd: payload.cwd || ".",
+        action: payload.action,
+        rev: payload.rev ?? "@",
+        message: payload.message ?? "",
+      }),
+    }),
+
+  // Browser Preview, HTML Preview PNG, Ports, Code Lab & Mobile Device Hub
+  htmlPreview: (
+    host: PairedHost,
+    payload: { path?: string; html?: string; width?: number; appearance?: "dark" | "light" },
+  ) =>
+    hostFetch<HtmlPreviewResponse>(
+      host,
+      "/api/html/preview",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          path: payload.path ?? "",
+          html: payload.html ?? "",
+          width: payload.width ?? 640,
+          appearance: payload.appearance ?? "dark",
+        }),
+      },
+      30_000,
+    ),
+  browserStatus: (host: PairedHost) =>
+    hostFetch<BrowserCommandResponse>(host, "/api/browser/status"),
+  browserCommand: (
+    host: PairedHost,
+    payload: {
+      action:
+        | "status"
+        | "open"
+        | "snapshot"
+        | "click"
+        | "fill"
+        | "press"
+        | "evaluate"
+        | "screenshot"
+        | "inspect_at"
+        | "errors"
+        | "close";
+      url?: string;
+      target?: string;
+      value?: string;
+      expression?: string;
+    },
+  ) =>
+    hostFetch<BrowserCommandResponse>(
+      host,
+      "/api/browser/command",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          action: payload.action,
+          url: payload.url ?? "",
+          target: payload.target ?? "",
+          value: payload.value ?? "",
+          expression: payload.expression ?? "",
+        }),
+      },
+      30_000,
+    ),
+  portsScan: (host: PairedHost) =>
+    hostFetch<{ ports: DiscoveredPortItem[] }>(host, "/api/ports"),
+  labLanguages: (host: PairedHost) => hostFetch<LabLanguageInfo[]>(host, "/api/lab/languages"),
+  labRun: (
+    host: PairedHost,
+    language: string,
+    source: string,
+    mode: "run" | "check" = "run",
+  ) =>
+    hostFetch<LabRunResponse>(
+      host,
+      "/api/lab/run",
+      {
+        method: "POST",
+        body: JSON.stringify({ language, source, mode }),
+      },
+      45_000,
+    ),
+  devicesList: (host: PairedHost) =>
+    hostFetch<{
+      devices: DeviceInfo[];
+      avds: string[];
+      adb_available: boolean;
+      emulator_available: boolean;
+    }>(host, "/api/devices"),
+  deviceAction: (
+    host: PairedHost,
+    payload: {
+      serial?: string;
+      action: string;
+      x?: number;
+      y?: number;
+      x2?: number;
+      y2?: number;
+      value?: string;
+      package_id?: string;
+    },
+  ) =>
+    hostFetch<{ ok: boolean; image_b64?: string; output?: string; error?: string }>(
+      host,
+      "/api/devices/action",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          serial: payload.serial || "",
+          action: payload.action,
+          x: payload.x || 0,
+          y: payload.y || 0,
+          x2: payload.x2 || 0,
+          y2: payload.y2 || 0,
+          value: payload.value || "",
+          package_id: payload.package_id || "",
+        }),
+      },
+      30_000,
+    ),
+
+  // Thread Groups, Saved Views & Project Meta
+  threadGroupsList: (host: PairedHost) =>
+    hostFetch<{ groups: ThreadGroupRecord[] }>(host, "/api/thread-groups"),
+  threadGroupsUpsert: (
+    host: PairedHost,
+    payload: { id?: string; name: string; icon?: string; color?: string; tint?: boolean },
+  ) =>
+    hostFetch<{ ok: boolean; run_id?: string }>(host, "/api/thread-groups", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id || "",
+        name: payload.name,
+        icon: payload.icon || "📁",
+        color: payload.color || "#6366f1",
+        tint: payload.tint ?? false,
+      }),
+    }),
+  threadGroupsDelete: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/thread-groups/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  savedViewsList: (host: PairedHost, kind = "") =>
+    hostFetch<{ views: SavedViewRecord[] }>(
+      host,
+      `/api/saved-views${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`,
+    ),
+  savedViewsUpsert: (
+    host: PairedHost,
+    payload: { id?: string; kind: string; name: string; filters_json: string },
+  ) =>
+    hostFetch<{ ok: boolean; run_id?: string }>(host, "/api/saved-views", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id || "",
+        kind: payload.kind,
+        name: payload.name,
+        filters_json: payload.filters_json,
+      }),
+    }),
+  savedViewsDelete: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/saved-views/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  projectMetaList: (host: PairedHost) =>
+    hostFetch<{ projects: ProjectMetaRecord[] }>(host, "/api/projects/meta"),
+  projectMetaUpsert: (
+    host: PairedHost,
+    payload: Partial<ProjectMetaRecord> & { workspace: string },
+  ) =>
+    hostFetch<{ ok: boolean }>(host, "/api/projects/meta", {
+      method: "PUT",
+      body: JSON.stringify({
+        workspace: payload.workspace,
+        icon: payload.icon || "",
+        color: payload.color || "",
+        favicon: payload.favicon || "",
+        pinned: payload.pinned ?? false,
+        archived: payload.archived ?? false,
+        custom_title: payload.custom_title || "",
+        scripts_json: payload.scripts_json || "[]",
+        defaults_json: payload.defaults_json || "{}",
+        worktree_root: payload.worktree_root || "",
+      }),
+    }),
+
+  // Schedules CRUD, Workflow Questions, Discovery, Connections, Import, Analytics, Budget, Pricing, Instances, About
+  scheduleCreate: (
+    host: PairedHost,
+    payload: {
+      name: string;
+      workspace: string;
+      workflow?: string;
+      provider?: string;
+      model?: string;
+      prompt: string;
+      cwd?: string;
+      interval_mins: number;
+    },
+  ) =>
+    hostFetch<ScheduleRecord>(host, "/api/schedules", {
+      method: "POST",
+      body: JSON.stringify({
+        name: payload.name,
+        workspace: payload.workspace || "home",
+        workflow: payload.workflow ?? "quick",
+        provider: payload.provider ?? "",
+        model: payload.model ?? "",
+        prompt: payload.prompt,
+        cwd: payload.cwd ?? ".",
+        interval_mins: payload.interval_mins || 60,
+      }),
+    }),
+  scheduleUpdate: (host: PairedHost, id: string, payload: Record<string, unknown>) =>
+    hostFetch<{ ok: boolean }>(host, `/api/schedules/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        name: payload.name || "Recurring Check",
+        workspace: payload.workspace || "home",
+        workflow: payload.workflow || "quick",
+        provider: payload.provider || "",
+        model: payload.model || "",
+        prompt: payload.prompt || "",
+        cwd: payload.cwd || ".",
+        interval_mins: payload.interval_mins || 60,
+        schedule_type: payload.schedule_type || "interval",
+        weekdays: payload.weekdays || "",
+        run_at: payload.run_at || "",
+        gate_script: payload.gate_script || "",
+        thread_mode: payload.thread_mode || "new",
+        target_run_id: payload.target_run_id || "",
+        workspace_mode: payload.workspace_mode || "checkout",
+        webhook_secret: payload.webhook_secret || "",
+        webhook_filter: payload.webhook_filter || "",
+        coalesce_secs: payload.coalesce_secs || 0,
+      }),
+    }),
+  scheduleDelete: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  scheduleDeliveries: (host: PairedHost, id: string) =>
+    hostFetch<{ deliveries: Array<Record<string, unknown>> }>(
+      host,
+      `/api/schedules/${encodeURIComponent(id)}/deliveries`,
+    ),
+  workflowQuestionsList: (host: PairedHost) =>
+    hostFetch<{ questions: WorkflowQuestionRecord[] }>(host, "/api/workflows/questions"),
+  workflowQuestionAnswer: (host: PairedHost, id: string, choice: string, reason = "") =>
+    hostFetch<{ ok: boolean }>(
+      host,
+      `/api/workflows/questions/${encodeURIComponent(id)}/answer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ choice, reason }),
+      },
+    ),
+  discovery: (host: PairedHost, refresh = false) =>
+    hostFetch<DiscoveryResponse>(host, refresh ? "/api/discovery?refresh=1" : "/api/discovery"),
+  discoveryCheckUpdates: (host: PairedHost) =>
+    hostFetch<DiscoveryResponse>(host, "/api/discovery/check-updates", {
+      method: "POST",
+      body: "{}",
+    }),
+  discoveryUpdate: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean; output: string; error: string }>(
+      host,
+      "/api/discovery/update",
+      {
+        method: "POST",
+        body: JSON.stringify({ id }),
+      },
+      120_000,
+    ),
+  connectionsList: (host: PairedHost) =>
+    hostFetch<ConnectionsListResponse>(host, "/api/connections"),
+  mcpDiscovered: (host: PairedHost) =>
+    hostFetch<{ servers: DiscoveredMcpServer[] }>(host, "/api/mcp/discovered"),
+  bridgeTest: (host: PairedHost, message = "") =>
+    hostFetch<{ ok: boolean; detail: string; error: string }>(host, "/api/bridge/test", {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    }),
+  importScan: (host: PairedHost) =>
+    hostFetch<ImportScanResponse>(host, "/api/import/scan", undefined, 30_000),
+  importApply: (
+    host: PairedHost,
+    payload: {
+      threads: Array<{
+        source: string;
+        external_id: string;
+        workspace: string;
+        source_path: string;
+      }>;
+      mcps: Array<{
+        name: string;
+        command: string;
+        args: string;
+        endpoint: string;
+        scope: string;
+      }>;
+    },
+  ) =>
+    hostFetch<ImportApplyResponse>(
+      host,
+      "/api/import/apply",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      45_000,
+    ),
+  syncAllImported: (host: PairedHost) =>
+    hostFetch<{ ok: boolean; synced_count: number; checked_count: number }>(
+      host,
+      "/api/import/sync",
+      { method: "POST", body: "{}" },
+      45_000,
+    ),
+  providerInstancesList: (host: PairedHost) =>
+    hostFetch<{ instances: ProviderInstanceRecord[] }>(host, "/api/provider-instances"),
+  providerInstancesUpsert: (
+    host: PairedHost,
+    payload: Partial<ProviderInstanceRecord> & { driver: string; display_name: string },
+  ) =>
+    hostFetch<{ ok: boolean; run_id?: string }>(host, "/api/provider-instances", {
+      method: "POST",
+      body: JSON.stringify({
+        id: payload.id || "",
+        driver: payload.driver,
+        display_name: payload.display_name,
+        instance_label: payload.instance_label || "",
+        accent_color: payload.accent_color || "",
+        shadow_home: payload.shadow_home || "",
+        cli_args: payload.cli_args || "",
+        env_json: payload.env_json || "{}",
+        model: payload.model || "",
+      }),
+    }),
+  providerInstancesDelete: (host: PairedHost, id: string) =>
+    hostFetch<{ ok: boolean }>(host, `/api/provider-instances/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  usagePricingSave: (
+    host: PairedHost,
+    payload: {
+      model_id: string;
+      map_to?: string;
+      input_per_m: number;
+      output_per_m: number;
+      cache_read_per_m?: number;
+      cache_write_per_m?: number;
+    },
+  ) =>
+    hostFetch<{ ok: boolean }>(host, "/api/usage/pricing", {
+      method: "PUT",
+      body: JSON.stringify({
+        model_id: payload.model_id,
+        map_to: payload.map_to || "",
+        input_per_m: payload.input_per_m,
+        output_per_m: payload.output_per_m,
+        cache_read_per_m: payload.cache_read_per_m ?? -1,
+        cache_write_per_m: payload.cache_write_per_m ?? -1,
+      }),
+    }),
+  analyticsGet: (host: PairedHost) => hostFetch<AnalyticsResponse>(host, "/api/analytics"),
+  budgetStatus: (host: PairedHost) => hostFetch<BudgetStatusResponse>(host, "/api/budget/status"),
+  aboutGet: (host: PairedHost) => hostFetch<AboutInfoResponse>(host, "/api/about"),
 };
 
 export interface TerminalStreamHandle {

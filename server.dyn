@@ -2,8 +2,10 @@
 // static asset server.
 
 use "core/fmt"
+use "core/hash"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "heap/encoding/json"
 use "heap/strings"
 use "std/console"
@@ -1655,6 +1657,111 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
   }
 }
 
+struct ConflictFileBucket {
+  used: bool,
+  file: str,
+  count: usize,
+  last_wt: usize,
+  head_node: isize,
+  tail_node: isize,
+}
+
+struct ConflictHitNode {
+  wt_idx: usize,
+  next: isize,
+}
+
+// O(W * F) overlap detection across active worktrees using an open-addressed hash table.
+fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry in region {
+  overlap_buf := #alloc([]ConflictFileEntry, 64)
+  if active_wts.len < 2 { return overlap_buf[..0] }
+
+  total_files: usize = 0
+  for wt in active_wts {
+    total_files += wt.files.len
+  }
+  if total_files == 0 { return overlap_buf[..0] }
+
+  cap: usize = 64
+  need_cap := total_files * 2
+  for cap < need_cap { cap *= 2 }
+
+  buckets := #alloc([]ConflictFileBucket, cap)
+  nodes := #alloc([]ConflictHitNode, total_files)
+  order := #alloc([]usize, total_files)
+  node_cnt: usize = 0
+  order_cnt: usize = 0
+  mask := cap - 1
+
+  for i in 0..active_wts.len {
+    for f in active_wts[i].files {
+      if f.len == 0 { continue }
+      slot := #cast(usize, hash.fnv1a64(#cast([]const u8, f))) & mask
+      for {
+        b := &buckets[slot]
+        if !b.used {
+          ni := #cast(isize, node_cnt)
+          nodes[node_cnt] = ConflictHitNode{ wt_idx: i, next: -1 }
+          node_cnt += 1
+          b.* = ConflictFileBucket{
+            used: true,
+            file: f,
+            count: 1,
+            last_wt: i,
+            head_node: ni,
+            tail_node: ni,
+          }
+          order[order_cnt] = slot
+          order_cnt += 1
+          break
+        }
+        if b.file == f {
+          if b.last_wt != i {
+            ni := #cast(isize, node_cnt)
+            nodes[node_cnt] = ConflictHitNode{ wt_idx: i, next: -1 }
+            node_cnt += 1
+            nodes[#cast(usize, b.tail_node)].next = ni
+            b.tail_node = ni
+            b.last_wt = i
+            b.count += 1
+          }
+          break
+        }
+        slot = (slot + 1) & mask
+      }
+    }
+  }
+
+  ov_cnt: usize = 0
+  for oi in 0..order_cnt {
+    if ov_cnt >= overlap_buf.len { break }
+    b := &buckets[order[oi]]
+    if b.count < 2 { continue }
+    rids := #alloc([]str, b.count)
+    brs := #alloc([]str, b.count)
+    tits := #alloc([]str, b.count)
+    hi: usize = 0
+    cur := b.head_node
+    for cur >= 0 && hi < b.count {
+      n := nodes[#cast(usize, cur)]
+      active_wts[n.wt_idx].overlapping = true
+      rids[hi] = active_wts[n.wt_idx].run_id
+      brs[hi] = active_wts[n.wt_idx].branch
+      tits[hi] = active_wts[n.wt_idx].title
+      hi += 1
+      cur = n.next
+    }
+    overlap_buf[ov_cnt] = ConflictFileEntry{
+      file: b.file,
+      run_ids: rids[..hi],
+      branches: brs[..hi],
+      titles: tits[..hi],
+    }
+    ov_cnt += 1
+  }
+  return overlap_buf[..ov_cnt]
+}
+
 fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir_buf: [512]u8
@@ -1690,63 +1797,13 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
     }
     active_wts := wt_items[..wt_cnt]
 
-    // Detect any file modified by >= 2 distinct active worktrees
-    overlap_buf := #alloc([]ConflictFileEntry, 64)
-    ov_cnt: usize = 0
-    for i in 0..active_wts.len {
-      for f in active_wts[i].files {
-        if ov_cnt >= overlap_buf.len { break }
-        already := false
-        for k in 0..ov_cnt {
-          if overlap_buf[k].file == f {
-            already = true
-            break
-          }
-        }
-        if already { continue }
-
-        // Count how many worktrees touch `f`
-        hit_cnt: usize = 0
-        for j in 0..active_wts.len {
-          for f2 in active_wts[j].files {
-            if f2 == f {
-              hit_cnt += 1
-              break
-            }
-          }
-        }
-        if hit_cnt < 2 { continue }
-
-        rids := #alloc([]str, hit_cnt)
-        brs := #alloc([]str, hit_cnt)
-        tits := #alloc([]str, hit_cnt)
-        hi: usize = 0
-        for j in 0..active_wts.len {
-          for f2 in active_wts[j].files {
-            if f2 == f {
-              active_wts[j].overlapping = true
-              rids[hi] = active_wts[j].run_id
-              brs[hi] = active_wts[j].branch
-              tits[hi] = active_wts[j].title
-              hi += 1
-              break
-            }
-          }
-        }
-        overlap_buf[ov_cnt] = ConflictFileEntry{
-          file: f,
-          run_ids: rids[..hi],
-          branches: brs[..hi],
-          titles: tits[..hi],
-        }
-        ov_cnt += 1
-      }
-    }
+    // Detect any file modified by >= 2 distinct active worktrees in O(W * F) time.
+    overlaps := compute_vcs_conflicts(active_wts)
 
     try send_json_value<ConflictRadarResponse>(response, 200, ConflictRadarResponse{
       dir: dir,
       worktrees: active_wts,
-      overlaps: overlap_buf[..ov_cnt],
+      overlaps: overlaps,
     })
   }
 }
@@ -4047,10 +4104,26 @@ fn api_schedules_create(response: *http.Response, request: *const http.Request, 
   }
 }
 
+struct ScheduleToggleRequest {
+  enabled: bool
+}
+
 fn api_schedules_toggle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  id := try http.param(request, "id")
-  _ = toggle_schedule_db(app.eng, id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  region {
+    id := try http.param(request, "id")
+    body_str := strings.from_bytes(request.body)
+    if strings.contains(body_str, "\"enabled\"") {
+      req := json.unmarshal_bytes<ScheduleToggleRequest>(request.body) catch {
+        _ = toggle_schedule_db(app.eng, id)
+        try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+        return
+      }
+      _ = set_schedule_enabled_db(app.eng, id, req.enabled)
+    } else {
+      _ = toggle_schedule_db(app.eng, id)
+    }
+    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  }
 }
 
 fn api_schedules_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -5642,6 +5715,80 @@ fn shift_buf_left(buf: []u8, used: *usize, consumed: usize) {
   used.* = rem
 }
 
+// Incrementally scans chunked-encoding boundaries in `buf[..used]` starting at `pos`
+// without re-scanning earlier chunks (O(N) total across streaming socket reads).
+// Returns: 1 = complete, 0 = need more bytes, -1 = malformed.
+fn advance_chunked_scan(buf: []const u8, used: usize, pos: *usize, in_trailers: *bool) i32 {
+  for {
+    if in_trailers.* {
+      if pos.* + 2 > used { return 0 }
+      if buf[pos.*] == '\r' && buf[pos.* + 1] == '\n' {
+        pos.* += 2
+        return 1
+      }
+      i := pos.*
+      found := false
+      for i + 1 < used {
+        if buf[i] == '\r' && buf[i + 1] == '\n' {
+          pos.* = i + 2
+          found = true
+          break
+        }
+        i += 1
+      }
+      if !found { return 0 }
+      continue
+    }
+
+    line_start := pos.*
+    i := line_start
+    found_crlf := false
+    for i + 1 < used {
+      if buf[i] == '\r' && buf[i + 1] == '\n' {
+        found_crlf = true
+        break
+      }
+      i += 1
+    }
+    if !found_crlf { return 0 }
+
+    chunk_size: usize = 0
+    digits: usize = 0
+    k := line_start
+    for k < i {
+      b := buf[k]
+      val: usize = 0
+      if b >= '0' && b <= '9' {
+        val = b - '0'
+      } else if b >= 'a' && b <= 'f' {
+        val = #cast(usize, b - 'a') + 10
+      } else if b >= 'A' && b <= 'F' {
+        val = #cast(usize, b - 'A') + 10
+      } else {
+        break
+      }
+      if chunk_size > (#max(usize) - val) / 16 { return -1 }
+      chunk_size = chunk_size * 16 + val
+      digits += 1
+      k += 1
+    }
+    if digits == 0 { return -1 }
+    if chunk_size == 0 {
+      pos.* = i + 2
+      in_trailers.* = true
+      continue
+    }
+    data_start := i + 2
+    if chunk_size > used || data_start > used - chunk_size || used - data_start - chunk_size < 2 {
+      return 0
+    }
+    if buf[data_start + chunk_size] != '\r' || buf[data_start + chunk_size + 1] != '\n' {
+      return -1
+    }
+    pos.* = data_start + chunk_size + 2
+  }
+}
+
 fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, ctx: *ConnContext) {
   max_req_bytes: usize = 24 * MiB
   used: usize = 0
@@ -5740,61 +5887,95 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
     // allocate an on-demand arena that is released immediately after this single request.
     big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
-    if big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
+    if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
     region {
-      big_buf := #alloc([]u8, big_cap)
+      buf_mem: region
+      big_buf: []u8
+      in buf_mem {
+        big_buf = #alloc([]u8, big_cap)
+      }
       big_used := used
       if big_used > big_cap {
         err_resp := http.Response{ output: output, closing: true }
         send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
         return
       }
-      for i in 0..big_used {
-        big_buf[i] = base_storage[i]
+      if big_used > 0 {
+        _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
       }
       used = 0
 
-      framed_big := http.FrameResult{}
-      big_ready := false
-      for !big_ready {
-        fr := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
-          err_resp := http.Response{ output: output, closing: true }
-          send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
-          return
-        }
-        if fr.status == .Ready {
-          framed_big = fr
-          big_ready = true
-          break
-        }
-        if ended {
-          err_resp := http.Response{ output: output, closing: true }
-          send_api_error(&err_resp, 413, "incomplete request body") catch {}
-          return
-        }
-        if big_used >= big_cap {
-          if big_cap >= max_req_bytes {
+      if !head_res.chunked {
+        // Content-Length is known: read exact remaining bytes in O(N) and frame ONCE.
+        for big_used < needed {
+          if ended {
             err_resp := http.Response{ output: output, closing: true }
-            send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+            send_api_error(&err_resp, 413, "incomplete request body") catch {}
             return
           }
-          next_cap := big_cap * 2
-          if next_cap > max_req_bytes { next_cap = max_req_bytes }
-          next_buf := #alloc([]u8, next_cap)
-          for i in 0..big_used { next_buf[i] = big_buf[i] }
-          big_buf = next_buf
-          big_cap = next_cap
+          n := io.read(input, big_buf[big_used..needed]) catch {
+            return
+          }
+          if n == 0 {
+            ended = true
+          } else {
+            big_used += n
+          }
         }
-        n := io.read(input, big_buf[big_used..]) catch {
-          return
+      } else {
+        // Chunked body: advance incremental chunk boundary cursor in O(N) total before framing ONCE.
+        chunk_pos := head_res.consumed
+        in_trailers := false
+        for {
+          scan_rc := advance_chunked_scan(big_buf, big_used, &chunk_pos, &in_trailers)
+          if scan_rc != 0 { break }
+          if ended {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "incomplete request body") catch {}
+            return
+          }
+          if big_used >= big_cap {
+            if big_cap >= max_req_bytes {
+              err_resp := http.Response{ output: output, closing: true }
+              send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+              return
+            }
+            next_cap := big_cap * 2
+            if next_cap > max_req_bytes { next_cap = max_req_bytes }
+            next_mem: region
+            next_buf: []u8
+            in next_mem {
+              next_buf = #alloc([]u8, next_cap)
+            }
+            _ = slice.copy<u8>(next_buf[..big_used], big_buf[..big_used])
+            old_mem := #take(&buf_mem)
+            buf_mem = #take(&next_mem)
+            big_buf = next_buf
+            big_cap = next_cap
+            #clear(&old_mem)
+          }
+          n := io.read(input, big_buf[big_used..]) catch {
+            return
+          }
+          if n == 0 {
+            ended = true
+          } else {
+            big_used += n
+          }
         }
-        if n == 0 {
-          ended = true
-        } else {
-          big_used += n
-        }
+      }
+
+      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+        return
+      }
+      if framed_big.status != .Ready {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "incomplete request body") catch {}
+        return
       }
 
       req := framed_big.request
@@ -5812,9 +5993,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
       if keep && framed_big.consumed < big_used {
         rem := big_used - framed_big.consumed
         if rem <= base_storage.len {
-          for i in 0..rem {
-            base_storage[i] = big_buf[framed_big.consumed + i]
-          }
+          _ = slice.copy<u8>(base_storage[..rem], big_buf[framed_big.consumed..framed_big.consumed + rem])
           used = rem
         } else {
           keep = false
@@ -5844,7 +6023,7 @@ fn conn_worker_entry(slot: *ConnSlot) {
       peer: peer,
       fd: conn.descriptor,
     }
-    storage := #alloc([]u8, 64 * KiB)
+    storage := #alloc([]u8, 16 * KiB)
     serve_dynamic_http(
       net.connection_reader(&conn),
       net.connection_writer(&conn),

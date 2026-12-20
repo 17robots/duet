@@ -2429,10 +2429,41 @@ fn load_codex_thread_turns(
   out_title: *str,
   out_cwd: *str,
 ) []ImportedTurn!io.IoErr in region out {
+  dummy_path: str = ""
+  dummy_has := false
+  dummy_sz: u64 = 0
+  dummy_sec: i64 = 0
+  dummy_nsec: u64 = 0
+  return try load_codex_thread_turns_with_stat(
+    thread_id,
+    hint_rollout,
+    out_title,
+    out_cwd,
+    &dummy_path,
+    &dummy_has,
+    &dummy_sz,
+    &dummy_sec,
+    &dummy_nsec,
+  )
+}
+
+fn load_codex_thread_turns_with_stat(
+  thread_id: str,
+  hint_rollout: str,
+  out_title: *str,
+  out_cwd: *str,
+  out_rollout: *str,
+  out_has_meta: *bool,
+  out_size: *u64,
+  out_sec: *i64,
+  out_nsec: *u64,
+) []ImportedTurn!io.IoErr in region out {
   db_path := codex_db_path()
   rollout := hint_rollout
   cwd: str = "."
   title: str = ""
+  out_rollout.* = ""
+  out_has_meta.* = false
 
   if db_path.len > 0 {
     db := open_external_sqlite_ro(db_path) catch nil
@@ -2465,6 +2496,18 @@ fn load_codex_thread_turns(
   home := home_dir()
   codex_root := strings.format("{}/.codex", home)
   if rollout.len > 0 && is_path_within(codex_root, rollout) && fs.exists(rollout) {
+    out_rollout.* = #clone(rollout)
+    has_rm := true
+    rmeta := fs.metadata(rollout) catch {
+      has_rm = false
+      break fs.Metadata{}
+    }
+    if has_rm {
+      out_has_meta.* = true
+      out_size.* = rmeta.size
+      out_sec.* = rmeta.modified_seconds
+      out_nsec.* = rmeta.modified_nanoseconds
+    }
     raw: str = read_text_capped(rollout, 8 * MiB) catch ""
     if raw.len > 0 {
       cur_user := strings.make_builder(256)
@@ -3573,6 +3616,7 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
 // 7. LIVE PULL SYNC FOR IMPORTED THREADS
 // ============================================================
 const MaxT3SigCache: usize = 256
+const MaxJsonlStatCache: usize = 256
 
 struct T3SigEntry {
   used: bool,
@@ -3581,9 +3625,22 @@ struct T3SigEntry {
   sig: u64,
 }
 
+struct JsonlStatEntry {
+  used: bool,
+  key_buf: [128]u8,
+  key_len: usize,
+  path_buf: [512]u8,
+  path_len: usize,
+  size: u64,
+  mod_sec: i64,
+  mod_nsec: u64,
+}
+
 g_t3_sig_lock: sync.Mutex
 g_t3_sigs: [MaxT3SigCache]T3SigEntry
 g_t3_sig_cursor: usize = 0
+g_jsonl_stats: [MaxJsonlStatCache]JsonlStatEntry
+g_jsonl_stat_cursor: usize = 0
 g_t3_db_stat_sig: u64 = 0
 g_t3_db_stat_count: usize = 0
 g_oc_db_stat_sig: u64 = 0
@@ -3592,6 +3649,104 @@ g_agy_db_stat_sig: u64 = 0
 
 fn init_import_globals() {
   g_t3_sig_lock = sync.mutex()
+}
+
+fn jsonl_stat_lookup(
+  key: str,
+  out_path: *str,
+  out_size: *u64,
+  out_sec: *i64,
+  out_nsec: *u64,
+) bool in region {
+  out_path.* = ""
+  if key.len == 0 || key.len > 128 { return false }
+  pbuf: [512]u8
+  plen: usize = 0
+  found := false
+  sz: u64 = 0
+  sec: i64 = 0
+  nsec: u64 = 0
+  sync.lock(&g_t3_sig_lock)
+  for i in 0..MaxJsonlStatCache {
+    e := &g_jsonl_stats[i]
+    if e.used && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+      if e.path_len > 0 {
+        plen = copy_fixed(pbuf[..], strings.from_bytes(e.path_buf[..e.path_len]))
+      }
+      sz = e.size
+      sec = e.mod_sec
+      nsec = e.mod_nsec
+      found = true
+      break
+    }
+  }
+  sync.unlock(&g_t3_sig_lock)
+  if !found { return false }
+  if plen > 0 {
+    out_path.* = #clone(strings.from_bytes(pbuf[..plen]))
+  }
+  out_size.* = sz
+  out_sec.* = sec
+  out_nsec.* = nsec
+  return true
+}
+
+fn jsonl_stat_store(key: str, path: str, size: u64, mod_sec: i64, mod_nsec: u64) {
+  if key.len == 0 || key.len > 128 || path.len == 0 || path.len > 512 { return }
+  sync.lock(&g_t3_sig_lock)
+  defer sync.unlock(&g_t3_sig_lock)
+  for i in 0..MaxJsonlStatCache {
+    e := &g_jsonl_stats[i]
+    if e.used && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+      e.path_len = copy_fixed(e.path_buf[..], path)
+      e.size = size
+      e.mod_sec = mod_sec
+      e.mod_nsec = mod_nsec
+      return
+    }
+  }
+  slot := g_jsonl_stat_cursor % MaxJsonlStatCache
+  g_jsonl_stat_cursor += 1
+  e := &g_jsonl_stats[slot]
+  e.key_len = copy_fixed(e.key_buf[..], key)
+  e.path_len = copy_fixed(e.path_buf[..], path)
+  e.size = size
+  e.mod_sec = mod_sec
+  e.mod_nsec = mod_nsec
+  e.used = true
+}
+
+fn jsonl_stat_clear_all() {
+  sync.lock(&g_t3_sig_lock)
+  for *e in g_jsonl_stats[..] {
+    e.used = false
+    e.key_len = 0
+    e.path_len = 0
+  }
+  g_jsonl_stat_cursor = 0
+  sync.unlock(&g_t3_sig_lock)
+}
+
+fn jsonl_file_unchanged(key: str, force: bool, out_hint_path: *str) bool in region {
+  cached_path: str = ""
+  cached_size: u64 = 0
+  cached_sec: i64 = 0
+  cached_nsec: u64 = 0
+  found := jsonl_stat_lookup(key, &cached_path, &cached_size, &cached_sec, &cached_nsec)
+  out_hint_path.* = cached_path
+  if !found || force || cached_path.len == 0 { return false }
+  has_meta := true
+  meta := fs.metadata(cached_path) catch {
+    has_meta = false
+    break fs.Metadata{}
+  }
+  if !has_meta {
+    out_hint_path.* = ""
+    return false
+  }
+  return meta.size == cached_size &&
+    meta.modified_seconds == cached_sec &&
+    meta.modified_nanoseconds == cached_nsec
 }
 
 fn t3_db_files_stat_sig(db_path: str) u64 in region {
@@ -4799,19 +4954,55 @@ fn sync_imported_run_internal(
     source_label = "Claude Code"
     provider = "claude"
     session_id = external_id
+    hint_path: str = ""
+    if jsonl_file_unchanged(ext_ref, force, &hint_path) {
+      return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
+    }
+    resolved_path := find_claude_session_file(external_id, hint_path)
+    pre_has_meta := false
+    pre_size: u64 = 0
+    pre_sec: i64 = 0
+    pre_nsec: u64 = 0
+    if resolved_path.len > 0 {
+      pre_has_meta = true
+      pm := fs.metadata(resolved_path) catch {
+        pre_has_meta = false
+        break fs.Metadata{}
+      }
+      if pre_has_meta {
+        pre_size = pm.size
+        pre_sec = pm.modified_seconds
+        pre_nsec = pm.modified_nanoseconds
+      }
+    }
     load_ok = true
-    turns = load_claude_thread_turns(external_id, "", &title, &cwd, &model) catch {
+    turns = load_claude_thread_turns(external_id, resolved_path, &title, &cwd, &model) catch {
       load_ok = false
       break empty_turns
+    }
+    if load_ok && pre_has_meta {
+      jsonl_stat_store(ext_ref, resolved_path, pre_size, pre_sec, pre_nsec)
     }
   } else if source == "codex" {
     source_label = "Codex"
     provider = "codex"
     session_id = external_id
+    hint_rollout: str = ""
+    if jsonl_file_unchanged(ext_ref, force, &hint_rollout) {
+      return SyncRunResponse{ ok: true, changed: false, run_id: run_id, source: source_label, detail: "Up to date" }
+    }
+    resolved_rollout: str = ""
+    pre_has_meta := false
+    pre_size: u64 = 0
+    pre_sec: i64 = 0
+    pre_nsec: u64 = 0
     load_ok = true
-    turns = load_codex_thread_turns(external_id, "", &title, &cwd) catch {
+    turns = load_codex_thread_turns_with_stat(external_id, hint_rollout, &title, &cwd, &resolved_rollout, &pre_has_meta, &pre_size, &pre_sec, &pre_nsec) catch {
       load_ok = false
       break empty_turns
+    }
+    if load_ok && pre_has_meta && resolved_rollout.len > 0 {
+      jsonl_stat_store(ext_ref, resolved_rollout, pre_size, pre_sec, pre_nsec)
     }
   } else if source == "opencode" {
     source_label = "OpenCode"

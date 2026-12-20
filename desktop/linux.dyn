@@ -1503,7 +1503,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
       _ = fs.remove(pid_path) catch {}
     }
   }
-  state.raise_timeout_id = timeout_add(150, #cast(rawptr, on_raise_poll), &state)
+  state.raise_timeout_id = timeout_add(1000, #cast(rawptr, on_raise_poll), &state)
   defer {
     if state.raise_timeout_id != 0 {
       _ = source_remove(state.raise_timeout_id)
@@ -1524,12 +1524,12 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     _ = main_iteration(1)
     if widget_visible(window) == 0 { break }
     now_ms := monotonic_ms()
-    if last_geo_ms == 0 || now_ms - last_geo_ms >= 250 || now_ms < last_geo_ms {
+    if last_geo_ms == 0 || now_ms - last_geo_ms >= 1000 || now_ms < last_geo_ms {
       last_geo_ms = now_ms
       sample_window_geometry(&state)
     }
     if server.running {
-      if now_ms - last_server_check_ms >= 500 || now_ms < last_server_check_ms {
+      if now_ms - last_server_check_ms >= 2000 || now_ms < last_server_check_ms {
         last_server_check_ms = now_ms
         if server_has_exited(server) {
           server_died = true

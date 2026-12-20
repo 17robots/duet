@@ -1,9 +1,9 @@
 import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { duetApi } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
-import type { PairedHost, UsageDashboardResponse } from "./types";
+import type { AnalyticsResponse, BudgetStatusResponse, PairedHost, UsageDashboardResponse } from "./types";
 
 function fmtUsd(v: number): string {
   if (!Number.isFinite(v)) return "$0.00";
@@ -32,6 +32,12 @@ export function UsagePanel({ host }: { host: PairedHost }) {
   const { theme } = useTheme();
   const [period, setPeriod] = useState<"24h" | "7d" | "30d">("7d");
   const [data, setData] = useState<UsageDashboardResponse | null>(null);
+  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null);
+  const [budget, setBudget] = useState<BudgetStatusResponse | null>(null);
+  const [priceModel, setPriceModel] = useState("");
+  const [priceIn, setPriceIn] = useState("");
+  const [priceOut, setPriceOut] = useState("");
+  const [priceSavedMsg, setPriceSavedMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const reqIdRef = useRef(0);
@@ -42,9 +48,15 @@ export function UsagePanel({ host }: { host: PairedHost }) {
       setLoading(true);
       setErr("");
       try {
-        const res = await duetApi.usageDashboard(host, p);
+        const [res, ana, bud] = await Promise.all([
+          duetApi.usageDashboard(host, p),
+          duetApi.analyticsGet(host).catch(() => null),
+          duetApi.budgetStatus(host).catch(() => null),
+        ]);
         if (reqId !== reqIdRef.current) return;
         setData(res);
+        setAnalytics(ana);
+        setBudget(bud);
       } catch (e) {
         if (reqId !== reqIdRef.current) return;
         setErr(e instanceof Error ? e.message : "Could not load usage");
@@ -57,10 +69,13 @@ export function UsagePanel({ host }: { host: PairedHost }) {
 
   useEffect(() => {
     void load(period);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [period, load]);
 
   return (
-    <ScrollView contentContainerStyle={styles.body}>
+    <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.periodRow}>
         {(["24h", "7d", "30d"] as const).map((p) => {
           const active = period === p;
@@ -215,6 +230,81 @@ export function UsagePanel({ host }: { host: PairedHost }) {
             </View>
           </View>
 
+          {/* Budget Guardrail Status */}
+          {budget && (
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: budget.over_daily ? theme.err : theme.border, padding: 11, gap: 3 }]}>
+              <Text style={[styles.kpiLbl, { color: budget.over_daily ? theme.err : theme.textMuted }]}>
+                TODAY SPEND GUARDRAIL
+              </Text>
+              <Text style={[styles.modelName, { color: theme.text }]}>
+                Today: ${budget.today_usd || "0.00"}
+                {budget.daily_limit_usd ? ` / $${budget.daily_limit_usd} daily` : ""}
+                {budget.thread_limit_usd ? ` · $${budget.thread_limit_usd}/thread` : ""}
+              </Text>
+            </View>
+          )}
+
+          {/* Visual Spend Bar Chart */}
+          {(data.series ?? []).length > 1 && (() => {
+            const pts = (data.series ?? []).slice(-24);
+            const maxVal = Math.max(0.0001, ...pts.map((pt) => pt.cost || 0));
+            return (
+              <>
+                <Text style={[styles.secLabel, { color: theme.textMuted }]}>SPEND TIMELINE</Text>
+                <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12 }]}>
+                  <View style={{ flexDirection: "row", alignItems: "flex-end", height: 74, gap: 3 }}>
+                    {pts.map((pt, idx) => {
+                      const h = Math.max(4, Math.round(((pt.cost || 0) / maxVal) * 66));
+                      return (
+                        <View
+                          key={`${pt.ts}-${idx}`}
+                          style={{
+                            flex: 1,
+                            height: h,
+                            borderRadius: 3,
+                            backgroundColor: pt.cost > 0 ? theme.accent : theme.bgElevated,
+                          }}
+                        />
+                      );
+                    })}
+                  </View>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 6 }}>
+                    <Text style={[styles.subTxt, { color: theme.textDim }]}>
+                      {pts[0]?.ts ? new Date(pts[0].ts).toLocaleDateString() : ""}
+                    </Text>
+                    <Text style={[styles.subTxt, { color: theme.textDim }]}>Peak {fmtUsd(maxVal)}</Text>
+                  </View>
+                </View>
+              </>
+            );
+          })()}
+
+          {/* Breakdown by Provider */}
+          {(data.by_provider ?? []).length > 0 && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>BY PROVIDER</Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                {(data.by_provider ?? []).map((p, idx) => (
+                  <View
+                    key={p.provider}
+                    style={[
+                      styles.modelRow,
+                      idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                    ]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.modelName, { color: theme.text }]}>{p.provider}</Text>
+                      <Text style={[styles.subTxt, { color: theme.textMuted }]}>
+                        {p.runs} runs · {fmtTokens(p.tokens)} tokens
+                      </Text>
+                    </View>
+                    <Text style={[styles.costTxt, { color: theme.text }]}>{fmtUsd(p.cost)}</Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+
           {/* Breakdown by Model */}
           {(data.by_model ?? []).length > 0 && (
             <>
@@ -240,6 +330,101 @@ export function UsagePanel({ host }: { host: PairedHost }) {
                     <Text style={[styles.costTxt, { color: m.priced ? theme.text : theme.textMuted }]}>
                       {m.priced ? fmtUsd(m.cost) : "unpriced"}
                     </Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+
+          {/* Unpriced Models & Custom Pricing */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+            CUSTOM MODEL PRICING ($ / 1M TOKENS)
+          </Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 11, gap: 7 }]}>
+            {(data.unpriced_models ?? []).length > 0 && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                {(data.unpriced_models ?? []).map((um) => (
+                  <Pressable
+                    key={um}
+                    onPress={() => setPriceModel(um)}
+                    style={[styles.periodChip, { borderColor: theme.warn, backgroundColor: theme.warnBg, paddingVertical: 3, paddingHorizontal: 8 }]}
+                  >
+                    <Text style={{ fontSize: 11, color: theme.warn, fontFamily: MONO_FONT }}>{um}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            <TextInput
+              style={{ borderWidth: 1, borderColor: theme.border, backgroundColor: theme.bgInput, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, color: theme.text, fontSize: 12, fontFamily: MONO_FONT }}
+              placeholder="Model ID (e.g. gpt-5.4)"
+              placeholderTextColor={theme.textDim}
+              value={priceModel}
+              onChangeText={setPriceModel}
+              autoCapitalize="none"
+            />
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <TextInput
+                style={{ flex: 1, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.bgInput, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, color: theme.text, fontSize: 12 }}
+                placeholder="Input $/1M"
+                placeholderTextColor={theme.textDim}
+                keyboardType="decimal-pad"
+                value={priceIn}
+                onChangeText={setPriceIn}
+              />
+              <TextInput
+                style={{ flex: 1, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.bgInput, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, color: theme.text, fontSize: 12 }}
+                placeholder="Output $/1M"
+                placeholderTextColor={theme.textDim}
+                keyboardType="decimal-pad"
+                value={priceOut}
+                onChangeText={setPriceOut}
+              />
+              <Pressable
+                onPress={() => {
+                  if (!priceModel.trim()) return;
+                  void duetApi
+                    .usagePricingSave(host, {
+                      model_id: priceModel.trim(),
+                      input_per_m: Number(priceIn) || 0,
+                      output_per_m: Number(priceOut) || 0,
+                    })
+                    .then(() => {
+                      setPriceSavedMsg(`Saved pricing for ${priceModel.trim()}`);
+                      setPriceModel("");
+                      setPriceIn("");
+                      setPriceOut("");
+                      void load(period);
+                    })
+                    .catch((e) => setErr(e instanceof Error ? e.message : "Save pricing failed"));
+                }}
+                style={{ backgroundColor: theme.accent, borderRadius: 8, paddingHorizontal: 12, justifyContent: "center" }}
+              >
+                <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: "700" }}>Save</Text>
+              </Pressable>
+            </View>
+            {priceSavedMsg ? <Text style={{ color: theme.ok, fontSize: 11.5 }}>{priceSavedMsg}</Text> : null}
+          </View>
+
+          {/* Provider Reliability Analytics */}
+          {analytics && (analytics.by_provider ?? []).length > 0 && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>PROVIDER SCORECARD</Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                {analytics.by_provider.map((pm, idx) => (
+                  <View
+                    key={pm.provider}
+                    style={[
+                      styles.modelRow,
+                      idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                    ]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.modelName, { color: theme.text }]}>{pm.provider}</Text>
+                      <Text style={[styles.subTxt, { color: theme.textMuted }]}>
+                        {pm.completed_runs} ok · {pm.failed_runs} failed · avg {Math.round((pm.avg_duration_ms || 0) / 1000)}s
+                      </Text>
+                    </View>
+                    <Text style={[styles.costTxt, { color: theme.accent }]}>{pm.total_runs} runs</Text>
                   </View>
                 ))}
               </View>
@@ -279,9 +464,9 @@ const styles = StyleSheet.create({
   pill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 },
   pillTxt: { fontSize: 10, fontWeight: "800" },
   winRow: { gap: 4 },
-  winTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  winName: { fontSize: 12, fontWeight: "600" },
-  winMeta: { fontSize: 11, fontFamily: MONO_FONT },
+  winTop: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 4 },
+  winName: { fontSize: 12, fontWeight: "600", flexShrink: 1 },
+  winMeta: { fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1 },
   barTrack: {
     height: 8,
     borderRadius: 4,
@@ -299,7 +484,8 @@ const styles = StyleSheet.create({
   winTok: { fontSize: 10.5 },
   kpiGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   kpiCard: {
-    width: "48.6%",
+    flexBasis: "46%",
+    flexGrow: 1,
     borderRadius: 12,
     borderWidth: 1,
     padding: 11,

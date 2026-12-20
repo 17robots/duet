@@ -162,6 +162,30 @@ export function SnoozeModal(props: SnoozeModalProps) {
           e.preventDefault();
           e.stopPropagation();
           props.onClose();
+          return;
+        }
+        // Frictionless 1-key quick snooze: press 1–9 (when not typing in inputs or editing presets)
+        if (
+          !editingPresets() &&
+          !submitting() &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          /^[1-9]$/.test(e.key)
+        ) {
+          const ae = document.activeElement as HTMLElement | null;
+          const tag = ae?.tagName?.toLowerCase() ?? "";
+          if (tag === "input" || tag === "textarea" || tag === "select") return;
+          const list = presets();
+          const chosen = list[Number(e.key) - 1];
+          if (chosen) {
+            e.preventDefault();
+            e.stopPropagation();
+            const now = Date.now();
+            const ms = resolvePresetTargetMs(chosen, now);
+            const mins = Math.max(1, Math.round((ms - now) / 60000));
+            void submitSnooze(ms, mins);
+          }
         }
       };
       window.addEventListener("keydown", onKey, true);
@@ -465,8 +489,9 @@ export function SnoozeModal(props: SnoozeModalProps) {
             >
               <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(140px, 1fr));gap:6px;">
                 <For each={presets()} keyed={(p) => p.id}>
-                  {(p) => {
+                  {(p, idx) => {
                     const targetMs = () => resolvePresetTargetMs(p());
+                    const kbdNum = () => (idx() < 9 ? idx() + 1 : 0);
                     return (
                       <button
                         type="button"
@@ -479,7 +504,12 @@ export function SnoozeModal(props: SnoozeModalProps) {
                           void submitSnooze(ms, mins);
                         }}
                       >
-                        <span style="font-size:12.5px;font-weight:560;">{p().label}</span>
+                        <span style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                          <span style="font-size:12.5px;font-weight:560;">{p().label}</span>
+                          <Show when={kbdNum() > 0}>
+                            <span class="kbd" style="font-size:10px;opacity:0.75;">{kbdNum()}</span>
+                          </Show>
+                        </span>
                         <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
                           {formatWakeTime(targetMs())}
                         </span>

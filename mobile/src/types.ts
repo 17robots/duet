@@ -39,7 +39,9 @@ export interface RunRecord {
   archived?: boolean;
   pinned?: boolean;
   settled_at?: number;
+  settle_note?: string;
   snoozed_until?: number;
+  woke_from_snooze?: boolean;
   thread_group_id?: string;
   vault_archived_at?: number;
   parent_run_id?: string;
@@ -50,6 +52,16 @@ export interface RunRecord {
   external_ref?: string;
   worktree_path?: string;
   worktree_branch?: string;
+  vcs_kind?: string;
+  resume_at?: number;
+  rate_limit_msg?: string;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  reasoning_tokens?: number;
+  context_tokens?: number;
+  cost_micros?: number;
   verify_loop_max?: number;
   verify_loop_cmd?: string;
   created_at: number;
@@ -65,11 +77,18 @@ export interface StepRecord {
   kind: string;
   provider: string;
   model: string;
+  needs?: string[];
   prompt: string;
+  system?: string;
+  command?: string;
   status: string;
   approval_required: boolean;
   approved: boolean;
+  retry_max?: number;
+  attempt?: number;
   output: string;
+  diff_snapshot?: string;
+  op_id?: string;
   error: string;
   started_at: number;
   finished_at: number;
@@ -109,11 +128,33 @@ export interface RunDetailResponse {
   has_earlier_steps?: boolean;
 }
 
+export interface WorkflowStepDef {
+  id: string;
+  title: string;
+  kind: string;
+  provider: string;
+  model: string;
+  needs?: string[];
+  prompt?: string;
+  command?: string;
+  approval?: boolean;
+  retry?: number;
+}
+
 export interface WorkflowFileInfo {
-  name: string;
-  description: string;
-  path: string;
+  name?: string;
+  description?: string;
+  path?: string;
   step_count?: number;
+  file?: string;
+  valid?: boolean;
+  error?: string;
+  workflow?: {
+    name: string;
+    description: string;
+    cwd: string;
+    steps: WorkflowStepDef[];
+  };
 }
 
 export interface RaceEntryResult {
@@ -242,11 +283,14 @@ export interface PrListResponse {
   available: boolean;
   error: string;
   prs: Array<{
-    number: number;
+    number: number | string;
     title: string;
     state: string;
     author: string;
-    branch: string;
+    head_ref?: string;
+    base_ref?: string;
+    branch?: string;
+    is_draft?: boolean;
     url: string;
     updated_at: string;
   }>;
@@ -282,10 +326,11 @@ export interface TerminalReadResponse {
 }
 
 export interface UploadResponse {
-  ok: boolean;
+  ok?: boolean;
   name: string;
   path: string;
   url: string;
+  size?: number;
 }
 
 export interface VoiceTranscribeResponse {
@@ -429,32 +474,56 @@ export interface MergeWorktreeResponse {
 export type PermissionPolicy = "read_only" | "ask" | "accept_edits" | "full_auto";
 
 export interface MobileAppSettings {
-  default_provider: string;
-  default_model: string;
-  auto_settle_done: boolean;
-  sound_enabled: boolean;
-  notify_enabled: boolean;
-  default_worktree: boolean;
-  default_cwd: string;
-  custom_providers_json: string;
+  default_provider?: string;
+  default_model?: string;
+  auto_settle_done?: boolean;
+  sound_enabled?: boolean;
+  notify_enabled?: boolean;
+  default_worktree?: boolean;
+  default_cwd?: string;
+  custom_providers_json?: string;
   permission_policy?: PermissionPolicy;
   dangerous_cmd_guard?: boolean;
   provider_permissions_json?: string;
+  vcs_preferred?: "auto" | "jj" | "git" | string;
+  vcs_base_ref?: string;
+  vcs_auto_cleanup?: boolean;
+  default_effort?: string;
+  default_mode?: string;
+  auto_minimize_sides?: boolean;
+  system_prompt?: string;
+  post_edit_hook?: string;
+  auto_audit_conductor?: boolean;
+  daily_budget_usd?: string;
+  thread_budget_usd?: string;
+  auto_compact_enabled?: boolean;
+  auto_compact_pct?: number;
+  auto_compact_idle?: boolean;
+  hidden_providers?: string;
+  [key: string]: unknown;
 }
 
 export interface ScheduleRecord {
   id: string;
   name: string;
   workspace: string;
+  workflow?: string;
   cwd: string;
   prompt: string;
   provider: string;
   model: string;
   interval_mins: number;
+  schedule_type?: string;
+  weekdays?: string;
+  run_at?: string;
+  gate_script?: string;
+  thread_mode?: string;
+  target_run_id?: string;
+  workspace_mode?: string;
   enabled: boolean;
   last_run_at: number;
   next_run_at: number;
-  last_run_id: string;
+  last_run_id?: string;
   created_at: number;
 }
 
@@ -537,6 +606,7 @@ export interface UsageDashboardResponse {
   }[];
   unpriced_models: string[];
   quotas: UsageProviderQuota[];
+  custom_prices?: { model_id: string; map_to: string; in: number; out: number; cr: number; cw: number }[];
 }
 
 export interface GitSyncStatusResponse {
@@ -610,6 +680,7 @@ export interface PrFullResponse {
     autoMergeRequest?: unknown;
     labels?: Array<{ name?: string; color?: string } | string>;
     reviewRequests?: Array<{ login?: string; name?: string } | string>;
+    files?: Array<{ path?: string; additions?: number; deletions?: number } | string>;
     comments?: Array<{
       id?: string;
       author?: { login?: string } | string;
@@ -623,6 +694,7 @@ export interface PrFullResponse {
   linked_threads?: { run_id: string; title: string }[];
   viewed_files?: string[];
   stale_viewed_files?: string[];
+  guide_json?: string;
   loc_breakdown?: { code_add: number; code_del: number; gen_add: number; gen_del: number };
 }
 
@@ -734,4 +806,539 @@ export interface GuestMessageItem {
   text: string;
   status: string;
   created_at: number;
+}
+
+// ============================================================
+// FULL DESKTOP PARITY TYPES
+// ============================================================
+
+export interface SettleInfoResponse {
+  run_id: string;
+  cwd: string;
+  vcs_kind: string;
+  branch: string;
+  worktree_path: string;
+  has_changes: boolean;
+  changed_count: number;
+  diff_stat: string;
+}
+
+export interface SettleRunResponse {
+  ok: boolean;
+  run_id?: string;
+  committed?: boolean;
+  cleaned?: boolean;
+  error?: string;
+}
+
+export interface SettleAllResponse {
+  ok: boolean;
+  settled_count: number;
+}
+
+export interface RunExportResponse {
+  filename: string;
+  markdown: string;
+}
+
+export interface HandoffRunResponse {
+  ok: boolean;
+  mode: string;
+  remote_run_id: string;
+  remote_url: string;
+  ssh_target: string;
+  ssh_cwd: string;
+  ssh_cmd: string;
+  detail: string;
+  error: string;
+}
+
+export interface BoardNoteRecord {
+  id: number;
+  run_id: string;
+  author: string;
+  topic: string;
+  content: string;
+  files: string;
+  created_at: number;
+}
+
+export interface ProjectMemoryRecord {
+  workspace: string;
+  cwd: string;
+  content: string;
+  updated_at: number;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
+export interface CommandInfo {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
+export interface KnowledgeDocItem {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  content: string;
+}
+
+export interface KnowledgeListResponse {
+  dir: string;
+  workspace: string;
+  memory: ProjectMemoryRecord;
+  docs: KnowledgeDocItem[];
+  skills: SkillInfo[];
+}
+
+export interface ProjectContextResponse {
+  cwd: string;
+  rules_files: string[];
+  verify_cmd: string;
+  verify_label: string;
+}
+
+export interface ProjectVerifyResponse {
+  ok: boolean;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  output: string;
+}
+
+export interface ThreadGroupRecord {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  tint: boolean;
+  created_at: number;
+}
+
+export interface SavedViewRecord {
+  id: string;
+  kind: string;
+  name: string;
+  filters_json: string;
+  updated_at: number;
+}
+
+export interface ProjectMetaRecord {
+  workspace: string;
+  icon: string;
+  color: string;
+  favicon: string;
+  pinned: boolean;
+  archived: boolean;
+  custom_title: string;
+  scripts_json: string;
+  defaults_json: string;
+  worktree_root: string;
+}
+
+export interface FileSearchHit {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface FileSearchResponse {
+  query: string;
+  hits: FileSearchHit[];
+  truncated: boolean;
+}
+
+export interface FileWriteResponse {
+  ok: boolean;
+  path: string;
+  size: number;
+  error: string;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  current: boolean;
+  upstream: string;
+  subject: string;
+}
+
+export interface GitStashItem {
+  ref_name: string;
+  message: string;
+}
+
+export interface GitBranchesResponse {
+  current: string;
+  branches: GitBranchInfo[];
+  stashes: GitStashItem[];
+  error: string;
+}
+
+export interface GitCommitItem {
+  sha: string;
+  short: string;
+  subject: string;
+  author: string;
+  ago: string;
+}
+
+export interface VcsShipCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+}
+
+export interface VcsShipStatusResponse {
+  is_repo: boolean;
+  vcs_kind: string;
+  branch: string;
+  has_changes: boolean;
+  changed_count: number;
+  diff_stat: string;
+  pr_number: string;
+  pr_title: string;
+  pr_url: string;
+  pr_state: string;
+  checks: VcsShipCheck[];
+}
+
+export interface VcsPrCreateResponse {
+  ok: boolean;
+  url: string;
+  output: string;
+  error: string;
+}
+
+export interface JjChangeInfo {
+  change_id: string;
+  commit_id: string;
+  bookmarks: string;
+  description: string;
+  empty: boolean;
+  conflict: boolean;
+  working_copy: boolean;
+  author: string;
+  when: string;
+}
+
+export interface JjWorkspaceInfo {
+  name: string;
+  change_id: string;
+  description: string;
+}
+
+export interface JjStatusResponse {
+  is_jj: boolean;
+  is_git: boolean;
+  root: string;
+  jj_version: string;
+  git_version: string;
+  current_change_id: string;
+  op_id: string;
+  diff_rev: string;
+  diff: string;
+  changes: JjChangeInfo[];
+  workspaces: JjWorkspaceInfo[];
+  error: string;
+}
+
+export interface JjActionResponse {
+  ok: boolean;
+  output: string;
+  error: string;
+}
+
+export interface PrViewedFilesResponse {
+  pr_number: string;
+  files: string[];
+}
+
+export interface HtmlPreviewResponse {
+  ok: boolean;
+  width: number;
+  content_height: number;
+  screenshot_path: string;
+  screenshot_url: string;
+  console_json: string;
+  error?: string;
+}
+
+export interface BrowserCommandResponse {
+  ok: boolean;
+  running: boolean;
+  url: string;
+  title: string;
+  elements: string;
+  text: string;
+  value_json: string;
+  screenshot_path: string;
+  screenshot_url: string;
+  error?: string;
+}
+
+export interface DiscoveredPortItem {
+  port: number;
+  url: string;
+  pid: number;
+  command: string;
+  cwd: string;
+  run_id: string;
+  label: string;
+}
+
+export interface LabLanguageInfo {
+  id: string;
+  label: string;
+  ext: string;
+  tool: string;
+  available: boolean;
+  supports_check: boolean;
+  detail: string;
+}
+
+export interface LabRunResponse {
+  ok: boolean;
+  exit_code: number;
+  timed_out: boolean;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: string;
+  kind: string;
+  state: string;
+  source: string;
+}
+
+export interface SshHostItem {
+  alias: string;
+  hostname: string;
+  user: string;
+  port: number;
+}
+
+export interface ComputerActionResponse {
+  ok: boolean;
+  action: string;
+  detail: string;
+  output: string;
+  screenshot_url: string;
+  screenshot_path: string;
+  error: string;
+}
+
+export interface DiscoveredTool {
+  id: string;
+  name: string;
+  category: string;
+  binary: string;
+  path: string;
+  found: boolean;
+  version: string;
+  latest_version: string;
+  update_available: boolean;
+  auth_status: string;
+  auth_detail: string;
+  update_cmd: string;
+}
+
+export interface DiscoveryResponse {
+  tools: DiscoveredTool[];
+  checked_updates_at: number;
+}
+
+export interface ConnectionRecord {
+  id: string;
+  kind: string;
+  name: string;
+  enabled: boolean;
+  endpoint: string;
+  command: string;
+  args: string;
+  model: string;
+  api_key_env: string;
+  target: string;
+  scope: string;
+  status: string;
+  detail: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface VcsToolsStatus {
+  jj_available: boolean;
+  jj_version: string;
+  git_available: boolean;
+  git_version: string;
+  gh_available: boolean;
+  gh_version: string;
+  ssh_available: boolean;
+  tailscale_available: boolean;
+}
+
+export interface ConnectionsListResponse {
+  connections: ConnectionRecord[];
+  tools: VcsToolsStatus;
+}
+
+export interface DiscoveredMcpServer {
+  source: string;
+  name: string;
+  command: string;
+  args: string;
+  endpoint: string;
+  transport: string;
+}
+
+export interface ProviderInstanceRecord {
+  id: string;
+  driver: string;
+  display_name: string;
+  instance_label: string;
+  accent_color: string;
+  shadow_home: string;
+  cli_args: string;
+  env_json: string;
+  model: string;
+  created_at: number;
+}
+
+export interface WorkflowQuestionRecord {
+  id: string;
+  run_id: string;
+  workflow_name: string;
+  kind: string;
+  title: string;
+  body: string;
+  choices_json: string;
+  status: string;
+  answer_choice: string;
+  answer_reason: string;
+  created_at: number;
+}
+
+export interface ImportSourceSummary {
+  id: string;
+  label: string;
+  detected: boolean;
+  location: string;
+  project_count: number;
+  thread_count: number;
+  mcp_count: number;
+  detail: string;
+}
+
+export interface ImportThreadItem {
+  source: string;
+  external_id: string;
+  external_ref: string;
+  title: string;
+  cwd: string;
+  project_name: string;
+  provider: string;
+  model: string;
+  session_id: string;
+  resumable: boolean;
+  message_count: number;
+  updated_at: number;
+  already_imported: boolean;
+  settled?: boolean;
+  source_path: string;
+}
+
+export interface ImportMcpItem {
+  source: string;
+  name: string;
+  command: string;
+  args: string;
+  endpoint: string;
+  scope: string;
+  already_imported: boolean;
+}
+
+export interface ImportScanResponse {
+  sources: ImportSourceSummary[];
+  projects: Array<{ source: string; name: string; path: string; vcs: string; exists: boolean }>;
+  threads: ImportThreadItem[];
+  mcps: ImportMcpItem[];
+  shared_skills_count: number;
+}
+
+export interface ImportApplyResponse {
+  ok: boolean;
+  imported_runs: Array<{ run_id: string; workspace: string; title: string; source: string; resumable: boolean }>;
+  skipped_threads: number;
+  imported_mcps: number;
+  skipped_mcps: number;
+  errors: string[];
+}
+
+export interface ProviderMetricItem {
+  provider: string;
+  total_runs: number;
+  completed_runs: number;
+  failed_runs: number;
+  avg_duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cost_micros: number;
+}
+
+export interface AnalyticsResponse {
+  total_runs: number;
+  total_cost_micros: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  by_provider: ProviderMetricItem[];
+  by_workspace: Array<{ key: string; runs: number; input_tokens: number; output_tokens: number; cost_micros: number }>;
+}
+
+export interface BudgetStatusResponse {
+  today_micros: number;
+  today_usd: string;
+  daily_limit_usd: string;
+  thread_limit_usd: string;
+  over_daily: boolean;
+}
+
+export interface AboutInfoResponse {
+  version: string;
+  channel: string;
+  db_path: string;
+  cli_in_path: string;
+  local_bin: string;
+  cli_shadowed: boolean;
+  port: number;
+  os: string;
+}
+
+export interface PromptSnippet {
+  id: string;
+  name: string;
+  prompt: string;
+}
+
+export function workflowDisplayName(wf: WorkflowFileInfo): string {
+  return wf.workflow?.name || wf.name || wf.file || "workflow";
+}
+
+export function workflowDisplayDescription(wf: WorkflowFileInfo): string {
+  return wf.workflow?.description || wf.description || "";
+}
+
+export function workflowStepCount(wf: WorkflowFileInfo): number {
+  return wf.workflow?.steps?.length ?? wf.step_count ?? 0;
 }

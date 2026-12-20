@@ -19,14 +19,15 @@ import {
   Keyboard,
   KeyboardAvoidingView,
   LayoutAnimation,
-  Linking,
   Modal,
   PanResponder,
   Platform,
   Pressable,
   RefreshControl,
   ScrollView,
+  Share,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   useWindowDimensions,
@@ -62,19 +63,36 @@ import {
   type MobileThreadInfoSideChatItem,
   type MobileThreadInfoSubagentItem,
 } from "./ThreadInfoModal";
+import {
+  BlackboardMemoryModal,
+  ContextUsageModal,
+  DelegateSubagentModal,
+  EditBranchModal,
+  HandoffRemoteModal,
+  RenameThreadModal,
+  SettleSheetModal,
+  SnoozeOptionsModal,
+  TurnOutlineModal,
+} from "./ThreadExtrasModals";
+import { loadSnippets, saveSnippets } from "./snippets";
 import { MONO_FONT, useTheme } from "./theme";
-import { pressStyle, PulseDot, SheetModal, SkeletonThread, ThinkingBar } from "./ui";
+import { deferModal, pressStyle, PulseDot, SheetModal, SkeletonThread, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
   isT3SyncedRun,
+  workflowDisplayName,
+  type CommandInfo,
   type EventRecord,
+  type FileTreeEntry,
   type IssueSummary,
   type PairedHost,
+  type PromptSnippet,
   type ProviderStatus,
   type RaceEntryResult,
   type RunDetailResponse,
   type RunPromptRecord,
   type RunRecord,
+  type SkillInfo,
   type StepRecord,
   type WorkflowFileInfo,
 } from "./types";
@@ -120,12 +138,18 @@ interface ThreadScreenProps {
     workflow?: string;
     prompt: string;
     provider: string;
+    model?: string;
+    effort?: string;
+    useWorktree?: boolean;
     mode: "default" | "plan" | "auto" | "conductor";
     verifyLoopMax: number;
     parentRunId?: string;
     threadKind?: string;
   }) => Promise<void>;
-  onStartSideChat?: (parentRun: RunRecord) => void;
+  onStartSideChat?: (parentRun: RunRecord, turnContext?: string) => void;
+  onParkRun?: (runId: string) => void;
+  isParked?: boolean;
+  onOpenGroupModal?: (run: RunRecord) => void;
   onClearDraftParent?: () => void;
   onStartRace: (payload: {
     workspace: string;
@@ -141,6 +165,13 @@ interface ThreadScreenProps {
   onOpenOverview: () => void;
   onNewChat: () => void;
   onOpenTools: () => void;
+  onOpenTool?: (tool: "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices") => void;
+  onRunInLab?: (lang: string, code: string) => void;
+  onOpenSettings?: () => void;
+  onOpenRunById?: (runId: string) => void;
+  onOpenCommandPalette?: () => void;
+  draftAppendText?: string;
+  onConsumedDraftAppend?: () => void;
   onOpenDiff?: () => void;
   onOpenUsage?: () => void;
   onSnoozeRun?: (runId: string, durationMins: number) => void | Promise<void>;
@@ -360,6 +391,16 @@ interface TurnRowProps {
   onPreviewImage: (source: AuthImageSource, name: string) => void;
   onOpenHtmlPreview: (title: string, url: string) => void;
   onOpenPr: (pr: PrReference) => void;
+  bookmarked?: boolean;
+  isFindMatch?: boolean;
+  onToggleBookmark?: (stepId: string) => void;
+  onQuoteAssistant?: (text: string) => void;
+  onEditBranch?: (step: StepRecord, userText: string) => void;
+  onSaveSnippet?: (userText: string) => void;
+  onRunInLab?: (lang: string, code: string) => void;
+  onBranchSideFromTurn?: (turnOutput: string) => void;
+  onRewindCheckpoint?: (opId: string) => void;
+  onOpenDiff?: () => void;
 }
 
 const TurnRow = memo(function TurnRow({
@@ -387,8 +428,33 @@ const TurnRow = memo(function TurnRow({
   onPreviewImage,
   onOpenHtmlPreview,
   onOpenPr,
+  bookmarked = false,
+  isFindMatch = false,
+  onToggleBookmark,
+  onQuoteAssistant,
+  onEditBranch,
+  onSaveSnippet,
+  onRunInLab,
+  onBranchSideFromTurn,
+  onRewindCheckpoint,
+  onOpenDiff,
 }: TurnRowProps) {
   const { theme } = useTheme();
+  const [diffOpen, setDiffOpen] = useState(false);
+  const diffStats = useMemo(() => {
+    const raw = (step.diff_snapshot || "").trim();
+    if (!raw) return null;
+    const lines = raw.split("\n");
+    let add = 0;
+    let del = 0;
+    const files = new Set<string>();
+    for (const ln of lines) {
+      if (ln.startsWith("+++ b/")) files.add(ln.slice(6).trim());
+      else if (ln.startsWith("+") && !ln.startsWith("+++")) add += 1;
+      else if (ln.startsWith("-") && !ln.startsWith("---")) del += 1;
+    }
+    return { add, del, fileCount: Math.max(files.size, 1), lines: lines.slice(0, 140) };
+  }, [step.diff_snapshot]);
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
   const rawPrompt = !step.prompt?.trim() ? fallbackPrompt : step.prompt || "";
   const parsedUser = useMemo(() => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)), [isCompact, rawPrompt]);
@@ -445,9 +511,14 @@ const TurnRow = memo(function TurnRow({
   }
 
   return (
-    <View style={styles.turnBlock}>
+    <View
+      style={[
+        styles.turnBlock,
+        isFindMatch && { borderLeftWidth: 2, borderLeftColor: theme.accent, paddingLeft: 8 },
+      ]}
+    >
       {/* Right-aligned User Bubble + Inline Uploaded Images */}
-      {(parsedUser.text || parsedUser.images.length > 0) && (
+      {Boolean(parsedUser.text || parsedUser.images.length > 0) && (
         <View style={styles.userRow}>
           {parsedUser.images.length > 0 && (
             <View style={styles.userImgList}>
@@ -469,20 +540,40 @@ const TurnRow = memo(function TurnRow({
           )}
           {parsedUser.text ? (
             <View style={styles.userBubbleRow}>
-              <Pressable
-                hitSlop={8}
-                style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                onPress={() => onCopy(`u:${step.step_id}`, parsedUser.text)}
-              >
-                <Text
-                  style={[
-                    styles.copyChipTxt,
-                    { color: copiedUser ? theme.ok : theme.textMuted },
-                  ]}
+              <View style={{ alignItems: "flex-end", gap: 4 }}>
+                <Pressable
+                  hitSlop={6}
+                  style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                  onPress={() => onCopy(`u:${step.step_id}`, parsedUser.text)}
                 >
-                  {copiedUser ? "Copied" : "Copy"}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.copyChipTxt,
+                      { color: copiedUser ? theme.ok : theme.textMuted },
+                    ]}
+                  >
+                    {copiedUser ? "Copied" : "Copy"}
+                  </Text>
+                </Pressable>
+                {onEditBranch && (
+                  <Pressable
+                    hitSlop={6}
+                    style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                    onPress={() => onEditBranch(step, parsedUser.text)}
+                  >
+                    <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>Edit</Text>
+                  </Pressable>
+                )}
+                {onSaveSnippet && (
+                  <Pressable
+                    hitSlop={6}
+                    style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                    onPress={() => onSaveSnippet(parsedUser.text)}
+                  >
+                    <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>/snip</Text>
+                  </Pressable>
+                )}
+              </View>
               <View
                 style={[
                   styles.userBubble,
@@ -496,6 +587,7 @@ const TurnRow = memo(function TurnRow({
                     host={host}
                     onOpenFile={onOpenFile}
                     onPreviewImage={onPreviewImage}
+                    onRunInLab={onRunInLab}
                   />
                 ) : (
                   <Text style={[styles.userText, { color: theme.text }]}>
@@ -690,6 +782,7 @@ const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
+                  onRunInLab={onRunInLab}
                 />
               ) : null}
               <ProposedPlanCard
@@ -706,6 +799,7 @@ const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
+                  onRunInLab={onRunInLab}
                 />
               ) : null}
             </>
@@ -715,6 +809,7 @@ const TurnRow = memo(function TurnRow({
               host={host}
               onOpenFile={onOpenFile}
               onPreviewImage={onPreviewImage}
+              onRunInLab={onRunInLab}
             />
           )}
           <View style={styles.msgCopyRow}>
@@ -740,6 +835,41 @@ const TurnRow = memo(function TurnRow({
                 </Text>
               </Pressable>
             )}
+            {onToggleBookmark && (
+              <Pressable
+                hitSlop={8}
+                style={[
+                  styles.copyChipBtn,
+                  {
+                    borderColor: bookmarked ? theme.warn : theme.border,
+                    backgroundColor: bookmarked ? theme.warnBg : "transparent",
+                  },
+                ]}
+                onPress={() => onToggleBookmark(step.step_id)}
+              >
+                <Text style={[styles.copyChipTxt, { color: bookmarked ? theme.warn : theme.textMuted }]}>
+                  {bookmarked ? "★" : "☆"}
+                </Text>
+              </Pressable>
+            )}
+            {onBranchSideFromTurn && (
+              <Pressable
+                hitSlop={8}
+                style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                onPress={() => onBranchSideFromTurn(step.output)}
+              >
+                <Text style={[styles.copyChipTxt, { color: theme.accent }]}>↳ Side</Text>
+              </Pressable>
+            )}
+            {onQuoteAssistant && (
+              <Pressable
+                hitSlop={8}
+                style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                onPress={() => onQuoteAssistant(step.output)}
+              >
+                <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>Quote</Text>
+              </Pressable>
+            )}
             <Pressable
               hitSlop={8}
               style={[styles.copyChipBtn, { borderColor: theme.border }]}
@@ -755,6 +885,98 @@ const TurnRow = memo(function TurnRow({
               </Text>
             </Pressable>
           </View>
+
+          {/* Per-Turn Diff Snapshot & Checkpoint Rewind */}
+          {diffStats && (
+            <View
+              style={{
+                marginTop: 8,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.border,
+                backgroundColor: theme.bgCard,
+                overflow: "hidden",
+              }}
+            >
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setDiffOpen((v) => !v);
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  gap: 8,
+                }}
+              >
+                <Text style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
+                  ± {diffStats.fileCount} {diffStats.fileCount === 1 ? "file" : "files"} ·{" "}
+                  <Text style={{ color: theme.ok }}>+{diffStats.add}</Text>{" "}
+                  <Text style={{ color: theme.err }}>-{diffStats.del}</Text>
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                  {diffOpen ? "Hide diff ▾" : "View diff ›"}
+                </Text>
+              </Pressable>
+              {diffOpen && (
+                <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, padding: 8, gap: 6 }}>
+                  <ScrollView
+                    horizontal
+                    nestedScrollEnabled
+                    showsHorizontalScrollIndicator={false}
+                    onTouchStart={() => lockHorizontalSwipe(true)}
+                    onTouchEnd={() => lockHorizontalSwipe(false)}
+                    onTouchCancel={() => lockHorizontalSwipe(false)}
+                    onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+                    onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                  >
+                    <View>
+                      {diffStats.lines.map((ln, idx) => (
+                        <Text
+                          key={idx}
+                          style={{
+                            fontFamily: MONO_FONT,
+                            fontSize: 10.5,
+                            lineHeight: 15,
+                            color: ln.startsWith("+") && !ln.startsWith("+++")
+                              ? theme.ok
+                              : ln.startsWith("-") && !ln.startsWith("---")
+                                ? theme.err
+                                : ln.startsWith("@@")
+                                  ? theme.accent
+                                  : theme.textMuted,
+                          }}
+                        >
+                          {ln || " "}
+                        </Text>
+                      ))}
+                    </View>
+                  </ScrollView>
+                  <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+                    {step.op_id && onRewindCheckpoint ? (
+                      <Pressable
+                        onPress={() => onRewindCheckpoint(step.op_id!)}
+                        style={[styles.copyChipBtn, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}
+                      >
+                        <Text style={[styles.copyChipTxt, { color: theme.warn }]}>↺ Rewind to here</Text>
+                      </Pressable>
+                    ) : null}
+                    {onOpenDiff ? (
+                      <Pressable
+                        onPress={onOpenDiff}
+                        style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                      >
+                        <Text style={[styles.copyChipTxt, { color: theme.accent }]}>Open Diff →</Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                </View>
+              )}
+            </View>
+          )}
         </View>
       ) : null}
 
@@ -1118,6 +1340,15 @@ const MemoizedTurnList = memo(function MemoizedTurnList({
       }
       onScroll={onScroll}
       onContentSizeChange={onContentSizeChange}
+      onScrollToIndexFailed={(info) => {
+        const offset = Math.max(0, info.averageItemLength * info.index);
+        listRef.current?.scrollToOffset({ offset, animated: true });
+        setTimeout(() => {
+          if (info.index < data.length) {
+            listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.2 });
+          }
+        }, 120);
+      }}
       ListHeaderComponent={listHeader}
       renderItem={renderItem}
       ListFooterComponentStyle={{ flexGrow: 1 }}
@@ -1158,6 +1389,9 @@ export const ThreadScreen = memo(function ThreadScreen({
   drawerBadgeTone = "warn",
   onStartNewThread,
   onStartSideChat,
+  onParkRun,
+  isParked = false,
+  onOpenGroupModal,
   onClearDraftParent,
   onStartRace,
   onVerifyRace,
@@ -1166,6 +1400,13 @@ export const ThreadScreen = memo(function ThreadScreen({
   onOpenOverview,
   onNewChat,
   onOpenTools,
+  onOpenTool,
+  onRunInLab,
+  onOpenSettings,
+  onOpenRunById,
+  onOpenCommandPalette,
+  draftAppendText,
+  onConsumedDraftAppend,
   onOpenDiff,
   onOpenUsage,
   onSnoozeRun,
@@ -1204,6 +1445,10 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [selectedProvider, setSelectedProvider] = useState(
     detail?.steps[0]?.provider || defaultProvider || "",
   );
+  const [selectedModel, setSelectedModel] = useState(detail?.steps[0]?.model || "");
+  const [selectedEffort, setSelectedEffort] = useState<string>(detail?.run.effort || "");
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [followUpMode, setFollowUpMode] = useState<"queue" | "steer">("queue");
   const [selectedMode, setSelectedMode] = useState<"default" | "plan" | "auto" | "conductor">(
     draftWorkspace === "home" ? "conductor" : "default",
   );
@@ -1218,6 +1463,27 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [moveWsExpanded, setMoveWsExpanded] = useState(false);
+  const [settleModalOpen, setSettleModalOpen] = useState(false);
+  const [delegateModalOpen, setDelegateModalOpen] = useState(false);
+  const [boardModalOpen, setBoardModalOpen] = useState(false);
+  const [contextModalOpen, setContextModalOpen] = useState(false);
+  const [renameModalOpen, setRenameModalOpen] = useState(false);
+  const [handoffModalOpen, setHandoffModalOpen] = useState(false);
+  const [outlineModalOpen, setOutlineModalOpen] = useState(false);
+  const [snoozeModalOpen, setSnoozeModalOpen] = useState(false);
+  const [editBranchTarget, setEditBranchTarget] = useState<{
+    step: StepRecord;
+    prevStepId: string;
+    userText: string;
+  } | null>(null);
+  const [bookmarkedSteps, setBookmarkedSteps] = useState<Record<string, boolean>>({});
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const [wsFilesCache, setWsFilesCache] = useState<FileTreeEntry[]>([]);
+  const [wsSkillsCache, setWsSkillsCache] = useState<SkillInfo[]>([]);
+  const [wsCommandsCache, setWsCommandsCache] = useState<CommandInfo[]>([]);
+  const [savedSnippets, setSavedSnippets] = useState<PromptSnippet[]>([]);
   const [lightbox, setLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
   const htmlPreviewAbortRef = useRef<AbortController | null>(null);
   const [htmlPreview, setHtmlPreview] = useState<{
@@ -1225,7 +1491,9 @@ export const ThreadScreen = memo(function ThreadScreen({
     url: string;
     html: string;
     loading: boolean;
-    showSource: boolean;
+    viewMode: "visual" | "reader" | "source";
+    renderImgUrl?: string;
+    renderingImg?: boolean;
   } | null>(null);
   const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, string[]>>({});
   const activeRunId = detail?.run.id ?? "";
@@ -1278,22 +1546,71 @@ export const ThreadScreen = memo(function ThreadScreen({
     async (planContent: string) => {
       const targetRunId = detail?.run.id;
       if (!targetRunId) return;
-      const note = `Implement the proposed plan step-by-step and verify all checks/tests pass.`;
+      const snippet = (planContent || "").trim().slice(0, 240);
+      const note = snippet
+        ? `Implement the proposed plan step-by-step and verify all checks/tests pass.\n\nPlan reference:\n${snippet}${planContent.length > 240 ? "…" : ""}`
+        : `Implement the proposed plan step-by-step and verify all checks/tests pass.`;
       const tempId = onOptimisticSteer?.(targetRunId, note, selectedProvider || defaultProvider) ?? "";
       try {
         await duetApi.steerRun(host, targetRunId, {
           note,
           provider: selectedProvider || defaultProvider || "",
+          model: selectedModel.trim() || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode,
         });
         onRefresh();
       } catch (e) {
         if (tempId) onRollbackOptimisticSteer?.(targetRunId, tempId);
         setActionErr(e instanceof Error ? e.message : "Could not implement plan");
       }
-      void planContent;
     },
-    [detail?.run.id, host, selectedProvider, defaultProvider, onOptimisticSteer, onRollbackOptimisticSteer, onRefresh],
+    [
+      detail?.run.id,
+      host,
+      selectedProvider,
+      defaultProvider,
+      selectedModel,
+      selectedEffort,
+      selectedMode,
+      onOptimisticSteer,
+      onRollbackOptimisticSteer,
+      onRefresh,
+    ],
   );
+
+  useEffect(() => {
+    void loadSnippets().then(setSavedSnippets);
+  }, []);
+
+  useEffect(() => {
+    const dir = detail?.run.worktree_path || detail?.run.cwd || ".";
+    let cancelled = false;
+    void Promise.all([
+      duetApi.filesTree(host, dir).catch(() => []),
+      duetApi.skillsList(host, dir).catch(() => []),
+      duetApi.commandsList(host, dir).catch(() => []),
+    ]).then(([f, sk, cm]) => {
+      if (cancelled) return;
+      setWsFilesCache(Array.isArray(f) ? f.filter((x) => !x.is_dir).slice(0, 400) : []);
+      setWsSkillsCache(Array.isArray(sk) ? sk : []);
+      setWsCommandsCache(Array.isArray(cm) ? cm : []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [host, detail?.run.cwd, detail?.run.worktree_path, draftWorkspace]);
+
+  useEffect(() => {
+    if (!draftAppendText) return;
+    const prev = prevReplyRef.current;
+    const next = prev.trim() ? `${prev.trimEnd()}\n\n${draftAppendText}` : draftAppendText;
+    prevReplyRef.current = next;
+    composerSelRef.current = next.length;
+    setComposerSelPos(next.length);
+    setReply(next);
+    onConsumedDraftAppend?.();
+  }, [draftAppendText, onConsumedDraftAppend]);
 
   // Predictive next-prompt suggestion when idle after a completed turn
   useEffect(() => {
@@ -1360,6 +1677,16 @@ export const ThreadScreen = memo(function ThreadScreen({
   const prevPendingPromptsRef = useRef(0);
   const prevRunningRef = useRef(false);
   const prevRunIdRef = useRef("");
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sendingGuardRef = useRef(false);
+  const savedSnippetsRef = useRef<PromptSnippet[]>(savedSnippets);
+  savedSnippetsRef.current = savedSnippets;
+
+  useEffect(() => {
+    return () => {
+      if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+    };
+  }, []);
 
   const updateReply = useCallback((next: string) => {
     prevReplyRef.current = next;
@@ -1808,6 +2135,11 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   useEffect(() => {
     setLoopMax(detail?.run.verify_loop_max ?? 0);
+    setSelectedModel("");
+    setSelectedEffort("");
+    setFollowUpMode("steer");
+    setFindOpen(false);
+    setFindQuery("");
     if (detail?.steps[0]?.provider) {
       setSelectedProvider(detail.steps[0].provider);
     } else if (!selectedProvider && defaultProvider) {
@@ -1884,6 +2216,9 @@ export const ThreadScreen = memo(function ThreadScreen({
         await duetApi.steerRun(host, run.id, {
           note: full,
           provider: selectedProvider || undefined,
+          model: selectedModel.trim() || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode,
         });
         onRefresh();
         return true;
@@ -1902,6 +2237,9 @@ export const ThreadScreen = memo(function ThreadScreen({
       host,
       selectedProvider,
       defaultProvider,
+      selectedModel,
+      selectedEffort,
+      selectedMode,
       onOptimisticSteer,
       onRollbackOptimisticSteer,
       onRefresh,
@@ -2005,13 +2343,20 @@ export const ThreadScreen = memo(function ThreadScreen({
           url: "",
           html: "Preview blocked: only host /api/html/ and /api/uploads/ artifacts are allowed.",
           loading: false,
-          showSource: false,
+          viewMode: "reader",
         });
         return;
       }
       const ctrl = new AbortController();
       htmlPreviewAbortRef.current = ctrl;
-      setHtmlPreview({ title: titleText, url: validatedUrl, html: "", loading: true, showSource: false });
+      setHtmlPreview({
+        title: titleText,
+        url: validatedUrl,
+        html: "",
+        loading: true,
+        viewMode: "visual",
+        renderingImg: true,
+      });
       try {
         const res = await fetchWithTimeout(
           validatedUrl,
@@ -2031,6 +2376,8 @@ export const ThreadScreen = memo(function ThreadScreen({
                   ...cur,
                   html: `Preview exceeds 512 KB limit (${Math.round(contentLen / 1024)} KB). Open in Browser ↗ to view.`,
                   loading: false,
+                  renderingImg: false,
+                  viewMode: "reader",
                 }
               : null,
           );
@@ -2040,7 +2387,15 @@ export const ThreadScreen = memo(function ThreadScreen({
         if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
         if (!res.ok) {
           setHtmlPreview((cur) =>
-            cur ? { ...cur, html: `Failed to load preview (HTTP ${res.status}).`, loading: false } : null,
+            cur
+              ? {
+                  ...cur,
+                  html: `Failed to load preview (HTTP ${res.status}).`,
+                  loading: false,
+                  renderingImg: false,
+                  viewMode: "reader",
+                }
+              : null,
           );
           return;
         }
@@ -2049,17 +2404,42 @@ export const ThreadScreen = memo(function ThreadScreen({
             ? `${txt.slice(0, MAX_HTML_PREVIEW_BYTES)}\n\n<!-- Truncated at 512 KB -->`
             : txt;
         setHtmlPreview((cur) => (cur ? { ...cur, html: capped, loading: false } : null));
+        try {
+          const previewRes = await duetApi.htmlPreview(host, {
+            html: capped,
+            width: 640,
+            appearance: theme.mode === "light" ? "light" : "dark",
+          });
+          if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
+          setHtmlPreview((cur) =>
+            cur
+              ? {
+                  ...cur,
+                  renderingImg: false,
+                  renderImgUrl: previewRes.ok ? previewRes.screenshot_url : "",
+                  viewMode: previewRes.ok && previewRes.screenshot_url ? "visual" : "reader",
+                }
+              : null,
+          );
+        } catch {
+          if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
+          setHtmlPreview((cur) =>
+            cur ? { ...cur, renderingImg: false, viewMode: "reader" } : null,
+          );
+        }
       } catch (err) {
         if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
         const msg = err instanceof Error ? err.message : "Failed to load preview";
-        setHtmlPreview((cur) => (cur ? { ...cur, html: msg, loading: false } : null));
+        setHtmlPreview((cur) =>
+          cur ? { ...cur, html: msg, loading: false, renderingImg: false, viewMode: "reader" } : null,
+        );
       } finally {
         if (htmlPreviewAbortRef.current === ctrl) {
           htmlPreviewAbortRef.current = null;
         }
       }
     },
-    [host],
+    [host, theme.mode],
   );
 
   const stepsRef = useRef<StepRecord[]>([]);
@@ -2364,11 +2744,349 @@ export const ThreadScreen = memo(function ThreadScreen({
     [onHydrateRun],
   );
 
+  const handleToggleBookmark = useCallback((stepId: string) => {
+    void Haptics.selectionAsync();
+    setBookmarkedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+  }, []);
+
+  const handleQuoteAssistant = useCallback(
+    (text: string) => {
+      const clean = (text || "").trim().split("\n").slice(0, 6).map((l) => `> ${l}`).join("\n");
+      if (!clean) return;
+      void Haptics.selectionAsync();
+      const prev = prevReplyRef.current;
+      updateReply(prev.trim() ? `${prev.trimEnd()}\n\n${clean}\n\n` : `${clean}\n\n`);
+      composerInputRef.current?.focus();
+    },
+    [updateReply],
+  );
+
+  const handleSaveSnippet = useCallback((userText: string) => {
+    const trimmed = (userText || "").trim();
+    if (!trimmed) return;
+    const baseName = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 18) || `snip-${Date.now() % 1000}`;
+    const next: PromptSnippet[] = [
+      { id: `sn-${Date.now()}`, name: baseName, prompt: trimmed },
+      ...savedSnippetsRef.current.filter((x) => x.name !== baseName),
+    ];
+    setSavedSnippets(next);
+    void saveSnippets(next);
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert("Snippet Saved", `Saved as /${baseName}`);
+  }, []);
+
+  const handleExportMarkdown = useCallback(async () => {
+    if (!run) return;
+    try {
+      const res = await duetApi.exportRun(host, run.id);
+      await Share.share({ title: res.filename || "thread.md", message: res.markdown || "" });
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : "Export failed");
+    }
+  }, [host, run]);
+
+  const handleForkThread = useCallback(async () => {
+    if (!run) return;
+    try {
+      const res = await duetApi.forkRun(host, run.id);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      onRefresh();
+      if (res.run?.id) onOpenRunById?.(res.run.id);
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : "Fork failed");
+    }
+  }, [host, run, onRefresh, onOpenRunById]);
+
+  const handleRunVerify = useCallback(async () => {
+    const cwd = run?.worktree_path || run?.cwd || ".";
+    setActionErr("");
+    try {
+      const res = await duetApi.projectsVerify(host, cwd);
+      Alert.alert(
+        res.ok ? `✓ Verify Passed (${Math.round(res.duration_ms / 1000)}s)` : `✗ Verify Failed (exit ${res.exit_code})`,
+        `$ ${res.command}\n\n${(res.output || "").slice(-1200) || "(no output)"}`,
+      );
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : "Verify failed");
+    }
+  }, [host, run]);
+
+  const handleTogglePin = useCallback(async () => {
+    if (!run) return;
+    try {
+      await duetApi.updateRunMeta(host, run.id, { pinned: !run.pinned });
+      void Haptics.selectionAsync();
+      onRefresh();
+    } catch (e) {
+      setActionErr(e instanceof Error ? e.message : "Could not update pin");
+    }
+  }, [host, run, onRefresh]);
+
+  const handleDeleteSingleRun = useCallback(() => {
+    if (!run) return;
+    Alert.alert(
+      "Delete Thread?",
+      "Permanently delete this thread and its history from the host?",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => {
+            void duetApi
+              .deleteRun(host, run.id)
+              .then(() => {
+                onRefresh();
+                onBack();
+              })
+              .catch((e) => setActionErr(e instanceof Error ? e.message : "Delete failed"));
+          },
+        },
+      ],
+    );
+  }, [host, run, onRefresh, onBack]);
+
+  // Built-in slash command execution
+  const tryExecuteSlashCommand = useCallback(
+    async (raw: string): Promise<boolean> => {
+      const trimmed = raw.trim();
+      if (!trimmed.startsWith("/")) return false;
+      const parts = trimmed.split(/\s+/);
+      const cmd = parts[0].toLowerCase();
+      const arg = trimmed.slice(cmd.length).trim();
+
+      if (cmd === "/clear") {
+        updateReply("");
+        return true;
+      }
+      if (cmd === "/new") {
+        onNewChat();
+        return true;
+      }
+      if (cmd === "/overview") {
+        onOpenOverview();
+        return true;
+      }
+      if (cmd === "/settings") {
+        onOpenSettings?.();
+        return true;
+      }
+      if (cmd === "/files") {
+        onOpenTool?.("files");
+        return true;
+      }
+      if (cmd === "/diff" || cmd === "/pr") {
+        onOpenTool?.("diff");
+        return true;
+      }
+      if (cmd === "/terminal" || cmd === "/term") {
+        onOpenTool?.("terminal");
+        return true;
+      }
+      if (cmd === "/preview") {
+        onOpenTool?.("preview");
+        return true;
+      }
+      if (cmd === "/lab") {
+        onOpenTool?.("lab");
+        return true;
+      }
+      if (cmd === "/devices") {
+        onOpenTool?.("devices");
+        return true;
+      }
+      if (cmd === "/screen") {
+        onOpenTool?.("screen");
+        return true;
+      }
+      if (cmd === "/verify") {
+        void handleRunVerify();
+        return true;
+      }
+      if (cmd === "/board" || cmd === "/memory") {
+        setBoardModalOpen(true);
+        return true;
+      }
+      if (cmd === "/settle" && run) {
+        setSettleModalOpen(true);
+        return true;
+      }
+      if (cmd === "/compact" && run) {
+        void duetApi
+          .compactRun(host, run.id, arg)
+          .then(() => onRefresh())
+          .catch((e) => setActionErr(e instanceof Error ? e.message : "Compact failed"));
+        return true;
+      }
+      if (cmd === "/fork" && run) {
+        void handleForkThread();
+        return true;
+      }
+      if (cmd === "/export" && run) {
+        void handleExportMarkdown();
+        return true;
+      }
+      if ((cmd === "/side" || cmd === "/branch") && run && onStartSideChat) {
+        onStartSideChat(run);
+        return true;
+      }
+      if ((cmd === "/delegate" || cmd === "/subagent") && run) {
+        setDelegateModalOpen(true);
+        return true;
+      }
+      if (cmd === "/loop" && run) {
+        const n = Number(parts[1] || "3");
+        const maxIters = Number.isFinite(n) && n >= 0 ? Math.min(10, Math.round(n)) : 3;
+        const loopCmd = parts.slice(2).join(" ");
+        setLoopMax(maxIters);
+        void duetApi
+          .setRunLoop(host, run.id, maxIters, loopCmd)
+          .then(() => onRefresh())
+          .catch((e) => setActionErr(e instanceof Error ? e.message : "Loop update failed"));
+        return true;
+      }
+      if (
+        !run &&
+        ["/settle", "/compact", "/fork", "/export", "/side", "/branch", "/delegate", "/subagent", "/loop"].includes(cmd)
+      ) {
+        setActionErr(`${cmd} requires an active thread — send a message first.`);
+        return true;
+      }
+      return false;
+    },
+    [
+      host,
+      run,
+      updateReply,
+      onNewChat,
+      onOpenOverview,
+      onOpenSettings,
+      onOpenTool,
+      handleRunVerify,
+      handleForkThread,
+      handleExportMarkdown,
+      onStartSideChat,
+      onRefresh,
+    ],
+  );
+
+  // Active @mention or /slash autocomplete items
+  const composerSuggestions = useMemo(() => {
+    const before = reply.slice(0, composerSelPos > 0 || reply.length === 0 ? composerSelPos : reply.length);
+    const slashM = /^\/([a-z0-9_-]*)$/i.exec(before.trimStart());
+    if (slashM && !reply.includes("\n")) {
+      const q = slashM[1].toLowerCase();
+      const builtins = [
+        { key: "cmd:settle", label: "/settle", desc: "Settle thread with optional commit & cleanup", kind: "cmd" as const, insert: "/settle" },
+        { key: "cmd:verify", label: "/verify", desc: "Run project verification check", kind: "cmd" as const, insert: "/verify" },
+        { key: "cmd:loop", label: "/loop 3", desc: "Arm verify-until-green loop", kind: "cmd" as const, insert: "/loop 3" },
+        { key: "cmd:compact", label: "/compact", desc: "Compact conversation context", kind: "cmd" as const, insert: "/compact " },
+        { key: "cmd:fork", label: "/fork", desc: "Fork thread into a new branch", kind: "cmd" as const, insert: "/fork" },
+        { key: "cmd:export", label: "/export", desc: "Export Markdown transcript", kind: "cmd" as const, insert: "/export" },
+        { key: "cmd:side", label: "/side", desc: "Open exploratory side chat", kind: "cmd" as const, insert: "/side" },
+        { key: "cmd:delegate", label: "/delegate", desc: "Spawn subagent worker", kind: "cmd" as const, insert: "/delegate" },
+        { key: "cmd:board", label: "/board", desc: "Open shared blackboard & memory", kind: "cmd" as const, insert: "/board" },
+        { key: "cmd:files", label: "/files", desc: "Open Files explorer & editor", kind: "cmd" as const, insert: "/files" },
+        { key: "cmd:diff", label: "/diff", desc: "Open Git / jj / PRs / Radar", kind: "cmd" as const, insert: "/diff" },
+        { key: "cmd:terminal", label: "/terminal", desc: "Open live PTY terminal", kind: "cmd" as const, insert: "/terminal" },
+        { key: "cmd:preview", label: "/preview", desc: "Open Live Dev Preview browser", kind: "cmd" as const, insert: "/preview" },
+        { key: "cmd:lab", label: "/lab", desc: "Open Polyglot Code Lab", kind: "cmd" as const, insert: "/lab" },
+        { key: "cmd:devices", label: "/devices", desc: "Open Android Device Hub", kind: "cmd" as const, insert: "/devices" },
+        { key: "cmd:overview", label: "/overview", desc: "Zoom out to Workspace Overview", kind: "cmd" as const, insert: "/overview" },
+        { key: "cmd:settings", label: "/settings", desc: "Open Settings & Controls", kind: "cmd" as const, insert: "/settings" },
+      ];
+      const skillItems = wsSkillsCache.map((sk, idx) => ({
+        key: `sk:${sk.source || "repo"}:${sk.name}:${idx}`,
+        label: `/${sk.name}`,
+        desc: sk.description || `Skill (${sk.source})`,
+        kind: "skill" as const,
+        insert: `Use skill /${sk.name}: `,
+      }));
+      const cmdItems = wsCommandsCache.map((cm, idx) => ({
+        key: `uc:${cm.source || "repo"}:${cm.name}:${idx}`,
+        label: `/${cm.name}`,
+        desc: cm.description || `Command (${cm.source})`,
+        kind: "skill" as const,
+        insert: `/${cm.name} `,
+      }));
+      const snipItems = savedSnippets.map((sn) => ({
+        key: `sn:${sn.id}`,
+        label: `/${sn.name}`,
+        desc: sn.prompt.slice(0, 60),
+        kind: "snippet" as const,
+        insert: sn.prompt,
+      }));
+      return [...builtins, ...skillItems, ...cmdItems, ...snipItems]
+        .filter((item) => !q || item.label.toLowerCase().includes(q) || item.desc.toLowerCase().includes(q))
+        .slice(0, 8);
+    }
+
+    const atM = /(?:^|\s)@([^\s@]*)$/.exec(before);
+    if (atM) {
+      const q = atM[1].toLowerCase();
+      const dynamic = [
+        { key: "at:diff", label: "@diff", desc: "Include current Git working diff", kind: "mention" as const, insert: "@diff " },
+        { key: "at:terminal", label: "@terminal", desc: "Include recent live terminal output", kind: "mention" as const, insert: "@terminal " },
+        { key: "at:pr", label: "@pr", desc: "Include open PR summary", kind: "mention" as const, insert: "@pr " },
+      ];
+      const files = wsFilesCache
+        .filter((f) => !q || f.path.toLowerCase().includes(q))
+        .slice(0, 12)
+        .map((f) => ({
+          key: `at:f:${f.path}`,
+          label: `@${f.path}`,
+          desc: f.name,
+          kind: "mention" as const,
+          insert: `@${f.path} `,
+        }));
+      return [...dynamic.filter((d) => !q || d.label.toLowerCase().includes(q)), ...files].slice(0, 8);
+    }
+    return [];
+  }, [reply, composerSelPos, wsFilesCache, wsSkillsCache, wsCommandsCache, savedSnippets]);
+
+  const applyComposerSuggestion = useCallback(
+    (item: { kind: "cmd" | "skill" | "snippet" | "mention"; insert: string }) => {
+      void Haptics.selectionAsync();
+      if (item.kind === "cmd") {
+        // Parameterized commands (trailing space, e.g. "/compact ") populate the composer so the user can add arguments.
+        if (item.insert.endsWith(" ")) {
+          updateReply(item.insert);
+          return;
+        }
+        updateReply("");
+        void tryExecuteSlashCommand(item.insert);
+        return;
+      }
+      if (item.kind === "snippet" || item.kind === "skill") {
+        updateReply(item.insert);
+        return;
+      }
+      const pos = composerSelPos > 0 || reply.length === 0 ? composerSelPos : reply.length;
+      const before = reply.slice(0, pos);
+      const after = reply.slice(pos);
+      const replaced = before.replace(/@[^\s@]*$/, item.insert);
+      updateReply(`${replaced}${after}`);
+    },
+    [composerSelPos, reply, tryExecuteSlashCommand, updateReply],
+  );
+
   const sendReply = async () => {
     const rawDraft = reply;
     const text = rawDraft.trim();
     const draftAttachments = attachments;
-    if ((!text && draftAttachments.length === 0) || sending) return;
+    if ((!text && draftAttachments.length === 0) || sending || sendingGuardRef.current) return;
+
+    if (draftAttachments.length === 0 && text.startsWith("/")) {
+      const handled = await tryExecuteSlashCommand(text);
+      if (handled) {
+        updateReply("");
+        return;
+      }
+    }
 
     let chosenRaceProviders: string[] = [];
     if (!run && raceMode) {
@@ -2383,72 +3101,108 @@ export const ThreadScreen = memo(function ThreadScreen({
       }
     }
 
-    const attLines = draftAttachments
-      .map((a) =>
-        a.path
-          ? `[Attached image "${a.name}" saved at: ${a.path}]`
-          : `[Attached image: ${a.name}](${a.url})`,
-      )
-      .join("\n");
-    const full = attLines ? `${attLines}\n\n${text}`.trim() : text;
+    sendingGuardRef.current = true;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setReply("");
-    prevReplyRef.current = "";
-    composerSelRef.current = 0;
+    updateReply("");
     setAttachments([]);
 
     const restoreDraftIfEmpty = () => {
       if (!prevReplyRef.current) {
-        prevReplyRef.current = rawDraft;
-        composerSelRef.current = rawDraft.length;
-        setComposerSelPos(rawDraft.length);
-        setReply(rawDraft);
+        updateReply(rawDraft);
       }
       if (draftAttachments.length > 0) {
         setAttachments((cur) => (cur.length === 0 ? draftAttachments : cur));
       }
     };
 
-    if (!run) {
-      setSending(true);
-      setActionErr("");
-      try {
-        if (raceMode) {
-          await onStartRace({
-            workspace: draftWorkspace || "home",
-            prompt: full,
-            providers: chosenRaceProviders,
-            useWorktree: raceWorktree && (draftWorkspace || "home") !== "home",
-            autoVerify: raceAutoVerify,
-            mode: selectedMode,
-          });
-          setRaceMode(false);
-        } else {
-          await onStartNewThread({
-            workspace: draftWorkspace || "home",
-            workflow: selectedWorkflow || "quick",
-            prompt: full,
-            provider: selectedProvider || defaultProvider,
-            mode: selectedMode,
-            verifyLoopMax: loopMax,
-          });
-        }
-      } catch (err) {
-        restoreDraftIfEmpty();
-        setActionErr(err instanceof Error ? err.message : "Failed starting chat");
-      } finally {
-        setSending(false);
+    try {
+      // Resolve dynamic @diff / @terminal / @pr context mentions before sending
+      let resolvedText = text;
+      const ctxDir = run?.worktree_path || run?.cwd || ".";
+      if (/(?:^|\s)@diff\b/.test(resolvedText)) {
+        try {
+          const ov = await duetApi.gitOverview(host, ctxDir);
+          if (ov.diff) {
+            resolvedText += `\n\n<git_diff branch="${ov.branch}">\n${ov.diff.slice(0, 6000)}\n</git_diff>`;
+          }
+        } catch {}
       }
-      return;
-    }
-    if (isBusy) {
-      queuePausedRunRef.current = "";
-      setQueuedMsgs((prev) => [...prev, full]);
-      return;
-    }
-    const ok = await dispatchSteer(full);
-    if (!ok) {
-      restoreDraftIfEmpty();
+      if (/(?:^|\s)@terminal\b/.test(resolvedText)) {
+        try {
+          const tail = await duetApi.terminalTail(host, { dir: ctxDir });
+          if (tail.output) {
+            resolvedText += `\n\n<terminal_tail>\n${tail.output.slice(-4000)}\n</terminal_tail>`;
+          }
+        } catch {}
+      }
+      if (/(?:^|\s)@pr\b/.test(resolvedText)) {
+        try {
+          const prRes = await duetApi.prsList(host, ctxDir);
+          const prs = Array.isArray(prRes?.prs) ? prRes.prs.slice(0, 8) : [];
+          if (prs.length > 0) {
+            const lines = prs.map(
+              (p) => `#${p.number} [${p.state}] ${p.title} (${p.head_ref || p.branch || ""})`,
+            );
+            resolvedText += `\n\n<open_prs>\n${lines.join("\n")}\n</open_prs>`;
+          }
+        } catch {}
+      }
+
+      const attLines = draftAttachments
+        .map((a) =>
+          a.path
+            ? `[Attached image "${a.name}" saved at: ${a.path}]`
+            : `[Attached image: ${a.name}](${a.url})`,
+        )
+        .join("\n");
+      const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
+
+      if (!run) {
+        setSending(true);
+        setActionErr("");
+        try {
+          if (raceMode) {
+            await onStartRace({
+              workspace: draftWorkspace || "home",
+              prompt: full,
+              providers: chosenRaceProviders,
+              useWorktree: raceWorktree && (draftWorkspace || "home") !== "home",
+              autoVerify: raceAutoVerify,
+              mode: selectedMode,
+            });
+            setRaceMode(false);
+          } else {
+            await onStartNewThread({
+              workspace: draftWorkspace || "home",
+              workflow: selectedWorkflow || "quick",
+              prompt: full,
+              provider: selectedProvider || defaultProvider,
+              model: selectedModel.trim() || undefined,
+              effort: selectedEffort || undefined,
+              useWorktree: useWorktree && (draftWorkspace || "home") !== "home",
+              mode: selectedMode,
+              verifyLoopMax: loopMax,
+            });
+          }
+        } catch (err) {
+          restoreDraftIfEmpty();
+          setActionErr(err instanceof Error ? err.message : "Failed starting chat");
+        } finally {
+          setSending(false);
+        }
+        return;
+      }
+      if (isBusy && followUpMode === "queue") {
+        queuePausedRunRef.current = "";
+        setQueuedMsgs((prev) => [...prev, full]);
+        return;
+      }
+      const ok = await dispatchSteer(full);
+      if (!ok) {
+        restoreDraftIfEmpty();
+      }
+    } finally {
+      sendingGuardRef.current = false;
     }
   };
 
@@ -2486,20 +3240,36 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
   };
 
-  const handleAttachPhoto = async () => {
+  const uploadPickedImage = async (source: "library" | "camera") => {
     setActionErr("");
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted && perm.accessPrivileges !== "limited") {
-        setActionErr("Photo library permission denied.");
-        return;
+      if (source === "camera") {
+        const perm = await ImagePicker.requestCameraPermissionsAsync();
+        if (!perm.granted) {
+          setActionErr("Camera permission denied.");
+          return;
+        }
+      } else {
+        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+        if (!perm.granted && perm.accessPrivileges !== "limited") {
+          setActionErr("Photo library permission denied.");
+          return;
+        }
       }
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ["images"],
-        base64: true,
-        quality: 0.72,
-        exif: false,
-      });
+      const picked =
+        source === "camera"
+          ? await ImagePicker.launchCameraAsync({
+              mediaTypes: ["images"],
+              base64: true,
+              quality: 0.72,
+              exif: false,
+            })
+          : await ImagePicker.launchImageLibraryAsync({
+              mediaTypes: ["images"],
+              base64: true,
+              quality: 0.72,
+              exif: false,
+            });
       if (picked.canceled || !picked.assets?.length) return;
       const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
       const asset = picked.assets[0];
@@ -2518,7 +3288,7 @@ export const ThreadScreen = memo(function ThreadScreen({
         b64 = await f.base64();
       }
       if (!b64) {
-        setActionErr("Could not read image data from photo library.");
+        setActionErr("Could not read image data.");
         return;
       }
       if (Math.floor(b64.length * 0.75) > MAX_UPLOAD_BYTES) {
@@ -2548,6 +3318,14 @@ export const ThreadScreen = memo(function ThreadScreen({
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleAttachPhoto = () => {
+    Alert.alert("Attach Image", "Choose a source", [
+      { text: "Photo Library", onPress: () => void uploadPickedImage("library") },
+      { text: "Take Photo", onPress: () => void uploadPickedImage("camera") },
+      { text: "Cancel", style: "cancel" },
+    ]);
   };
 
   const handleToggleVoice = async () => {
@@ -2957,10 +3735,48 @@ export const ThreadScreen = memo(function ThreadScreen({
     if (keyboardVisibleRef.current) Keyboard.dismiss();
   }, []);
 
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q) return [] as string[];
+    return (detail?.steps ?? [])
+      .filter(
+        (st) =>
+          (st.prompt || "").toLowerCase().includes(q) ||
+          (st.output || "").toLowerCase().includes(q),
+      )
+      .map((st) => st.step_id);
+  }, [findOpen, findQuery, detail?.steps]);
+
+  const jumpToStepById = useCallback(
+    (stepId: string) => {
+      const allSteps = detail?.steps ?? [];
+      const absIdx = allSteps.findIndex((st) => st.step_id === stepId);
+      if (absIdx < 0) return;
+      const neededVisible = allSteps.length - absIdx;
+      const nextVisible = neededVisible > visibleTurnCount ? neededVisible + 2 : visibleTurnCount;
+      if (nextVisible > visibleTurnCount) {
+        setVisibleTurnCount(nextVisible);
+      }
+      if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = setTimeout(() => {
+        jumpTimerRef.current = null;
+        const hiddenAfter = Math.max(0, allSteps.length - nextVisible);
+        const localIdx = Math.max(0, absIdx - hiddenAfter);
+        try {
+          scrollRef.current?.scrollToIndex({ index: localIdx, animated: true, viewPosition: 0.2 });
+        } catch {
+          scrollRef.current?.scrollToEnd({ animated: true });
+        }
+      }, 80);
+    },
+    [detail?.steps, visibleTurnCount],
+  );
+
   const renderTurnItem = useCallback(
     ({ item: step, index: localIdx }: { item: StepRecord; index: number }) => {
       if (!runIdForRender) return null;
       const absIdx = hiddenTurnCount + localIdx;
+      const prevStepId = absIdx > 0 ? detail?.steps?.[absIdx - 1]?.step_id || "" : "";
       return (
         <Pressable onPress={dismissKeyboardIfOpen}>
           <TurnRow
@@ -2988,6 +3804,40 @@ export const ThreadScreen = memo(function ThreadScreen({
             onPreviewImage={handlePreviewImage}
             onOpenHtmlPreview={openHtmlPreview}
             onOpenPr={openThreadInfoSheet}
+            bookmarked={Boolean(bookmarkedSteps[step.step_id])}
+            isFindMatch={findMatches.includes(step.step_id)}
+            onToggleBookmark={handleToggleBookmark}
+            onQuoteAssistant={handleQuoteAssistant}
+            onEditBranch={(st, txt) => setEditBranchTarget({ step: st, prevStepId, userText: txt })}
+            onSaveSnippet={handleSaveSnippet}
+            onRunInLab={onRunInLab}
+            onBranchSideFromTurn={
+              run && onStartSideChat ? (turnOut) => onStartSideChat(run, turnOut) : undefined
+            }
+            onRewindCheckpoint={
+              run
+                ? (opId) => {
+                    Alert.alert(
+                      "Rewind to Turn Checkpoint?",
+                      `Revert repository changes back to checkpoint ${opId.slice(0, 10)}?`,
+                      [
+                        { text: "Cancel", style: "cancel" },
+                        {
+                          text: "Rewind",
+                          style: "destructive",
+                          onPress: () => {
+                            void duetApi
+                              .rewindRun(host, run.id, opId)
+                              .then(() => onRefresh())
+                              .catch((e) => setActionErr(e instanceof Error ? e.message : "Rewind failed"));
+                          },
+                        },
+                      ],
+                    );
+                  }
+                : undefined
+            }
+            onOpenDiff={onOpenDiff}
           />
         </Pressable>
       );
@@ -2996,6 +3846,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       runIdForRender,
       runPromptForRender,
       hiddenTurnCount,
+      detail?.steps,
       dismissKeyboardIfOpen,
       activityByStep,
       EMPTY_ACTS,
@@ -3022,6 +3873,16 @@ export const ThreadScreen = memo(function ThreadScreen({
       handlePreviewImage,
       openHtmlPreview,
       openThreadInfoSheet,
+      bookmarkedSteps,
+      findMatches,
+      handleToggleBookmark,
+      handleQuoteAssistant,
+      handleSaveSnippet,
+      onRunInLab,
+      run,
+      onStartSideChat,
+      onRefresh,
+      onOpenDiff,
     ],
   );
 
@@ -3300,6 +4161,25 @@ export const ThreadScreen = memo(function ThreadScreen({
                         >
                           <Text style={[styles.subSteerBtnTxt, { color: theme.accentText }]}>
                             {childSteerBusy === cid ? "…" : "Steer"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          style={[styles.subStopBtn, { borderColor: theme.borderStrong }]}
+                          onPress={() =>
+                            void duetApi
+                              .promoteRun(host, cid, run?.workspace || "", run?.cwd || "")
+                              .then((res) => {
+                                void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                                onRefresh();
+                                if (res.run?.id) onOpenRunById?.(res.run.id);
+                              })
+                              .catch((err) =>
+                                setActionErr(err instanceof Error ? err.message : "Failed promoting subagent"),
+                              )
+                          }
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>
+                            Promote
                           </Text>
                         </Pressable>
                         {cRunning && (
@@ -3719,6 +4599,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                   ]}
                   onPress={() => {
                     if (colRun) onSelectColumn(colRun);
+                    else onOpenRunById?.(rid);
                   }}
                 >
                   <Text style={[styles.raceChipTxt, { color: isCur ? theme.text : theme.textSoft }]}>
@@ -3738,6 +4619,241 @@ export const ThreadScreen = memo(function ThreadScreen({
               );
             })}
           </ScrollView>
+        </View>
+      )}
+
+      {/* Side Chat Parent Context Bar OR Parent Thread Inline Side Chats Quick-Switcher */}
+      {run && run.thread_kind === "side" && parentRunForCurrent && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: theme.border,
+            backgroundColor: theme.accentBg,
+            gap: 8,
+          }}
+        >
+          <Pressable
+            style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onSelectColumn(parentRunForCurrent);
+            }}
+          >
+            <Text style={{ fontSize: 12, fontWeight: "700", color: theme.accent }}>← Parent</Text>
+            <Text style={{ fontSize: 12, color: theme.textSoft, flex: 1 }} numberOfLines={1}>
+              {(parentRunForCurrent.title || "").trim() || parseUserTextAndImages(parentRunForCurrent.prompt).text.slice(0, 40) || "Parent Thread"}
+            </Text>
+          </Pressable>
+          {onParkRun && (
+            <Pressable
+              onPress={() => onParkRun(run.id)}
+              style={[styles.copyChipBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+            >
+              <Text style={[styles.copyChipTxt, { color: theme.textSoft }]}>
+                {isParked ? "Restore" : "Park"}
+              </Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+      {run && run.thread_kind !== "side" && sideChatsForRun.length > 0 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={{
+            maxHeight: 38,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: theme.border,
+            backgroundColor: theme.bgCard,
+          }}
+          contentContainerStyle={{ paddingHorizontal: 10, alignItems: "center", gap: 6 }}
+        >
+          <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>↳ Side:</Text>
+          {sideChatsForRun.map((sc) => (
+            <Pressable
+              key={sc.run.id}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onSelectColumn(sc.run);
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgElevated,
+              }}
+            >
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor:
+                    sc.run.status === "running"
+                      ? theme.warn
+                      : sc.run.status === "failed"
+                        ? theme.err
+                        : theme.accent,
+                }}
+              />
+              <Text style={{ fontSize: 11.5, color: theme.text, maxWidth: 150 }} numberOfLines={1}>
+                {sc.title}
+              </Text>
+            </Pressable>
+          ))}
+          {onStartSideChat && (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onStartSideChat(run);
+              }}
+              style={{
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.accentBorder,
+                backgroundColor: theme.accentBg,
+              }}
+            >
+              <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>+ Side</Text>
+            </Pressable>
+          )}
+        </ScrollView>
+      )}
+
+      {/* Multi-Step Workflow Pipeline Strip (for DAG / multi-stage workflows) */}
+      {Boolean(
+        run &&
+          run.workflow_name &&
+          run.workflow_name !== "quick" &&
+          (detail?.steps?.length ?? 0) > 1,
+      ) && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{
+              maxHeight: 36,
+              borderBottomWidth: StyleSheet.hairlineWidth,
+              borderBottomColor: theme.border,
+              backgroundColor: theme.bgCard,
+            }}
+            contentContainerStyle={{ paddingHorizontal: 10, alignItems: "center", gap: 6 }}
+          >
+            {(detail?.steps ?? []).map((st, idx) => {
+              const stColor =
+                st.status === "completed"
+                  ? theme.ok
+                  : st.status === "failed"
+                    ? theme.err
+                    : st.status === "running" || st.status === "waiting_approval"
+                      ? theme.warn
+                      : theme.textMuted;
+              return (
+                <Pressable
+                  key={st.step_id}
+                  onPress={() => jumpToStepById(st.step_id)}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.border,
+                    backgroundColor: theme.bgElevated,
+                  }}
+                >
+                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: stColor }} />
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textSoft }}>
+                    {idx + 1}. {st.title || st.step_id}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
+
+      {/* In-Thread Find Bar */}
+      {findOpen && run && (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            borderBottomWidth: StyleSheet.hairlineWidth,
+            borderBottomColor: theme.border,
+            backgroundColor: theme.bgCard,
+          }}
+        >
+          <TextInput
+            style={{
+              flex: 1,
+              backgroundColor: theme.bgInput,
+              borderWidth: 1,
+              borderColor: theme.borderStrong,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              color: theme.text,
+              fontSize: 13,
+            }}
+            value={findQuery}
+            onChangeText={(t) => {
+              setFindQuery(t);
+              setFindMatchIdx(0);
+            }}
+            placeholder="Find in thread…"
+            placeholderTextColor={theme.textDim}
+            autoFocus
+          />
+          <Text style={{ fontSize: 11, color: theme.textMuted, minWidth: 36, textAlign: "center" }}>
+            {findMatches.length > 0 ? `${(findMatchIdx % findMatches.length) + 1}/${findMatches.length}` : "0"}
+          </Text>
+          <Pressable
+            onPress={() => {
+              if (findMatches.length === 0) return;
+              const next = (findMatchIdx - 1 + findMatches.length) % findMatches.length;
+              setFindMatchIdx(next);
+              jumpToStepById(findMatches[next]);
+            }}
+            style={[styles.toolBtn, { borderColor: theme.border }]}
+          >
+            <Text style={{ color: theme.textSoft, fontSize: 12 }}>↑</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              if (findMatches.length === 0) return;
+              const next = (findMatchIdx + 1) % findMatches.length;
+              setFindMatchIdx(next);
+              jumpToStepById(findMatches[next]);
+            }}
+            style={[styles.toolBtn, { borderColor: theme.border }]}
+          >
+            <Text style={{ color: theme.textSoft, fontSize: 12 }}>↓</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setFindOpen(false);
+              setFindQuery("");
+            }}
+            hitSlop={6}
+          >
+            <Text style={{ color: theme.textMuted, fontSize: 14, paddingHorizontal: 4 }}>✕</Text>
+          </Pressable>
         </View>
       )}
 
@@ -4345,6 +5461,49 @@ export const ThreadScreen = memo(function ThreadScreen({
                   )}
                 </View>
               )}
+              {composerSuggestions.length > 0 && (
+                <ScrollView
+                  keyboardShouldPersistTaps="handled"
+                  style={{
+                    maxHeight: 168,
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: theme.border,
+                    backgroundColor: theme.bgCard,
+                  }}
+                >
+                  {composerSuggestions.map((item) => (
+                    <Pressable
+                      key={item.key}
+                      onPress={() => applyComposerSuggestion(item)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        paddingHorizontal: 12,
+                        paddingVertical: 8,
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: theme.border,
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontFamily: MONO_FONT,
+                          fontSize: 12.5,
+                          fontWeight: "600",
+                          color: theme.accent,
+                        }}
+                        numberOfLines={1}
+                      >
+                        {item.label}
+                      </Text>
+                      <Text style={{ fontSize: 11.5, color: theme.textMuted, flex: 1, textAlign: "right" }} numberOfLines={1}>
+                        {item.desc}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              )}
               <TextInput
                 ref={composerInputRef}
                 style={[styles.input, { color: theme.text }]}
@@ -4443,12 +5602,38 @@ export const ThreadScreen = memo(function ThreadScreen({
                         ? `Race (${Math.max(2, raceProviders.length)})`
                         : !run && selectedWorkflow !== "quick"
                           ? selectedWorkflow
-                          : `${selectedProvider || defaultProvider || "model"}${
+                          : `${selectedModel.trim() || selectedProvider || defaultProvider || "model"}${
+                              selectedEffort ? ` · ${selectedEffort}` : ""
+                            }${!run && useWorktree && draftWorkspace !== "home" ? " · wt" : ""}${
                               !run && selectedMode === "conductor" ? " · conductor" : ""
                             }`}{" "}
                       ▾
                     </Text>
                   </Pressable>
+                  {isBusy && run && (
+                    <Pressable
+                      style={[
+                        styles.provChip,
+                        {
+                          borderColor: followUpMode === "steer" ? theme.warn : theme.border,
+                          backgroundColor: followUpMode === "steer" ? theme.warnBg : "transparent",
+                        },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setFollowUpMode((m) => (m === "queue" ? "steer" : "queue"));
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.provTxt,
+                          { color: followUpMode === "steer" ? theme.warn : theme.textMuted },
+                        ]}
+                      >
+                        {followUpMode === "steer" ? "⚡ Steer" : "⏳ Queue"}
+                      </Text>
+                    </Pressable>
+                  )}
                   <Pressable
                     style={[
                       styles.provChip,
@@ -4544,7 +5729,11 @@ export const ThreadScreen = memo(function ThreadScreen({
         onClose={() => setPickerOpen(false)}
         sheetStyle={{ paddingHorizontal: 16, gap: 12 }}
       >
-        <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingBottom: 6 }}>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ gap: 12, paddingBottom: 6 }}
+        >
             <Text style={[styles.promptTitle, { color: theme.text }]}>
               {!run ? "Workflow, Provider & Race" : "Provider"}
             </Text>
@@ -4577,12 +5766,13 @@ export const ThreadScreen = memo(function ThreadScreen({
                     </Text>
                   </Pressable>
                   {workflows
-                    .filter((w) => w.name !== "quick")
+                    .filter((w) => workflowDisplayName(w) !== "quick")
                     .map((wf) => {
-                      const active = !raceMode && selectedWorkflow === wf.name;
+                      const wfName = workflowDisplayName(wf);
+                      const active = !raceMode && selectedWorkflow === wfName;
                       return (
                         <Pressable
-                          key={wf.name}
+                          key={wfName}
                           style={[
                             styles.blankWsChip,
                             { borderColor: active ? theme.accent : theme.border },
@@ -4591,11 +5781,11 @@ export const ThreadScreen = memo(function ThreadScreen({
                           onPress={() => {
                             void Haptics.selectionAsync();
                             setRaceMode(false);
-                            setSelectedWorkflow(wf.name);
+                            setSelectedWorkflow(wfName);
                           }}
                         >
                           <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}>
-                            {wf.name}
+                            {wfName}
                           </Text>
                         </Pressable>
                       );
@@ -4694,17 +5884,43 @@ export const ThreadScreen = memo(function ThreadScreen({
               </View>
             )}
 
-            {!run && (
+            {!(!run && raceMode) && (
               <>
                 <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
-                  INTERACTION MODE
+                  MODEL OVERRIDE (OPTIONAL)
+                </Text>
+                <TextInput
+                  style={{
+                    backgroundColor: theme.bgInput,
+                    borderWidth: 1,
+                    borderColor: theme.borderStrong,
+                    borderRadius: 9,
+                    paddingHorizontal: 11,
+                    paddingVertical: 8,
+                    color: theme.text,
+                    fontFamily: MONO_FONT,
+                    fontSize: 12.5,
+                  }}
+                  value={selectedModel}
+                  onChangeText={setSelectedModel}
+                  placeholder={
+                    providers.find((p) => p.id === (selectedProvider || defaultProvider))?.model ||
+                    "Provider default model"
+                  }
+                  placeholderTextColor={theme.textDim}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  REASONING EFFORT
                 </Text>
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  {(["conductor", "default", "plan", "auto"] as const).map((m) => {
-                    const active = selectedMode === m;
+                  {["", "low", "medium", "high", "max"].map((ef) => {
+                    const active = selectedEffort === ef;
                     return (
                       <Pressable
-                        key={m}
+                        key={ef || "default"}
                         style={[
                           styles.blankWsChip,
                           { borderColor: active ? theme.accent : theme.border },
@@ -4712,18 +5928,66 @@ export const ThreadScreen = memo(function ThreadScreen({
                         ]}
                         onPress={() => {
                           void Haptics.selectionAsync();
-                          setSelectedMode(m);
+                          setSelectedEffort(ef);
                         }}
                       >
                         <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.textMuted }]}>
-                          {m === "conductor" ? "Conductor" : m}
+                          {ef || "default"}
                         </Text>
                       </Pressable>
                     );
                   })}
                 </View>
+
+                {!run && draftWorkspace !== "home" && (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingVertical: 4,
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 13, fontWeight: "600", color: theme.text }}>
+                        Isolated Git Worktree
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                        Run this thread in its own clean branch & directory
+                      </Text>
+                    </View>
+                    <Switch value={useWorktree} onValueChange={setUseWorktree} />
+                  </View>
+                )}
               </>
             )}
+
+            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+              INTERACTION MODE
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {(["conductor", "default", "plan", "auto"] as const).map((m) => {
+                const active = selectedMode === m;
+                return (
+                  <Pressable
+                    key={m}
+                    style={[
+                      styles.blankWsChip,
+                      { borderColor: active ? theme.accent : theme.border },
+                      active && { backgroundColor: theme.accentBg },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setSelectedMode(m);
+                    }}
+                  >
+                    <Text style={[styles.blankWsTxt, { color: active ? theme.accent : theme.textMuted }]}>
+                      {m === "conductor" ? "Conductor" : m}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
             <Pressable
               style={({ pressed }) => [
                 styles.approveBtn,
@@ -4758,11 +6022,26 @@ export const ThreadScreen = memo(function ThreadScreen({
             <Pressable
               style={[styles.retryBtn, { borderColor: theme.border }]}
               onPress={() =>
-                setHtmlPreview((cur) => (cur ? { ...cur, showSource: !cur.showSource } : null))
+                setHtmlPreview((cur) => {
+                  if (!cur) return null;
+                  const next =
+                    cur.viewMode === "visual"
+                      ? "reader"
+                      : cur.viewMode === "reader"
+                        ? "source"
+                        : cur.renderImgUrl
+                          ? "visual"
+                          : "reader";
+                  return { ...cur, viewMode: next };
+                })
               }
             >
               <Text style={{ fontSize: 12, color: theme.textSoft }}>
-                {htmlPreview?.showSource ? "Reader" : "Source"}
+                {htmlPreview?.viewMode === "visual"
+                  ? "Visual"
+                  : htmlPreview?.viewMode === "source"
+                    ? "Source"
+                    : "Reader"}
               </Text>
             </Pressable>
             <Pressable
@@ -4778,9 +6057,22 @@ export const ThreadScreen = memo(function ThreadScreen({
             </Pressable>
           </View>
           <ScrollView contentContainerStyle={{ padding: 14 }}>
-            {htmlPreview?.loading ? (
-              <ActivityIndicator color={theme.accent} />
-            ) : htmlPreview?.showSource ? (
+            {htmlPreview?.loading || (htmlPreview?.viewMode === "visual" && htmlPreview?.renderingImg) ? (
+              <ActivityIndicator color={theme.accent} style={{ marginVertical: 20 }} />
+            ) : htmlPreview?.viewMode === "visual" && htmlPreview?.renderImgUrl ? (
+              (() => {
+                const imgSrc = authImageSource(host, htmlPreview.renderImgUrl);
+                return imgSrc ? (
+                  <Image
+                    source={imgSrc}
+                    style={{ width: "100%", height: Math.max(360, winHeight * 0.65), borderRadius: 10 }}
+                    resizeMode="contain"
+                  />
+                ) : (
+                  <Text style={{ color: theme.textMuted }}>Could not load rendered image.</Text>
+                );
+              })()
+            ) : htmlPreview?.viewMode === "source" ? (
               <Text selectable style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
                 {htmlPreview?.html || "(empty)"}
               </Text>
@@ -4819,6 +6111,176 @@ export const ThreadScreen = memo(function ThreadScreen({
             >
               <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Refresh Thread</Text>
             </Pressable>
+            {onOpenCommandPalette && (
+              <Pressable
+                style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  deferModal(() => onOpenCommandPalette());
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>Command Palette ⌘K</Text>
+              </Pressable>
+            )}
+            {run && (
+              <>
+                {onStartSideChat && (
+                  <Pressable
+                    style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                    onPress={() => {
+                      setMenuOpen(false);
+                      onStartSideChat(run);
+                    }}
+                  >
+                    <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>
+                      Start Side Chat ↳
+                    </Text>
+                  </Pressable>
+                )}
+                {onParkRun && (
+                  <Pressable
+                    style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                    onPress={() => {
+                      setMenuOpen(false);
+                      onParkRun(run.id);
+                    }}
+                  >
+                    <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                      {isParked ? "Unpark Thread" : "Park Thread (Hide from Strip)"}
+                    </Text>
+                  </Pressable>
+                )}
+                {onOpenGroupModal && (
+                  <Pressable
+                    style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                    onPress={() => {
+                      setMenuOpen(false);
+                      deferModal(() => onOpenGroupModal(run));
+                    }}
+                  >
+                    <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                      Assign Thread Group…
+                    </Text>
+                  </Pressable>
+                )}
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setSnoozeModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                    Snooze / Rate-Limit Auto-Resume…
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    void handleTogglePin();
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                    {run.pinned ? "Unpin Thread" : "Pin Thread 📌"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setRenameModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Rename Thread</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    setFindOpen(true);
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Find in Thread</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setOutlineModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
+                    Turns &amp; Bookmarks ({detail?.steps?.length ?? 0})
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setDelegateModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Delegate Subagent…</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setBoardModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Blackboard &amp; Memory</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setContextModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.accent }]}>
+                    Context, Tokens &amp; Compact…
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    void handleRunVerify();
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Run Project Verify ✓</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    void handleForkThread();
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Fork Thread</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    void handleExportMarkdown();
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Export Markdown (.md)</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.sheetRow, { borderBottomColor: theme.border }]}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    deferModal(() => setHandoffModalOpen(true));
+                  }}
+                >
+                  <Text style={[styles.sheetRowTxt, { color: theme.text }]}>Hand Off to Remote…</Text>
+                </Pressable>
+              </>
+            )}
             {run && onMoveRunToWorkspace && workspaces.length > 1 && (
               <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }}>
                 <Pressable
@@ -5027,23 +6489,36 @@ export const ThreadScreen = memo(function ThreadScreen({
             )}
             {run && (
               <Pressable
-                style={[styles.sheetRow, { opacity: menuBusy ? 0.5 : 1 }]}
+                style={[styles.sheetRow, { borderBottomColor: theme.border, opacity: menuBusy ? 0.5 : 1 }]}
                 disabled={menuBusy}
                 onPress={() => {
-                  if (menuBusy) return;
                   setMenuOpen(false);
-                  setMenuBusy(true);
-                  void duetApi
-                    .settleRun(host, run.id)
-                    .then(() => {
-                      onRefresh();
-                      onBack();
-                    })
-                    .catch((err) => setActionErr(err instanceof Error ? err.message : "Settle failed"))
-                    .finally(() => setMenuBusy(false));
+                  if (run.archived) {
+                    setMenuBusy(true);
+                    void duetApi
+                      .unarchiveRun(host, run.id)
+                      .then(() => onRefresh())
+                      .catch((err) => setActionErr(err instanceof Error ? err.message : "Reopen failed"))
+                      .finally(() => setMenuBusy(false));
+                  } else {
+                    deferModal(() => setSettleModalOpen(true));
+                  }
                 }}
               >
-                <Text style={[styles.sheetRowTxt, { color: theme.ok }]}>Settle Thread</Text>
+                <Text style={[styles.sheetRowTxt, { color: theme.ok }]}>
+                  {run.archived ? "Reopen Thread" : "Settle Thread…"}
+                </Text>
+              </Pressable>
+            )}
+            {run && (
+              <Pressable
+                style={[styles.sheetRow]}
+                onPress={() => {
+                  setMenuOpen(false);
+                  handleDeleteSingleRun();
+                }}
+              >
+                <Text style={[styles.sheetRowTxt, { color: theme.err }]}>Delete Thread</Text>
               </Pressable>
             )}
           </View>
@@ -5100,6 +6575,105 @@ export const ThreadScreen = memo(function ThreadScreen({
           }}
         />
       )}
+      {/* Full Parity Thread Extras Modals */}
+      <SettleSheetModal
+        visible={settleModalOpen}
+        host={host}
+        run={run}
+        onClose={() => setSettleModalOpen(false)}
+        onSettled={() => {
+          onRefresh();
+          onBack();
+        }}
+      />
+      <DelegateSubagentModal
+        visible={delegateModalOpen}
+        host={host}
+        parentRun={run}
+        providers={providers}
+        defaultProvider={selectedProvider || defaultProvider}
+        onClose={() => setDelegateModalOpen(false)}
+        onDelegated={(cid) => {
+          onRefresh();
+          if (cid) onOpenRunById?.(cid);
+        }}
+      />
+      <BlackboardMemoryModal
+        visible={boardModalOpen}
+        host={host}
+        runId={run?.id ?? null}
+        workspace={run?.workspace || draftWorkspace || "home"}
+        dir={run?.worktree_path || run?.cwd || "."}
+        onClose={() => setBoardModalOpen(false)}
+      />
+      <ContextUsageModal
+        visible={contextModalOpen}
+        host={host}
+        run={run}
+        onClose={() => setContextModalOpen(false)}
+        onCompacted={() => onRefresh()}
+      />
+      <EditBranchModal
+        visible={Boolean(editBranchTarget)}
+        host={host}
+        run={run}
+        step={editBranchTarget?.step ?? null}
+        prevStepId={editBranchTarget?.prevStepId ?? ""}
+        initialPrompt={editBranchTarget?.userText ?? ""}
+        onClose={() => setEditBranchTarget(null)}
+        onBranched={(newRunId) => {
+          onRefresh();
+          if (newRunId) onOpenRunById?.(newRunId);
+        }}
+      />
+      <RenameThreadModal
+        visible={renameModalOpen}
+        host={host}
+        run={run}
+        onClose={() => setRenameModalOpen(false)}
+        onRenamed={() => onRefresh()}
+      />
+      <HandoffRemoteModal
+        visible={handoffModalOpen}
+        host={host}
+        run={run}
+        onClose={() => setHandoffModalOpen(false)}
+      />
+      <TurnOutlineModal
+        visible={outlineModalOpen}
+        steps={detail?.steps ?? []}
+        bookmarkedIds={bookmarkedSteps}
+        onToggleBookmark={handleToggleBookmark}
+        onJumpToStep={jumpToStepById}
+        onRewindStep={(st) => {
+          if (!run) return;
+          Alert.alert(
+            "Rewind to Checkpoint?",
+            `Rewind repository changes to checkpoint ${st.op_id?.slice(0, 10) || ""}?`,
+            [
+              { text: "Cancel", style: "cancel" },
+              {
+                text: "Rewind",
+                style: "destructive",
+                onPress: () => {
+                  void duetApi
+                    .rewindRun(host, run.id, st.op_id || "")
+                    .then(() => onRefresh())
+                    .catch((e) => setActionErr(e instanceof Error ? e.message : "Rewind failed"));
+                },
+              },
+            ],
+          );
+        }}
+        onClose={() => setOutlineModalOpen(false)}
+      />
+      <SnoozeOptionsModal
+        visible={snoozeModalOpen}
+        host={host}
+        run={run}
+        onClose={() => setSnoozeModalOpen(false)}
+        onSnoozed={() => onRefresh()}
+      />
     </KeyboardAvoidingView>
     </View>
   );
@@ -5201,15 +6775,15 @@ const styles = StyleSheet.create({
   turnBlock: { gap: 8 },
   userRow: { alignItems: "flex-end", gap: 5 },
   userBubble: {
-    maxWidth: "86%",
+    maxWidth: "78%",
     borderRadius: 13,
     borderWidth: 0,
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
   userBubbleWide: {
-    minWidth: "70%",
-    maxWidth: "94%",
+    minWidth: "65%",
+    maxWidth: "82%",
   },
   userText: { fontSize: 14, lineHeight: 20 },
   userImgList: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
@@ -5240,7 +6814,9 @@ const styles = StyleSheet.create({
   },
   msgCopyRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
+    gap: 6,
     marginTop: 4,
   },
   copyChipBtn: {

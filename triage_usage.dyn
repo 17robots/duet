@@ -477,6 +477,14 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       try send_api_error(response, 400, "refusing to overwrite symbolic link")
       return
     }
+    last_slash: usize = 0
+    for i in 0..full.len {
+      if full[i] == '/' { last_slash = i }
+    }
+    if last_slash > 0 {
+      parent_dir := full[0..last_slash]
+      fs.make_directory_all(parent_dir) catch {}
+    }
     tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
     fs.write_atomic_text(full, tmp_full, req.content) catch {
       try send_api_error(response, 500, "failed to save plan file")
@@ -779,180 +787,571 @@ struct ModelPricingRequest {
   cache_write_per_m: f64,
 }
 
+struct UsageCustomPrice {
+  model_id: str,
+  map_to: str,
+  in_per_m: f64,
+  out_per_m: f64,
+  cr_per_m: f64,
+  cw_per_m: f64,
+}
+
+struct UsageRateRes {
+  in_r: f64,
+  out_r: f64,
+  cr_r: f64,
+  cw_r: f64,
+  known: bool,
+  is_custom: bool,
+}
+
+struct UsageBucketProv {
+  provider: str,
+  cost: f64,
+}
+
+struct UsageDashBucket {
+  ts: i64,
+  cost: f64,
+  tokens: i64,
+  provs: [16]UsageBucketProv,
+  prov_cnt: usize,
+}
+
+struct UsageProviderAgg {
+  provider: str,
+  cost: f64,
+  tokens: i64,
+  runs: i64,
+  input: i64,
+  output: i64,
+  cache_read: i64,
+}
+
+struct UsageModelAgg {
+  model: str,
+  provider: str,
+  cost: f64,
+  input: i64,
+  output: i64,
+  cache_read: i64,
+  reasoning: i64,
+  runs: i64,
+  priced: bool,
+}
+
+struct UsageRateLimitInfo {
+  provider: str,
+  resets_at: i64,
+  message: str,
+}
+
+fn sq_float_col(stmt: *sqlite.Statement, idx: usize) f64 {
+  col := sqlite.column(stmt, idx) catch { return 0.0 }
+  if col.kind == .Float { return col.real }
+  if col.kind == .Integer { return #cast(f64, col.integer) }
+  return 0.0
+}
+
+fn usage_round1(v: f64) f64 {
+  scaled := v * 10.0 + if v >= 0.0 { 0.5 } else { -0.5 }
+  return #cast(f64, #cast(i64, scaled)) / 10.0
+}
+
+fn usage_round4(v: f64) f64 {
+  scaled := v * 10000.0 + if v >= 0.0 { 0.5 } else { -0.5 }
+  return #cast(f64, #cast(i64, scaled)) / 10000.0
+}
+
+fn usage_rate_for(model: str, provider: str, custom_prices: []const UsageCustomPrice) UsageRateRes in region {
+  for cp in custom_prices {
+    if cp.model_id == model {
+      eff := cp
+      if cp.map_to.len > 0 {
+        for mp in custom_prices {
+          if mp.model_id == cp.map_to {
+            eff = mp
+            break
+          }
+        }
+      }
+      cr := if eff.cr_per_m >= 0.0 { eff.cr_per_m } else { eff.in_per_m * 0.1 }
+      cw := if eff.cw_per_m >= 0.0 { eff.cw_per_m } else { eff.in_per_m * 1.25 }
+      return UsageRateRes{ in_r: eff.in_per_m, out_r: eff.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
+    }
+  }
+  ml := ascii_lower(model)
+  pl := ascii_lower(provider)
+  if strings.contains(ml, "opus") || strings.contains(pl, "opus") {
+    return UsageRateRes{ in_r: 15.0, out_r: 75.0, cr_r: 1.5, cw_r: 18.75, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "sonnet") || strings.contains(pl, "sonnet") {
+    return UsageRateRes{ in_r: 3.0, out_r: 15.0, cr_r: 0.3, cw_r: 3.75, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "haiku") || strings.contains(pl, "haiku") {
+    return UsageRateRes{ in_r: 0.8, out_r: 4.0, cr_r: 0.08, cw_r: 1.0, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "gpt-5") || strings.contains(pl, "gpt-5") || strings.contains(ml, "codex") || strings.contains(pl, "codex") {
+    return UsageRateRes{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "gemini") || strings.contains(pl, "gemini") || strings.contains(ml, "antigravity") || strings.contains(pl, "antigravity") {
+    return UsageRateRes{ in_r: 1.25, out_r: 5.0, cr_r: 0.125, cw_r: 1.25, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "flash") || strings.contains(pl, "flash") {
+    return UsageRateRes{ in_r: 0.3, out_r: 1.2, cr_r: 0.03, cw_r: 0.3, known: true, is_custom: false }
+  }
+  return UsageRateRes{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: false, is_custom: false }
+}
+
+fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
+  now_ms := unix_ms()
+  hours: i64 = 24 * 7
+  bucket_ms: i64 = 86400 * 1000
+  if period == "24h" {
+    hours = 24
+    bucket_ms = 3600 * 1000
+  } else if period == "30d" {
+    hours = 24 * 30
+    bucket_ms = 86400 * 1000
+  }
+  since_ms := now_ms - hours * 3600 * 1000
+  week_ms: i64 = 7 * 86400 * 1000
+  w5h_ms: i64 = 5 * 3600 * 1000
+  query_since_ms := since_ms
+  if now_ms - week_ms < query_since_ms {
+    query_since_ms = now_ms - week_ms
+  }
+
+  custom_prices := #alloc([]UsageCustomPrice, 64)
+  cp_cnt: usize = 0
+
+  buckets := #alloc([]UsageDashBucket, 64)
+  b_cnt: usize = 0
+  by_prov := #alloc([]UsageProviderAgg, 32)
+  bp_cnt: usize = 0
+  by_model := #alloc([]UsageModelAgg, 128)
+  bm_cnt: usize = 0
+  unpriced := #alloc([]str, 64)
+  up_cnt: usize = 0
+  rl_list := #alloc([]UsageRateLimitInfo, 32)
+  rl_cnt: usize = 0
+
+  quota_pids: [4]str = ["claude", "codex", "antigravity", "opencode"]
+  quota_labels: [4]str = ["Claude Code", "Codex", "Antigravity", "OpenCode"]
+  quota_cap5: [4]f64 = [2500000.0, 3000000.0, 3000000.0, 2000000.0]
+  quota_cap7: [4]f64 = [18000000.0, 22000000.0, 25000000.0, 15000000.0]
+  quota_tok5: [4]i64 = [0, 0, 0, 0]
+  quota_tok7: [4]i64 = [0, 0, 0, 0]
+
+  tot_in: i64 = 0
+  tot_out: i64 = 0
+  tot_cr: i64 = 0
+  tot_cw: i64 = 0
+  tot_reason: i64 = 0
+  tot_cost: f64 = 0.0
+  tot_cache_savings: f64 = 0.0
+  period_runs: i64 = 0
+
+  {
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+
+    p_cp := sq_prepare(
+      eng.db,
+      "SELECT model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m FROM model_pricing",
+    ) catch { break sqlite.Prepared{} }
+    if p_cp.statement.handle != nil {
+      s_cp := p_cp.statement
+      q_cp_ok := true
+      sqlite.query(&s_cp) catch { q_cp_ok = false }
+      if q_cp_ok {
+        for (sqlite.next(&s_cp) catch false) && cp_cnt < custom_prices.len {
+          custom_prices[cp_cnt] = UsageCustomPrice{
+            model_id: sq_text(&s_cp, 0),
+            map_to: sq_text(&s_cp, 1),
+            in_per_m: sq_float_col(&s_cp, 2),
+            out_per_m: sq_float_col(&s_cp, 3),
+            cr_per_m: sq_float_col(&s_cp, 4),
+            cw_per_m: sq_float_col(&s_cp, 5),
+          }
+          cp_cnt += 1
+        }
+        sqlite.done(&s_cp)
+      }
+      sqlite.finalize(&s_cp)
+    }
+
+    p_runs := sq_prepare(
+      eng.db,
+      `SELECT r.created_at, r.input_tokens, r.output_tokens, r.cost_micros,
+              COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
+              COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown'),
+              COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
+              r.resume_at, r.rate_limit_msg
+       FROM runs r WHERE r.created_at >= ?1`,
+    ) catch { return `{"ok":false}` }
+    s_runs := p_runs.statement
+    defer sqlite.finalize(&s_runs)
+    sqlite.query(&s_runs, query_since_ms) catch { return `{"ok":false}` }
+    defer sqlite.done(&s_runs)
+
+    for sqlite.next(&s_runs) catch false {
+      created := sqlite.integer(&s_runs, 0)
+      inp := sqlite.integer(&s_runs, 1)
+      outp := sqlite.integer(&s_runs, 2)
+      cmicros := sqlite.integer(&s_runs, 3)
+      cr := sqlite.integer(&s_runs, 4)
+      cw := sqlite.integer(&s_runs, 5)
+      reas := sqlite.integer(&s_runs, 6)
+      prov := sq_text(&s_runs, 7)
+      model := sq_text(&s_runs, 8)
+      res_at := sqlite.integer(&s_runs, 9)
+      rl_msg := sq_text(&s_runs, 10)
+
+      if res_at > now_ms {
+        found_rl := false
+        for i in 0..rl_cnt {
+          if rl_list[i].provider == prov {
+            rl_list[i].resets_at = res_at
+            rl_list[i].message = rl_msg
+            found_rl = true
+            break
+          }
+        }
+        if !found_rl && rl_cnt < rl_list.len {
+          rl_list[rl_cnt] = UsageRateLimitInfo{ provider: prov, resets_at: res_at, message: rl_msg }
+          rl_cnt += 1
+        }
+      }
+
+      for qi in 0..4 {
+        if prov == quota_pids[qi] {
+          if created >= now_ms - w5h_ms { quota_tok5[qi] += inp + outp }
+          if created >= now_ms - week_ms { quota_tok7[qi] += inp + outp }
+          break
+        }
+      }
+
+      if created < since_ms { continue }
+      period_runs += 1
+      rates := usage_rate_for(model, prov, custom_prices[..cp_cnt])
+      if !rates.known && (inp + outp) > 0 && model.len > 0 && up_cnt < unpriced.len {
+        dup := false
+        for ui in 0..up_cnt {
+          if unpriced[ui] == model {
+            dup = true
+            break
+          }
+        }
+        if !dup {
+          unpriced[up_cnt] = model
+          up_cnt += 1
+        }
+      }
+      calc_cost := (#cast(f64, inp) * rates.in_r + #cast(f64, outp) * rates.out_r + #cast(f64, cr) * rates.cr_r + #cast(f64, cw) * rates.cw_r) / 1000000.0
+      cost := calc_cost
+      if !rates.is_custom && cmicros > 0 {
+        cost = #cast(f64, cmicros) / 1000000.0
+      }
+      rate_diff := rates.in_r - rates.cr_r
+      if rate_diff < 0.0 { rate_diff = 0.0 }
+      savings := (#cast(f64, cr) * rate_diff) / 1000000.0
+
+      tot_in += inp
+      tot_out += outp
+      tot_cr += cr
+      tot_cw += cw
+      tot_reason += reas
+      tot_cost += cost
+      tot_cache_savings += savings
+
+      bkey := (created / bucket_ms) * bucket_ms
+      b_idx: isize = -1
+      for bi in 0..b_cnt {
+        if buckets[bi].ts == bkey {
+          b_idx = #cast(isize, bi)
+          break
+        }
+      }
+      if b_idx < 0 && b_cnt < buckets.len {
+        b_idx = #cast(isize, b_cnt)
+        buckets[b_cnt] = UsageDashBucket{ ts: bkey }
+        b_cnt += 1
+      }
+      if b_idx >= 0 {
+        b := &buckets[#cast(usize, b_idx)]
+        b.cost += cost
+        b.tokens += inp + outp + cr + cw
+        p_found := false
+        for pi in 0..b.prov_cnt {
+          if b.provs[pi].provider == prov {
+            b.provs[pi].cost += cost
+            p_found = true
+            break
+          }
+        }
+        if !p_found && b.prov_cnt < b.provs.len {
+          b.provs[b.prov_cnt] = UsageBucketProv{ provider: prov, cost: cost }
+          b.prov_cnt += 1
+        }
+      }
+
+      bp_idx: isize = -1
+      for pi in 0..bp_cnt {
+        if by_prov[pi].provider == prov {
+          bp_idx = #cast(isize, pi)
+          break
+        }
+      }
+      if bp_idx < 0 && bp_cnt < by_prov.len {
+        bp_idx = #cast(isize, bp_cnt)
+        by_prov[bp_cnt] = UsageProviderAgg{ provider: prov }
+        bp_cnt += 1
+      }
+      if bp_idx >= 0 {
+        bp := &by_prov[#cast(usize, bp_idx)]
+        bp.cost += cost
+        bp.tokens += inp + outp + cr + cw
+        bp.runs += 1
+        bp.input += inp
+        bp.output += outp
+        bp.cache_read += cr
+      }
+
+      mk := model
+      if mk.len == 0 { mk = prov }
+      if mk.len == 0 { mk = "default" }
+      bm_idx: isize = -1
+      for mi in 0..bm_cnt {
+        if by_model[mi].model == mk {
+          bm_idx = #cast(isize, mi)
+          break
+        }
+      }
+      if bm_idx < 0 && bm_cnt < by_model.len {
+        bm_idx = #cast(isize, bm_cnt)
+        by_model[bm_cnt] = UsageModelAgg{ model: mk, provider: prov, priced: rates.known }
+        bm_cnt += 1
+      }
+      if bm_idx >= 0 {
+        bm := &by_model[#cast(usize, bm_idx)]
+        bm.cost += cost
+        bm.input += inp
+        bm.output += outp
+        bm.cache_read += cr
+        bm.reasoning += reas
+        bm.runs += 1
+      }
+    }
+  }
+
+  // Sort buckets ascending by ts, providers & models descending by cost.
+  for i in 1..b_cnt {
+    j := i
+    for j > 0 && buckets[j - 1].ts > buckets[j].ts {
+      tmp := buckets[j - 1]
+      buckets[j - 1] = buckets[j]
+      buckets[j] = tmp
+      j -= 1
+    }
+  }
+  for i in 1..bp_cnt {
+    j := i
+    for j > 0 && by_prov[j - 1].cost < by_prov[j].cost {
+      tmp := by_prov[j - 1]
+      by_prov[j - 1] = by_prov[j]
+      by_prov[j] = tmp
+      j -= 1
+    }
+  }
+  for i in 1..bm_cnt {
+    j := i
+    for j > 0 && by_model[j - 1].cost < by_model[j].cost {
+      tmp := by_model[j - 1]
+      by_model[j - 1] = by_model[j]
+      by_model[j] = tmp
+      j -= 1
+    }
+  }
+
+  cache_hit_pct: f64 = 0.0
+  if tot_in + tot_cr > 0 {
+    cache_hit_pct = usage_round1((#cast(f64, tot_cr) / #cast(f64, tot_in + tot_cr)) * 100.0)
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "period", period)
+
+  json.key(&w, "totals")
+  json.object_begin(&w)
+  json.field(&w, "cost_usd", usage_round4(tot_cost))
+  json.field(&w, "cache_savings_usd", usage_round4(tot_cache_savings))
+  json.field(&w, "cache_hit_pct", cache_hit_pct)
+  json.field(&w, "input_tokens", tot_in)
+  json.field(&w, "output_tokens", tot_out)
+  json.field(&w, "cache_read_tokens", tot_cr)
+  json.field(&w, "cache_write_tokens", tot_cw)
+  json.field(&w, "reasoning_tokens", tot_reason)
+  json.field(&w, "runs", period_runs)
+  json.object_end(&w)
+
+  json.key(&w, "series")
+  json.array_begin(&w)
+  for bi in 0..b_cnt {
+    b := &buckets[bi]
+    json.object_begin(&w)
+    json.field(&w, "ts", b.ts)
+    json.field(&w, "cost", b.cost)
+    json.field(&w, "tokens", b.tokens)
+    json.key(&w, "by_provider")
+    json.object_begin(&w)
+    for pi in 0..b.prov_cnt {
+      json.field(&w, b.provs[pi].provider, b.provs[pi].cost)
+    }
+    json.object_end(&w)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+
+  json.key(&w, "by_provider")
+  json.array_begin(&w)
+  for pi in 0..bp_cnt {
+    bp := &by_prov[pi]
+    json.object_begin(&w)
+    json.field(&w, "provider", bp.provider)
+    json.field(&w, "cost", bp.cost)
+    json.field(&w, "tokens", bp.tokens)
+    json.field(&w, "runs", bp.runs)
+    json.field(&w, "input", bp.input)
+    json.field(&w, "output", bp.output)
+    json.field(&w, "cache_read", bp.cache_read)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+
+  json.key(&w, "by_model")
+  json.array_begin(&w)
+  for mi in 0..bm_cnt {
+    bm := &by_model[mi]
+    json.object_begin(&w)
+    json.field(&w, "model", bm.model)
+    json.field(&w, "provider", bm.provider)
+    json.field(&w, "cost", bm.cost)
+    json.field(&w, "input", bm.input)
+    json.field(&w, "output", bm.output)
+    json.field(&w, "cache_read", bm.cache_read)
+    json.field(&w, "reasoning", bm.reasoning)
+    json.field(&w, "runs", bm.runs)
+    json.field(&w, "priced", bm.priced)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+
+  json.key(&w, "unpriced_models")
+  json.array_begin(&w)
+  for ui in 0..up_cnt {
+    json.text(&w, unpriced[ui])
+  }
+  json.array_end(&w)
+
+  home := process.environment_or("HOME", "")
+  quota_dirs: [4]str = [
+    if home.len > 0 { strings.format("{}/.claude", home) } else { "" },
+    if home.len > 0 { strings.format("{}/.codex", home) } else { "" },
+    if home.len > 0 { strings.format("{}/.gemini", home) } else { "" },
+    if home.len > 0 { strings.format("{}/.config/opencode", home) } else { "" },
+  ]
+  day_elapsed_pct := usage_round1((#cast(f64, now_ms % w5h_ms) / #cast(f64, w5h_ms)) * 100.0)
+  week_elapsed_pct := usage_round1((#cast(f64, now_ms % week_ms) / #cast(f64, week_ms)) * 100.0)
+
+  json.key(&w, "quotas")
+  json.array_begin(&w)
+  for qi in 0..4 {
+    pid := quota_pids[qi]
+    in_prov := false
+    for pi in 0..bp_cnt {
+      if by_prov[pi].provider == pid {
+        in_prov = true
+        break
+      }
+    }
+    dir_exists := quota_dirs[qi].len > 0 && fs.exists(quota_dirs[qi])
+    if !dir_exists && !in_prov { continue }
+
+    pct5 := usage_round1((#cast(f64, quota_tok5[qi]) / quota_cap5[qi]) * 100.0)
+    if pct5 > 100.0 { pct5 = 100.0 }
+    pct7 := usage_round1((#cast(f64, quota_tok7[qi]) / quota_cap7[qi]) * 100.0)
+    if pct7 > 100.0 { pct7 = 100.0 }
+
+    rl_hit := false
+    rl_resets: i64 = (now_ms / w5h_ms + 1) * w5h_ms
+    rl_msg: str = ""
+    for ri in 0..rl_cnt {
+      if rl_list[ri].provider == pid {
+        rl_hit = true
+        pct5 = 100.0
+        rl_resets = rl_list[ri].resets_at
+        rl_msg = rl_list[ri].message
+        break
+      }
+    }
+
+    json.object_begin(&w)
+    json.field(&w, "provider", pid)
+    json.field(&w, "label", quota_labels[qi])
+    json.field(&w, "rate_limited", rl_hit)
+    json.field(&w, "rate_limit_msg", rl_msg)
+    json.key(&w, "windows")
+    json.array_begin(&w)
+
+    json.object_begin(&w)
+    json.field(&w, "name", "5h session")
+    json.field(&w, "used_pct", pct5)
+    json.field(&w, "pace_pct", day_elapsed_pct)
+    json.field(&w, "ahead_of_pace", pct5 > day_elapsed_pct + 8.0)
+    json.field(&w, "resets_at", rl_resets)
+    json.field(&w, "tokens", quota_tok5[qi])
+    json.object_end(&w)
+
+    json.object_begin(&w)
+    json.field(&w, "name", "7d weekly")
+    json.field(&w, "used_pct", pct7)
+    json.field(&w, "pace_pct", week_elapsed_pct)
+    json.field(&w, "ahead_of_pace", pct7 > week_elapsed_pct + 8.0)
+    json.field(&w, "resets_at", (now_ms / week_ms + 1) * week_ms)
+    json.field(&w, "tokens", quota_tok7[qi])
+    json.object_end(&w)
+
+    json.array_end(&w)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+
+  json.key(&w, "custom_prices")
+  json.array_begin(&w)
+  for ci in 0..cp_cnt {
+    cp := &custom_prices[ci]
+    json.object_begin(&w)
+    json.field(&w, "model_id", cp.model_id)
+    json.field(&w, "map_to", cp.map_to)
+    json.field(&w, "in", cp.in_per_m)
+    json.field(&w, "out", cp.out_per_m)
+    json.field(&w, "cr", cp.cr_per_m)
+    json.field(&w, "cw", cp.cw_per_m)
+    json.object_end(&w)
+  }
+  json.array_end(&w)
+
+  json.object_end(&w)
+  return json.finish(&w) catch `{"ok":false}`
+}
+
 fn api_usage_dashboard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     period := qparam(request, "period", "7d")
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"ok":false}`)
-      return
-    }
-    script := `
-import sys, os, time, json, sqlite3, glob
-from urllib.parse import quote
-db_path, period = sys.argv[1], sys.argv[2]
-now_ms = int(time.time() * 1000)
-hours = 24 if period == "24h" else (24 * 30 if period == "30d" else 24 * 7)
-since_ms = now_ms - hours * 3600 * 1000
-query_since_ms = min(since_ms, now_ms - 7 * 86400 * 1000)
-bucket_ms = 3600 * 1000 if period == "24h" else 86400 * 1000
-
-con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
-custom_prices = {}
-try:
-    for r in con.execute("SELECT model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m FROM model_pricing"):
-        custom_prices[r[0]] = {"map_to": r[1], "in": r[2], "out": r[3], "cr": r[4], "cw": r[5]}
-except Exception:
-    pass
-
-default_rates = {
-    "opus": (15.0, 75.0, 1.5, 18.75),
-    "sonnet": (3.0, 15.0, 0.3, 3.75),
-    "haiku": (0.8, 4.0, 0.08, 1.0),
-    "gpt-5": (2.0, 8.0, 0.2, 2.0),
-    "codex": (2.0, 8.0, 0.2, 2.0),
-    "gemini": (1.25, 5.0, 0.125, 1.25),
-    "flash": (0.3, 1.2, 0.03, 0.3),
-    "antigravity": (1.25, 5.0, 0.125, 1.25),
-}
-
-def rate_for(model, provider):
-    m = (model or "").lower()
-    if model in custom_prices:
-        cp = custom_prices[model]
-        if cp["map_to"] and cp["map_to"] in custom_prices:
-            cp = custom_prices[cp["map_to"]]
-        return (cp["in"], cp["out"], cp["cr"] if cp["cr"] >= 0 else cp["in"] * 0.1, cp["cw"] if cp["cw"] >= 0 else cp["in"] * 1.25), True, True
-    for k, v in default_rates.items():
-        if k in m or k in (provider or "").lower():
-            return v, True, False
-    return (2.0, 8.0, 0.2, 2.0), False, False
-
-runs = con.execute("""
-    SELECT r.id, r.workspace, r.created_at, r.input_tokens, r.output_tokens, r.cost_micros,
-           COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
-           COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown'),
-           COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
-           r.resume_at, r.rate_limit_msg
-    FROM runs r WHERE r.created_at >= ?
-""", (query_since_ms,)).fetchall()
-con.close()
-
-buckets = {}
-by_provider = {}
-by_model = {}
-unpriced = []
-tot_in, tot_out, tot_cr, tot_cw, tot_reason = 0, 0, 0, 0, 0
-tot_cost, tot_cache_savings = 0.0, 0.0
-period_runs = 0
-rate_limited_providers = {}
-
-for r in runs:
-    rid, ws, created, inp, outp, cmicros, cr, cw, reas, prov, model, res_at, rl_msg = r
-    if res_at and res_at > now_ms:
-        rate_limited_providers[prov] = {"resets_at": res_at, "message": rl_msg}
-    if created < since_ms:
-        continue
-    period_runs += 1
-    rates, known, is_custom = rate_for(model, prov)
-    if not known and (inp + outp) > 0 and model and model not in unpriced:
-        unpriced.append(model)
-    calc_cost = (inp * rates[0] + outp * rates[1] + cr * rates[2] + cw * rates[3]) / 1_000_000.0
-    cost = calc_cost if is_custom else ((cmicros / 1_000_000.0) if cmicros > 0 else calc_cost)
-    savings = (cr * max(0.0, rates[0] - rates[2])) / 1_000_000.0
-    tot_in += inp; tot_out += outp; tot_cr += cr; tot_cw += cw; tot_reason += reas
-    tot_cost += cost; tot_cache_savings += savings
-    bkey = (created // bucket_ms) * bucket_ms
-    b = buckets.setdefault(bkey, {"ts": bkey, "cost": 0.0, "tokens": 0, "by_provider": {}})
-    b["cost"] += cost
-    b["tokens"] += inp + outp + cr + cw
-    b["by_provider"][prov] = b["by_provider"].get(prov, 0.0) + cost
-    bp = by_provider.setdefault(prov, {"provider": prov, "cost": 0.0, "tokens": 0, "runs": 0, "input": 0, "output": 0, "cache_read": 0})
-    bp["cost"] += cost; bp["tokens"] += inp + outp + cr + cw; bp["runs"] += 1
-    bp["input"] += inp; bp["output"] += outp; bp["cache_read"] += cr
-    mk = model or prov or "default"
-    bm = by_model.setdefault(mk, {"model": mk, "provider": prov, "cost": 0.0, "input": 0, "output": 0, "cache_read": 0, "reasoning": 0, "runs": 0, "priced": known})
-    bm["cost"] += cost; bm["input"] += inp; bm["output"] += outp; bm["cache_read"] += cr; bm["reasoning"] += reas; bm["runs"] += 1
-
-# Synthesize 5h session & 7d weekly pacing windows per active provider from local session telemetry
-quotas = []
-home = os.path.expanduser("~")
-provider_probes = [
-    ("claude", "Claude Code", os.path.join(home, ".claude"), 5 * 3600 * 1000, 7 * 86400 * 1000, 2_500_000, 18_000_000),
-    ("codex", "Codex", os.path.join(home, ".codex"), 5 * 3600 * 1000, 7 * 86400 * 1000, 3_000_000, 22_000_000),
-    ("antigravity", "Antigravity", os.path.join(home, ".gemini"), 5 * 3600 * 1000, 7 * 86400 * 1000, 3_000_000, 25_000_000),
-    ("opencode", "OpenCode", os.path.join(home, ".config", "opencode"), 5 * 3600 * 1000, 7 * 86400 * 1000, 2_000_000, 15_000_000),
-]
-for pid, label, cfg_dir, w5h, w7d, cap5, cap7 in provider_probes:
-    if not os.path.exists(cfg_dir) and pid not in by_provider:
-        continue
-    # Sum tokens from runs in last 5h and 7d
-    tok5 = sum((r[3] + r[4]) for r in runs if r[9] == pid and r[2] >= now_ms - w5h)
-    tok7 = sum((r[3] + r[4]) for r in runs if r[9] == pid and r[2] >= now_ms - w7d)
-    pct5 = min(100.0, round((tok5 / float(cap5)) * 100.0, 1))
-    pct7 = min(100.0, round((tok7 / float(cap7)) * 100.0, 1))
-    rl = rate_limited_providers.get(pid)
-    if rl:
-        pct5 = 100.0
-    # Compute even-pace position within rolling 5h & 7d windows
-    day_elapsed_pct = round(((now_ms % w5h) / float(w5h)) * 100.0, 1)
-    week_elapsed_pct = round(((now_ms % w7d) / float(w7d)) * 100.0, 1)
-    quotas.append({
-        "provider": pid,
-        "label": label,
-        "rate_limited": bool(rl),
-        "rate_limit_msg": rl["message"] if rl else "",
-        "windows": [
-            {
-                "name": "5h session",
-                "used_pct": pct5,
-                "pace_pct": day_elapsed_pct,
-                "ahead_of_pace": pct5 > day_elapsed_pct + 8.0,
-                "resets_at": rl["resets_at"] if rl else ((now_ms // w5h + 1) * w5h),
-                "tokens": tok5,
-            },
-            {
-                "name": "7d weekly",
-                "used_pct": pct7,
-                "pace_pct": week_elapsed_pct,
-                "ahead_of_pace": pct7 > week_elapsed_pct + 8.0,
-                "resets_at": ((now_ms // w7d + 1) * w7d),
-                "tokens": tok7,
-            },
-        ],
-    })
-
-cache_hit_pct = round((tot_cr / float(max(1, tot_in + tot_cr))) * 100.0, 1) if (tot_in + tot_cr) > 0 else 0.0
-print(json.dumps({
-    "ok": True,
-    "period": period,
-    "totals": {
-        "cost_usd": round(tot_cost, 4),
-        "cache_savings_usd": round(tot_cache_savings, 4),
-        "cache_hit_pct": cache_hit_pct,
-        "input_tokens": tot_in,
-        "output_tokens": tot_out,
-        "cache_read_tokens": tot_cr,
-        "cache_write_tokens": tot_cw,
-        "reasoning_tokens": tot_reason,
-        "runs": period_runs,
-    },
-    "series": [buckets[k] for k in sorted(buckets.keys())],
-    "by_provider": sorted(by_provider.values(), key=lambda x: -x["cost"]),
-    "by_model": sorted(by_model.values(), key=lambda x: -x["cost"]),
-    "unpriced_models": unpriced,
-    "quotas": quotas,
-    "custom_prices": [{"model_id": k, **v} for k, v in custom_prices.items()],
-}))
-`
-    argv: [5]str = [py, "-c", script, db_path, period]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"ok":false}`)
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
+    body := build_usage_dashboard_json(app.eng, period)
     try http.json(response, 200, body)
   }
 }

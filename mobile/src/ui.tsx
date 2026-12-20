@@ -4,8 +4,10 @@ import {
   Animated,
   Easing,
   Keyboard,
+  KeyboardAvoidingView,
   Modal,
   PanResponder,
+  Platform,
   Pressable,
   StyleSheet,
   useWindowDimensions,
@@ -23,6 +25,27 @@ export function pressStyle(pressed: boolean, scale = 0.97): ViewStyle | undefine
     opacity: 0.78,
     transform: [{ scale }],
   };
+}
+
+/**
+ * Defer presenting a second `<Modal>` after dismissing an open `<Modal>`.
+ * On iOS, UIKit drops or freezes modal presentation if two modals transition in the same frame.
+ */
+export function deferModal(fn: () => void): void {
+  setTimeout(fn, Platform.OS === "ios" ? 320 : 40);
+}
+
+/** Pick crisp dark or white foreground text for a solid hex fill color (e.g. pastel ok/warn badges). */
+export function contrastOnFill(hex: string): string {
+  const clean = (hex || "").trim().replace(/^#/, "");
+  if (clean.length !== 6 && clean.length !== 3) return "#ffffff";
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return "#ffffff";
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum > 0.58 ? "#0b0d12" : "#ffffff";
 }
 
 /** Smooth native-driver breathing dot for live running / waiting-approval states. */
@@ -232,11 +255,13 @@ export function SheetModal({
   onClose,
   children,
   sheetStyle,
+  keepKeyboard = false,
 }: {
   visible: boolean;
   onClose: () => void;
   children: React.ReactNode;
   sheetStyle?: StyleProp<ViewStyle>;
+  keepKeyboard?: boolean;
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -246,10 +271,10 @@ export function SheetModal({
 
   useEffect(() => {
     if (visible) {
-      Keyboard.dismiss();
+      if (!keepKeyboard) Keyboard.dismiss();
       dragY.setValue(0);
     }
-  }, [visible, dragY]);
+  }, [visible, keepKeyboard, dragY]);
 
   const dismiss = () => {
     Animated.timing(dragY, {
@@ -302,7 +327,10 @@ export function SheetModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.sheetOverlay}>
+      <KeyboardAvoidingView
+        style={styles.sheetOverlay}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
         <Animated.View style={[StyleSheet.absoluteFill, styles.sheetBackdrop, { opacity: backdropOpacity }]}>
           <Pressable style={StyleSheet.absoluteFill} onPress={dismiss} />
         </Animated.View>
@@ -323,7 +351,7 @@ export function SheetModal({
           </View>
           {children}
         </Animated.View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

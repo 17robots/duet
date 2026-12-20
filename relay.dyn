@@ -305,7 +305,6 @@ fn is_digits_only(s: str) bool {
 }
 
 fn relay_exec_local_request(
-  curl: str,
   local_port: u16,
   poll: *const RelayPollResponse,
 ) RelayRespondRequest in region {
@@ -333,109 +332,37 @@ fn relay_exec_local_request(
     eff_path = strings.format("{}{}once=1", eff_path, sep)
   }
   local_url := strings.format("http://127.0.0.1:{}{}", local_port, eff_path)
-  _ = ensure_private_tmp_dir()
-  rand_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
-  body_tmp := strings.format(".duet/tmp/rly-body-{}.bin", rand_tag)
-  in_tmp := strings.format(".duet/tmp/rly-in-{}.bin", rand_tag)
-  cfg_tmp := strings.format(".duet/tmp/rly-cfg-{}.cfg", rand_tag)
-  defer {
-    _ = fs.remove(body_tmp) catch {}
-    _ = fs.remove(in_tmp) catch {}
-    _ = fs.remove(cfg_tmp) catch {}
-  }
 
-  // Pre-create output file with 0600 permissions so response body is never world-readable
-  _ = write_private_text(body_tmp, "")
-
-  // Put headers (including Authorization / X-Guest-Token) into a 0600 curl config file so secrets never leak in argv
-  hdrs_buf: [4]str
+  hdrs_buf: [4]http.Header
   hc: usize = 0
-  hdrs_buf[hc] = "X-Duet-Proxied: 1"
+  hdrs_buf[hc] = http.Header{ name: "X-Duet-Proxied", value: "1" }
   hc += 1
   if poll.content_type.len > 0 {
-    hdrs_buf[hc] = strings.format("Content-Type: {}", poll.content_type)
+    hdrs_buf[hc] = http.Header{ name: "Content-Type", value: poll.content_type }
     hc += 1
   }
   if poll.auth_header.len > 0 {
-    hdrs_buf[hc] = strings.format("Authorization: {}", poll.auth_header)
+    hdrs_buf[hc] = http.Header{ name: "Authorization", value: poll.auth_header }
     hc += 1
   }
   if poll.guest_token.len > 0 {
-    hdrs_buf[hc] = strings.format("X-Guest-Token: {}", poll.guest_token)
+    hdrs_buf[hc] = http.Header{ name: "X-Guest-Token", value: poll.guest_token }
     hc += 1
   }
-  if !write_curl_headers_config(cfg_tmp, hdrs_buf[..hc]) {
-    return RelayRespondRequest{
-      req_id: poll.req_id,
-      status: 500,
-      content_type: "application/json",
-      body_b64: encode_base64(`{"error":"failed to write private curl config"}`),
-    }
-  }
 
-  argv_buf: [25]str
-  ac: usize = 0
-  argv_buf[ac] = curl
-  ac += 1
-  argv_buf[ac] = "-sS"
-  ac += 1
-  argv_buf[ac] = "--globoff"
-  ac += 1
-  argv_buf[ac] = "--proto"
-  ac += 1
-  argv_buf[ac] = "=http"
-  ac += 1
-  argv_buf[ac] = "--max-time"
-  ac += 1
-  argv_buf[ac] = "20"
-  ac += 1
-  argv_buf[ac] = "-K"
-  ac += 1
-  argv_buf[ac] = cfg_tmp
-  ac += 1
-  argv_buf[ac] = "-X"
-  ac += 1
-  argv_buf[ac] = poll.method
-  ac += 1
-  argv_buf[ac] = "-o"
-  ac += 1
-  argv_buf[ac] = body_tmp
-  ac += 1
-  argv_buf[ac] = "-w"
-  ac += 1
-  argv_buf[ac] = "%{http_code}\n%{content_type}"
-  ac += 1
-  if poll.body_b64.len > 0 {
-    raw_in := decode_base64(poll.body_b64)
-    if raw_in.len > 0 {
-      if !write_private_bytes(in_tmp, raw_in) {
-        return RelayRespondRequest{
-          req_id: poll.req_id,
-          status: 500,
-          content_type: "application/json",
-          body_b64: encode_base64(`{"error":"failed to write private request body"}`),
-        }
+  empty_in: []u8
+  raw_in := if poll.body_b64.len > 0 { decode_base64(poll.body_b64) } else { empty_in }
+  pool := http.ClientPool{ timeout_ns: 20 * time.Second, max_response_bytes: MaxRelayLocalRespBytes }
+  defer http.pool_close(&pool)
+  resp := http.client_fetch(&pool, local_url, poll.method, hdrs_buf[..hc], raw_in, 0) catch err {
+    if err == .Capacity {
+      return RelayRespondRequest{
+        req_id: poll.req_id,
+        status: 413,
+        content_type: "application/json",
+        body_b64: encode_base64(`{"error":"local response exceeds relay 2 MiB limit"}`),
       }
-      argv_buf[ac] = "--data-binary"
-      ac += 1
-      argv_buf[ac] = strings.format("@{}", in_tmp)
-      ac += 1
     }
-  }
-  argv_buf[ac] = "--"
-  ac += 1
-  argv_buf[ac] = local_url
-  ac += 1
-
-  cap := run_lab_cmd_timeout(curl, argv_buf[..ac], ".", 512 * KiB, 22) catch {
-    return RelayRespondRequest{
-      req_id: poll.req_id,
-      status: 502,
-      content_type: "application/json",
-      body_b64: encode_base64(`{"error":"local duet request failed"}`),
-    }
-  }
-  if cap.timed_out || cap.exit.code != 0 {
     return RelayRespondRequest{
       req_id: poll.req_id,
       status: 502,
@@ -443,26 +370,7 @@ fn relay_exec_local_request(
       body_b64: encode_base64(`{"error":"local duet request timed out or failed"}`),
     }
   }
-
-  status_code: u16 = 502
-  ct: str = "application/json"
-  nl_found := true
-  nl := strings.find_byte(cap.output, '\n') catch {
-    nl_found = false
-    break 0
-  }
-  if nl_found {
-    sc := parse.value<u64>(strings.trim(cap.output[..nl])) catch 502
-    if sc >= 100 && sc <= 599 { status_code = #cast(u16, sc) }
-    rest_ct := strings.trim(cap.output[nl + 1..])
-    if rest_ct.len > 0 { ct = rest_ct }
-  }
-  meta_ok := true
-  binfo := fs.metadata(body_tmp) catch {
-    meta_ok = false
-    break fs.Metadata{}
-  }
-  if meta_ok && binfo.size > MaxRelayLocalRespBytes {
+  if resp.body.len > MaxRelayLocalRespBytes {
     return RelayRespondRequest{
       req_id: poll.req_id,
       status: 413,
@@ -470,13 +378,13 @@ fn relay_exec_local_request(
       body_b64: encode_base64(`{"error":"local response exceeds relay 2 MiB limit"}`),
     }
   }
-  empty_body: []u8
-  raw_body := fs.read_all(body_tmp, MaxRelayLocalRespBytes) catch empty_body
+  ct := http.client_header(&resp, "Content-Type") catch ""
+  if ct.len == 0 { ct = "application/json" }
   return RelayRespondRequest{
     req_id: poll.req_id,
-    status: status_code,
+    status: resp.status,
     content_type: ct,
-    body_b64: encode_base64(strings.from_bytes(raw_body)),
+    body_b64: encode_base64(http.response_body_str(&resp)),
   }
 }
 
@@ -487,7 +395,6 @@ struct RelayExecWorkerSlot {
   starting: bool,
   needs_join: bool,
   local_port: u16,
-  curl: str,
   relay_url: str,
   machine_id: str,
   secret: str,
@@ -505,7 +412,6 @@ nocopy struct RelayExecPool {
 g_relay_exec_pool: RelayExecPool
 
 fn relay_execute_and_respond(
-  curl: str,
   local_port: u16,
   relay_url: str,
   machine_id: str,
@@ -514,43 +420,29 @@ fn relay_execute_and_respond(
   parsed: *const RelayPollResponse,
 ) {
   region {
-    resp := relay_exec_local_request(curl, local_port, parsed)
+    resp := relay_exec_local_request(local_port, parsed)
     resp.machine_id = machine_id
     resp.secret = ""
     resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
-    rsp_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
-    resp_tmp := strings.format(".duet/tmp/rly-rsp-{}.json", rsp_tag)
-    resp_cfg := strings.format(".duet/tmp/rly-rsp-{}.cfg", rsp_tag)
-    defer {
-      _ = fs.remove(resp_tmp) catch {}
-      _ = fs.remove(resp_cfg) catch {}
-    }
-    rsp_hdrs: [3]str
+    rsp_hdrs: [3]http.Header
     rshc: usize = 0
-    rsp_hdrs[rshc] = "Content-Type: application/json"
+    rsp_hdrs[rshc] = http.Header{ name: "Content-Type", value: "application/json" }
     rshc += 1
     if secret.len > 0 {
-      rsp_hdrs[rshc] = strings.format("X-Relay-Secret: {}", secret)
+      rsp_hdrs[rshc] = http.Header{ name: "X-Relay-Secret", value: secret }
       rshc += 1
     }
-    rsp_hdrs[rshc] = strings.format("X-Machine-Token: {}", cur_mtok)
+    rsp_hdrs[rshc] = http.Header{ name: "X-Machine-Token", value: cur_mtok }
     rshc += 1
-    if write_private_text(resp_tmp, resp_json) && write_curl_headers_config(resp_cfg, rsp_hdrs[..rshc]) {
-      resp_url := strings.format("{}/api/relay/respond", relay_url)
-      resp_argv: [16]str = [
-        curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "15",
-        "-K", resp_cfg, "-X", "POST",
-        "--data-binary", strings.format("@{}", resp_tmp),
-        "--", resp_url,
-      ]
-      _ = run_lab_cmd_timeout(curl, resp_argv[..], ".", 64 * KiB, 18) catch { break CmdCaptured{} }
-    }
+    resp_url := strings.format("{}/api/relay/respond", relay_url)
+    pool := http.ClientPool{ timeout_ns: 15 * time.Second, max_response_bytes: 64 * KiB }
+    defer http.pool_close(&pool)
+    _ = http.client_fetch(&pool, resp_url, "POST", rsp_hdrs[..rshc], #cast([]const u8, resp_json), 0) catch { return }
   }
 }
 
 fn relay_exec_worker_entry(slot: *RelayExecWorkerSlot) {
   defer {
-    slot.curl = ""
     slot.relay_url = ""
     slot.machine_id = ""
     slot.secret = ""
@@ -562,7 +454,6 @@ fn relay_exec_worker_entry(slot: *RelayExecWorkerSlot) {
     sync.unlock(&g_relay_exec_pool.lock)
   }
   relay_execute_and_respond(
-    slot.curl,
     slot.local_port,
     slot.relay_url,
     slot.machine_id,
@@ -573,7 +464,6 @@ fn relay_exec_worker_entry(slot: *RelayExecWorkerSlot) {
 }
 
 fn dispatch_relay_exec_job(
-  curl: str,
   local_port: u16,
   relay_url: str,
   machine_id: str,
@@ -602,7 +492,7 @@ fn dispatch_relay_exec_job(
   if slot_idx < 0 {
     sync.unlock(&g_relay_exec_pool.lock)
     // All worker slots busy: run inline rather than dropping the request
-    relay_execute_and_respond(curl, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
+    relay_execute_and_respond(local_port, relay_url, machine_id, secret, cur_mtok, parsed)
     return
   }
   slot := &g_relay_exec_pool.slots[#cast(usize, slot_idx)]
@@ -614,7 +504,6 @@ fn dispatch_relay_exec_job(
 
   #clear(&slot.job_mem)
   in slot.job_mem {
-    slot.curl = #clone(curl)
     slot.relay_url = #clone(relay_url)
     slot.machine_id = #clone(machine_id)
     slot.secret = #clone(secret)
@@ -639,7 +528,6 @@ fn dispatch_relay_exec_job(
     }
   }
   if !spawn_ok {
-    slot.curl = ""
     slot.relay_url = ""
     slot.machine_id = ""
     slot.secret = ""
@@ -651,7 +539,7 @@ fn dispatch_relay_exec_job(
     slot.starting = false
     slot.needs_join = false
     sync.unlock(&g_relay_exec_pool.lock)
-    relay_execute_and_respond(curl, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
+    relay_execute_and_respond(local_port, relay_url, machine_id, secret, cur_mtok, parsed)
     return
   }
   sync.lock(&g_relay_exec_pool.lock)
@@ -682,21 +570,16 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
         mtok_len = 0
         last_reg_ms = 0
         backoff_secs = 2
-        sleep_secs = 3
+        sleep_secs = 5
       } else {
         secret := strings.trim(get_kv_setting_db(eng, "relay_secret"))
         if secret.len == 0 {
           secret = strings.trim(process.environment_or("DUET_RELAY_SECRET", ""))
         }
-        curl := process.find_executable("curl") catch ""
-        if curl.len == 0 {
-          relay_rt_set_state(false, "curl not found on PATH")
-          sleep_secs = 10
-        } else if !is_safe_relay_url(st.url) {
+        if !is_safe_relay_url(st.url) {
           relay_rt_set_state(false, "Relay URL must use https:// for non-loopback hosts (or set DUET_ALLOW_INSECURE_RELAY=1)")
           sleep_secs = 10
         } else {
-          _ = ensure_private_tmp_dir()
           // Reset registration state if target URL, machine_id, or secret changed
           prev_url := strings.from_bytes(last_url_buf[..last_url_len])
           prev_mid := strings.from_bytes(last_mid_buf[..last_mid_len])
@@ -714,62 +597,52 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
           need_reg := mtok_len == 0 || (now_ms - last_reg_ms) >= 15_000
           reg_ok := true
           if need_reg {
-            // 1. Register / heartbeat machine (secret & machine token in 0600 curl config, never argv)
+            // 1. Register / heartbeat machine via native Dyn HTTP client (zero subprocesses / temp files, no redirects)
             reg_body := json.marshal<RelayRegisterRequest>(RelayRegisterRequest{
               machine_id: st.machine_id,
               name: st.machine_name,
               secret: "",
             }) catch ""
-            reg_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
-            reg_body_tmp := strings.format(".duet/tmp/rly-reg-{}.json", reg_tag)
-            reg_cfg_tmp := strings.format(".duet/tmp/rly-reg-{}.cfg", reg_tag)
-            defer {
-              _ = fs.remove(reg_body_tmp) catch {}
-              _ = fs.remove(reg_cfg_tmp) catch {}
-            }
-            reg_hdrs: [3]str
+            reg_hdrs: [3]http.Header
             rhc: usize = 0
-            reg_hdrs[rhc] = "Content-Type: application/json"
+            reg_hdrs[rhc] = http.Header{ name: "Content-Type", value: "application/json" }
             rhc += 1
             if secret.len > 0 {
-              reg_hdrs[rhc] = strings.format("X-Relay-Secret: {}", secret)
+              reg_hdrs[rhc] = http.Header{ name: "X-Relay-Secret", value: secret }
               rhc += 1
             }
             if mtok_len > 0 {
-              reg_hdrs[rhc] = strings.format("X-Machine-Token: {}", strings.from_bytes(mtok_buf[..mtok_len]))
+              reg_hdrs[rhc] = http.Header{ name: "X-Machine-Token", value: strings.from_bytes(mtok_buf[..mtok_len]) }
               rhc += 1
             }
-            if !write_private_text(reg_body_tmp, reg_body) || !write_curl_headers_config(reg_cfg_tmp, reg_hdrs[..rhc]) {
-              relay_rt_set_state(false, "Failed to write private relay registration files")
+            reg_url := strings.format("{}/api/relay/register", st.url)
+            reg_pool := http.ClientPool{ timeout_ns: 10 * time.Second, max_response_bytes: 64 * KiB }
+            defer http.pool_close(&reg_pool)
+            reg_http := http.client_fetch(&reg_pool, reg_url, "POST", reg_hdrs[..rhc], #cast([]const u8, reg_body), 0) catch {
+              relay_rt_set_state(false, "Cannot reach relay server")
               reg_ok = false
+              mtok_len = 0
+              last_reg_ms = 0
               sleep_secs = backoff_secs
               if backoff_secs < 30 { backoff_secs *= 2 }
               if backoff_secs > 30 { backoff_secs = 30 }
-            } else {
-              reg_url := strings.format("{}/api/relay/register", st.url)
-              reg_argv: [15]str = [
-                curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "8",
-                "-K", reg_cfg_tmp, "-X", "POST",
-                "--data-binary", strings.format("@{}", reg_body_tmp),
-                "--",
-              ]
-              // Append URL cleanly
-              reg_full: [16]str
-              for i in 0..15 { reg_full[i] = reg_argv[i] }
-              reg_full[15] = reg_url
-              reg_cap := run_lab_cmd_timeout(curl, reg_full[..], ".", 64 * KiB, 10) catch {
-                relay_rt_set_state(false, "Cannot reach relay server")
+              break http.ClientResponse{}
+            }
+            if reg_ok {
+              if reg_http.status < 200 || reg_http.status >= 300 {
+                relay_rt_set_state(false, "Relay registration rejected (check secret/URL)")
                 reg_ok = false
                 mtok_len = 0
                 last_reg_ms = 0
                 sleep_secs = backoff_secs
                 if backoff_secs < 30 { backoff_secs *= 2 }
                 if backoff_secs > 30 { backoff_secs = 30 }
-                break CmdCaptured{}
-              }
-              if reg_ok {
-                if reg_cap.timed_out || reg_cap.exit.code != 0 {
-                  relay_rt_set_state(false, "Relay registration rejected (check secret/URL)")
+              } else {
+                reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch {
+                  break RelayRegisterResponse{}
+                }
+                if !reg_resp.ok || reg_resp.machine_token.len == 0 {
+                  relay_rt_set_state(false, "Invalid relay registration response")
                   reg_ok = false
                   mtok_len = 0
                   last_reg_ms = 0
@@ -777,23 +650,10 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                   if backoff_secs < 30 { backoff_secs *= 2 }
                   if backoff_secs > 30 { backoff_secs = 30 }
                 } else {
-                  reg_resp := json.unmarshal<RelayRegisterResponse>(reg_cap.output) catch {
-                    break RelayRegisterResponse{}
-                  }
-                  if !reg_resp.ok || reg_resp.machine_token.len == 0 {
-                    relay_rt_set_state(false, "Invalid relay registration response")
-                    reg_ok = false
-                    mtok_len = 0
-                    last_reg_ms = 0
-                    sleep_secs = backoff_secs
-                    if backoff_secs < 30 { backoff_secs *= 2 }
-                    if backoff_secs > 30 { backoff_secs = 30 }
-                  } else {
-                    mtok_len = copy_fixed(mtok_buf[..], reg_resp.machine_token)
-                    last_reg_ms = unix_ms()
-                    backoff_secs = 2
-                    relay_rt_set_state(true, "")
-                  }
+                  mtok_len = copy_fixed(mtok_buf[..], reg_resp.machine_token)
+                  last_reg_ms = unix_ms()
+                  backoff_secs = 2
+                  relay_rt_set_state(true, "")
                 }
               }
             }
@@ -801,58 +661,47 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
 
           if reg_ok && mtok_len > 0 {
             cur_mtok := strings.from_bytes(mtok_buf[..mtok_len])
-            // 2. Long-poll for proxied HTTP requests (credentials in 0600 curl config, never argv/URL)
-            poll_tag := strings.format("{}-{}", next_unique_seq(), generate_random_hex(8))
-            poll_cfg_tmp := strings.format(".duet/tmp/rly-poll-{}.cfg", poll_tag)
-            defer { _ = fs.remove(poll_cfg_tmp) catch {} }
-            poll_hdrs: [2]str
+            // 2. Long-poll for proxied HTTP requests via native Dyn HTTP client (zero subprocesses / temp files)
+            poll_hdrs: [2]http.Header
             phc: usize = 0
             if secret.len > 0 {
-              poll_hdrs[phc] = strings.format("X-Relay-Secret: {}", secret)
+              poll_hdrs[phc] = http.Header{ name: "X-Relay-Secret", value: secret }
               phc += 1
             }
-            poll_hdrs[phc] = strings.format("X-Machine-Token: {}", cur_mtok)
+            poll_hdrs[phc] = http.Header{ name: "X-Machine-Token", value: cur_mtok }
             phc += 1
-            if !write_curl_headers_config(poll_cfg_tmp, poll_hdrs[..phc]) {
-              relay_rt_set_state(false, "Failed to write private relay poll config")
+            poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
+            poll_pool := http.ClientPool{ timeout_ns: 25 * time.Second, max_response_bytes: 4 * MiB }
+            defer http.pool_close(&poll_pool)
+            poll_ok := true
+            poll_http := http.client_fetch(&poll_pool, poll_url, "GET", poll_hdrs[..phc], "", 0) catch {
+              relay_rt_set_state(false, "Relay poll connection dropped")
+              poll_ok = false
+              mtok_len = 0
+              last_reg_ms = 0
               sleep_secs = backoff_secs
               if backoff_secs < 30 { backoff_secs *= 2 }
               if backoff_secs > 30 { backoff_secs = 30 }
-            } else {
-              poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
-              poll_argv: [12]str = [
-                curl, "-f", "-sS", "--globoff", "--proto", "=http,https", "--max-time", "22",
-                "-K", poll_cfg_tmp, "--", poll_url,
-              ]
-              poll_ok := true
-              poll_cap := run_lab_cmd_timeout(curl, poll_argv[..], ".", 4 * MiB, 25) catch {
-                relay_rt_set_state(false, "Relay poll connection dropped")
-                poll_ok = false
+              break http.ClientResponse{}
+            }
+            if poll_ok {
+              if poll_http.status < 200 || poll_http.status >= 300 {
+                relay_rt_set_state(false, "Relay poll rejected or failed")
                 mtok_len = 0
                 last_reg_ms = 0
                 sleep_secs = backoff_secs
                 if backoff_secs < 30 { backoff_secs *= 2 }
                 if backoff_secs > 30 { backoff_secs = 30 }
-                break CmdCaptured{}
-              }
-              if poll_ok {
-                if poll_cap.timed_out || poll_cap.exit.code != 0 {
-                  relay_rt_set_state(false, "Relay poll rejected or failed")
-                  mtok_len = 0
-                  last_reg_ms = 0
-                  sleep_secs = backoff_secs
-                  if backoff_secs < 30 { backoff_secs *= 2 }
-                  if backoff_secs > 30 { backoff_secs = 30 }
-                } else {
-                  backoff_secs = 2
-                  relay_rt_set_state(true, "")
-                  if strings.trim(poll_cap.output).len > 0 {
-                    parsed := json.unmarshal<RelayPollResponse>(poll_cap.output) catch {
-                      break RelayPollResponse{}
-                    }
-                    if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
-                      dispatch_relay_exec_job(curl, local_port, st.url, st.machine_id, secret, cur_mtok, &parsed)
-                    }
+              } else {
+                backoff_secs = 2
+                relay_rt_set_state(true, "")
+                poll_body := strings.trim(http.response_body_str(&poll_http))
+                if poll_body.len > 0 {
+                  parsed := json.unmarshal<RelayPollResponse>(poll_body) catch {
+                    break RelayPollResponse{}
+                  }
+                  if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
+                    dispatch_relay_exec_job(local_port, st.url, st.machine_id, secret, cur_mtok, &parsed)
                   }
                 }
               }

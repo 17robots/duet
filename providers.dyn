@@ -2081,7 +2081,7 @@ fn run_openai_http_adapter(
   step: *const StepRecord,
   prov: *const ProviderConfig,
   prompt: str,
-) StepOutputResult in region {
+) StepOutputResult in region out_reg {
   if prov.endpoint.len == 0 {
     return StepOutputResult{ ok: false, error: "provider endpoint is empty" }
   }
@@ -2160,19 +2160,21 @@ fn run_openai_http_adapter(
       if !strings.starts_with(line, "data:") { continue }
       payload := strings.trim(line[5..])
       if payload.len == 0 || payload == "[DONE]" { continue }
-      frame := json.parse(payload) catch { continue }
-      ch_arr := json.object_get(frame, "choices")
-      if !json.is_array(ch_arr) || json.count(ch_arr) == 0 { continue }
-      c0 := json.at(ch_arr, 0)
-      delta := json.object_get(c0, "delta")
-      tok := json_str(delta, "content")
-      if tok.len > 0 {
-        strings.push(&out_b, tok)
-        emit_event(eng, run_id, step.step_id, "chunk", tok)
-      }
-      rc := json_str(delta, "reasoning_content")
-      if rc.len > 0 {
-        emit_event(eng, run_id, step.step_id, "thought", rc)
+      region {
+        frame := json.parse(payload) catch { continue }
+        ch_arr := json.object_get(frame, "choices")
+        if !json.is_array(ch_arr) || json.count(ch_arr) == 0 { continue }
+        c0 := json.at(ch_arr, 0)
+        delta := json.object_get(c0, "delta")
+        tok := json_str(delta, "content")
+        if tok.len > 0 {
+          in out_reg { strings.push(&out_b, tok) }
+          emit_event(eng, run_id, step.step_id, "chunk", tok)
+        }
+        rc := json_str(delta, "reasoning_content")
+        if rc.len > 0 {
+          emit_event(eng, run_id, step.step_id, "thought", rc)
+        }
       }
     }
     full := strings.text(&out_b)

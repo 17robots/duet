@@ -23,9 +23,12 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeDuetStream } from "./api";
+import { CodeLabScreen } from "./CodeLabScreen";
+import { CommandPaletteModal, type PaletteActionItem } from "./CommandPaletteModal";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
 import { ControlsModal, type ControlsTab } from "./ControlsModal";
+import { DeviceScreen } from "./DeviceScreen";
 import { DiffScreen } from "./DiffScreen";
 import { FilesScreen } from "./FilesScreen";
 import { GuestShareModal } from "./GuestShareModal";
@@ -36,13 +39,15 @@ import {
   pickReachableUrl,
   savePairedHosts,
 } from "./hosts";
-import { notifyLocalEvent, registerPushForHost } from "./notifications";
+import { notifyLocalEvent, registerPushForHost, subscribeNotificationTap } from "./notifications";
 import { OverviewScreen } from "./OverviewScreen";
+import { PreviewScreen } from "./PreviewScreen";
 import { clearPrInspectCache } from "./prUtils";
 import { TerminalScreen } from "./TerminalScreen";
 import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
+import { ThreadGroupManagerModal } from "./ThreadExtrasModals";
 import { ThreadScreen } from "./ThreadScreen";
-import { pressStyle, PulseDot, SheetModal } from "./ui";
+import { deferModal, pressStyle, PulseDot, SheetModal } from "./ui";
 import {
   importSourceLabel,
   isRunActiveOnStage,
@@ -57,10 +62,21 @@ import {
   type RunSearchHit,
   type StepRecord,
   type SyncStatePayload,
+  type ThreadGroupRecord,
   type WorkflowFileInfo,
 } from "./types";
 
-type ToolId = "files" | "diff" | "screen" | "terminal";
+type ToolId = "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices";
+
+const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; title: string; short: string; sub: string; badge: string }> = [
+  { id: "files", title: "Files & Editor", short: "Files", sub: "Browse, grep, edit & inspect repo files", badge: "CODE" },
+  { id: "diff", title: "Git, jj & PRs", short: "Diff", sub: "Changes, Jujutsu, PR Review, Issues & Radar", badge: "GIT" },
+  { id: "terminal", title: "Live Shell", short: "Shell", sub: "Multi-PTY & SSH interactive terminal", badge: "PTY" },
+  { id: "preview", title: "Dev Preview", short: "Preview", sub: "Shared CDP browser, ports & console errors", badge: "WEB" },
+  { id: "lab", title: "Code Lab", short: "Lab", sub: "Run & check polyglot scratchpads on host", badge: "RUN" },
+  { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View, click, type & drive desktop windows", badge: "LIVE" },
+  { id: "devices", title: "Device Hub", short: "Devices", sub: "Android ADB & AVD control + Logcat", badge: "ADB" },
+];
 
 const DECK_ROW_H = 54;
 const DECK_ROW_GAP = 6;
@@ -152,6 +168,13 @@ function DuetMobileInner() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [drawerSubFilter, setDrawerSubFilter] = useState<"all" | "running" | "waiting" | "unread">("all");
+  const [drawerSort, setDrawerSort] = useState<"updated" | "created">("updated");
+  const [threadGroups, setThreadGroups] = useState<ThreadGroupRecord[]>([]);
+  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string | null>(null);
+  const [draftAppendText, setDraftAppendText] = useState("");
+  const [labInitial, setLabInitial] = useState<{ lang?: string; code?: string } | null>(null);
   const openControlsOn = useCallback((tab: ControlsTab) => {
     Keyboard.dismiss();
     setControlsTab(tab);
@@ -368,7 +391,15 @@ function DuetMobileInner() {
   const selectedWsFilterRef = useRef<string | null>(null);
   selectedWsFilterRef.current = selectedWsFilter;
   const [draftWorkspace, setDraftWorkspace] = useState("home");
-  const [threadBucket, setThreadBucket] = useState<"active" | "snoozed" | "settled" | "vault">("active");
+  const [threadBucket, setThreadBucket] = useState<"active" | "parked" | "snoozed" | "settled" | "vault">("active");
+  const [parkedRunIds, setParkedRunIds] = useState<Record<string, boolean>>({});
+  const parkedRunIdsRef = useRef<Record<string, boolean>>({});
+  parkedRunIdsRef.current = parkedRunIds;
+  const openRunByIdRef = useRef<(runId: string) => void>(() => {});
+  const [recentRunIds, setRecentRunIds] = useState<string[]>([]);
+  const [draftSideContext, setDraftSideContext] = useState<{ parentTitle: string; context: string } | null>(null);
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groupAssignRun, setGroupAssignRun] = useState<RunRecord | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<Record<string, RunSearchHit>>({});
   const [vaultRuns, setVaultRuns] = useState<RunRecord[]>([]);
@@ -401,6 +432,9 @@ function DuetMobileInner() {
 
   useEffect(() => {
     openRunIdRef.current = openRunId;
+    if (openRunId) {
+      setRecentRunIds((prev) => [openRunId, ...prev.filter((id) => id !== openRunId)].slice(0, 12));
+    }
   }, [openRunId]);
 
   const activeHost = useMemo(
@@ -1212,7 +1246,63 @@ function DuetMobileInner() {
         }
       } catch {}
     }
+    if (sync.read_cursors_json) {
+      try {
+        const cursors = JSON.parse(sync.read_cursors_json) as Record<string, number>;
+        if (cursors && typeof cursors === "object") {
+          setUnreadRunIds((prev) => {
+            const next = { ...prev };
+            for (const r of runsRef.current) {
+              const seenAt = cursors[r.id];
+              if (typeof seenAt === "number" && seenAt >= (r.updated_at || 0)) {
+                delete next[r.id];
+              }
+            }
+            return next;
+          });
+        }
+      } catch {}
+    }
   }, []);
+
+  // Load thread groups and handle notification tap → navigate to thread
+  useEffect(() => {
+    if (!activeHost) return;
+    void duetApi
+      .threadGroupsList(activeHost)
+      .then((res) => setThreadGroups(res.groups || []))
+      .catch(() => setThreadGroups([]));
+  }, [activeHost]);
+
+  useEffect(() => {
+    return subscribeNotificationTap((runId) => {
+      openRunByIdRef.current(runId);
+    });
+  }, []);
+
+  // Hydrate persistent Race Arena groups from runs sharing a race thread_group_id
+  useEffect(() => {
+    const byGroup: Record<string, string[]> = {};
+    for (const r of runs) {
+      if (r.thread_group_id && r.thread_group_id.startsWith("race")) {
+        if (!byGroup[r.thread_group_id]) byGroup[r.thread_group_id] = [];
+        byGroup[r.thread_group_id].push(r.id);
+      }
+    }
+    const entries = Object.entries(byGroup).filter(([, ids]) => ids.length >= 2);
+    if (entries.length === 0) return;
+    setRaceGroups((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [gid, ids] of entries) {
+        if (!next[gid] || next[gid].length !== ids.length) {
+          next[gid] = ids;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [runs]);
 
   const scheduleDetailRefreshRef = useRef<(runId: string, delayMs?: number) => void>(() => {});
 
@@ -2312,7 +2402,7 @@ function DuetMobileInner() {
           const runTitle = ev.run_id
             ? runsRef.current.find((r) => r.id === ev.run_id)?.title
             : undefined;
-          void notifyLocalEvent(ev.kind, runTitle);
+          void notifyLocalEvent(ev.kind, runTitle, ev.run_id);
         }
       },
     });
@@ -2912,6 +3002,9 @@ function DuetMobileInner() {
     workflow?: string;
     prompt: string;
     provider: string;
+    model?: string;
+    effort?: string;
+    useWorktree?: boolean;
     mode: "default" | "plan" | "auto" | "conductor";
     verifyLoopMax: number;
     parentRunId?: string;
@@ -2921,11 +3014,19 @@ function DuetMobileInner() {
     const ws = payload.workspace || "home";
     const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
     const cwd = ws === "home" ? "." : mappedDir && mappedDir !== "." ? mappedDir : "";
+    let finalPrompt = payload.prompt;
+    if (draftParentRun && draftSideContext && draftSideContext.context.trim()) {
+      const safeTitle = draftSideContext.parentTitle.replace(/"/g, "'");
+      finalPrompt = `<side_chat parent="${safeTitle}">\n${draftSideContext.context}\n</side_chat>\n\n${finalPrompt}`;
+    }
     const created = await duetApi.createRun(activeHost, {
       workspace: ws,
       workflow: payload.workflow || "quick",
-      prompt: payload.prompt,
+      prompt: finalPrompt,
       provider: payload.provider || defaultProvider,
+      model: payload.model ?? "",
+      effort: payload.effort ?? "",
+      use_worktree: payload.useWorktree ?? false,
       cwd,
       parent_run_id: payload.parentRunId ?? draftParentRun?.id ?? "",
       thread_kind: payload.threadKind ?? (draftParentRun ? "side" : "main"),
@@ -2936,6 +3037,7 @@ function DuetMobileInner() {
     deletedRunIdsRef.current.delete(created.run.id);
     lastLocalMutationAtRef.current[created.run.id] = now;
     setDraftParentRun(null);
+    setDraftSideContext(null);
     setDetailsMap((prev) => {
       const next: Record<string, RunDetailResponse> = { ...prev, [created.run.id]: created };
       return pruneDetailsMap(next, [created.run.id, openRunIdRef.current]);
@@ -3090,9 +3192,53 @@ function DuetMobileInner() {
     [openThread],
   );
   const handleStartSideChatCb = useCallback(
-    (parentRun: RunRecord) => startBlankChat(parentRun.workspace, parentRun),
+    (parentRun: RunRecord, turnContext?: string) => {
+      const parentTitle = (
+        (parentRun.title || "").trim() ||
+        cleanSnippet(parentRun.prompt).slice(0, 64) ||
+        "Parent thread"
+      ).slice(0, 72);
+      const det = detailsMapRef.current[parentRun.id];
+      const latestStep = det?.steps
+        ? [...det.steps].reverse().find((s) => (s.output || "").trim().length > 0)
+        : null;
+      const parts: string[] = [];
+      const cleanParentPrompt = cleanSnippet(parentRun.prompt);
+      if (cleanParentPrompt) parts.push(`Parent prompt: ${cleanParentPrompt.slice(0, 800)}`);
+      if (turnContext && turnContext.trim()) {
+        parts.push(`Selected turn excerpt:\n${turnContext.trim().slice(0, 3200)}`);
+      } else if (latestStep?.output) {
+        parts.push(`Latest response:\n${latestStep.output.trim().slice(0, 3200)}`);
+      }
+      setDraftSideContext({ parentTitle, context: parts.join("\n\n") });
+      startBlankChat(parentRun.workspace, parentRun);
+    },
     [startBlankChat],
   );
+
+  const handleToggleParkRun = useCallback(
+    (runId: string) => {
+      void Haptics.selectionAsync();
+      const willPark = !parkedRunIdsRef.current[runId];
+      setParkedRunIds((prev) => {
+        const copy = { ...prev };
+        if (willPark) copy[runId] = true;
+        else delete copy[runId];
+        return copy;
+      });
+      showBriefHud(willPark ? "Thread parked in Drawer" : "Thread restored to strip", 1800);
+    },
+    [showBriefHud],
+  );
+
+  const reloadThreadGroups = useCallback(() => {
+    const h = activeHostRef.current;
+    if (!h) return;
+    void duetApi
+      .threadGroupsList(h)
+      .then((res) => setThreadGroups(res.groups || []))
+      .catch(() => {});
+  }, []);
 
   const childrenByParent = useMemo(() => {
     const sides = new Map<string, RunRecord[]>();
@@ -3121,23 +3267,29 @@ function DuetMobileInner() {
     const inBucket = (r: RunRecord) => {
       if (r.thread_kind === "subagent") return false;
       if (r.vault_archived_at && r.vault_archived_at > 0) return false;
+      if (threadBucket === "parked") return !r.archived && Boolean(parkedRunIds[r.id]);
       if (threadBucket === "snoozed") return !r.archived && isSnoozed(r);
-      if (threadBucket === "active") return !r.archived && !isSnoozed(r);
+      if (threadBucket === "active") return !r.archived && !isSnoozed(r) && !parkedRunIds[r.id];
       if (threadBucket === "settled") return Boolean(r.archived);
       return true;
     };
-    const visibleIds = new Set(
-      runs
-        .filter((r) => {
-          if (!inBucket(r)) return false;
-          if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
-          return true;
-        })
-        .map((r) => r.id),
-    );
-    return runs.filter((r) => {
+    const matchesDrawerFilters = (r: RunRecord) => {
       if (!inBucket(r)) return false;
       if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
+      if (selectedGroupFilter && r.thread_group_id !== selectedGroupFilter) return false;
+      if (drawerSubFilter === "running" && r.status !== "running" && r.status !== "pending") return false;
+      if (
+        drawerSubFilter === "waiting" &&
+        r.status !== "waiting_approval" &&
+        r.status !== "waiting_input"
+      )
+        return false;
+      if (drawerSubFilter === "unread" && !unreadRunIds[r.id]) return false;
+      return true;
+    };
+    const visibleIds = new Set(runs.filter(matchesDrawerFilters).map((r) => r.id));
+    const list = runs.filter((r) => {
+      if (!matchesDrawerFilters(r)) return false;
       // Nest non-archived side chats under their parent when not searching
       if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
         return false;
@@ -3150,22 +3302,43 @@ function DuetMobileInner() {
         (r.workspace || "").toLowerCase().includes(q)
       );
     });
-  }, [drawerOpen, runs, vaultRuns, threadBucket, selectedWsFilter, searchQuery, ftsHits, nowTick]);
+    return list.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      if (drawerSort === "created") return (b.created_at || 0) - (a.created_at || 0);
+      return (b.updated_at || 0) - (a.updated_at || 0);
+    });
+  }, [
+    drawerOpen,
+    runs,
+    vaultRuns,
+    threadBucket,
+    selectedWsFilter,
+    selectedGroupFilter,
+    drawerSubFilter,
+    drawerSort,
+    parkedRunIds,
+    unreadRunIds,
+    searchQuery,
+    ftsHits,
+    nowTick,
+  ]);
 
   const activeCounts = useMemo(() => {
     const now = Math.max(Date.now(), nowTick);
     let working = 0;
+    let parked = 0;
     let snoozed = 0;
     let settled = 0;
     for (const r of runs) {
       if (r.thread_kind === "subagent") continue;
       if (r.vault_archived_at && r.vault_archived_at > 0) continue;
       if (r.archived) settled += 1;
+      else if (parkedRunIds[r.id]) parked += 1;
       else if (r.snoozed_until && r.snoozed_until > now) snoozed += 1;
       else working += 1;
     }
-    return { working, snoozed, settled };
-  }, [runs, nowTick]);
+    return { working, parked, snoozed, settled };
+  }, [runs, nowTick, parkedRunIds]);
 
   // Cross-workspace background attention badge for ≡ drawer button (must be above early returns)
   const drawerBadge = useMemo(() => {
@@ -3193,13 +3366,14 @@ function DuetMobileInner() {
     const map = new Map<string, RunRecord[]>();
     for (const r of runs) {
       if (!isRunActiveOnStage(r, now)) continue;
+      if (parkedRunIds[r.id] && r.id !== openRunId) continue;
       const ws = r.workspace || "home";
       const list = map.get(ws);
       if (list) list.push(r);
       else map.set(ws, [r]);
     }
     return map;
-  }, [runs, nowTick]);
+  }, [runs, nowTick, parkedRunIds, openRunId]);
 
   const wsColumns = useMemo(
     () => runsByWs.get(activeStripWs) ?? EMPTY_RUNS,
@@ -3263,6 +3437,92 @@ function DuetMobileInner() {
   const handleOverviewClose = useCallback(() => {
     closeOverviewAnimated(0);
   }, [closeOverviewAnimated]);
+
+  const activeWsForTools =
+    activeDetail?.run.workspace && activeDetail.run.workspace !== "home"
+      ? activeDetail.run.workspace
+      : selectedWsFilter && selectedWsFilter !== "home"
+        ? selectedWsFilter
+        : workspaces.find((w) => w !== "home");
+
+  const openRunById = useCallback(
+    (runId: string) => {
+      if (!runId) return;
+      setOpenRunId(runId);
+      setUnreadRunIds((prev) => {
+        if (!prev[runId]) return prev;
+        const copy = { ...prev };
+        delete copy[runId];
+        return copy;
+      });
+      setToolClearingJump(null);
+      closeOverviewAnimated(0);
+      closeDrawer();
+      void loadRunDetail(runId);
+    },
+    [setToolClearingJump, closeOverviewAnimated, closeDrawer, loadRunDetail],
+  );
+  openRunByIdRef.current = openRunById;
+
+  const sendToolSnippetToChat = useCallback(
+    (snippet: string) => {
+      setDraftAppendText(snippet);
+      setToolClearingJump(null);
+    },
+    [setToolClearingJump],
+  );
+
+  const openCodeInLab = useCallback(
+    (lang: string, code: string) => {
+      setLabInitial({ lang, code });
+      setToolClearingJump("lab");
+    },
+    [setToolClearingJump],
+  );
+
+  const paletteActions = useMemo<PaletteActionItem[]>(
+    () => [
+      { id: "new", label: "+ New Chat", hint: "Start blank thread", onRun: () => startBlankChat() },
+      { id: "ov", label: "Workspace Overview", hint: "Spatial grid of all workspaces", onRun: () => openOverviewAnimated(0) },
+      ...TOOL_ITEMS.map((t) => ({
+        id: `tool:${t.id}`,
+        label: t.title,
+        hint: t.sub,
+        onRun: () => setToolClearingJump(t.id),
+      })),
+      { id: "ctrl:settings", label: "Settings & Permissions", hint: "VCS, budgets, guard, broadcast", onRun: () => openControlsOn("controls") },
+      { id: "ctrl:wf", label: "Workflows & Schedules", hint: "Needs You queue, DAGs, cron jobs", onRun: () => openControlsOn("workflows") },
+      { id: "ctrl:imp", label: "Import, CLIs & MCP", hint: "T3/Claude/Codex import, updates, profiles", onRun: () => openControlsOn("connections") },
+      { id: "ctrl:usage", label: "Usage & Analytics", hint: "5h/7d quotas, spend charts, pricing", onRun: () => openControlsOn("usage") },
+      { id: "ctrl:diag", label: "Diagnostics & Storage", hint: "Host CPU/RAM, processes, vacuum", onRun: () => openControlsOn("diagnostics") },
+      { id: "ctrl:vault", label: "Secrets Vault", hint: "0600 local secrets & 1Password op://", onRun: () => openControlsOn("vault") },
+      { id: "connect", label: "Machines, QR & Themes", hint: "Switch host, pair device, 7 themes", onRun: () => setConnectOpen(true) },
+      {
+        id: "settle-all",
+        label: "Settle All Active Threads",
+        hint: activeWsForTools ? `Settle all in /${activeWsForTools}` : "Settle all active threads",
+        onRun: () => {
+          if (!activeHost) return;
+          Alert.alert("Settle All Active Threads?", "Move all active threads in this workspace to Settled?", [
+            { text: "Cancel", style: "cancel" },
+            {
+              text: "Settle All",
+              onPress: () => {
+                void duetApi
+                  .settleAll(activeHost, activeWsForTools || "")
+                  .then((r) => {
+                    showBriefHud(`Settled ${r.settled_count} thread(s)`, 2000);
+                    void syncHost(activeHost, { full: false, force: true, openRun: true });
+                  })
+                  .catch((e) => showBriefHud(e instanceof Error ? e.message : "Settle all failed", 2200));
+              },
+            },
+          ]);
+        },
+      },
+    ],
+    [activeHost, activeWsForTools, openControlsOn, openOverviewAnimated, setToolClearingJump, showBriefHud, startBlankChat, syncHost],
+  );
 
   if (booting) {
     return (
@@ -3379,19 +3639,7 @@ function DuetMobileInner() {
     }
   }
 
-  const activeWsForTools =
-    activeDetail?.run.workspace && activeDetail.run.workspace !== "home"
-      ? activeDetail.run.workspace
-      : selectedWsFilter && selectedWsFilter !== "home"
-        ? selectedWsFilter
-        : workspaces.find((w) => w !== "home");
-
-  const toolItems: Array<{ id: ToolId; title: string; short: string; sub: string; badge: string }> = [
-    { id: "files", title: "Files", short: "Files", sub: "Browse & read repo code", badge: "CODE" },
-    { id: "diff", title: "Diff & Radar", short: "Diff", sub: "Git changes, AI Audit, Merge Queue", badge: "GIT" },
-    { id: "terminal", title: "Live Shell", short: "Shell", sub: "Interactive PTY terminal", badge: "PTY" },
-    { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View & drive desktop windows", badge: "LIVE" },
-  ];
+  const toolItems = TOOL_ITEMS;
 
   return (
     <SafeAreaView
@@ -3521,6 +3769,8 @@ function DuetMobileInner() {
                 initialDir={fileJump?.dir}
                 initialPath={fileJump?.path}
                 initialLine={fileJump?.line}
+                onQuoteToChat={sendToolSnippetToChat}
+                onRunInLab={openCodeInLab}
               />
             )}
             {activeTool === "diff" && (
@@ -3530,6 +3780,7 @@ function DuetMobileInner() {
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
                 initialWorkspace={activeWsForTools}
+                onOpenRun={openRunById}
                 onFixInThread={(ws, prompt) => {
                   void startNewThread({
                     workspace: ws,
@@ -3567,6 +3818,30 @@ function DuetMobileInner() {
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
                 initialWorkspace={activeWsForTools || draftWorkspace || "home"}
+                onSendToChat={sendToolSnippetToChat}
+              />
+            )}
+            {activeTool === "preview" && (
+              <PreviewScreen
+                key={activeHost.id}
+                host={activeHost}
+                onSendToChat={sendToolSnippetToChat}
+              />
+            )}
+            {activeTool === "lab" && (
+              <CodeLabScreen
+                key={activeHost.id}
+                host={activeHost}
+                initialLanguage={labInitial?.lang}
+                initialCode={labInitial?.code}
+                onSendToChat={sendToolSnippetToChat}
+              />
+            )}
+            {activeTool === "devices" && (
+              <DeviceScreen
+                key={activeHost.id}
+                host={activeHost}
+                onSendToChat={sendToolSnippetToChat}
               />
             )}
           </View>
@@ -3616,7 +3891,16 @@ function DuetMobileInner() {
           drawerBadgeTone={drawerBadge.tone}
           onStartNewThread={handleStartNewThreadCb}
           onStartSideChat={handleStartSideChatCb}
-          onClearDraftParent={handleClearDraftParent}
+          onParkRun={handleToggleParkRun}
+          isParked={Boolean(openRunId && parkedRunIds[openRunId])}
+          onOpenGroupModal={(r) => {
+            setGroupAssignRun(r);
+            setGroupModalOpen(true);
+          }}
+          onClearDraftParent={() => {
+            setDraftSideContext(null);
+            handleClearDraftParent();
+          }}
           onStartRace={handleStartRaceCb}
           onVerifyRace={handleVerifyRaceCb}
           onAdoptRaceWinner={handleAdoptRaceWinnerCb}
@@ -3624,6 +3908,13 @@ function DuetMobileInner() {
           onOpenOverview={handleOpenOverviewZero}
           onNewChat={handleNewChatDefault}
           onOpenTools={handleOpenToolsSheet}
+          onOpenTool={setToolClearingJump}
+          onRunInLab={openCodeInLab}
+          onOpenSettings={() => openControlsOn("controls")}
+          onOpenRunById={openRunById}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
+          draftAppendText={draftAppendText}
+          onConsumedDraftAppend={() => setDraftAppendText("")}
           onOpenDiff={handleOpenDiffTool}
           onOpenUsage={handleOpenUsageControls}
           onSnoozeRun={handleSnoozeRun}
@@ -3964,10 +4255,10 @@ function DuetMobileInner() {
                   onPress={() => {
                     void Haptics.selectionAsync();
                     closeDrawer();
-                    openControlsOn("usage");
+                    setPaletteOpen(true);
                   }}
                 >
-                  <Text style={[styles.newBtnTxt, { color: theme.text }]}>Usage</Text>
+                  <Text style={[styles.newBtnTxt, { color: theme.accent }]}>⌘K</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.newBtn, { backgroundColor: theme.accent }]}
@@ -4020,6 +4311,7 @@ function DuetMobileInner() {
                   {(
                     [
                       { id: "active", label: `Active ${activeCounts.working}` },
+                      { id: "parked", label: `Park${activeCounts.parked ? ` ${activeCounts.parked}` : ""}` },
                       { id: "snoozed", label: `Snooze${activeCounts.snoozed ? ` ${activeCounts.snoozed}` : ""}` },
                       { id: "settled", label: `✓ ${activeCounts.settled}` },
                       { id: "vault", label: "Vault" },
@@ -4140,6 +4432,83 @@ function DuetMobileInner() {
                       </Pressable>
                     );
                   })}
+                </ScrollView>
+              )}
+
+              {/* Sub-filters (All / Running / Waiting / Unread), Sort & Thread Groups */}
+              {!drawerDrag && threadBucket !== "vault" && (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={{ flexGrow: 0 }}
+                  contentContainerStyle={[styles.wsStrip, { paddingTop: 0, paddingBottom: 6 }]}
+                >
+                  {(
+                    [
+                      { id: "all", label: "All" },
+                      { id: "running", label: "Running" },
+                      { id: "waiting", label: "Waiting" },
+                      { id: "unread", label: "Unread" },
+                    ] as const
+                  ).map((sf) => {
+                    const active = drawerSubFilter === sf.id;
+                    return (
+                      <Pressable
+                        key={sf.id}
+                        style={[
+                          styles.wsChip,
+                          {
+                            paddingVertical: 3,
+                            borderColor: active ? theme.accent : theme.border,
+                            backgroundColor: active ? theme.accentBg : "transparent",
+                          },
+                        ]}
+                        onPress={() => setDrawerSubFilter(sf.id)}
+                      >
+                        <Text style={[styles.wsChipTxt, { fontSize: 11, color: active ? theme.accent : theme.textMuted }]}>
+                          {sf.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                  <Pressable
+                    style={[styles.wsChip, { paddingVertical: 3, borderColor: theme.border }]}
+                    onPress={() => setDrawerSort((s) => (s === "updated" ? "created" : "updated"))}
+                  >
+                    <Text style={[styles.wsChipTxt, { fontSize: 11, color: theme.textMuted }]}>
+                      ⇅ {drawerSort === "updated" ? "Updated" : "Created"}
+                    </Text>
+                  </Pressable>
+                  {threadGroups.map((g) => {
+                    const active = selectedGroupFilter === g.id;
+                    return (
+                      <Pressable
+                        key={g.id}
+                        style={[
+                          styles.wsChip,
+                          {
+                            paddingVertical: 3,
+                            borderColor: active ? theme.accent : theme.border,
+                            backgroundColor: active ? theme.accentBg : "transparent",
+                          },
+                        ]}
+                        onPress={() => setSelectedGroupFilter(active ? null : g.id)}
+                      >
+                        <Text style={[styles.wsChipTxt, { fontSize: 11, color: active ? theme.accent : theme.textSoft }]}>
+                          {g.icon || "📁"} {g.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                  <Pressable
+                    style={[styles.wsChip, { paddingVertical: 3, borderColor: theme.borderStrong }]}
+                    onPress={() => {
+                      setGroupAssignRun(null);
+                      setGroupModalOpen(true);
+                    }}
+                  >
+                    <Text style={[styles.wsChipTxt, { fontSize: 11, color: theme.accent }]}>+ Group</Text>
+                  </Pressable>
                 </ScrollView>
               )}
 
@@ -4577,12 +4946,17 @@ function DuetMobileInner() {
                   </Pressable>
                 </View>
               ) : (
-              /* Drawer Footer: Quick Workspace Tools */
-              <View style={[styles.drawerFoot, { borderTopColor: theme.border }]}>
+              /* Drawer Footer: Quick Workspace Tools (horizontally scrollable for all 7 tools) */
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flexGrow: 0, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}
+                contentContainerStyle={[styles.drawerFoot, { borderTopWidth: 0 }]}
+              >
                 {toolItems.map((t) => (
                   <Pressable
                     key={t.id}
-                    style={[styles.drawerToolBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    style={[styles.drawerToolBtn, { minWidth: 64, borderColor: theme.border, backgroundColor: theme.bgCard }]}
                     onPress={() => {
                       void Haptics.selectionAsync();
                       closeDrawer();
@@ -4594,7 +4968,7 @@ function DuetMobileInner() {
                     </Text>
                   </Pressable>
                 ))}
-              </View>
+              </ScrollView>
               )}
             </SafeAreaView>
             {drawerDrag && (
@@ -4682,6 +5056,23 @@ function DuetMobileInner() {
             <Pressable
               style={({ pressed }) => [
                 styles.machinesRow,
+                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                pressStyle(pressed, 0.98),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                deferModal(() => setPaletteOpen(true));
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.accent, fontWeight: "700" }]}>
+                Command Palette (Quick Jump &amp; FTS Search)
+              </Text>
+              <Text style={{ color: theme.accent }}>⌘K</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.machinesRow,
                 { borderColor: theme.border, backgroundColor: theme.bgElevated },
                 pressStyle(pressed, 0.98),
               ]}
@@ -4705,7 +5096,41 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                openControlsOn("usage");
+                deferModal(() => openControlsOn("workflows"));
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Workflows, Needs You &amp; Schedules
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                deferModal(() => openControlsOn("connections"));
+              }}
+            >
+              <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                Import Threads, CLI Updates &amp; MCPs
+              </Text>
+              <Text style={{ color: theme.textMuted }}>›</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.machinesRow,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.98),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setToolsOpen(false);
+                deferModal(() => openControlsOn("usage"));
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
@@ -4722,7 +5147,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                openControlsOn("diagnostics");
+                deferModal(() => openControlsOn("diagnostics"));
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
@@ -4739,7 +5164,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                openControlsOn("vault");
+                deferModal(() => openControlsOn("vault"));
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
@@ -4756,7 +5181,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                openControlsOn("controls");
+                deferModal(() => openControlsOn("controls"));
               }}
             >
               <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
@@ -4773,7 +5198,7 @@ function DuetMobileInner() {
               onPress={() => {
                 void Haptics.selectionAsync();
                 setToolsOpen(false);
-                setConnectOpen(true);
+                deferModal(() => setConnectOpen(true));
               }}
             >
               <PulseDot color={connected ? theme.ok : theme.warn} size={8} active={!connected} />
@@ -4812,6 +5237,9 @@ function DuetMobileInner() {
               void syncHost(activeHost, { full: false, force: true, openRun: false });
               void loadRunDetail(runId);
             }}
+            onImported={() => {
+              void syncHost(activeHost, { full: false, force: true, openRun: false });
+            }}
           />
         </SafeAreaView>
       </Modal>
@@ -4822,7 +5250,11 @@ function DuetMobileInner() {
         onClose={() => setTriageRun(null)}
       >
         {triageRun && (
-          <View style={{ gap: 11, paddingBottom: 4 }}>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ gap: 11, paddingBottom: 8 }}
+          >
               <Text style={[styles.toolsSheetTitle, { color: theme.text }]} numberOfLines={1}>
                 {(triageRun.title || "").trim() || cleanSnippet(triageRun.prompt) || "Thread actions"}
               </Text>
@@ -4875,6 +5307,97 @@ function DuetMobileInner() {
                   pressStyle(pressed, 0.98),
                 ]}
                 onPress={() => {
+                  const r = triageRun;
+                  setTriageRun(null);
+                  closeDrawer();
+                  handleStartSideChatCb(r);
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.accent }]}>Start Side Chat</Text>
+                <Text style={{ color: theme.accent }}>↳</Text>
+              </Pressable>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
+                onPress={() => {
+                  const id = triageRun.id;
+                  setTriageRun(null);
+                  handleToggleParkRun(id);
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                  {parkedRunIds[triageRun.id] ? "Unpark Thread" : "Park Thread"}
+                </Text>
+                <Text style={{ color: theme.textMuted }}>◫</Text>
+              </Pressable>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
+                onPress={() => {
+                  const r = triageRun;
+                  setTriageRun(null);
+                  deferModal(() => {
+                    setGroupAssignRun(r);
+                    setGroupModalOpen(true);
+                  });
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>Assign Thread Group</Text>
+                <Text style={{ color: theme.textMuted }}>📁</Text>
+              </Pressable>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
+                onPress={() => {
+                  const r = triageRun;
+                  setTriageRun(null);
+                  void duetApi
+                    .updateRunMeta(activeHost, r.id, { pinned: !r.pinned })
+                    .then(() => syncHost(activeHost, { full: false, force: true, openRun: false }))
+                    .catch((e) => showBriefHud(e instanceof Error ? e.message : "Pin failed", 2000));
+                }}
+              >
+                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>
+                  {triageRun.pinned ? "Unpin Thread" : "Pin Thread"}
+                </Text>
+                <Text style={{ color: theme.textMuted }}>📌</Text>
+              </Pressable>
+              {triageRun.archived && (
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.machinesRow,
+                    { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                    pressStyle(pressed, 0.98),
+                  ]}
+                  onPress={() => {
+                    const id = triageRun.id;
+                    setTriageRun(null);
+                    void duetApi
+                      .unarchiveRun(activeHost, id)
+                      .then(() => syncHost(activeHost, { full: false, force: true, openRun: false }))
+                      .catch((e) => showBriefHud(e instanceof Error ? e.message : "Reopen failed", 2000));
+                  }}
+                >
+                  <Text style={[styles.machinesRowTxt, { color: theme.ok }]}>Reopen Thread</Text>
+                  <Text style={{ color: theme.ok }}>↺</Text>
+                </Pressable>
+              )}
+              <Pressable
+                style={({ pressed }) => [
+                  styles.machinesRow,
+                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                  pressStyle(pressed, 0.98),
+                ]}
+                onPress={() => {
                   const id = triageRun.id;
                   setTriageRun(null);
                   void handleRegenerateTitle(id);
@@ -4910,10 +5433,12 @@ function DuetMobileInner() {
                   const r = triageRun;
                   setTriageRun(null);
                   closeDrawer();
-                  setGuestShareRun({
-                    id: r.id,
-                    title: (r.title || "").trim() || cleanSnippet(r.prompt) || "Thread",
-                  });
+                  deferModal(() =>
+                    setGuestShareRun({
+                      id: r.id,
+                      title: (r.title || "").trim() || cleanSnippet(r.prompt) || "Thread",
+                    }),
+                  );
                 }}
               >
                 <Text style={[styles.machinesRowTxt, { color: theme.text }]}>Guest Share Link</Text>
@@ -4934,7 +5459,7 @@ function DuetMobileInner() {
                 <Text style={[styles.machinesRowTxt, { color: theme.warn }]}>Move to Archive Vault</Text>
                 <Text style={{ color: theme.textMuted }}>›</Text>
               </Pressable>
-          </View>
+          </ScrollView>
         )}
       </SheetModal>
 
@@ -4947,6 +5472,41 @@ function DuetMobileInner() {
           runId={guestShareRun.id}
           runTitle={guestShareRun.title}
           onClose={() => setGuestShareRun(null)}
+        />
+      )}
+
+      {/* Command Palette (Quick Jump, Recent MRU, Tools & FTS Search) */}
+      <CommandPaletteModal
+        visible={paletteOpen}
+        host={activeHost}
+        runs={runs}
+        recentRunIds={recentRunIds}
+        workspaces={workspaces}
+        actions={paletteActions}
+        onSelectRun={(r) => openRunById(r.id)}
+        onSelectWorkspace={(ws) => {
+          setSelectedWsFilter(ws === "home" ? null : ws);
+          setDraftWorkspace(ws);
+          openDrawer();
+        }}
+        onClose={() => setPaletteOpen(false)}
+      />
+
+      {/* Thread Group Manager & Assigner Modal */}
+      {activeHost && (
+        <ThreadGroupManagerModal
+          visible={groupModalOpen}
+          host={activeHost}
+          groups={threadGroups}
+          assignRun={groupAssignRun}
+          onClose={() => {
+            setGroupModalOpen(false);
+            setGroupAssignRun(null);
+          }}
+          onChanged={() => {
+            reloadThreadGroups();
+            void syncHost(activeHost, { full: false, force: true, openRun: false });
+          }}
         />
       )}
 

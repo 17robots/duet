@@ -7,7 +7,33 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/time"
+
+struct AgyAuthCache {
+  valid: bool,
+  logged_in: bool,
+  checked_at_ms: i64,
+  ttl_ms: i64,
+  fail_streak: u32,
+  bin_buf: [512]u8,
+  bin_len: usize,
+}
+
+g_agy_auth_lock: sync.Mutex
+g_agy_auth_cache: AgyAuthCache
+
+fn init_discovery_globals() {
+  g_agy_auth_lock = sync.mutex()
+}
+
+fn invalidate_agy_auth_cache() {
+  sync.lock(&g_agy_auth_lock)
+  g_agy_auth_cache.valid = false
+  g_agy_auth_cache.checked_at_ms = 0
+  g_agy_auth_cache.fail_streak = 0
+  sync.unlock(&g_agy_auth_lock)
+}
 
 fn ascii_lower(s: str) str in region {
   out := #alloc([]u8, s.len)
@@ -167,11 +193,53 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       return AuthProbe{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
     }
     if bin_path.len > 0 {
+      now_ms := unix_ms()
+      cached_hit := false
+      cached_logged := false
+      sync.lock(&g_agy_auth_lock)
+      if g_agy_auth_cache.valid &&
+        strings.from_bytes(g_agy_auth_cache.bin_buf[..g_agy_auth_cache.bin_len]) == bin_path &&
+        now_ms >= g_agy_auth_cache.checked_at_ms &&
+        (now_ms - g_agy_auth_cache.checked_at_ms) < g_agy_auth_cache.ttl_ms
+      {
+        cached_hit = true
+        cached_logged = g_agy_auth_cache.logged_in
+      }
+      sync.unlock(&g_agy_auth_lock)
+      if cached_hit {
+        if cached_logged {
+          return AuthProbe{ status: "logged_in", detail: "Antigravity Google session active" }
+        }
+        return AuthProbe{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
+      }
+
       argv: [3]str = [bin_path, "login", "--status"]
       cap := run_lab_cmd(bin_path, argv[..], ".") catch {
         break CmdCaptured{}
       }
-      if cap.exit.code == 0 {
+      ok_login := cap.exit.code == 0
+      sync.lock(&g_agy_auth_lock)
+      g_agy_auth_cache.valid = true
+      g_agy_auth_cache.logged_in = ok_login
+      g_agy_auth_cache.checked_at_ms = now_ms
+      g_agy_auth_cache.bin_len = copy_fixed(g_agy_auth_cache.bin_buf[..], bin_path)
+      if ok_login {
+        g_agy_auth_cache.fail_streak = 0
+        g_agy_auth_cache.ttl_ms = 300_000
+      } else {
+        if g_agy_auth_cache.fail_streak < 4 { g_agy_auth_cache.fail_streak += 1 }
+        ttl: i64 = 60_000
+        if g_agy_auth_cache.fail_streak == 2 {
+          ttl = 120_000
+        } else if g_agy_auth_cache.fail_streak == 3 {
+          ttl = 240_000
+        } else if g_agy_auth_cache.fail_streak >= 4 {
+          ttl = 300_000
+        }
+        g_agy_auth_cache.ttl_ms = ttl
+      }
+      sync.unlock(&g_agy_auth_lock)
+      if ok_login {
         return AuthProbe{ status: "logged_in", detail: "Antigravity Google session active" }
       }
     }

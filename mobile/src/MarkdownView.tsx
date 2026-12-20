@@ -1,8 +1,8 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { type AuthImageSource, authImageSource, openSafeExternalUrl } from "./api";
+import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { type AuthImageSource, authImageSource, duetApi, openSafeExternalUrl } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
@@ -237,9 +237,18 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
   return blocks;
 }
 
-const CodeBlock = memo(function CodeBlock({ lang, code }: { lang?: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({
+  lang,
+  code,
+  onRunInLab,
+}: {
+  lang?: string;
+  code: string;
+  onRunInLab?: (lang: string, code: string) => void;
+}) {
   const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
+  const [wrapped, setWrapped] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -271,21 +280,43 @@ const CodeBlock = memo(function CodeBlock({ lang, code }: { lang?: string; code:
     >
       <View style={[styles.codeHeader, { borderBottomColor: theme.border }]}>
         <Text style={[styles.codeLang, { color: theme.textMuted }]}>{lang || "code"}</Text>
-        <Pressable onPress={() => void onCopy()} hitSlop={8}>
-          <Text style={[styles.codeCopy, { color: theme.textSoft }]}>{copied ? "Copied" : "Copy"}</Text>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+          {onRunInLab && lang && !/^(text|txt|markdown|md|diff|json|yaml|toml)$/i.test(lang) ? (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onRunInLab(lang, code);
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: theme.accent }]}>▶ Lab</Text>
+            </Pressable>
+          ) : null}
+          <Pressable onPress={() => setWrapped((v) => !v)} hitSlop={8}>
+            <Text style={[styles.codeCopy, { color: wrapped ? theme.accent : theme.textMuted }]}>
+              Wrap
+            </Text>
+          </Pressable>
+          <Pressable onPress={() => void onCopy()} hitSlop={8}>
+            <Text style={[styles.codeCopy, { color: copied ? theme.ok : theme.textSoft }]}>
+              {copied ? "Copied" : "Copy"}
+            </Text>
+          </Pressable>
+        </View>
       </View>
-      <ScrollView
-        horizontal
-        nestedScrollEnabled
-        showsHorizontalScrollIndicator={false}
-        onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-        onScrollEndDrag={() => lockHorizontalSwipe(false)}
-      >
-        <Text style={[styles.codeText, { color: theme.text }]}>
-          {code}
-        </Text>
-      </ScrollView>
+      {wrapped ? (
+        <Text style={[styles.codeText, { color: theme.text }]}>{code}</Text>
+      ) : (
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={false}
+          onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+          onScrollEndDrag={() => lockHorizontalSwipe(false)}
+        >
+          <Text style={[styles.codeText, { color: theme.text }]}>{code}</Text>
+        </ScrollView>
+      )}
     </View>
   );
 });
@@ -294,23 +325,98 @@ const VisualCardBlock = memo(function VisualCardBlock({
   label,
   lang,
   code,
+  host,
+  onPreviewImage,
 }: {
   label: string;
   lang: string;
   code: string;
+  host?: PairedHost;
+  onPreviewImage?: (source: AuthImageSource, alt: string) => void;
 }) {
   const { theme } = useTheme();
   const [showCode, setShowCode] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewErr, setPreviewErr] = useState("");
+
+  useEffect(() => {
+    setPreviewUrl("");
+    setPreviewErr("");
+  }, [code, lang]);
+
+  const renderVisual = async () => {
+    if (!host || rendering) return;
+    setRendering(true);
+    setPreviewErr("");
+    try {
+      const htmlDoc =
+        lang === "svg"
+          ? `<!doctype html><html><body style="margin:0;padding:12px;background:transparent;display:flex;justify-content:center;">${code}</body></html>`
+          : code;
+      const res = await duetApi.htmlPreview(host, {
+        html: htmlDoc,
+        width: 640,
+        appearance: theme.mode === "light" ? "light" : "dark",
+      });
+      if (!res.ok || !res.screenshot_url) {
+        throw new Error(res.error || "Preview render unavailable");
+      }
+      setPreviewUrl(res.screenshot_url);
+    } catch (e) {
+      setPreviewErr(e instanceof Error ? e.message : "Could not render visual");
+    } finally {
+      setRendering(false);
+    }
+  };
+
+  const imgSrc = previewUrl ? authImageSource(host, previewUrl) : null;
+
   return (
     <View style={[styles.visualCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-      <Pressable style={styles.visualHead} onPress={() => setShowCode((v) => !v)}>
-        <Text style={[styles.visualTitle, { color: theme.accent }]}>
-          ◇ {label}
+      <View style={styles.visualHead}>
+        <Pressable style={{ flex: 1 }} onPress={() => setShowCode((v) => !v)}>
+          <Text style={[styles.visualTitle, { color: theme.accent }]}>◇ {label}</Text>
+        </Pressable>
+        {host && (
+          <Pressable
+            onPress={() => void renderVisual()}
+            disabled={rendering}
+            hitSlop={6}
+            style={{
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 6,
+              backgroundColor: theme.accentBg,
+              borderWidth: 1,
+              borderColor: theme.accentBorder,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>
+              {rendering ? "…" : previewUrl ? "↻ Render" : "Render"}
+            </Text>
+          </Pressable>
+        )}
+        <Pressable onPress={() => setShowCode((v) => !v)} hitSlop={6}>
+          <Text style={{ fontSize: 11.5, color: theme.textMuted }}>
+            {showCode ? "Hide ▾" : "Source ›"}
+          </Text>
+        </Pressable>
+      </View>
+      {rendering ? <ActivityIndicator color={theme.accent} style={{ paddingVertical: 12 }} /> : null}
+      {previewErr ? (
+        <Text style={{ color: theme.err, fontSize: 11, paddingHorizontal: 10, paddingBottom: 8 }}>
+          {previewErr}
         </Text>
-        <Text style={{ fontSize: 11.5, color: theme.textMuted }}>
-          {showCode ? "Hide source ▾" : "Source ›"}
-        </Text>
-      </Pressable>
+      ) : null}
+      {imgSrc ? (
+        <Pressable
+          onPress={() => onPreviewImage?.(imgSrc, label)}
+          style={{ padding: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}
+        >
+          <Image source={imgSrc} style={{ width: "100%", height: 220, borderRadius: 6 }} resizeMode="contain" />
+        </Pressable>
+      ) : null}
       {showCode && <CodeBlock lang={lang} code={code} />}
     </View>
   );
@@ -372,7 +478,9 @@ function renderInlineNodes(
   onOpenFile?: (path: string, line?: number) => void,
   hostActiveUrl?: string,
 ): React.ReactNode[] {
-  const parts = input.split(/(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*)/g);
+  const parts = input.split(
+    /(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*(?!\s)[^*]+(?<!\s)\*)/g,
+  );
   return parts.map((part, idx) => {
     if (!part) return null;
     const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
@@ -454,6 +562,20 @@ function renderInlineNodes(
         </Text>
       );
     }
+    if (part.startsWith("~~") && part.endsWith("~~") && part.length > 4) {
+      return (
+        <Text key={idx} style={{ textDecorationLine: "line-through", color: theme.textMuted }}>
+          {part.slice(2, -2)}
+        </Text>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return (
+        <Text key={idx} style={{ fontStyle: "italic" }}>
+          {part.slice(1, -1)}
+        </Text>
+      );
+    }
     return <Text key={idx}>{part}</Text>;
   });
 }
@@ -474,18 +596,20 @@ const MarkdownBlockView = memo(
     host,
     onOpenFile,
     onPreviewImage,
+    onRunInLab,
   }: {
     block: Block;
     theme: ReturnType<typeof useTheme>["theme"];
     host?: PairedHost;
     onOpenFile?: (path: string, line?: number) => void;
     onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+    onRunInLab?: (lang: string, code: string) => void;
   }) {
     const renderInline = (input: string) =>
       renderInlineNodes(input, theme, onOpenFile, host?.activeUrl);
 
     if (b.type === "code") {
-      return <CodeBlock lang={b.lang} code={b.text} />;
+      return <CodeBlock lang={b.lang} code={b.text} onRunInLab={onRunInLab} />;
     }
     if (b.type === "duet_ask") {
       return (
@@ -503,7 +627,15 @@ const MarkdownBlockView = memo(
       );
     }
     if (b.type === "visual_card") {
-      return <VisualCardBlock label={b.label} lang={b.lang} code={b.code} />;
+      return (
+        <VisualCardBlock
+          label={b.label}
+          lang={b.lang}
+          code={b.code}
+          host={host}
+          onPreviewImage={onPreviewImage}
+        />
+      );
     }
     if (b.type === "table") {
       return (
@@ -607,14 +739,36 @@ const MarkdownBlockView = memo(
     if (b.type === "list") {
       return (
         <View style={styles.list}>
-          {b.items.map((item, li) => (
-            <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
-              <Text style={[styles.bullet, { color: theme.textMuted }]}>{item.marker}</Text>
-              <Text style={[styles.body, { color: theme.text, flex: 1 }]}>
-                {renderInline(item.text)}
-              </Text>
-            </View>
-          ))}
+          {b.items.map((item, li) => {
+            const taskM = /^\[( |x|X)\]\s+(.*)$/.exec(item.text);
+            const checked = taskM ? taskM[1].toLowerCase() === "x" : false;
+            const bodyText = taskM ? taskM[2] : item.text;
+            const markerTxt = taskM ? (checked ? "☑" : "☐") : item.marker;
+            return (
+              <View key={li} style={[styles.listRow, { paddingLeft: 10 + item.depth * 16 }]}>
+                <Text
+                  style={[
+                    styles.bullet,
+                    { color: taskM ? (checked ? theme.ok : theme.textMuted) : theme.textMuted },
+                  ]}
+                >
+                  {markerTxt}
+                </Text>
+                <Text
+                  style={[
+                    styles.body,
+                    {
+                      color: checked ? theme.textMuted : theme.text,
+                      textDecorationLine: checked ? "line-through" : "none",
+                      flex: 1,
+                    },
+                  ]}
+                >
+                  {renderInline(bodyText)}
+                </Text>
+              </View>
+            );
+          })}
         </View>
       );
     }
@@ -631,6 +785,7 @@ const MarkdownBlockView = memo(
     prev.host?.token === next.host?.token &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onPreviewImage === next.onPreviewImage &&
+    prev.onRunInLab === next.onRunInLab &&
     blockEqual(prev.block, next.block),
 );
 
@@ -659,11 +814,13 @@ export const MarkdownView = memo(function MarkdownView({
   host,
   onOpenFile,
   onPreviewImage,
+  onRunInLab,
 }: {
   text: string;
   host?: PairedHost;
   onOpenFile?: (path: string, line?: number) => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  onRunInLab?: (lang: string, code: string) => void;
 }) {
   const { theme } = useTheme();
   const prefixCacheRef = useRef<{ prefix: string; blocks: Block[]; isSplitPrefix: boolean }>({
@@ -721,6 +878,7 @@ export const MarkdownView = memo(function MarkdownView({
           host={host}
           onOpenFile={onOpenFile}
           onPreviewImage={onPreviewImage}
+          onRunInLab={onRunInLab}
         />
       ))}
     </View>

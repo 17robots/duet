@@ -3,7 +3,11 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
+  Image,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,9 +16,10 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { duetApi } from "./api";
+import { authImageSource, duetApi } from "./api";
+import { MarkdownView } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
-import type { FileReadResponse, FileTreeEntry, PairedHost } from "./types";
+import type { FileReadResponse, FileSearchHit, FileTreeEntry, PairedHost } from "./types";
 
 interface FilesScreenProps {
   host: PairedHost;
@@ -23,6 +28,8 @@ interface FilesScreenProps {
   initialDir?: string;
   initialPath?: string;
   initialLine?: number;
+  onQuoteToChat?: (snippet: string) => void;
+  onRunInLab?: (lang: string, code: string) => void;
 }
 
 const CODE_LINE_HEIGHT = 20;
@@ -34,6 +41,8 @@ export function FilesScreen({
   initialDir,
   initialPath,
   initialLine,
+  onQuoteToChat,
+  onRunInLab,
 }: FilesScreenProps) {
   const { theme } = useTheme();
   const { width: winWidth } = useWindowDimensions();
@@ -57,6 +66,18 @@ export function FilesScreen({
   const [treeErr, setTreeErr] = useState("");
   const [fileErr, setFileErr] = useState("");
   const [copied, setCopied] = useState(false);
+  const [browseMode, setBrowseMode] = useState<"files" | "search">("files");
+  const [contentQuery, setContentQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<FileSearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [mdPreview, setMdPreview] = useState(false);
+  const [inspectData, setInspectData] = useState<Record<string, unknown> | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [newPathModal, setNewPathModal] = useState<"create_file" | "create_dir" | "rename" | null>(null);
+  const [newPathInput, setNewPathInput] = useState("");
 
   const mountedRef = useRef(true);
   const treeSeqRef = useRef(0);
@@ -109,6 +130,10 @@ export function FilesScreen({
         const res = await duetApi.filesRead(host, path, targetDir);
         if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(res);
+        setEditDraft(res.content || "");
+        setEditing(false);
+        setMdPreview(false);
+        setInspectData(null);
       } catch (err) {
         if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(null);
@@ -172,20 +197,132 @@ export function FilesScreen({
     }, 1400);
   };
 
+  const searchSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (browseMode !== "search") return;
+    const q = contentQuery.trim();
+    if (q.length < 2) {
+      searchSeqRef.current += 1;
+      setSearchHits([]);
+      setSearching(false);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    const t = setTimeout(() => {
+      setSearching(true);
+      void duetApi
+        .filesSearch(host, activeDir, q)
+        .then((res) => {
+          if (mountedRef.current && searchSeqRef.current === seq) {
+            setSearchHits(res.hits || []);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current && searchSeqRef.current === seq) setSearchHits([]);
+        })
+        .finally(() => {
+          if (mountedRef.current && searchSeqRef.current === seq) setSearching(false);
+        });
+    }, 260);
+    return () => clearTimeout(t);
+  }, [browseMode, contentQuery, host, activeDir]);
+
+  const handleSaveFile = async () => {
+    if (!selectedPath || savingFile) return;
+    setSavingFile(true);
+    try {
+      const res = await duetApi.filesWrite(host, activeDir, selectedPath, editDraft);
+      if (!res.ok) throw new Error(res.error || "Save failed");
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setFileData((prev) =>
+        prev ? { ...prev, content: editDraft, size: res.size ?? editDraft.length } : prev,
+      );
+      setEditing(false);
+    } catch (e) {
+      Alert.alert("Save failed", e instanceof Error ? e.message : "Could not save file");
+    } finally {
+      setSavingFile(false);
+    }
+  };
+
+  const handleFileOp = async () => {
+    const val = newPathInput.trim();
+    if (!newPathModal || !val) return;
+    try {
+      if (newPathModal === "rename" && selectedPath) {
+        const res = await duetApi.filesOps(host, activeDir, "rename", selectedPath, val);
+        if (!res.ok) throw new Error(res.error || "Rename failed");
+        setSelectedPath(val);
+      } else if (newPathModal === "create_file" || newPathModal === "create_dir") {
+        const res = await duetApi.filesOps(host, activeDir, newPathModal, val);
+        if (!res.ok) throw new Error(res.error || "Operation failed");
+      }
+      setNewPathModal(null);
+      setNewPathInput("");
+      void loadTree();
+    } catch (e) {
+      Alert.alert("File operation failed", e instanceof Error ? e.message : "Failed");
+    }
+  };
+
+  const handleDeleteFile = () => {
+    if (!selectedPath) return;
+    Alert.alert("Delete File?", `Permanently delete ${selectedPath}?`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          void duetApi
+            .filesOps(host, activeDir, "delete", selectedPath)
+            .then((res) => {
+              if (!res.ok) throw new Error(res.error || "Delete failed");
+              setSelectedPath(null);
+              setFileData(null);
+              void loadTree();
+            })
+            .catch((e) => Alert.alert("Delete failed", e instanceof Error ? e.message : "Failed"));
+        },
+      },
+    ]);
+  };
+
+  const handleInspectFile = async () => {
+    if (!selectedPath || inspecting) return;
+    setInspecting(true);
+    try {
+      const res = await duetApi.filesInspect(host, { dir: activeDir, path: selectedPath });
+      setInspectData(res);
+    } catch (e) {
+      Alert.alert("Inspect failed", e instanceof Error ? e.message : "Unsupported format");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
   const renderCodeLine = useCallback(
     ({ item, index }: { item: string; index: number }) => {
       const num = index + 1;
       const hl = highlightLine > 0 && num === highlightLine;
       return (
-        <View style={[styles.codeLine, hl && { backgroundColor: theme.accentBg }]}>
+        <Pressable
+          onPress={() => {
+            setHighlightLine(num);
+            if (onQuoteToChat && selectedPath) {
+              void Haptics.selectionAsync();
+            }
+          }}
+          style={[styles.codeLine, hl && { backgroundColor: theme.accentBg }]}
+        >
           <Text style={[styles.lnNum, { color: hl ? theme.accent : theme.textDim }]}>{num}</Text>
           <Text style={[styles.lnTxt, { color: theme.text }]} numberOfLines={1}>
             {item || " "}
           </Text>
-        </View>
+        </Pressable>
       );
     },
-    [highlightLine, theme.accentBg, theme.accent, theme.textDim, theme.text],
+    [highlightLine, theme.accentBg, theme.accent, theme.textDim, theme.text, onQuoteToChat, selectedPath],
   );
 
   const renderFileRow = useCallback(
@@ -210,6 +347,30 @@ export function FilesScreen({
 
   // Code Viewer Mode when a file is open
   if (selectedPath) {
+    const isImage = /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(selectedPath);
+    const isMarkdown = /\.(md|markdown|mdx)$/i.test(selectedPath);
+    const rawImgSrc = isImage
+      ? authImageSource(
+          host,
+          `/api/files/raw?dir=${encodeURIComponent(activeDir)}&path=${encodeURIComponent(selectedPath)}`,
+        )
+      : null;
+    const ext = selectedPath.split(".").pop()?.toLowerCase() || "";
+    const labLangMap: Record<string, string> = {
+      ts: "ts",
+      tsx: "ts",
+      js: "ts",
+      py: "python",
+      sh: "bash",
+      dyn: "dyn",
+      go: "go",
+      rs: "rust",
+      lua: "lua",
+      c: "c",
+      zig: "zig",
+    };
+    const runnableLang = labLangMap[ext];
+
     return (
       <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
         <View style={[styles.viewerHead, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
@@ -220,6 +381,8 @@ export function FilesScreen({
               setSelectedPath(null);
               setFileData(null);
               setLoadingFile(false);
+              setEditing(false);
+              setInspectData(null);
             }}
             style={styles.backBtn}
             hitSlop={10}
@@ -239,13 +402,129 @@ export function FilesScreen({
               {highlightLine > 0 ? ` · L${highlightLine}` : ""}
             </Text>
           </View>
+          {editing ? (
+            <Pressable
+              style={[styles.miniPill, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+              onPress={() => void handleSaveFile()}
+              disabled={savingFile}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>
+                {savingFile ? "Saving…" : "Save"}
+              </Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => void handleCopy()}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>{copied ? "Copied" : "Copy"}</Text>
+            </Pressable>
+          )}
+        </View>
+
+        {/* Secondary Action Strip */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
+          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6 }}
+        >
+          {Boolean(fileData && !fileData.binary && !isImage && !loadingFile) && (
+            <Pressable
+              style={[styles.miniPill, { borderColor: editing ? theme.accent : theme.border, backgroundColor: editing ? theme.accentBg : theme.bgElevated }]}
+              onPress={() => {
+                if (editing) {
+                  setEditDraft(fileData?.content || "");
+                  setEditing(false);
+                } else {
+                  setEditDraft(fileData?.content || "");
+                  setEditing(true);
+                }
+              }}
+            >
+              <Text style={[styles.miniPillTxt, { color: editing ? theme.accent : theme.textSoft }]}>
+                {editing ? "Cancel Edit" : "✎ Edit"}
+              </Text>
+            </Pressable>
+          )}
+          {isMarkdown && !editing && (
+            <Pressable
+              style={[styles.miniPill, { borderColor: mdPreview ? theme.accent : theme.border, backgroundColor: mdPreview ? theme.accentBg : theme.bgElevated }]}
+              onPress={() => setMdPreview((v) => !v)}
+            >
+              <Text style={[styles.miniPillTxt, { color: mdPreview ? theme.accent : theme.textSoft }]}>
+                {mdPreview ? "Code" : "Preview MD"}
+              </Text>
+            </Pressable>
+          )}
+          {onQuoteToChat && (
+            <Pressable
+              style={[styles.miniPill, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+              onPress={() => {
+                const ref = highlightLine > 0 ? `@${selectedPath}#L${highlightLine}` : `@${selectedPath}`;
+                onQuoteToChat(ref);
+              }}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.accent }]}>
+                Quote {highlightLine > 0 ? `L${highlightLine}` : "File"} →
+              </Text>
+            </Pressable>
+          )}
+          {Boolean(onRunInLab && runnableLang && fileData?.content) && (
+            <Pressable
+              style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              onPress={() => {
+                if (onRunInLab && runnableLang && fileData?.content) {
+                  onRunInLab(runnableLang, fileData.content);
+                }
+              }}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>▶ Lab</Text>
+            </Pressable>
+          )}
           <Pressable
             style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-            onPress={() => void handleCopy()}
+            onPress={() => void handleInspectFile()}
           >
-            <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>{copied ? "Copied" : "Copy"}</Text>
+            <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>
+              {inspecting ? "…" : "Inspect"}
+            </Text>
           </Pressable>
-        </View>
+          <Pressable
+            style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            onPress={() => {
+              setNewPathInput(selectedPath);
+              setNewPathModal("rename");
+            }}
+          >
+            <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>Rename</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.miniPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+            onPress={handleDeleteFile}
+          >
+            <Text style={[styles.miniPillTxt, { color: theme.err }]}>Delete</Text>
+          </Pressable>
+        </ScrollView>
+
+        {newPathModal === "rename" && (
+          <View style={{ flexDirection: "row", gap: 6, padding: 10, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
+            <TextInput
+              style={[styles.searchInput, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.borderStrong, color: theme.text }]}
+              value={newPathInput}
+              onChangeText={setNewPathInput}
+              placeholder="New relative path…"
+              placeholderTextColor={theme.textDim}
+              autoCapitalize="none"
+            />
+            <Pressable style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center" }]} onPress={() => void handleFileOp()}>
+              <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>Apply</Text>
+            </Pressable>
+            <Pressable style={[styles.miniPill, { borderColor: theme.border, justifyContent: "center" }]} onPress={() => setNewPathModal(null)}>
+              <Text style={[styles.miniPillTxt, { color: theme.textMuted }]}>✕</Text>
+            </Pressable>
+          </View>
+        )}
 
         {loadingFile ? (
           <View style={styles.center}>
@@ -261,10 +540,60 @@ export function FilesScreen({
               <Text style={[styles.miniPillTxt, { color: theme.text }]}>Retry</Text>
             </Pressable>
           </View>
+        ) : inspectData ? (
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14 }}>
+            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
+              <Text style={{ color: theme.accent, fontWeight: "700", fontSize: 13 }}>File Inspector</Text>
+              <Pressable onPress={() => setInspectData(null)}>
+                <Text style={{ color: theme.textMuted, fontSize: 12 }}>Close Inspector</Text>
+              </Pressable>
+            </View>
+            <Text selectable style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft, lineHeight: 17 }}>
+              {JSON.stringify(inspectData, null, 2).slice(0, 14000)}
+            </Text>
+          </ScrollView>
+        ) : rawImgSrc ? (
+          <View style={styles.center}>
+            <Image source={rawImgSrc} style={{ width: "100%", height: 380 }} resizeMode="contain" />
+          </View>
         ) : fileData?.binary ? (
           <View style={styles.center}>
             <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>Binary file ({fileData.size} bytes)</Text>
+            <Pressable
+              style={[styles.retryBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+              onPress={() => void handleInspectFile()}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.accent }]}>Inspect Archive / DB / Doc</Text>
+            </Pressable>
           </View>
+        ) : editing ? (
+          <KeyboardAvoidingView
+            style={{ flex: 1 }}
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+          >
+            <TextInput
+              style={{
+                flex: 1,
+                padding: 12,
+                fontFamily: MONO_FONT,
+                fontSize: 12,
+                lineHeight: 19,
+                color: theme.text,
+                backgroundColor: theme.bgCode,
+                textAlignVertical: "top",
+              }}
+              value={editDraft}
+              onChangeText={setEditDraft}
+              multiline
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+            />
+          </KeyboardAvoidingView>
+        ) : mdPreview && fileData?.content ? (
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14 }}>
+            <MarkdownView text={fileData.content} host={host} />
+          </ScrollView>
         ) : (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1 }}>
             <FlatList
@@ -332,26 +661,133 @@ export function FilesScreen({
         })}
       </ScrollView>
 
-      <View style={styles.searchWrap}>
+      <View style={[styles.searchWrap, { flexDirection: "row", gap: 6, alignItems: "center" }]}>
+        <Pressable
+          style={[
+            styles.miniPill,
+            {
+              borderColor: browseMode === "files" ? theme.accent : theme.border,
+              backgroundColor: browseMode === "files" ? theme.accentBg : theme.bgElevated,
+            },
+          ]}
+          onPress={() => setBrowseMode("files")}
+        >
+          <Text style={[styles.miniPillTxt, { color: browseMode === "files" ? theme.accent : theme.textMuted }]}>
+            Files
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[
+            styles.miniPill,
+            {
+              borderColor: browseMode === "search" ? theme.accent : theme.border,
+              backgroundColor: browseMode === "search" ? theme.accentBg : theme.bgElevated,
+            },
+          ]}
+          onPress={() => setBrowseMode("search")}
+        >
+          <Text style={[styles.miniPillTxt, { color: browseMode === "search" ? theme.accent : theme.textMuted }]}>
+            Grep
+          </Text>
+        </Pressable>
         <TextInput
           style={[
             styles.searchInput,
             {
+              flex: 1,
               backgroundColor: theme.bgInput,
               borderColor: theme.border,
               color: theme.text,
             },
           ]}
-          placeholder="Filter files…"
+          placeholder={browseMode === "files" ? "Filter files…" : "Search code across repo…"}
           placeholderTextColor={theme.textDim}
-          value={filter}
-          onChangeText={setFilter}
+          value={browseMode === "files" ? filter : contentQuery}
+          onChangeText={browseMode === "files" ? setFilter : setContentQuery}
           autoCapitalize="none"
           autoCorrect={false}
         />
+        <Pressable
+          style={[styles.miniPill, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+          onPress={() => {
+            Alert.alert("New Item", "Create a file or directory", [
+              {
+                text: "New File",
+                onPress: () => {
+                  setNewPathInput("");
+                  setNewPathModal("create_file");
+                },
+              },
+              {
+                text: "New Folder",
+                onPress: () => {
+                  setNewPathInput("");
+                  setNewPathModal("create_dir");
+                },
+              },
+              { text: "Cancel", style: "cancel" },
+            ]);
+          }}
+        >
+          <Text style={[styles.miniPillTxt, { color: theme.accent }]}>+ New</Text>
+        </Pressable>
       </View>
 
-      {loadingTree ? (
+      {(newPathModal === "create_file" || newPathModal === "create_dir") && (
+        <View style={{ flexDirection: "row", gap: 6, paddingHorizontal: 14, paddingBottom: 8 }}>
+          <TextInput
+            style={[styles.searchInput, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.borderStrong, color: theme.text }]}
+            value={newPathInput}
+            onChangeText={setNewPathInput}
+            placeholder={newPathModal === "create_file" ? "src/newFile.ts" : "src/newFolder"}
+            placeholderTextColor={theme.textDim}
+            autoCapitalize="none"
+            autoFocus
+          />
+          <Pressable style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center" }]} onPress={() => void handleFileOp()}>
+            <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>Create</Text>
+          </Pressable>
+          <Pressable style={[styles.miniPill, { borderColor: theme.border, justifyContent: "center" }]} onPress={() => setNewPathModal(null)}>
+            <Text style={[styles.miniPillTxt, { color: theme.textMuted }]}>✕</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {browseMode === "search" ? (
+        searching ? (
+          <View style={styles.center}>
+            <ActivityIndicator color={theme.accent} />
+          </View>
+        ) : (
+          <FlatList
+            data={searchHits}
+            keyExtractor={(item, idx) => `${item.path}:${item.line}:${idx}`}
+            contentContainerStyle={styles.listContent}
+            renderItem={({ item }) => (
+              <Pressable
+                style={[styles.fileRow, { borderBottomColor: theme.border }]}
+                onPress={() => void openFile(item.path, item.line)}
+              >
+                <Text style={[styles.rowPath, { color: theme.accent }]} numberOfLines={1}>
+                  {item.path}:{item.line}
+                </Text>
+                <Text style={[styles.rowName, { color: theme.textSoft, fontFamily: MONO_FONT, fontSize: 12 }]} numberOfLines={2}>
+                  {item.text.trim()}
+                </Text>
+              </Pressable>
+            )}
+            ListEmptyComponent={
+              <View style={styles.center}>
+                <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                  {contentQuery.trim().length < 2
+                    ? "Type at least 2 characters to search code."
+                    : "No matches found."}
+                </Text>
+              </View>
+            }
+          />
+        )
+      ) : loadingTree ? (
         <View style={styles.center}>
           <ActivityIndicator color={theme.accent} />
         </View>

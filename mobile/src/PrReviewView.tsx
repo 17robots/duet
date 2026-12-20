@@ -2,8 +2,6 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,6 +12,7 @@ import {
 import { duetApi, openSafeExternalUrl } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, PrFullResponse } from "./types";
+import { contrastOnFill } from "./ui";
 
 interface PrReviewViewProps {
   host: PairedHost;
@@ -22,6 +21,7 @@ interface PrReviewViewProps {
   prTitleHint?: string;
   prUrlHint?: string;
   onSelectPrNumber?: (num: string) => void;
+  onOpenRun?: (runId: string) => void;
   onBack?: () => void;
 }
 
@@ -38,6 +38,7 @@ export function PrReviewView({
   prTitleHint,
   prUrlHint,
   onSelectPrNumber,
+  onOpenRun,
   onBack,
 }: PrReviewViewProps) {
   const { theme } = useTheme();
@@ -57,6 +58,12 @@ export function PrReviewView({
   const [reviewerInput, setReviewerInput] = useState("");
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
   const [confirmMerge, setConfirmMerge] = useState(false);
+  const [deleteBranchOnMerge, setDeleteBranchOnMerge] = useState(true);
+  const [stripAiCredits, setStripAiCredits] = useState(false);
+  const [inlinePath, setInlinePath] = useState("");
+  const [inlineLine, setInlineLine] = useState("");
+  const [inlineBody, setInlineBody] = useState("");
+  const [reactOpenId, setReactOpenId] = useState<string | null>(null);
 
   const loadReqIdRef = useRef(0);
 
@@ -169,19 +176,66 @@ export function PrReviewView({
     }
   };
 
-  const handleReact = async (commentId: string) => {
+  const handleReact = async (commentId: string, reaction = "THUMBS_UP") => {
     if (busy || !commentId) return;
     setBusy(true);
+    setErr("");
+    setReactOpenId(null);
     try {
-      await duetApi.prReviewAction(host, prNumber, "react", {
+      const res = await duetApi.prReviewAction(host, prNumber, "react", {
         dir,
         comment_id: commentId,
-        reaction: "THUMBS_UP",
+        reaction,
       });
+      if (!res.ok) {
+        setErr(res.error || "Reaction failed");
+      } else {
+        void Haptics.selectionAsync();
+        void load();
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Reaction failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitInlineComment = async () => {
+    if (busy || !inlinePath.trim() || !inlineBody.trim()) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await duetApi.prReviewAction(host, prNumber, "comment", {
+        dir,
+        path: inlinePath.trim(),
+        line: Number(inlineLine) || 1,
+        body: inlineBody.trim(),
+      });
+      if (!res.ok) setErr(res.error || "Inline comment failed");
+      else {
+        setInlinePath("");
+        setInlineLine("");
+        setInlineBody("");
+        setStatusMsg("Inline comment posted.");
+        void load();
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Inline comment failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleViewed = async (filePath: string, currentlyViewed: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    setErr("");
+    try {
+      await duetApi.prViewedSet(host, prNumber, dir, filePath, !currentlyViewed);
       void Haptics.selectionAsync();
       void load();
-    } catch {
-      // ignore
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Could not update reviewed state");
     } finally {
       setBusy(false);
     }
@@ -193,13 +247,20 @@ export function PrReviewView({
     setErr("");
     setStatusMsg("");
     try {
-      const res = await duetApi.prMutate(host, prNumber, { dir, action, value, method });
+      const res = await duetApi.prMutate(host, prNumber, {
+        dir,
+        action,
+        value,
+        method,
+        delete_branch: deleteBranchOnMerge,
+        strip_agent_credits: stripAiCredits,
+      });
       if (!res.ok) setErr(res.error || `PR ${action} failed`);
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setStatusMsg(res.output?.trim() || `Updated (${action}).`);
-        if (action === "label_add") setLabelInput("");
-        if (action === "reviewer_add") setReviewerInput("");
+        if (action === "add_label") setLabelInput("");
+        if (action === "add_reviewer") setReviewerInput("");
         setConfirmMerge(false);
         void load();
       }
@@ -240,11 +301,7 @@ export function PrReviewView({
   const loc = data?.loc_breakdown;
 
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1 }}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-    <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.topRow}>
         {onBack ? (
           <Pressable
@@ -350,6 +407,92 @@ export function PrReviewView({
             </>
           )}
 
+          {/* PR Description, Linked Threads & Conversation */}
+          {pr?.body ? (
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 11 }]}>
+              <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0, marginBottom: 4 }]}>DESCRIPTION</Text>
+              <Text selectable style={[styles.commentBody, { color: theme.textSoft }]}>{pr.body}</Text>
+            </View>
+          ) : null}
+
+          {(data?.linked_threads ?? []).length > 0 && (
+            <View style={styles.btnWrap}>
+              {(data?.linked_threads ?? []).map((lt) => (
+                <Pressable
+                  key={lt.run_id}
+                  onPress={() => onOpenRun?.(lt.run_id)}
+                  style={[styles.labelChip, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
+                >
+                  <Text style={[styles.tinyTxt, { color: theme.accent }]}>
+                    🧵 {lt.title || lt.run_id.slice(0, 8)} →
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
+
+          {(pr?.comments ?? []).length > 0 && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+                CONVERSATION ({(pr?.comments ?? []).length})
+              </Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                {(pr?.comments ?? []).slice(-10).map((cm, idx) => (
+                  <View
+                    key={cm.id || idx}
+                    style={[
+                      styles.threadBlock,
+                      idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                    ]}
+                  >
+                    <Text style={[styles.commentAuthor, { color: theme.text }]}>
+                      {authorName(cm.author)}
+                    </Text>
+                    <Text selectable style={[styles.commentBody, { color: theme.textSoft }]}>
+                      {cm.body}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          )}
+
+          {(() => {
+            const prFilePaths = (pr?.files ?? [])
+              .map((f) => (typeof f === "string" ? f : f?.path || ""))
+              .filter(Boolean);
+            const allFiles = Array.from(
+              new Set([...prFilePaths, ...(data?.viewed_files ?? []), ...(data?.stale_viewed_files ?? [])]),
+            );
+            if (allFiles.length === 0) return null;
+            const viewedCount = allFiles.filter((fp) => (data?.viewed_files ?? []).includes(fp)).length;
+            return (
+              <>
+                <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+                  REVIEWED FILES ({viewedCount}/{allFiles.length})
+                </Text>
+                <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 10, gap: 6 }]}>
+                  {allFiles.map((fp) => {
+                    const isViewed = (data?.viewed_files ?? []).includes(fp);
+                    const isStale = (data?.stale_viewed_files ?? []).includes(fp);
+                    return (
+                      <Pressable
+                        key={fp}
+                        onPress={() => void handleToggleViewed(fp, isViewed)}
+                        style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                      >
+                        <Text style={[styles.mono, { color: isViewed ? theme.textMuted : theme.textSoft, flex: 1 }]} numberOfLines={1}>
+                          {isViewed ? "☑" : "☐"} {fp}
+                        </Text>
+                        {isStale ? <Text style={[styles.tinyTxt, { color: theme.warn }]}>changed</Text> : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            );
+          })()}
+
           {/* Submit Code Review */}
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>SUBMIT REVIEW</Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 11, gap: 8 }]}>
@@ -370,7 +513,7 @@ export function PrReviewView({
                 disabled={busy}
                 onPress={() => void submitReview("APPROVE")}
               >
-                <Text style={[styles.actTxt, { color: "#fff" }]}>Approve</Text>
+                <Text style={[styles.actTxt, { color: contrastOnFill(theme.ok) }]}>Approve</Text>
               </Pressable>
               <Pressable
                 style={[styles.actBtn, { borderWidth: 1, borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
@@ -425,12 +568,35 @@ export function PrReviewView({
                     <View key={c.id} style={styles.commentItem}>
                       <View style={styles.commentHead}>
                         <Text style={[styles.commentAuthor, { color: theme.text }]}>{c.author}</Text>
-                        <Pressable onPress={() => void handleReact(c.id)}>
+                        <Pressable onPress={() => setReactOpenId((cur) => (cur === c.id ? null : c.id))}>
                           <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>
-                            👍 {c.reactions?.THUMBS_UP || ""}
+                            👍 {c.reactions?.THUMBS_UP || ""} +
                           </Text>
                         </Pressable>
                       </View>
+                      {reactOpenId === c.id && (
+                        <View style={[styles.btnWrap, { marginVertical: 4 }]}>
+                          {(
+                            [
+                              { k: "THUMBS_UP", e: "👍" },
+                              { k: "HEART", e: "❤️" },
+                              { k: "HOORAY", e: "🎉" },
+                              { k: "ROCKET", e: "🚀" },
+                              { k: "EYES", e: "👀" },
+                              { k: "CONFUSED", e: "😕" },
+                              { k: "THUMBS_DOWN", e: "👎" },
+                            ] as const
+                          ).map((r) => (
+                            <Pressable
+                              key={r.k}
+                              onPress={() => void handleReact(c.id, r.k)}
+                              style={[styles.tinyBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                            >
+                              <Text style={{ fontSize: 12 }}>{r.e}</Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      )}
                       <Text style={[styles.commentBody, { color: theme.textSoft }]}>{c.body}</Text>
                     </View>
                   ))}
@@ -464,6 +630,45 @@ export function PrReviewView({
             )}
           </View>
 
+          {/* Add New Inline File/Line Comment */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>NEW INLINE COMMENT</Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 10, gap: 7 }]}>
+            <View style={styles.inlineRow}>
+              <TextInput
+                style={[styles.inlineInput, { flex: 2, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                placeholder="src/file.ts"
+                placeholderTextColor={theme.textDim}
+                value={inlinePath}
+                onChangeText={setInlinePath}
+                autoCapitalize="none"
+              />
+              <TextInput
+                style={[styles.inlineInput, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                placeholder="Line #"
+                placeholderTextColor={theme.textDim}
+                keyboardType="number-pad"
+                value={inlineLine}
+                onChangeText={setInlineLine}
+              />
+            </View>
+            <View style={styles.inlineRow}>
+              <TextInput
+                style={[styles.inlineInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                placeholder="Inline comment text…"
+                placeholderTextColor={theme.textDim}
+                value={inlineBody}
+                onChangeText={setInlineBody}
+              />
+              <Pressable
+                style={[styles.smallBtn, { backgroundColor: theme.accent, borderColor: theme.accent }]}
+                disabled={busy || !inlinePath.trim() || !inlineBody.trim()}
+                onPress={() => void handleSubmitInlineComment()}
+              >
+                <Text style={[styles.smallTxt, { color: theme.accentText }]}>Post</Text>
+              </Pressable>
+            </View>
+          </View>
+
           {/* Labels, Reviewers, Auto-Merge & Merge Controls */}
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>
             LABELS, REVIEWERS &amp; MERGE
@@ -475,7 +680,7 @@ export function PrReviewView({
                   <Pressable
                     key={lbl}
                     style={[styles.labelChip, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
-                    onPress={() => void handleMutate("label_remove", lbl)}
+                    onPress={() => void handleMutate("remove_label", lbl)}
                   >
                     <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{lbl} ×</Text>
                   </Pressable>
@@ -494,7 +699,7 @@ export function PrReviewView({
               <Pressable
                 style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                 disabled={!labelInput.trim() || busy}
-                onPress={() => void handleMutate("label_add", labelInput.trim())}
+                onPress={() => void handleMutate("add_label", labelInput.trim())}
               >
                 <Text style={[styles.smallTxt, { color: theme.text }]}>+ Label</Text>
               </Pressable>
@@ -511,7 +716,7 @@ export function PrReviewView({
               <Pressable
                 style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                 disabled={!reviewerInput.trim() || busy}
-                onPress={() => void handleMutate("reviewer_add", reviewerInput.trim().replace(/^@/, ""))}
+                onPress={() => void handleMutate("add_reviewer", reviewerInput.trim().replace(/^@/, ""))}
               >
                 <Text style={[styles.smallTxt, { color: theme.text }]}>+ Reviewer</Text>
               </Pressable>
@@ -539,15 +744,43 @@ export function PrReviewView({
                   <Pressable
                     style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                     disabled={busy}
-                    onPress={() => void handleMutate(isDraft ? "ready" : "convert_draft")}
+                    onPress={() => void handleMutate(isDraft ? "ready" : "draft")}
                   >
                     <Text style={[styles.smallTxt, { color: theme.textSoft }]}>
                       {isDraft ? "Mark Ready" : "Convert to Draft"}
                     </Text>
                   </Pressable>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+                    disabled={busy}
+                    onPress={() => void handleMutate("close")}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.err }]}>Close PR</Text>
+                  </Pressable>
                 </>
               )}
             </View>
+
+            {state === "OPEN" && !isDraft && (
+              <View style={styles.btnWrap}>
+                <Pressable
+                  onPress={() => setDeleteBranchOnMerge((v) => !v)}
+                  style={[styles.tinyBtn, { borderColor: deleteBranchOnMerge ? theme.accent : theme.border }]}
+                >
+                  <Text style={[styles.tinyTxt, { color: deleteBranchOnMerge ? theme.accent : theme.textMuted }]}>
+                    {deleteBranchOnMerge ? "☑" : "☐"} Delete branch
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setStripAiCredits((v) => !v)}
+                  style={[styles.tinyBtn, { borderColor: stripAiCredits ? theme.accent : theme.border }]}
+                >
+                  <Text style={[styles.tinyTxt, { color: stripAiCredits ? theme.accent : theme.textMuted }]}>
+                    {stripAiCredits ? "☑" : "☐"} Strip AI credits
+                  </Text>
+                </Pressable>
+              </View>
+            )}
 
             {state === "OPEN" && !isDraft && (
               <View style={styles.inlineRow}>
@@ -576,10 +809,10 @@ export function PrReviewView({
                   disabled={busy}
                   onPress={() => {
                     if (!confirmMerge) setConfirmMerge(true);
-                    else void handleMutate("merge", "", mergeMethod);
+                    else void handleMutate("merge_clean", "", mergeMethod);
                   }}
                 >
-                  <Text style={[styles.actTxt, { color: "#fff" }]}>
+                  <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
                     {confirmMerge ? `Confirm ${mergeMethod}` : "Merge PR"}
                   </Text>
                 </Pressable>
@@ -589,7 +822,6 @@ export function PrReviewView({
         </>
       )}
     </ScrollView>
-    </KeyboardAvoidingView>
   );
 }
 

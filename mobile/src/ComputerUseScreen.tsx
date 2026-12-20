@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   AppState,
   type AppStateStatus,
   Image,
@@ -16,6 +17,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import * as Clipboard from "expo-clipboard";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
@@ -56,6 +58,62 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const [winPickerOpen, setWinPickerOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [errMsg, setErrMsg] = useState("");
+  const [tapMode, setTapMode] = useState<"zoom" | "click" | "double_click" | "right_click">("zoom");
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [typeInput, setTypeInput] = useState("");
+  const [launchAppInput, setLaunchAppInput] = useState("");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [stageBox, setStageBox] = useState({ w: 1, h: 1 });
+  const captureRef = useRef<(winId?: number, silent?: boolean) => Promise<void>>(async () => {});
+
+  const runComputerAction = useCallback(
+    async (payload: Parameters<typeof duetApi.computerAction>[1]) => {
+      if (actionBusy) return;
+      setActionBusy(true);
+      setErrMsg("");
+      try {
+        const res = await duetApi.computerAction(host, {
+          ...payload,
+          window_id: payload.window_id ?? targetWinIdRef.current,
+          capture_after: payload.capture_after ?? true,
+          confirmed: true,
+        });
+        if (!res.ok) {
+          setErrMsg(res.error || "Action failed");
+        } else {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          if (res.screenshot_url) {
+            setShot({ ok: true, url: res.screenshot_url, path: res.screenshot_path, target: "", ts: Date.now(), error: "" });
+            setShotFetchedAt(Date.now());
+          } else {
+            void captureRef.current(targetWinIdRef.current, true);
+          }
+          if (payload.action === "clipboard_get" && res.output) {
+            await Clipboard.setStringAsync(res.output);
+            Alert.alert("Host Clipboard Copied", res.output.slice(0, 400));
+          }
+        }
+      } catch (e) {
+        setErrMsg(e instanceof Error ? e.message : "Action failed");
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [host, actionBusy],
+  );
+
+  const setSafety = useCallback(
+    async (mode: string, halted: boolean) => {
+      try {
+        const next = await duetApi.computerSafety(host, mode, halted);
+        setStatus(next);
+        void Haptics.selectionAsync();
+      } catch (e) {
+        setErrMsg(e instanceof Error ? e.message : "Could not update safety mode");
+      }
+    },
+    [host],
+  );
 
   const capture = useCallback(
     async (winId?: number, silent = false) => {
@@ -85,6 +143,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     },
     [host],
   );
+  captureRef.current = capture;
 
   const loadStatus = useCallback(async () => {
     try {
@@ -215,6 +274,199 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         </View>
       </View>
 
+      {/* Safety Mode, HALT & Interactive Tap Bar */}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
+        contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}
+      >
+        {(["observe", "confirm", "auto"] as const).map((m) => {
+          const active = (status?.safety_mode || "observe") === m;
+          const localOnly = m === "auto";
+          return (
+            <Pressable
+              key={m}
+              onPress={() => {
+                if (localOnly && !active) {
+                  Alert.alert(
+                    "Local Host Only",
+                    "Auto safety mode can only be enabled directly on the host desktop for security.",
+                  );
+                  return;
+                }
+                void setSafety(m, Boolean(status?.halted));
+              }}
+              style={[
+                styles.ctrlBtn,
+                {
+                  height: 26,
+                  opacity: localOnly && !active ? 0.5 : 1,
+                  borderColor: active ? theme.accent : theme.border,
+                  backgroundColor: active ? theme.accentBg : theme.bgElevated,
+                },
+              ]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11, color: active ? theme.accent : theme.textMuted }]}>
+                {localOnly ? `${m} (local)` : m}
+              </Text>
+            </Pressable>
+          );
+        })}
+        <Pressable
+          onPress={() => {
+            if (status?.halted) {
+              Alert.alert(
+                "Local Host Required",
+                "For safety, resuming from Emergency HALT must be confirmed directly on the host desktop.",
+              );
+              return;
+            }
+            Alert.alert(
+              "Trigger Emergency HALT?",
+              "This stops all remote desktop control immediately. Resuming requires local access on the host machine.",
+              [
+                { text: "Cancel", style: "cancel" },
+                {
+                  text: "HALT Now",
+                  style: "destructive",
+                  onPress: () => void setSafety(status?.safety_mode || "observe", true),
+                },
+              ],
+            );
+          }}
+          style={[
+            styles.ctrlBtn,
+            {
+              height: 26,
+              borderColor: status?.halted ? theme.warn : theme.err,
+              backgroundColor: status?.halted ? theme.warnBg : theme.errBg,
+            },
+          ]}
+        >
+          <Text style={[styles.ctrlTxt, { fontSize: 11, color: status?.halted ? theme.warn : theme.err, fontWeight: "700" }]}>
+            {status?.halted ? "HALTED (resume on host)" : "■ HALT"}
+          </Text>
+        </Pressable>
+        {(
+          [
+            { id: "zoom", label: "🔍 Zoom" },
+            { id: "click", label: "👆 Click" },
+            { id: "double_click", label: "2×Click" },
+            { id: "right_click", label: "R-Click" },
+          ] as const
+        ).map((tm) => (
+          <Pressable
+            key={tm.id}
+            onPress={() => setTapMode(tm.id)}
+            style={[
+              styles.ctrlBtn,
+              {
+                height: 26,
+                borderColor: tapMode === tm.id ? theme.accent : theme.border,
+                backgroundColor: tapMode === tm.id ? theme.accentBg : theme.bgElevated,
+              },
+            ]}
+          >
+            <Text style={[styles.ctrlTxt, { fontSize: 11, color: tapMode === tm.id ? theme.accent : theme.textSoft }]}>
+              {tm.label}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable
+          onPress={() => setControlsOpen((v) => !v)}
+          style={[
+            styles.ctrlBtn,
+            {
+              height: 26,
+              borderColor: controlsOpen ? theme.accent : theme.border,
+              backgroundColor: controlsOpen ? theme.accentBg : theme.bgElevated,
+            },
+          ]}
+        >
+          <Text style={[styles.ctrlTxt, { fontSize: 11, color: controlsOpen ? theme.accent : theme.textSoft }]}>
+            ⌨ Controls {controlsOpen ? "▾" : "▸"}
+          </Text>
+        </Pressable>
+      </ScrollView>
+
+      {controlsOpen && (
+        <View style={{ paddingHorizontal: 12, paddingVertical: 8, gap: 6, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <TextInput
+              style={[styles.input, { height: 34, fontSize: 12.5, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+              value={typeInput}
+              onChangeText={setTypeInput}
+              placeholder="Type text on host…"
+              placeholderTextColor={theme.textDim}
+            />
+            <Pressable
+              onPress={() => {
+                if (!typeInput) return;
+                void runComputerAction({ action: "type", text: typeInput });
+                setTypeInput("");
+              }}
+              style={[styles.ctrlBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+            >
+              <Text style={[styles.ctrlTxt, { color: theme.accentText }]}>Type</Text>
+            </Pressable>
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+            {["Return", "Escape", "Tab", "BackSpace", "ctrl+c", "ctrl+v", "alt+F4"].map((k) => (
+              <Pressable
+                key={k}
+                onPress={() => void runComputerAction({ action: "key", key: k })}
+                style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              >
+                <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>{k}</Text>
+              </Pressable>
+            ))}
+            <Pressable
+              onPress={() => void runComputerAction({ action: "scroll", delta_y: -360 })}
+              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Scroll ↑</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void runComputerAction({ action: "scroll", delta_y: 360 })}
+              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Scroll ↓</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void runComputerAction({ action: "clipboard_get", capture_after: false })}
+              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Get Clip</Text>
+            </Pressable>
+            <Pressable
+              onPress={() =>
+                void Clipboard.getStringAsync()
+                  .then((t) => {
+                    if (t) void runComputerAction({ action: "clipboard_set", text: t, capture_after: false });
+                  })
+                  .catch(() => {
+                    if (mountedRef.current) setErrMsg("Could not read mobile clipboard");
+                  })
+              }
+              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Send Clip</Text>
+            </Pressable>
+          </ScrollView>
+          {targetWinId > 0 && (
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <Pressable
+                onPress={() => void runComputerAction({ action: "focus_window", window_id: targetWinId })}
+                style={[styles.ctrlBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+              >
+                <Text style={[styles.ctrlTxt, { color: theme.accent }]}>Focus Window</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+      )}
+
       {/* Optional Window Target Picker */}
       {winPickerOpen && (
         <View style={[styles.winMenu, { backgroundColor: theme.bgCard, borderBottomColor: theme.border }]}>
@@ -261,10 +513,49 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         ) : null}
 
         {previewSource ? (
-          <Pressable style={styles.imgWrap} onPress={() => setZoomOpen(true)}>
+          <Pressable
+            style={styles.imgWrap}
+            onLayout={(e) => setStageBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}
+            onPress={(e) => {
+              if (tapMode === "zoom") {
+                setZoomOpen(true);
+                return;
+              }
+              if (targetWinId > 0) {
+                setErrMsg("Switch target to Full Screen to click exact desktop coordinates.");
+                return;
+              }
+              const boxW = Math.max(1, stageBox.w);
+              const boxH = Math.max(1, stageBox.h);
+              const imgAspect = naturalW / Math.max(1, naturalH);
+              const boxAspect = boxW / boxH;
+              let drawW = boxW;
+              let drawH = boxH;
+              let offX = 0;
+              let offY = 0;
+              if (imgAspect > boxAspect) {
+                drawH = boxW / imgAspect;
+                offY = (boxH - drawH) / 2;
+              } else {
+                drawW = boxH * imgAspect;
+                offX = (boxW - drawW) / 2;
+              }
+              const nx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / Math.max(1, drawW)));
+              const ny = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / Math.max(1, drawH)));
+              const px = Math.round(nx * naturalW);
+              const py = Math.round(ny * naturalH);
+              void runComputerAction({ action: tapMode, x: px, y: py, capture_after: true });
+            }}
+          >
             <Image source={previewSource} style={styles.img} resizeMode="contain" />
-            <View style={[styles.zoomHint, { backgroundColor: "rgba(0,0,0,0.62)" }]}>
-              <Text style={styles.zoomHintTxt}>Tap to zoom</Text>
+            <View style={[styles.zoomHint, { backgroundColor: "rgba(0,0,0,0.68)" }]}>
+              <Text style={styles.zoomHintTxt}>
+                {actionBusy
+                  ? "Sending…"
+                  : tapMode === "zoom"
+                    ? "Tap to zoom"
+                    : `Tap anywhere to ${tapMode.replace("_", " ")}`}
+              </Text>
             </View>
           </Pressable>
         ) : (

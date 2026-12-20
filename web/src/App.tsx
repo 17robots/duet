@@ -83,6 +83,7 @@ import { VoiceInputButton } from "./VoiceInput";
 // Lazy-loaded heavy modals & secondary panes to cut initial JS parse/eval roughly in half
 const ThreadTabsSidebar = lazy(() => import("./ThreadTabsSidebar"), { export: "ThreadTabsSidebar" });
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
+const SnoozeModal = lazy(() => import("./SnoozeModal"), { export: "SnoozeModal" });
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -1147,6 +1148,7 @@ function AppMain() {
   let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let overviewSettleTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
+  const [quickSnoozeTarget, setQuickSnoozeTarget] = createSignal<{ runId: string; title: string } | null>(null);
 
   // Named Workspace Switcher / Creator Popover
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
@@ -4322,22 +4324,28 @@ function AppMain() {
   });
 
   // Cross-workspace "Needs Attention" queue (Alt+U):
-  // waiting_approval -> rate_limited -> failed -> unread completed -> completed
+  // waiting_approval/input -> rate_limited -> failed -> unread/woke completed -> completed
+  // Respects snoozed & parked runs so deferred items stay out of sight until ready.
   const attentionRuns = createMemo(() => {
+    const now = Date.now();
     const unreadSet = new Set(unreadRunIds());
-    const priority = (id: string, st: string): number => {
+    const parked = parkedRunIdSet();
+    const priority = (r: RunRecord, st: string): number => {
       if (st === "waiting_approval" || st === "waiting_input") return 0;
       if (st === "rate_limited") return 1;
       if (st === "failed") return 2;
-      if (st === "completed" && unreadSet.has(id)) return 3;
+      if (r.woke_from_snooze) return 3;
+      if (st === "completed" && unreadSet.has(r.id)) return 3;
       if (st === "completed") return 4;
       return 99;
     };
     const items: Array<{ run: RunRecord; status: string; prio: number }> = [];
     for (const r of runs()) {
       if (r.archived || r.thread_kind === "subagent") continue;
+      if (parked.has(r.id)) continue;
+      if (r.snoozed_until && r.snoozed_until > now) continue;
       const st = detailsMap()[r.id]?.run.status ?? r.status;
-      const p = priority(r.id, st);
+      const p = priority(r, st);
       if (p < 99) items.push({ run: r, status: st, prio: p });
     }
     items.sort((a, b) => a.prio - b.prio || (b.run.updated_at || 0) - (a.run.updated_at || 0));
@@ -4586,8 +4594,41 @@ function AppMain() {
     setSettledDrawerOpen(true);
   };
 
+  // Calm Inbox Mode (Alt+Shift+F): T3-style pinned Inbox sidebar + single-thread Focus Mode + hidden workspace rail
+  const calmModeActive = createMemo(
+    () => zenFocusMode() && vtabsPinned() && settledDrawerOpen(),
+  );
+  const toggleCalmMode = () => {
+    if (calmModeActive()) {
+      setZenFocusMode(false);
+      setVtabsPinned(false);
+      setSettledDrawerOpen(false);
+      try {
+        localStorage.setItem("duet.ui.vtabsPinned", "0");
+      } catch {}
+      showToast("Returned to multi-column strip");
+      return;
+    }
+    setOverviewMode(false);
+    setSettledTab("inbox");
+    setVtabsPinned(true);
+    setSettledDrawerOpen(true);
+    try {
+      localStorage.setItem("duet.ui.vtabsPinned", "1");
+    } catch {}
+    if (!railHidden()) {
+      setRailHidden(true);
+      try {
+        localStorage.setItem("duet.ui.railHidden", "1");
+      } catch {}
+    }
+    setZenFocusMode(true);
+    showToast("Calm Inbox Mode — pinned Inbox + single thread");
+  };
+
   // Pick next thread for flow triage: attention queue first, then unread/active inbox threads
   const jumpToNextFlowThread = (skipRunId = "") => {
+    const now = Date.now();
     const attn = attentionRuns().filter((x) => !skipRunId || x.run.id !== skipRunId);
     if (attn.length > 0) {
       const nextItem = attn[0];
@@ -4603,11 +4644,12 @@ function AppMain() {
           !r.archived &&
           r.id !== skipRunId &&
           r.thread_kind !== "subagent" &&
-          !parked.has(r.id),
+          !parked.has(r.id) &&
+          !(r.snoozed_until && r.snoozed_until > now),
       )
       .sort((a, b) => {
-        const aUnread = unread.has(a.id) ? 0 : 1;
-        const bUnread = unread.has(b.id) ? 0 : 1;
+        const aUnread = unread.has(a.id) || a.woke_from_snooze ? 0 : 1;
+        const bUnread = unread.has(b.id) || b.woke_from_snooze ? 0 : 1;
         if (aUnread !== bUnread) return aUnread - bUnread;
         const aSt = liveStatusById()[a.id] ?? a.status;
         const bSt = liveStatusById()[b.id] ?? b.status;
@@ -4637,18 +4679,40 @@ function AppMain() {
     }
     const ws = activeWorkspace();
     const rec = runsById().get(runId);
+    const keepFocus = jumpNext || zenFocusMode();
     try {
-      await settleRunAction(runId, curCol.id, ws, {
-        note: "",
-        cleanupWorktree: Boolean(rec?.worktree_path),
-        commitMessage: "",
-      });
+      await settleRunAction(
+        runId,
+        curCol.id,
+        ws,
+        {
+          note: "",
+          cleanupWorktree: Boolean(rec?.worktree_path),
+          commitMessage: "",
+        },
+        keepFocus,
+      );
       if (jumpNext) {
-        jumpToNextFlowThread(runId);
+        if (!jumpToNextFlowThread(runId)) {
+          setZenFocusMode(false);
+        }
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed settling thread");
     }
+  };
+
+  // Flow-preserving 1-key snooze (Alt+Z): opens SnoozeModal with 1–5 instant preset keys
+  const snoozeFocusedThread = () => {
+    const curCol = focusedCol();
+    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    if (!curCol || !runId || isVirtualPaneId(runId)) {
+      showToast("Focus a thread to snooze it.");
+      return;
+    }
+    const rec = runsById().get(runId);
+    const title = (rec?.title || "").trim() || cleanPromptText(rec?.prompt || "", "Thread");
+    setQuickSnoozeTarget({ runId, title });
   };
 
   // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
@@ -5909,7 +5973,12 @@ function AppMain() {
             updated_at: ts,
           };
         } else if (ev.kind === "run_restored") {
-          nextRun = { ...cur.run, archived: false, updated_at: ts };
+          nextRun = { ...cur.run, archived: false, snoozed_until: 0, updated_at: ts };
+        } else if (ev.kind === "run_snoozed") {
+          const until = Number(ev.text) || 0;
+          nextRun = { ...cur.run, snoozed_until: until, woke_from_snooze: false, updated_at: ts };
+        } else if (ev.kind === "run_woke") {
+          nextRun = { ...cur.run, snoozed_until: 0, woke_from_snooze: true, updated_at: ts };
         } else if (ev.kind === "run_updated" && ev.text) {
           let nextTitle = cur.run.title;
           let nextPinned = cur.run.pinned;
@@ -6262,7 +6331,14 @@ function AppMain() {
                 patchedArchive = true;
                 setMinimizedThreadIds((m) => (m.includes(ev.run_id) ? m.filter((id) => id !== ev.run_id) : m));
               } else if (ev.kind === "run_restored") {
-                upd = { ...cur, archived: false, updated_at: ts };
+                upd = { ...cur, archived: false, snoozed_until: 0, updated_at: ts };
+                patchedArchive = true;
+              } else if (ev.kind === "run_snoozed") {
+                const until = Number(ev.text) || 0;
+                upd = { ...cur, snoozed_until: until, woke_from_snooze: false, updated_at: ts };
+                patchedArchive = true;
+              } else if (ev.kind === "run_woke") {
+                upd = { ...cur, snoozed_until: 0, woke_from_snooze: true, updated_at: ts };
                 patchedArchive = true;
               } else if (ev.kind === "workspace_moved" && ev.text) {
                 upd = { ...cur, workspace: ev.text, updated_at: ts };
@@ -6363,14 +6439,15 @@ function AppMain() {
                 .catch(() => {});
             }
 
-            // Mark unread when a thread finishes or needs attention while not focused/visible
+            // Mark unread when a thread finishes, wakes from snooze, or needs attention while not focused/visible
             if (
               ev.run_id &&
               (ev.kind === "run_completed" ||
                 ev.kind === "run_failed" ||
                 ev.kind === "approval_needed" ||
                 ev.kind === "prompt_needed" ||
-                ev.kind === "rate_limited")
+                ev.kind === "rate_limited" ||
+                ev.kind === "run_woke")
             ) {
               const curC = focusedCol();
               const curPaneId =
@@ -6391,7 +6468,8 @@ function AppMain() {
               else if (
                 ev.kind === "approval_needed" ||
                 ev.kind === "prompt_needed" ||
-                ev.kind === "rate_limited"
+                ev.kind === "rate_limited" ||
+                ev.kind === "run_woke"
               ) {
                 playAttentionChime();
               }
@@ -6665,8 +6743,44 @@ function AppMain() {
           minimizeThreadToDock(item.id, item.ws);
         }
       };
-      const autoParkBoot = window.setTimeout(sweepIdleToParked, 4000);
-      const autoParkTimer = window.setInterval(sweepIdleToParked, 5 * 60_000);
+
+      // Optional auto-settle for stale, unpinned completed threads (Settings -> Inbox & Auto-Settle)
+      const sweepIdleToSettled = () => {
+        const days = appearance().autoSettleDays ?? 0;
+        if (!days || days <= 0) return;
+        const now = Date.now();
+        const cutoff = now - days * 86_400_000;
+        const keepPrs = appearance().autoSettleKeepPrs !== false;
+        const unread = new Set(unreadRunIds());
+        const focusedId = focusedCol()?.runIds[focusedCol()?.activePane ?? 0] ?? "";
+        const toSettle: string[] = [];
+        for (const r of runs()) {
+          if (r.archived || r.pinned || r.auto_settle_disabled || r.thread_kind === "subagent") continue;
+          if (r.id === focusedId || unread.has(r.id) || r.woke_from_snooze) continue;
+          if (r.snoozed_until && r.snoozed_until > now) continue;
+          const st = liveStatusById()[r.id] ?? r.status;
+          if (st !== "completed") continue;
+          if (keepPrs && r.worktree_branch) continue;
+          const ts = r.finished_at || r.updated_at || r.created_at || 0;
+          if (ts > 0 && ts < cutoff) {
+            toSettle.push(r.id);
+          }
+        }
+        if (toSettle.length > 0) {
+          void api
+            .bulkTriageRuns({ run_ids: toSettle, action: "settle" })
+            .then(() => refreshRunsAndUsage())
+            .catch(() => {});
+        }
+      };
+      const autoParkBoot = window.setTimeout(() => {
+        sweepIdleToParked();
+        sweepIdleToSettled();
+      }, 4000);
+      const autoParkTimer = window.setInterval(() => {
+        sweepIdleToParked();
+        sweepIdleToSettled();
+      }, 5 * 60_000);
 
       const onKeyDown = (e: KeyboardEvent) => {
         const kb = keybinds();
@@ -7111,6 +7225,12 @@ function AppMain() {
         } else if (matchAct("settleFocused")) {
           e.preventDefault();
           void settleFocusedThread(false);
+        } else if (matchAct("snoozeFocused")) {
+          e.preventDefault();
+          snoozeFocusedThread();
+        } else if (matchAct("toggleCalmMode")) {
+          e.preventDefault();
+          toggleCalmMode();
         } else if (matchAct("newWorktreeChat")) {
           e.preventDefault();
           setOverviewMode(false);
@@ -8903,6 +9023,7 @@ function AppMain() {
     colId: string,
     ws: string,
     payload: { note: string; cleanupWorktree: boolean; commitMessage: string },
+    preserveFocus = false,
   ) => {
     const res = await api.settleRun(runId, {
       note: payload.note,
@@ -8910,7 +9031,7 @@ function AppMain() {
       commit_message: payload.commitMessage,
     });
     if (!res.ok) throw new Error(res.error || "Failed settling thread");
-    setZenFocusMode(false);
+    if (!preserveFocus) setZenFocusMode(false);
     // Remove pane from strip locally right away
     setColumnsByWs((prev) => {
       const list = (prev[ws] ?? [])
@@ -9261,7 +9382,7 @@ function AppMain() {
     }
     setActiveWorkspace(ws);
     setOverviewMode(false);
-    setZenFocusMode(false);
+    // Keep single-thread Focus / Calm Mode active when switching threads so Inbox triage stays calm
     setWsMenuOpen(false);
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
@@ -11502,11 +11623,11 @@ function AppMain() {
             </span>
           </button>
 
-          {/* Unified Vertical Tabs Trigger Pill: single click opens/closes Mission Rail */}
+          {/* Unified Calm Inbox Trigger Pill: single click opens/closes Mission Rail on Inbox */}
           <button
             type="button"
             class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}
-            title={`Toggle Mission Rail (${formatChord(keybinds().toggleVerticalTabs)})`}
+            title={`Toggle Inbox & Threads Rail (${formatChord(keybinds().toggleVerticalTabs)})`}
             onClick={(e) => {
               e.stopPropagation();
               setNewMenuOpen(false);
@@ -11517,39 +11638,51 @@ function AppMain() {
             }}
           >
             <span class="vtabs-top-seg">
-              <span class={globalStatusCounts().running > 0 ? "t-dot running" : "t-dot ok"} />
-              <span>Working</span>
-              <strong>{globalStatusCounts().working}</strong>
+              <span
+                class={
+                  urgentAttentionCount() > 0
+                    ? "t-dot warn"
+                    : globalStatusCounts().running > 0
+                      ? "t-dot running"
+                      : "t-dot ok"
+                }
+              />
+              <span>Inbox</span>
+              <Show when={urgentAttentionCount() > 0}>
+                <strong>{urgentAttentionCount()}</strong>
+              </Show>
             </span>
-            <Show when={minimizedThreads().length > 0}>
+            <Show when={globalStatusCounts().running > 0}>
               <span class="vtabs-top-sep" />
               <span class="vtabs-top-seg muted">
-                <span>Parked</span>
-                <strong>{minimizedThreads().length}</strong>
+                <span>Working</span>
+                <strong>{globalStatusCounts().running}</strong>
               </span>
             </Show>
-            <span class="vtabs-top-sep" />
-            <span class="vtabs-top-seg muted">
-              <span>Settled</span>
-              <strong>{globalStatusCounts().settled}</strong>
+          </button>
+
+          {/* 1-click Calm Inbox Mode (T3-style pinned Inbox + single-thread Focus) */}
+          <button
+            type="button"
+            class={`chrome-btn has-alt-hint ${calmModeActive() ? "active" : ""}`}
+            title={
+              calmModeActive()
+                ? `Exit Calm Inbox Mode back to strip (${formatChord(keybinds().toggleCalmMode)})`
+                : `Enter Calm Inbox Mode: pinned Inbox + 1 focused thread (${formatChord(keybinds().toggleCalmMode)})`
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleCalmMode();
+            }}
+          >
+            <span>{calmModeActive() ? "Calm · On" : "Calm"}</span>
+            <span class="alt-kbd-hint" aria-hidden="true">
+              {altHintLabel(keybinds().toggleCalmMode)}
             </span>
           </button>
 
-          {/* Ambient Live Status Summary — only surface urgent attention items in the quiet topbar */}
+          {/* Ambient Live Status Summary — single unified needs-you callout */}
           <div class="chrome-status-strip">
-            <Show when={globalStatusCounts().approval > 0}>
-              <button
-                type="button"
-                class="status-pill st-warn clickable"
-                onClick={() => {
-                  const r = globalStatusCounts().firstApproval;
-                  if (r) jumpToRun(r);
-                }}
-              >
-                <span class="t-dot warn" />
-                <span>{globalStatusCounts().approval} approval</span>
-              </button>
-            </Show>
             <Show when={urgentAttentionCount() > 0 || attentionInboxOpen()}>
               <div class="menu-anchor">
                 <button
@@ -11614,13 +11747,17 @@ function AppMain() {
                             const badge = () =>
                               item().status === "waiting_approval"
                                 ? { text: "Approval", cls: "warn" }
-                                : item().status === "rate_limited"
-                                  ? { text: "Limit", cls: "warn" }
-                                  : item().status === "failed"
-                                    ? { text: "Failed", cls: "err" }
-                                    : item().prio === 3
-                                      ? { text: "New reply", cls: "ok" }
-                                      : { text: "Done", cls: "muted" };
+                                : item().status === "waiting_input"
+                                  ? { text: "Needs input", cls: "warn" }
+                                  : item().status === "rate_limited"
+                                    ? { text: "Limit", cls: "warn" }
+                                    : item().status === "failed"
+                                      ? { text: "Failed", cls: "err" }
+                                      : item().run.woke_from_snooze
+                                        ? { text: "Woke", cls: "ok" }
+                                        : item().prio === 3
+                                          ? { text: "New reply", cls: "ok" }
+                                          : { text: "Done", cls: "muted" };
                             return (
                               <button
                                 type="button"
@@ -14094,8 +14231,47 @@ function AppMain() {
               setSettledTab("settled");
               setSettledDrawerOpen(true);
             }}
+            onSnoozeFocused={() => snoozeFocusedThread()}
+            onToggleCalmMode={() => toggleCalmMode()}
+            calmMode={calmModeActive()}
           />
         </Loading>
+      </Show>
+
+      {/* Global 1-Key Snooze Modal (Alt+Z) */}
+      <Show when={quickSnoozeTarget()}>
+        {(target) => (
+          <Loading fallback={null}>
+            <SnoozeModal
+              open={true}
+              runIds={[target().runId]}
+              runTitle={target().title}
+              onClose={() => setQuickSnoozeTarget(null)}
+              onDone={(untilMs) => {
+                const rid = target().runId;
+                const label = target().title.slice(0, 36);
+                setQuickSnoozeTarget(null);
+                setRuns((prev) =>
+                  prev.map((r) =>
+                    r.id === rid ? { ...r, snoozed_until: untilMs, woke_from_snooze: false } : r,
+                  ),
+                );
+                void refreshRunsAndUsage();
+                if (calmModeActive() || zenFocusMode()) {
+                  if (!jumpToNextFlowThread(rid)) {
+                    setZenFocusMode(false);
+                  }
+                }
+                showToast(`Snoozed "${label}"`, {
+                  undoLabel: "Wake",
+                  onUndo: () => {
+                    void api.wakeRun(rid).then(() => refreshRunsAndUsage());
+                  },
+                });
+              }}
+            />
+          </Loading>
+        )}
       </Show>
 
       {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}

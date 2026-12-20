@@ -1,9 +1,10 @@
 import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { duetApi } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
 import type {
+  AboutInfoResponse,
   DiagnosticsResourcesResponse,
   PairedHost,
   StorageMaintenanceResponse,
@@ -21,6 +22,9 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
   const { theme } = useTheme();
   const [res, setRes] = useState<DiagnosticsResourcesResponse | null>(null);
   const [storage, setStorage] = useState<StorageMaintenanceResponse | null>(null);
+  const [about, setAbout] = useState<AboutInfoResponse | null>(null);
+  const [procFilter, setProcFilter] = useState("");
+  const [killSignal, setKillSignal] = useState<"SIGINT" | "SIGTERM" | "SIGKILL">("SIGTERM");
   const [loading, setLoading] = useState(true);
   const [busyMsg, setBusyMsg] = useState("");
   const [err, setErr] = useState("");
@@ -46,13 +50,15 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
     setLoading(true);
     setErr("");
     try {
-      const [r, s] = await Promise.all([
+      const [r, s, ab] = await Promise.all([
         duetApi.diagnosticsResources(host),
         duetApi.maintenanceStorage(host).catch(() => null),
+        duetApi.aboutGet(host).catch(() => null),
       ]);
       if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setRes(r);
       if (s) setStorage(s);
+      if (ab) setAbout(ab);
     } catch (e) {
       if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setErr(e instanceof Error ? e.message : "Diagnostics unavailable");
@@ -76,9 +82,9 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
     setConfirmKillPid(null);
     setBusyMsg(`Stopping PID ${pid}…`);
     try {
-      await duetApi.diagnosticsKill(host, pid, "SIGTERM");
+      await duetApi.diagnosticsKill(host, pid, killSignal);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setBusyMsg(`Sent SIGTERM to PID ${pid}`);
+      setBusyMsg(`Sent ${killSignal} to PID ${pid}`);
       if (killReloadTimerRef.current) clearTimeout(killReloadTimerRef.current);
       killReloadTimerRef.current = setTimeout(() => {
         killReloadTimerRef.current = null;
@@ -92,27 +98,35 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
 
   const handleVacuum = async () => {
     setBusyMsg("Vacuuming SQLite DB…");
+    setErr("");
     try {
       await duetApi.maintenanceVacuum(host);
+      if (!mountedRef.current) return;
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setBusyMsg("Database vacuum complete.");
       void load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Vacuum failed");
-      setBusyMsg("");
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : "Vacuum failed");
+        setBusyMsg("");
+      }
     }
   };
 
   const executeCleanup = async (target: "worktrees" | "logs" | "browser" | "all") => {
     setBusyMsg(`Cleaning ${target}…`);
+    setErr("");
     try {
       const out = await duetApi.maintenanceCleanup(host, target, 7);
+      if (!mountedRef.current) return;
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       setBusyMsg(`Freed ${fmtBytes(out.freed_bytes || 0)} (${(out.removed ?? []).length} items).`);
       void load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Cleanup failed");
-      setBusyMsg("");
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : "Cleanup failed");
+        setBusyMsg("");
+      }
     }
   };
 
@@ -146,7 +160,7 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
       : 0;
 
   return (
-    <ScrollView contentContainerStyle={styles.body}>
+    <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.topBar}>
         <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0 }]}>
           HOST RESOURCES &amp; MONITOR
@@ -200,14 +214,63 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
           )}
 
           {/* Processes */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            MANAGED PROCESSES ({res?.process_count ?? 0})
-          </Text>
+          <View style={styles.topBar}>
+            <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+              MANAGED PROCESSES ({res?.process_count ?? 0})
+            </Text>
+            <View style={{ flexDirection: "row", gap: 4 }}>
+              {(["SIGINT", "SIGTERM", "SIGKILL"] as const).map((sig) => (
+                <Pressable
+                  key={sig}
+                  onPress={() => setKillSignal(sig)}
+                  style={[
+                    styles.smallBtn,
+                    {
+                      paddingHorizontal: 7,
+                      paddingVertical: 3,
+                      borderColor: killSignal === sig ? theme.accent : theme.border,
+                      backgroundColor: killSignal === sig ? theme.accentBg : theme.bgCard,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "700", color: killSignal === sig ? theme.accent : theme.textMuted }}>
+                    {sig.replace("SIG", "")}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+          <TextInput
+            style={{
+              backgroundColor: theme.bgInput,
+              borderWidth: 1,
+              borderColor: theme.border,
+              borderRadius: 9,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              color: theme.text,
+              fontSize: 12.5,
+            }}
+            placeholder="Filter processes by name or command…"
+            placeholderTextColor={theme.textDim}
+            value={procFilter}
+            onChangeText={setProcFilter}
+            autoCapitalize="none"
+          />
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-            {(res?.processes ?? []).length === 0 ? (
-              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>No child processes running.</Text>
+            {(res?.processes ?? []).filter((p) => {
+              const q = procFilter.trim().toLowerCase();
+              return !q || p.name.toLowerCase().includes(q) || (p.command || "").toLowerCase().includes(q);
+            }).length === 0 ? (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>No matching child processes.</Text>
             ) : (
-              (res?.processes ?? []).slice(0, 20).map((p, idx) => (
+              (res?.processes ?? [])
+                .filter((p) => {
+                  const q = procFilter.trim().toLowerCase();
+                  return !q || p.name.toLowerCase().includes(q) || (p.command || "").toLowerCase().includes(q);
+                })
+                .slice(0, 20)
+                .map((p, idx) => (
                 <View
                   key={p.pid}
                   style={[
@@ -231,20 +294,19 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
                       style={[
                         styles.killBtn,
                         {
-                          borderColor: theme.err,
-                          backgroundColor: confirmKillPid === p.pid ? theme.err : "transparent",
+                          borderColor: theme.border,
+                          backgroundColor: theme.bgElevated,
+                          opacity: 0.72,
                         },
                       ]}
-                      onPress={() => void handleKill(p.pid)}
+                      onPress={() =>
+                        Alert.alert(
+                          "Local Host Only",
+                          "Stopping host processes is restricted to localhost for security. Stop this process from the desktop app.",
+                        )
+                      }
                     >
-                      <Text
-                        style={[
-                          styles.smallTxt,
-                          { color: confirmKillPid === p.pid ? "#fff" : theme.err },
-                        ]}
-                      >
-                        {confirmKillPid === p.pid ? "Confirm" : "Stop"}
-                      </Text>
+                      <Text style={[styles.smallTxt, { color: theme.textMuted }]}>Host only</Text>
                     </Pressable>
                   )}
                 </View>
@@ -290,7 +352,33 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
                   >
                     <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Logs</Text>
                   </Pressable>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => handleCleanup("browser")}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Browser</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.smallBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+                    onPress={() => handleCleanup("all")}
+                  >
+                    <Text style={[styles.smallTxt, { color: theme.err }]}>Clean All</Text>
+                  </Pressable>
                 </View>
+              </View>
+            </>
+          )}
+
+          {about && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>ABOUT HOST</Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 4 }]}>
+                <Text style={[styles.procTitle, { color: theme.text }]}>
+                  Duet v{about.version} ({about.channel || "local"}) · {about.os}
+                </Text>
+                <Text style={[styles.subTxt, { color: theme.textMuted, fontFamily: MONO_FONT }]}>
+                  Port {about.port} · DB: {about.db_path}
+                </Text>
               </View>
             </>
           )}

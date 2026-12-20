@@ -20,13 +20,14 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeTerminalStream, type TerminalStreamHandle } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
-import type { PairedHost, TerminalInfo } from "./types";
+import type { PairedHost, SshHostItem, TerminalInfo } from "./types";
 
 interface TerminalScreenProps {
   host: PairedHost;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
+  onSendToChat?: (snippet: string) => void;
 }
 
 const MAX_TERMINAL_LINES = 600;
@@ -162,10 +163,16 @@ export function TerminalScreen({
   workspaces,
   workspaceDirs,
   initialWorkspace,
+  onSendToChat,
 }: TerminalScreenProps) {
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const [allTerms, setAllTerms] = useState<TerminalInfo[]>([]);
+  const [sshHosts, setSshHosts] = useState<SshHostItem[]>([]);
+  const [sshOpen, setSshOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
-  const { height: winHeight } = useWindowDimensions();
   const winHeightRef = useRef(winHeight);
   winHeightRef.current = winHeight;
 
@@ -341,6 +348,7 @@ export function TerminalScreen({
           if (!mountedRef.current) return;
           setExited(true);
           setStreamState("idle");
+          setAllTerms((prev) => prev.map((t) => (t.id === info.id ? { ...t, exited: true } : t)));
           setOutputLines((prev) =>
             [...prev, { id: allocLineId(), text: `[exited ${code}]` }].slice(-MAX_TERMINAL_LINES),
           );
@@ -409,6 +417,7 @@ export function TerminalScreen({
       .listTerminals(host)
       .then((list) => {
         if (cancelled || !mountedRef.current || startSeqRef.current !== seq || !Array.isArray(list)) return;
+        setAllTerms(list);
         const alive = list.filter((t) => !t.exited);
         if (alive.length === 0) return;
         const wantDir =
@@ -425,6 +434,12 @@ export function TerminalScreen({
       .catch(() => {
         // Older host without GET /api/terminals — user can tap Start Shell normally
       });
+    void duetApi
+      .sshHostsList(host)
+      .then((res) => {
+        if (!cancelled) setSshHosts(res.hosts || []);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
       subRef.current?.close();
@@ -441,7 +456,15 @@ export function TerminalScreen({
     };
   }, [host, attachTerminal]);
 
-  const startTerminal = async (wsOverride?: string) => {
+  // Auto-resize host PTY to match mobile viewport width/height
+  useEffect(() => {
+    if (!term || exited) return;
+    const cols = Math.max(40, Math.min(180, Math.floor((winWidth - 24) / 7.2)));
+    const rows = Math.max(16, Math.min(60, Math.floor((winHeight - 260) / 18)));
+    void duetApi.terminalResize(host, term.id, cols, rows).catch(() => {});
+  }, [host, term?.id, exited, winWidth, winHeight]);
+
+  const startTerminal = async (wsOverride?: string, sshTarget = "") => {
     const targetWs = wsOverride || selectedWs;
     const seq = ++startSeqRef.current;
     setStarting(true);
@@ -452,11 +475,14 @@ export function TerminalScreen({
     subRef.current = null;
     try {
       const cwd = targetWs === "home" ? "." : workspaceDirs[targetWs] || ".";
-      const info = await duetApi.createTerminal(host, cwd, 80, 24);
+      const cols = Math.max(40, Math.min(180, Math.floor((winWidth - 24) / 7.2)));
+      const rows = Math.max(16, Math.min(60, Math.floor((winHeight - 260) / 18)));
+      const info = await duetApi.createTerminal(host, cwd, cols, rows, sshTarget);
       if (!mountedRef.current || startSeqRef.current !== seq) {
         void duetApi.deleteTerminal(host, info.id).catch(() => {});
         return;
       }
+      setAllTerms((prev) => [info, ...prev.filter((t) => t.id !== info.id)]);
       attachTerminal(info, targetWs);
     } catch (err) {
       if (!mountedRef.current || startSeqRef.current !== seq) return;
@@ -509,6 +535,7 @@ export function TerminalScreen({
     setExited(false);
     setStreamState("idle");
     setErrMsg("");
+    setAllTerms((prev) => prev.filter((t) => t.id !== id));
     await duetApi.deleteTerminal(host, id).catch(() => {});
   };
 
@@ -529,12 +556,23 @@ export function TerminalScreen({
   };
 
   const renderTermLine = useCallback(
-    ({ item }: { item: TermLine }) => (
-      <Text selectable style={[styles.termText, { color: theme.text }]}>
-        {item.text || " "}
-      </Text>
-    ),
-    [theme.text],
+    ({ item }: { item: TermLine }) => {
+      const q = findOpen ? findQuery.trim().toLowerCase() : "";
+      const hit = Boolean(q && item.text.toLowerCase().includes(q));
+      return (
+        <Text
+          selectable
+          style={[
+            styles.termText,
+            { color: theme.text },
+            hit && { backgroundColor: theme.warnBg, color: theme.warn },
+          ]}
+        >
+          {item.text || " "}
+        </Text>
+      );
+    },
+    [theme.text, theme.warn, theme.warnBg, findOpen, findQuery],
   );
 
   const shellName = term?.shell ? term.shell.split("/").pop() || "shell" : "shell";
@@ -639,6 +677,114 @@ export function TerminalScreen({
             </Pressable>
           )}
         </View>
+
+        {/* Multi-Terminal Tab Bar & SSH Launcher */}
+        {(allTerms.length > 0 || sshHosts.length > 0) && (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 5, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, alignItems: "center" }}>
+              {allTerms.map((t, i) => {
+                const active = term?.id === t.id;
+                return (
+                  <Pressable
+                    key={t.id}
+                    onPress={() => {
+                      if (active) return;
+                      setOutputLines([]);
+                      const matchedWs =
+                        workspaces.find((w) => workspaceDirs[w] && workspaceDirs[w] === t.cwd) ||
+                        selectedWs;
+                      attachTerminal(t, matchedWs);
+                    }}
+                    style={[
+                      styles.wsChip,
+                      {
+                        borderColor: active ? theme.accent : theme.border,
+                        backgroundColor: active ? theme.accentBg : theme.bgElevated,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.wsTxt, { color: active ? theme.accent : theme.textMuted }]}>
+                      #{i + 1} {(t.shell || "sh").split("/").pop()}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              <Pressable
+                onPress={() => void startTerminal(selectedWs)}
+                style={[styles.wsChip, { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
+              >
+                <Text style={[styles.wsTxt, { color: theme.accent }]}>+ PTY</Text>
+              </Pressable>
+              {sshHosts.length > 0 && (
+                <Pressable
+                  onPress={() => setSshOpen((v) => !v)}
+                  style={[styles.wsChip, { borderColor: sshOpen ? theme.accent : theme.border, backgroundColor: theme.bgElevated }]}
+                >
+                  <Text style={[styles.wsTxt, { color: sshOpen ? theme.accent : theme.textSoft }]}>
+                    SSH ({sshHosts.length}) ▾
+                  </Text>
+                </Pressable>
+              )}
+              <Pressable
+                onPress={() => setFindOpen((v) => !v)}
+                style={[styles.wsChip, { borderColor: findOpen ? theme.accent : theme.border, backgroundColor: theme.bgElevated }]}
+              >
+                <Text style={[styles.wsTxt, { color: findOpen ? theme.accent : theme.textSoft }]}>Find</Text>
+              </Pressable>
+              {onSendToChat && outputLines.length > 0 && (
+                <Pressable
+                  onPress={() => {
+                    const tail = outputLines.slice(-40).map((l) => l.text).join("\n");
+                    onSendToChat(`Terminal excerpt (${term?.cwd || "."}):\n\n\`\`\`\n${tail}\n\`\`\``);
+                  }}
+                  style={[styles.wsChip, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+                >
+                  <Text style={[styles.wsTxt, { color: theme.accent }]}>Excerpt → Chat</Text>
+                </Pressable>
+              )}
+            </ScrollView>
+          </View>
+        )}
+
+        {sshOpen && sshHosts.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
+            contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6 }}
+          >
+            {sshHosts.map((h, idx) => (
+              <Pressable
+                key={`${h.alias}-${idx}`}
+                onPress={() => {
+                  setSshOpen(false);
+                  void startTerminal(selectedWs, h.alias);
+                }}
+                style={[styles.wsChip, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+              >
+                <Text style={[styles.wsTxt, { color: theme.accent }]}>
+                  ssh {h.alias}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        )}
+
+        {findOpen && (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
+            <TextInput
+              style={[styles.cmdInput, { flex: 1, height: 32, backgroundColor: theme.bgInput, borderColor: theme.borderStrong, color: theme.text }]}
+              value={findQuery}
+              onChangeText={setFindQuery}
+              placeholder="Highlight text in terminal output…"
+              placeholderTextColor={theme.textDim}
+              autoCapitalize="none"
+            />
+            <Pressable onPress={() => { setFindOpen(false); setFindQuery(""); }}>
+              <Text style={{ color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
+            </Pressable>
+          </View>
+        )}
 
         {term && (
           <View style={[styles.statusRow, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>

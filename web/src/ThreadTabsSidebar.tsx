@@ -255,8 +255,10 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     safeStorageGet(DENSITY_KEY) === "compact" ? "compact" : "comfortable",
   );
   const [workingShelfCollapsed, setWorkingShelfCollapsed] = createSignal(
-    safeStorageGet(WORKING_SHELF_KEY) === "1",
+    safeStorageGet(WORKING_SHELF_KEY) !== "0",
   );
+  const [openShelfOverride, setOpenShelfOverride] = createSignal<boolean | null>(null);
+  const [filtersOpen, setFiltersOpen] = createSignal(false);
   const [collapsedGroups, setCollapsedGroups] = createSignal<Record<string, boolean>>({});
   const [expandedParents, setExpandedParents] = createSignal<Record<string, boolean>>({});
   const [expandedAllSubs, setExpandedAllSubs] = createSignal<Record<string, boolean>>({});
@@ -684,6 +686,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     () => props.tab === "inbox" && props.search.trim().length === 0,
   );
 
+  // Honest Inbox count: only items that genuinely need your attention (never background spinning agents)
   const inboxCount = createMemo(() => {
     let n = 0;
     for (const r of effectiveRuns()) {
@@ -694,7 +697,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
         st === "waiting_input" ||
         st === "rate_limited" ||
         st === "failed" ||
-        st === "running" ||
         r.woke_from_snooze ||
         isUnread(r.id)
       ) {
@@ -735,10 +737,33 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     }> = [];
     if (action.length > 0) sections.push({ id: "action", label: "Needs Action", dotCls: "t-dot warn", runs: action });
     if (review.length > 0) sections.push({ id: "review", label: "Ready to Review", dotCls: "t-dot ok", runs: review });
-    if (running.length > 0) sections.push({ id: "running", label: "Running", dotCls: "t-dot running", runs: running });
+    if (running.length > 0) sections.push({ id: "running", label: "Working", dotCls: "t-dot running", runs: running });
     if (open.length > 0) sections.push({ id: "open", label: "Open", dotCls: "t-dot", runs: open });
     return sections;
   });
+
+  const inboxNeedsYouCount = createMemo(() => {
+    let n = 0;
+    for (const sec of inboxBuckets()) {
+      if (sec.id === "action" || sec.id === "review") n += sec.runs.length;
+    }
+    return n;
+  });
+
+  const isOpenShelfCollapsed = createMemo(() => {
+    const ov = openShelfOverride();
+    if (ov !== null) return ov;
+    return inboxNeedsYouCount() > 0;
+  });
+
+  const hasActiveViewOverrides = createMemo(
+    () =>
+      sortBy() === "created" ||
+      density() === "compact" ||
+      activeGroupFilter() !== "" ||
+      wsOnly() ||
+      statusFilter() !== "all",
+  );
 
   const showGroupedMode = createMemo(
     () =>
@@ -818,7 +843,11 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
   const navOrderedRuns = createMemo<RunRecord[]>(() => {
     if (showInboxBuckets()) {
       const out: RunRecord[] = [];
+      const workCollapsed = workingShelfCollapsed();
+      const openCollapsed = isOpenShelfCollapsed();
       for (const sec of inboxBuckets()) {
+        if (sec.id === "running" && workCollapsed) continue;
+        if (sec.id === "open" && openCollapsed) continue;
         for (const r of sec.runs) out.push(r);
       }
       return out;
@@ -2141,28 +2170,12 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
       >
         <div class="vtabs-head">
           <div class="vtabs-head-left">
-            <span class="vtabs-title">Threads</span>
-            <span class="vtabs-total">{filteredRuns().length}</span>
+            <span class="vtabs-title">{props.tab === "inbox" ? "Inbox" : "Threads"}</span>
+            <span class="vtabs-total">
+              {props.tab === "inbox" ? inboxCount() : filteredRuns().length}
+            </span>
           </div>
           <div class="vtabs-head-actions">
-            <button
-              type="button"
-              class={`mini-btn ${sortBy() === "created" ? "active" : ""}`}
-              style="padding:0 6px;font-size:10.5px;"
-              title={sortBy() === "updated" ? "Sorted by Updated — click to sort by Created" : "Sorted by Created — click to sort by Updated"}
-              onClick={toggleSortBy}
-            >
-              {sortBy() === "updated" ? "↕ Upd" : "↕ New"}
-            </button>
-            <button
-              type="button"
-              class={`mini-btn ${density() === "compact" ? "active" : ""}`}
-              style="padding:0 6px;font-size:10.5px;"
-              title={density() === "compact" ? "Compact density — click for Comfortable" : "Comfortable density — click for Compact"}
-              onClick={toggleDensity}
-            >
-              {density() === "compact" ? "≡" : "☰"}
-            </button>
             <Show when={props.tab !== "settled" && props.doneWorkingCount > 0}>
               <button
                 type="button"
@@ -2184,11 +2197,24 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
             >
               <span>+ New</span>
             </button>
+            <button
+              type="button"
+              class={`icon-btn ${filtersOpen() || hasActiveViewOverrides() ? "active" : ""}`}
+              style="position:relative;font-size:12px;"
+              title={filtersOpen() ? "Hide view & filter options" : "View, sort, density & groups"}
+              aria-label="View and filter options"
+              onClick={() => setFiltersOpen((v) => !v)}
+            >
+              <span>☰</span>
+              <Show when={hasActiveViewOverrides() && !filtersOpen()}>
+                <span style="position:absolute;top:3px;right:3px;width:5px;height:5px;border-radius:999px;background:var(--accent);" />
+              </Show>
+            </button>
             <Show when={props.onTogglePin}>
               <button
                 type="button"
                 class={`icon-btn vtabs-pin-btn ${props.pinned ? "active" : ""}`}
-                title={props.pinned ? "Unpin rail (return to overlay drawer)" : "Pin Mission Rail open alongside threads"}
+                title={props.pinned ? "Unpin rail (return to overlay drawer)" : "Pin Inbox Rail open alongside threads"}
                 aria-label={props.pinned ? "Unpin threads rail" : "Pin threads rail"}
                 onClick={() => props.onTogglePin?.()}
               >
@@ -2207,6 +2233,107 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </div>
 
+        {/* Collapsible View / Sort / Density / Groups Drawer (tucked away by default for calm) */}
+        <Show when={filtersOpen()}>
+          <div class="vtabs-filters-drawer">
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+              <button
+                type="button"
+                class={`mini-btn ${wsOnly() ? "active" : ""}`}
+                style="padding:0 7px;font-size:10.5px;"
+                title={wsOnly() ? "Showing current workspace only — click for all projects" : "Showing all projects — click for current workspace only"}
+                onClick={() => setWsOnly((v) => !v)}
+              >
+                {wsOnly() ? (props.activeWorkspace === HOME_WS ? "Home only" : `/${props.activeWorkspace}`) : "All projects"}
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${sortBy() === "created" ? "active" : ""}`}
+                style="padding:0 7px;font-size:10.5px;"
+                title={sortBy() === "updated" ? "Sorted by Updated — click to sort by Created" : "Sorted by Created — click to sort by Updated"}
+                onClick={toggleSortBy}
+              >
+                {sortBy() === "updated" ? "↕ Updated" : "↕ Created"}
+              </button>
+              <button
+                type="button"
+                class={`mini-btn ${density() === "compact" ? "active" : ""}`}
+                style="padding:0 7px;font-size:10.5px;"
+                title={density() === "compact" ? "Compact density — click for Comfortable" : "Comfortable density — click for Compact"}
+                onClick={toggleDensity}
+              >
+                {density() === "compact" ? "Compact" : "Comfy"}
+              </button>
+              <Show when={!wsOnly() && props.tab !== "settled" && props.tab !== "snoozed" && props.tab !== "inbox"}>
+                <button
+                  type="button"
+                  class={`mini-btn ${grouped() ? "active" : ""}`}
+                  style="padding:0 7px;font-size:10.5px;"
+                  title="Group threads by project workspace"
+                  onClick={toggleGrouped}
+                >
+                  ⊞ By project
+                </button>
+              </Show>
+            </div>
+
+            {/* Thread Groups Bar */}
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+              <Show when={threadGroups().length > 0}>
+                <button
+                  type="button"
+                  class={`vtabs-filter-chip ${activeGroupFilter() === "" ? "active" : ""}`}
+                  onClick={() => setActiveGroupFilter("")}
+                >
+                  All Groups
+                </button>
+                <For each={threadGroups()} keyed={(g) => g.id}>
+                  {(g) => {
+                    const isActive = () => activeGroupFilter() === g().id;
+                    const cnt = () => groupCounts().get(g().id) ?? 0;
+                    return (
+                      <button
+                        type="button"
+                        class={`vtabs-filter-chip ${isActive() ? "active" : ""}`}
+                        style={{
+                          "border-color": isActive()
+                            ? safeCssColor(g().color) || "var(--accent)"
+                            : hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.32),
+                          background: isActive()
+                            ? hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.2)
+                            : "var(--surface-2)",
+                        }}
+                        title={`Filter by ${g().name} (right-click to edit)`}
+                        onClick={() => setActiveGroupFilter((cur) => (cur === g().id ? "" : g().id))}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setGroupModalState({ open: true, group: g() });
+                        }}
+                      >
+                        <span>{g().icon}</span>
+                        <span>{g().name}</span>
+                        <Show when={cnt() > 0}>
+                          <strong>{cnt()}</strong>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+              </Show>
+              <button
+                type="button"
+                class="vtabs-filter-chip"
+                style="color:var(--text-muted);"
+                title="Create or manage thread groups"
+                onClick={() => setGroupModalState({ open: true, group: null })}
+              >
+                + Group
+              </button>
+            </div>
+          </div>
+        </Show>
+
         {/* Inline Notice Pill */}
         <Show when={noticeText()}>
           <div style="margin:0 10px 4px;padding:4px 9px;border-radius:7px;background:var(--accent-soft);border:1px solid var(--focus-border);font-size:11px;color:var(--accent);text-align:center;">
@@ -2214,8 +2341,8 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </Show>
 
-        {/* Home · Live Strip Shortcut */}
-        <Show when={props.onToggleLiveMode}>
+        {/* Home · Live Strip Shortcut (shown on Active view to keep Inbox calm) */}
+        <Show when={props.onToggleLiveMode && props.tab !== "inbox"}>
           <button
             type="button"
             data-vtabs-drop-ws={HOME_WS}
@@ -2282,14 +2409,14 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           )}
         </Show>
 
-        {/* Search + Scope Controls */}
+        {/* Search Input (clean single bar — scope/grouping moved to View drawer) */}
         <div class="vtabs-search-row">
           <div class="vtabs-search-wrap">
             <input
               ref={searchRef}
               class="vtabs-search-input"
               type="text"
-              placeholder="Search titles & messages…"
+              placeholder="Search threads…"
               value={props.search}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setTimeout(() => setSearchFocused(false), 140)}
@@ -2315,24 +2442,16 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               </button>
             </Show>
           </div>
-          <button
-            type="button"
-            class={`vtabs-scope-btn ${!wsOnly() && grouped() && props.tab !== "settled" && props.tab !== "snoozed" ? "active" : ""}`}
-            disabled={wsOnly() || props.tab === "settled" || props.tab === "snoozed"}
-            title="Group threads by project workspace"
-            aria-label="Group threads by project workspace"
-            onClick={toggleGrouped}
-          >
-            ⊞
-          </button>
-          <button
-            type="button"
-            class={`vtabs-scope-btn ${wsOnly() ? "active" : ""}`}
-            title={wsOnly() ? "Showing current workspace only — click for all projects" : "Showing all projects — click for current workspace only"}
-            onClick={() => setWsOnly((v) => !v)}
-          >
-            {wsOnly() ? (props.activeWorkspace === HOME_WS ? <IconHome size={12} /> : `/${props.activeWorkspace}`) : "All"}
-          </button>
+          <Show when={wsOnly()}>
+            <button
+              type="button"
+              class="vtabs-scope-btn active"
+              title="Showing current workspace only — click for all projects"
+              onClick={() => setWsOnly(false)}
+            >
+              {props.activeWorkspace === HOME_WS ? <IconHome size={12} /> : `/${props.activeWorkspace}`}
+            </button>
+          </Show>
         </div>
 
         {/* Recent Searches Chips */}
@@ -2367,7 +2486,7 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </Show>
 
-        {/* Tabs including Snoozed */}
+        {/* Clean Tabs — hide Parked & Snooze when empty to reduce visual clutter */}
         <div class="vtabs-controls">
           <div class="segmented-group vtabs-tabs">
             <button
@@ -2389,25 +2508,29 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               <span>Active</span>
               <span class="seg-count">{props.workingCount}</span>
             </button>
-            <button
-              type="button"
-              class={`seg-btn ${props.tab === "parked" ? "active" : ""}`}
-              onClick={() => props.onTabChange("parked")}
-            >
-              <span>Parked</span>
-              <span class="seg-count">{props.parkedCount ?? 0}</span>
-            </button>
-            <button
-              type="button"
-              class={`seg-btn ${props.tab === "snoozed" ? "active" : ""}`}
-              title="Snoozed threads waiting to wake"
-              onClick={() => props.onTabChange("snoozed")}
-            >
-              <span>Snooze</span>
-              <Show when={snoozedCount() > 0}>
-                <span class="seg-count">{snoozedCount()}</span>
-              </Show>
-            </button>
+            <Show when={(props.parkedCount ?? 0) > 0 || props.tab === "parked"}>
+              <button
+                type="button"
+                class={`seg-btn ${props.tab === "parked" ? "active" : ""}`}
+                onClick={() => props.onTabChange("parked")}
+              >
+                <span>Parked</span>
+                <span class="seg-count">{props.parkedCount ?? 0}</span>
+              </button>
+            </Show>
+            <Show when={snoozedCount() > 0 || props.tab === "snoozed"}>
+              <button
+                type="button"
+                class={`seg-btn ${props.tab === "snoozed" ? "active" : ""}`}
+                title="Snoozed threads waiting to wake"
+                onClick={() => props.onTabChange("snoozed")}
+              >
+                <span>Snooze</span>
+                <Show when={snoozedCount() > 0}>
+                  <span class="seg-count">{snoozedCount()}</span>
+                </Show>
+              </button>
+            </Show>
             <button
               type="button"
               class={`seg-btn ${props.tab === "settled" ? "active" : ""}`}
@@ -2417,63 +2540,6 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               <span class="seg-count">{props.settledCount}</span>
             </button>
           </div>
-        </div>
-
-        {/* Thread Groups Bar */}
-        <div style="display:flex;align-items:center;gap:4px;padding:0 10px 6px;overflow-x:auto;scrollbar-width:none;">
-          <Show when={threadGroups().length > 0}>
-            <button
-              type="button"
-              class={`vtabs-filter-chip ${activeGroupFilter() === "" ? "active" : ""}`}
-              style="flex-shrink:0;"
-              onClick={() => setActiveGroupFilter("")}
-            >
-              All Groups
-            </button>
-            <For each={threadGroups()} keyed={(g) => g.id}>
-              {(g) => {
-                const isActive = () => activeGroupFilter() === g().id;
-                const cnt = () => groupCounts().get(g().id) ?? 0;
-                return (
-                  <button
-                    type="button"
-                    class={`vtabs-filter-chip ${isActive() ? "active" : ""}`}
-                    style={{
-                      "flex-shrink": "0",
-                      "border-color": isActive()
-                        ? safeCssColor(g().color) || "var(--accent)"
-                        : hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.32),
-                      background: isActive()
-                        ? hexToRgba(safeCssColor(g().color) || "var(--accent)", 0.2)
-                        : "var(--surface-2)",
-                    }}
-                    title={`Filter by ${g().name} (right-click to edit)`}
-                    onClick={() => setActiveGroupFilter((cur) => (cur === g().id ? "" : g().id))}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setGroupModalState({ open: true, group: g() });
-                    }}
-                  >
-                    <span>{g().icon}</span>
-                    <span>{g().name}</span>
-                    <Show when={cnt() > 0}>
-                      <strong>{cnt()}</strong>
-                    </Show>
-                  </button>
-                );
-              }}
-            </For>
-          </Show>
-          <button
-            type="button"
-            class="vtabs-filter-chip"
-            style="flex-shrink:0;color:var(--text-muted);"
-            title="Create or manage thread groups"
-            onClick={() => setGroupModalState({ open: true, group: null })}
-          >
-            + Group
-          </button>
         </div>
 
         {/* Bulk Triage Floating/Top Action Bar */}
@@ -2592,11 +2658,12 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
           </div>
         </Show>
 
-        {/* Quick Status Filter Chips */}
+        {/* Quick Status Filter Chips (shown on Active view or when a sub-filter is active) */}
         <Show
           when={
             props.tab !== "settled" &&
             props.tab !== "snoozed" &&
+            props.tab !== "inbox" &&
             (statusFilter() !== "all" ||
               subFilterCounts().running > 0 ||
               subFilterCounts().waiting > 0 ||
@@ -2896,29 +2963,94 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               </Show>
             }
           >
-            <For
-              each={inboxBuckets()}
-              keyed={(sec) => sec.id}
-              fallback={renderEmptyState(
-                "Inbox zero",
-                "All active threads are settled, parked, or snoozed.",
-              )}
-            >
-              {(sec) => (
-                <div class={`vtabs-inbox-sec sec-${sec().id}`}>
-                  <div class="vtabs-inbox-head">
-                    <span class={sec().dotCls} />
-                    <span class="vtabs-inbox-label">{sec().label}</span>
-                    <span class="vtabs-group-cnt">{sec().runs.length}</span>
-                  </div>
-                  <div class="vtabs-group-rows">
-                    <For each={sec().runs} keyed={(r) => r.id}>
-                      {(r) => renderRunRow(r, false)}
-                    </For>
+            <>
+              <Show when={inboxNeedsYouCount() === 0 && inboxBuckets().length > 0}>
+                <div class="vtabs-inbox-clear">
+                  <span class="t-dot ok" />
+                  <div class="vtabs-inbox-clear-copy">
+                    <strong>All clear</strong>
+                    <span>Nothing needs your attention right now.</span>
                   </div>
                 </div>
-              )}
-            </For>
+              </Show>
+              <For
+                each={inboxBuckets()}
+                keyed={(sec) => sec.id}
+                fallback={renderEmptyState(
+                  "Inbox zero",
+                  "All clear — nothing waiting on you.",
+                )}
+              >
+                {(sec) => {
+                  const isWorkingSec = () => sec().id === "running";
+                  const isOpenSec = () => sec().id === "open";
+                  const isCollapsible = () => isWorkingSec() || isOpenSec();
+                  const isCollapsed = () =>
+                    isWorkingSec()
+                      ? workingShelfCollapsed()
+                      : isOpenSec()
+                        ? isOpenShelfCollapsed()
+                        : false;
+                  const toggleSec = () => {
+                    if (isWorkingSec()) {
+                      toggleWorkingShelf();
+                    } else if (isOpenSec()) {
+                      setOpenShelfOverride((cur) => {
+                        const effective = cur !== null ? cur : inboxNeedsYouCount() > 0;
+                        return !effective;
+                      });
+                    }
+                  };
+                  return (
+                    <div class={`vtabs-inbox-sec sec-${sec().id} ${isCollapsible() ? "is-shelf" : ""}`}>
+                      <Show
+                        when={isCollapsible()}
+                        fallback={
+                          <div class="vtabs-inbox-head">
+                            <span class={sec().dotCls} />
+                            <span class="vtabs-inbox-label">{sec().label}</span>
+                            <span class="vtabs-group-cnt">{sec().runs.length}</span>
+                          </div>
+                        }
+                      >
+                        <div class="vtabs-inbox-shelf-head">
+                          <button
+                            type="button"
+                            class="vtabs-inbox-shelf-toggle"
+                            onClick={toggleSec}
+                          >
+                            <span class={`vtabs-group-chev ${isCollapsed() ? "collapsed" : ""}`}>
+                              <IconChevronDown size={11} />
+                            </span>
+                            <span class={sec().dotCls} />
+                            <span class="vtabs-inbox-label">{sec().label}</span>
+                            <span class="vtabs-group-cnt">{sec().runs.length}</span>
+                          </button>
+                          <Show when={isOpenSec() && props.doneWorkingCount > 0}>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              style="height:20px;padding:0 6px;font-size:10px;"
+                              title="Settle all completed unpinned threads"
+                              onClick={() => props.onSweepAll()}
+                            >
+                              Settle done
+                            </button>
+                          </Show>
+                        </div>
+                      </Show>
+                      <Show when={!isCollapsed()}>
+                        <div class="vtabs-group-rows">
+                          <For each={sec().runs} keyed={(r) => r.id}>
+                            {(r) => renderRunRow(r, false)}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </>
           </Show>
         </div>
 

@@ -3,8 +3,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ActivityIndicator,
   Alert,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +19,7 @@ interface IssuesBrowserViewProps {
   dir: string;
   workspace: string;
   onStartThread?: (workspace: string, prompt: string) => void;
+  onOpenRun?: (runId: string) => void;
 }
 
 function authorLogin(a?: { login?: string } | string): string {
@@ -33,6 +32,7 @@ export function IssuesBrowserView({
   dir,
   workspace,
   onStartThread,
+  onOpenRun,
 }: IssuesBrowserViewProps) {
   const { theme } = useTheme();
   const [items, setItems] = useState<IssueSummary[]>([]);
@@ -74,13 +74,18 @@ export function IssuesBrowserView({
     void loadList();
   }, [loadList]);
 
-  const openIssue = async (iss: IssueSummary) => {
+  const openIssue = async (iss: IssueSummary, preserveStatus = false) => {
     void Haptics.selectionAsync();
     const reqId = ++detailReqIdRef.current;
     setSelected(iss);
     setDetail(null);
-    setStatusMsg("");
+    if (!preserveStatus) setStatusMsg("");
     setErr("");
+    const isGitHub = (!iss.source || iss.source.toLowerCase() === "github") && Number(iss.number) > 0;
+    if (!isGitHub) {
+      setDetailLoading(false);
+      return;
+    }
     setDetailLoading(true);
     try {
       const res = await duetApi.issueDetail(host, String(iss.number), iss.dir || dir);
@@ -97,6 +102,11 @@ export function IssuesBrowserView({
 
   const mutateIssue = async (action: string, body = "", value = "") => {
     if (!selected || busy) return;
+    const isGitHub = (!selected.source || selected.source.toLowerCase() === "github") && Number(selected.number) > 0;
+    if (!isGitHub) {
+      setErr("Direct issue mutations are only supported for GitHub issues.");
+      return;
+    }
     setBusy(true);
     setErr("");
     setStatusMsg("");
@@ -112,9 +122,9 @@ export function IssuesBrowserView({
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         if (action === "comment") setCommentBody("");
-        if (action === "label_add") setLabelInput("");
+        if (action === "add_label") setLabelInput("");
         setStatusMsg(`Issue updated (${action}).`);
-        void openIssue(selected);
+        void openIssue(selected, true);
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Update failed");
@@ -153,11 +163,7 @@ export function IssuesBrowserView({
     const comments = Array.isArray(iss?.comments) ? iss.comments : [];
 
     return (
-      <KeyboardAvoidingView
-        style={{ flex: 1 }}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
-      <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
         <View style={styles.topRow}>
           <Pressable
             style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -190,11 +196,30 @@ export function IssuesBrowserView({
             </Text>
           </View>
           {labels.map((l) => (
-            <View key={l} style={[styles.labelChip, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
-              <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{l}</Text>
-            </View>
+            <Pressable
+              key={l}
+              onPress={() => void mutateIssue("remove_label", "", l)}
+              style={[styles.labelChip, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
+            >
+              <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{l} ×</Text>
+            </Pressable>
           ))}
         </View>
+        {(detail?.linked_threads ?? []).length > 0 && (
+          <View style={styles.btnWrap}>
+            {(detail?.linked_threads ?? []).map((lt) => (
+              <Pressable
+                key={lt.run_id}
+                onPress={() => onOpenRun?.(lt.run_id)}
+                style={[styles.labelChip, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
+              >
+                <Text style={[styles.tinyTxt, { color: theme.accent }]}>
+                  🧵 {lt.title || lt.run_id.slice(0, 8)} →
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
 
         {statusMsg ? <Text style={[styles.okTxt, { color: theme.ok }]}>{statusMsg}</Text> : null}
         {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
@@ -214,7 +239,7 @@ export function IssuesBrowserView({
                   `Inspect the repo, implement the fix, and verify tests pass.`;
                 Alert.alert(
                   `Launch agent for ${refKey}?`,
-                  `This will start a thread using external issue text:\n"${(iss?.title || selected.title).slice(0, 120)}"`,
+                  `This will start a thread using external issue text:\n"${(iss?.title || selected.title || "").slice(0, 120)}"`,
                   [
                     { text: "Cancel", style: "cancel" },
                     {
@@ -298,7 +323,7 @@ export function IssuesBrowserView({
                 <Pressable
                   style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                   disabled={!labelInput.trim() || busy}
-                  onPress={() => void mutateIssue("label_add", "", labelInput.trim())}
+                  onPress={() => void mutateIssue("add_label", "", labelInput.trim())}
                 >
                   <Text style={[styles.smallTxt, { color: theme.text }]}>+ Label</Text>
                 </Pressable>
@@ -314,16 +339,11 @@ export function IssuesBrowserView({
           </>
         )}
       </ScrollView>
-      </KeyboardAvoidingView>
     );
   }
 
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1 }}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-    <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.inlineRow}>
         <TextInput
           style={[
@@ -387,7 +407,6 @@ export function IssuesBrowserView({
         </View>
       )}
     </ScrollView>
-    </KeyboardAvoidingView>
   );
 }
 

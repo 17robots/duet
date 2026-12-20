@@ -13,6 +13,7 @@ export type MobileThemeId =
   | "obsidian"
   | "tokyo-night"
   | "catppuccin"
+  | "rose-pine"
   | "nord"
   | "paper";
 
@@ -153,6 +154,33 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     err: "#f38ba8",
     errBg: "rgba(243, 139, 168, 0.12)",
   },
+  "rose-pine": {
+    id: "rose-pine",
+    name: "Rosé Pine",
+    mode: "dark",
+    bg: "#191724",
+    bgCard: "#1f1d2e",
+    bgElevated: "#26233a",
+    bgInput: "#1c1a2a",
+    bgBubble: "#26233a",
+    bgCode: "#161420",
+    border: "rgba(224, 222, 244, 0.09)",
+    borderStrong: "rgba(224, 222, 244, 0.19)",
+    text: "#e0def4",
+    textSoft: "#c4c1dc",
+    textMuted: "#908caa",
+    textDim: "#6e6a86",
+    accent: "#ebbcba",
+    accentText: "#191724",
+    accentBg: "rgba(235, 188, 186, 0.15)",
+    accentBorder: "rgba(235, 188, 186, 0.35)",
+    ok: "#9ccfd8",
+    okBg: "rgba(156, 207, 216, 0.14)",
+    warn: "#f6c177",
+    warnBg: "rgba(246, 193, 119, 0.14)",
+    err: "#eb6f92",
+    errBg: "rgba(235, 111, 146, 0.15)",
+  },
   nord: {
     id: "nord",
     name: "Nordic Frost",
@@ -214,6 +242,7 @@ export const MOBILE_THEME_LIST: ThemePalette[] = [
   MOBILE_THEMES.obsidian,
   MOBILE_THEMES["tokyo-night"],
   MOBILE_THEMES.catppuccin,
+  MOBILE_THEMES["rose-pine"],
   MOBILE_THEMES.nord,
   MOBILE_THEMES.paper,
 ];

@@ -142,6 +142,9 @@ export interface CommandPaletteProps {
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
   onOpenSettledDrawer?: () => void;
+  onSnoozeFocused?: () => void;
+  onToggleCalmMode?: () => void;
+  calmMode?: boolean;
   onGoHome?: () => void;
   onToggleCollapse?: () => void;
   onMinimizeToDock?: () => void;
@@ -955,6 +958,36 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onJumpAttention?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleCalmMode
+        ? [
+            {
+              id: "act-calm-mode",
+              group: "Actions",
+              title: props.calmMode ? "Exit Calm Inbox Mode" : "Enter Calm Inbox Mode",
+              sub: "Pin Inbox sidebar + single-thread focus (T3-style low-noise triage)",
+              shortcut: kbHint("toggleCalmMode"),
+              run: () => {
+                props.onClose();
+                props.onToggleCalmMode?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onSnoozeFocused
+        ? [
+            {
+              id: "act-snooze-focused",
+              group: "Actions",
+              title: "Snooze Focused Thread",
+              sub: "Tuck current thread away until a chosen time (press 1–5 for quick preset)",
+              shortcut: kbHint("snoozeFocused"),
+              run: () => {
+                props.onClose();
+                props.onSnoozeFocused?.();
               },
             },
           ]

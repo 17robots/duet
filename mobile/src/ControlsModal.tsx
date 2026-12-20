@@ -14,10 +14,12 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
+import { ConnectionsImportPanel } from "./ConnectionsImportPanel";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SecretsVaultPanel } from "./SecretsVaultPanel";
 import { MONO_FONT, useTheme } from "./theme";
 import { UsagePanel } from "./UsagePanel";
+import { WorkflowsPanel } from "./WorkflowsPanel";
 import {
   isRunActiveOnStage,
   type MobileAppSettings,
@@ -28,7 +30,7 @@ import {
   type ScheduleRecord,
 } from "./types";
 
-export type ControlsTab = "controls" | "usage" | "diagnostics" | "vault";
+export type ControlsTab = "controls" | "workflows" | "connections" | "usage" | "diagnostics" | "vault";
 
 interface ControlsModalProps {
   host: PairedHost;
@@ -38,6 +40,7 @@ interface ControlsModalProps {
   onClose: () => void;
   onBroadcastDone: (count: number) => void;
   onRunTriggered: (runId: string) => void;
+  onImported?: () => void;
 }
 
 const POLICIES: Array<{ id: PermissionPolicy; label: string; hint: string }> = [
@@ -55,6 +58,7 @@ export function ControlsModal({
   onClose,
   onBroadcastDone,
   onRunTriggered,
+  onImported,
 }: ControlsModalProps) {
   const { theme } = useTheme();
   const [activeTab, setActiveTab] = useState<ControlsTab>(initialTab);
@@ -67,7 +71,13 @@ export function ControlsModal({
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [runningSchedId, setRunningSchedId] = useState("");
   const [broadcastPrompt, setBroadcastPrompt] = useState("");
+  const [broadcastAllOpen, setBroadcastAllOpen] = useState(false);
   const [broadcasting, setBroadcasting] = useState(false);
+  const [sysPromptDraft, setSysPromptDraft] = useState("");
+  const [postHookDraft, setPostHookDraft] = useState("");
+  const [dailyBudgetDraft, setDailyBudgetDraft] = useState("");
+  const [threadBudgetDraft, setThreadBudgetDraft] = useState("");
+  const [baseRefDraft, setBaseRefDraft] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
   const [auditData, setAuditData] = useState<PermissionAuditResponse>({
     entries: [],
@@ -102,6 +112,11 @@ export function ControlsModal({
       if (s) {
         settingsRef.current = s;
         setSettings(s);
+        setSysPromptDraft(String(s.system_prompt || ""));
+        setPostHookDraft(String(s.post_edit_hook || ""));
+        setDailyBudgetDraft(String(s.daily_budget_usd || ""));
+        setThreadBudgetDraft(String(s.thread_budget_usd || ""));
+        setBaseRefDraft(String(s.vcs_base_ref || ""));
       }
       setSchedules(Array.isArray(sch) ? sch : []);
       if (aud) setAuditData(aud);
@@ -135,9 +150,14 @@ export function ControlsModal({
         if (saved) {
           settingsRef.current = saved;
           setSettings(saved);
+          setDailyBudgetDraft(saved.daily_budget_usd || "");
+          setThreadBudgetDraft(saved.thread_budget_usd || "");
+          setBaseRefDraft(saved.vcs_base_ref || "");
+          setPostHookDraft(saved.post_edit_hook || "");
+          setSysPromptDraft(saved.system_prompt || "");
         }
         void Haptics.selectionAsync();
-        setStatusMsg("Saved permissions");
+        setStatusMsg("Saved host settings");
       } catch (e: unknown) {
         if (!mountedRef.current) return;
         settingsRef.current = prev;
@@ -211,14 +231,15 @@ export function ControlsModal({
     try {
       const res = await duetApi.createRun(host, {
         workspace: sched.workspace || "home",
-        workflow: "quick",
+        workflow: sched.workflow || "quick",
         prompt: sched.prompt,
         provider: sched.provider || settings?.default_provider || "claude",
         model: sched.model || "",
         cwd: sched.cwd && sched.cwd.trim() !== "." ? sched.cwd.trim() : "",
       });
+      const newId = res.run?.id || (res as { run_id?: string }).run_id || "";
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      onRunTriggered(res.run.id);
+      if (newId) onRunTriggered(newId);
       onClose();
     } catch (e: unknown) {
       setStatusMsg(e instanceof Error ? e.message : "Failed to run schedule");
@@ -228,7 +249,9 @@ export function ControlsModal({
   };
 
   const wsTargets = activeRuns.filter(
-    (r) => isRunActiveOnStage(r) && (r.workspace || "home") === (workspace || "home"),
+    (r) =>
+      isRunActiveOnStage(r) &&
+      (broadcastAllOpen || (r.workspace || "home") === (workspace || "home")),
   );
 
   const sendBroadcast = async () => {
@@ -274,12 +297,16 @@ export function ControlsModal({
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.text }]}>
             {activeTab === "usage"
-              ? "Usage & Quotas"
+              ? "Usage & Analytics"
               : activeTab === "diagnostics"
                 ? "Diagnostics & Storage"
                 : activeTab === "vault"
                   ? "Secrets Vault"
-                  : "Controls & Schedules"}
+                  : activeTab === "workflows"
+                    ? "Workflows & Schedules"
+                    : activeTab === "connections"
+                      ? "Import, CLIs & MCP"
+                      : "Settings & Controls"}
           </Text>
           <Text style={[styles.sub, { color: theme.textMuted }]}>
             {host.name} · {workspace === "home" ? "Home" : `/${workspace}`}
@@ -294,20 +321,27 @@ export function ControlsModal({
         </Pressable>
       </View>
 
-      <View
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
         style={{
-          flexDirection: "row",
-          gap: 6,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
+          flexGrow: 0,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: theme.border,
           backgroundColor: theme.bg,
         }}
+        contentContainerStyle={{
+          flexDirection: "row",
+          gap: 6,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+        }}
       >
         {(
           [
-            { id: "controls", label: "Controls" },
+            { id: "controls", label: "Settings" },
+            { id: "workflows", label: "Workflows" },
+            { id: "connections", label: "Import & MCP" },
             { id: "usage", label: "Usage" },
             { id: "diagnostics", label: "Health" },
             { id: "vault", label: "Secrets" },
@@ -318,7 +352,7 @@ export function ControlsModal({
             <Pressable
               key={t.id}
               style={{
-                flex: 1,
+                paddingHorizontal: 12,
                 paddingVertical: 6,
                 borderRadius: 8,
                 borderWidth: 1,
@@ -343,7 +377,7 @@ export function ControlsModal({
             </Pressable>
           );
         })}
-      </View>
+      </ScrollView>
 
       {activeTab === "usage" ? (
         <UsagePanel host={host} />
@@ -351,6 +385,15 @@ export function ControlsModal({
         <DiagnosticsPanel host={host} />
       ) : activeTab === "vault" ? (
         <SecretsVaultPanel host={host} />
+      ) : activeTab === "workflows" ? (
+        <WorkflowsPanel
+          host={host}
+          workspace={workspace}
+          onRunTriggered={onRunTriggered}
+          onClose={onClose}
+        />
+      ) : activeTab === "connections" ? (
+        <ConnectionsImportPanel host={host} onImported={onImported} />
       ) : (
         <>
       {statusMsg ? (
@@ -414,10 +457,167 @@ export function ControlsModal({
             </View>
           </View>
 
+          {/* Section 1B: Full Host Settings Parity */}
+          {settings && (
+            <>
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>DEFAULTS, VCS, BUDGETS &amp; HOOKS</Text>
+              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
+                <View>
+                  <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Preferred VCS</Text>
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    {(["auto", "jj", "git"] as const).map((v) => {
+                      const on = (settings.vcs_preferred || "auto") === v;
+                      return (
+                        <Pressable
+                          key={v}
+                          onPress={() => void patchSettings({ vcs_preferred: v })}
+                          style={[
+                            styles.smallBtn,
+                            {
+                              borderColor: on ? theme.accent : theme.border,
+                              backgroundColor: on ? theme.accentBg : theme.bgElevated,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.smallBtnTxt, { color: on ? theme.accent : theme.textSoft }]}>{v}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <View>
+                  <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Default Reasoning Effort</Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                    {["", "low", "medium", "high", "max"].map((ef) => {
+                      const on = (settings.default_effort || "") === ef;
+                      return (
+                        <Pressable
+                          key={ef || "auto"}
+                          onPress={() => void patchSettings({ default_effort: ef })}
+                          style={[
+                            styles.smallBtn,
+                            {
+                              borderColor: on ? theme.accent : theme.border,
+                              backgroundColor: on ? theme.accentBg : theme.bgElevated,
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.smallBtnTxt, { color: on ? theme.accent : theme.textSoft }]}>
+                            {ef || "default"}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>Auto-Compact Long Threads</Text>
+                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Automatically summarize near context limit</Text>
+                  </View>
+                  <Switch
+                    value={Boolean(settings.auto_compact_enabled)}
+                    onValueChange={(v) => void patchSettings({ auto_compact_enabled: v })}
+                  />
+                </View>
+
+                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>Auto-Cleanup Worktrees</Text>
+                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Remove worktree after settling</Text>
+                  </View>
+                  <Switch
+                    value={Boolean(settings.vcs_auto_cleanup)}
+                    onValueChange={(v) => void patchSettings({ vcs_auto_cleanup: v })}
+                  />
+                </View>
+
+                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>Notifications &amp; Sound</Text>
+                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Host completion &amp; approval alerts</Text>
+                  </View>
+                  <Switch
+                    value={Boolean(settings.notify_enabled)}
+                    onValueChange={(v) => void patchSettings({ notify_enabled: v, sound_enabled: v })}
+                  />
+                </View>
+
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <TextInput
+                    style={[styles.broadcastInput, { flex: 1, minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                    placeholder="Daily USD limit"
+                    placeholderTextColor={theme.textDim}
+                    keyboardType="decimal-pad"
+                    value={dailyBudgetDraft}
+                    onChangeText={setDailyBudgetDraft}
+                  />
+                  <TextInput
+                    style={[styles.broadcastInput, { flex: 1, minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                    placeholder="Thread USD limit"
+                    placeholderTextColor={theme.textDim}
+                    keyboardType="decimal-pad"
+                    value={threadBudgetDraft}
+                    onChangeText={setThreadBudgetDraft}
+                  />
+                </View>
+
+                <TextInput
+                  style={[styles.broadcastInput, { minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                  placeholder="VCS base ref (e.g. main)"
+                  placeholderTextColor={theme.textDim}
+                  value={baseRefDraft}
+                  onChangeText={setBaseRefDraft}
+                  autoCapitalize="none"
+                />
+                <TextInput
+                  style={[styles.broadcastInput, { minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.textMuted, opacity: 0.7 }]}
+                  placeholder="Post-edit hook (configured on local host desktop)…"
+                  placeholderTextColor={theme.textDim}
+                  value={postHookDraft}
+                  editable={false}
+                />
+                <TextInput
+                  style={[styles.broadcastInput, { minHeight: 54, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                  placeholder="Global system prompt (optional)…"
+                  placeholderTextColor={theme.textDim}
+                  multiline
+                  value={sysPromptDraft}
+                  onChangeText={setSysPromptDraft}
+                />
+                <Pressable
+                  style={[styles.broadcastBtn, { backgroundColor: theme.accent }]}
+                  onPress={() =>
+                    void patchSettings({
+                      daily_budget_usd: dailyBudgetDraft.trim(),
+                      thread_budget_usd: threadBudgetDraft.trim(),
+                      vcs_base_ref: baseRefDraft.trim(),
+                      system_prompt: sysPromptDraft.trim(),
+                    })
+                  }
+                >
+                  <Text style={[styles.broadcastBtnTxt, { color: theme.accentText }]}>Save Host Settings</Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+
           {/* Section 2: Quick Broadcast */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            QUICK BROADCAST ({wsTargets.length} ACTIVE IN {workspace === "home" ? "HOME" : `/${workspace.toUpperCase()}`})
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+            <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+              QUICK BROADCAST ({wsTargets.length} {broadcastAllOpen ? "OPEN" : `IN ${workspace === "home" ? "HOME" : `/${workspace.toUpperCase()}`}`})
+            </Text>
+            <Pressable
+              onPress={() => setBroadcastAllOpen((v) => !v)}
+              style={[styles.smallBtn, { borderColor: broadcastAllOpen ? theme.accent : theme.border, backgroundColor: theme.bgCard }]}
+            >
+              <Text style={[styles.smallBtnTxt, { color: broadcastAllOpen ? theme.accent : theme.textMuted }]}>
+                {broadcastAllOpen ? "All Workspaces" : "This Workspace"}
+              </Text>
+            </Pressable>
+          </View>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
             <TextInput
               style={[

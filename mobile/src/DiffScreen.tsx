@@ -20,11 +20,14 @@ import { duetApi } from "./api";
 import { IssuesBrowserView } from "./IssuesBrowserView";
 import { PrReviewView } from "./PrReviewView";
 import { MONO_FONT, useTheme } from "./theme";
+import { contrastOnFill } from "./ui";
 import type {
   ConflictRadarResponse,
   DiffAuditResponse,
+  GitCommitItem,
   GitOverviewResponse,
   GitSyncStatusResponse,
+  JjStatusResponse,
   MergeWorktreeResponse,
   PairedHost,
   PrListResponse,
@@ -40,6 +43,7 @@ interface DiffScreenProps {
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
   onFixInThread?: (workspace: string, prompt: string) => void;
+  onOpenRun?: (runId: string) => void;
 }
 
 export function DiffScreen({
@@ -48,6 +52,7 @@ export function DiffScreen({
   workspaceDirs,
   initialWorkspace,
   onFixInThread,
+  onOpenRun,
 }: DiffScreenProps) {
   const { theme } = useTheme();
   const { width: winWidth } = useWindowDimensions();
@@ -57,7 +62,17 @@ export function DiffScreen({
       ? initialWorkspace
       : projectList[0] || "main",
   );
-  const [subTab, setSubTab] = useState<"changes" | "prs" | "issues" | "radar">("changes");
+  const [subTab, setSubTab] = useState<"changes" | "jj" | "prs" | "issues" | "radar">("changes");
+  const [jjStatus, setJjStatus] = useState<JjStatusResponse | null>(null);
+  const [jjBusy, setJjBusy] = useState(false);
+  const [jjDesc, setJjDesc] = useState("");
+  const [commitsOpen, setCommitsOpen] = useState(false);
+  const [commitsList, setCommitsList] = useState<GitCommitItem[]>([]);
+  const [createPrOpen, setCreatePrOpen] = useState(false);
+  const [newPrTitle, setNewPrTitle] = useState("");
+  const [newPrBody, setNewPrBody] = useState("");
+  const [newPrDraft, setNewPrDraft] = useState(false);
+  const [creatingPr, setCreatingPr] = useState(false);
   const [overview, setOverview] = useState<GitOverviewResponse | null>(null);
   const [syncStatus, setSyncStatus] = useState<GitSyncStatusResponse | null>(null);
   const [syncBusy, setSyncBusy] = useState<"" | "fetch" | "pull" | "push" | "rebase">("");
@@ -129,6 +144,105 @@ export function DiffScreen({
   const prsLoadedKeyRef = useRef("");
   const radarLoadedKeyRef = useRef("");
 
+  const loadJj = useCallback(async () => {
+    setJjBusy(true);
+    try {
+      const res = await duetApi.jjStatus(host, activeDir, "@");
+      if (mountedRef.current) setJjStatus(res);
+    } catch {
+      if (mountedRef.current) setJjStatus(null);
+    } finally {
+      if (mountedRef.current) setJjBusy(false);
+    }
+  }, [host, activeDir]);
+
+  useEffect(() => {
+    if (subTab === "jj") void loadJj();
+  }, [subTab, loadJj]);
+
+  const handleFileGitAction = async (path: string, action: "stage" | "unstage" | "discard") => {
+    const exec = async () => {
+      try {
+        const res = await duetApi.gitFileAction(host, activeDir, path, action);
+        if (!res.ok) setErrMsg(res.error || `${action} failed`);
+        else {
+          void Haptics.selectionAsync();
+          setStatusMsg(`${action}: ${path}`);
+          void loadAll();
+        }
+      } catch (e) {
+        setErrMsg(e instanceof Error ? e.message : `${action} failed`);
+      }
+    };
+    if (action === "discard") {
+      Alert.alert("Discard Changes?", `Revert uncommitted changes in ${path}?`, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Discard", style: "destructive", onPress: () => void exec() },
+      ]);
+      return;
+    }
+    await exec();
+  };
+
+  const handleStash = async (action: "push" | "pop") => {
+    try {
+      const res = await duetApi.gitStashAction(host, activeDir, action);
+      if (!res.ok) setErrMsg(res.error || `Stash ${action} failed`);
+      else {
+        setStatusMsg(action === "push" ? "Stashed working changes." : "Popped latest stash.");
+        void loadAll();
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "Stash failed");
+    }
+  };
+
+  const handleCreatePr = async () => {
+    if (!newPrTitle.trim() || creatingPr) return;
+    setCreatingPr(true);
+    setErrMsg("");
+    try {
+      const res = await duetApi.vcsPrCreate(host, {
+        cwd: activeDir,
+        title: newPrTitle.trim(),
+        body: newPrBody.trim(),
+        draft: newPrDraft,
+      });
+      if (!res.ok) setErrMsg(res.error || "Could not create PR");
+      else {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        setCreatePrOpen(false);
+        setNewPrTitle("");
+        setNewPrBody("");
+        setStatusMsg(res.url ? `PR created: ${res.url}` : "PR created.");
+        void loadPrs();
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "PR creation failed");
+    } finally {
+      setCreatingPr(false);
+    }
+  };
+
+  const runJjOp = async (action: string, message = "") => {
+    if (jjBusy) return;
+    setJjBusy(true);
+    setErrMsg("");
+    try {
+      const res = await duetApi.jjAction(host, { cwd: activeDir, action, message });
+      if (!res.ok) setErrMsg(res.error || `jj ${action} failed`);
+      else {
+        setStatusMsg(res.output?.trim() || `jj ${action} done`);
+        if (action === "describe") setJjDesc("");
+        void loadJj();
+      }
+    } catch (e) {
+      setErrMsg(e instanceof Error ? e.message : "jj action failed");
+    } finally {
+      setJjBusy(false);
+    }
+  };
+
   const loadPrs = useCallback(async () => {
     const key = `${host.id}:${activeDir}`;
     prsLoadedKeyRef.current = key;
@@ -164,6 +278,10 @@ export function DiffScreen({
     setSelectedPrNum(null);
     setAuditRes(null);
     setAuditBusy(false);
+    setCommitsOpen(false);
+    setCommitsList([]);
+    setCreatePrOpen(false);
+    setJjStatus(null);
     try {
       const [git, syncData] = await Promise.all([
         duetApi.gitOverview(host, activeDir),
@@ -456,7 +574,7 @@ export function DiffScreen({
       </ScrollView>
 
       <View style={[styles.subBar, { borderBottomColor: theme.border }]}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }}>
         <View style={[styles.segWrap, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
           <Pressable
             style={[styles.segBtn, subTab === "changes" && { backgroundColor: theme.bgElevated }]}
@@ -464,6 +582,14 @@ export function DiffScreen({
           >
             <Text style={[styles.segTxt, { color: subTab === "changes" ? theme.text : theme.textMuted }]}>
               Changes {(overview?.changed ?? []).length ? `(${(overview?.changed ?? []).length})` : ""}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={[styles.segBtn, subTab === "jj" && { backgroundColor: theme.bgElevated }]}
+            onPress={() => setSubTab("jj")}
+          >
+            <Text style={[styles.segTxt, { color: subTab === "jj" ? theme.text : theme.textMuted }]}>
+              jj
             </Text>
           </Pressable>
           <Pressable
@@ -532,6 +658,7 @@ export function DiffScreen({
             prTitleHint={(prs?.prs ?? []).find((p) => String(p.number) === selectedPrNum)?.title}
             prUrlHint={(prs?.prs ?? []).find((p) => String(p.number) === selectedPrNum)?.url}
             onSelectPrNumber={(num) => setSelectedPrNum(num)}
+            onOpenRun={onOpenRun}
             onBack={() => setSelectedPrNum(null)}
           />
         </View>
@@ -542,6 +669,7 @@ export function DiffScreen({
             dir={activeDir}
             workspace={selectedWs}
             onStartThread={onFixInThread}
+            onOpenRun={onOpenRun}
           />
         </View>
       ) : (
@@ -715,6 +843,107 @@ export function DiffScreen({
                     </Text>
                   </Pressable>
                 </View>
+                <View style={[styles.syncBtnRow, { marginTop: 6 }]}>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => void handleStash("push")}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>Stash</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => void handleStash("pop")}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>Stash Pop</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    onPress={() => {
+                      setCommitsOpen((v) => !v);
+                      if (!commitsOpen) {
+                        void duetApi
+                          .gitCommits(host, activeDir)
+                          .then((res) => setCommitsList(res.commits || []))
+                          .catch(() => {});
+                      }
+                    }}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>Commits</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.syncBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
+                    onPress={() => setCreatePrOpen((v) => !v)}
+                  >
+                    <Text style={[styles.syncBtnTxt, { color: theme.accent }]}>+ PR</Text>
+                  </Pressable>
+                </View>
+
+                {createPrOpen && (
+                  <View style={{ marginTop: 8, gap: 6, paddingTop: 8, borderTopWidth: 1, borderTopColor: theme.border }}>
+                    <TextInput
+                      style={[styles.commitInput, { height: 34, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                      placeholder="Pull Request title…"
+                      placeholderTextColor={theme.textDim}
+                      value={newPrTitle}
+                      onChangeText={setNewPrTitle}
+                    />
+                    <TextInput
+                      style={[styles.commitInput, { minHeight: 58, paddingTop: 6, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                      placeholder="PR description (optional)…"
+                      placeholderTextColor={theme.textDim}
+                      multiline
+                      value={newPrBody}
+                      onChangeText={setNewPrBody}
+                    />
+                    <View style={styles.syncBtnRow}>
+                      <Pressable
+                        style={[styles.syncBtn, { borderColor: newPrDraft ? theme.accent : theme.border }]}
+                        onPress={() => setNewPrDraft((v) => !v)}
+                      >
+                        <Text style={[styles.syncBtnTxt, { color: newPrDraft ? theme.accent : theme.textMuted }]}>
+                          {newPrDraft ? "☑ Draft" : "☐ Draft"}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={[styles.syncBtn, { backgroundColor: theme.accent, borderColor: theme.accent, opacity: newPrTitle.trim() ? 1 : 0.45 }]}
+                        disabled={!newPrTitle.trim() || creatingPr}
+                        onPress={() => void handleCreatePr()}
+                      >
+                        <Text style={[styles.syncBtnTxt, { color: theme.accentText }]}>
+                          {creatingPr ? "Creating…" : "Create PR"}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+
+                {commitsOpen && commitsList.length > 0 && (
+                  <View style={{ marginTop: 8, gap: 4, paddingTop: 8, borderTopWidth: 1, borderTopColor: theme.border }}>
+                    {commitsList.slice(0, 12).map((c) => (
+                      <Pressable
+                        key={c.sha}
+                        onPress={() => {
+                          void duetApi
+                            .gitCommitDiff(host, { dir: activeDir, sha: c.sha })
+                            .then((res) => {
+                              if (res.ok) {
+                                setSelectedFile(`commit:${c.short}`);
+                                setFileDiff(res.diff || "");
+                              }
+                            })
+                            .catch(() => {});
+                        }}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4 }}
+                      >
+                        <Text style={{ fontFamily: MONO_FONT, fontSize: 11, color: theme.accent }}>{c.short}</Text>
+                        <Text style={{ flex: 1, fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
+                          {c.subject}
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: theme.textMuted }}>{c.ago}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
 
                 {pushGuardOpen && (
                   <View style={[styles.guardBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
@@ -766,7 +995,7 @@ export function DiffScreen({
                           })
                         }
                       >
-                        <Text style={[styles.syncBtnTxt, { color: "#fff" }]}>
+                        <Text style={[styles.syncBtnTxt, { color: contrastOnFill(theme.warn) }]}>
                           Confirm Push to {syncStatus?.branch || "default"}
                         </Text>
                       </Pressable>
@@ -810,6 +1039,26 @@ export function DiffScreen({
                       <Text style={[styles.filePath, { color: theme.text }]} numberOfLines={1}>
                         {f.path}
                       </Text>
+                      <View style={{ flexDirection: "row", gap: 4 }}>
+                        <Pressable
+                          onPress={() => void handleFileGitAction(f.path, "stage")}
+                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.border }}
+                        >
+                          <Text style={{ fontSize: 10.5, color: theme.ok }}>+</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void handleFileGitAction(f.path, "unstage")}
+                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.border }}
+                        >
+                          <Text style={{ fontSize: 10.5, color: theme.textMuted }}>−</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void handleFileGitAction(f.path, "discard")}
+                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.err }}
+                        >
+                          <Text style={{ fontSize: 10.5, color: theme.err }}>↺</Text>
+                        </Pressable>
+                      </View>
                     </Pressable>
                   );
                 })}
@@ -871,6 +1120,79 @@ export function DiffScreen({
               <ActivityIndicator color={theme.accent} style={{ marginTop: 20 }} />
             )}
           </>
+        ) : subTab === "jj" ? (
+          <View style={{ gap: 10 }}>
+            {jjBusy && !jjStatus ? (
+              <ActivityIndicator color={theme.accent} style={{ marginVertical: 20 }} />
+            ) : !jjStatus?.is_jj ? (
+              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                {jjStatus?.error || "This workspace is not a Jujutsu (jj) repository."}
+              </Text>
+            ) : (
+              <>
+                <View style={[styles.syncCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                  <Text style={{ color: theme.text, fontWeight: "700", fontSize: 13 }}>
+                    Jujutsu · @{jjStatus.current_change_id?.slice(0, 8)} {jjStatus.jj_version ? `(${jjStatus.jj_version})` : ""}
+                  </Text>
+                  <View style={[styles.syncBtnRow, { marginTop: 6 }]}>
+                    <Pressable style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]} onPress={() => void runJjOp("new")}>
+                      <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>jj new</Text>
+                    </Pressable>
+                    <Pressable style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]} onPress={() => void runJjOp("squash")}>
+                      <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>squash</Text>
+                    </Pressable>
+                    <Pressable style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]} onPress={() => void runJjOp("undo")}>
+                      <Text style={[styles.syncBtnTxt, { color: theme.warn }]}>undo</Text>
+                    </Pressable>
+                    <Pressable style={[styles.syncBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]} onPress={() => void runJjOp("git_push")}>
+                      <Text style={[styles.syncBtnTxt, { color: theme.accent }]}>git push</Text>
+                    </Pressable>
+                  </View>
+                  <View style={[styles.commitRow, { marginTop: 8 }]}>
+                    <TextInput
+                      style={[styles.commitInput, { height: 34, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                      placeholder="Describe current jj change…"
+                      placeholderTextColor={theme.textDim}
+                      value={jjDesc}
+                      onChangeText={setJjDesc}
+                    />
+                    <Pressable
+                      style={[styles.commitBtn, { height: 34, backgroundColor: theme.accent, opacity: jjDesc.trim() ? 1 : 0.4 }]}
+                      disabled={!jjDesc.trim() || jjBusy}
+                      onPress={() => void runJjOp("describe", jjDesc.trim())}
+                    >
+                      <Text style={[styles.commitBtnTxt, { color: theme.accentText }]}>Describe</Text>
+                    </Pressable>
+                  </View>
+                </View>
+
+                <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                  {(jjStatus.changes || []).map((ch, idx) => (
+                    <View
+                      key={`${ch.change_id}-${idx}`}
+                      style={[
+                        styles.fileRow,
+                        idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                        ch.working_copy && { backgroundColor: theme.accentBg },
+                      ]}
+                    >
+                      <Text style={{ fontFamily: MONO_FONT, fontSize: 11, color: ch.conflict ? theme.err : theme.accent, width: 64 }}>
+                        {ch.working_copy ? "@" : "○"} {ch.change_id.slice(0, 7)}
+                      </Text>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 12.5, color: theme.text }} numberOfLines={1}>
+                          {ch.description || "(no description)"}
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: theme.textMuted }}>
+                          {ch.bookmarks ? `${ch.bookmarks} · ` : ""}{ch.author} · {ch.when}
+                        </Text>
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              </>
+            )}
+          </View>
         ) : subTab === "prs" ? (
             <View style={{ gap: 8 }}>
               {(prs?.prs ?? []).map((pr) => (
@@ -889,7 +1211,7 @@ export function DiffScreen({
                     <Text style={{ color: theme.accent, fontSize: 12, fontWeight: "600" }}>Review ›</Text>
                   </View>
                   <Text style={[styles.prMeta, { color: theme.textMuted }]}>
-                    {pr.author} · {pr.branch} · {pr.state}
+                    {pr.author} · {pr.head_ref || pr.branch || "branch"} · {pr.is_draft ? "DRAFT" : pr.state}
                   </Text>
                 </Pressable>
               ))}

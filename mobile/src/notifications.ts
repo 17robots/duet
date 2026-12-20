@@ -8,7 +8,6 @@ Notifications.setNotificationHandler({
   handleNotification: async () => {
     const isActive = AppState.currentState === "active";
     return {
-      shouldShowAlert: !isActive,
       shouldShowBanner: !isActive,
       shouldShowList: !isActive,
       shouldPlaySound: !isActive,
@@ -78,15 +77,41 @@ function safeNotificationCopy(kind: string, runTitle?: string): { title: string;
   }
 }
 
-export async function notifyLocalEvent(kind: string, runTitle?: string): Promise<void> {
+export async function notifyLocalEvent(
+  kind: string,
+  runTitle?: string,
+  runId?: string,
+): Promise<void> {
   if (AppState.currentState === "active") return;
   try {
     const { title, body } = safeNotificationCopy(kind, runTitle);
     await Notifications.scheduleNotificationAsync({
-      content: { title, body, sound: "default" },
-      trigger: null,
+      content: { title, body, sound: "default", data: runId ? { runId } : undefined },
+      trigger: Platform.OS === "android" ? { channelId: "duet-alerts" } : null,
     });
   } catch {
     // ignore if notification permission not granted
   }
+}
+
+function extractRunIdFromResponse(resp: Notifications.NotificationResponse | null | undefined): string {
+  const data = resp?.notification?.request?.content?.data as Record<string, unknown> | undefined;
+  return (
+    (typeof data?.runId === "string" && data.runId) ||
+    (typeof data?.run_id === "string" && data.run_id) ||
+    ""
+  );
+}
+
+export function subscribeNotificationTap(onOpenRun: (runId: string) => void): () => void {
+  const last = Notifications.getLastNotificationResponse();
+  const initialRid = extractRunIdFromResponse(last);
+  if (initialRid) {
+    setTimeout(() => onOpenRun(initialRid), 0);
+  }
+  const sub = Notifications.addNotificationResponseReceivedListener((resp) => {
+    const rid = extractRunIdFromResponse(resp);
+    if (rid) onOpenRun(rid);
+  });
+  return () => sub.remove();
 }

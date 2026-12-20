@@ -798,6 +798,7 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
   slot.needs_join = true
   slot.starting = false
   sync.unlock(&eng.lock)
+  wake_scheduler(eng)
 }
 
 fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr in region {
@@ -1635,13 +1636,32 @@ fn reconcile_orphaned_running_runs(eng: *Engine, now_ms: i64) usize in region {
   return reaped
 }
 
+fn has_any_active_local_work(eng: *Engine) bool {
+  sync.lock(&eng.lock)
+  for *c in eng.coordinators[..] {
+    if c.active {
+      sync.unlock(&eng.lock)
+      return true
+    }
+  }
+  sync.unlock(&eng.lock)
+  sync.lock(&eng.worker_lock)
+  for *s in eng.step_workers[..] {
+    if s.active {
+      sync.unlock(&eng.worker_lock)
+      return true
+    }
+  }
+  sync.unlock(&eng.worker_lock)
+  return false
+}
+
 fn scheduler_loop_entry(args: *SchedulerArgs) {
   eng := args.eng
   cfg_watch := ConfigWatchState{}
   last_tg_update_id: i64 = 0
-  tick: u64 = 0
+  now0 := unix_ms()
   region {
-    now0 := unix_ms()
     cleanup_stale_secret_files(now0)
     cleanup_stale_cu_screenshots(now0)
     reap_idle_shared_browser(now0)
@@ -1649,41 +1669,101 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     _ = refresh_providers_cache(eng)
     _ = list_workflows_cached(eng)
   }
+  last_prov_ms := now0
+  last_cleanup_ms := now0
+  last_jsonl_ms := now0
+  last_rate_ms := now0
+  last_bridge_ms := now0
+  last_orphan_ms := now0
+  last_sched_ms := now0
+  last_shrink_ms := now0
+  idle_sleep_ms: i64 = 500
+  seen_wake_seq: u64 = 0
+
   for {
-    time.sleep(400 * time.Millisecond)
-    tick += 1
+    // Event-driven wait: wakes immediately on wake_scheduler() (new work, cache invalidation,
+    // first buffered thought) and backs off from 500ms up to 2500ms when completely idle.
+    wait_ms := idle_sleep_ms
+    if has_pending_thoughts(eng) {
+      if wait_ms > ThoughtFlushMs { wait_ms = ThoughtFlushMs }
+    } else if has_any_active_local_work(eng) {
+      if wait_ms > 500 { wait_ms = 500 }
+    }
+    woke_early := false
+    sync.lock(&eng.sched_lock)
+    if eng.sched_wake_seq != seen_wake_seq {
+      seen_wake_seq = eng.sched_wake_seq
+      woke_early = true
+    } else {
+      _ = sync.condition_wait_timeout(&eng.sched_cond, &eng.sched_lock, wait_ms * time.Millisecond) catch .TimedOut
+      if eng.sched_wake_seq != seen_wake_seq {
+        seen_wake_seq = eng.sched_wake_seq
+        woke_early = true
+      }
+    }
+    sync.unlock(&eng.sched_lock)
+
     should_shrink := false
+    had_activity := woke_early
     region {
       now := unix_ms()
 
-      // Periodically refresh provider detection in background (~45s) or immediately after cache invalidation.
+      // Flush any buffered streaming thoughts whose coalesce window elapsed.
+      if flush_stale_thoughts(eng, now) > 0 {
+        had_activity = true
+      }
+
+      // Periodically refresh provider detection in background (~3 min) or immediately after cache invalidation.
       sync.lock(&eng.providers_lock)
       prov_cache_at := eng.providers_cache_at
       sync.unlock(&eng.providers_lock)
-      if tick % 112 == 0 || prov_cache_at == 0 {
+      if prov_cache_at == 0 || (now - last_prov_ms) >= 180_000 {
+        last_prov_ms = now
         _ = refresh_providers_cache(eng)
       }
 
       // 0. Periodically expire old /tmp/duet-secret-*.txt files (>5 min), stale CU captures (>24h), and idle headless Chrome (>5 min).
-      if tick % 150 == 0 {
+      if (now - last_cleanup_ms) >= 60_000 {
+        last_cleanup_ms = now
         cleanup_stale_secret_files(now)
         cleanup_stale_cu_screenshots(now)
         reap_idle_shared_browser(now)
       }
 
-      // 1. Live-sync active imported threads from T3 Code / OpenCode (~0.4s) and Claude / Codex (~8s).
-      sync_res := sync_active_imported_runs(eng, tick % 20 == 0, false)
-      if sync_res.synced_count > 0 || tick % 300 == 0 {
+      // 1. Live-sync active imported threads from T3 Code / OpenCode (adaptive) and Claude / Codex (~10s, stat-cached).
+      do_jsonl := (now - last_jsonl_ms) >= 10_000
+      if do_jsonl { last_jsonl_ms = now }
+      sync_res := sync_active_imported_runs(eng, do_jsonl, false)
+      if sync_res.synced_count > 0 {
+        had_activity = true
+        should_shrink = true
+      } else if (now - last_shrink_ms) >= 120_000 {
+        last_shrink_ms = now
         should_shrink = true
       }
 
       // 2. Auto-resume any runs whose rate-limit / usage reset time has arrived (~2s).
-      if tick % 5 == 0 {
+      if (now - last_rate_ms) >= 2_000 {
+        last_rate_ms = now
         due_ids := list_due_rate_limited_runs(eng, now)
         for rid in due_ids {
           if clear_run_rate_limit(eng, rid, "", "") {
+            had_activity = true
             emit_event(eng, rid, "", "rate_limit_resumed", "Usage window reset — resuming automatically")
             spawn_run_coordinator(eng, rid) catch {}
+          }
+        }
+
+        // 2a. Auto-wake any snoozed threads whose wake time has arrived so they resurface in Inbox.
+        woke_snoozes := wake_due_snoozed_runs(eng, now)
+        for ws_item in woke_snoozes {
+          had_activity = true
+          emit_event(eng, ws_item.id, "", "run_woke", ws_item.id)
+          if ws_item.auto_resume && ws_item.status == "rate_limited" {
+            if clear_run_rate_limit(eng, ws_item.id, "", "") {
+              emit_event(eng, ws_item.id, "", "rate_limit_resumed", "Snooze expired — resuming automatically")
+              spawn_run_coordinator(eng, ws_item.id) catch {}
+            }
           }
         }
 
@@ -1691,24 +1771,30 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
         check_config_hot_reload(eng, &cfg_watch)
       }
 
-      // 2b. Poll optional Telegram & Discord 2-way bridges (~3.6s) — instant NO-OP when unconfigured.
-      if tick % 9 == 0 {
+      // 2b. Poll optional Telegram & Discord 2-way bridges (~4s) — instant NO-OP when unconfigured.
+      if (now - last_bridge_ms) >= 4_000 {
+        last_bridge_ms = now
         poll_telegram_bridge(eng, &last_tg_update_id)
         poll_discord_bridge(eng)
       }
 
-      // 2c. Reap any orphaned local runs left stuck in 'running'/'queued' with no live coordinator or worker (~12s).
-      if tick % 30 == 0 {
-        _ = reconcile_orphaned_running_runs(eng, now)
+      // 2c. Reap any orphaned local runs left stuck in 'running'/'queued' with no live coordinator or worker (~15s).
+      if (now - last_orphan_ms) >= 15_000 {
+        last_orphan_ms = now
+        if reconcile_orphaned_running_runs(eng, now) > 0 {
+          had_activity = true
+        }
       }
 
       // 3. Evaluate recurring schedules every ~10 seconds.
-      if tick % 14 == 0 {
+      if (now - last_sched_ms) >= 10_000 {
+        last_sched_ms = now
         scheds := list_schedules(eng)
         for s in scheds {
           if !s.enabled { continue }
           if s.schedule_type == "webhook" { continue }
           if s.next_run_at > 0 && s.next_run_at <= now {
+            had_activity = true
             if s.schedule_type == "once" {
               mark_schedule_once_triggered(eng, s.id)
             } else {
@@ -1731,6 +1817,12 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
     }
     if should_shrink {
       shrink_db_memory(eng)
+    }
+    if had_activity || has_any_active_local_work(eng) || has_pending_thoughts(eng) {
+      idle_sleep_ms = 500
+    } else if idle_sleep_ms < 2500 {
+      idle_sleep_ms *= 2
+      if idle_sleep_ms > 2500 { idle_sleep_ms = 2500 }
     }
   }
 }
