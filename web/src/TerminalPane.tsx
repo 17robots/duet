@@ -4,8 +4,45 @@ import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { api, openEventStream } from "./api";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconSearch } from "./icons";
+import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 import { safeExternalOpenUrl } from "./urlSafety";
+
+// Shared module-level theme observer for all mounted TerminalSlots (PERF-4)
+const xtermThemeSubscribers = new Set<() => void>();
+let sharedXtermThemeObserver: MutationObserver | null = null;
+let sharedXtermThemeListener: (() => void) | null = null;
+
+function subscribeXtermThemeChange(cb: () => void): () => void {
+  xtermThemeSubscribers.add(cb);
+  if (typeof document !== "undefined" && !sharedXtermThemeObserver) {
+    const notify = () => {
+      for (const fn of xtermThemeSubscribers) {
+        try {
+          fn();
+        } catch {}
+      }
+    };
+    sharedXtermThemeObserver = new MutationObserver(notify);
+    sharedXtermThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-accent", "style"],
+    });
+    sharedXtermThemeListener = notify;
+    window.addEventListener("duet:theme-change", notify);
+  }
+  return () => {
+    xtermThemeSubscribers.delete(cb);
+    if (xtermThemeSubscribers.size === 0) {
+      sharedXtermThemeObserver?.disconnect();
+      sharedXtermThemeObserver = null;
+      if (sharedXtermThemeListener) {
+        window.removeEventListener("duet:theme-change", sharedXtermThemeListener);
+        sharedXtermThemeListener = null;
+      }
+    }
+  };
+}
 
 const THEME_ANSI: Record<string, Partial<ITheme>> = {
   codex: {
@@ -223,7 +260,7 @@ interface TerminalSlotHandle {
   clearSearch: () => void;
 }
 
-function shouldConfirmTerminalClose(): boolean {
+export function shouldConfirmTerminalClose(): boolean {
   try {
     return localStorage.getItem("duet.confirm.closeTerminal") !== "false";
   } catch {
@@ -278,6 +315,7 @@ function TerminalSlot(props: {
   onRegister: (id: string, handle: TerminalSlotHandle | null) => void;
   onSearchResults: (id: string, idx: number, count: number) => void;
   onOpenContextMenu: (id: string, x: number, y: number) => void;
+  onError?: (msg: string) => void;
 }) {
   let hostRef: HTMLDivElement | undefined;
   let termInstance: Terminal | null = null;
@@ -338,7 +376,13 @@ function TerminalSlot(props: {
             inputInFlight = true;
             void api
               .terminalInput(termId, chunk)
-              .catch(() => {})
+              .catch((err) => {
+                if (!disposed) {
+                  props.onError?.(
+                    err instanceof Error ? `Terminal input failed: ${err.message}` : "Terminal input failed",
+                  );
+                }
+              })
               .finally(() => {
                 inputInFlight = false;
                 if (!disposed && pendingInput) flushInput();
@@ -398,12 +442,7 @@ function TerminalSlot(props: {
           const syncXtermTheme = () => {
             term.options.theme = readXtermTheme();
           };
-          const themeObs = new MutationObserver(syncXtermTheme);
-          themeObs.observe(document.documentElement, {
-            attributes: true,
-            attributeFilter: ["data-theme", "data-accent", "style"],
-          });
-          window.addEventListener("duet:theme-change", syncXtermTheme);
+          const unsubXtermTheme = subscribeXtermThemeChange(syncXtermTheme);
 
           // Coalesce ResizeObserver bursts via rAF and deduplicate/debounce PTY SIGWINCH resizes.
           let lastSentCols = 0;
@@ -473,13 +512,14 @@ function TerminalSlot(props: {
             syncSize(true);
           }, 120);
 
-          // Let Alt+... and Mod+K / Mod+O workspace shortcuts pass through to window
+          // Let explicitly bound Duet chords pass through while preserving AltGr, IME, and terminal readline chords (KB-2)
           term.attachCustomKeyEventHandler((ev) => {
-            if (ev.altKey && !ev.metaKey) return false;
-            if (
-              (ev.metaKey || ev.ctrlKey) &&
-              (ev.key.toLowerCase() === "k" || ev.key.toLowerCase() === "o")
-            ) {
+            if (isAltGraphOrComposing(ev)) return true;
+            const lowKey = ev.key.toLowerCase();
+            if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && (lowKey === "k" || lowKey === "o")) {
+              return true;
+            }
+            if (matchesAnyBoundAction(ev, undefined, { inTerminal: true, inInput: false })) {
               return false;
             }
             return true;
@@ -584,8 +624,7 @@ function TerminalSlot(props: {
             reconnectStreamFn = null;
             props.onRegister(termId, null);
             searchDisp.dispose();
-            themeObs.disconnect();
-            window.removeEventListener("duet:theme-change", syncXtermTheme);
+            unsubXtermTheme();
             ro.disconnect();
             dataDisp.dispose();
             activeStream?.close();
@@ -640,6 +679,7 @@ function TerminalSlot(props: {
               type="button"
               class="mini-btn"
               title="Close split"
+              aria-label="Close terminal split"
               style="height:16px;padding:0 5px;font-size:11px;line-height:1;"
               onClick={(e) => {
                 e.stopPropagation();
@@ -706,6 +746,7 @@ export function TerminalPane(props: TerminalPaneProps) {
   const [findCount, setFindCount] = createSignal(0);
   const [ctxMenu, setCtxMenu] = createSignal<ContextMenuState | null>(null);
   const [confirmClose, setConfirmClose] = createSignal<null | { target: "pane" } | { target: "split"; splitId: string }>(null);
+  const [paneError, setPaneError] = createSignal("");
 
   let findInputRef: HTMLInputElement | undefined;
   const handles = new Map<string, TerminalSlotHandle>();
@@ -800,8 +841,10 @@ export function TerminalPane(props: TerminalPaneProps) {
       setSplitDir(direction);
       setSplits((prev) => [...prev, { info, isPrimary: false, exited: info.exited }]);
       setActiveSplitId(info.id);
-    } catch {
-      // Ignore transient terminal spawn error
+    } catch (err) {
+      if (!paneDisposed) {
+        setPaneError(err instanceof Error ? `Could not split terminal: ${err.message}` : "Could not split terminal");
+      }
     } finally {
       if (!paneDisposed) setSplitting(false);
     }
@@ -855,6 +898,19 @@ export function TerminalPane(props: TerminalPaneProps) {
     }
     finalizeClosePane();
   };
+
+  // Listen for keyboard close requests (Alt+W) so running shells show the same inline confirmation bar (FS-1)
+  if (typeof window !== "undefined") {
+    const onRequestCloseEvt = (ev: Event) => {
+      const ce = ev as CustomEvent<{ termId?: string }>;
+      if (ce.detail?.termId === props.info.id) {
+        ev.preventDefault();
+        requestClosePane();
+      }
+    };
+    window.addEventListener("duet:request-close-terminal", onRequestCloseEvt);
+    onCleanup(() => window.removeEventListener("duet:request-close-terminal", onRequestCloseEvt));
+  }
 
   const openContextMenu = (splitId: string, x: number, y: number) => {
     const h = handles.get(splitId);
@@ -1001,6 +1057,7 @@ export function TerminalPane(props: TerminalPaneProps) {
               class="icon-btn"
               disabled={splitting() || splits().length >= 4}
               title="Split terminal right (up to 4 panes)"
+              aria-label="Split terminal right"
               onClick={(e) => {
                 e.stopPropagation();
                 void spawnSplit("right");
@@ -1013,6 +1070,7 @@ export function TerminalPane(props: TerminalPaneProps) {
               class="icon-btn"
               disabled={splitting() || splits().length >= 4}
               title="Split terminal down (up to 4 panes)"
+              aria-label="Split terminal down"
               onClick={(e) => {
                 e.stopPropagation();
                 void spawnSplit("down");
@@ -1024,6 +1082,7 @@ export function TerminalPane(props: TerminalPaneProps) {
               type="button"
               class={`icon-btn ${findOpen() ? "active" : ""}`}
               title="Search terminal output (Ctrl+Shift+F)"
+              aria-label="Search terminal output"
               onClick={(e) => {
                 e.stopPropagation();
                 if (findOpen()) {
@@ -1040,6 +1099,7 @@ export function TerminalPane(props: TerminalPaneProps) {
               type="button"
               class="icon-btn"
               title="Clear active terminal"
+              aria-label="Clear active terminal"
               onClick={(e) => {
                 e.stopPropagation();
                 getActiveHandle()?.clear();
@@ -1053,6 +1113,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Restart fresh shell in this folder"
+                aria-label="Restart shell"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onRestart?.();
@@ -1065,6 +1126,7 @@ export function TerminalPane(props: TerminalPaneProps) {
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
               title={props.zenFocused ? "Back to strip (Alt+F)" : "Focus terminal (Alt+F)"}
+              aria-label={props.zenFocused ? "Unfocus terminal" : "Focus terminal"}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -1077,6 +1139,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Cycle column width (Alt+R)"
+                aria-label="Cycle column width"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onCycleWidth();
@@ -1089,6 +1152,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Expel pane (Alt+E)"
+                  aria-label="Expel pane"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onExpel();
@@ -1102,6 +1166,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Stack right column (Alt+C)"
+                  aria-label="Stack right column"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onConsumeRight();
@@ -1114,6 +1179,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="New chat right (Alt+N)"
+                aria-label="New chat right"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onSpawnChatRight();
@@ -1125,6 +1191,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Close terminal (Alt+W)"
+                aria-label="Close terminal"
                 onClick={(e) => {
                   e.stopPropagation();
                   requestClosePane();
@@ -1136,6 +1203,19 @@ export function TerminalPane(props: TerminalPaneProps) {
           </div>
         </Show>
       </header>
+
+      <Show when={paneError()}>
+        <div
+          role="alert"
+          style="display:flex;align-items:center;gap:8px;padding:5px 10px;border-bottom:1px solid rgba(251,113,133,0.35);background:rgba(251,113,133,0.1);color:var(--err);font-size:11.5px;flex-shrink:0;"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <span style="flex:1;">{paneError()}</span>
+          <button type="button" class="mini-btn" aria-label="Dismiss terminal error" onClick={() => setPaneError("")}>
+            Dismiss
+          </button>
+        </div>
+      </Show>
 
       <Show when={confirmClose()}>
         {(cc) => (
@@ -1203,6 +1283,7 @@ export function TerminalPane(props: TerminalPaneProps) {
             type="button"
             class={`icon-btn ${caseSensitive() ? "active" : ""}`}
             title="Match case"
+            aria-label="Match case"
             onClick={() => {
               const next = !caseSensitive();
               setCaseSensitive(next);
@@ -1215,6 +1296,7 @@ export function TerminalPane(props: TerminalPaneProps) {
             type="button"
             class={`icon-btn ${useRegex() ? "active" : ""}`}
             title="Use regular expression"
+            aria-label="Use regular expression"
             onClick={() => {
               const next = !useRegex();
               setUseRegex(next);
@@ -1234,6 +1316,7 @@ export function TerminalPane(props: TerminalPaneProps) {
             type="button"
             class="icon-btn"
             title="Previous match (Shift+Enter)"
+            aria-label="Previous match"
             onClick={() => stepTerminalSearch(-1)}
           >
             ↑
@@ -1242,11 +1325,12 @@ export function TerminalPane(props: TerminalPaneProps) {
             type="button"
             class="icon-btn"
             title="Next match (Enter)"
+            aria-label="Next match"
             onClick={() => stepTerminalSearch(1)}
           >
             ↓
           </button>
-          <button type="button" class="icon-btn" title="Close search" onClick={closeFindBar}>
+          <button type="button" class="icon-btn" title="Close search" aria-label="Close search" onClick={closeFindBar}>
             ×
           </button>
         </div>
@@ -1285,6 +1369,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                   }
                 }}
                 onOpenContextMenu={openContextMenu}
+                onError={(msg) => setPaneError(msg)}
               />
             )}
           </For>

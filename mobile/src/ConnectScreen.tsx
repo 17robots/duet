@@ -3,6 +3,7 @@ import * as Haptics from "expo-haptics";
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,8 +14,14 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { claimPairingOnUrls, parseQrOrDeepLink, pickReachableUrl, sanitizeUrls } from "./hosts";
-import { MOBILE_THEME_LIST, useTheme } from "./theme";
+import {
+  claimPairingOnUrls,
+  isEncryptedTransport,
+  parseQrOrDeepLink,
+  pickReachableUrl,
+  sanitizeUrls,
+} from "./hosts";
+import { MOBILE_THEME_LIST, MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, QrPairPayload } from "./types";
 
 interface ConnectScreenProps {
@@ -115,14 +122,7 @@ export function ConnectScreen({
     setPendingPair(parsed);
   };
 
-  const handleManualPair = async () => {
-    const validUrls = sanitizeUrls([manualUrl]);
-    const cleanUrl = validUrls[0] || "";
-    const code = manualCode.trim().toUpperCase();
-    if (!cleanUrl || !code) {
-      setErrorMsg("Enter a valid http:// or https:// desktop URL and 6-character pairing code.");
-      return;
-    }
+  const executeManualPair = async (cleanUrl: string, code: string) => {
     setPairing(true);
     setErrorMsg("");
     setInfoMsg("Pairing…");
@@ -139,6 +139,47 @@ export function ConnectScreen({
     } finally {
       setPairing(false);
     }
+  };
+
+  const handleManualPair = () => {
+    const validUrls = sanitizeUrls([manualUrl]);
+    const cleanUrl = validUrls[0] || "";
+    const code = manualCode.trim().toUpperCase();
+    if (!cleanUrl || !code) {
+      setErrorMsg("Enter a valid http:// or https:// desktop URL and 6-character pairing code.");
+      return;
+    }
+    if (!isEncryptedTransport(cleanUrl)) {
+      Alert.alert(
+        "Unencrypted HTTP Pairing",
+        `You are about to send your pairing code and receive a device token over cleartext HTTP (${cleanUrl}). Use HTTPS (e.g. Tailscale HTTPS or a TLS proxy) unless you trust this local network.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Pair Over HTTP",
+            style: "destructive",
+            onPress: () => void executeManualPair(cleanUrl, code),
+          },
+        ],
+      );
+      return;
+    }
+    void executeManualPair(cleanUrl, code);
+  };
+
+  const confirmRemoveHost = (host: PairedHost) => {
+    Alert.alert(
+      `Unpair ${host.name}?`,
+      `This removes the saved credentials for ${host.activeUrl} from this device. You can re-pair anytime.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Unpair",
+          style: "destructive",
+          onPress: () => onRemoveHost(host.id),
+        },
+      ],
+    );
   };
 
   const handleReprobeHost = async (host: PairedHost) => {
@@ -193,7 +234,7 @@ export function ConnectScreen({
         ) : null}
       </View>
 
-      <ScrollView contentContainerStyle={styles.scroll}>
+      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
         {/* Paired Machines */}
         {hosts.length > 0 && (
           <View style={styles.section}>
@@ -202,33 +243,38 @@ export function ConnectScreen({
               {hosts.map((h, idx) => {
                 const active = h.id === activeHostId;
                 return (
-                  <Pressable
+                  <View
                     key={h.id}
                     style={[
                       styles.hostRow,
                       idx < hosts.length - 1 && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
                     ]}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      onSelectHost(h);
-                      onClose?.();
-                    }}
                   >
-                    <View
-                      style={[
-                        styles.dot,
-                        { backgroundColor: active && connected ? theme.ok : theme.textDim },
-                      ]}
-                    />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
-                        {h.name}
-                      </Text>
-                      <Text style={[styles.hostUrl, { color: theme.textMuted }]} numberOfLines={1}>
-                        {h.activeUrl}
-                      </Text>
-                    </View>
                     <Pressable
+                      style={styles.hostRowMain}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onSelectHost(h);
+                        onClose?.();
+                      }}
+                    >
+                      <View
+                        style={[
+                          styles.dot,
+                          { backgroundColor: active && connected ? theme.ok : theme.textDim },
+                        ]}
+                      />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
+                          {h.name}
+                        </Text>
+                        <Text style={[styles.hostUrl, { color: theme.textMuted }]} numberOfLines={1}>
+                          {h.activeUrl}
+                        </Text>
+                      </View>
+                    </Pressable>
+                    <Pressable
+                      hitSlop={8}
                       style={[styles.smallBtn, { borderColor: theme.border }]}
                       onPress={() => void handleReprobeHost(h)}
                     >
@@ -237,12 +283,13 @@ export function ConnectScreen({
                       </Text>
                     </Pressable>
                     <Pressable
-                      style={[styles.smallBtn, { borderColor: theme.border }]}
-                      onPress={() => onRemoveHost(h.id)}
+                      hitSlop={8}
+                      style={[styles.smallBtn, styles.removeBtn, { borderColor: theme.border }]}
+                      onPress={() => confirmRemoveHost(h)}
                     >
                       <Text style={[styles.smallBtnTxt, { color: theme.err }]}>×</Text>
                     </Pressable>
-                  </Pressable>
+                  </View>
                 );
               })}
             </View>
@@ -300,7 +347,7 @@ export function ConnectScreen({
                 </View>
                 <Pressable
                   style={[styles.outlineBtn, { borderColor: theme.borderStrong }]}
-                  onPress={() => void handleManualPair()}
+                  onPress={() => handleManualPair()}
                   disabled={pairing}
                 >
                   {pairing ? (
@@ -309,6 +356,9 @@ export function ConnectScreen({
                     <Text style={[styles.outlineTxt, { color: theme.text }]}>Pair Machine</Text>
                   )}
                 </Pressable>
+                <Text style={[styles.transportHint, { color: theme.textDim }]}>
+                  HTTPS (e.g. Tailscale HTTPS or TLS proxy) is recommended. Plain HTTP is restricted by iOS/Android outside local LAN addresses.
+                </Text>
               </View>
             )}
 
@@ -433,22 +483,35 @@ const styles = StyleSheet.create({
   hostRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 11,
+    paddingVertical: 10,
+  },
+  hostRowMain: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingVertical: 2,
   },
   dot: { width: 7, height: 7, borderRadius: 4 },
   hostName: { fontSize: 14, fontWeight: "600" },
-  hostUrl: { fontSize: 11.5, fontFamily: "monospace", marginTop: 1 },
+  hostUrl: { fontSize: 11.5, fontFamily: MONO_FONT, marginTop: 1 },
   smallBtn: {
-    height: 28,
-    paddingHorizontal: 9,
+    minHeight: 34,
+    paddingHorizontal: 11,
     borderRadius: 7,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
+  removeBtn: {
+    minWidth: 34,
+    paddingHorizontal: 0,
+  },
   smallBtnTxt: { fontSize: 12, fontWeight: "500" },
+  transportHint: { fontSize: 11, lineHeight: 15 },
   primaryBtn: {
     height: 40,
     borderRadius: 10,
@@ -528,7 +591,7 @@ const styles = StyleSheet.create({
     padding: 10,
     gap: 5,
   },
-  confirmUrlTxt: { fontSize: 11.5, fontFamily: "monospace" },
+  confirmUrlTxt: { fontSize: 11.5, fontFamily: MONO_FONT },
   warnBox: {
     borderRadius: 10,
     borderWidth: 1,

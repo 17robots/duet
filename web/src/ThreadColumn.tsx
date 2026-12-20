@@ -696,7 +696,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(5);
+  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(12);
   const [stickBottom, setStickBottom] = createSignal(true);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
@@ -713,7 +713,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [replyingTo, setReplyingTo] = createSignal<{ stepId: string; excerpt: string } | null>(null);
 
   // Never let unsent tags/images, optimistic bubbles, approval notes, reply context,
-  // scroll window, or composer settings leak across threads when run.id changes.
+  // scroll window, or composer settings leak across threads when run.id changes (BUG-6: single canonical reset).
   createEffect(
     () => props.detail.run.id,
     (id, prev) => {
@@ -723,7 +723,11 @@ export function ThreadPane(props: ThreadPaneProps) {
         setComposerTags([]);
         setOptimisticMsg(null);
         setReplyingTo(null);
-        setVisibleTurnLimit(5);
+        setVisibleTurnLimit(12);
+        setFocusedStepId("");
+        setSelectionPop(null);
+        setGhostSuggestion("");
+        setMoveProjectMenuOpen(false);
         setApprovalNotes({});
         setComposerText(loadSavedDraft(id));
         setComposerProvider(props.detail.steps[0]?.provider || props.defaultProvider);
@@ -744,25 +748,52 @@ export function ThreadPane(props: ThreadPaneProps) {
   let lastSuggestedKey = "";
   let initialScrollAppliedForRun = "";
 
-  const findMatches = createMemo(() => {
-    const rawQ = findQuery().trim();
-    if (!rawQ) return [] as string[];
-    const cs = findCaseSensitive();
-    const q = cs ? rawQ : rawQ.toLowerCase();
-    const ids: string[] = [];
-    const r = run();
-    const list = steps();
-    for (let i = 0; i < list.length; i++) {
-      const s = list[i];
-      const promptText = i === 0 ? r.prompt : s.prompt;
-      const pTxt = cs ? promptText || "" : (promptText || "").toLowerCase();
-      const oTxt = cs ? s.output || "" : (s.output || "").toLowerCase();
-      const eTxt = cs ? s.error || "" : (s.error || "").toLowerCase();
-      if (pTxt.includes(q) || oTxt.includes(q) || eTxt.includes(q)) {
-        ids.push(s.step_id);
+  const [findMatches, setFindMatches] = createSignal<string[]>([]);
+  let findMatchesTimer: number | undefined;
+  createEffect(
+    () => [findOpen(), findQuery().trim(), findCaseSensitive(), run().id, steps()] as const,
+    ([open, rawQ, cs]) => {
+      if (findMatchesTimer !== undefined) {
+        window.clearTimeout(findMatchesTimer);
+        findMatchesTimer = undefined;
       }
+      if (!open || !rawQ) {
+        if (findMatches().length > 0) setFindMatches([]);
+        return;
+      }
+      const compute = () => {
+        const q = cs ? rawQ : rawQ.toLowerCase();
+        const ids: string[] = [];
+        const r = run();
+        const list = steps();
+        for (let i = 0; i < list.length; i++) {
+          const s = list[i];
+          const promptText = i === 0 ? r.prompt : s.prompt;
+          const pTxt = cs ? promptText || "" : (promptText || "").toLowerCase();
+          const oTxt = cs ? s.output || "" : (s.output || "").toLowerCase();
+          const eTxt = cs ? s.error || "" : (s.error || "").toLowerCase();
+          if (pTxt.includes(q) || oTxt.includes(q) || eTxt.includes(q)) {
+            ids.push(s.step_id);
+          }
+        }
+        setFindMatches(ids);
+      };
+      // PERF-2: debounce findMatches scans while streaming so every token chunk doesn't rescan all turns
+      if (isActiveRun()) {
+        findMatchesTimer = window.setTimeout(() => {
+          findMatchesTimer = undefined;
+          compute();
+        }, 250);
+      } else {
+        compute();
+      }
+    },
+  );
+  onCleanup(() => {
+    if (findMatchesTimer !== undefined) {
+      window.clearTimeout(findMatchesTimer);
+      findMatchesTimer = undefined;
     }
-    return ids;
   });
 
   let fallbackFindMarkEls: HTMLElement[] = [];
@@ -1238,14 +1269,24 @@ export function ThreadPane(props: ThreadPaneProps) {
   let autoLoadingHistory = false;
   let lastStreamSig = -1;
   let programmaticScrollUntil = 0;
+  let lastProgrammaticScrollTop = 0;
   let userScrollIntentUntil = 0;
+  let touchLastY: number | null = null;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
   let pinBottomRaf: number | null = null;
+  const cancelPinBottom = () => {
+    if (pinBottomRaf !== null) {
+      cancelAnimationFrame(pinBottomRaf);
+      pinBottomRaf = null;
+    }
+    programmaticScrollUntil = 0;
+  };
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
     programmaticScrollUntil = performance.now() + 180;
     streamRef.scrollTop = streamRef.scrollHeight;
+    lastProgrammaticScrollTop = streamRef.scrollTop;
   };
   const schedulePinBottom = () => {
     if (pinBottomRaf !== null || !streamRef || isInactive() || !stickBottom()) return;
@@ -1254,22 +1295,24 @@ export function ThreadPane(props: ThreadPaneProps) {
       pinStreamToBottom();
     });
   };
+  const unstickForUser = (intentMs = 450) => {
+    cancelSpringScroll(streamRef, "top");
+    cancelPinBottom();
+    userScrollIntentUntil = performance.now() + intentMs;
+    if (stickBottom()) setStickBottom(false);
+  };
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
   const [speakReplies, setSpeakReplies] = createSignal(false);
   let lastSpokenStepId = "";
 
-  createEffect(
-    () => run().id,
-    () => {
-      setVisibleTurnLimit(12);
-      setFocusedStepId("");
-      setSelectionPop(null);
-      setReplyingTo(null);
-      setGhostSuggestion("");
-      setMoveProjectMenuOpen(false);
-    },
-  );
+  // PERF-2: narrow memos to avoid scanning full steps() array per turn inside <For each={displayedSteps()}>
+  const firstStepProvider = createMemo(() => steps()[0]?.provider || props.defaultProvider);
+  const unreadStepId = createMemo(() => {
+    const uIdx = props.unreadStartIndex;
+    if (uIdx === undefined || uIdx <= 0) return "";
+    return steps()[uIdx]?.step_id || "";
+  });
 
   const displayedSteps = createMemo(() => {
     const list = steps();
@@ -1745,8 +1788,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     (isFocused) => {
       if (!isFocused) return;
       const onTurnNav = (e: KeyboardEvent) => {
-        const prevChord = props.keybinds?.prevTurn || "Alt+Shift+[";
-        const nextChord = props.keybinds?.nextTurn || "Alt+Shift+]";
+        if (
+          document.querySelector(
+            '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop',
+          )
+        ) {
+          return;
+        }
+        const prevChord = props.keybinds?.prevTurn ?? "Alt+Shift+[";
+        const nextChord = props.keybinds?.nextTurn ?? "Alt+Shift+]";
         const isPrev = matchChord(e, prevChord);
         const isNext = !isPrev && matchChord(e, nextChord);
         if (!isPrev && !isNext) return;
@@ -1804,14 +1854,23 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (!streamRef) return;
       const stRect = streamRef.getBoundingClientRect();
       const midY = stRect.top + stRect.height * 0.35;
-      const nodes = streamRef.querySelectorAll("[data-turn-id]");
-      let bestId = "";
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i] as HTMLElement;
-        const r = node.getBoundingClientRect();
-        if (r.top <= midY) bestId = node.dataset.turnId || "";
-        else break;
+      const nodes = streamRef.querySelectorAll<HTMLElement>("[data-turn-id]");
+      if (nodes.length === 0) return;
+      // PERF-5: O(log N) binary search over vertical turn blocks
+      let lo = 0;
+      let hi = nodes.length - 1;
+      let bestIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const r = nodes[mid].getBoundingClientRect();
+        if (r.top <= midY) {
+          bestIdx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
       }
+      const bestId = bestIdx >= 0 ? nodes[bestIdx].dataset.turnId || "" : "";
       if (bestId && bestId !== activeTurnId()) {
         setActiveTurnId(bestId);
       }
@@ -1821,12 +1880,13 @@ export function ThreadPane(props: ThreadPaneProps) {
   const handleStreamScroll = () => {
     if (!streamRef) return;
     const now = performance.now();
-    const inProgrammatic = now < programmaticScrollUntil;
+    const curTop = streamRef.scrollTop;
+    const scrolledUpPastProgrammatic = curTop < lastProgrammaticScrollTop - 8;
+    const inProgrammatic = now < programmaticScrollUntil && !scrolledUpPastProgrammatic;
     // Fast-path: ignore scroll events fired by our own pinStreamToBottom() to avoid
     // synchronous scrollHeight/clientHeight forced layout and turn-rail scans during mount.
     if (inProgrammatic && stickBottom() && !selectionPop()) return;
     if (selectionPop()) setSelectionPop(null);
-    const curTop = streamRef.scrollTop;
     const curHeight = streamRef.scrollHeight;
     const curClientH = streamRef.clientHeight;
     const dist = curHeight - curTop - curClientH;
@@ -1836,14 +1896,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     // (wheel, touch drag, scrollbar thumb drag, or PageUp/ArrowUp/Home). Passive layout
     // shifts — including ActivityWindow shrinking/expanding or TaskProgressCard changing
     // height during live sync — must NEVER falsely unstick the viewport.
-    const hasUserScrollIntent = now < userScrollIntentUntil;
+    const hasUserScrollIntent = now < userScrollIntentUntil || scrolledUpPastProgrammatic;
 
     let pinnedNow = false;
     if (atBottom) {
       if (!stickBottom()) setStickBottom(true);
       setHasUnreadBelow(false);
     } else if (hasUserScrollIntent && !inProgrammatic && !autoLoadingHistory) {
-      setStickBottom(false);
+      cancelPinBottom();
+      if (stickBottom()) setStickBottom(false);
     } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
       // Content grew/shrank or bottom tray changed height while pinned — stay locked to bottom!
       pinStreamToBottom();
@@ -3383,6 +3444,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 type="button"
                 class="icon-btn tp-hover-only"
                 title="Minimize side chat to dock"
+                aria-label="Minimize side chat to dock"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onMinimizeSideChat?.();
@@ -3563,6 +3625,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 type="button"
                 class={`icon-btn ${moreMenuOpen() ? "active" : ""}`}
                 title="Thread actions (Ship, Compact, Fork, Export, Remote Handoff)"
+                aria-label="Thread actions"
                 onClick={(e) => {
                   e.stopPropagation();
                   setSettleOpen(false);
@@ -4017,6 +4080,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 type="button"
                 class="icon-btn tp-hover-only"
                 title="Close column (Alt+W)"
+                aria-label="Close thread column"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onClosePane();
@@ -4119,7 +4183,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 Project Memory (/{run().workspace || "home"})
               </button>
             </div>
-            <button type="button" class="icon-btn" onClick={() => setBoardOpen(false)}>
+            <button type="button" class="icon-btn" aria-label="Close blackboard drawer" onClick={() => setBoardOpen(false)}>
               ×
             </button>
           </div>
@@ -4537,22 +4601,40 @@ export function ThreadPane(props: ThreadPaneProps) {
           onScroll={handleStreamScroll}
           onMouseUp={handleStreamMouseUp}
           onWheel={(e) => {
-            cancelSpringScroll(streamRef, "top");
-            if (e.deltaY < 0) userScrollIntentUntil = performance.now() + 450;
+            if (e.deltaY < 0) {
+              unstickForUser(600);
+            } else {
+              cancelSpringScroll(streamRef, "top");
+            }
           }}
-          onTouchMove={() => {
-            cancelSpringScroll(streamRef, "top");
-            userScrollIntentUntil = performance.now() + 450;
+          onTouchStart={(e) => {
+            touchLastY = e.touches[0]?.clientY ?? null;
+          }}
+          onTouchMove={(e) => {
+            const y = e.touches[0]?.clientY;
+            // Swiping finger downward (y > touchLastY) scrolls content upward away from bottom
+            if (y !== undefined && touchLastY !== null && y > touchLastY + 4) {
+              unstickForUser(600);
+            } else if (streamRef && streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight > 72) {
+              unstickForUser(600);
+            } else {
+              cancelSpringScroll(streamRef, "top");
+              userScrollIntentUntil = performance.now() + 450;
+            }
+            if (y !== undefined) touchLastY = y;
+          }}
+          onTouchEnd={() => {
+            touchLastY = null;
           }}
           onPointerDown={(e) => {
             const el = e.currentTarget;
             if (e.clientX >= el.getBoundingClientRect().right - 24) {
-              userScrollIntentUntil = performance.now() + 1500;
+              unstickForUser(1500);
             }
           }}
           onKeyDown={(e) => {
             if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
-              userScrollIntentUntil = performance.now() + 450;
+              unstickForUser(600);
             }
           }}
         >
@@ -4624,7 +4706,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 step().status === "cancelled" ||
                 (isSteer() &&
                   Boolean(step().provider) &&
-                  step().provider !== (steps()[0]?.provider || props.defaultProvider));
+                  step().provider !== firstStepProvider());
               const stepEvs = () => eventsByStep().get(step().step_id) ?? EMPTY_ARR;
 
               const isFindHit = () => {
@@ -4632,10 +4714,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                 return m.length > 0 && m[findIdx()] === step().step_id;
               };
               const showUnreadDivider = () => {
-                const uIdx = props.unreadStartIndex;
-                if (uIdx === undefined || uIdx < 0) return false;
-                const fullIdx = steps().findIndex((s) => s.step_id === step().step_id);
-                return fullIdx === uIdx && fullIdx > 0;
+                const targetId = unreadStepId();
+                return Boolean(targetId && step().step_id === targetId);
               };
 
               return (
@@ -6012,6 +6092,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 type="button"
                 class="composer-pill quiet"
                 title="Attach any file or image from disk (or drag & drop)"
+                aria-label="Attach file or image"
                 onClick={() => setAttachPulse((n) => n + 1)}
               >
                 <IconPaperclip size={12} />
@@ -6019,7 +6100,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <VoiceInputButton
                 soundEnabled={props.soundEnabled}
                 activeShortcut={props.focused && !isInactive()}
-                shortcutChord={props.keybinds?.toggleVoice || "Alt+Space"}
+                shortcutChord={props.keybinds?.toggleVoice ?? "Alt+Space"}
                 speakEnabled={speakReplies()}
                 onSpeakToggle={(en) => {
                   setSpeakReplies(en);

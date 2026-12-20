@@ -13,8 +13,36 @@ use "std/thread"
 use "std/thread/posix"
 use "std/time"
 
+// POSIX-safe single-quote escaping for shell template substitutions (`'` -> `'\''`).
+fn shell_quote_posix(raw: str) str in region {
+  b := strings.make_builder(raw.len + 8)
+  strings.push_byte(&b, '\'')
+  for i in 0..raw.len {
+    c := raw[i]
+    if c == 0 { continue }
+    if c == '\'' {
+      strings.push(&b, `'\''`)
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  strings.push_byte(&b, '\'')
+  return strings.text(&b)
+}
+
+// UTF-8 safe suffix slicing: returns at most `max_bytes` from the end of `s`,
+// advancing past any leading UTF-8 continuation bytes (0x80..0xBF).
+fn tail_utf8_bytes(s: str, max_bytes: usize) str {
+  if s.len <= max_bytes { return s }
+  start := s.len - max_bytes
+  for start < s.len && (s[start] & 0xC0) == 0x80 {
+    start += 1
+  }
+  return s[start..]
+}
+
 // Substitutes `{{input}}` and `{{steps.<id>.output}}` placeholders in a single O(N) pass.
-fn render_template(template: str, input: str, steps: []const StepRecord) str in region {
+fn render_template_impl(template: str, input: str, steps: []const StepRecord, shell_escape: bool) str in region {
   b := strings.make_builder(template.len + input.len)
   pos: usize = 0
   for pos < template.len {
@@ -28,7 +56,11 @@ fn render_template(template: str, input: str, steps: []const StepRecord) str in 
     }
     rest := template[open + 2..]
     if strings.starts_with(rest, "input}}") {
-      strings.push(&b, input)
+      if shell_escape {
+        strings.push(&b, shell_quote_posix(input))
+      } else {
+        strings.push(&b, input)
+      }
       pos = open + 9
       continue
     }
@@ -41,7 +73,11 @@ fn render_template(template: str, input: str, steps: []const StepRecord) str in 
           matched := false
           for step in steps {
             if step.step_id == sid {
-              strings.push(&b, step.output)
+              if shell_escape {
+                strings.push(&b, shell_quote_posix(step.output))
+              } else {
+                strings.push(&b, step.output)
+              }
               matched = true
               break
             }
@@ -57,6 +93,14 @@ fn render_template(template: str, input: str, steps: []const StepRecord) str in 
     pos = open + 1
   }
   return strings.text(&b)
+}
+
+fn render_template(template: str, input: str, steps: []const StepRecord) str in region {
+  return render_template_impl(template, input, steps, false)
+}
+
+fn render_shell_template(template: str, input: str, steps: []const StepRecord) str in region {
+  return render_template_impl(template, input, steps, true)
 }
 
 struct StepWorkerArgs {
@@ -237,7 +281,11 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
     }
 
     rendered_prompt := render_template(step.prompt, run.prompt, steps)
-    rendered_command := render_template(step.command, run.prompt, steps)
+    rendered_command := if step.kind == "shell" {
+      render_shell_template(step.command, run.prompt, steps)
+    } else {
+      render_template(step.command, run.prompt, steps)
+    }
     // Only inject prior text context manually if we don't have a native CLI session to resume
     // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
     has_native_resume := false
@@ -588,10 +636,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
                     vres.exit_code,
                   ),
                 )
-                tail := vres.output
-                if tail.len > 6144 {
-                  tail = tail[tail.len - 6144..]
-                }
+                tail := tail_utf8_bytes(vres.output, 6144)
                 fix_prompt := strings.format(
                   "Auto-verify loop {}/{} failed.\nCommand: `{}`\nExit code: {}\n\nOutput:\n```\n{}\n```\n\nFix the root cause cleanly and verify your fix passes.",
                   next_iter,
@@ -704,6 +749,19 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
         posix.join(slot.tmem.thread) catch {}
         sync.lock(&eng.lock)
         slot.tmem.thread = nil
+        // Re-check for duplicate coordinator spawned while lock was dropped.
+        dup_found := false
+        for *other in eng.coordinators[..] {
+          if other.active && strings.from_bytes(other.run_id_buf[..other.run_id_len]) == run_id {
+            dup_found = true
+            break
+          }
+        }
+        if dup_found {
+          slot.starting = false
+          sync.unlock(&eng.lock)
+          return
+        }
         slot_idx = #cast(isize, i)
         break
       }
@@ -1117,8 +1175,7 @@ fn send_telegram_message(bot_token: str, chat_id: str, text: str) bool in region
   if tok.len == 0 || cid.len == 0 || text.len == 0 { return false }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
-  clipped := text
-  if clipped.len > 3500 { clipped = clipped[..3500] }
+  clipped := truncate_utf8_bytes(text, 3500)
   url := strings.format("https://api.telegram.org/bot{}/sendMessage", tok)
   cfg_path := write_private_curl_cfg(strings.format(
     "url = \"{}\"\nheader = \"Content-Type: application/json\"\n",
@@ -1151,8 +1208,7 @@ fn send_discord_webhook(webhook_url: str, text: str) bool in region {
   if url.len == 0 || text.len == 0 || !is_valid_discord_webhook_url(url) { return false }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
-  clipped := text
-  if clipped.len > 1800 { clipped = clipped[..1800] }
+  clipped := truncate_utf8_bytes(text, 1800)
   cfg_path := write_private_curl_cfg(strings.format(
     "url = \"{}\"\nheader = \"Content-Type: application/json\"\n",
     curl_escape_cfg_val(url),
@@ -1175,8 +1231,7 @@ fn send_discord_bot_message(bot_token: str, channel_id: str, text: str) bool in 
   if tok.len == 0 || cid.len == 0 || !is_digits_only(cid) || text.len == 0 { return false }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return false }
-  clipped := text
-  if clipped.len > 1900 { clipped = clipped[..1900] }
+  clipped := truncate_utf8_bytes(text, 1900)
   url := strings.format("https://discord.com/api/v10/channels/{}/messages", cid)
   cfg_path := write_private_curl_cfg(strings.format(
     "header = \"Content-Type: application/json\"\nheader = \"Authorization: Bot {}\"\n",
@@ -1340,8 +1395,7 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
     }
     title := json_str(gh_issue, "title")
     url := json_str(gh_issue, "html_url")
-    body := json_str(gh_issue, "body")
-    if body.len > 1500 { body = body[..1500] }
+    body := truncate_utf8_bytes(json_str(gh_issue, "body"), 1500)
     repo_obj := json.object_get(root, "repository")
     repo_name := json_str(repo_obj, "full_name")
     num_v := json.object_get(gh_issue, "number")
@@ -1365,8 +1419,7 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
     ident := json_str(lin_data, "identifier")
     title := json_str(lin_data, "title")
     url := json_str(lin_data, "url")
-    desc := json_str(lin_data, "description")
-    if desc.len > 1500 { desc = desc[..1500] }
+    desc := truncate_utf8_bytes(json_str(lin_data, "description"), 1500)
     prompt := strings.format(
       "Autonomous Linear trigger for {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the relevant workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and report back ready for PR.",
       ident, title, url, desc,
@@ -1397,7 +1450,7 @@ fn notify_messaging_bridge(eng: *Engine, run: *const RunRecord, succeeded: bool)
   if reply.len == 0 {
     if succeeded { reply = "Done." } else { reply = run.error }
   }
-  if reply.len > 1500 { reply = reply[..1500] }
+  reply = truncate_utf8_bytes(reply, 1500)
   prefix: str = "✦ Home Conductor"
   if !succeeded { prefix = "✗ Home Conductor (failed)" }
   msg := strings.format("{}\n\n{}", prefix, reply)

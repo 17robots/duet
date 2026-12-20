@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   AppState,
   type AppStateStatus,
   FlatList,
@@ -18,7 +19,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeTerminalStream, type TerminalStreamHandle } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, TerminalInfo } from "./types";
 
 interface TerminalScreenProps {
@@ -117,17 +118,29 @@ function cleanTerminalEscapes(raw: string): string {
   return out;
 }
 
-function applyTerminalChunkLines(prevLines: string[], raw: string): string[] {
+interface TermLine {
+  id: number;
+  text: string;
+}
+
+function applyTerminalChunkLines(
+  prevLines: TermLine[],
+  raw: string,
+  allocId: () => number,
+): TermLine[] {
   const clean = cleanTerminalEscapes(raw);
   if (!clean) return prevLines;
 
   const lines = prevLines.length > 0 ? prevLines.slice(0, -1) : [];
-  let curLine = prevLines.length > 0 ? prevLines[prevLines.length - 1] : "";
+  const last = prevLines.length > 0 ? prevLines[prevLines.length - 1] : null;
+  let curId = last ? last.id : allocId();
+  let curLine = last ? last.text : "";
 
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
     if (ch === "\n") {
-      lines.push(curLine);
+      lines.push({ id: curId, text: curLine });
+      curId = allocId();
       curLine = "";
     } else if (ch === "\r") {
       curLine = "";
@@ -137,7 +150,7 @@ function applyTerminalChunkLines(prevLines: string[], raw: string): string[] {
       curLine += ch;
     }
   }
-  lines.push(curLine);
+  lines.push({ id: curId, text: curLine });
   if (lines.length > MAX_TERMINAL_LINES) {
     return lines.slice(-MAX_TERMINAL_LINES);
   }
@@ -163,7 +176,7 @@ export function TerminalScreen({
   );
   const [term, setTerm] = useState<TerminalInfo | null>(null);
   const [termWs, setTermWs] = useState<string>("");
-  const [outputLines, setOutputLines] = useState<string[]>([]);
+  const [outputLines, setOutputLines] = useState<TermLine[]>([]);
   const [cmdInput, setCmdInput] = useState("");
   const [starting, setStarting] = useState(false);
   const [exited, setExited] = useState(false);
@@ -177,11 +190,13 @@ export function TerminalScreen({
   );
 
   const subRef = useRef<TerminalStreamHandle | null>(null);
-  const listRef = useRef<FlatList<string>>(null);
+  const listRef = useRef<FlatList<TermLine>>(null);
   const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
   const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const mountedRef = useRef(true);
   const startSeqRef = useRef(0);
+  const nextLineIdRef = useRef(1);
+  const lastCursorRef = useRef<{ termId: string; cursor: number }>({ termId: "", cursor: 0 });
   const pendingChunksRef = useRef("");
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -263,6 +278,12 @@ export function TerminalScreen({
     }, 24);
   }, []);
 
+  const allocLineId = useCallback(() => {
+    const id = nextLineIdRef.current;
+    nextLineIdRef.current += 1;
+    return id;
+  }, []);
+
   const flushPendingChunks = useCallback(() => {
     if (flushTimerRef.current) {
       clearTimeout(flushTimerRef.current);
@@ -271,9 +292,9 @@ export function TerminalScreen({
     const batch = pendingChunksRef.current;
     if (!batch || !mountedRef.current) return;
     pendingChunksRef.current = "";
-    setOutputLines((prev) => applyTerminalChunkLines(prev, batch));
+    setOutputLines((prev) => applyTerminalChunkLines(prev, batch, allocLineId));
     scheduleScrollBottom();
-  }, [scheduleScrollBottom]);
+  }, [allocLineId, scheduleScrollBottom]);
 
   const openStreamForTerminal = useCallback(
     (info: TerminalInfo, resetOutput: boolean) => {
@@ -285,13 +306,28 @@ export function TerminalScreen({
       }
       pendingChunksRef.current = "";
       if (!mountedRef.current) return;
-      if (resetOutput) setOutputLines([]);
+      if (resetOutput) {
+        setOutputLines([]);
+        lastCursorRef.current = { termId: info.id, cursor: 0 };
+      }
+      const resumeCursor =
+        !resetOutput && lastCursorRef.current.termId === info.id
+          ? lastCursorRef.current.cursor
+          : 0;
       if (AppState.currentState !== "active") {
         setStreamState("idle");
         return;
       }
       setStreamState("connecting");
       subRef.current = subscribeTerminalStream(host, info.id, {
+        initialCursor: resumeCursor,
+        onCursor: (c) => {
+          if (lastCursorRef.current.termId === info.id) {
+            if (c > lastCursorRef.current.cursor) lastCursorRef.current.cursor = c;
+          } else {
+            lastCursorRef.current = { termId: info.id, cursor: c };
+          }
+        },
         onChunk: (chunk) => {
           pendingChunksRef.current += chunk;
           if (pendingChunksRef.current.length >= 16_384) {
@@ -305,7 +341,9 @@ export function TerminalScreen({
           if (!mountedRef.current) return;
           setExited(true);
           setStreamState("idle");
-          setOutputLines((prev) => [...prev, `[exited ${code}]`].slice(-MAX_TERMINAL_LINES));
+          setOutputLines((prev) =>
+            [...prev, { id: allocLineId(), text: `[exited ${code}]` }].slice(-MAX_TERMINAL_LINES),
+          );
           scheduleScrollBottom();
         },
         onStatus: (st) => {
@@ -320,7 +358,7 @@ export function TerminalScreen({
         },
       });
     },
-    [host, flushPendingChunks, scheduleScrollBottom],
+    [host, allocLineId, flushPendingChunks, scheduleScrollBottom],
   );
 
   const attachTerminal = useCallback(
@@ -334,9 +372,10 @@ export function TerminalScreen({
     [openStreamForTerminal],
   );
 
-  // Suspend terminal streaming while app is backgrounded; reattach cleanly when active again
+  // Suspend terminal streaming while app is backgrounded; resume seamlessly from last cursor when active again
   useEffect(() => {
     if (appState !== "active") {
+      flushPendingChunks();
       subRef.current?.close();
       subRef.current = null;
       if (flushTimerRef.current) {
@@ -349,14 +388,23 @@ export function TerminalScreen({
       return;
     }
     if (termRef.current && !exitedRef.current && !subRef.current) {
-      openStreamForTerminal(termRef.current, true);
+      const sameTerm = lastCursorRef.current.termId === termRef.current.id;
+      openStreamForTerminal(termRef.current, !sameTerm);
     }
-  }, [appState, openStreamForTerminal]);
+  }, [appState, flushPendingChunks, openStreamForTerminal]);
 
   // Reattach to an existing live shell on this host when returning to the Shell tool
   useEffect(() => {
     let cancelled = false;
     const seq = ++startSeqRef.current;
+    // Immediately clear stale state from previous host
+    setTerm(null);
+    setTermWs("");
+    setOutputLines([]);
+    setExited(false);
+    setErrMsg("");
+    setStreamState("idle");
+    lastCursorRef.current = { termId: "", cursor: 0 };
     void duetApi
       .listTerminals(host)
       .then((list) => {
@@ -454,6 +502,7 @@ export function TerminalScreen({
     subRef.current?.close();
     subRef.current = null;
     const id = term.id;
+    lastCursorRef.current = { termId: "", cursor: 0 };
     setTerm(null);
     setTermWs("");
     setOutputLines([]);
@@ -463,10 +512,26 @@ export function TerminalScreen({
     await duetApi.deleteTerminal(host, id).catch(() => {});
   };
 
+  const confirmKillTerminal = () => {
+    if (!term) return;
+    if (exited) {
+      void killTerminal();
+      return;
+    }
+    Alert.alert(
+      "Close Terminal Session?",
+      `This will terminate the running shell in ${term.cwd} on ${host.name}.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Close Shell", style: "destructive", onPress: () => void killTerminal() },
+      ],
+    );
+  };
+
   const renderTermLine = useCallback(
-    ({ item }: { item: string }) => (
-      <Text style={[styles.termText, { color: theme.text }]}>
-        {item || " "}
+    ({ item }: { item: TermLine }) => (
+      <Text selectable style={[styles.termText, { color: theme.text }]}>
+        {item.text || " "}
       </Text>
     ),
     [theme.text],
@@ -488,7 +553,8 @@ export function TerminalScreen({
           ? "Reconnecting…"
           : "Connecting…";
   const wsDiffers = Boolean(term && termWs && selectedWs !== termWs);
-  const displayLines = term && outputLines.length === 0 ? [`$ ${term.cwd}`] : outputLines;
+  const displayLines: TermLine[] =
+    term && outputLines.length === 0 ? [{ id: 0, text: `$ ${term.cwd}` }] : outputLines;
 
   return (
     <View
@@ -554,7 +620,7 @@ export function TerminalScreen({
               )}
               <Pressable
                 style={[styles.actionBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
-                onPress={() => void killTerminal()}
+                onPress={confirmKillTerminal}
               >
                 <Text style={[styles.actionTxt, { color: theme.err }]}>Close</Text>
               </Pressable>
@@ -599,7 +665,7 @@ export function TerminalScreen({
           <FlatList
             ref={listRef}
             data={displayLines}
-            keyExtractor={(_, idx) => String(idx)}
+            keyExtractor={(item) => String(item.id)}
             renderItem={renderTermLine}
             style={[styles.termView, { backgroundColor: theme.bgCode }]}
             contentContainerStyle={styles.termContent}
@@ -717,23 +783,23 @@ const styles = StyleSheet.create({
   },
   statusDot: { width: 6, height: 6, borderRadius: 3 },
   statusTxt: { fontSize: 11, fontWeight: "600" },
-  statusCwd: { fontSize: 11, fontFamily: "monospace", flex: 1, textAlign: "right" },
+  statusCwd: { fontSize: 11, fontFamily: MONO_FONT, flex: 1, textAlign: "right" },
   errBanner: {
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  errTxt: { fontSize: 12, fontFamily: "monospace" },
+  errTxt: { fontSize: 12, fontFamily: MONO_FONT },
   termView: { flex: 1 },
   termContent: { padding: 12, flexGrow: 1 },
-  termText: { fontFamily: "monospace", fontSize: 12.5, lineHeight: 18 },
+  termText: { fontFamily: MONO_FONT, fontSize: 12.5, lineHeight: 18 },
   empty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 28, gap: 6 },
   emptyTxt: { fontSize: 13, textAlign: "center" },
-  emptyDir: { fontSize: 11.5, fontFamily: "monospace", textAlign: "center" },
+  emptyDir: { fontSize: 11.5, fontFamily: MONO_FONT, textAlign: "center" },
   inputArea: { padding: 10, gap: 8, borderTopWidth: StyleSheet.hairlineWidth },
   quickKeys: { flexDirection: "row", gap: 6 },
   qKey: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
-  qKeyTxt: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "500" },
+  qKeyTxt: { fontSize: 11.5, fontFamily: MONO_FONT, fontWeight: "500" },
   cmdRow: { flexDirection: "row", gap: 8 },
   cmdInput: {
     flex: 1,
@@ -741,7 +807,7 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     borderWidth: 1,
     paddingHorizontal: 11,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontSize: 13,
   },
   runBtn: {

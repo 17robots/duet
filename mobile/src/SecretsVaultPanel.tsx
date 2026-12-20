@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { duetApi } from "./api";
 import { isInsecureSecretTransport } from "./hosts";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, SecretListResponse } from "./types";
 
 export function SecretsVaultPanel({ host }: { host: PairedHost }) {
@@ -75,7 +75,7 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
     if (insecureRemoteHttp && !v.startsWith("op://")) {
       Alert.alert(
         "Unencrypted HTTP Connection",
-        `This host (${host.activeUrl}) uses cleartext HTTP over a non-private network. Sending secrets without HTTPS exposes them to interception.`,
+        `This host (${host.activeUrl}) uses an unencrypted HTTP connection. Sending secrets without HTTPS exposes them to interception.`,
         [
           { text: "Cancel", style: "cancel" },
           {
@@ -95,7 +95,7 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
     setErr("");
     try {
       const res = await duetApi.secretsTest(host, key);
-      setStatusMsg(res.resolved ? `✓ ${key}: ${res.detail || res.source}` : `✗ ${key}: ${res.detail || "Unresolved"}`);
+      setStatusMsg(res?.resolved ? `✓ ${key}: ${res.detail || res.source}` : `✗ ${key}: ${res?.detail || "Unresolved"}`);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Test failed");
     }
@@ -126,7 +126,7 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
       {insecureRemoteHttp ? (
         <View style={[styles.card, { backgroundColor: theme.warnBg, borderColor: theme.warn, padding: 10 }]}>
           <Text style={[styles.hintTxt, { color: theme.warn, fontWeight: "700" }]}>
-            Warning: {host.activeUrl} uses cleartext HTTP on a non-private network. Switch to HTTPS or Tailscale before sending raw secrets.
+            Warning: {host.activeUrl} uses an unencrypted HTTP connection. Switch to HTTPS before sending raw secrets.
           </Text>
         </View>
       ) : null}
@@ -180,7 +180,7 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
       {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
 
       <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-        STORED SECRETS ({data?.secrets.length ?? 0})
+        STORED SECRETS ({Array.isArray(data?.secrets) ? data.secrets.length : 0})
       </Text>
       {loading && !data ? (
         <View style={styles.center}>
@@ -188,14 +188,14 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
         </View>
       ) : (
         <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-          {(data?.secrets ?? []).length === 0 ? (
+          {(Array.isArray(data?.secrets) ? data.secrets : []).length === 0 ? (
             <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
               No secrets stored in vault yet.
             </Text>
           ) : (
-            (data?.secrets ?? []).map((s, idx) => (
+            (Array.isArray(data?.secrets) ? data.secrets : []).map((s, idx) => (
               <View
-                key={s.key}
+                key={s.key || idx}
                 style={[
                   styles.row,
                   idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
@@ -214,12 +214,14 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
                   </Text>
                 </View>
                 <Pressable
+                  hitSlop={8}
                   style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                   onPress={() => void handleTest(s.key)}
                 >
                   <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Test</Text>
                 </Pressable>
                 <Pressable
+                  hitSlop={8}
                   style={[
                     styles.smallBtn,
                     {
@@ -253,7 +255,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 10,
     fontSize: 12.5,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
   },
   saveBtn: { height: 38, borderRadius: 9, alignItems: "center", justifyContent: "center" },
   saveBtnTxt: { fontSize: 13, fontWeight: "700" },
@@ -262,7 +264,14 @@ const styles = StyleSheet.create({
   errTxt: { fontSize: 12 },
   emptyTxt: { padding: 14, fontSize: 12.5 },
   row: { flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 12, paddingVertical: 10 },
-  keyTxt: { fontSize: 12.8, fontWeight: "700", fontFamily: "monospace" },
-  smallBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  keyTxt: { fontSize: 12.8, fontWeight: "700", fontFamily: MONO_FONT },
+  smallBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    minHeight: 34,
+    justifyContent: "center",
+    borderRadius: 7,
+    borderWidth: 1,
+  },
   smallTxt: { fontSize: 11.5, fontWeight: "600" },
 });

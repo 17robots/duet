@@ -2648,3 +2648,145 @@ fn test_parse_niri_duet_window_id() {
     testing.expect(parse_niri_duet_window_id("") == 0, "empty JSON should return 0")
   }
 }
+
+fn test_v0_1_15_audit_remediation() {
+  region {
+    // 1. Shell template POSIX single-quoting prevents command injection in workflow shell steps
+    empty_steps: []StepRecord
+    shell_cmd := render_shell_template("echo {{input}}", "hello'; rm -rf / #", empty_steps)
+    testing.expect(shell_cmd == `echo 'hello'\''; rm -rf / #'`, "render_shell_template must POSIX-quote untrusted input")
+
+    // 2. git apply hunk patch validator blocks protected paths, traversal, and 120000 symlinks
+    good_patch := "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n"
+    testing.expect(validate_git_hunk_patch(good_patch), "valid source patch must pass")
+    sym_patch := "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n"
+    testing.expect(!validate_git_hunk_patch(sym_patch), "symlink mode 120000 patch must be rejected")
+    dcf_patch := "diff --git a/duet.dcf b/duet.dcf\n--- a/duet.dcf\n+++ b/duet.dcf\n@@ -1 +1 @@\n-a\n+b\n"
+    testing.expect(!validate_git_hunk_patch(dcf_patch), "duet.dcf patch must be rejected")
+    env_patch := "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-a\n+b\n"
+    testing.expect(!validate_git_hunk_patch(env_patch), ".env patch must be rejected")
+    trav_patch := "--- a/../escape.txt\n+++ b/../escape.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    testing.expect(!validate_git_hunk_patch(trav_patch), "traversal patch must be rejected")
+
+    // 3. Hardened dangerous shell command guard & protected edit targets
+    testing.expect(is_dangerous_shell_cmd("env rm -rf /tmp/foo"), "env wrapper rm -rf blocked")
+    testing.expect(is_dangerous_shell_cmd("FOO=1 git push origin +main"), "env assignment + force refspec blocked")
+    testing.expect(is_dangerous_shell_cmd("echo $(rm -r -f /tmp/foo)"), "subshell rm -r -f blocked")
+    testing.expect(is_dangerous_shell_cmd("chmod -R a=rwx /tmp/foo"), "chmod -R a=rwx blocked")
+    testing.expect(is_dangerous_shell_cmd("find . -delete"), "find -delete blocked")
+    testing.expect(is_dangerous_shell_cmd("bash -c 'rm -rf /tmp/foo'"), "bash -c rm blocked")
+    testing.expect(is_dangerous_shell_cmd("cat .duet/secrets/github_token.bin"), "reading .duet/secrets blocked")
+    testing.expect(is_protected_edit_target(".jj/repo/store/x"), ".jj internals protected")
+    testing.expect(!is_readonly_tool_name("WebFetch"), "WebFetch must not be auto-allowed as read-only")
+
+    // 4. Control-plane & localhost-only API guards
+    testing.expect(is_control_plane_api("POST", "/api/runs/r1/prompts/p1/answer"), "prompt answer is control-plane")
+    testing.expect(is_control_plane_api("PUT", "/api/settings"), "settings save is control-plane")
+    testing.expect(is_control_plane_api("GET", "/api/connect/remotes/1/session"), "remote session token read is control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/connect/pair"), "connect pair is control-plane")
+    testing.expect(!is_control_plane_api("POST", "/api/runs/r1/prompts"), "agent prompt creation allowed")
+    testing.expect(!is_control_plane_api("GET", "/api/runs/r1/prompts/p1"), "agent prompt poll allowed")
+    testing.expect(is_localhost_only_route("POST", "/api/config"), "POST /api/config localhost-only")
+    testing.expect(is_localhost_only_route("POST", "/api/git/clone"), "POST /api/git/clone localhost-only")
+    testing.expect(is_localhost_only_route("POST", "/api/connections"), "POST /api/connections localhost-only")
+    testing.expect(!is_localhost_only_route("GET", "/api/providers"), "GET /api/providers allowed remotely")
+    testing.expect(!is_localhost_only_route("GET", "/api/workflows"), "GET /api/workflows allowed remotely")
+
+    // 5. Safe app binary, provider command, env filtering, upload magic, JJ workspaces, UTF-8 tail
+    testing.expect(!is_safe_app_binary_name("bash"), "bash blocked in launch_app")
+    testing.expect(!is_safe_app_binary_name("python3"), "python3 blocked in launch_app")
+    testing.expect(!is_safe_app_binary_name("/usr/bin/firefox"), "path separator blocked in launch_app")
+    testing.expect(is_safe_app_binary_name("firefox"), "bare firefox allowed")
+    testing.expect(!is_safe_provider_command("/bin/sh"), "path separator blocked in provider command")
+    testing.expect(is_safe_provider_command("claude"), "bare claude allowed")
+    testing.expect(is_blocked_inherited_env_entry("AWS_SECRET_ACCESS_KEY=xyz"), "AWS secret stripped")
+    testing.expect(is_blocked_inherited_env_entry("GITHUB_TOKEN=ghp_123"), "GITHUB_TOKEN stripped")
+    testing.expect(!is_blocked_inherited_env_entry("PATH=/usr/bin"), "PATH preserved")
+    testing.expect(!has_forbidden_duet_segment("/repo/.duet/workspaces/run-1/src/a.dyn"), "JJ isolated workspace allowed")
+    testing.expect(has_forbidden_duet_segment("/repo/.duet/workspaces/run-1/.duet/secrets/k"), "nested .duet in JJ workspace blocked")
+
+    png_hdr: [8]u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    testing.expect(is_allowed_upload_magic("shot.png", png_hdr[..]), "valid PNG magic accepted")
+    hls_fake := "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n"
+    testing.expect(!is_allowed_upload_magic("evil.png", #cast([]const u8, hls_fake)), "fake HLS playlist disguised as PNG rejected")
+
+    utf8_str := "ab🚀cd"
+    t_slice := tail_utf8_bytes(utf8_str, 4)
+    testing.expect(t_slice == "cd", "tail_utf8_bytes must advance past continuation bytes cleanly")
+
+    // 6. Auto-compaction orders compact checkpoint BEFORE running steer step + FTS5 rowid triggers + no runs.cwd allowlist poisoning
+    eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {
+      testing.expect(false, "failed to init test engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // Unregistered runs.cwd must NOT poison is_allowed_workspace_dir
+    poison_dir := strings.format("/tmp/duet-poison-{}", unix_ms())
+    _ = fs.make_directory_all(poison_dir) catch {}
+    defer { _ = fs.remove(poison_dir) catch {} }
+    now := unix_ms()
+    seed_steps: [2]StepRecord = [
+      StepRecord{
+        run_id: "run-compact-order-1",
+        step_id: "step_1",
+        title: "First",
+        kind: "agent",
+        provider: "mock",
+        prompt: "initial nebula question",
+        output: "initial nebula answer",
+        status: "completed",
+        started_at: now - 5000,
+        finished_at: now - 4000,
+        seq: 1,
+      },
+      StepRecord{
+        run_id: "run-compact-order-1",
+        step_id: "steer_2",
+        title: "Follow-up",
+        kind: "agent",
+        provider: "mock",
+        prompt: "follow-up pulsar question",
+        output: "",
+        status: "running",
+        started_at: now,
+        finished_at: 0,
+        seq: 2,
+      },
+    ]
+    _ = insert_run(eng, RunRecord{
+      id: "run-compact-order-1",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Nebula Thread",
+      prompt: "initial nebula question",
+      status: "running",
+      cwd: poison_dir,
+      session_id: "sess-123",
+      created_at: now - 5000,
+      updated_at: now,
+    }, seed_steps[..]) catch {}
+
+    invalidate_workspace_dir_cache()
+    testing.expect(!is_allowed_workspace_dir(eng, poison_dir), "unregistered runs.cwd must NOT poison workspace allowlist")
+
+    // FTS5 rowid-keyed search & delete
+    fts_hits := search_runs_db(eng, "pulsar", 10)
+    testing.expect(fts_hits.len == 1 && fts_hits[0].run.id == "run-compact-order-1", "rowid-keyed FTS5 must index step prompt")
+
+    // Auto-compaction with trailing running steer_2 must place compact_* BEFORE steer_2
+    _ = compact_run_db(eng, "run-compact-order-1", "", true, true) catch {
+      testing.expect(false, "compact_run_db failed")
+      return
+    }
+    after_steps := get_run_steps(eng, "run-compact-order-1")
+    testing.expect(after_steps.len == 3, "expected 3 steps after auto-compaction")
+    testing.expect(strings.starts_with(after_steps[1].step_id, "compact_"), "compact checkpoint must be ordered BEFORE running steer_2")
+    testing.expect(after_steps[2].step_id == "steer_2", "steer_2 must remain last after auto-compaction")
+
+    // Relay machine_id has >= 64-bit random suffix
+    mid := ensure_relay_machine_id(eng)
+    dash := strings.find_last_byte(mid, '-') catch mid.len
+    testing.expect(dash < mid.len && (mid.len - dash - 1) >= 16, "relay machine_id must have >= 16 hex chars (64-bit) suffix")
+  }
+}

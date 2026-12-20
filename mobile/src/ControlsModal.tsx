@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,7 +16,7 @@ import {
 import { duetApi } from "./api";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SecretsVaultPanel } from "./SecretsVaultPanel";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import { UsagePanel } from "./UsagePanel";
 import {
   isRunActiveOnStage,
@@ -72,8 +74,20 @@ export function ControlsModal({
     allowlists: [],
   });
 
+  const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const loadedHostKeyRef = useRef("");
+  const settingsRef = useRef<MobileAppSettings | null>(null);
+  settingsRef.current = settings;
+  const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingPatchesRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -84,13 +98,16 @@ export function ControlsModal({
         duetApi.listSchedules(host).catch(() => []),
         duetApi.permissionsAudit(host).catch(() => ({ entries: [], allowlists: [] })),
       ]);
-      if (loadSeqRef.current !== seq) return;
-      if (s) setSettings(s);
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      if (s) {
+        settingsRef.current = s;
+        setSettings(s);
+      }
       setSchedules(Array.isArray(sch) ? sch : []);
       if (aud) setAuditData(aud);
       loadedHostKeyRef.current = `${host.id}:${host.activeUrl}`;
     } finally {
-      if (loadSeqRef.current === seq) setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
     }
   }, [host]);
 
@@ -101,24 +118,40 @@ export function ControlsModal({
     }
   }, [activeTab, host.id, host.activeUrl, loadAll]);
 
-  const patchSettings = async (patch: Partial<MobileAppSettings>) => {
-    if (!settings) return;
-    const prev = settings;
-    const next: MobileAppSettings = { ...settings, ...patch };
-    setSettings(next);
-    setSaving(true);
-    setStatusMsg("");
-    try {
-      const saved = await duetApi.saveSettings(host, next);
-      if (saved) setSettings(saved);
-      void Haptics.selectionAsync();
-      setStatusMsg("Saved permissions");
-    } catch (e: unknown) {
-      setSettings(prev);
-      setStatusMsg(e instanceof Error ? e.message : "Failed to save settings");
-    } finally {
-      setSaving(false);
-    }
+  const patchSettings = (patch: Partial<MobileAppSettings>) => {
+    if (!settingsRef.current) return Promise.resolve();
+    const run = patchQueueRef.current.then(async () => {
+      const prev = settingsRef.current;
+      if (!prev || !mountedRef.current) return;
+      const next: MobileAppSettings = { ...prev, ...patch };
+      settingsRef.current = next;
+      setSettings((cur) => (cur ? { ...cur, ...patch } : next));
+      pendingPatchesRef.current += 1;
+      setSaving(true);
+      setStatusMsg("");
+      try {
+        const saved = await duetApi.saveSettings(host, next);
+        if (!mountedRef.current) return;
+        if (saved) {
+          settingsRef.current = saved;
+          setSettings(saved);
+        }
+        void Haptics.selectionAsync();
+        setStatusMsg("Saved permissions");
+      } catch (e: unknown) {
+        if (!mountedRef.current) return;
+        settingsRef.current = prev;
+        setSettings(prev);
+        setStatusMsg(e instanceof Error ? e.message : "Failed to save settings");
+      } finally {
+        pendingPatchesRef.current = Math.max(0, pendingPatchesRef.current - 1);
+        if (mountedRef.current && pendingPatchesRef.current === 0) {
+          setSaving(false);
+        }
+      }
+    });
+    patchQueueRef.current = run.catch(() => {});
+    return run;
   };
 
   const requestPolicyChange = (policy: PermissionPolicy) => {
@@ -205,20 +238,27 @@ export function ControlsModal({
     setStatusMsg("");
     try {
       let okCount = 0;
+      let lastErr = "";
       for (const r of wsTargets) {
         try {
           await duetApi.steerRun(host, r.id, { note: text });
           okCount += 1;
-        } catch {
-          // continue broadcasting to remaining threads
+        } catch (e: unknown) {
+          lastErr = e instanceof Error ? e.message : "Broadcast failed";
         }
+      }
+      if (!mountedRef.current) return;
+      if (okCount === 0) {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+        setStatusMsg(lastErr || "Broadcast failed — could not reach active threads");
+        return;
       }
       setBroadcastPrompt("");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       onBroadcastDone(okCount);
       onClose();
     } finally {
-      setBroadcasting(false);
+      if (mountedRef.current) setBroadcasting(false);
     }
   };
 
@@ -226,7 +266,10 @@ export function ControlsModal({
   const curGuard = settings?.dangerous_cmd_guard ?? true;
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.bg }]}>
+    <KeyboardAvoidingView
+      style={[styles.root, { backgroundColor: theme.bg }]}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+    >
       <View style={[styles.header, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1 }}>
           <Text style={[styles.title, { color: theme.text }]}>
@@ -542,7 +585,7 @@ export function ControlsModal({
       )}
         </>
       )}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -557,7 +600,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   title: { fontSize: 16, fontWeight: "700" },
-  sub: { fontSize: 11.5, fontFamily: "monospace", marginTop: 2 },
+  sub: { fontSize: 11.5, fontFamily: MONO_FONT, marginTop: 2 },
   closeBtn: {
     paddingHorizontal: 12,
     paddingVertical: 6,

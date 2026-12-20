@@ -62,7 +62,7 @@ import {
   type MobileThreadInfoSideChatItem,
   type MobileThreadInfoSubagentItem,
 } from "./ThreadInfoModal";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import { pressStyle, PulseDot, SheetModal, SkeletonThread, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
@@ -145,7 +145,7 @@ interface ThreadScreenProps {
   onOpenUsage?: () => void;
   onSnoozeRun?: (runId: string, durationMins: number) => void | Promise<void>;
   onWakeRun?: (runId: string) => void | Promise<void>;
-  onVaultArchiveRun?: (runId: string) => void | Promise<void>;
+  onVaultArchiveRun?: (runId: string) => void | boolean | Promise<void | boolean>;
   onRegenerateTitle?: (runId: string) => void | Promise<void>;
   onToggleUnread?: (runId: string) => void;
   isUnread?: boolean;
@@ -895,7 +895,7 @@ function MobilePromptCard({
       </Text>
       {insecureSecretHost ? (
         <Text style={{ fontSize: 11.5, color: theme.warn, fontWeight: "600" }}>
-          Warning: {hostUrl} uses cleartext HTTP on a non-private network.
+          Warning: {hostUrl} uses an unencrypted HTTP connection.
         </Text>
       ) : null}
       {parsed.map((q, idx) => {
@@ -1033,7 +1033,7 @@ function MobilePromptCard({
             if (insecureSecretHost) {
               Alert.alert(
                 "Unencrypted HTTP Connection",
-                `This host (${hostUrl}) uses cleartext HTTP over a non-private network. Sending a secret without HTTPS exposes it to interception.`,
+                `This host (${hostUrl}) uses an unencrypted HTTP connection. Sending a secret without HTTPS exposes it to interception.`,
                 [
                   { text: "Cancel", style: "cancel" },
                   { text: "Send Anyway", style: "destructive", onPress: runSubmit },
@@ -1348,10 +1348,13 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [androidKbPad, setAndroidKbPad] = useState(0);
   const [swipePeek, setSwipePeek] = useState<{ dir: -1 | 1; label: string; ready: boolean } | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recordingRef = useRef(false);
   recordingRef.current = recording;
   const startingRecRef = useRef(false);
   const lastRecUriRef = useRef<string | null>(null);
+  const handleToggleVoiceRef = useRef<() => Promise<void>>(async () => {});
   const queueDispatchInFlightRef = useRef(false);
   const queuePausedRunRef = useRef<string>("");
   const prevPendingPromptsRef = useRef(0);
@@ -1365,13 +1368,53 @@ export const ThreadScreen = memo(function ThreadScreen({
     setReply(next);
   }, []);
 
-  // Stop active voice recording, delete temp file & clear interval on unmount so microphone/storage aren't leaked
+  // Stop active voice recording automatically when app enters background
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "background" && recordingRef.current) {
+        if (recTimerRef.current) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        recordingRef.current = false;
+        setRecording(false);
+        setRecordingSec(0);
+        void audioRecorder
+          .stop()
+          .catch(() => {})
+          .finally(() => {
+            const uri = audioRecorder.uri || lastRecUriRef.current;
+            lastRecUriRef.current = null;
+            if (uri) {
+              try {
+                new File(uri).delete();
+              } catch {}
+            }
+          });
+        void setAudioModeAsync({
+          allowsRecording: false,
+          playsInSilentMode: true,
+        }).catch(() => {});
+      }
+    });
+    return () => sub.remove();
+  }, [audioRecorder]);
+
+  // Stop active voice recording, delete temp file & clear timers on unmount so microphone/storage aren't leaked
   useEffect(() => {
     return () => {
       startingRecRef.current = false;
       if (recTimerRef.current) {
         clearInterval(recTimerRef.current);
         recTimerRef.current = null;
+      }
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      if (focusTimerRef.current) {
+        clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
       }
       const cleanupTempFile = (uri: string | null | undefined) => {
         if (!uri) return;
@@ -2042,8 +2085,9 @@ export const ThreadScreen = memo(function ThreadScreen({
     return parts.join("|");
   }, [detail?.steps]);
 
+  const prevActivityByStepRef = useRef<Record<string, EventRecord[]>>({});
   const activityByStep = useMemo(() => {
-    const map: Record<string, EventRecord[]> = {};
+    const raw: Record<string, EventRecord[]> = {};
     for (const ev of detail?.events ?? []) {
       if (
         ev.kind === "thought" ||
@@ -2051,10 +2095,34 @@ export const ThreadScreen = memo(function ThreadScreen({
         ev.kind === "tool" ||
         (ev.kind === "info" && ev.text && !ev.text.startsWith("POST "))
       ) {
-        (map[ev.step_id] ??= []).push(ev);
+        (raw[ev.step_id] ??= []).push(ev);
       }
     }
-    return map;
+    const prev = prevActivityByStepRef.current;
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(raw);
+    let anyChanged = prevKeys.length !== nextKeys.length;
+    const out: Record<string, EventRecord[]> = {};
+    for (const k of nextKeys) {
+      const nextList = raw[k];
+      const prevList = prev[k];
+      if (
+        prevList &&
+        prevList.length === nextList.length &&
+        (nextList.length === 0 ||
+          (prevList[prevList.length - 1]?.id === nextList[nextList.length - 1]?.id &&
+            prevList[prevList.length - 1]?.ts === nextList[nextList.length - 1]?.ts &&
+            prevList[prevList.length - 1]?.text === nextList[nextList.length - 1]?.text))
+      ) {
+        out[k] = prevList;
+      } else {
+        out[k] = nextList;
+        anyChanged = true;
+      }
+    }
+    if (!anyChanged) return prev;
+    prevActivityByStepRef.current = out;
+    return out;
   }, [detail?.events]);
 
   const htmlRendersByStep = useMemo(() => {
@@ -2433,14 +2501,28 @@ export const ThreadScreen = memo(function ThreadScreen({
         exif: false,
       });
       if (picked.canceled || !picked.assets?.length) return;
+      const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
       const asset = picked.assets[0];
+      if (typeof asset.fileSize === "number" && asset.fileSize > MAX_UPLOAD_BYTES) {
+        setActionErr("Image is too large (max 12 MB).");
+        return;
+      }
       setUploading(true);
       let b64 = asset.base64 || "";
       if (!b64 && asset.uri) {
-        b64 = await new File(asset.uri).base64();
+        const f = new File(asset.uri);
+        if (typeof f.size === "number" && f.size > MAX_UPLOAD_BYTES) {
+          setActionErr("Image is too large (max 12 MB).");
+          return;
+        }
+        b64 = await f.base64();
       }
       if (!b64) {
         setActionErr("Could not read image data from photo library.");
+        return;
+      }
+      if (Math.floor(b64.length * 0.75) > MAX_UPLOAD_BYTES) {
+        setActionErr("Image is too large (max 12 MB).");
         return;
       }
       let fname = asset.fileName || `photo-${Date.now()}.jpg`;
@@ -2481,10 +2563,20 @@ export const ThreadScreen = memo(function ThreadScreen({
         setTranscribing(true);
         let recordedUri: string | null = null;
         try {
+          const MAX_VOICE_BYTES = 12 * 1024 * 1024;
           await audioRecorder.stop();
           recordedUri = audioRecorder.uri || lastRecUriRef.current;
           if (!recordedUri) return;
-          const b64 = await new File(recordedUri).base64();
+          const recFile = new File(recordedUri);
+          if (typeof recFile.size === "number" && recFile.size > MAX_VOICE_BYTES) {
+            setActionErr("Voice recording exceeds 12 MB limit.");
+            return;
+          }
+          const b64 = await recFile.base64();
+          if (Math.floor(b64.length * 0.75) > MAX_VOICE_BYTES) {
+            setActionErr("Voice recording exceeds 12 MB limit.");
+            return;
+          }
           const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
           if (res.ok && res.text.trim()) {
             void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -2539,7 +2631,16 @@ export const ThreadScreen = memo(function ThreadScreen({
           clearInterval(recTimerRef.current);
           recTimerRef.current = null;
         }
-        recTimerRef.current = setInterval(() => setRecordingSec((s) => s + 1), 1000);
+        const MAX_VOICE_SEC = 180;
+        recTimerRef.current = setInterval(() => {
+          setRecordingSec((s) => {
+            const next = s + 1;
+            if (next >= MAX_VOICE_SEC && recordingRef.current) {
+              void handleToggleVoiceRef.current();
+            }
+            return next;
+          });
+        }, 1000);
       } catch (err) {
         if (recTimerRef.current) {
           clearInterval(recTimerRef.current);
@@ -2564,6 +2665,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       startingRecRef.current = false;
     }
   };
+  handleToggleVoiceRef.current = handleToggleVoice;
 
   const [copiedKey, setCopiedKey] = useState("");
   const copySnippet = useCallback((key: string, text: string) => {
@@ -2572,7 +2674,9 @@ export const ThreadScreen = memo(function ThreadScreen({
     void Clipboard.setStringAsync(clean);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setCopiedKey(key);
-    setTimeout(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
       setCopiedKey((cur) => (cur === key ? "" : cur));
     }, 1300);
   }, []);
@@ -2849,12 +2953,16 @@ export const ThreadScreen = memo(function ThreadScreen({
   const runPromptForRender = run?.prompt ?? "";
   const hasNextWaitingCol = Boolean(nextWaitingCol);
 
+  const dismissKeyboardIfOpen = useCallback(() => {
+    if (keyboardVisibleRef.current) Keyboard.dismiss();
+  }, []);
+
   const renderTurnItem = useCallback(
     ({ item: step, index: localIdx }: { item: StepRecord; index: number }) => {
       if (!runIdForRender) return null;
       const absIdx = hiddenTurnCount + localIdx;
       return (
-        <Pressable disabled={!keyboardVisible} onPress={() => Keyboard.dismiss()}>
+        <Pressable onPress={dismissKeyboardIfOpen}>
           <TurnRow
             runId={runIdForRender}
             step={step}
@@ -2888,7 +2996,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       runIdForRender,
       runPromptForRender,
       hiddenTurnCount,
-      keyboardVisible,
+      dismissKeyboardIfOpen,
       activityByStep,
       EMPTY_ACTS,
       resolvedApprovalsByStep,
@@ -2956,9 +3064,18 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
   }, [isRunning]);
 
+  const detailStepsCount = detail?.steps?.length ?? 0;
+  const detailHasEarlierSteps = Boolean(detail?.has_earlier_steps);
+  const detailTotalSteps = detail?.total_steps ?? detailStepsCount;
+  const detailLatestStepStartedAt =
+    detailStepsCount > 1 ? detail?.steps?.[detailStepsCount - 1]?.started_at ?? 0 : 0;
+  const detailChildren = detail?.children;
+  const detailPrompts = detail?.prompts;
+  const runIdForLists = run?.id ?? "";
+
   const listHeaderEl = useMemo(() => {
-    if (!detail || !run) return undefined;
-    if (detail.steps.length > visibleTurnCount) {
+    if (!runIdForLists) return undefined;
+    if (detailStepsCount > visibleTurnCount) {
       return (
         <Pressable
           style={[
@@ -2971,12 +3088,12 @@ export const ThreadScreen = memo(function ThreadScreen({
           }}
         >
           <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
-            Load earlier turns ({detail.steps.length - visibleTurnCount} hidden)
+            Load earlier turns ({detailStepsCount - visibleTurnCount} hidden)
           </Text>
         </Pressable>
       );
     }
-    if (detail.has_earlier_steps && onLoadFullHistory) {
+    if (detailHasEarlierSteps && onLoadFullHistory) {
       return (
         <Pressable
           style={[
@@ -2987,9 +3104,9 @@ export const ThreadScreen = memo(function ThreadScreen({
           onPress={() => {
             void Haptics.selectionAsync();
             setLoadingFullHistory(true);
-            void onLoadFullHistory(run.id)
+            void onLoadFullHistory(runIdForLists)
               .then(() => {
-                setVisibleTurnCount((c) => Math.max(c, (detail.total_steps ?? detail.steps.length) + 20));
+                setVisibleTurnCount((c) => Math.max(c, detailTotalSteps + 20));
               })
               .finally(() => setLoadingFullHistory(false));
           }}
@@ -2997,15 +3114,17 @@ export const ThreadScreen = memo(function ThreadScreen({
           <Text style={[styles.loadEarlierTxt, { color: theme.textSoft }]}>
             {loadingFullHistory
               ? "Loading full history…"
-              : `Load earlier turns (${Math.max(1, (detail.total_steps ?? detail.steps.length) - detail.steps.length)} older on host)`}
+              : `Load earlier turns (${Math.max(1, detailTotalSteps - detailStepsCount)} older on host)`}
           </Text>
         </Pressable>
       );
     }
     return undefined;
   }, [
-    detail,
-    run,
+    runIdForLists,
+    detailStepsCount,
+    detailHasEarlierSteps,
+    detailTotalSteps,
     visibleTurnCount,
     onLoadFullHistory,
     loadingFullHistory,
@@ -3015,28 +3134,27 @@ export const ThreadScreen = memo(function ThreadScreen({
   ]);
 
   const listFooterEl = useMemo(() => {
-    if (!detail || !run) return <></>;
+    if (!runIdForLists) return <></>;
     const tasks = activeTasks;
     const doneCnt = tasks.filter(
       (t) => t.status === "done" || t.status === "completed" || t.status === "skipped",
     ).length;
-    const allChildren = detail.children ?? [];
-    const latestStep = detail.steps.length > 1 ? detail.steps[detail.steps.length - 1] : null;
-    const cutoff = latestStep && latestStep.started_at > 0 ? latestStep.started_at : 0;
+    const allChildren = detailChildren ?? [];
+    const cutoff = detailLatestStepStartedAt > 0 ? detailLatestStepStartedAt : 0;
     const currentChildren = allChildren.filter((c) => {
-      const st = c.run.status;
+      const st = c.run?.status;
       const live =
         st === "running" ||
         st === "pending" ||
         st === "waiting_approval" ||
         st === "waiting_input";
-      return live || cutoff === 0 || !c.run.created_at || c.run.created_at + 2000 >= cutoff;
+      return live || cutoff === 0 || !c.run?.created_at || c.run.created_at + 2000 >= cutoff;
     });
     const earlierChildren = allChildren.filter((c) => !currentChildren.includes(c));
     const visibleChildren = showEarlierSubagents
       ? [...currentChildren, ...earlierChildren]
       : currentChildren;
-    const pendingNonToolPrompts = (detail.prompts ?? []).filter(
+    const pendingNonToolPrompts = (detailPrompts ?? []).filter(
       (prm) => prm.status === "pending" && !isMobileToolApprovalPrompt(prm),
     );
 
@@ -3080,7 +3198,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                 (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
               );
               const lastOut =
-                child.steps
+                (child.steps ?? [])
                   .map((s) => s.output || "")
                   .filter(Boolean)
                   .join("\n")
@@ -3237,7 +3355,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             hostUrl={host.activeUrl}
             onSubmit={async (ans) => {
               try {
-                await duetApi.answerPrompt(host, run.id, prm.id, JSON.stringify({ answers: ans }));
+                await duetApi.answerPrompt(host, runIdForLists, prm.id, JSON.stringify({ answers: ans }));
                 if (prm.id.startsWith("t3prm_") && !prm.is_secret) {
                   // Never echo secret-typed prompt questions into plaintext steers
                   const secretIds = new Set<string>();
@@ -3255,7 +3373,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                     .filter(([k, v]) => !secretIds.has(k) && v !== undefined && v !== "")
                     .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
                   if (lines.length > 0) {
-                    await duetApi.steerRun(host, run.id, { note: lines.join("\n") });
+                    await duetApi.steerRun(host, runIdForLists, { note: lines.join("\n") });
                   }
                 }
                 onRefresh();
@@ -3265,7 +3383,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             }}
             onDismiss={async () => {
               try {
-                await duetApi.dismissPrompt(host, run.id, prm.id);
+                await duetApi.dismissPrompt(host, runIdForLists, prm.id);
                 onRefresh();
               } catch (err) {
                 setActionErr(err instanceof Error ? err.message : "Failed dismissing prompt");
@@ -3282,8 +3400,10 @@ export const ThreadScreen = memo(function ThreadScreen({
       </>
     );
   }, [
-    detail,
-    run,
+    runIdForLists,
+    detailChildren,
+    detailPrompts,
+    detailLatestStepStartedAt,
     activeTasks,
     showEarlierSubagents,
     expandedChildren,
@@ -3310,7 +3430,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     <KeyboardAvoidingView
       style={styles.wrap}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
-      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + (!connected ? 38 : 0) : 0}
     >
       {/* Slim Chat-First Header: Drawer ≡ · Title (Swipe L/R to Glide Columns) · Overview ◈ · Tools ⊞ */}
       <View
@@ -3605,7 +3725,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                     {label}
                   </Text>
                   {entry && (entry.additions > 0 || entry.deletions > 0) ? (
-                    <Text style={{ fontFamily: "monospace", fontSize: 10, color: theme.ok }}>
+                    <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.ok }}>
                       +{entry.additions} -{entry.deletions}
                     </Text>
                   ) : null}
@@ -3649,9 +3769,15 @@ export const ThreadScreen = memo(function ThreadScreen({
           >
           <ScrollView
             horizontal
+            nestedScrollEnabled
             showsHorizontalScrollIndicator={false}
             style={{ flexGrow: 0 }}
             contentContainerStyle={styles.blankWsRow}
+            onTouchStart={() => lockHorizontalSwipe(true)}
+            onTouchEnd={() => lockHorizontalSwipe(false)}
+            onTouchCancel={() => lockHorizontalSwipe(false)}
+            onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+            onScrollEndDrag={() => lockHorizontalSwipe(false)}
           >
             {workspaces.map((ws) => {
               const sel = draftWorkspace === ws;
@@ -4055,7 +4181,11 @@ export const ThreadScreen = memo(function ThreadScreen({
                   void Haptics.selectionAsync();
                   updateReply(suggestedPrompt);
                   setSuggestedPrompt("");
-                  setTimeout(() => composerInputRef.current?.focus(), 60);
+                  if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+                  focusTimerRef.current = setTimeout(() => {
+                    focusTimerRef.current = null;
+                    composerInputRef.current?.focus();
+                  }, 60);
                 }}
               >
                 <Text style={{ fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
@@ -4094,12 +4224,12 @@ export const ThreadScreen = memo(function ThreadScreen({
                   <Text style={{ flex: 1, fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
                     {qm}
                   </Text>
-                  <Pressable onPress={() => void sendQueuedNow(idx)}>
+                  <Pressable hitSlop={8} onPress={() => void sendQueuedNow(idx)}>
                     <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
-                      Send now
+                      Interrupt &amp; Send
                     </Text>
                   </Pressable>
-                  <Pressable onPress={() => setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx))}>
+                  <Pressable hitSlop={8} onPress={() => setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx))}>
                     <Text style={{ fontSize: 13, color: theme.textMuted, paddingHorizontal: 4 }}>×</Text>
                   </Pressable>
                 </View>
@@ -4277,7 +4407,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                     <Text
                       style={[
                         styles.toolTxt,
-                        { color: draftCodeBlocks.some((b) => !b.closed) ? theme.accent : theme.textSoft, fontFamily: "monospace" },
+                        { color: draftCodeBlocks.some((b) => !b.closed) ? theme.accent : theme.textSoft, fontFamily: MONO_FONT },
                       ]}
                     >
                       {"</>"}
@@ -4609,7 +4739,7 @@ export const ThreadScreen = memo(function ThreadScreen({
 
       {/* In-App HTML Preview Sheet */}
       <Modal visible={!!htmlPreview} transparent animationType="slide" onRequestClose={closeHtmlPreview}>
-        <View style={{ flex: 1, backgroundColor: theme.bg, paddingTop: 48 }}>
+        <View style={{ flex: 1, backgroundColor: theme.bg, paddingTop: Math.max(12, insets.top + 8) }}>
           <View
             style={{
               flexDirection: "row",
@@ -4643,7 +4773,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             >
               <Text style={{ fontSize: 12, fontWeight: "600", color: theme.accentText }}>Browser ↗</Text>
             </Pressable>
-            <Pressable onPress={closeHtmlPreview}>
+            <Pressable hitSlop={8} onPress={closeHtmlPreview}>
               <Text style={{ fontSize: 16, color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
             </Pressable>
           </View>
@@ -4651,7 +4781,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             {htmlPreview?.loading ? (
               <ActivityIndicator color={theme.accent} />
             ) : htmlPreview?.showSource ? (
-              <Text selectable style={{ fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace", fontSize: 11.5, color: theme.textSoft }}>
+              <Text selectable style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
                 {htmlPreview?.html || "(empty)"}
               </Text>
             ) : (
@@ -4837,7 +4967,9 @@ export const ThreadScreen = memo(function ThreadScreen({
                 onPress={() => {
                   setMenuOpen(false);
                   void Promise.resolve(onVaultArchiveRun(run.id))
-                    .then(() => onBack())
+                    .then((ok) => {
+                      if (ok !== false) onBack();
+                    })
                     .catch((err) =>
                       setActionErr(err instanceof Error ? err.message : "Vault archive failed"),
                     );
@@ -4921,11 +5053,11 @@ export const ThreadScreen = memo(function ThreadScreen({
       {/* Fullscreen Image Lightbox */}
       <Modal visible={Boolean(lightbox)} transparent animationType="fade" onRequestClose={() => setLightbox(null)}>
         <View style={styles.lightboxBg}>
-          <View style={styles.lightboxHead}>
+          <View style={[styles.lightboxHead, { top: Math.max(12, insets.top + 8) }]}>
             <Text style={styles.lightboxTitle} numberOfLines={1}>
               {lightbox?.name || "Image"}
             </Text>
-            <Pressable style={styles.lightboxClose} onPress={() => setLightbox(null)}>
+            <Pressable hitSlop={8} style={styles.lightboxClose} onPress={() => setLightbox(null)}>
               <Text style={styles.lightboxCloseTxt}>Done</Text>
             </Pressable>
           </View>
@@ -4960,7 +5092,11 @@ export const ThreadScreen = memo(function ThreadScreen({
           onOpenDiff={onOpenDiff}
           onFixCi={(prompt) => {
             updateReply(prompt);
-            setTimeout(() => composerInputRef.current?.focus(), 180);
+            if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+            focusTimerRef.current = setTimeout(() => {
+              focusTimerRef.current = null;
+              composerInputRef.current?.focus();
+            }, 180);
           }}
         />
       )}
@@ -4985,7 +5121,7 @@ const styles = StyleSheet.create({
   headerMid: { flex: 1, minWidth: 0 },
   headerTitle: { fontSize: 14, fontWeight: "500" },
   headerMetaRow: { flexDirection: "row", alignItems: "center", gap: 5, marginTop: 1 },
-  headerWs: { fontSize: 11, fontFamily: "monospace" },
+  headerWs: { fontSize: 11, fontFamily: MONO_FONT },
   syncPill: {
     flexDirection: "row",
     alignItems: "center",
@@ -5094,7 +5230,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     gap: 4,
   },
-  activityLine: { fontSize: 12, fontFamily: "monospace", lineHeight: 17 },
+  activityLine: { fontSize: 12, fontFamily: MONO_FONT, lineHeight: 17 },
   assistantWrap: { paddingVertical: 2 },
   userBubbleRow: {
     flexDirection: "row",
@@ -5144,7 +5280,7 @@ const styles = StyleSheet.create({
     padding: 10,
     gap: 8,
   },
-  stepErrTxt: { fontSize: 12.5, fontFamily: "monospace" },
+  stepErrTxt: { fontSize: 12.5, fontFamily: MONO_FONT },
   retryBtn: {
     alignSelf: "flex-start",
     paddingHorizontal: 10,
@@ -5251,7 +5387,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  provTxt: { fontSize: 11.5, fontFamily: "monospace" },
+  provTxt: { fontSize: 11.5, fontFamily: MONO_FONT },
   sendBtn: {
     width: 30,
     height: 30,
@@ -5311,7 +5447,6 @@ const styles = StyleSheet.create({
   },
   lightboxHead: {
     position: "absolute",
-    top: 48,
     left: 16,
     right: 16,
     zIndex: 10,
@@ -5320,7 +5455,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 12,
   },
-  lightboxTitle: { color: "#e4e4e7", fontSize: 13.5, fontFamily: "monospace", flex: 1 },
+  lightboxTitle: { color: "#e4e4e7", fontSize: 13.5, fontFamily: MONO_FONT, flex: 1 },
   lightboxClose: {
     paddingHorizontal: 14,
     paddingVertical: 7,
@@ -5371,7 +5506,7 @@ const styles = StyleSheet.create({
   },
   subDot: { width: 7, height: 7, borderRadius: 4 },
   subTitle: { fontSize: 13, fontWeight: "600", flex: 1 },
-  subMeta: { fontSize: 11, fontFamily: "monospace" },
+  subMeta: { fontSize: 11, fontFamily: MONO_FONT },
   subBody: { paddingHorizontal: 11, paddingBottom: 10, gap: 8 },
   subOutput: { fontSize: 12.5, lineHeight: 18 },
   subSteerRow: { flexDirection: "row", alignItems: "center", gap: 6 },
@@ -5473,7 +5608,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  blankIssueKey: { fontSize: 11.5, fontFamily: "monospace", fontWeight: "700" },
+  blankIssueKey: { fontSize: 11.5, fontFamily: MONO_FONT, fontWeight: "700" },
   blankIssueTxt: { flex: 1, fontSize: 13, fontWeight: "500" },
   stripColBar: {
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -5553,7 +5688,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   toolApproveTitle: { fontSize: 13, fontWeight: "700" },
-  toolApproveDesc: { fontSize: 11.5, fontFamily: "monospace" },
+  toolApproveDesc: { fontSize: 11.5, fontFamily: MONO_FONT },
   toolApproveBtns: {
     flexDirection: "row",
     gap: 7,
@@ -5583,7 +5718,7 @@ const styles = StyleSheet.create({
   },
   composerCodeEmbedLang: {
     fontSize: 11,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontWeight: "600",
   },
   composerCodeEmbedScroll: {
@@ -5598,13 +5733,13 @@ const styles = StyleSheet.create({
   },
   composerCodeEmbedSubLang: {
     fontSize: 10,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     marginBottom: 3,
   },
   composerCodeEmbedTxt: {
     fontSize: 12,
     lineHeight: 17,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
   },
   hdrInfoPill: {
     flexDirection: "row",
@@ -5636,7 +5771,7 @@ const styles = StyleSheet.create({
   inlinePrNum: {
     fontSize: 12,
     fontWeight: "700",
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
   },
   inlinePrTitle: {
     flex: 1,

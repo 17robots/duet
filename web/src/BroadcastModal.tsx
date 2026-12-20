@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
+import { attachModalFocusTrap } from "./modalFocus";
 
 export interface BroadcastTarget {
   paneId: string;
@@ -23,6 +24,7 @@ export function BroadcastModal(props: BroadcastModalProps) {
   const [sending, setSending] = createSignal(false);
   const [errMsg, setErrMsg] = createSignal("");
   let taRef: HTMLTextAreaElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
 
   createEffect(
     () => props.open,
@@ -42,7 +44,11 @@ export function BroadcastModal(props: BroadcastModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef, { initialFocus: () => taRef });
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -84,8 +90,10 @@ export function BroadcastModal(props: BroadcastModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="ql-modal broadcast-modal"
           role="dialog"
+          aria-modal="true"
           aria-label="Broadcast Prompt to Multiple Columns"
           onMouseDown={(e) => e.stopPropagation()}
         >

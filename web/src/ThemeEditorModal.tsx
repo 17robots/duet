@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { t } from "./i18n";
+import { attachModalFocusTrap } from "./modalFocus";
 import {
   type AppearanceMode,
   type AppearancePrefs,
@@ -450,6 +451,7 @@ function isMonospaceFont(fontFamily: string): boolean {
 }
 
 export function ThemeEditorModal(props: ThemeEditorModalProps) {
+  let dialogRef: HTMLDivElement | undefined;
   const [tab, setTab] = createSignal<StudioTab>("palette");
   const [quickBg, setQuickBg] = createSignal("#11131a");
   const [quickAccent, setQuickAccent] = createSignal("#7dd3fc");
@@ -637,6 +639,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
       setQuickBg(getVarValue("--canvas", "#11131a"));
       setQuickAccent(getVarValue("--accent", "#7dd3fc"));
       setImportMsg("");
+      return attachModalFocusTrap(dialogRef);
     },
   );
 
@@ -767,6 +770,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
           }}
         >
           <div
+            ref={(el) => (dialogRef = el)}
             class="glass-dialog"
             role="dialog"
             aria-modal="true"

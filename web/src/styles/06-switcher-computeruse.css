@@ -48,7 +48,7 @@
   justify-items: center;
   padding-top: min(9vh, 72px);
   background: rgba(4, 6, 10, 0.74);
-  z-index: 120;
+  z-index: var(--z-modal, 200);
 }
 
 .open-thread-dialog {

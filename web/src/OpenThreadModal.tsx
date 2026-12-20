@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { attachModalFocusTrap } from "./modalFocus";
 import { IconDownload, IconMessage, IconRefresh, ProviderIcon } from "./icons";
 import {
   importSourceLabel,
@@ -77,6 +78,7 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
   const [errorMsg, setErrorMsg] = createSignal("");
 
   let inputRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let listRef: HTMLDivElement | undefined;
 
   const loadExternalScan = async () => {
@@ -106,6 +108,7 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
         inputRef?.focus();
         if (!props.initialQuery) inputRef?.select();
       });
+      return attachModalFocusTrap(dialogRef, { initialFocus: () => inputRef });
     },
   );
 
@@ -388,8 +391,10 @@ export function OpenThreadModal(props: OpenThreadModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="open-thread-dialog"
           role="dialog"
+          aria-modal="true"
           aria-label="Open Thread"
           onKeyDown={handleKeyDown}
         >

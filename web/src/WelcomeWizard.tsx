@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconCheck, IconFolder, IconSparkles, ProviderIcon } from "./icons";
 import { t } from "./i18n";
+import { attachModalFocusTrap } from "./modalFocus";
 import {
   type AppearanceMode,
   type AppearancePrefs,
@@ -139,6 +140,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   // Step 1: Discovery
   const [tools, setTools] = createSignal<DiscoveredTool[]>([]);
   const [discLoading, setDiscLoading] = createSignal(false);
+  const [discError, setDiscError] = createSignal("");
   const [copiedCmd, setCopiedCmd] = createSignal("");
 
   // Step 2: Projects & Git Clone
@@ -146,6 +148,8 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   const [projects, setProjects] = createSignal<DiscoveredProject[]>([]);
   const [defaultParent, setDefaultParent] = createSignal("");
   const [projLoading, setProjLoading] = createSignal(false);
+  const [projError, setProjError] = createSignal("");
+  let dialogRef: HTMLDivElement | undefined;
   const [addedProjPath, setAddedProjPath] = createSignal("");
   const [cloneUrl, setCloneUrl] = createSignal("");
   const [cloneDest, setCloneDest] = createSignal("");
@@ -166,11 +170,12 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
 
   const loadDiscovery = async (refresh = false) => {
     setDiscLoading(true);
+    setDiscError("");
     try {
       const res = await api.discovery(refresh);
       setTools(res.tools ?? []);
-    } catch {
-      // ignore
+    } catch (err) {
+      setDiscError(err instanceof Error ? err.message : "Could not scan local agent CLIs");
     } finally {
       setDiscLoading(false);
     }
@@ -178,12 +183,13 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
 
   const loadProjects = async (q = "") => {
     setProjLoading(true);
+    setProjError("");
     try {
       const res = await api.projectsDiscover(q);
       setProjects(res.projects ?? []);
       setDefaultParent(res.default_parent || "");
-    } catch {
-      // ignore
+    } catch (err) {
+      setProjError(err instanceof Error ? err.message : "Could not discover local repositories");
     } finally {
       setProjLoading(false);
     }
@@ -316,7 +322,11 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
         }
       };
       window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey);
+        cleanupTrap();
+      };
     },
   );
 
@@ -329,6 +339,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="glass-dialog"
           role="dialog"
           aria-modal="true"
@@ -353,6 +364,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
               type="button"
               class="icon-btn"
               title="Close (Esc)"
+              aria-label="Close welcome wizard"
               onClick={handleFinish}
             >
               ×
@@ -406,6 +418,12 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                   {discLoading() ? "Scanning…" : "Re-scan CLIs"}
                 </button>
               </div>
+
+              <Show when={discError()}>
+                <div role="alert" style="padding:8px 11px;border-radius:8px;border:1px solid rgba(251,113,133,0.4);background:rgba(251,113,133,0.1);color:var(--err);font-size:12px;">
+                  {discError()}
+                </div>
+              </Show>
 
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:10px;">
                 <For each={agentCards()}>
@@ -484,6 +502,12 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                     />
                   </div>
 
+                  <Show when={projError()}>
+                    <div role="alert" style="padding:8px 11px;border-radius:8px;border:1px solid rgba(251,113,133,0.4);background:rgba(251,113,133,0.1);color:var(--err);font-size:12px;">
+                      {projError()}
+                    </div>
+                  </Show>
+
                   <div style="max-height:185px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;background:var(--surface-elevated);padding:6px;display:flex;flex-direction:column;gap:4px;">
                     <Show
                       when={!projLoading() && filteredProjects().length > 0}
@@ -537,7 +561,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                 {/* Clone a Git URL */}
                 <div style="padding:13px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-elevated);display:flex;flex-direction:column;gap:9px;">
                   <strong style="font-size:12.5px;color:var(--text);">Or Clone a Git Repository</strong>
-                  <div style="display:grid;grid-template-columns:1.6fr 1fr 0.8fr;gap:8px;">
+                  <div class="welcome-clone-grid" style="display:grid;grid-template-columns:1.6fr 1fr 0.8fr;gap:8px;">
                     <input
                       class="settings-input"
                       placeholder="https://github.com/org/repo.git or git@github.com:…"

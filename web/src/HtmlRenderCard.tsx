@@ -16,6 +16,8 @@ import {
   IconRefresh,
 } from "./icons";
 
+import { attachModalFocusTrap } from "./modalFocus";
+
 export interface HtmlRenderCardProps {
   id?: string;
   title?: string;
@@ -122,8 +124,44 @@ function readThemeVars(): Record<string, string> {
   };
 }
 
+// Shared module-level theme MutationObserver (PERF-4)
+const htmlThemeSubscribers = new Set<() => void>();
+let sharedHtmlThemeObserver: MutationObserver | null = null;
+let sharedHtmlThemeListener: (() => void) | null = null;
+
+function subscribeHtmlThemeChange(cb: () => void): () => void {
+  htmlThemeSubscribers.add(cb);
+  if (typeof document !== "undefined" && !sharedHtmlThemeObserver) {
+    const notify = () => {
+      for (const fn of htmlThemeSubscribers) {
+        try {
+          fn();
+        } catch {}
+      }
+    };
+    sharedHtmlThemeObserver = new MutationObserver(notify);
+    sharedHtmlThemeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-accent", "style"],
+    });
+    sharedHtmlThemeListener = notify;
+    window.addEventListener("duet:theme-change", notify);
+  }
+  return () => {
+    htmlThemeSubscribers.delete(cb);
+    if (htmlThemeSubscribers.size === 0) {
+      sharedHtmlThemeObserver?.disconnect();
+      sharedHtmlThemeObserver = null;
+      if (sharedHtmlThemeListener) {
+        window.removeEventListener("duet:theme-change", sharedHtmlThemeListener);
+        sharedHtmlThemeListener = null;
+      }
+    }
+  };
+}
+
 const SANDBOX_CSP =
-  "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; form-action 'none'; base-uri 'none';";
+  "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none';";
 
 function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<string, string>): string {
   const varLines = Object.entries(vars)
@@ -209,9 +247,9 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
     try {
       const parser = new DOMParser();
       const doc = parser.parseFromString(trimmed, "text/html");
-      // Remove any pre-existing CSP meta tags or <base> tags so our CSP is authoritative
+      // Remove any pre-existing CSP meta tags, meta refresh tags, or <base> tags so our CSP is authoritative
       doc
-        .querySelectorAll('meta[http-equiv="content-security-policy" i], base')
+        .querySelectorAll('meta[http-equiv="content-security-policy" i], meta[http-equiv="refresh" i], base')
         .forEach((el) => el.remove());
 
       let head = doc.head;
@@ -276,6 +314,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
 
   let iframeRef: HTMLIFrameElement | undefined;
   let modalIframeRef: HTMLIFrameElement | undefined;
+  let modalDialogRef: HTMLDivElement | undefined;
   let stageRef: HTMLDivElement | undefined;
   let loadedUrl = initialCachedHtml && initialDocKey ? initialDocKey : "";
 
@@ -357,17 +396,11 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
           // ignore cross-origin postMessage errors
         }
       };
-      const obs = new MutationObserver(syncTheme);
-      obs.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["data-theme", "data-accent", "style"],
-      });
-      window.addEventListener("duet:theme-change", syncTheme);
+      const unsubTheme = subscribeHtmlThemeChange(syncTheme);
 
       return () => {
         window.removeEventListener("message", onMsg);
-        window.removeEventListener("duet:theme-change", syncTheme);
-        obs.disconnect();
+        unsubTheme();
       };
     },
   );
@@ -385,7 +418,11 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(modalDialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -473,6 +510,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class={`html-float-btn ${view() === "source" ? "active" : ""}`}
             title={view() === "preview" ? "View HTML source" : "Back to live preview"}
+            aria-label={view() === "preview" ? "View HTML source" : "Back to live preview"}
             onClick={() => setView((v) => (v === "preview" ? "source" : "preview"))}
           >
             <Show when={view() === "preview"} fallback={<IconEye size={12} />}>
@@ -483,6 +521,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class={`html-float-btn ${pngState() === "done" ? "ok" : ""}`}
             title="Copy high-res PNG snapshot"
+            aria-label="Copy high-res PNG snapshot"
             disabled={pngState() === "busy"}
             onClick={() => void copyPngSnapshot()}
           >
@@ -497,6 +536,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class={`html-float-btn ${copiedHtml() ? "ok" : ""}`}
             title="Copy HTML source"
+            aria-label="Copy HTML source"
             onClick={copySource}
           >
             <Show when={copiedHtml()} fallback={<IconCopy size={12} />}>
@@ -507,6 +547,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class="html-float-btn"
             title="Reload visual"
+            aria-label="Reload visual"
             onClick={() => {
               setFrameReady(false);
               setReloadNonce((n) => n + 1);
@@ -518,6 +559,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class="html-float-btn"
             title="Download .html"
+            aria-label="Download HTML file"
             onClick={downloadHtml}
           >
             <IconDownload size={12} />
@@ -526,6 +568,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
             type="button"
             class="html-float-btn"
             title="Expand fullscreen"
+            aria-label="Expand fullscreen"
             onClick={() => setExpandedModal(true)}
           >
             <IconFocus size={12} />
@@ -573,7 +616,11 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
           onClick={() => setExpandedModal(false)}
         >
           <div
+            ref={(el) => (modalDialogRef = el)}
             class="html-modal-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={props.title || "Interactive Visual"}
             onClick={(e) => e.stopPropagation()}
           >
             <div class="html-modal-head">

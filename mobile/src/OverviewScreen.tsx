@@ -10,7 +10,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import { pressStyle, PulseDot } from "./ui";
 import { importSourceLabel, isRunActiveOnStage, type RunRecord } from "./types";
 
@@ -825,7 +825,7 @@ const styles = StyleSheet.create({
   },
   wsHeadLeft: { flexDirection: "row", alignItems: "center", gap: 7 },
   wsLabel: { fontSize: 13.5, fontWeight: "700" },
-  wsCount: { fontSize: 11, fontFamily: "monospace" },
+  wsCount: { fontSize: 11, fontFamily: MONO_FONT },
   livePill: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999 },
   livePillTxt: { fontSize: 10, fontWeight: "700" },
   dropPill: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 },
@@ -864,7 +864,7 @@ const styles = StyleSheet.create({
   miniSnippet: { fontSize: 11.5, lineHeight: 16, marginTop: 4, flex: 1 },
   miniCardFoot: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },
   miniTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, maxWidth: 120 },
-  miniTagTxt: { fontSize: 10, fontWeight: "600", fontFamily: "monospace" },
+  miniTagTxt: { fontSize: 10, fontWeight: "600", fontFamily: MONO_FONT },
   addSlot: {
     width: 84,
     height: 126,
@@ -899,8 +899,8 @@ const styles = StyleSheet.create({
   ghostTop: { flexDirection: "row", alignItems: "center", gap: 6 },
   ghostTitle: { fontSize: 13, fontWeight: "700", flex: 1 },
   ghostMeta: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
-  ghostWs: { fontSize: 11, fontFamily: "monospace" },
+  ghostWs: { fontSize: 11, fontFamily: MONO_FONT },
   ghostHint: { fontSize: 11, fontWeight: "500" },
   ghostTargetPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, maxWidth: 126 },
-  ghostTargetTxt: { fontSize: 11, fontWeight: "700", fontFamily: "monospace" },
+  ghostTargetTxt: { fontSize: 11, fontWeight: "700", fontFamily: MONO_FONT },
 });

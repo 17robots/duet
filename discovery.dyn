@@ -530,8 +530,7 @@ fn detect_rate_limit(text: str, now_ms: i64) RateLimitHit in region {
     // Sensible default: 15 minutes
     delta = 15 * 60 * 1000
   }
-  clean := first_line_trimmed(text)
-  if clean.len > 220 { clean = clean[..220] }
+  clean := truncate_utf8_bytes(first_line_trimmed(text), 220)
   return RateLimitHit{
     limited: true,
     resume_at: now_ms + delta,
@@ -574,7 +573,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
       if !c.enabled || c.kind != "webhook" || c.endpoint.len == 0 { continue }
       if !is_safe_probe_endpoint_url(c.endpoint) { continue }
       if c.scope.len > 0 && c.scope != "global" && !strings.contains(c.scope, event_name) { continue }
-      _ = http.client_fetch(&pool, c.endpoint, "POST", hdrs[..], body, 1) catch { continue }
+      _ = http.client_fetch(&pool, c.endpoint, "POST", hdrs[..], body, 0) catch { continue }
     }
   }
 }
@@ -620,7 +619,10 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
   }
   canon_wt := canonical_path(run.worktree_path)
   repo_duet_dir := strings.format("{}/.duet", trim_trailing_slash(repo_dir))
-  if canon_wt.len > 0 && is_path_within(repo_duet_dir, canon_wt) && strings.contains(canon_wt, "/.duet/worktrees/") && fs.exists(canon_wt) {
+  if canon_wt.len > 0 && is_path_within(repo_duet_dir, canon_wt) &&
+    (strings.contains(canon_wt, "/.duet/worktrees/") || strings.contains(canon_wt, "/.duet/workspaces/")) &&
+    fs.exists(canon_wt)
+  {
     rm_bin := process.find_executable("rm") catch ""
     if rm_bin.len > 0 {
       rm_argv: [4]str = [rm_bin, "-rf", "--", canon_wt]

@@ -1,6 +1,26 @@
 // Whisper-quiet synthesized glass chimes using Web Audio API (zero external audio files).
 
 let audioCtx: AudioContext | null = null;
+let activeTones = 0;
+let idleSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearIdleSuspend() {
+  if (idleSuspendTimer !== null) {
+    clearTimeout(idleSuspendTimer);
+    idleSuspendTimer = null;
+  }
+}
+
+function scheduleIdleSuspend() {
+  clearIdleSuspend();
+  if (activeTones > 0 || !audioCtx || audioCtx.state !== "running") return;
+  idleSuspendTimer = setTimeout(() => {
+    idleSuspendTimer = null;
+    if (activeTones === 0 && audioCtx && audioCtx.state === "running") {
+      void audioCtx.suspend().catch(() => {});
+    }
+  }, 5000);
+}
 
 function getCtx(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -15,6 +35,7 @@ function getCtx(): AudioContext | null {
       return null;
     }
   }
+  clearIdleSuspend();
   if (audioCtx.state === "suspended") {
     void audioCtx.resume().catch(() => {});
   }
@@ -34,6 +55,19 @@ function playTone(freq: number, delaySec: number, durSec: number, gainPeak: numb
   gain.gain.exponentialRampToValueAtTime(0.0001, now + durSec);
   osc.connect(gain);
   gain.connect(ctx.destination);
+  activeTones++;
+  osc.onended = () => {
+    try {
+      osc.disconnect();
+    } catch {}
+    try {
+      gain.disconnect();
+    } catch {}
+    activeTones = Math.max(0, activeTones - 1);
+    if (activeTones === 0) {
+      scheduleIdleSuspend();
+    }
+  };
   osc.start(now);
   osc.stop(now + durSec + 0.02);
 }

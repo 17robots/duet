@@ -164,11 +164,16 @@ fn copy_local_image_to_uploads(src_path: str, dest_fname: str) str in region {
   rel_path := strings.format(".duet/uploads/{}", dest_fname)
   if fs.exists(rel_path) { return dest_fname }
   if !fs.exists(src_path) { return "" }
-  fs.make_directory_all(".duet/uploads") catch {}
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    _ = fs.make_directory_all(".duet") catch {}
+  }
+  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch {
+    _ = fs.make_directory_all(".duet/uploads") catch {}
+  }
   region {
     raw := fs.read_all(src_path, 16 * MiB) catch { return "" }
     if raw.len == 0 { return "" }
-    fs.write_all(rel_path, raw) catch { return "" }
+    if !write_private_bytes(rel_path, raw) { return "" }
   }
   return dest_fname
 }
@@ -2775,12 +2780,15 @@ fn load_opencode_thread_turns(
 
   q_prep := try sq_prepare(
     db,
-    `SELECT m.data, p.data, m.time_created
-     FROM message m
-     JOIN part p ON p.message_id = m.id
-     WHERE m.session_id = ?1
-     ORDER BY m.time_created ASC, p.time_created ASC
-     LIMIT 800`,
+    `SELECT m_data, p_data, m_ts FROM (
+       SELECT m.data AS m_data, p.data AS p_data, m.time_created AS m_ts, p.time_created AS p_ts
+       FROM message m
+       JOIN part p ON p.message_id = m.id
+       WHERE m.session_id = ?1
+         AND (json_extract(p.data, '$.type') = 'text' OR p.data LIKE '%"type":"text"%')
+       ORDER BY m.time_created DESC, p.time_created DESC
+       LIMIT 800
+     ) ORDER BY m_ts ASC, p_ts ASC`,
   )
   q_stmt := q_prep.statement
   defer sqlite.finalize(&q_stmt)
@@ -4298,7 +4306,7 @@ fn parse_antigravity_subagent_transcript(
   if home.len == 0 || conv_id.len == 0 { return empty_evs }
   tpath := strings.format("{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl", trim_trailing_slash(home), conv_id)
   if !fs.exists(tpath) { return empty_evs }
-  raw := fs.read_text(tpath) catch { return empty_evs }
+  raw := read_text_capped(tpath, 8 * MiB) catch { return empty_evs }
   if raw.len == 0 { return empty_evs }
 
   ev_cap: usize = 64
@@ -4896,6 +4904,9 @@ fn sync_imported_run_internal(
   // Compare against currently stored imported steps & activities so identical polls do zero writes.
   changed := imported_run_content_changed(eng, run_id, run_status, steps, activities)
   if !changed {
+    if source == "t3code" && t3_src_sig != 0 {
+      t3_sig_store(run_id, t3_src_sig)
+    }
     if archive_changed {
       return SyncRunResponse{
         ok: true,

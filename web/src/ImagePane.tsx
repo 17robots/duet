@@ -1,6 +1,7 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   api,
+  downloadAuthorizedAsset,
   fetchAuthorizedBlobUrl,
   getApiTarget,
   isRemoteApiTarget,
@@ -8,7 +9,12 @@ import {
   resolveAssetUrl,
 } from "./api";
 import type { ColumnWidthPreset } from "./types";
-import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
+import {
+  isSafeRasterContentType,
+  isSvgOrHtmlPath,
+  safeExternalOpenUrl,
+  safeImageUrl,
+} from "./urlSafety";
 
 export interface ImagePaneProps {
   url: string;
@@ -41,6 +47,7 @@ export function ImagePane(props: ImagePaneProps) {
   const [dragging, setDragging] = createSignal(false);
   const validatedImgUrl = createMemo(() => safeImageUrl(props.url));
   const [resolvedImgSrc, setResolvedImgSrc] = createSignal("");
+  const [resolvedContentType, setResolvedContentType] = createSignal("");
 
   let activeRevoke: (() => void) | null = null;
   let activeBlobShared = false;
@@ -50,6 +57,7 @@ export function ImagePane(props: ImagePaneProps) {
       activeRevoke = null;
       activeBlobShared = false;
     }
+    setResolvedContentType("");
   };
   onCleanup(revokeActive);
 
@@ -84,6 +92,7 @@ export function ImagePane(props: ImagePaneProps) {
           }
           activeRevoke = res.revoke;
           activeBlobShared = false;
+          setResolvedContentType(res.contentType || "");
           setResolvedImgSrc(res.url);
         })
         .catch(() => {
@@ -116,23 +125,40 @@ export function ImagePane(props: ImagePaneProps) {
 
   const handleOpenExternal = async () => {
     const url = props.url;
+    const downloadName = props.name || "image";
+    const unsafeExt = isSvgOrHtmlPath(url) || isSvgOrHtmlPath(props.name);
+
     if (needsAuthorizedFetch(url)) {
       const cur = resolvedImgSrc();
-      if (cur && cur.startsWith("blob:")) {
-        const prevRevoke = activeRevoke;
-        if (prevRevoke && !activeBlobShared) {
-          activeBlobShared = true;
-          activeRevoke = () => {
-            window.setTimeout(prevRevoke, 60_000);
-          };
+      const ct = resolvedContentType();
+      if (cur && cur.startsWith("blob:") && ct) {
+        if (!unsafeExt && isSafeRasterContentType(ct)) {
+          const prevRevoke = activeRevoke;
+          if (prevRevoke && !activeBlobShared) {
+            activeBlobShared = true;
+            activeRevoke = () => {
+              window.setTimeout(prevRevoke, 60_000);
+            };
+          }
+          window.open(cur, "_blank", "noopener,noreferrer");
+        } else {
+          try {
+            await downloadAuthorizedAsset(url, downloadName);
+          } catch (err) {
+            props.onNotify?.(err instanceof Error ? err.message : "Could not download image");
+          }
         }
-        window.open(cur, "_blank", "noopener,noreferrer");
         return;
       }
       try {
         const res = await fetchAuthorizedBlobUrl(url);
-        window.open(res.url, "_blank", "noopener,noreferrer");
-        window.setTimeout(res.revoke, 60_000);
+        if (!unsafeExt && isSafeRasterContentType(res.contentType)) {
+          window.open(res.url, "_blank", "noopener,noreferrer");
+          window.setTimeout(res.revoke, 60_000);
+        } else {
+          res.revoke();
+          await downloadAuthorizedAsset(url, downloadName);
+        }
       } catch (err) {
         props.onNotify?.(err instanceof Error ? err.message : "Could not open image externally");
       }
@@ -148,6 +174,18 @@ export function ImagePane(props: ImagePaneProps) {
         props.onNotify?.(err instanceof Error ? err.message : "Could not open image externally");
       }
     } else {
+      if (unsafeExt) {
+        if (url.startsWith("/api/")) {
+          try {
+            await downloadAuthorizedAsset(url, downloadName);
+          } catch (err) {
+            props.onNotify?.(err instanceof Error ? err.message : "Could not download file");
+          }
+          return;
+        }
+        props.onNotify?.("Blocked opening SVG/HTML directly in browser tab");
+        return;
+      }
       const safeUrl = safeExternalOpenUrl(url);
       if (!safeUrl || !/^https?:\/\//i.test(safeUrl)) {
         props.onNotify?.("Blocked opening unsupported image URL");

@@ -187,7 +187,7 @@ function buildSandboxedHtmlPreview(rawHtml: string): string {
       const parser = new DOMParser();
       const doc = parser.parseFromString(src, "text/html");
       doc
-        .querySelectorAll('meta[http-equiv="content-security-policy" i], base')
+        .querySelectorAll('meta[http-equiv="content-security-policy" i], meta[http-equiv="refresh" i], base')
         .forEach((el) => el.remove());
       let head = doc.head;
       if (!head) {

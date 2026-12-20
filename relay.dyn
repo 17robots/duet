@@ -186,7 +186,8 @@ fn ensure_relay_machine_id(eng: *Engine) str in region {
   }
   prefix: str = strings.from_bytes(slug_buf[..sl])
   if prefix.len == 0 { prefix = "duet" }
-  id := strings.format("{}-{}", prefix, generate_random_hex(2))
+  // Use 64 bits of crypto randomness (16 hex chars) to prevent unauthenticated machine_id enumeration.
+  id := strings.format("{}-{}", prefix, generate_random_hex(8))
   set_kv_setting_db(eng, "relay_machine_id", id)
   return id
 }
@@ -919,6 +920,8 @@ struct RelayConnSlot {
   active: bool,
   starting: bool,
   needs_join: bool,
+  peer_ip: [64]u8,
+  peer_ip_len: usize,
   app: *RelayServerApp,
   conn: net.Connection,
   tmem: ThreadMem,
@@ -949,9 +952,16 @@ fn relay_is_allowed_origin(request: *const http.Request, origin: str) bool {
   if !is_valid_origin_header(origin) { return false }
   region {
     o := strings.ascii_lower(trim_trailing_slash(strings.trim(origin)))
-    if is_loopback_origin(o) { return true }
     host := strings.trim(http.request_header(request, "Host") catch "")
     if host.len > 0 && origin_matches_host(o, host) { return true }
+    if o == "http://127.0.0.1:4321" || o == "http://localhost:4321" || o == "http://[::1]:4321" {
+      return true
+    }
+    if (process.environment_or("DUET_DEV_CORS", "") == "1" || process.environment_or("DUET_DEV", "") == "1") &&
+      (o == "http://localhost:5173" || o == "http://127.0.0.1:5173")
+    {
+      return true
+    }
   }
   return false
 }
@@ -1394,6 +1404,12 @@ fn relay_proxy_machine_request(
       try send_api_error(response, 400, "invalid header characters")
       return
     }
+    // Reject unauthenticated long-polling SSE requests BEFORE allocating a pending proxy slot
+    // so unauthenticated attackers cannot saturate the relay's 16/48 slot pool.
+    if is_sse_sub && auth.len == 0 && !strings.contains(full_sub, "token=") {
+      try send_api_error(response, 401, "Device authentication required for stream")
+      return
+    }
     b64 := encode_base64(http.request_body_str(request))
 
     now_chk := unix_ms()
@@ -1583,7 +1599,29 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
   if strings.starts_with(asset.path, "assets/") {
     cache = "public, max-age=31536000, immutable"
   }
-  try http.serve_asset(response, request, asset, cache)
+  hdrs: [6]http.Header
+  hn: usize = 0
+  hdrs[hn] = http.Header{ name: "Cache-Control", value: cache }
+  hn += 1
+  hdrs[hn] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+  hn += 1
+  hdrs[hn] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+  hn += 1
+  hdrs[hn] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+  hn += 1
+  if asset.path == "index.html" {
+    hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+    hn += 1
+  }
+  try http.respond(
+    response,
+    asset.body,
+    http.ResponseOptions{
+      status: 200,
+      content_type: static_content_type(asset.path),
+      headers: hdrs[..hn],
+    },
+  )
 }
 
 fn relay_handle_request(response: *http.Response, request: *const http.Request) !io.IoErr {
@@ -1829,7 +1867,30 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
 
   for {
     conn := net.listener_accept(&listener) catch { continue }
+    peer_ip_buf: [64]u8
+    peer_ip_len: usize = 0
+    is_loop_peer := false
+    region peer_scratch {
+      pi := inspect_peer_socket(conn.descriptor)
+      is_loop_peer = pi.is_loopback
+      peer_ip_len = copy_fixed(peer_ip_buf[..], pi.ip)
+    }
+    peer_ip_str := strings.from_bytes(peer_ip_buf[..peer_ip_len])
     sync.lock(&app.conn_lock)
+    // Per-IP active connection cap (max 32 for non-loopback peers) prevents a single IP from starving all 256 workers.
+    if !is_loop_peer && peer_ip_len > 0 {
+      same_ip: usize = 0
+      for *cs in app.conn_slots[..] {
+        if cs.active && cs.peer_ip_len == peer_ip_len && strings.from_bytes(cs.peer_ip[..cs.peer_ip_len]) == peer_ip_str {
+          same_ip += 1
+        }
+      }
+      if same_ip >= 32 {
+        sync.unlock(&app.conn_lock)
+        net.connection_close(&conn)
+        continue
+      }
+    }
     slot_idx: isize = -1
     for *slot, i in app.conn_slots[..] {
       if !slot.active && !slot.starting {
@@ -1855,6 +1916,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     slot := &app.conn_slots[#cast(usize, slot_idx)]
     slot.active = true
     slot.starting = true
+    slot.peer_ip_len = copy_fixed(slot.peer_ip[..], peer_ip_str)
     slot.app = app
     slot.conn = conn
     slot.tmem.thread = nil

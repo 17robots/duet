@@ -1,6 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api } from "./api";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
+import { attachModalFocusTrap } from "./modalFocus";
 import { PermissionsPanel } from "./PermissionsPanel";
 import { RedactedText } from "./RedactedText";
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
@@ -1359,14 +1360,70 @@ export function SettingsModal(props: SettingsModalProps) {
   const loadAppSettings = async () => {
     try {
       const s = await api.settingsGet();
+      lastPersistedSettings = s;
       setAppSettings(s);
       setGlobalPromptDraft(s.system_prompt || "");
     } catch {}
   };
 
+  let lastPersistedSettings: AppSettings = appSettings();
   let pendingSettingsPatch: Partial<AppSettings> | null = null;
   let activeSettingsSavePromise: Promise<boolean> | null = null;
   let settingsSaveVersion = 0;
+
+  let settingsDialogRef: HTMLDivElement | undefined;
+  const [confirmRemoveWs, setConfirmRemoveWs] = createSignal("");
+  const [confirmResetKb, setConfirmResetKb] = createSignal(false);
+  let confirmRemoveWsTimer: number | undefined;
+  let confirmResetKbTimer: number | undefined;
+  let searchHighlightTimer: number | undefined;
+
+  onCleanup(() => {
+    if (confirmRemoveWsTimer !== undefined) window.clearTimeout(confirmRemoveWsTimer);
+    if (confirmResetKbTimer !== undefined) window.clearTimeout(confirmResetKbTimer);
+    if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
+  });
+
+  const scrollToMatchedSettingSection = (label: string, sub: string) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const root = settingsDialogRef;
+        if (!root) return;
+        const container = root.querySelector<HTMLElement>(".settings-scroll");
+        if (!container) return;
+        const cards = Array.from(container.querySelectorAll<HTMLElement>(".settings-section-card"));
+        if (cards.length === 0) return;
+        const tokens = `${label} ${sub}`
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((t) => t.length >= 3);
+        let bestCard: HTMLElement | null = null;
+        let bestScore = 0;
+        const lowLabel = label.toLowerCase();
+        for (const card of cards) {
+          const text = (card.textContent || "").toLowerCase();
+          let score = text.includes(lowLabel) ? 20 : 0;
+          for (const tok of tokens) {
+            if (text.includes(tok)) score += 1;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestCard = card;
+          }
+        }
+        const target = bestCard ?? cards[0];
+        if (!target) return;
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        container.querySelectorAll(".settings-search-flash").forEach((el) => el.classList.remove("settings-search-flash"));
+        target.classList.add("settings-search-flash");
+        if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
+        searchHighlightTimer = window.setTimeout(() => {
+          searchHighlightTimer = undefined;
+          target.classList.remove("settings-search-flash");
+        }, 1800);
+      });
+    });
+  };
 
   const persistAppSettings = async (patch: Partial<AppSettings>): Promise<boolean> => {
     const next = { ...appSettings(), ...patch };
@@ -1377,26 +1434,39 @@ export function SettingsModal(props: SettingsModalProps) {
       return activeSettingsSavePromise;
     }
     const run = (async (): Promise<boolean> => {
+      let allOk = true;
       try {
         while (pendingSettingsPatch) {
           const versionAtStart = settingsSaveVersion;
+          const batchPatch = pendingSettingsPatch;
           pendingSettingsPatch = null;
-          const snapshot = appSettings();
-          const saved = await api.settingsSave(snapshot);
-          if (settingsSaveVersion === versionAtStart) {
-            setAppSettings(saved);
-            props.onSettingsChanged?.(saved);
+          const snapshot = { ...lastPersistedSettings, ...batchPatch };
+          try {
+            const saved = await api.settingsSave(snapshot);
+            lastPersistedSettings = saved;
+            if (settingsSaveVersion === versionAtStart) {
+              setAppSettings(saved);
+              props.onSettingsChanged?.(saved);
+            }
+          } catch (err) {
+            allOk = false;
+            // Restore lastPersistedSettings without discarding newer queued patches (BUG-4)
+            const queued = pendingSettingsPatch as Partial<AppSettings> | null;
+            setAppSettings(
+              queued
+                ? { ...lastPersistedSettings, ...queued }
+                : lastPersistedSettings,
+            );
+            setSaveMsg({
+              ok: false,
+              text: err instanceof Error ? err.message : "Failed saving settings",
+            });
           }
         }
-        setSaveMsg({ ok: true, text: "Settings saved." });
-        return true;
-      } catch (err) {
-        pendingSettingsPatch = null;
-        setSaveMsg({
-          ok: false,
-          text: err instanceof Error ? err.message : "Failed saving settings",
-        });
-        return false;
+        if (allOk) {
+          setSaveMsg({ ok: true, text: "Settings saved." });
+        }
+        return allOk;
       } finally {
         activeSettingsSavePromise = null;
       }
@@ -1430,9 +1500,12 @@ export function SettingsModal(props: SettingsModalProps) {
         setConfirmDeleteConnId("");
         setConfirmDeleteProvId("");
         setConfirmDeleteSchId("");
+        setConfirmRemoveWs("");
+        setConfirmResetKb(false);
         // Lightweight settings fetch only; heavy tabs lazy-load on visit
         void loadAppSettings();
         if (detectedEditors().length === 0) void loadDetectedEditors();
+        return attachModalFocusTrap(settingsDialogRef);
       } else {
         clearArchiveSearchTimer();
         setRecordingId(null);
@@ -1444,6 +1517,8 @@ export function SettingsModal(props: SettingsModalProps) {
         setConfirmDeleteConnId("");
         setConfirmDeleteProvId("");
         setConfirmDeleteSchId("");
+        setConfirmRemoveWs("");
+        setConfirmResetKb(false);
       }
     },
   );
@@ -1492,6 +1567,7 @@ export function SettingsModal(props: SettingsModalProps) {
       const onCapture = (e: KeyboardEvent) => {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         if (e.key === "Escape") {
           setRecordingId(null);
           setRecordingExtraId(null);
@@ -2067,7 +2143,14 @@ export function SettingsModal(props: SettingsModalProps) {
           if (e.target === e.currentTarget) props.onClose();
         }}
       >
-        <div class="modal-card settings-card glass-dialog">
+        <div
+          ref={(el) => (settingsDialogRef = el)}
+          class="modal-card settings-card glass-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Settings"
+          data-recording-keybind={recordingId() || recordingExtraId() ? "true" : undefined}
+        >
           <div class="settings-layout">
             {/* Sleek grouped left nav rail with instant full-text search */}
             <aside class="settings-nav">
@@ -2113,6 +2196,7 @@ export function SettingsModal(props: SettingsModalProps) {
                           style="flex-direction:column;align-items:flex-start;gap:1px;padding:5px 8px;height:auto;"
                           onClick={() => {
                             setTab(entry.tab);
+                            scrollToMatchedSettingSection(entry.label, entry.sub);
                           }}
                         >
                           <span style="font-size:11.5px;font-weight:500;line-height:1.25;">
@@ -2421,19 +2505,34 @@ export function SettingsModal(props: SettingsModalProps) {
                     </button>
                     <button
                       type="button"
-                      class="mini-btn"
+                      class={`mini-btn ${confirmResetKb() ? "danger-text" : ""}`}
                       onClick={() => {
+                        if (!confirmResetKb()) {
+                          setConfirmResetKb(true);
+                          if (confirmResetKbTimer !== undefined) window.clearTimeout(confirmResetKbTimer);
+                          confirmResetKbTimer = window.setTimeout(() => {
+                            confirmResetKbTimer = undefined;
+                            setConfirmResetKb(false);
+                          }, 4000);
+                          return;
+                        }
+                        if (confirmResetKbTimer !== undefined) {
+                          window.clearTimeout(confirmResetKbTimer);
+                          confirmResetKbTimer = undefined;
+                        }
+                        setConfirmResetKb(false);
                         props.onResetKeybinds();
                         setKbVersion((v) => v + 1);
                       }}
                     >
-                      Reset defaults
+                      {confirmResetKb() ? "Confirm reset?" : "Reset defaults"}
                     </button>
                   </Show>
                   <button
                     type="button"
                     class="settings-close-btn"
                     title="Close (Esc)"
+                    aria-label="Close settings"
                     onClick={() => props.onClose()}
                   >
                     ×
@@ -3934,11 +4033,38 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <Show when={!isHome() && props.onRemoveWorkspace && props.workspaces.length > 1}>
                                     <button
                                       type="button"
-                                      class="ws-icon-btn danger ws-del-btn"
-                                      title={`Remove /${ws()} (active threads move to Settled)`}
-                                      onClick={() => props.onRemoveWorkspace?.(ws())}
+                                      class={`ws-icon-btn danger ws-del-btn ${confirmRemoveWs() === ws() ? "confirming" : ""}`}
+                                      style={confirmRemoveWs() === ws() ? "width:auto;padding:0 7px;font-size:10.5px;" : undefined}
+                                      title={
+                                        confirmRemoveWs() === ws()
+                                          ? `Click again to remove /${ws()}`
+                                          : `Remove /${ws()} (active threads move to Settled)`
+                                      }
+                                      aria-label={
+                                        confirmRemoveWs() === ws()
+                                          ? `Confirm remove workspace ${ws()}`
+                                          : `Remove workspace ${ws()}`
+                                      }
+                                      onClick={() => {
+                                        const cur = ws();
+                                        if (confirmRemoveWs() !== cur) {
+                                          setConfirmRemoveWs(cur);
+                                          if (confirmRemoveWsTimer !== undefined) window.clearTimeout(confirmRemoveWsTimer);
+                                          confirmRemoveWsTimer = window.setTimeout(() => {
+                                            confirmRemoveWsTimer = undefined;
+                                            setConfirmRemoveWs("");
+                                          }, 4000);
+                                          return;
+                                        }
+                                        if (confirmRemoveWsTimer !== undefined) {
+                                          window.clearTimeout(confirmRemoveWsTimer);
+                                          confirmRemoveWsTimer = undefined;
+                                        }
+                                        setConfirmRemoveWs("");
+                                        props.onRemoveWorkspace?.(cur);
+                                      }}
                                     >
-                                      ×
+                                      {confirmRemoveWs() === ws() ? "Confirm?" : "×"}
                                     </button>
                                   </Show>
                                 </div>

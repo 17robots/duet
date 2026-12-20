@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,7 +13,7 @@ import {
   View,
 } from "react-native";
 import { duetApi, openSafeExternalUrl } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { IssueDetailResponse, IssueSummary, PairedHost } from "./types";
 
 interface IssuesBrowserViewProps {
@@ -126,10 +128,12 @@ export function IssuesBrowserView({
     return items.filter((it) => {
       if (!q) return true;
       return (
-        it.title.toLowerCase().includes(q) ||
-        String(it.number).includes(q) ||
+        (it.title || "").toLowerCase().includes(q) ||
+        String(it.number ?? "").includes(q) ||
         (it.key || "").toLowerCase().includes(q) ||
-        (it.labels ?? []).some((l) => l.toLowerCase().includes(q))
+        (Array.isArray(it.labels) ? it.labels : []).some((l) =>
+          (typeof l === "string" ? l : "").toLowerCase().includes(q),
+        )
       );
     });
   }, [items, query]);
@@ -138,12 +142,21 @@ export function IssuesBrowserView({
     const iss = detail?.issue;
     const refKey = selected.key || `#${selected.number}`;
     const state = (iss?.state || selected.state || "OPEN").toUpperCase();
-    const labels = (iss?.labels ?? selected.labels ?? []).map((l) =>
-      typeof l === "string" ? l : l.name || "",
-    );
-    const comments = iss?.comments ?? [];
+    const rawLabels = Array.isArray(iss?.labels)
+      ? iss.labels
+      : Array.isArray(selected.labels)
+        ? selected.labels
+        : [];
+    const labels = rawLabels
+      .map((l) => (typeof l === "string" ? l : l?.name || ""))
+      .filter(Boolean);
+    const comments = Array.isArray(iss?.comments) ? iss.comments : [];
 
     return (
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
       <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
         <View style={styles.topRow}>
           <Pressable
@@ -301,10 +314,15 @@ export function IssuesBrowserView({
           </>
         )}
       </ScrollView>
+      </KeyboardAvoidingView>
     );
   }
 
   return (
+    <KeyboardAvoidingView
+      style={{ flex: 1 }}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+    >
     <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.inlineRow}>
         <TextInput
@@ -357,7 +375,9 @@ export function IssuesBrowserView({
                   </Text>
                   <Text style={[styles.tinyTxt, { color: theme.textMuted }]} numberOfLines={1}>
                     {iss.author ? `@${iss.author}` : ""}
-                    {(iss.labels ?? []).length > 0 ? ` · ${iss.labels.slice(0, 3).join(", ")}` : ""}
+                    {Array.isArray(iss.labels) && iss.labels.length > 0
+                      ? ` · ${iss.labels.slice(0, 3).join(", ")}`
+                      : ""}
                   </Text>
                 </View>
                 <Text style={{ color: theme.textDim, fontSize: 15 }}>›</Text>
@@ -367,6 +387,7 @@ export function IssuesBrowserView({
         </View>
       )}
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -374,13 +395,13 @@ const styles = StyleSheet.create({
   body: { padding: 14, paddingBottom: 28, gap: 9 },
   topRow: { flexDirection: "row", alignItems: "center", gap: 7 },
   title: { fontSize: 15, fontWeight: "700" },
-  mono: { fontSize: 12, fontWeight: "700", fontFamily: "monospace" },
+  mono: { fontSize: 12, fontWeight: "700", fontFamily: MONO_FONT },
   secLabel: { fontSize: 10.5, fontWeight: "700", letterSpacing: 0.7, marginTop: 4 },
   card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
   issueRow: { flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 11, paddingVertical: 10 },
   issueTitle: { fontSize: 13, fontWeight: "600" },
   badge: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 },
-  badgeTxt: { fontSize: 10.5, fontWeight: "800", fontFamily: "monospace" },
+  badgeTxt: { fontSize: 10.5, fontWeight: "800", fontFamily: MONO_FONT },
   labelChip: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 999, borderWidth: 1 },
   btnWrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 },
   actBtn: { paddingHorizontal: 11, paddingVertical: 7, borderRadius: 8 },

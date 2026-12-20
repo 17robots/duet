@@ -211,6 +211,7 @@ export function FilesPane(props: FilesPaneProps) {
   const [fileData, setFileData] = createSignal<FileReadResponse | null>(null);
   const [highlightLine, setHighlightLine] = createSignal<number>(0);
   const [loading, setLoading] = createSignal(false);
+  const [fileError, setFileError] = createSignal("");
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
@@ -241,10 +242,26 @@ export function FilesPane(props: FilesPaneProps) {
 
   let codeScrollRef: HTMLDivElement | undefined;
   let searchTimer: number | undefined;
+  let saveNoteTimer: number | undefined;
+  let dirSeq = 0;
   let openSeq = 0;
   let searchSeq = 0;
   let codeScrollRaf: number | null = null;
   const draftWriteTimers = new Map<string, number>();
+
+  const flashSaveNote = (msg: string, ms = 1800) => {
+    if (saveNoteTimer !== undefined) {
+      window.clearTimeout(saveNoteTimer);
+      saveNoteTimer = undefined;
+    }
+    setSaveNote(msg);
+    if (ms > 0) {
+      saveNoteTimer = window.setTimeout(() => {
+        saveNoteTimer = undefined;
+        setSaveNote("");
+      }, ms);
+    }
+  };
 
   const scheduleWriteDraft = (dir: string, path: string, content: string): void => {
     if (isSensitiveFilePath(path)) return;
@@ -272,11 +289,16 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   onCleanup(() => {
+    dirSeq += 1;
     openSeq += 1;
     searchSeq += 1;
     if (searchTimer !== undefined) {
       window.clearTimeout(searchTimer);
       searchTimer = undefined;
+    }
+    if (saveNoteTimer !== undefined) {
+      window.clearTimeout(saveNoteTimer);
+      saveNoteTimer = undefined;
     }
     if (codeScrollRaf !== null) {
       cancelAnimationFrame(codeScrollRaf);
@@ -308,7 +330,7 @@ export function FilesPane(props: FilesPaneProps) {
   let searchInputRef: HTMLInputElement | undefined;
   let inlineOpInputRef: HTMLInputElement | undefined;
   let editorAreaRef: HTMLTextAreaElement | undefined;
-  let editorGutterRef: HTMLDivElement | undefined;
+  let editorGutterRef: HTMLElement | undefined;
   let editorBackdropRef: HTMLPreElement | undefined;
 
   const isDirty = createMemo(() => editing() && editDraft() !== (fileData()?.content ?? ""));
@@ -462,16 +484,21 @@ export function FilesPane(props: FilesPaneProps) {
   });
 
   const loadDir = async (sub = "") => {
+    const seq = dirSeq;
+    const reqDir = props.dir;
     setLoadingDirs((prev) => ({ ...prev, [sub]: true }));
     try {
-      const res = await api.filesTreeDir(props.dir, sub);
+      const res = await api.filesTreeDir(reqDir, sub);
+      if (seq !== dirSeq || props.dir !== reqDir) return [];
       const entries = res.entries ?? [];
       setDirEntries((prev) => ({ ...prev, [sub]: entries }));
       return entries;
     } catch {
       return [];
     } finally {
-      setLoadingDirs((prev) => ({ ...prev, [sub]: false }));
+      if (seq === dirSeq && props.dir === reqDir) {
+        setLoadingDirs((prev) => ({ ...prev, [sub]: false }));
+      }
     }
   };
 
@@ -521,6 +548,11 @@ export function FilesPane(props: FilesPaneProps) {
     setHighlightLine(line);
     setEditing(false);
     setRestoredDraft(false);
+    setFileError("");
+    if (saveNoteTimer !== undefined) {
+      window.clearTimeout(saveNoteTimer);
+      saveNoteTimer = undefined;
+    }
     setSaveNote("");
     setSelectedSnippet(null);
     setQuoteComment("");
@@ -572,9 +604,10 @@ export function FilesPane(props: FilesPaneProps) {
           });
         });
       }
-    } catch {
+    } catch (err) {
       if (seq !== openSeq || props.dir !== reqDir) return;
       setFileData(null);
+      setFileError(err instanceof Error ? err.message : "Unable to read file");
     } finally {
       if (seq === openSeq) setLoading(false);
     }
@@ -619,19 +652,33 @@ export function FilesPane(props: FilesPaneProps) {
   const saveEdit = async () => {
     const fd = fileData();
     if (!fd || saving()) return;
+    const reqDir = props.dir;
+    const savedContent = editDraft();
     setSaving(true);
+    if (saveNoteTimer !== undefined) {
+      window.clearTimeout(saveNoteTimer);
+      saveNoteTimer = undefined;
+    }
     setSaveNote("");
     try {
-      const res = await api.filesWrite(props.dir, fd.path, editDraft());
+      const res = await api.filesWrite(reqDir, fd.path, savedContent);
       if (!res.ok) {
         setSaveNote(res.error || "Save failed");
       } else {
-        setFileData({ ...fd, content: editDraft(), size: res.size });
-        clearDraft(props.dir, fd.path);
-        setRestoredDraft(false);
-        setSaveNote("Saved");
-        window.setTimeout(() => setSaveNote(""), 1800);
-        void loadDir(parentDirOf(fd.path));
+        const stillSameFile = props.dir === reqDir && fileData()?.path === fd.path;
+        if (stillSameFile) {
+          setFileData({ ...fd, content: savedContent, size: res.size });
+          if (editDraft() === savedContent) {
+            clearDraft(reqDir, fd.path);
+            setRestoredDraft(false);
+          }
+          flashSaveNote("Saved", 1800);
+        } else {
+          clearDraft(reqDir, fd.path);
+        }
+        if (props.dir === reqDir) {
+          void loadDir(parentDirOf(fd.path));
+        }
       }
     } catch (err) {
       setSaveNote(err instanceof Error ? err.message : "Save failed");
@@ -956,9 +1003,13 @@ export function FilesPane(props: FilesPaneProps) {
   createEffect(
     () => props.dir,
     () => {
+      dirSeq += 1;
+      const reqSeq = dirSeq;
       setDirEntries({});
       setExpandedDirs({});
+      setLoadingDirs({});
       void loadDir("").then((items) => {
+        if (reqSeq !== dirSeq) return;
         if (!selectedPath() && !props.initialPath) {
           const firstFile =
             items.find((i) => !i.is_dir && i.name === "README.md") ??
@@ -1062,6 +1113,7 @@ export function FilesPane(props: FilesPaneProps) {
                 class="icon-btn run"
                 disabled={running()}
                 title={`Run ${selectedPath()} via Code Lab`}
+                aria-label={`Run ${selectedPath()} via Code Lab`}
                 onClick={(e) => {
                   e.stopPropagation();
                   void runCurrentFile();
@@ -1157,6 +1209,7 @@ export function FilesPane(props: FilesPaneProps) {
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
               title="Focus files (Alt+F)"
+              aria-label={props.zenFocused ? "Unfocus files pane" : "Focus files pane"}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -1169,6 +1222,7 @@ export function FilesPane(props: FilesPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Cycle column width (Alt+R)"
+                aria-label="Cycle column width"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onCycleWidth();
@@ -1181,6 +1235,7 @@ export function FilesPane(props: FilesPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Expel pane (Alt+E)"
+                  aria-label="Expel pane"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onExpel();
@@ -1194,6 +1249,7 @@ export function FilesPane(props: FilesPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Stack right column (Alt+C)"
+                  aria-label="Stack right column"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onConsumeRight();
@@ -1206,6 +1262,7 @@ export function FilesPane(props: FilesPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Close files (Alt+W)"
+                aria-label="Close files pane"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onClosePane();
@@ -1564,6 +1621,7 @@ export function FilesPane(props: FilesPaneProps) {
                 <button
                   type="button"
                   class="mini-btn"
+                  aria-label="Dismiss selection quote"
                   onClick={() => {
                     setSelectedSnippet(null);
                     setQuoteComment("");
@@ -1606,7 +1664,11 @@ export function FilesPane(props: FilesPaneProps) {
                 >
                   <Show
                     when={fileData()}
-                    fallback={<div class="files-empty">Unable to read file.</div>}
+                    fallback={
+                      <div class="files-empty">
+                        {fileError() ? `Unable to read file: ${fileError()}` : "Unable to read file."}
+                      </div>
+                    }
                   >
                     {(fd) => (
                       <Show
@@ -1624,15 +1686,19 @@ export function FilesPane(props: FilesPaneProps) {
                           when={!editing()}
                           fallback={
                             <div style="position:relative;flex:1;min-height:0;display:flex;overflow:hidden;background:var(--surface);">
-                              {/* Synced line numbers gutter */}
-                              <div
-                                ref={editorGutterRef}
-                                style="width:48px;flex-shrink:0;overflow:hidden;padding:12px 8px 12px 4px;text-align:right;font-family:var(--mono);font-size:12.5px;line-height:1.55;color:var(--text-dim);border-right:1px solid var(--border);background:var(--surface-2);user-select:none;"
+                              {/* Synced line numbers gutter (single text node for O(1) DOM performance) */}
+                              <pre
+                                ref={(el) => (editorGutterRef = el)}
+                                aria-hidden="true"
+                                style="width:48px;flex-shrink:0;overflow:hidden;margin:0;padding:12px 8px 12px 4px;text-align:right;font-family:var(--mono);font-size:12.5px;line-height:1.55;color:var(--text-dim);border-right:1px solid var(--border);background:var(--surface-2);user-select:none;"
                               >
-                                <For each={Array.from({ length: editLineCount() }, (_, i) => i + 1)}>
-                                  {(n) => <div>{n}</div>}
-                                </For>
-                              </div>
+                                {(() => {
+                                  const n = editLineCount();
+                                  const nums = new Array<string>(n);
+                                  for (let i = 0; i < n; i++) nums[i] = String(i + 1);
+                                  return nums.join("\n");
+                                })()}
+                              </pre>
                               {/* Syntax-highlighted backdrop + transparent caret textarea */}
                               <div style="position:relative;flex:1;min-width:0;min-height:0;overflow:hidden;">
                                 <Show when={editHighlightedHtml()}>

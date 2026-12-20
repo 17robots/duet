@@ -146,11 +146,10 @@ fn send_desktop_notification(title: str, body: str, urgency: str) bool in region
   if urg != "low" && urg != "critical" { urg = "normal" }
   t := strings.trim(title)
   if t.len == 0 { t = "duet" }
-  b := strings.trim(body)
-  if b.len > 240 { b = b[..240] }
-  argv: [8]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t]
+  b := truncate_utf8_bytes(strings.trim(body), 240)
+  argv: [9]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, "--", t]
   if b.len > 0 {
-    argv2: [9]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, t, b]
+    argv2: [10]str = [exe, "-a", "duet", "-i", "duet", "-u", urg, "--", t, b]
     _ = run_lab_cmd(exe, argv2[..], ".") catch { return false }
     return true
   }

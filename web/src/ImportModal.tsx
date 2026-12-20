@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { attachModalFocusTrap } from "./modalFocus";
 import {
   IconDownload,
   IconFileCode,
@@ -93,6 +94,7 @@ function sourceIconBrand(sourceId: string): string {
 
 export function ImportModal(props: ImportModalProps) {
   const [scan, setScan] = createSignal<ImportScanResponse | null>(null);
+  let dialogRef: HTMLDivElement | undefined;
   const [loading, setLoading] = createSignal(false);
   const [applying, setApplying] = createSignal(false);
   const [quickOpeningRef, setQuickOpeningRef] = createSignal("");
@@ -192,7 +194,11 @@ export function ImportModal(props: ImportModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -688,7 +694,7 @@ export function ImportModal(props: ImportModalProps) {
         }}
         onKeyDown={handleBackdropKeyDown}
       >
-        <div class="import-modal" role="dialog" aria-modal="true" aria-label="Import from Other Apps">
+        <div ref={(el) => (dialogRef = el)} class="import-modal" role="dialog" aria-modal="true" aria-label="Import from Other Apps">
           {/* Header */}
           <div class="import-head">
             <div class="import-head-title">

@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import type {
@@ -27,6 +27,13 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
     allowlists: [],
   });
   const [budgetStatus, setBudgetStatus] = createSignal<BudgetStatusResponse | null>(null);
+  const [confirmClearAudit, setConfirmClearAudit] = createSignal(false);
+  const [confirmRevokeRunId, setConfirmRevokeRunId] = createSignal("");
+  let confirmTimer: number | undefined;
+
+  onCleanup(() => {
+    if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+  });
 
   createEffect(
     () => props.settings.daily_budget_usd,
@@ -337,10 +344,22 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                 <Show when={auditData().entries.length > 0}>
                   <button
                     type="button"
-                    class="mini-btn"
-                    onClick={() => void handleRevoke("__clear_audit__")}
+                    class={`mini-btn ${confirmClearAudit() ? "danger" : ""}`}
+                    onClick={() => {
+                      if (!confirmClearAudit()) {
+                        setConfirmClearAudit(true);
+                        if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+                        confirmTimer = window.setTimeout(() => {
+                          confirmTimer = undefined;
+                          setConfirmClearAudit(false);
+                        }, 4000);
+                        return;
+                      }
+                      setConfirmClearAudit(false);
+                      void handleRevoke("__clear_audit__");
+                    }}
                   >
-                    Clear log
+                    {confirmClearAudit() ? "Confirm clear?" : "Clear log"}
                   </button>
                 </Show>
               </div>
@@ -363,9 +382,22 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                         <button
                           type="button"
                           class="mini-btn danger"
-                          onClick={() => void handleRevoke(al().run_id)}
+                          onClick={() => {
+                            const rid = al().run_id;
+                            if (confirmRevokeRunId() !== rid) {
+                              setConfirmRevokeRunId(rid);
+                              if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+                              confirmTimer = window.setTimeout(() => {
+                                confirmTimer = undefined;
+                                setConfirmRevokeRunId("");
+                              }, 4000);
+                              return;
+                            }
+                            setConfirmRevokeRunId("");
+                            void handleRevoke(rid);
+                          }}
                         >
-                          Revoke
+                          {confirmRevokeRunId() === al().run_id ? "Confirm revoke?" : "Revoke"}
                         </button>
                       </div>
                     )}

@@ -1109,10 +1109,15 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
     }, 3500);
   };
 
+  const [pendingConfirmDelete, setPendingConfirmDelete] = createSignal<
+    null | { kind: "single"; runId: string; label: string } | { kind: "bulk"; ids: string[] }
+  >(null);
+
   const requestConfirmDialogDelete = (run: RunRecord) => {
     const label = (run.title || "").trim() || cleanPromptText(run.prompt, "this thread");
     if (shouldConfirmDelete()) {
-      if (!window.confirm(`Delete "${label}" permanently?`)) return;
+      setPendingConfirmDelete({ kind: "single", runId: run.id, label });
+      return;
     }
     props.onDeleteRun(run.id);
   };
@@ -1249,14 +1254,15 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
 
   const handleBulkAction = async (
     action: "settle" | "pin" | "vault_archive" | "delete" | "wake",
+    confirmed = false,
   ) => {
     const ids = Array.from(selectedIds());
     if (ids.length === 0 || bulkBusy()) return;
-    if (action === "delete" && shouldConfirmDelete()) {
-      if (!window.confirm(`Delete ${ids.length} selected thread${ids.length === 1 ? "" : "s"} permanently?`)) {
-        return;
-      }
+    if (action === "delete" && shouldConfirmDelete() && !confirmed) {
+      setPendingConfirmDelete({ kind: "bulk", ids });
+      return;
     }
+    setPendingConfirmDelete(null);
     setBulkBusy(true);
     try {
       await api.bulkTriageRuns({ run_ids: ids, action });
@@ -2234,6 +2240,46 @@ export function ThreadTabsSidebar(props: ThreadTabsSidebarProps) {
               <span class="vtabs-live-num">{props.liveActiveCount ?? 0}</span>
             </span>
           </button>
+        </Show>
+
+        {/* Inline delete confirmation bar (FS-4: replaces synchronous window.confirm) */}
+        <Show when={pendingConfirmDelete()}>
+          {(pend) => (
+            <div
+              role="alert"
+              style="margin:0 10px 8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(251,113,133,0.4);background:rgba(251,113,133,0.1);display:flex;flex-direction:column;gap:6px;font-size:11.5px;"
+            >
+              <span style="color:var(--text);">
+                {pend().kind === "single"
+                  ? `Delete "${(pend() as { kind: "single"; runId: string; label: string }).label}" permanently?`
+                  : `Delete ${(pend() as { kind: "bulk"; ids: string[] }).ids.length} selected thread${(pend() as { kind: "bulk"; ids: string[] }).ids.length === 1 ? "" : "s"} permanently?`}
+              </span>
+              <div style="display:flex;justify-content:flex-end;gap:6px;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setPendingConfirmDelete(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn danger-text"
+                  onClick={() => {
+                    const cur = pend();
+                    setPendingConfirmDelete(null);
+                    if (cur.kind === "single") {
+                      props.onDeleteRun(cur.runId);
+                    } else {
+                      void handleBulkAction("delete", true);
+                    }
+                  }}
+                >
+                  Delete permanently
+                </button>
+              </div>
+            </div>
+          )}
         </Show>
 
         {/* Search + Scope Controls */}

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { attachModalFocusTrap } from "./modalFocus";
 import { IconDownload, IconFolder, IconPlus } from "./icons";
 import type { DiscoveredProject } from "./types";
 
@@ -61,6 +62,7 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
   const [metaWorktreeRoot, setMetaWorktreeRoot] = createSignal("");
 
   let searchInputRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let nameInputRef: HTMLInputElement | undefined;
   let cloneUrlRef: HTMLInputElement | undefined;
 
@@ -134,6 +136,10 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
         if (startTab === "create") nameInputRef?.focus();
         else if (startTab === "clone") cloneUrlRef?.focus();
         else searchInputRef?.focus();
+      });
+      return attachModalFocusTrap(dialogRef, {
+        initialFocus: () =>
+          startTab === "create" ? nameInputRef : startTab === "clone" ? cloneUrlRef : searchInputRef,
       });
     },
   );
@@ -353,8 +359,10 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="ql-modal proj-modal"
           role="dialog"
+          aria-modal="true"
           aria-label="Open, Create, or Clone Project"
           onMouseDown={(e) => e.stopPropagation()}
         >

@@ -410,8 +410,31 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
 
   let lastSnapshotJson = "";
 
+  const clearGuestTokenStorage = () => {
+    try {
+      sessionStorage.removeItem("duet.guest.token");
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const exitGuestView = () => {
+    clearGuestTokenStorage();
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("guest");
+      if (url.hash && /(?:^|[#&])guest=/.test(url.hash)) {
+        url.hash = "";
+      }
+      window.location.replace(url.toString());
+    } catch {
+      window.location.href = "/";
+    }
+  };
+
   const pollState = async (initial = false) => {
     if (!props.token) {
+      clearGuestTokenStorage();
       setRevoked(true);
       setLoading(false);
       return;
@@ -421,6 +444,7 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
       const res = await api.guestState(props.token);
       if (res.revoked || !res.ok || !res.detail) {
         lastSnapshotJson = "";
+        clearGuestTokenStorage();
         setRevoked(true);
         setDetail(null);
         setErrorMsg(res.error || "");
@@ -438,6 +462,7 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
       const msg = err instanceof Error ? err.message : "Unable to load shared thread";
       if (/404|revoked|ended|invalid/i.test(msg)) {
         lastSnapshotJson = "";
+        clearGuestTokenStorage();
         setRevoked(true);
       } else {
         setErrorMsg(msg);
@@ -519,6 +544,14 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
               ● Live Guest View
             </span>
           </Show>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={exitGuestView}
+            title="Clear guest session and exit Guest View"
+          >
+            Exit Guest View
+          </button>
         </div>
       </header>
 
@@ -532,13 +565,21 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
           </Show>
 
           <Show when={!loading() && revoked()}>
-            <div style="margin:48px auto;max-width:440px;padding:28px 24px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface);text-align:center;display:flex;flex-direction:column;gap:8px;">
+            <div style="margin:48px auto;max-width:440px;padding:28px 24px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface);text-align:center;display:flex;flex-direction:column;gap:12px;align-items:center;">
               <strong style="font-size:16px;color:var(--text);">
                 {t("guest.ended", "This link has ended")}
               </strong>
               <p style="margin:0;font-size:12.5px;color:var(--text-muted);line-height:1.5;">
                 The host has revoked this guest share link or it is no longer available. Ask the host for a new link if you still need access.
               </p>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={exitGuestView}
+                style="margin-top:4px;padding:0 14px;height:30px;"
+              >
+                Exit Guest View
+              </button>
             </div>
           </Show>
 

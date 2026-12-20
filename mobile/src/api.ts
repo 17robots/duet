@@ -941,16 +941,25 @@ export function subscribeTerminalStream(
     onStatus?: (state: "connecting" | "connected" | "polling" | "reconnecting") => void;
     onError?: (msg: string) => void;
     onAuthError?: (status: number) => void;
+    initialCursor?: number;
+    onCursor?: (cursor: number) => void;
   },
 ): TerminalStreamHandle {
   let closed = false;
   let exited = false;
-  let cursor = 0;
+  let cursor =
+    typeof handlers.initialCursor === "number" &&
+    Number.isFinite(handlers.initialCursor) &&
+    handlers.initialCursor > 0
+      ? handlers.initialCursor
+      : 0;
   let rxSeq = 0;
   let unindexedTail = "";
   let sseLive = false;
   let readUnsupported = false;
   let pollRunning = false;
+  const POLL_BACKOFF_STEPS = [180, 500, 1500, 3000, 6000];
+  let pollFailCount = 0;
   let retryDelay = 450;
   let xhr: XMLHttpRequest | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1014,6 +1023,7 @@ export function subscribeTerminalStream(
     if (nextCursor > 0) {
       if (nextCursor <= cursor) return;
       cursor = nextCursor;
+      handlers.onCursor?.(cursor);
       const toEmit = fromPoll ? stripOverlapWithUnindexed(data) : data;
       unindexedTail = "";
       if (toEmit) {
@@ -1038,6 +1048,7 @@ export function subscribeTerminalStream(
         applyDelta(res.data, res.cursor, true);
       } else if (res.cursor > cursor) {
         cursor = res.cursor;
+        handlers.onCursor?.(cursor);
         unindexedTail = "";
       }
       if (res.exited) {
@@ -1068,6 +1079,9 @@ export function subscribeTerminalStream(
     }
   };
 
+  const nextPollDelay = (): number =>
+    POLL_BACKOFF_STEPS[Math.min(pollFailCount, POLL_BACKOFF_STEPS.length - 1)];
+
   const schedulePoll = (delayMs: number) => {
     if (closed || exited || readUnsupported || sseLive || pollTimer) return;
     pollTimer = setTimeout(async () => {
@@ -1078,13 +1092,20 @@ export function subscribeTerminalStream(
         return;
       }
       pollRunning = true;
+      let ok = false;
       try {
-        await readOnce(1200);
+        ok = await readOnce(1200);
       } finally {
         pollRunning = false;
       }
       if (!closed && !exited && !sseLive && !readUnsupported) {
-        schedulePoll(180);
+        if (ok) {
+          pollFailCount = 0;
+        } else {
+          pollFailCount = Math.min(pollFailCount + 1, POLL_BACKOFF_STEPS.length - 1);
+          handlers.onStatus?.("reconnecting");
+        }
+        schedulePoll(nextPollDelay());
       }
     }, delayMs);
   };
@@ -1161,6 +1182,7 @@ export function subscribeTerminalStream(
         }
         if (evName === "ready") {
           sseLive = true;
+          pollFailCount = 0;
           retryDelay = 450;
           if (sseWatchdog) {
             clearTimeout(sseWatchdog);
@@ -1174,6 +1196,7 @@ export function subscribeTerminalStream(
           const parsed = JSON.parse(dataLines.join("\n"));
           if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
             sseLive = true;
+            pollFailCount = 0;
             retryDelay = 450;
             const parsedId = evId ? Number(evId) : Number(parsed.cursor ?? 0);
             applyDelta(parsed.data, Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0);
@@ -1218,8 +1241,8 @@ export function subscribeTerminalStream(
         if (req.status >= 400) {
           handlers.onError?.(`Terminal stream HTTP ${req.status}`);
         }
-        handlers.onStatus?.(readUnsupported ? "reconnecting" : "polling");
-        schedulePoll(0);
+        handlers.onStatus?.(readUnsupported || pollFailCount > 0 ? "reconnecting" : "polling");
+        schedulePoll(pollFailCount > 0 ? nextPollDelay() : 0);
         const wait = retryDelay;
         retryDelay = Math.min(6000, Math.round(retryDelay * 1.7));
         if (retryTimer) clearTimeout(retryTimer);
@@ -1229,8 +1252,8 @@ export function subscribeTerminalStream(
     req.onerror = () => {
       if (closed || exited || xhr !== req || rotating) return;
       sseLive = false;
-      handlers.onStatus?.(readUnsupported ? "reconnecting" : "polling");
-      schedulePoll(0);
+      handlers.onStatus?.(readUnsupported || pollFailCount > 0 ? "reconnecting" : "polling");
+      schedulePoll(pollFailCount > 0 ? nextPollDelay() : 0);
     };
 
     try {

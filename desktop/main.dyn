@@ -17,7 +17,7 @@ use "std/time"
 
 const DefaultPort: u16 = 4321
 
-told_buf: [512]u8
+told_buf: [1024]u8
 told_len: usize = 0
 
 fn told_text() str {
@@ -36,6 +36,9 @@ struct LocalServer {
   running: bool,
   child: *process.Child,
   url: str,
+  log_path: str,
+  exit_code: u32,
+  exit_signal: u32,
 }
 
 fn usage() i32 {
@@ -63,6 +66,17 @@ fn main() i32 {
         if i + 1 >= args.len { return usage() }
         url = args[i + 1]
         if !is_http_or_https_url(url) { return usage() }
+        if is_insecure_remote_url(url) {
+          allow_insecure := false
+          region scratch {
+            allow_insecure = strings.trim(process.environment_or("DUET_ALLOW_INSECURE_REMOTE", "")) == "1"
+          }
+          if !allow_insecure {
+            tell("refusing cleartext http:// for non-loopback --url; use https:// or set DUET_ALLOW_INSECURE_REMOTE=1 to override")
+            return 2
+          }
+          console.eprintln("duet-desktop: warning: allowing cleartext non-loopback --url because DUET_ALLOW_INSECURE_REMOTE=1 is set")
+        }
         i += 2
         continue
       }
@@ -108,7 +122,11 @@ fn main() i32 {
           problem = told_text()
           break LocalServer{}
         }
-        url = server.url
+        if server.running {
+          url = server.url
+        } else {
+          url = strings.format("http://127.0.0.1:{}", port)
+        }
       }
     }
 
@@ -132,6 +150,77 @@ fn starts_with_ascii_ci(s: str, prefix: str) bool {
     if ascii_lower_byte(s[i]) != ascii_lower_byte(prefix[i]) { return false }
   }
   return true
+}
+
+fn is_loopback_ipv4_host(host: str) bool {
+  if !strings.starts_with(host, "127.") { return false }
+  parts: i32 = 0
+  start: usize = 0
+  for i in 0..(host.len + 1) {
+    if i == host.len || host[i] == '.' {
+      seg := host[start..i]
+      if seg.len == 0 || seg.len > 3 { return false }
+      if seg.len > 1 && seg[0] == '0' { return false }
+      for j in 0..seg.len {
+        if seg[j] < '0' || seg[j] > '9' { return false }
+      }
+      val := parse.value<u64>(seg) catch 999
+      if val > 255 { return false }
+      if parts == 0 && val != 127 { return false }
+      parts += 1
+      start = i + 1
+    }
+  }
+  return parts == 4
+}
+
+fn is_loopback_host(host: str) bool {
+  if host.len == 0 { return false }
+  if host == "[::1]" { return true }
+  if starts_with_ascii_ci(host, "localhost") && host.len == 9 { return true }
+  return is_loopback_ipv4_host(host)
+}
+
+fn is_insecure_remote_url(url: str) bool {
+  if starts_with_ascii_ci(url, "https://") { return false }
+  if !starts_with_ascii_ci(url, "http://") { return false }
+  rest := url[7..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 || strings.contains(auth, "@") || strings.contains(auth, "\\") {
+    return true
+  }
+  host := auth
+  if auth[0] == '[' {
+    close_idx := strings.find_byte(auth, ']') catch { return true }
+    host = auth[..close_idx + 1]
+  } else {
+    colon_idx := strings.find_byte(auth, ':') catch auth.len
+    host = auth[..colon_idx]
+  }
+  return !is_loopback_host(host)
+}
+
+fn read_log_tail(log_path: str, max_bytes: usize) str in region {
+  if log_path.len == 0 || !fs.exists(log_path) { return "" }
+  raw := fs.read_text(log_path) catch ""
+  trimmed := strings.trim(raw)
+  if trimmed.len == 0 { return "" }
+  if trimmed.len <= max_bytes { return trimmed }
+  start := trimmed.len - max_bytes
+  // Advance to next newline if available so we don't slice mid-line
+  nl := strings.find_byte(trimmed[start..], '\n') catch 0
+  if nl > 0 && start + nl + 1 < trimmed.len {
+    start = start + nl + 1
+  }
+  return strings.trim(trimmed[start..])
 }
 
 fn is_http_or_https_url(url: str) bool {
@@ -288,17 +377,38 @@ fn start_local_server(
     strings.format("{}", port),
   ]
   env := inherit_all_env()
+  log_path := platform_server_log_path()
+  out_redir := process.Redirect{}
+  err_redir := process.Redirect{}
+  log_file: fs.File
+  log_open := false
+  if log_path.len > 0 {
+    _ = fs.remove(log_path) catch {}
+    log_file = fs.create_private(log_path) catch fs.File{}
+    if fs.is_open(&log_file) {
+      fs.set_permissions(&log_file, 0o600) catch {}
+      out_redir = process.redirect(log_file.descriptor)
+      err_redir = process.redirect(log_file.descriptor)
+      log_open = true
+    }
+  }
   console.println("duet-desktop: starting {} in {} on port {}", duet_bin, duet_home, port)
-  child := try process.spawn(
+  child := process.spawn(
     duet_bin,
     argv[..],
     process.Options{
+      output: out_redir,
+      error: err_redir,
       directory: duet_home,
       environment: env,
       group: true,
     },
-  )
-  wait_until_listening(child, port) catch err {
+  ) catch err {
+    if log_open { fs.close(&log_file) }
+    fail err
+  }
+  if log_open { fs.close(&log_file) }
+  wait_until_listening(child, port, log_path) catch err {
     process.terminate_tree(child) catch {}
     _ = process.wait(child, false) catch process.Exit{}
     process.close(child)
@@ -308,6 +418,9 @@ fn start_local_server(
     running: true,
     child: child,
     url: strings.format("http://127.0.0.1:{}", port),
+    log_path: log_path,
+    exit_code: 0,
+    exit_signal: 0,
   }
 }
 
@@ -324,6 +437,8 @@ fn server_has_exited(server: *LocalServer) bool {
   status := process.wait(server.child, true) catch process.Exit{ finished: true }
   if status.finished {
     server.running = false
+    server.exit_code = status.code
+    server.exit_signal = status.signal
     process.close(server.child)
     console.eprintln("duet-desktop: local duet server stopped (exit {}, signal {})", status.code, status.signal)
     return true
@@ -331,21 +446,34 @@ fn server_has_exited(server: *LocalServer) bool {
   return false
 }
 
-fn wait_until_listening(child: *process.Child, port: u16) !io.IoErr {
-  buf: [256]u8
+fn wait_until_listening(child: *process.Child, port: u16, log_path: str) !io.IoErr {
   for _ in 0..300 {
     status := try process.wait(child, true)
     if status.finished {
-      region scratch(buf[..]) {
-        tell(strings.format("duet serve exited (code {}, signal {})", status.code, status.signal))
+      region {
+        tail := read_log_tail(log_path, 400)
+        if tail.len > 0 {
+          tell(strings.format("duet serve exited (code {}, signal {}):\n{}", status.code, status.signal, tail))
+        } else if log_path.len > 0 {
+          tell(strings.format("duet serve exited (code {}, signal {}). Check logs at {}", status.code, status.signal, log_path))
+        } else {
+          tell(strings.format("duet serve exited (code {}, signal {})", status.code, status.signal))
+        }
       }
       fail .Unsupported
     }
     if is_duet_server_listening(port) { return }
     time.sleep(50 * time.Millisecond)
   }
-  region scratch(buf[..]) {
-    tell(strings.format("timed out waiting for duet server on port {}", port))
+  region {
+    tail := read_log_tail(log_path, 400)
+    if tail.len > 0 {
+      tell(strings.format("timed out waiting for duet server on port {}:\n{}", port, tail))
+    } else if log_path.len > 0 {
+      tell(strings.format("timed out waiting for duet server on port {}. Check logs at {}", port, log_path))
+    } else {
+      tell(strings.format("timed out waiting for duet server on port {}", port))
+    }
   }
   fail .WouldBlock
 }
@@ -379,14 +507,18 @@ fn is_duet_server_listening(port: u16) bool {
     total += n
     resp := strings.from_bytes(resp_buf[..total])
     if strings.contains(resp, "\r\n") &&
-      !strings.starts_with(resp, "HTTP/1.1 200") &&
-      !strings.starts_with(resp, "HTTP/1.0 200") {
+      !strings.starts_with(resp, "HTTP/1.1 200 ") &&
+      !strings.starts_with(resp, "HTTP/1.0 200 ") &&
+      !strings.starts_with(resp, "HTTP/1.1 200\r") &&
+      !strings.starts_with(resp, "HTTP/1.0 200\r") {
       return false
     }
     sep := strings.find(resp, "\r\n\r\n") catch total
     if sep + 4 <= total {
       body := resp[sep + 4..]
-      if strings.contains(body, `"service":"duet"`) || strings.contains(body, `"service": "duet"`) {
+      has_ok := strings.contains(body, `"ok":true`) || strings.contains(body, `"ok": true`)
+      has_svc := strings.contains(body, `"service":"duet"`) || strings.contains(body, `"service": "duet"`)
+      if has_ok && has_svc {
         return true
       }
     }
@@ -394,7 +526,7 @@ fn is_duet_server_listening(port: u16) bool {
   return false
 }
 
-fn problem_page(problem: str) str in region {
+fn problem_page(problem: str, retry_url: str) str in region {
   text := strings.make_builder(problem.len + 64)
   for ch in problem {
     if ch == '&' {
@@ -411,8 +543,32 @@ fn problem_page(problem: str) str in region {
       strings.push_byte(&text, ch)
     }
   }
+  action_html := `<button class="btn" onclick="location.reload()">Reload</button>`
+  if is_http_or_https_url(retry_url) {
+    url_b := strings.make_builder(retry_url.len + 16)
+    for ch in retry_url {
+      if ch == '&' {
+        strings.push(&url_b, "&amp;")
+      } else if ch == '<' {
+        strings.push(&url_b, "&lt;")
+      } else if ch == '>' {
+        strings.push(&url_b, "&gt;")
+      } else if ch == '"' {
+        strings.push(&url_b, "&quot;")
+      } else if ch == '\'' {
+        strings.push(&url_b, "&#39;")
+      } else {
+        strings.push_byte(&url_b, ch)
+      }
+    }
+    action_html = strings.format(
+      `<a class="btn" href="{}">Retry</a>`,
+      strings.text(&url_b),
+    )
+  }
   return strings.format(
-    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:560px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0}}</style></head><body><main><h1>duet could not start</h1><p>{}</p></main></body></html>",
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px;white-space:pre-wrap;word-break:break-word}}.actions{{display:flex;align-items:center;gap:12px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px;cursor:pointer}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>duet could not start</h1><p>{}</p><div class=\"actions\">{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to retry.</span></div></main></body></html>",
     strings.text(&text),
+    action_html,
   )
 }

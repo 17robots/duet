@@ -1,33 +1,19 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { memo, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { type AuthImageSource, authImageSource, openSafeExternalUrl } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
-let swipeLockCount = 0;
-let swipeLockResetTimer: ReturnType<typeof setTimeout> | null = null;
+let swipeLockUntil = 0;
 
 export function lockHorizontalSwipe(locked: boolean) {
-  if (locked) {
-    swipeLockCount += 1;
-    if (swipeLockResetTimer) clearTimeout(swipeLockResetTimer);
-    // Safety auto-release in case an OS gesture swallows onTouchEnd/onTouchCancel
-    swipeLockResetTimer = setTimeout(() => {
-      swipeLockCount = 0;
-    }, 1500);
-  } else {
-    swipeLockCount = Math.max(0, swipeLockCount - 1);
-    if (swipeLockCount === 0 && swipeLockResetTimer) {
-      clearTimeout(swipeLockResetTimer);
-      swipeLockResetTimer = null;
-    }
-  }
+  swipeLockUntil = locked ? Date.now() + 900 : 0;
 }
 
 export function isHorizontalSwipeLocked(): boolean {
-  return swipeLockCount > 0;
+  return Date.now() < swipeLockUntil;
 }
 
 type ListItem = { depth: number; marker: string; text: string };
@@ -113,9 +99,11 @@ function parseDuetAskBlock(raw: string): { title: string; questions: string[] } 
   }
 }
 
-function parseBlocks(raw: string): Block[] {
+function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
   const blocks: Block[] = [];
-  const cleaned = (raw || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  const cleaned = alreadyCleaned
+    ? raw || ""
+    : (raw || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
   const lines = cleaned.split("\n");
   let i = 0;
 
@@ -252,12 +240,26 @@ function parseBlocks(raw: string): Block[] {
 const CodeBlock = memo(function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const onCopy = async () => {
     await Clipboard.setStringAsync(code);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1400);
   };
 
   return (
@@ -632,10 +634,10 @@ const MarkdownBlockView = memo(
     blockEqual(prev.block, next.block),
 );
 
-function findSafePrefixSplit(cleaned: string): number {
+function findSafePrefixSplit(cleaned: string, startFrom = 0): number {
   let inFence = false;
-  let lastBlankSplit = 0;
-  let pos = 0;
+  let lastBlankSplit = startFrom > 0 ? startFrom : 0;
+  let pos = startFrom > 0 ? startFrom : 0;
   while (pos < cleaned.length) {
     const nl = cleaned.indexOf("\n", pos);
     const end = nl >= 0 ? nl : cleaned.length;
@@ -664,30 +666,46 @@ export const MarkdownView = memo(function MarkdownView({
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
 }) {
   const { theme } = useTheme();
-  const prefixCacheRef = useRef<{ prefix: string; blocks: Block[] }>({ prefix: "", blocks: [] });
+  const prefixCacheRef = useRef<{ prefix: string; blocks: Block[]; isSplitPrefix: boolean }>({
+    prefix: "",
+    blocks: [],
+    isSplitPrefix: false,
+  });
 
   const blocks = useMemo(() => {
     const cleaned = (text || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
     if (!cleaned) {
-      prefixCacheRef.current = { prefix: "", blocks: [] };
+      prefixCacheRef.current = { prefix: "", blocks: [], isSplitPrefix: false };
       return [];
     }
-    const splitAt = findSafePrefixSplit(cleaned);
+    const cache = prefixCacheRef.current;
+    const canResume =
+      cache.isSplitPrefix &&
+      cache.prefix.length > 0 &&
+      cleaned.length >= cache.prefix.length &&
+      cleaned.startsWith(cache.prefix);
+    const scanFrom = canResume ? cache.prefix.length : 0;
+    const splitAt = findSafePrefixSplit(cleaned, scanFrom);
     if (splitAt > 0 && splitAt < cleaned.length) {
       const prefix = cleaned.slice(0, splitAt);
       const tail = cleaned.slice(splitAt);
       let prefixBlocks: Block[];
-      if (prefixCacheRef.current.prefix === prefix) {
-        prefixBlocks = prefixCacheRef.current.blocks;
+      if (canResume && splitAt === cache.prefix.length) {
+        prefixBlocks = cache.blocks;
+      } else if (canResume && splitAt > cache.prefix.length) {
+        const delta = cleaned.slice(cache.prefix.length, splitAt);
+        const deltaBlocks = parseBlocks(delta, true);
+        prefixBlocks = deltaBlocks.length > 0 ? [...cache.blocks, ...deltaBlocks] : cache.blocks;
+        prefixCacheRef.current = { prefix, blocks: prefixBlocks, isSplitPrefix: true };
       } else {
-        prefixBlocks = parseBlocks(prefix);
-        prefixCacheRef.current = { prefix, blocks: prefixBlocks };
+        prefixBlocks = parseBlocks(prefix, true);
+        prefixCacheRef.current = { prefix, blocks: prefixBlocks, isSplitPrefix: true };
       }
-      const tailBlocks = parseBlocks(tail);
+      const tailBlocks = parseBlocks(tail, true);
       return tailBlocks.length > 0 ? [...prefixBlocks, ...tailBlocks] : prefixBlocks;
     }
-    const all = parseBlocks(cleaned);
-    prefixCacheRef.current = { prefix: cleaned, blocks: all };
+    const all = parseBlocks(cleaned, true);
+    prefixCacheRef.current = { prefix: cleaned, blocks: all, isSplitPrefix: false };
     return all;
   }, [text]);
 
@@ -719,11 +737,11 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   inlineCode: {
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontSize: 13,
   },
   fileLink: {
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontSize: 12.5,
     fontWeight: "500",
   },
@@ -758,7 +776,7 @@ const styles = StyleSheet.create({
   },
   codeLang: {
     fontSize: 10.5,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     textTransform: "uppercase",
     letterSpacing: 0.4,
   },
@@ -768,7 +786,7 @@ const styles = StyleSheet.create({
   },
   codeText: {
     padding: 10,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontSize: 12,
     lineHeight: 18,
   },
@@ -851,7 +869,7 @@ const styles = StyleSheet.create({
   },
   extImgUrl: {
     fontSize: 11,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
   },
   extImgAction: {
     fontSize: 12,

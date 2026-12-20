@@ -16,6 +16,15 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
+struct PosixPollFd {
+  fd: i32,
+  events: i16,
+  revents: i16,
+}
+
+extern fn posix_poll "poll"(fds: *PosixPollFd, nfds: u64, timeout_ms: i32) i32
+extern fn posix_lseek "lseek"(fd: i32, offset: i64, whence: i32) i64
+
 struct ChatMessage {
   role: str,
   content: str,
@@ -206,7 +215,7 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
           ec_v := json.object_get(item, "exit_code")
           if ec_v != nil && ec_v.text.len > 0 && ec_v.text != "0" {
             cmd := json_str(item, "command")
-            if cmd.len > 90 { cmd = cmd[..90] }
+            if cmd.len > 90 { cmd = truncate_utf8_bytes(cmd, 90) }
             emit_event(eng, run_id, step_id, "info", strings.format("Command exited {}: {}", ec_v.text, cmd))
           }
         }
@@ -387,11 +396,26 @@ fn sync_antigravity_live_thoughts(
       return
     }
     if file_size <= st.transcript_offset { return }
-    raw := read_text_capped(tpath, 16 * MiB) catch { return }
-    if raw.len <= st.transcript_offset { return }
+    // Seek directly to st.transcript_offset so large transcripts never re-read from byte 0
+    // and never stop syncing past 16 MiB.
+    f := fs.open(tpath) catch { return }
+    defer fs.close(&f)
+    seek_res := posix_lseek(#cast(i32, f.descriptor), #cast(i64, st.transcript_offset), 0)
+    if seek_res < 0 { return }
+    delta_cap: usize = file_size - st.transcript_offset
+    if delta_cap > 4 * MiB { delta_cap = 4 * MiB }
+    raw_buf := #alloc([]u8, delta_cap)
+    got: usize = 0
+    for got < delta_cap {
+      rn := fs.read(&f, raw_buf[got..]) catch { break }
+      if rn == 0 { break }
+      got += rn
+    }
+    if got == 0 { return }
+    raw := strings.from_bytes(raw_buf[..got])
 
-    pos := st.transcript_offset
-    consumed := pos
+    pos: usize = 0
+    consumed: usize = 0
     for pos < raw.len {
       nl := strings.find_byte(raw[pos..], '\n') catch { break }
       line := strings.trim(raw[pos..pos + nl])
@@ -404,12 +428,12 @@ fn sync_antigravity_live_thoughts(
         if json_str(obj, "type") != "PLANNER_RESPONSE" { continue }
         th := strings.trim(json_str(obj, "thinking"))
         if th.len > 0 {
-          if th.len > 1200 { th = th[..1200] }
+          if th.len > 1200 { th = truncate_utf8_bytes(th, 1200) }
           emit_event(eng, run_id, step_id, "thought", th)
         }
       }
     }
-    st.transcript_offset = consumed
+    st.transcript_offset += consumed
   }
 }
 
@@ -576,7 +600,7 @@ fn handle_antigravity_line_with_state(
             {
               nl := strings.find_byte(out_txt, '\n') catch out_txt.len
               first_line := strings.trim(out_txt[..nl])
-              if first_line.len > 180 { first_line = first_line[..180] }
+              if first_line.len > 180 { first_line = truncate_utf8_bytes(first_line, 180) }
               if first_line.len > 0 {
                 emit_event(eng, run_id, step_id, "info", first_line)
               }
@@ -589,7 +613,7 @@ fn handle_antigravity_line_with_state(
             first_line := err_msg
             nl := strings.find_byte(first_line, '\n') catch first_line.len
             first_line = strings.trim(first_line[..nl])
-            if first_line.len > 240 { first_line = first_line[..240] }
+            if first_line.len > 240 { first_line = truncate_utf8_bytes(first_line, 240) }
             if first_line.len > 0 {
               emit_event(eng, run_id, step_id, "info", first_line)
             }
@@ -841,8 +865,39 @@ fn handle_pi_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *stri
   }
 }
 
+fn is_blocked_inherited_env_entry(entry: str) bool {
+  eq := strings.find_byte(entry, '=') catch { return true }
+  if eq == 0 { return true }
+  name := entry[..eq]
+  // Always strip Duet internal secrets and common cloud/database/bot credentials
+  // so prompt-injected agents & shell steps cannot read unrelated host secrets.
+  return name == "CLAUDECODE" ||
+    name == "DUET_RELAY_SECRET" ||
+    name == "DUET_UI_SESSION" ||
+    name == "AWS_SECRET_ACCESS_KEY" ||
+    name == "AWS_SESSION_TOKEN" ||
+    name == "AWS_ACCESS_KEY_ID" ||
+    name == "GITHUB_TOKEN" ||
+    name == "GH_TOKEN" ||
+    name == "GITLAB_TOKEN" ||
+    name == "DATABASE_URL" ||
+    name == "PGPASSWORD" ||
+    name == "MYSQL_PWD" ||
+    name == "REDIS_URL" ||
+    name == "NPM_TOKEN" ||
+    name == "STRIPE_SECRET_KEY" ||
+    name == "TELEGRAM_BOT_TOKEN" ||
+    name == "DISCORD_BOT_TOKEN" ||
+    name == "DISCORD_WEBHOOK_URL" ||
+    name == "LINEAR_API_KEY" ||
+    name == "JIRA_TOKEN" ||
+    name == "SLACK_BOT_TOKEN" ||
+    name == "CLOUDFLARE_API_TOKEN"
+}
+
 // Reads the current process environment (Linux /proc/self/environ with fallback
 // to common environment variables) so spawned CLIs inherit PATH, HOME, auth, etc.
+// while stripping sensitive unrelated host secrets.
 fn inherit_environment() []str in region {
   empty_bytes: []u8
   raw := fs.read_all("/proc/self/environ", 256 * KiB) catch {
@@ -854,8 +909,7 @@ fn inherit_environment() []str in region {
     for i in 0..raw.len {
       if raw[i] == 0 {
         entry := strings.from_bytes(raw[start..i])
-        if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") &&
-          !strings.starts_with(entry, "CLAUDECODE=") && !strings.starts_with(entry, "DUET_RELAY_SECRET=") {
+        if entry.len > 0 && !is_blocked_inherited_env_entry(entry) {
           count += 1
         }
         start = i + 1
@@ -868,8 +922,7 @@ fn inherit_environment() []str in region {
       for i in 0..raw.len {
         if raw[i] == 0 {
           entry := strings.from_bytes(raw[s..i])
-          if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") &&
-            !strings.starts_with(entry, "CLAUDECODE=") && !strings.starts_with(entry, "DUET_RELAY_SECRET=") && idx < count {
+          if entry.len > 0 && !is_blocked_inherited_env_entry(entry) && idx < count {
             env[idx] = entry
             idx += 1
           }
@@ -1081,8 +1134,30 @@ fn run_streaming_process_with_perm(
   seen_json_lines: usize = 0
   agy_state := AntigravityStreamState{}
   buf: [4096]u8
+  child_exited_at: i64 = 0
+  child_exit_cached := process.Exit{}
 
   for {
+    pfd := PosixPollFd{ fd: #cast(i32, pipe.input), events: 1, revents: 0 }
+    prc := posix_poll(&pfd, 1, 250)
+    if prc == 0 {
+      if is_run_cancelled(eng, run_id) {
+        process.terminate_tree(child) catch {}
+        break
+      }
+      if child_exited_at == 0 {
+        polled := process.wait(child, true) catch process.Exit{}
+        if polled.finished {
+          child_exit_cached = polled
+          child_exited_at = unix_ms()
+        }
+      } else if unix_ms() - child_exited_at >= 1500 {
+        // Main child already exited and pipe has been silent for 1.5s (orphaned grandchild
+        // holding inherited write FD open) — stop blocking to avoid permanent worker leak.
+        break
+      }
+      continue
+    }
     n := process.read_pipe(pipe.input, buf[..]) catch { break }
     if n == 0 { break }
     chunk := strings.from_bytes(buf[..n])
@@ -1091,7 +1166,7 @@ fn run_streaming_process_with_perm(
       if chunk.len <= avail {
         strings.push(&raw_all, chunk)
       } else {
-        strings.push(&raw_all, chunk[..avail])
+        strings.push(&raw_all, truncate_utf8_bytes(chunk, avail))
       }
     }
     start: usize = 0
@@ -1102,7 +1177,7 @@ fn run_streaming_process_with_perm(
         if strings.len(&line_buf) < MaxLineBufBytes {
           seg := chunk[start..i]
           avail_lb := MaxLineBufBytes - strings.len(&line_buf)
-          if seg.len > avail_lb { seg = seg[..avail_lb] }
+          if seg.len > avail_lb { seg = truncate_utf8_bytes(seg, avail_lb) }
           strings.push(&line_buf, seg)
         }
         line := strings.text(&line_buf)
@@ -1115,7 +1190,7 @@ fn run_streaming_process_with_perm(
     if start < chunk.len && strings.len(&line_buf) < MaxLineBufBytes {
       tail_seg := chunk[start..]
       avail_lb := MaxLineBufBytes - strings.len(&line_buf)
-      if tail_seg.len > avail_lb { tail_seg = tail_seg[..avail_lb] }
+      if tail_seg.len > avail_lb { tail_seg = truncate_utf8_bytes(tail_seg, avail_lb) }
       strings.push(&line_buf, tail_seg)
     }
   }
@@ -1126,7 +1201,11 @@ fn run_streaming_process_with_perm(
     dispatch_stream_line(parser, eng, run_id, step_id, tail, &out, &agy_state, MaxStreamOutBytesTail)
   }
 
-  exit := process.wait(child, false) catch process.Exit{ code: 1, finished: true }
+  exit := if child_exit_cached.finished {
+    child_exit_cached
+  } else {
+    process.wait(child, false) catch process.Exit{ code: 1, finished: true }
+  }
   cancelled := is_run_cancelled(eng, run_id)
   final_out := resolve_streaming_final_output(
     parser,
@@ -1180,7 +1259,7 @@ fn push_split_args(args: []str, count: *usize, raw: str) {
     if pos >= s.len { break }
     start := pos
     for pos < s.len && s[pos] != ' ' && s[pos] != '\t' { pos += 1 }
-    if count.* + 2 < args.len {
+    if count.* + 4 < args.len {
       push_arg(args, count, s[start..pos])
     }
   }
@@ -1486,7 +1565,7 @@ fn run_claude_adapter(
   model := step.model
   if model.len == 0 { model = prov.model }
 
-  args_storage: [64]str
+  args_storage: [128]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "-p")
@@ -1539,7 +1618,10 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, "--append-system-prompt")
     push_arg(args_storage[..], &argc, step.system)
   }
-  mcp_path := write_runtime_mcp_config(eng)
+  run_ws: str = ""
+  run_rec := get_run(eng, run_id) catch { break RunRecord{} }
+  if run_rec.workspace.len > 0 { run_ws = run_rec.workspace }
+  mcp_path := write_runtime_mcp_config_for(eng, run_ws)
   if mcp_path.len > 0 {
     push_arg(args_storage[..], &argc, "--mcp-config")
     push_arg(args_storage[..], &argc, mcp_path)
@@ -1622,7 +1704,7 @@ fn run_codex_adapter(
     full_prompt = strings.format("{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [64]str
+  args_storage: [128]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "exec")
@@ -1752,7 +1834,7 @@ fn run_gemini_adapter(
     full_prompt = strings.format("{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [64]str
+  args_storage: [128]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "-p")
@@ -1829,7 +1911,7 @@ fn run_antigravity_adapter(
     full_prompt = strings.format("{}\n\n{}", step.system, prompt)
   }
 
-  args_storage: [64]str
+  args_storage: [128]str
   argc: usize = 0
   push_arg(args_storage[..], &argc, exe)
   push_arg(args_storage[..], &argc, "--output-format")
@@ -2124,6 +2206,13 @@ fn run_shell_step(
   command: str,
   cwd: str,
 ) StepOutputResult in region {
+  app_set := load_app_settings_fast(eng)
+  if app_set.dangerous_cmd_guard && is_dangerous_shell_cmd(command) {
+    return StepOutputResult{
+      ok: false,
+      error: "Blocked dangerous shell workflow step command (dangerous_cmd_guard enabled)",
+    }
+  }
   sh_found := process.find_executable("sh") catch ""
   sh_bin: str = sh_found
   if sh_bin.len == 0 { sh_bin = "/bin/sh" }

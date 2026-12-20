@@ -1,5 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
-import { api, openEventStream, setApiTarget } from "./api";
+import { api, getApiTarget, openEventStream, setApiTarget } from "./api";
 import {
   IconAlertTriangle,
   IconBranch,
@@ -24,12 +24,14 @@ import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type KeybindActionId,
   type KeybindMap,
-  defaultKeybinds,
+  type KeybindWhenContext,
   formatChord,
   loadKeybinds,
-  matchChord,
+  matchesAction,
+  resetAllKeybinds,
   saveKeybinds,
 } from "./keybinds";
+import { attachModalFocusTrap } from "./modalFocus";
 import { MachineSwitcher } from "./MachineSwitcher";
 import type { VerticalTabsFilter } from "./ThreadTabsSidebar";
 import {
@@ -98,6 +100,16 @@ function isSafeFloatingPreviewUrl(raw: string | null | undefined): boolean {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
       return false;
+    }
+    const targetUrl = getApiTarget()?.url;
+    if (targetUrl) {
+      try {
+        if (parsed.origin === new URL(targetUrl).origin) {
+          return false;
+        }
+      } catch {
+        // ignore invalid target URL
+      }
     }
     return true;
   } catch {
@@ -247,7 +259,7 @@ function AppMain() {
 
   const patchRunDetailFine = (rid: string, next: RunDetailResponse, bumpStatusMeta: boolean) => {
     detailsCache.set(rid, next);
-    latestDetailsSnapshot[rid] = next;
+    latestDetailsSnapshot = { ...latestDetailsSnapshot, [rid]: next };
     const sig = runDetailSignals.get(rid);
     if (sig) sig[1](next);
     if (bumpStatusMeta) {
@@ -264,13 +276,27 @@ function AppMain() {
     const next = typeof updater === "function" ? updater(prev) : updater;
     if (next === prev) return;
     const prevKeys = Object.keys(prev);
+    let openRunIds: Set<string> | null = null;
     for (let i = 0; i < prevKeys.length; i++) {
       const k = prevKeys[i];
       if (!(k in next)) {
         detailsCache.delete(k);
         const sig = runDetailSignals.get(k);
-        runDetailSignals.delete(k);
         if (sig) sig[1](undefined);
+        if (!openRunIds) {
+          openRunIds = new Set<string>();
+          const map = columnsByWs();
+          for (const ws of Object.keys(map)) {
+            const cols = map[ws] ?? [];
+            for (let c = 0; c < cols.length; c++) {
+              for (const rid of cols[c].runIds) openRunIds.add(rid);
+            }
+          }
+        }
+        // BUG-5: keep signal subscribed while referenced by warm mounted columns
+        if (!openRunIds.has(k)) {
+          runDetailSignals.delete(k);
+        }
       }
     }
     const nextKeys = Object.keys(next);
@@ -1180,9 +1206,8 @@ function AppMain() {
   };
 
   const resetKeybinds = () => {
-    const def = defaultKeybinds();
+    const def = resetAllKeybinds();
     setKeybinds(def);
-    saveKeybinds(def);
   };
 
   // Drag-and-Drop in Overview (columns & workspace rows)
@@ -1869,7 +1894,7 @@ function AppMain() {
 
   const validWorkflows = createMemo(() => workflows().filter((w) => w.valid));
 
-  // Global status counts across all open & settled threads (equality-guarded so streaming chunks don't churn topbar)
+  // Global status counts across all open & settled threads (PERF-1: O(R) over runs() + liveStatusById())
   const globalStatusCounts = createMemo(
     () => {
       let running = 0;
@@ -1879,6 +1904,7 @@ function AppMain() {
       let settled = 0;
       let firstRunning: RunRecord | null = null;
       let firstApproval: RunRecord | null = null;
+      const stMap = liveStatusById();
       const seen = new Set<string>();
       for (const r of runs()) {
         if (seen.has(r.id) || r.thread_kind === "subagent") continue;
@@ -1888,7 +1914,7 @@ function AppMain() {
           continue;
         }
         working += 1;
-        const liveStatus = detailsMap()[r.id]?.run.status ?? r.status;
+        const liveStatus = stMap[r.id] ?? r.status;
         if (liveStatus === "running") {
           running += 1;
           if (!firstRunning) firstRunning = r;
@@ -1912,6 +1938,28 @@ function AppMain() {
         a.firstApproval?.id === b.firstApproval?.id,
     },
   );
+
+  // PERF-1: Single O(R) per-workspace running/attention counts memo over runs() + liveStatusById()
+  const wsStatusCounts = createMemo(() => {
+    const stMap = liveStatusById();
+    const byWs = new Map<string, { running: number; attn: number }>();
+    for (const r of runs()) {
+      if (r.archived || r.thread_kind === "subagent") continue;
+      const ws = r.workspace || "main";
+      let rec = byWs.get(ws);
+      if (!rec) {
+        rec = { running: 0, attn: 0 };
+        byWs.set(ws, rec);
+      }
+      const s = stMap[r.id] ?? r.status;
+      if (s === "running") {
+        rec.running += 1;
+      } else if (s === "waiting_approval" || s === "waiting_input" || s === "rate_limited" || s === "failed") {
+        rec.attn += 1;
+      }
+    }
+    return byWs;
+  });
 
   const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
@@ -2860,6 +2908,9 @@ function AppMain() {
             delete nextMap[k];
             detailAccessOrder.delete(k);
             fullHistoryLoaded.delete(k);
+            autoTiledRunIds.delete(k);
+            detailReqSeq.delete(k);
+            lastSseRunEventAt.delete(k);
             overflow -= 1;
           }
         }
@@ -5059,6 +5110,8 @@ function AppMain() {
   );
 
   let machineSwitchSeq = 0;
+  // BUG-2: Hoisted outside streamEpoch effect so SSE reconnects don't lose dedup high-water marks; cleared only on switchActiveMachine()
+  const lastChunkEventIdByRun = new Map<string, number>();
 
   const loadBootstrap = async (expectedSeq = machineSwitchSeq) => {
     const seq = expectedSeq;
@@ -5237,6 +5290,8 @@ function AppMain() {
       detailAccessOrder.clear();
       detailReqSeq.clear();
       lastSseRunEventAt.clear();
+      autoTiledRunIds.clear();
+      lastChunkEventIdByRun.clear();
       pendingDbConfirmAfterComplete.clear();
       setLiveActivityHints({});
       clearThreadColumnCaches();
@@ -5328,12 +5383,14 @@ function AppMain() {
       const subagentTimers = new Set<ReturnType<typeof setTimeout>>();
       let onDuetEvent: (rawData: string) => void = () => {};
       const reconcileOnReconnect = (remoteSyncVer?: number) => {
+        const seq = machineSwitchSeq;
         api.clearRunsEtagCache();
         void refreshRunsAndUsage(true);
         if (!syncBootstrapped || remoteSyncVer === undefined || remoteSyncVer !== seenSyncVersion) {
           void api
             .syncStateGet()
             .then((remote) => {
+              if (seq !== machineSwitchSeq) return;
               if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
                 const applied = applyRemoteSyncState(JSON.stringify(remote), !syncBootstrapped);
                 if (applied) syncBootstrapped = true;
@@ -5439,7 +5496,6 @@ function AppMain() {
       const LIVE_EVENTS_CAP = 600;
       const STREAM_FLUSH_MIN_MS = 33;
       const pendingStreamByRun = new Map<string, EventRecord[]>();
-      const lastChunkEventIdByRun = new Map<string, number>();
       let streamFlushRaf: number | null = null;
       let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let lastStreamFlushAt = 0;
@@ -5682,6 +5738,8 @@ function AppMain() {
                 if (!next) next = { ...prev };
                 delete next[id];
                 detailAccessOrder.delete(id);
+                autoTiledRunIds.delete(id);
+                lastSseRunEventAt.delete(id);
                 // Invalidate any stale in-flight fetch so it cannot resurrect outdated data
                 bumpDetailSeq(id);
               }
@@ -5697,6 +5755,7 @@ function AppMain() {
         if (flushTimer) return;
         flushTimer = setTimeout(() => {
           flushTimer = null;
+          const seq = machineSwitchSeq;
           const ids = Array.from(pendingRuns);
           const doList = needsFullList;
           pendingRuns.clear();
@@ -5705,6 +5764,7 @@ function AppMain() {
             void api
               .runs()
               .then((all) => {
+                if (seq !== machineSwitchSeq) return;
                 setRuns(all);
                 syncRunsIntoColumns(all);
                 reconcileHydratedRunsFromList(all);
@@ -6001,7 +6061,9 @@ function AppMain() {
                 if (found) {
                   jumpToRun(found);
                 } else {
+                  const seq = machineSwitchSeq;
                   void api.runDetail(req.target).then((d) => {
+                    if (seq !== machineSwitchSeq) return;
                     setDetailsMap((prev) => ({ ...prev, [d.run.id]: d }));
                     jumpToRun(d.run);
                   }).catch(() => {});
@@ -6271,9 +6333,11 @@ function AppMain() {
               !autoTiledRunIds.has(ev.run_id)
             ) {
               autoTiledRunIds.add(ev.run_id);
+              const seq = machineSwitchSeq;
               void api
                 .runDetail(ev.run_id)
                 .then((d) => {
+                  if (seq !== machineSwitchSeq) return;
                   const parentId = d.run.parent_run_id;
                   if (d.run.thread_kind !== "subagent" || !parentId) return;
                   const ws = activeWorkspace();
@@ -6458,10 +6522,12 @@ function AppMain() {
         const now = Date.now();
         if (now - lastWakeSyncAt < 3000) return;
         lastWakeSyncAt = now;
+        const seq = machineSwitchSeq;
         void refreshRunsAndUsage();
         void api
           .syncStateGet()
           .then((remote) => {
+            if (seq !== machineSwitchSeq) return;
             if (remote.version > 0 && remote.workspaces_json && remote.workspaces_json !== "[]") {
               const applied = applyRemoteSyncState(JSON.stringify(remote), !syncBootstrapped);
               if (applied) syncBootstrapped = true;
@@ -6604,19 +6670,208 @@ function AppMain() {
 
       const onKeyDown = (e: KeyboardEvent) => {
         const kb = keybinds();
-        if (matchChord(e, kb.openPalette)) {
+        const aeEl = document.activeElement as HTMLElement | null;
+        const targetEl = (e.target as HTMLElement | null) ?? aeEl;
+        const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane"));
+        const inDiff = Boolean(targetEl?.closest(".diff-pane"));
+        const inInput = Boolean(
+          targetEl &&
+            (targetEl.tagName === "INPUT" ||
+              targetEl.tagName === "TEXTAREA" ||
+              targetEl.tagName === "SELECT" ||
+              targetEl.isContentEditable),
+        );
+        const hasModal = Boolean(
+          settingsOpen() ||
+            modalOpen() ||
+            openThreadOpen() ||
+            quickLaunchOpen() ||
+            importModalOpen() ||
+            connectModalOpen() ||
+            broadcastOpen() ||
+            shortcutsOpen() ||
+            projectCreatorOpen() ||
+            lightboxImage() ||
+            deviceHubOpen() ||
+            document.querySelector(
+              '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop',
+            ),
+        );
+        const curFocusedCol = focusedCol();
+        const curPaneId = curFocusedCol?.runIds[curFocusedCol.activePane] ?? curFocusedCol?.runIds[0];
+        const whenCtx: KeybindWhenContext = {
+          inInput,
+          inTerminal,
+          inDiff,
+          hasModal,
+          hasFocusedThread: Boolean(curPaneId && !isVirtualPaneId(curPaneId)),
+          overviewOpen: overviewMode(),
+          view: overviewMode() ? "overview" : zenFocusMode() ? "focus" : "strip",
+        };
+        const matchAct = (action: KeybindActionId) => matchesAction(e, action, kb, whenCtx);
+
+        // KB-2: allow standard bash readline Ctrl+K / Ctrl+O inside terminals
+        if (
+          inTerminal &&
+          e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "o")
+        ) {
+          return;
+        }
+
+        if (e.key === "Escape") {
+          // KB-4: Let SettingsModal cancel keybind recording before closing Settings
+          if (document.querySelector('[data-recording-keybind="true"]')) {
+            return;
+          }
+          if (ctxMenu()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setCtxMenu(null);
+            return;
+          }
+          if (broadcastOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setBroadcastOpen(false);
+            return;
+          }
+          if (openThreadOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpenThreadOpen(false);
+            return;
+          }
+          if (lightboxImage()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setLightboxImage(null);
+            return;
+          }
+          if (shortcutsOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setShortcutsOpen(false);
+            return;
+          }
+          if (projectCreatorOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setProjectCreatorOpen(false);
+            return;
+          }
+          if (quickLaunchOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setQuickLaunchOpen(false);
+            return;
+          }
+          if (deviceHubOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setDeviceHubOpen(false);
+            return;
+          }
+          if (settingsOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setSettingsOpen(false);
+            return;
+          }
+          if (minimizedDockOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setMinimizedDockOpen(false);
+            return;
+          }
+          if (attentionInboxOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setAttentionInboxOpen(false);
+            return;
+          }
+          if (layoutMenuOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setLayoutMenuOpen(false);
+            return;
+          }
+          if (newMenuOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setNewMenuOpen(false);
+            return;
+          }
+          if (machineMenuOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setMachineMenuOpen(false);
+            return;
+          }
+          if (wsMenuOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setWsMenuOpen(false);
+            setWsCreateOpen(false);
+            return;
+          }
+          if (modalOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setModalOpen(false);
+            return;
+          }
+          // FM-3: Never close Zen Focus, Overview, or Threads Sidebar while an inner modal/popup/find-bar is open
+          if (
+            e.defaultPrevented ||
+            importModalOpen() ||
+            connectModalOpen() ||
+            document.querySelector(
+              '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop, .glass-menu, .tp-find-bar, .term-find-bar, .mention-popover',
+            )
+          ) {
+            return;
+          }
+          if (settledDrawerOpen() && !vtabsPinned()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setSettledDrawerOpen(false);
+            return;
+          }
+          if (overviewMode()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOverviewMode(false);
+            return;
+          }
+          if (zenFocusMode()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setZenFocusMode(false);
+            return;
+          }
+          return;
+        }
+
+        // KB-4: Ignore global shortcuts (including openPalette / openThread / toggleVerticalTabs) when Settings is open
+        if (settingsOpen()) return;
+
+        if (matchAct("openPalette")) {
           e.preventDefault();
           setModalMode("palette");
           setModalOpen((v) => !v);
           return;
         }
-        if (matchChord(e, kb.openThread)) {
+        if (matchAct("openThread")) {
           e.preventDefault();
           if (openThreadOpen()) setOpenThreadOpen(false);
           else triggerOpenThread("", "all");
           return;
         }
-        if (matchChord(e, kb.toggleVerticalTabs)) {
+        if (matchAct("toggleVerticalTabs")) {
           e.preventDefault();
           if (settledDrawerOpen()) {
             if (vtabsPinned()) {
@@ -6632,84 +6887,6 @@ function AppMain() {
           }
           return;
         }
-        if (e.key === "Escape") {
-          if (ctxMenu()) {
-            setCtxMenu(null);
-            return;
-          }
-          if (broadcastOpen()) {
-            setBroadcastOpen(false);
-            return;
-          }
-          if (openThreadOpen()) {
-            setOpenThreadOpen(false);
-            return;
-          }
-          if (lightboxImage()) {
-            setLightboxImage(null);
-            return;
-          }
-          if (shortcutsOpen()) {
-            setShortcutsOpen(false);
-            return;
-          }
-          if (projectCreatorOpen()) {
-            setProjectCreatorOpen(false);
-            return;
-          }
-          if (quickLaunchOpen()) {
-            setQuickLaunchOpen(false);
-            return;
-          }
-          if (settingsOpen()) {
-            setSettingsOpen(false);
-            return;
-          }
-          if (minimizedDockOpen()) {
-            setMinimizedDockOpen(false);
-            return;
-          }
-          if (settledDrawerOpen() && !vtabsPinned()) {
-            setSettledDrawerOpen(false);
-            return;
-          }
-          if (attentionInboxOpen()) {
-            setAttentionInboxOpen(false);
-            return;
-          }
-          if (layoutMenuOpen()) {
-            setLayoutMenuOpen(false);
-            return;
-          }
-          if (newMenuOpen()) {
-            setNewMenuOpen(false);
-            return;
-          }
-          if (machineMenuOpen()) {
-            setMachineMenuOpen(false);
-            return;
-          }
-          if (wsMenuOpen()) {
-            setWsMenuOpen(false);
-            setWsCreateOpen(false);
-            return;
-          }
-          if (modalOpen()) {
-            setModalOpen(false);
-            return;
-          }
-          if (overviewMode()) {
-            setOverviewMode(false);
-            return;
-          }
-          if (zenFocusMode()) {
-            setZenFocusMode(false);
-            return;
-          }
-        }
-
-        // Ignore global shortcuts when Settings is open (so keybind recording / editing stays clean)
-        if (settingsOpen()) return;
 
         // Overview mode direct keyboard navigation: arrows / hjkl to browse all cards, Enter to open, S to settle
         if (
@@ -6781,13 +6958,13 @@ function AppMain() {
           }
         }
 
-        if (matchChord(e, kb.goHome)) {
+        if (matchAct("goHome")) {
           e.preventDefault();
           goHome();
           return;
         }
 
-        if (matchChord(e, kb.toggleLiveHome)) {
+        if (matchAct("toggleLiveHome")) {
           e.preventDefault();
           toggleLiveHome();
           return;
@@ -6850,13 +7027,13 @@ function AppMain() {
           return;
         }
 
-        // Hold Ctrl (alone) briefly to peek the horizontal 1..9 row switcher HUD & badges
+        // Hold Ctrl (alone) briefly to peek the horizontal 1..9 row switcher HUD & badges (KB-7: 280ms delay)
         if (e.key === "Control" && !e.repeat && !e.altKey && !e.shiftKey && !e.metaKey) {
           if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
           ctrlPeekTimer = window.setTimeout(() => {
             setCtrlPeek(true);
             ctrlPeekTimer = null;
-          }, 85);
+          }, 280);
           return;
         } else if (e.key !== "Control") {
           if (ctrlPeekTimer) {
@@ -6866,7 +7043,7 @@ function AppMain() {
           if (ctrlPeek()) setCtrlPeek(false);
         }
 
-        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges
+        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (KB-7: 280ms delay)
         if (
           e.key === "Alt" &&
           !e.repeat &&
@@ -6883,7 +7060,7 @@ function AppMain() {
           altPeekTimer = window.setTimeout(() => {
             setAltPeek(true);
             altPeekTimer = null;
-          }, 85);
+          }, 280);
           return;
         } else if (e.key !== "Alt" && !e.altKey) {
           if (altPeekTimer) {
@@ -6913,162 +7090,162 @@ function AppMain() {
         const cols = activeColumns();
         const idx = cols.findIndex((c) => c.id === focusedColId());
 
-        if (matchChord(e, kb.showShortcuts)) {
+        if (matchAct("showShortcuts")) {
           e.preventDefault();
           setShortcutsOpen((v) => !v);
-        } else if (matchChord(e, kb.reopenClosed)) {
+        } else if (matchAct("reopenClosed")) {
           e.preventDefault();
           reopenLastClosed();
-        } else if (matchChord(e, kb.quickLaunch)) {
+        } else if (matchAct("quickLaunch")) {
           e.preventDefault();
           toggleQuickLaunch();
-        } else if (matchChord(e, kb.jumpAttention)) {
+        } else if (matchAct("jumpAttention")) {
           e.preventDefault();
           jumpToNextAttention();
-        } else if (matchChord(e, kb.toggleInbox)) {
+        } else if (matchAct("toggleInbox")) {
           e.preventDefault();
           toggleInboxRail();
-        } else if (matchChord(e, kb.settleAndNext)) {
+        } else if (matchAct("settleAndNext")) {
           e.preventDefault();
           void settleFocusedThread(true);
-        } else if (matchChord(e, kb.settleFocused)) {
+        } else if (matchAct("settleFocused")) {
           e.preventDefault();
           void settleFocusedThread(false);
-        } else if (matchChord(e, kb.newWorktreeChat)) {
+        } else if (matchAct("newWorktreeChat")) {
           e.preventDefault();
           setOverviewMode(false);
           setZenFocusMode(false);
           spawnDraftColumn("quick", activeWorkspace(), "", undefined, undefined, true);
-        } else if (matchChord(e, kb.navBack)) {
+        } else if (matchAct("navBack")) {
           e.preventDefault();
           navigateHistory(-1);
-        } else if (matchChord(e, kb.navForward)) {
+        } else if (matchAct("navForward")) {
           e.preventDefault();
           navigateHistory(1);
-        } else if (matchChord(e, kb.approveAndNext)) {
+        } else if (matchAct("approveAndNext")) {
           e.preventDefault();
           void approveFocusedGate(true);
-        } else if (matchChord(e, kb.approveFocused)) {
+        } else if (matchAct("approveFocused")) {
           e.preventDefault();
           void approveFocusedGate(false);
-        } else if (matchChord(e, kb.toggleCollapse)) {
+        } else if (matchAct("toggleCollapse")) {
           e.preventDefault();
           if (idx >= 0) toggleCollapseColumn(cols[idx].id);
-        } else if (matchChord(e, kb.minimizeToDock)) {
+        } else if (matchAct("minimizeToDock")) {
           e.preventDefault();
           if (idx >= 0) {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) minimizeThreadToDock(paneRunId);
           }
-        } else if (matchChord(e, kb.toggleOverview)) {
+        } else if (matchAct("toggleOverview")) {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
-        } else if (matchChord(e, kb.toggleTopbar)) {
+        } else if (matchAct("toggleTopbar")) {
           e.preventDefault();
           toggleTopbarHidden();
-        } else if (matchChord(e, kb.toggleThreadInfo)) {
+        } else if (matchAct("toggleThreadInfo")) {
           e.preventDefault();
           toggleThreadInfoForRun();
-        } else if (matchChord(e, kb.toggleRail)) {
+        } else if (matchAct("toggleRail")) {
           e.preventDefault();
           toggleRailHidden();
-        } else if (matchChord(e, kb.toggleFocus)) {
+        } else if (matchAct("toggleFocus")) {
           e.preventDefault();
           setOverviewMode(false);
           if (focusedCol()) setZenFocusMode((v) => !v);
-        } else if (matchChord(e, kb.newChat)) {
+        } else if (matchAct("newChat")) {
           e.preventDefault();
           spawnDraftColumn("quick");
-        } else if (matchChord(e, kb.stackNewChat)) {
+        } else if (matchAct("stackNewChat")) {
           e.preventDefault();
           spawnStackedDraftBelow();
-        } else if (matchChord(e, kb.sideChat)) {
+        } else if (matchAct("sideChat")) {
           e.preventDefault();
           spawnSideChatForRun();
-        } else if (matchChord(e, kb.newTerminal)) {
+        } else if (matchAct("newTerminal")) {
           e.preventDefault();
           void spawnTerminalColumn();
-        } else if (matchChord(e, kb.openFiles)) {
+        } else if (matchAct("openFiles")) {
           e.preventDefault();
           spawnFilesColumn();
-        } else if (matchChord(e, kb.openDiff)) {
+        } else if (matchAct("openDiff")) {
           e.preventDefault();
           spawnDiffColumn();
-        } else if (matchChord(e, kb.openPreview)) {
+        } else if (matchAct("openPreview")) {
           e.preventDefault();
           spawnPreviewColumn();
-        } else if (matchChord(e, kb.openComputerUse)) {
+        } else if (matchAct("openComputerUse")) {
           e.preventDefault();
           spawnComputerColumn();
-        } else if (matchChord(e, kb.openSettings)) {
+        } else if (matchAct("openSettings")) {
           e.preventDefault();
           if (!settingsOpen()) setSettingsTab("general");
           setSettingsOpen((v) => !v);
-        } else if (matchChord(e, kb.openLab)) {
+        } else if (matchAct("openLab")) {
           e.preventDefault();
           setModalMode("lab");
           setModalOpen((v) => !v);
-        } else if (matchChord(e, kb.moveColWsDown)) {
+        } else if (matchAct("moveColWsDown")) {
           e.preventDefault();
           moveFocusedColumnAcrossWorkspace(1);
-        } else if (matchChord(e, kb.moveColWsUp)) {
+        } else if (matchAct("moveColWsUp")) {
           e.preventDefault();
           moveFocusedColumnAcrossWorkspace(-1);
-        } else if (matchChord(e, kb.movePaneDown)) {
+        } else if (matchAct("movePaneDown")) {
           e.preventDefault();
           if (idx >= 0) movePaneInColumn(cols[idx].id, 1);
-        } else if (matchChord(e, kb.movePaneUp)) {
+        } else if (matchAct("movePaneUp")) {
           e.preventDefault();
           if (idx >= 0) movePaneInColumn(cols[idx].id, -1);
-        } else if (matchChord(e, kb.moveWsDown)) {
+        } else if (matchAct("moveWsDown")) {
           e.preventDefault();
           moveWorkspaceOrder(activeWorkspace(), 1);
-        } else if (matchChord(e, kb.moveWsUp)) {
+        } else if (matchAct("moveWsUp")) {
           e.preventDefault();
           moveWorkspaceOrder(activeWorkspace(), -1);
-        } else if (matchChord(e, kb.wsDown) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown")) {
+        } else if (matchAct("wsDown") || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown")) {
           e.preventDefault();
           focusWindowOrWorkspace(1);
-        } else if (matchChord(e, kb.wsUp) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp")) {
+        } else if (matchAct("wsUp") || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp")) {
           e.preventDefault();
           focusWindowOrWorkspace(-1);
-        } else if (matchChord(e, kb.consumeOrExpelLeft)) {
+        } else if (matchAct("consumeOrExpelLeft")) {
           e.preventDefault();
           if (idx >= 0) consumeOrExpelWindow(cols[idx].id, -1);
-        } else if (matchChord(e, kb.consumeOrExpelRight)) {
+        } else if (matchAct("consumeOrExpelRight")) {
           e.preventDefault();
           if (idx >= 0) consumeOrExpelWindow(cols[idx].id, 1);
-        } else if (matchChord(e, kb.toggleTabbed)) {
+        } else if (matchAct("toggleTabbed")) {
           e.preventDefault();
           if (idx >= 0) toggleColumnTabbed(cols[idx].id);
-        } else if (matchChord(e, kb.moveColLeft) || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
+        } else if (matchAct("moveColLeft") || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
           e.preventDefault();
           if (idx > 0) moveColumn(cols[idx].id, -1);
-        } else if (matchChord(e, kb.moveColRight) || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
+        } else if (matchAct("moveColRight") || (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
           e.preventDefault();
           if (idx >= 0 && idx < cols.length - 1) moveColumn(cols[idx].id, 1);
-        } else if (matchChord(e, kb.focusLeft) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
+        } else if (matchAct("focusLeft") || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")) {
           e.preventDefault();
           if (idx > 0) focusColumn(cols[idx - 1].id);
-        } else if (matchChord(e, kb.focusRight) || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
+        } else if (matchAct("focusRight") || (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")) {
           e.preventDefault();
           if (idx >= 0 && idx < cols.length - 1) focusColumn(cols[idx + 1].id);
-        } else if (matchChord(e, kb.cycleWidth)) {
+        } else if (matchAct("cycleWidth")) {
           e.preventDefault();
           if (idx >= 0) cycleColumnWidth(cols[idx].id);
-        } else if (matchChord(e, kb.consumeRight)) {
+        } else if (matchAct("consumeRight")) {
           e.preventDefault();
           if (idx >= 0) consumeRightColumn(cols[idx].id);
-        } else if (matchChord(e, kb.expelPane)) {
+        } else if (matchAct("expelPane")) {
           e.preventDefault();
           if (idx >= 0) {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) expelPane(col.id, paneRunId);
           }
-        } else if (matchChord(e, kb.stopResponse)) {
+        } else if (matchAct("stopResponse")) {
           // Stop active response in the focused thread (default Alt+.)
           if (idx >= 0) {
             const col = cols[idx];
@@ -7080,15 +7257,29 @@ function AppMain() {
                 .then(async () => {
                   await Promise.all([ensureRunDetail(paneRunId), refreshRunsAndUsage()]);
                 })
-                .catch(() => {});
+                .catch((err) => {
+                  showError(err instanceof Error ? err.message : "Failed to stop active response");
+                });
             }
           }
-        } else if (matchChord(e, kb.closePane)) {
+        } else if (matchAct("closePane")) {
           e.preventDefault();
           if (idx >= 0) {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
-            if (paneRunId) closePane(col.id, paneRunId);
+            if (paneRunId) {
+              if (paneRunId.startsWith("term-")) {
+                // FS-1: route through TerminalPane's inline confirmation bar for running shells
+                const closeEvt = new CustomEvent("duet:request-close-terminal", {
+                  detail: { termId: paneRunId },
+                  cancelable: true,
+                });
+                const handled = !window.dispatchEvent(closeEvt);
+                if (!handled) closePane(col.id, paneRunId);
+              } else {
+                closePane(col.id, paneRunId);
+              }
+            }
           }
         } else if (
           !e.defaultPrevented &&
@@ -7097,6 +7288,7 @@ function AppMain() {
           !e.metaKey &&
           !e.altKey &&
           e.key.length === 1 &&
+          e.key !== " " &&
           !overviewMode() &&
           !modalOpen() &&
           !openThreadOpen() &&
@@ -7106,13 +7298,16 @@ function AppMain() {
           !broadcastOpen() &&
           !shortcutsOpen() &&
           !projectCreatorOpen() &&
+          !deviceHubOpen() &&
           !lightboxImage() &&
           !ctxMenu() &&
           !wsMenuOpen() &&
           !layoutMenuOpen() &&
           !newMenuOpen() &&
           !machineMenuOpen() &&
-          !document.querySelector(".modal-backdrop, .glass-menu")
+          !document.querySelector(
+            '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop, .glass-menu',
+          )
         ) {
           // Discord-style type-to-focus: starting to type while viewing a thread
           // focuses its composer bar and inserts the first keystroke without dropping it.
@@ -7124,13 +7319,10 @@ function AppMain() {
               el.tagName === "TEXTAREA" ||
               el.tagName === "SELECT" ||
               el.isContentEditable ||
-              !!el.closest(".xterm, .xterm-screen, .cm-editor, .monaco-editor, .cu-pane, .preview-pane, .files-pane"));
-          const isSpaceOnInteractive =
-            e.key === " " &&
-            !!target?.closest(
-              "button, a[href], summary, [role='button'], [role='menuitem'], [role='checkbox'], [role='switch']",
-            );
-          if (!isEditable(ae) && !isEditable(target) && !isSpaceOnInteractive) {
+              !!el.closest(
+                ".xterm, .xterm-screen, .cm-editor, .monaco-editor, .cu-pane, .preview-pane, .files-pane, .prompt-card, .diff-pane",
+              ));
+          if (!isEditable(ae) && !isEditable(target)) {
             const ta = findFocusedComposerTextarea();
             if (ta) {
               e.preventDefault();
@@ -8673,9 +8865,11 @@ function AppMain() {
 
   const reconcileRunsLight = async (force = false) => {
     if (runsReconcileInFlight && !force) return;
+    const seq = machineSwitchSeq;
     runsReconcileInFlight = true;
     try {
       const all = await api.runs(force);
+      if (seq !== machineSwitchSeq) return;
       lastRunsReconcileAt = Date.now();
       if (all !== runs()) {
         setRuns(all);
@@ -8690,8 +8884,10 @@ function AppMain() {
   };
 
   const refreshRunsAndUsage = async (force = false) => {
+    const seq = machineSwitchSeq;
     try {
       const [all, u] = await Promise.all([api.runs(force), api.usageSummary()]);
+      if (seq !== machineSwitchSeq) return;
       lastRunsReconcileAt = Date.now();
       if (all !== runs()) {
         setRuns(all);
@@ -8754,7 +8950,22 @@ function AppMain() {
     }
   };
 
+  const runMetaFieldSeq = new Map<string, number>();
+
   const updateRunMetaAction = (runId: string, patch: { title?: string; pinned?: boolean }) => {
+    const existing = runsById().get(runId) ?? detailsMap()[runId]?.run;
+    const prevTitle = existing?.title;
+    const prevPinned = existing?.pinned;
+    let titleSeq = 0;
+    let pinnedSeq = 0;
+    if (patch.title !== undefined) {
+      titleSeq = (runMetaFieldSeq.get(`${runId}:title`) ?? 0) + 1;
+      runMetaFieldSeq.set(`${runId}:title`, titleSeq);
+    }
+    if (patch.pinned !== undefined) {
+      pinnedSeq = (runMetaFieldSeq.get(`${runId}:pinned`) ?? 0) + 1;
+      runMetaFieldSeq.set(`${runId}:pinned`, pinnedSeq);
+    }
     setRuns((prev) =>
       prev.map((r) =>
         r.id === runId
@@ -8781,7 +8992,42 @@ function AppMain() {
         },
       };
     });
-    void api.updateRunMeta(runId, patch).catch((err) => showError(err.message));
+    void api.updateRunMeta(runId, patch).catch((err) => {
+      // BUG-4: rollback only fields not superseded by newer queued patches
+      const revertTitle =
+        patch.title !== undefined && runMetaFieldSeq.get(`${runId}:title`) === titleSeq;
+      const revertPinned =
+        patch.pinned !== undefined && runMetaFieldSeq.get(`${runId}:pinned`) === pinnedSeq;
+      if (revertTitle || revertPinned) {
+        setRuns((prev) =>
+          prev.map((r) =>
+            r.id === runId
+              ? {
+                  ...r,
+                  title: revertTitle ? (prevTitle ?? "") : r.title,
+                  pinned: revertPinned ? Boolean(prevPinned) : r.pinned,
+                }
+              : r,
+          ),
+        );
+        setDetailsMap((prev) => {
+          const cur = prev[runId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [runId]: {
+              ...cur,
+              run: {
+                ...cur.run,
+                title: revertTitle ? (prevTitle ?? "") : cur.run.title,
+                pinned: revertPinned ? Boolean(prevPinned) : cur.run.pinned,
+              },
+            },
+          };
+        });
+      }
+      showError(err instanceof Error ? err.message : "Failed updating thread metadata");
+    });
   };
 
   const forkRunAction = async (runId: string, stepId = "", ws = activeWorkspace()) => {
@@ -12022,6 +12268,7 @@ function AppMain() {
               setOverviewMode((v) => !v);
             }}
             title="Expanded-out Workspace Overview (Alt+O)"
+            aria-label="Toggle Workspace Overview"
           >
             <IconGrid size={14} />
             <span class="alt-kbd-hint" aria-hidden="true">
@@ -12054,6 +12301,7 @@ function AppMain() {
               setModalOpen(true);
             }}
             title="Command Palette (⌘K)"
+            aria-label="Open Command Palette"
           >
             <span class="kbd">⌘K</span>
           </button>
@@ -12066,6 +12314,7 @@ function AppMain() {
               setSettingsOpen((v) => !v);
             }}
             title="Settings (Alt+,)"
+            aria-label="Open Settings"
           >
             <IconSettings size={14} />
             <span class="alt-kbd-hint" aria-hidden="true">
@@ -12155,6 +12404,7 @@ function AppMain() {
               type="button"
               class="ws-dot-add"
               title="Open or create project workspace"
+              aria-label="Open or create project workspace"
               onClick={(e) => {
                 e.stopPropagation();
                 openProjectCreator("open");
@@ -12187,23 +12437,11 @@ function AppMain() {
                 const runningCount = () =>
                   isHome()
                     ? globalStatusCounts().running
-                    : runs().filter(
-                        (r) =>
-                          !r.archived &&
-                          r.thread_kind !== "subagent" &&
-                          (r.workspace || "main") === ws() &&
-                          (detailsMap()[r.id]?.run.status ?? r.status) === "running",
-                      ).length;
+                    : (wsStatusCounts().get(ws())?.running ?? 0);
                 const attnCount = () =>
                   isHome()
                     ? globalStatusCounts().approval
-                    : runs().filter((r) => {
-                        if (r.archived || r.thread_kind === "subagent" || (r.workspace || "main") !== ws()) {
-                          return false;
-                        }
-                        const s = detailsMap()[r.id]?.run.status ?? r.status;
-                        return s === "waiting_approval" || s === "waiting_input" || s === "rate_limited" || s === "failed";
-                      }).length;
+                    : (wsStatusCounts().get(ws())?.attn ?? 0);
                 return (
                   <>
                     <button
@@ -12359,6 +12597,11 @@ function AppMain() {
           onSweepAll={() => void settleAllAction(activeWorkspace())}
           onDeleteRun={(id) =>
             void api.deleteRun(id).then(() => {
+              autoTiledRunIds.delete(id);
+              detailReqSeq.delete(id);
+              lastSseRunEventAt.delete(id);
+              detailAccessOrder.delete(id);
+              lastChunkEventIdByRun.delete(id);
               setLiveActivityHints((prev) => {
                 if (!(id in prev)) return prev;
                 const next = { ...prev };
@@ -13361,7 +13604,7 @@ function AppMain() {
                         : col();
                     const keyNum = () => i() + 1;
                     const firstId = () => displayCol().runIds[displayCol().activePane] ?? displayCol().runIds[0];
-                    const run = () => detailsMap()[firstId()]?.run ?? runsById().get(firstId());
+                    const run = () => runsById().get(firstId());
                     const status = () => columnPrimaryStatus(displayCol());
                     const label = () => {
                       const id = firstId();
@@ -13410,8 +13653,7 @@ function AppMain() {
                 <For each={minimapSlice().cols} keyed={(c) => c.id}>
                   {(col) => {
                     const firstId = () => col().runIds[0];
-                    const run = () =>
-                      detailsMap()[firstId()]?.run ?? runsById().get(firstId());
+                    const run = () => runsById().get(firstId());
                     const status = () => columnPrimaryStatus(col());
                     const title = () => {
                       const id = firstId();
@@ -13717,6 +13959,7 @@ function AppMain() {
             runs={runs()}
             workflows={workflows()}
             workspaces={visibleWorkspaces()}
+            keybinds={keybinds()}
             onClose={() => setModalOpen(false)}
             onSelectRun={jumpToRun}
             onGoHome={() => goHome()}
@@ -14201,7 +14444,18 @@ function AppMain() {
       {/* Mobile Device Hub Modal */}
       <Show when={deviceHubOpen()}>
         <div class="parity-modal-backdrop" onClick={() => setDeviceHubOpen(false)}>
-          <div class="parity-modal" onClick={(e) => e.stopPropagation()} style="height: 82vh;">
+          <div
+            ref={(el) => {
+              const cleanup = attachModalFocusTrap(el);
+              onCleanup(cleanup);
+            }}
+            class="parity-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile Device Hub"
+            onClick={(e) => e.stopPropagation()}
+            style="height: 82vh;"
+          >
             <Loading fallback={<div class="parity-modal-body">Loading Device Hub…</div>}>
               <DevicePane
                 hidden={!deviceHubOpen()}
@@ -14237,10 +14491,11 @@ function AppMain() {
                   }
                 }}
                 title="Pop into separate window"
+                aria-label="Pop preview into separate window"
               >
                 ↗
               </button>
-              <button type="button" class="mini-btn" onClick={() => setFloatingPreviewUrl(null)} title="Close mini-player">
+              <button type="button" class="mini-btn" onClick={() => setFloatingPreviewUrl(null)} title="Close mini-player" aria-label="Close floating preview">
                 ×
               </button>
             </div>

@@ -279,6 +279,16 @@ export function saveKeybindsV2(config: KeybindConfigV2): void {
   saveKeybinds(config.bindings);
 }
 
+/** Resets primary bindings to defaults AND clears all V2 extra bindings and when clauses. */
+export function resetAllKeybinds(): KeybindMap {
+  const defaults = defaultKeybinds();
+  cachedV2Extras = {};
+  cachedV2When = {};
+  v2Loaded = true;
+  saveKeybinds(defaults);
+  return defaults;
+}
+
 export function getChord(action: KeybindActionId, map?: KeybindMap): string {
   const m = map ?? loadKeybinds();
   if (typeof m[action] === "string") return m[action];
@@ -434,10 +444,21 @@ function normalizeKeyName(key: string, code?: string): string {
   return key;
 }
 
-const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS"]);
+const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "OS", "AltGraph"]);
+
+export function isAltGraphOrComposing(e: KeyboardEvent): boolean {
+  return Boolean(
+    e.isComposing ||
+      e.keyCode === 229 ||
+      e.key === "Process" ||
+      e.key === "AltGraph" ||
+      e.getModifierState?.("AltGraph"),
+  );
+}
 
 /** Converts a KeyboardEvent into a canonical chord string like "Alt+Shift+J" or null for bare modifiers. */
 export function eventToChord(e: KeyboardEvent): string | null {
+  if (isAltGraphOrComposing(e)) return null;
   if (MODIFIER_KEYS.has(e.key)) return null;
   const parts: string[] = [];
   if (e.ctrlKey) parts.push("Ctrl");
@@ -512,6 +533,7 @@ function splitChordTokens(chord: string): string[] {
 
 export function matchChord(e: KeyboardEvent, chord: string): boolean {
   if (!chord) return false;
+  if (isAltGraphOrComposing(e)) return false;
   const tokens = splitChordTokens(chord);
   if (tokens.length === 0) return false;
 
@@ -567,11 +589,28 @@ export function matchesAction(
   ctx?: KeybindWhenContext,
   cfg?: Partial<KeybindConfigV2>,
 ): boolean {
+  if (isAltGraphOrComposing(e)) return false;
   const clause = getWhenClause(action, cfg?.whenClauses);
   if (clause && !evaluateWhenClause(clause, ctx)) return false;
   const chords = getChordsForAction(action, map ?? cfg?.bindings, cfg?.extraBindings);
   for (const ch of chords) {
     if (matchChord(e, ch)) return true;
+  }
+  return false;
+}
+
+/** Returns true if the KeyboardEvent matches any explicitly bound Duet action chord (optionally filtered by context). */
+export function matchesAnyBoundAction(
+  e: KeyboardEvent,
+  map?: KeybindMap,
+  ctx?: KeybindWhenContext,
+  excludeActions?: ReadonlySet<KeybindActionId>,
+): boolean {
+  if (isAltGraphOrComposing(e)) return false;
+  const kb = map ?? loadKeybinds();
+  for (const def of KEYBIND_DEFS) {
+    if (excludeActions?.has(def.id)) continue;
+    if (matchesAction(e, def.id, kb, ctx)) return true;
   }
   return false;
 }

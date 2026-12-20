@@ -413,15 +413,29 @@ fn has_shell_metachars(s: str) bool {
 
 fn is_safe_app_binary_name(name: str) bool {
   if name.len == 0 || name.len > 128 { return false }
-  if strings.contains(name, "..") || name[0] == '-' { return false }
+  // Disallow path separators, traversal, and leading flags — only bare desktop app names or .desktop IDs.
+  if strings.contains(name, "..") || strings.contains(name, "/") || strings.contains(name, "\\") || name[0] == '-' {
+    return false
+  }
   for i in 0..name.len {
     ch := name[i]
     ok :=
       (ch >= 'a' && ch <= 'z') ||
       (ch >= 'A' && ch <= 'Z') ||
       (ch >= '0' && ch <= '9') ||
-      ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == '+'
+      ch == '_' || ch == '-' || ch == '.' || ch == '+'
     if !ok { return false }
+  }
+  // Never allow launching shells, interpreters, or arbitrary network/system utilities via launch_app.
+  if name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "fish" ||
+    name == "python" || name == "python3" || name == "perl" || name == "ruby" || name == "node" ||
+    name == "bun" || name == "deno" || name == "php" || name == "lua" || name == "env" ||
+    name == "curl" || name == "wget" || name == "nc" || name == "ncat" || name == "socat" ||
+    name == "ssh" || name == "scp" || name == "rsync" || name == "sudo" || name == "su" ||
+    name == "doas" || name == "rm" || name == "dd" || name == "chmod" || name == "chown" ||
+    name == "awk" || name == "sed" || name == "xargs" || name == "find" || name == "kill"
+  {
+    return false
   }
   return true
 }

@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { attachModalFocusTrap } from "./modalFocus";
 import { api } from "./api";
 
 const SNOOZE_PRESETS_KEY = "duet.snoozePresets.v1";
@@ -141,6 +142,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
   const [limitAutoResume, setLimitAutoResume] = createSignal(false);
   const [submitting, setSubmitting] = createSignal(false);
   const [errMsg, setErrMsg] = createSignal("");
+  let dialogRef: HTMLDivElement | undefined;
 
   createEffect(
     () => props.open,
@@ -163,7 +165,11 @@ export function SnoozeModal(props: SnoozeModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -298,8 +304,10 @@ export function SnoozeModal(props: SnoozeModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="ql-modal proj-modal snooze-modal"
           role="dialog"
+          aria-modal="true"
           aria-label="Snooze thread"
           style="width:min(500px, 100%);"
           onMouseDown={(e) => e.stopPropagation()}

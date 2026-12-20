@@ -13,7 +13,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { FileReadResponse, FileTreeEntry, PairedHost } from "./types";
 
 interface FilesScreenProps {
@@ -54,6 +54,8 @@ export function FilesScreen({
   const [fileData, setFileData] = useState<FileReadResponse | null>(null);
   const [loadingTree, setLoadingTree] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [treeErr, setTreeErr] = useState("");
+  const [fileErr, setFileErr] = useState("");
   const [copied, setCopied] = useState(false);
 
   const mountedRef = useRef(true);
@@ -79,13 +81,15 @@ export function FilesScreen({
   const loadTree = useCallback(async () => {
     const seq = ++treeSeqRef.current;
     setLoadingTree(true);
+    setTreeErr("");
     try {
       const items = await duetApi.filesTree(host, activeDir);
       if (!mountedRef.current || treeSeqRef.current !== seq) return;
-      setTree(items);
-    } catch {
+      setTree(Array.isArray(items) ? items : []);
+    } catch (err) {
       if (!mountedRef.current || treeSeqRef.current !== seq) return;
       setTree([]);
+      setTreeErr(err instanceof Error ? err.message : "Could not load file list");
     } finally {
       if (mountedRef.current && treeSeqRef.current === seq) {
         setLoadingTree(false);
@@ -100,13 +104,15 @@ export function FilesScreen({
       setSelectedPath(path);
       setHighlightLine(line);
       setLoadingFile(true);
+      setFileErr("");
       try {
         const res = await duetApi.filesRead(host, path, targetDir);
         if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(res);
-      } catch {
+      } catch (err) {
         if (!mountedRef.current || fileSeqRef.current !== seq) return;
         setFileData(null);
+        setFileErr(err instanceof Error ? err.message : "Could not load file");
       } finally {
         if (mountedRef.current && fileSeqRef.current === seq) {
           setLoadingFile(false);
@@ -225,7 +231,11 @@ export function FilesScreen({
               {selectedPath}
             </Text>
             <Text style={[styles.fileMeta, { color: theme.textMuted }]}>
-              {fileData ? `${(fileData.size / 1024).toFixed(1)} KB` : "Loading…"}
+              {fileData
+                ? `${((fileData.size ?? 0) / 1024).toFixed(1)} KB`
+                : fileErr
+                  ? "Error"
+                  : "Loading…"}
               {highlightLine > 0 ? ` · L${highlightLine}` : ""}
             </Text>
           </View>
@@ -240,6 +250,16 @@ export function FilesScreen({
         {loadingFile ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.accent} />
+          </View>
+        ) : fileErr ? (
+          <View style={styles.center}>
+            <Text style={[styles.errTxt, { color: theme.err }]}>{fileErr}</Text>
+            <Pressable
+              style={[styles.retryBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+              onPress={() => void openFile(selectedPath, highlightLine)}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.text }]}>Retry</Text>
+            </Pressable>
           </View>
         ) : fileData?.binary ? (
           <View style={styles.center}>
@@ -264,7 +284,6 @@ export function FilesScreen({
               initialNumToRender={40}
               maxToRenderPerBatch={32}
               windowSize={9}
-              removeClippedSubviews
               ListFooterComponent={
                 totalLines > lines.length ? (
                   <View style={[styles.truncNotice, { borderTopColor: theme.border }]}>
@@ -336,6 +355,16 @@ export function FilesScreen({
         <View style={styles.center}>
           <ActivityIndicator color={theme.accent} />
         </View>
+      ) : treeErr ? (
+        <View style={styles.center}>
+          <Text style={[styles.errTxt, { color: theme.err }]}>{treeErr}</Text>
+          <Pressable
+            style={[styles.retryBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
+            onPress={() => void loadTree()}
+          >
+            <Text style={[styles.miniPillTxt, { color: theme.text }]}>Retry</Text>
+          </Pressable>
+        </View>
       ) : (
         <FlatList
           data={visibleFiles}
@@ -382,7 +411,7 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   rowName: { fontSize: 13.5, fontWeight: "500" },
-  rowPath: { fontSize: 11.5, fontFamily: "monospace" },
+  rowPath: { fontSize: 11.5, fontFamily: MONO_FONT },
   viewerHead: {
     flexDirection: "row",
     alignItems: "center",
@@ -398,7 +427,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   backGlyph: { fontSize: 24, lineHeight: 26, fontWeight: "300" },
-  filePath: { fontSize: 13, fontWeight: "600", fontFamily: "monospace" },
+  filePath: { fontSize: 13, fontWeight: "600", fontFamily: MONO_FONT },
   fileMeta: { fontSize: 11, marginTop: 1 },
   miniPill: {
     paddingHorizontal: 10,
@@ -418,17 +447,24 @@ const styles = StyleSheet.create({
     width: 38,
     textAlign: "right",
     marginRight: 12,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
     fontSize: 11.5,
   },
-  lnTxt: { fontFamily: "monospace", fontSize: 12, lineHeight: 18 },
-  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 32 },
+  lnTxt: { fontFamily: MONO_FONT, fontSize: 12, lineHeight: 18 },
+  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 10 },
   emptyTxt: { fontSize: 13 },
+  errTxt: { fontSize: 13, textAlign: "center" },
+  retryBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
   truncNotice: {
     marginTop: 8,
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  truncTxt: { fontSize: 11.5, fontFamily: "monospace" },
+  truncTxt: { fontSize: 11.5, fontFamily: MONO_FONT },
 });

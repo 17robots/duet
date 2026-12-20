@@ -557,11 +557,22 @@ function UnifiedDiffView(props: {
     },
   );
 
+  const [wrapRenderLimit, setWrapRenderLimit] = createSignal(400);
+
+  createEffect(
+    () => [props.diff, props.wrapLines] as const,
+    () => {
+      setWrapRenderLimit(400);
+    },
+  );
+
   createEffect(
     () => hlReady(),
     (ready) => {
       if (ready) return;
-      void loadHighlighter().then(() => setHlReady(true));
+      void loadHighlighter()
+        .then(() => setHlReady(true))
+        .catch(() => {});
     },
   );
 
@@ -587,8 +598,17 @@ function UnifiedDiffView(props: {
 
   const windowedUnified = createMemo(() => {
     const all = parsedLines();
-    if (props.wrapLines || all.length <= DIFF_WINDOW_THRESHOLD) {
-      return { items: all, topPad: 0, bottomPad: 0 };
+    if (props.wrapLines) {
+      const cap = wrapRenderLimit();
+      return {
+        items: all.length > cap ? all.slice(0, cap) : all,
+        topPad: 0,
+        bottomPad: 0,
+        truncatedCount: Math.max(0, all.length - cap),
+      };
+    }
+    if (all.length <= DIFF_WINDOW_THRESHOLD) {
+      return { items: all, topPad: 0, bottomPad: 0, truncatedCount: 0 };
     }
     const top = Math.max(0, scrollTop());
     const vh = Math.max(400, viewportH());
@@ -598,13 +618,23 @@ function UnifiedDiffView(props: {
       items: all.slice(startIdx, endIdx),
       topPad: startIdx * DIFF_ROW_PX,
       bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
+      truncatedCount: 0,
     };
   });
 
   const windowedSplit = createMemo(() => {
     const all = splitRows();
-    if (props.wrapLines || all.length <= DIFF_WINDOW_THRESHOLD) {
-      return { items: all, topPad: 0, bottomPad: 0 };
+    if (props.wrapLines) {
+      const cap = wrapRenderLimit();
+      return {
+        items: all.length > cap ? all.slice(0, cap) : all,
+        topPad: 0,
+        bottomPad: 0,
+        truncatedCount: Math.max(0, all.length - cap),
+      };
+    }
+    if (all.length <= DIFF_WINDOW_THRESHOLD) {
+      return { items: all, topPad: 0, bottomPad: 0, truncatedCount: 0 };
     }
     const top = Math.max(0, scrollTop());
     const vh = Math.max(400, viewportH());
@@ -614,6 +644,7 @@ function UnifiedDiffView(props: {
       items: all.slice(startIdx, endIdx),
       topPad: startIdx * DIFF_ROW_PX,
       bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
+      truncatedCount: 0,
     };
   });
 
@@ -739,7 +770,7 @@ function UnifiedDiffView(props: {
                         inRange()
                           ? "background:rgba(125,211,252,0.16);outline:1px solid rgba(125,211,252,0.32);"
                           : props.wrapLines
-                            ? "white-space:pre-wrap;min-width:0;"
+                            ? "white-space:pre-wrap;min-width:0;content-visibility:auto;contain-intrinsic-size:auto 22px;"
                             : undefined
                       }
                     >
@@ -748,6 +779,7 @@ function UnifiedDiffView(props: {
                           type="button"
                           class="diff-comment-btn"
                           title="Click to comment · Shift+click another line for a multi-line range"
+                          aria-label="Add review comment on this line"
                           onClick={(e) => handleUnifiedLineSelect(row, e.shiftKey)}
                         >
                           +
@@ -756,20 +788,38 @@ function UnifiedDiffView(props: {
                       <Show when={row.commentable}>
                         <span
                           class="diff-ln diff-ln-old"
+                          role={canComment() ? "button" : undefined}
+                          tabindex={canComment() ? 0 : undefined}
+                          aria-label={canComment() && row.oldNum ? `Comment on old line ${row.oldNum}` : undefined}
                           title={canComment() ? "Click or Shift+click for range comment" : undefined}
                           style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:6px;color:var(--text-dim);opacity:0.62;user-select:none;cursor:pointer;font-size:10.5px;"
                           onClick={(e) => {
                             if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
+                          }}
+                          onKeyDown={(e) => {
+                            if (canComment() && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              handleUnifiedLineSelect(row, e.shiftKey);
+                            }
                           }}
                         >
                           {row.oldNum || ""}
                         </span>
                         <span
                           class="diff-ln diff-ln-new"
+                          role={canComment() ? "button" : undefined}
+                          tabindex={canComment() ? 0 : undefined}
+                          aria-label={canComment() && row.newNum ? `Comment on line ${row.newNum}` : undefined}
                           title={canComment() ? "Click or Shift+click for range comment" : undefined}
                           style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:8px;margin-right:6px;border-right:1px solid var(--border);color:var(--text-dim);opacity:0.72;user-select:none;cursor:pointer;font-size:10.5px;"
                           onClick={(e) => {
                             if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
+                          }}
+                          onKeyDown={(e) => {
+                            if (canComment() && (e.key === "Enter" || e.key === " ")) {
+                              e.preventDefault();
+                              handleUnifiedLineSelect(row, e.shiftKey);
+                            }
                           }}
                         >
                           {row.newNum || ""}
@@ -938,6 +988,17 @@ function UnifiedDiffView(props: {
             <Show when={windowedUnified().bottomPad > 0}>
               <div style={{ height: `${windowedUnified().bottomPad}px` }} aria-hidden="true" />
             </Show>
+            <Show when={windowedUnified().truncatedCount > 0}>
+              <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;">
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setWrapRenderLimit((n) => n + 400)}
+                >
+                  Show 400 more lines ({windowedUnified().truncatedCount} remaining)
+                </button>
+              </div>
+            </Show>
           </div>
         }
       >
@@ -976,7 +1037,14 @@ function UnifiedDiffView(props: {
                       </div>
                     }
                   >
-                    <div class="diff-split-row">
+                    <div
+                      class="diff-split-row"
+                      style={
+                        props.wrapLines
+                          ? "content-visibility:auto;contain-intrinsic-size:auto 22px;"
+                          : undefined
+                      }
+                    >
                       <div class={`diff-split-cell ${row.left?.cls || "dl-empty"}`}>
                         <span class="diff-ln">{row.left?.num ? row.left.num : ""}</span>
                         <Show
@@ -994,6 +1062,7 @@ function UnifiedDiffView(props: {
                             type="button"
                             class="diff-comment-btn"
                             title="Add review comment on this line"
+                            aria-label="Add review comment on this line"
                             onClick={() => {
                               if (activeKey() === key) setActiveKey(null);
                               else {
@@ -1066,6 +1135,17 @@ function UnifiedDiffView(props: {
           </For>
           <Show when={windowedSplit().bottomPad > 0}>
             <div style={{ height: `${windowedSplit().bottomPad}px` }} aria-hidden="true" />
+          </Show>
+          <Show when={windowedSplit().truncatedCount > 0}>
+            <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;">
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => setWrapRenderLimit((n) => n + 400)}
+              >
+                Show 400 more lines ({windowedSplit().truncatedCount} remaining)
+              </button>
+            </div>
           </Show>
         </div>
       </Show>
@@ -1265,6 +1345,7 @@ export function DiffPane(props: DiffPaneProps) {
   const [auditBusy, setAuditBusy] = createSignal(false);
   const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
   const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
+  const [paneError, setPaneError] = createSignal("");
 
   let syncStatusSeq = 0;
   let commitsListSeq = 0;
@@ -1340,9 +1421,10 @@ export function DiffPane(props: DiffPaneProps) {
         if (seq !== scopedDiffSeq || props.dir !== dir) return;
         setScopedDiff(res.ok ? res.diff : "");
       }
-    } catch {
+    } catch (err) {
       if (seq !== scopedDiffSeq || props.dir !== dir) return;
       setScopedDiff("");
+      setPaneError(err instanceof Error ? err.message : "Failed to load diff");
     } finally {
       if (seq === scopedDiffSeq) setScopedDiffLoading(false);
     }
@@ -1365,6 +1447,7 @@ export function DiffPane(props: DiffPaneProps) {
     const seq = ++gitLoadSeq;
     const dir = props.dir;
     setGitLoading(true);
+    setPaneError("");
     try {
       const ov = await api.gitOverview(dir);
       if (seq !== gitLoadSeq || props.dir !== dir) return;
@@ -1379,9 +1462,10 @@ export function DiffPane(props: DiffPaneProps) {
         setSelectedFile("");
         setFileDiff("");
       }
-    } catch {
+    } catch (err) {
       if (seq !== gitLoadSeq || props.dir !== dir) return;
       setGit(null);
+      setPaneError(err instanceof Error ? err.message : "Failed to load git status");
     } finally {
       if (seq === gitLoadSeq) setGitLoading(false);
     }
@@ -1402,9 +1486,10 @@ export function DiffPane(props: DiffPaneProps) {
       if (seq !== branchesLoadSeq || props.dir !== dir) return;
       setBranchesData(br);
       if (sync) setSyncStatus(sync);
-    } catch {
+    } catch (err) {
       if (seq !== branchesLoadSeq || props.dir !== dir) return;
       setBranchesData(null);
+      setBranchMsg(err instanceof Error ? err.message : "Failed to load branches");
     }
   };
 
@@ -2190,6 +2275,7 @@ export function DiffPane(props: DiffPaneProps) {
               type="button"
               class="icon-btn"
               title="Refresh"
+              aria-label="Refresh diff"
               onClick={(e) => {
                 e.stopPropagation();
                 if (tab() === "jj") void loadJj(selectedRev(), false);
@@ -2203,6 +2289,7 @@ export function DiffPane(props: DiffPaneProps) {
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
               title="Focus diff / PR view (Alt+F)"
+              aria-label={props.zenFocused ? "Unfocus diff pane" : "Focus diff pane"}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -2215,6 +2302,7 @@ export function DiffPane(props: DiffPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Cycle column width (Alt+R)"
+                aria-label="Cycle column width"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onCycleWidth();
@@ -2227,6 +2315,7 @@ export function DiffPane(props: DiffPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Expel pane (Alt+E)"
+                  aria-label="Expel pane"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onExpel();
@@ -2240,6 +2329,7 @@ export function DiffPane(props: DiffPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Stack right column (Alt+C)"
+                  aria-label="Stack right column"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onConsumeRight();
@@ -2252,6 +2342,7 @@ export function DiffPane(props: DiffPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Close pane (Alt+W)"
+                aria-label="Close diff pane"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onClosePane();
@@ -2358,6 +2449,24 @@ export function DiffPane(props: DiffPaneProps) {
           </button>
         </Show>
       </div>
+
+      {/* Inline error banner (FS-3) */}
+      <Show when={paneError()}>
+        <div
+          role="alert"
+          style="display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid rgba(251,113,133,0.35);background:rgba(251,113,133,0.1);color:var(--err);font-size:12px;"
+        >
+          <span style="flex:1;">{paneError()}</span>
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="Dismiss error"
+            onClick={() => setPaneError("")}
+          >
+            Dismiss
+          </button>
+        </div>
+      </Show>
 
       {/* Inline Searchable Branch Switcher (Local + Remote) & Stash Drawer */}
       <Show when={branchesOpen() && !props.overviewMode}>
@@ -3390,14 +3499,23 @@ export function DiffPane(props: DiffPaneProps) {
                                 class="icon-btn"
                                 style="width:20px;height:20px;font-size:10px;"
                                 title={isCollapsed() ? "Expand file" : "Collapse file"}
+                                aria-label={isCollapsed() ? `Expand ${chunk().file}` : `Collapse ${chunk().file}`}
                                 onClick={() => toggleCollapseFile(chunk())}
                               >
                                 {isCollapsed() ? "▸" : "▾"}
                               </button>
                               <span
                                 class="pr-file-name"
+                                role="button"
+                                tabindex={0}
                                 style="font-family:var(--mono);font-size:11.5px;font-weight:500;cursor:pointer;"
                                 onClick={() => toggleCollapseFile(chunk())}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    toggleCollapseFile(chunk());
+                                  }
+                                }}
                               >
                                 {chunk().file}
                               </span>
@@ -3554,6 +3672,8 @@ export function DiffPane(props: DiffPaneProps) {
                   {(c) => (
                     <div
                       class="commit-row"
+                      role="button"
+                      tabindex={0}
                       style="cursor:pointer;"
                       title="Click to inspect this commit's diff"
                       onClick={() => {
@@ -3561,6 +3681,15 @@ export function DiffPane(props: DiffPaneProps) {
                         setSelectedCommitSha(c().hash);
                         void loadCommitsList();
                         void loadScopedDiff("commits", c().hash, ignoreWs());
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setDiffScope("commits");
+                          setSelectedCommitSha(c().hash);
+                          void loadCommitsList();
+                          void loadScopedDiff("commits", c().hash, ignoreWs());
+                        }
                       }}
                     >
                       <span class="commit-hash">{c().hash}</span>

@@ -201,6 +201,13 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       try send_api_error(response, 400, "url required")
       return
     }
+    clean_clone_url := strings.trim(req.url)
+    if (strings.starts_with(clean_clone_url, "http://") || strings.starts_with(clean_clone_url, "https://")) &&
+      !is_safe_external_tracker_url(clean_clone_url)
+    {
+      try send_api_error(response, 403, "clone URL targets blocked loopback/private/metadata host")
+      return
+    }
     if strings.trim(req.dest_dir).len > 0 {
       exp_dest := expand_home_path(req.dest_dir)
       cp := canonical_parent_path(exp_dest)
@@ -242,7 +249,7 @@ if not (in_home or in_cwd) or forbidden_sub:
     print(json.dumps({"ok": False, "error": "clone destination must be inside user home or workspace (outside protected dotfiles)"}))
     sys.exit(0)
 os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
-r = subprocess.run(["git", "clone", "--recurse-submodules", "--", url, abs_dest], capture_output=True, text=True, timeout=180)
+r = subprocess.run(["git", "clone", "--", url, abs_dest], capture_output=True, text=True, timeout=180)
 print(json.dumps({
     "ok": r.returncode == 0,
     "path": os.path.abspath(dest),
@@ -564,7 +571,8 @@ linked_threads = []
 viewed_files = {}
 guide_json = ""
 try:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    from urllib.parse import quote as _url_quote
+    con = sqlite3.connect(f"file:{_url_quote(db_path, safe='/')}?mode=ro", uri=True)
     for r in con.execute("SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?", (num,)):
         linked_threads.append({"run_id": r[0], "title": r[1]})
     for r in con.execute("SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?", (num,)):
@@ -895,7 +903,8 @@ if r.returncode != 0 or not r.stdout.strip():
 issue = json.loads(r.stdout)
 linked_threads = []
 try:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    from urllib.parse import quote as _url_quote
+    con = sqlite3.connect(f"file:{_url_quote(db_path, safe='/')}?mode=ro", uri=True)
     for row in con.execute("SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?", (num,)):
         linked_threads.append({"run_id": row[0], "title": row[1]})
     con.close()
@@ -1560,7 +1569,7 @@ adb = shutil.which("adb")
 if not adb:
     print(json.dumps({"ok": False, "error": "adb not installed"}))
     sys.exit(0)
-if serial and not re.match(r"^[A-Za-z0-9._:-]+$", serial):
+if serial and (serial.startswith("-") or not re.match(r"^[A-Za-z0-9._:-]+$", serial)):
     print(json.dumps({"ok": False, "error": "invalid device serial"}))
     sys.exit(0)
 base = [adb] + (["-s", serial] if serial else [])

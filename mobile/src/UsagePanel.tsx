@@ -2,7 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, UsageDashboardResponse } from "./types";
 
 function fmtUsd(v: number): string {
@@ -179,34 +179,38 @@ export function UsagePanel({ host }: { host: PairedHost }) {
           <View style={styles.kpiGrid}>
             <View style={[styles.kpiCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
               <Text style={[styles.kpiLbl, { color: theme.textMuted }]}>Total Cost</Text>
-              <Text style={[styles.kpiVal, { color: theme.text }]}>{fmtUsd(data.totals.cost_usd)}</Text>
-              <Text style={[styles.kpiSub, { color: theme.textDim }]}>{data.totals.runs} runs</Text>
+              <Text style={[styles.kpiVal, { color: theme.text }]}>
+                {fmtUsd(data.totals?.cost_usd ?? 0)}
+              </Text>
+              <Text style={[styles.kpiSub, { color: theme.textDim }]}>
+                {data.totals?.runs ?? 0} runs
+              </Text>
             </View>
             <View style={[styles.kpiCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
               <Text style={[styles.kpiLbl, { color: theme.textMuted }]}>Cache Saved</Text>
               <Text style={[styles.kpiVal, { color: theme.ok }]}>
-                {fmtUsd(data.totals.cache_savings_usd)}
+                {fmtUsd(data.totals?.cache_savings_usd ?? 0)}
               </Text>
               <Text style={[styles.kpiSub, { color: theme.textDim }]}>
-                {Math.round(data.totals.cache_hit_pct || 0)}% hit rate
+                {Math.round(data.totals?.cache_hit_pct ?? 0)}% hit rate
               </Text>
             </View>
             <View style={[styles.kpiCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
               <Text style={[styles.kpiLbl, { color: theme.textMuted }]}>Input / Output</Text>
               <Text style={[styles.kpiVal, { color: theme.text }]}>
-                {fmtTokens(data.totals.input_tokens)} / {fmtTokens(data.totals.output_tokens)}
+                {fmtTokens(data.totals?.input_tokens ?? 0)} / {fmtTokens(data.totals?.output_tokens ?? 0)}
               </Text>
               <Text style={[styles.kpiSub, { color: theme.textDim }]}>
-                Cache R: {fmtTokens(data.totals.cache_read_tokens)}
+                Cache R: {fmtTokens(data.totals?.cache_read_tokens ?? 0)}
               </Text>
             </View>
             <View style={[styles.kpiCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
               <Text style={[styles.kpiLbl, { color: theme.textMuted }]}>Reasoning</Text>
               <Text style={[styles.kpiVal, { color: theme.accent }]}>
-                {fmtTokens(data.totals.reasoning_tokens)}
+                {fmtTokens(data.totals?.reasoning_tokens ?? 0)}
               </Text>
               <Text style={[styles.kpiSub, { color: theme.textDim }]}>
-                Cache W: {fmtTokens(data.totals.cache_write_tokens)}
+                Cache W: {fmtTokens(data.totals?.cache_write_tokens ?? 0)}
               </Text>
             </View>
           </View>
@@ -277,7 +281,7 @@ const styles = StyleSheet.create({
   winRow: { gap: 4 },
   winTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   winName: { fontSize: 12, fontWeight: "600" },
-  winMeta: { fontSize: 11, fontFamily: "monospace" },
+  winMeta: { fontSize: 11, fontFamily: MONO_FONT },
   barTrack: {
     height: 8,
     borderRadius: 4,
@@ -313,5 +317,5 @@ const styles = StyleSheet.create({
   },
   modelName: { fontSize: 12.8, fontWeight: "600" },
   subTxt: { fontSize: 11 },
-  costTxt: { fontSize: 12.5, fontWeight: "700", fontFamily: "monospace" },
+  costTxt: { fontSize: 12.5, fontWeight: "700", fontFamily: MONO_FONT },
 });

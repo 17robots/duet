@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import {
   api,
   fetchAuthorizedBlobUrl,
+  getApiTarget,
   needsAuthorizedFetch,
   resolveAssetUrl,
   stripAuthTokenFromUrl,
@@ -185,13 +186,35 @@ export interface PreviewPaneProps {
   onClosePane: () => void;
 }
 
+function isDuetOrigin(parsed: URL): boolean {
+  if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
+    return true;
+  }
+  const targetUrl = getApiTarget()?.url;
+  if (targetUrl) {
+    try {
+      if (parsed.origin === new URL(targetUrl).origin) {
+        return true;
+      }
+    } catch {
+      // ignore invalid target URL
+    }
+  }
+  return false;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+}
+
 function isSafePreviewUrl(u: string): boolean {
   const valid = safeHttpUrl(u);
   if (!valid) return false;
   try {
     const parsed = new URL(valid);
     parsed.pathname = parsed.pathname.replace(/\/{2,}/g, "/");
-    if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
+    if (isDuetOrigin(parsed)) {
       return false;
     }
     return true;
@@ -581,11 +604,14 @@ export function PreviewPane(props: PreviewPaneProps) {
       window.clearInterval(recFrameTimer);
       recFrameTimer = 0;
     }
-    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    const mr = mediaRecorder;
+    mediaRecorder = null;
+    if (mr && mr.state !== "inactive") {
       try {
-        mediaRecorder.stop();
+        mr.stop();
       } catch {}
     }
+    recCanvas = null;
     setRecording(false);
   };
 
@@ -641,6 +667,8 @@ export function PreviewPane(props: PreviewPaneProps) {
       };
       mr.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
+        if (mediaRecorder === mr) mediaRecorder = null;
+        recCanvas = null;
         if (disposed) {
           recChunks = [];
           return;
@@ -665,6 +693,8 @@ export function PreviewPane(props: PreviewPaneProps) {
       }, 400);
     } catch (err) {
       stream.getTracks().forEach((t) => t.stop());
+      mediaRecorder = null;
+      recCanvas = null;
       setRecNotice(err instanceof Error ? err.message : "Unable to start recording");
     }
   };
@@ -858,7 +888,7 @@ export function PreviewPane(props: PreviewPaneProps) {
     (sb) => {
       if (!sb) return;
       if (sb.url) {
-        const safe = normalizeUrl(sb.url);
+        const safe = stripAuthTokenFromUrl(normalizeUrl(sb.url));
         if (safe && isSafePreviewUrl(safe)) {
           setInputUrl(safe);
           setActiveUrl(safe);
@@ -1038,6 +1068,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               type="button"
               class="icon-btn"
               title="Pop out preview window"
+              aria-label="Pop out preview window"
               onClick={(e) => {
                 e.stopPropagation();
                 popOutWindow();
@@ -1049,6 +1080,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               type="button"
               class="icon-btn"
               title="Reload preview"
+              aria-label="Reload preview"
               onClick={(e) => {
                 e.stopPropagation();
                 reloadFrame();
@@ -1060,6 +1092,7 @@ export function PreviewPane(props: PreviewPaneProps) {
               type="button"
               class={`icon-btn ${props.zenFocused ? "active" : ""}`}
               title="Focus preview (Alt+F)"
+              aria-label={props.zenFocused ? "Unfocus preview" : "Focus preview"}
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -1072,6 +1105,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Cycle column width (Alt+R)"
+                aria-label="Cycle column width"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onCycleWidth();
@@ -1084,6 +1118,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Expel pane (Alt+E)"
+                  aria-label="Expel pane"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onExpel();
@@ -1097,6 +1132,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                   type="button"
                   class="icon-btn"
                   title="Stack right column (Alt+C)"
+                  aria-label="Stack right column"
                   onClick={(e) => {
                     e.stopPropagation();
                     props.onConsumeRight();
@@ -1109,6 +1145,7 @@ export function PreviewPane(props: PreviewPaneProps) {
                 type="button"
                 class="icon-btn"
                 title="Close preview (Alt+W)"
+                aria-label="Close preview"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onClosePane();
@@ -1655,7 +1692,16 @@ export function PreviewPane(props: PreviewPaneProps) {
                 src={frameSrc()}
                 title="Live Dev Preview"
                 referrerpolicy="no-referrer"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+                sandbox={(() => {
+                  const s = frameSrc();
+                  try {
+                    const p = new URL(s);
+                    if (!isDuetOrigin(p) && isLoopbackHost(p.hostname)) {
+                      return "allow-scripts allow-same-origin allow-forms allow-popups allow-modals";
+                    }
+                  } catch {}
+                  return "allow-scripts allow-forms allow-popups allow-modals";
+                })()}
               />
             </div>
           </Show>

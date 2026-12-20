@@ -253,37 +253,40 @@ export function sanitizeCustomCss(raw: string): { css: string; strippedCount: nu
   if (!raw) return { css: "", strippedCount: 0 };
   let strippedCount = 0;
   let css = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
-  // 1. Strip CSS comments repeatedly so nested comment-splitting cannot bypass checks
+  // Iterate comment/escape/dangerous-construct stripping to a fixed point so nested splits cannot bypass checks
   let prev = "";
-  while (prev !== css) {
+  let iterations = 0;
+  while (prev !== css && iterations < 12) {
     prev = css;
+    iterations++;
+    // 1. Strip CSS comments
     css = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    css = css.replace(/\/\*|\*\//g, "");
+    // 2. Reject backslash & unicode escapes (e.g. @\69mport, u\72l(...))
+    css = css.replace(/\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, () => {
+      strippedCount++;
+      return "";
+    });
+    // 3. Block @import rules
+    css = css.replace(/@import\b[^;{}]*;?/gi, () => {
+      strippedCount++;
+      return "";
+    });
+    // 4. Block url(...), image-set(...), cross-fade(...), src(...), expression(...), -moz-binding, behavior
+    css = css.replace(/\b(?:url|image-set|cross-fade|expression)\s*\([^)]*\)/gi, () => {
+      strippedCount++;
+      return "none";
+    });
+    css = css.replace(/(?<![a-zA-Z0-9_-])src\s*\([^)]*\)/gi, () => {
+      strippedCount++;
+      return "none";
+    });
+    css = css.replace(/(?:-moz-binding|behavior)\s*:[^;{}]*;?/gi, () => {
+      strippedCount++;
+      return "";
+    });
   }
-  css = css.replace(/\/\*|\*\//g, "");
-  // 2. Reject backslash & unicode escapes (e.g. @\69mport, u\72l(...))
-  css = css.replace(/\\(?:[0-9a-fA-F]{1,6}[ \t\r\n\f]?|[\s\S])/g, () => {
-    strippedCount++;
-    return "";
-  });
-  // 3. Block @import rules
-  css = css.replace(/@import\b[^;{}]*;?/gi, () => {
-    strippedCount++;
-    return "";
-  });
-  // 4. Block url(...), image-set(...), cross-fade(...), src(...), expression(...), -moz-binding, behavior
-  css = css.replace(/\b(?:url|image-set|cross-fade|expression)\s*\([^)]*\)/gi, () => {
-    strippedCount++;
-    return "none";
-  });
-  css = css.replace(/(?<![a-zA-Z0-9_-])src\s*\([^)]*\)/gi, () => {
-    strippedCount++;
-    return "none";
-  });
-  css = css.replace(/(?:-moz-binding|behavior)\s*:[^;{}]*;?/gi, () => {
-    strippedCount++;
-    return "";
-  });
-  // 5. Inspect parsed stylesheet via CSSStyleSheet.replaceSync when available
+  // 5. Inspect parsed stylesheet via CSSStyleSheet.replaceSync when available and ALWAYS re-serialize
   if (
     css.trim() &&
     typeof CSSStyleSheet !== "undefined" &&
@@ -293,13 +296,16 @@ export function sanitizeCustomCss(raw: string): { css: string; strippedCount: nu
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(css);
       const { kept, dropped } = filterCssRuleList(sheet.cssRules);
-      if (dropped > 0) {
-        strippedCount += dropped;
-        css = kept.join("\n");
-      }
+      strippedCount += dropped;
+      css = kept.join("\n");
     } catch {
       // Fall back to regex-sanitized CSS if replaceSync is unavailable
     }
+  }
+  // 6. Final hard assertion: reject completely if any @import remains
+  if (/@import\b/i.test(css)) {
+    strippedCount++;
+    return { css: "", strippedCount };
   }
   return { css, strippedCount };
 }
