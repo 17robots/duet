@@ -2536,3 +2536,115 @@ fn test_workspace_cwd_resolution_and_subagent_delegation() {
     )
   }
 }
+
+fn test_reset_step_for_retry_resumes_failed_step() {
+  region {
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to init test engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // Seed a failed run whose step exhausted its initial attempt (attempt = 1, retry_max = 0),
+    // mirroring a step interrupted by server restart or an earlier error.
+    steps_seed: [1]StepRecord = [StepRecord{
+      run_id: "run-retry-1",
+      step_id: "steer_1",
+      title: "Reply",
+      kind: "agent",
+      provider: "mock",
+      prompt: "Say hello after retry",
+      status: "failed",
+      attempt: 1,
+      retry_max: 0,
+      error: "Interrupted by server restart — click Retry to continue",
+      started_at: unix_ms() - 5000,
+      finished_at: unix_ms() - 1000,
+      seq: 1,
+    }]
+    insert_run(
+      eng,
+      RunRecord{
+        id: "run-retry-1",
+        workspace: "main",
+        workflow_name: "quick",
+        title: "Retry regression",
+        prompt: "Initial prompt",
+        status: "failed",
+        cwd: ".",
+        thread_kind: "main",
+        created_at: unix_ms() - 10000,
+        updated_at: unix_ms() - 1000,
+        error: "Interrupted by server restart",
+      },
+      steps_seed[..],
+    ) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+
+    // 1. Plain retry must bump retry_max so attempt < retry_max + 1 holds.
+    testing.expect(reset_step_for_retry(eng, "run-retry-1", "steer_1", ""), "reset_step_for_retry should succeed")
+    after_reset := get_run_steps(eng, "run-retry-1")
+    testing.expect(after_reset.len == 1, "expected 1 step after reset")
+    testing.expect(after_reset[0].status == "pending", "step should be pending after reset")
+    testing.expect(after_reset[0].attempt == 1, "attempt count should be preserved")
+    testing.expect(
+      after_reset[0].retry_max == 1,
+      "retry_max must be bumped to match attempt so the worker executes a new attempt",
+    )
+
+    // 2. Resuming the run must actually execute attempt 2 and complete (not exit immediately).
+    resume_run_if_stopped(eng, "run-retry-1")
+    deadline := unix_ms() + 5000
+    done := false
+    for unix_ms() < deadline {
+      region scratch {
+        r := get_run(eng, "run-retry-1") catch { break }
+        if r.status == "completed" || r.status == "failed" {
+          done = true
+        }
+      }
+      if done { break }
+      time.sleep(25 * time.Millisecond)
+    }
+    testing.expect(done, "retried run should reach terminal state promptly")
+    final_run := get_run(eng, "run-retry-1") catch {
+      testing.expect(false, "get_run(run-retry-1) failed")
+      return
+    }
+    final_steps := get_run_steps(eng, "run-retry-1")
+    testing.expect(final_run.status == "completed", "retried run should complete instead of failing")
+    testing.expect(final_steps.len == 1 && final_steps[0].status == "completed", "retried step should complete")
+    testing.expect(final_steps[0].attempt == 2, "retried step should execute attempt 2")
+
+    // 3. Subsequent retry with a steering note also bumps retry_max again.
+    update_step_state(eng, "run-retry-1", "steer_1", "failed", 2, "", "boom", false, true)
+    testing.expect(
+      reset_step_for_retry(eng, "run-retry-1", "steer_1", "try again"),
+      "second reset_step_for_retry with note should succeed",
+    )
+    after_second := get_run_steps(eng, "run-retry-1")
+    testing.expect(after_second[0].status == "pending", "step should be pending after second reset")
+    testing.expect(after_second[0].retry_max == 2, "retry_max must bump to 2 on second retry")
+    testing.expect(
+      strings.contains(after_second[0].prompt, "[Steering Note]: try again"),
+      "steering note should be appended on retry",
+    )
+  }
+}
+
+fn test_parse_niri_duet_window_id() {
+  region {
+    sample := `[{"id":249,"title":"Browser","app_id":"Helium","pid":1334},{"id":916,"title":"duet","app_id":"duet","pid":2015467}]`
+    testing.expect(parse_niri_duet_window_id(sample) == 916, "should extract duet window id from niri JSON")
+    testing.expect(parse_niri_duet_window_id(`[{"id":1,"app_id":"other"}]`) == 0, "should return 0 when duet absent")
+    testing.expect(parse_niri_duet_window_id("") == 0, "empty JSON should return 0")
+  }
+}

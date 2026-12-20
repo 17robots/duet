@@ -467,6 +467,7 @@ struct DesktopNotifyRequest {
   title: str,
   body: str,
   urgency: str,
+  run_id: str,
 }
 
 struct OpenDirRequest {

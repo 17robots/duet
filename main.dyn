@@ -1169,10 +1169,31 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   } else {
     desc = strings.format("Allow {} tool call?", tool_name)
   }
-  if dangerous {
-    _ = send_desktop_notification(title, desc, "critical")
-  } else {
-    _ = send_desktop_notification(title, desc, "normal")
+  notify_urg := "normal"
+  if dangerous { notify_urg = "critical" }
+  notified_via_server := false
+  if base_url.len > 0 && run_id.len > 0 {
+    notify_body := json.marshal<DesktopNotifyRequest>(DesktopNotifyRequest{
+      title: title,
+      body: desc,
+      urgency: notify_urg,
+      run_id: run_id,
+    }) catch ""
+    if notify_body.len > 0 {
+      n_pool := http.ClientPool{ timeout_ns: 2 * time.Second }
+      defer http.pool_close(&n_pool)
+      n_hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+      n_url := strings.format("{}/api/notify", trim_trailing_slash(base_url))
+      n_resp := http.client_fetch(&n_pool, n_url, "POST", n_hdrs[..], notify_body, 0) catch {
+        break http.ClientResponse{}
+      }
+      if n_resp.status >= 200 && n_resp.status < 300 {
+        notified_via_server = true
+      }
+    }
+  }
+  if !notified_via_server {
+    _ = send_desktop_notification(title, desc, notify_urg)
   }
 
   allow_thread_opt := strings.format("Allow {} for thread", tool_name)

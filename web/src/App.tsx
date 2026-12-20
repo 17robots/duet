@@ -1207,6 +1207,8 @@ function AppMain() {
     text: string;
     undoLabel?: string;
     onUndo?: () => void;
+    actionLabel?: string;
+    onClick?: () => void;
   } | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
@@ -1283,6 +1285,25 @@ function AppMain() {
     ae.blur();
   };
 
+  const findFocusedComposerTextarea = (colId = focusedColId()): HTMLTextAreaElement | null => {
+    if (overviewMode()) return null;
+    const rootEl = zenFocusMode()
+      ? (document.querySelector(".zen-column") as HTMLElement | null)
+      : colId
+        ? (colElementRefs.get(colId) ?? null)
+        : null;
+    if (!rootEl || !rootEl.isConnected) return null;
+    if (!zenFocusMode()) {
+      const col = activeColumns().find((c) => c.id === colId);
+      if (col?.collapsed) return null;
+    }
+    const ta = (rootEl.querySelector(".strip-pane-slot.pane-focused textarea.tp-input") ??
+      rootEl.querySelector(".strip-pane-slot:not(.tab-hidden) textarea.tp-input") ??
+      rootEl.querySelector("textarea.tp-input")) as HTMLTextAreaElement | null;
+    if (!ta || ta.disabled || ta.readOnly) return null;
+    return ta;
+  };
+
   const focusColumnComposer = (colId: string, ws = activeWorkspace()) => {
     if (!colId || ws !== activeWorkspace() || overviewMode()) return;
     blurStaleColumnInput(colId);
@@ -1293,7 +1314,13 @@ function AppMain() {
       if (focusedColId() !== colId) return;
       if (document.querySelector(".modal-backdrop")) return;
       const ae = document.activeElement as HTMLElement | null;
-      if (ae?.closest(".modal-backdrop, .glass-menu, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud")) {
+      const aeIsEditable =
+        !!ae &&
+        (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable);
+      if (
+        ae?.closest(".modal-backdrop, .glass-menu") ||
+        (aeIsEditable && ae?.closest(".vtabs-sidebar, .chrome-bar, .ctrl-row-hud"))
+      ) {
         return;
       }
       const rootEl = zenFocusMode()
@@ -1428,15 +1455,41 @@ function AppMain() {
   };
 
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  const showToast = (text: string, opts?: { undoLabel?: string; onUndo?: () => void }) => {
+  const showToast = (
+    text: string,
+    opts?: { undoLabel?: string; onUndo?: () => void; actionLabel?: string; onClick?: () => void },
+  ) => {
     if (toastTimer) clearTimeout(toastTimer);
-    setToastState({ text, undoLabel: opts?.undoLabel, onUndo: opts?.onUndo });
+    setToastState({
+      text,
+      undoLabel: opts?.undoLabel,
+      onUndo: opts?.onUndo,
+      actionLabel: opts?.actionLabel,
+      onClick: opts?.onClick,
+    });
     toastTimer = setTimeout(() => {
       setToastState(null);
       toastTimer = null;
-    }, opts?.onUndo ? 5500 : 4200);
+    }, opts?.onUndo || opts?.onClick ? 5500 : 4200);
   };
   const showError = (msg: string) => showToast(msg);
+
+  const focusRunById = (runId: string) => {
+    const clean = runId.trim();
+    if (!clean) return;
+    const found = runsById().get(clean);
+    if (found) {
+      jumpToRun(found);
+      return;
+    }
+    void api
+      .runDetail(clean)
+      .then((d) => {
+        setDetailsMap((prev) => ({ ...prev, [d.run.id]: d }));
+        jumpToRun(d.run);
+      })
+      .catch(() => {});
+  };
 
   // Dynamic workspace list: always ensures one empty workspace at the bottom
   const visibleWorkspaces = createMemo(() => {
@@ -5957,6 +6010,14 @@ function AppMain() {
             } catch {}
             return;
           }
+          if (ev.kind === "focus_run") {
+            const targetId = (ev.run_id || ev.text || "").trim();
+            if (targetId) {
+              window.focus();
+              focusRunById(targetId);
+            }
+            return;
+          }
           if (ev.kind === "open_workspace" && ev.text) {
             const parts = ev.text.split("\t");
             const targetWs = (parts[0] || "main").trim();
@@ -6349,13 +6410,19 @@ function AppMain() {
                   ev.kind === "approval_needed" || ev.kind === "prompt_needed" || ev.kind === "run_failed"
                     ? "critical"
                     : "normal";
-                void api.desktopNotify(title, body, urg);
+                void api.desktopNotify(title, body, urg, ev.run_id);
                 if (typeof Notification !== "undefined" && Notification.permission === "granted") {
                   const n = new Notification(title, { body });
                   n.onclick = () => {
                     window.focus();
-                    if (rec) jumpToRun(rec);
+                    focusRunById(ev.run_id);
                   };
+                }
+                if (!document.hidden && appearance().inAppNotifications !== false) {
+                  showToast(`${title} — ${body}`, {
+                    actionLabel: "Open",
+                    onClick: () => focusRunById(ev.run_id),
+                  });
                 }
               }
             }
@@ -7022,6 +7089,60 @@ function AppMain() {
             const col = cols[idx];
             const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
             if (paneRunId) closePane(col.id, paneRunId);
+          }
+        } else if (
+          !e.defaultPrevented &&
+          !e.isComposing &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          e.key.length === 1 &&
+          !overviewMode() &&
+          !modalOpen() &&
+          !openThreadOpen() &&
+          !quickLaunchOpen() &&
+          !importModalOpen() &&
+          !connectModalOpen() &&
+          !broadcastOpen() &&
+          !shortcutsOpen() &&
+          !projectCreatorOpen() &&
+          !lightboxImage() &&
+          !ctxMenu() &&
+          !wsMenuOpen() &&
+          !layoutMenuOpen() &&
+          !newMenuOpen() &&
+          !machineMenuOpen() &&
+          !document.querySelector(".modal-backdrop, .glass-menu")
+        ) {
+          // Discord-style type-to-focus: starting to type while viewing a thread
+          // focuses its composer bar and inserts the first keystroke without dropping it.
+          const ae = document.activeElement as HTMLElement | null;
+          const target = (e.target as HTMLElement | null) ?? ae;
+          const isEditable = (el: HTMLElement | null): boolean =>
+            !!el &&
+            (el.tagName === "INPUT" ||
+              el.tagName === "TEXTAREA" ||
+              el.tagName === "SELECT" ||
+              el.isContentEditable ||
+              !!el.closest(".xterm, .xterm-screen, .cm-editor, .monaco-editor, .cu-pane, .preview-pane, .files-pane"));
+          const isSpaceOnInteractive =
+            e.key === " " &&
+            !!target?.closest(
+              "button, a[href], summary, [role='button'], [role='menuitem'], [role='checkbox'], [role='switch']",
+            );
+          if (!isEditable(ae) && !isEditable(target) && !isSpaceOnInteractive) {
+            const ta = findFocusedComposerTextarea();
+            if (ta) {
+              e.preventDefault();
+              ta.focus({ preventScroll: true });
+              const start = ta.selectionStart ?? ta.value.length;
+              const end = ta.selectionEnd ?? ta.value.length;
+              const nextVal = ta.value.slice(0, start) + e.key + ta.value.slice(end);
+              ta.value = nextVal;
+              const nextPos = start + e.key.length;
+              ta.setSelectionRange(nextPos, nextPos);
+              ta.dispatchEvent(new Event("input", { bubbles: true }));
+            }
           }
         }
       };
@@ -14171,16 +14292,39 @@ function AppMain() {
         )}
       </Show>
 
-      {/* Glass Toast with Optional Undo Action */}
+      {/* Glass Toast with Optional Undo / Click-to-Navigate Action */}
       <Show when={toastState()}>
         {(t) => (
-          <div class="toast glass-toast">
+          <div
+            class={`toast glass-toast ${t().onClick ? "clickable" : ""}`}
+            role={t().onClick ? "button" : undefined}
+            tabindex={t().onClick ? 0 : undefined}
+            onClick={() => {
+              const fn = t().onClick;
+              if (!fn) return;
+              setToastState(null);
+              fn();
+            }}
+            onKeyDown={(e) => {
+              if (!t().onClick) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                const fn = t().onClick;
+                setToastState(null);
+                fn?.();
+              }
+            }}
+          >
             <span>{t().text}</span>
+            <Show when={t().onClick && t().actionLabel}>
+              <span class="toast-undo-btn">{t().actionLabel}</span>
+            </Show>
             <Show when={t().onUndo}>
               <button
                 type="button"
                 class="toast-undo-btn"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   const fn = t().onUndo;
                   setToastState(null);
                   fn?.();

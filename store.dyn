@@ -16,6 +16,7 @@ use "vendor/sqlite"
 const MaxActiveChildren: usize = 64
 const MaxStepWorkers: usize = 128
 const MaxPushWorkers: usize = 32
+const MaxNotifyWorkers: usize = 24
 const EventRingHalf: usize = 1024
 const EventRingCap: usize = 2048
 
@@ -66,6 +67,23 @@ struct PushWorkerSlot {
   needs_join: bool,
   eng: *Engine,
   payload: JsonCache,
+  tmem: ThreadMem,
+}
+
+struct NotifyWorkerSlot {
+  active: bool,
+  starting: bool,
+  done: bool,
+  needs_join: bool,
+  eng: *Engine,
+  title: [160]u8,
+  title_len: usize,
+  body: [320]u8,
+  body_len: usize,
+  urgency: [16]u8,
+  urgency_len: usize,
+  run_id: [64]u8,
+  run_id_len: usize,
   tmem: ThreadMem,
 }
 
@@ -130,6 +148,7 @@ nocopy struct Engine {
   worker_lock: sync.Mutex,
   step_workers: [MaxStepWorkers]StepWorkerSlot,
   push_workers: [MaxPushWorkers]PushWorkerSlot,
+  notify_workers: [MaxNotifyWorkers]NotifyWorkerSlot,
   term_lock: sync.Mutex,
   term_cond: sync.Condition,
   term_seq: u64,
@@ -1062,6 +1081,18 @@ fn close_engine(eng: *Engine) {
     }
     p.* = PushWorkerSlot{}
   }
+  for *nw in eng.notify_workers[..] {
+    if !nw.active && nw.needs_join && nw.tmem.thread != nil {
+      nw.needs_join = false
+      sync.unlock(&eng.worker_lock)
+      posix.join(nw.tmem.thread) catch {}
+      sync.lock(&eng.worker_lock)
+      nw.tmem.thread = nil
+    }
+    if !nw.active {
+      nw.* = NotifyWorkerSlot{}
+    }
+  }
   sync.unlock(&eng.worker_lock)
   eng.config_box = ConfigBox{}
   eng.providers_cache = JsonCache{}
@@ -1753,7 +1784,7 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
   if note.len > 0 {
     prep := sq_prepare(
       eng.db,
-      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, prompt = prompt || '\n\n[Steering Note]: ' || ?1 WHERE run_id = ?2 AND step_id = ?3",
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END, prompt = prompt || '\n\n[Steering Note]: ' || ?1 WHERE run_id = ?2 AND step_id = ?3",
     ) catch { return false }
     stmt := prep.statement
     defer sqlite.finalize(&stmt)
@@ -1761,7 +1792,7 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
   } else {
     prep := sq_prepare(
       eng.db,
-      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0 WHERE run_id = ?1 AND step_id = ?2",
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?1 AND step_id = ?2",
     ) catch { return false }
     stmt := prep.statement
     defer sqlite.finalize(&stmt)
