@@ -42,6 +42,7 @@ interface DiffScreenProps {
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
+  embedded?: boolean;
   onFixInThread?: (workspace: string, prompt: string) => void;
   onOpenRun?: (runId: string) => void;
 }
@@ -51,6 +52,7 @@ export function DiffScreen({
   workspaces,
   workspaceDirs,
   initialWorkspace,
+  embedded = false,
   onFixInThread,
   onOpenRun,
 }: DiffScreenProps) {
@@ -90,10 +92,14 @@ export function DiffScreen({
   const [mergeFb, setMergeFb] = useState<Record<string, MergeWorktreeResponse>>({});
 
   useEffect(() => {
+    if (embedded && initialWorkspace && initialWorkspace !== "home" && projectList.includes(initialWorkspace)) {
+      if (selectedWs !== initialWorkspace) setSelectedWs(initialWorkspace);
+      return;
+    }
     if (projectList.length > 0 && !projectList.includes(selectedWs)) {
       setSelectedWs(projectList[0]);
     }
-  }, [workspaces.join(","), selectedWs]);
+  }, [workspaces.join(","), selectedWs, embedded, initialWorkspace]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState("");
   const [commitMsg, setCommitMsg] = useState("");
@@ -547,6 +553,7 @@ export function DiffScreen({
       style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
+      {!embedded && (
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -572,6 +579,7 @@ export function DiffScreen({
           );
         })}
       </ScrollView>
+      )}
 
       <View style={[styles.subBar, { borderBottomColor: theme.border }]}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }}>

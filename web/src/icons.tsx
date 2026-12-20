@@ -390,6 +390,59 @@ export function IconMenu(p: IconProps) {
   );
 }
 
+export function IconClock(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 5.25V8l2 1.25" />
+    </svg>
+  );
+}
+
+export function IconInbox(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M2.75 9.25V4.5a1.5 1.5 0 0 1 1.5-1.5h7.5a1.5 1.5 0 0 1 1.5 1.5v4.75" />
+      <path d="M2.75 9.25h3l1 1.75h2.5l1-1.75h3v2.25a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5V9.25Z" />
+    </svg>
+  );
+}
+
+export function IconActivity(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M2 8.5h2.5l1.75-4.5 2.5 8 2-5.5 1.25 2H14" />
+    </svg>
+  );
+}
+
+export function IconCircleDot(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <circle cx="8" cy="8" r="5.5" />
+      <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconClose(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <path d="M4 4l8 8" />
+      <path d="M12 4l-8 8" />
+    </svg>
+  );
+}
+
+export function IconSidebar(p: IconProps) {
+  return (
+    <svg {...base(p)}>
+      <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="2" />
+      <path d="M6.25 2.75v10.5" />
+    </svg>
+  );
+}
+
 export type ProviderBrand =
   | "anthropic"
   | "openai"

@@ -6,22 +6,68 @@ import {
   PanResponder,
   Pressable,
   RefreshControl,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from "react-native";
 import { MONO_FONT, useTheme } from "./theme";
 import { pressStyle, PulseDot } from "./ui";
-import { importSourceLabel, isRunActiveOnStage, type RunRecord } from "./types";
+import {
+  importSourceLabel,
+  isRunActiveOnStage,
+  type RunRecord,
+  type WorkspacePaneItem,
+} from "./types";
+
+type MobileTileKind = "chat" | "side" | "term" | "files" | "diff" | "web" | "lab" | "scr" | "dev";
+type MobileTileState = "input" | "working" | "done" | "failed" | "limited" | "woke" | "";
+
+function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
+  switch (k) {
+    case "term":
+      return "term";
+    case "files":
+      return "files";
+    case "diff":
+      return "diff";
+    case "preview":
+      return "web";
+    case "lab":
+      return "lab";
+    case "screen":
+      return "scr";
+    case "devices":
+      return "dev";
+  }
+}
+
+function runToInlineState(r: RunRecord): MobileTileState {
+  const st = (r.status || "").toLowerCase();
+  if (st === "waiting_approval" || st === "waiting_input" || st === "needs_input" || st === "paused") {
+    return "input";
+  }
+  if (st === "rate_limited") return "limited";
+  if (st === "failed" || st === "error") return "failed";
+  if (st === "running" || st === "starting" || st === "queued") return "working";
+  if (r.woke_from_snooze) return "woke";
+  if (st === "completed" || st === "done") return "done";
+  return "";
+}
 
 interface OverviewScreenProps {
   isVisible: boolean;
   workspaces: string[];
   runs: RunRecord[];
   activeRunId: string | null;
+  workspacePanesByWs?: Record<string, WorkspacePaneItem[]>;
+  activePaneId?: string | null;
   refreshing: boolean;
   onRefresh: () => void;
   onSelectRun: (run: RunRecord) => void;
+  onSelectPane?: (pane: WorkspacePaneItem) => void;
+  onClosePane?: (pane: WorkspacePaneItem) => void;
   onNewInWorkspace: (ws: string) => void;
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
   onMoveRunToWorkspace: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
@@ -54,9 +100,13 @@ export const OverviewScreen = memo(
     workspaces,
     runs,
     activeRunId,
+    workspacePanesByWs,
+    activePaneId,
     refreshing,
     onRefresh,
     onSelectRun,
+    onSelectPane,
+    onClosePane,
     onNewInWorkspace,
     onOpenToolForWorkspace,
     onMoveRunToWorkspace,
@@ -65,6 +115,11 @@ export const OverviewScreen = memo(
     onPinchOutEnd,
   }: OverviewScreenProps) {
   const { theme } = useTheme();
+  const [query, setQuery] = useState("");
+  const [stateFilter, setStateFilter] = useState<"all" | MobileTileState>("all");
+  const [kindFilter, setKindFilter] = useState<"all" | MobileTileKind>("all");
+  const [compactMode, setCompactMode] = useState(true);
+
   const activeRuns = useMemo(
     () => runs.filter((r) => isRunActiveOnStage(r)),
     [runs],
@@ -79,6 +134,43 @@ export const OverviewScreen = memo(
     }
     return map;
   }, [activeRuns]);
+
+  const filteredWorkspaces = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const hasFilter = Boolean(q || stateFilter !== "all" || kindFilter !== "all");
+    if (!hasFilter) return workspaces;
+    return workspaces.filter((ws) => {
+      const wsMatch = q ? ws.toLowerCase().includes(q) : false;
+      const wsRuns = runsByWs.get(ws) ?? [];
+      const wsPanes = workspacePanesByWs?.[ws] ?? [];
+      const hasRun = wsRuns.some((r) => {
+        const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
+        const st = runToInlineState(r);
+        if (kindFilter !== "all" && kindFilter !== k) return false;
+        if (stateFilter !== "all") {
+          if (stateFilter === "input") {
+            if (st !== "input" && st !== "woke") return false;
+          } else if (st !== stateFilter) return false;
+        }
+        if (q && !wsMatch) {
+          const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const hasPane = wsPanes.some((p) => {
+        const k = paneKindToBadge(p.kind);
+        if (kindFilter !== "all" && kindFilter !== k) return false;
+        if (stateFilter !== "all") return false;
+        if (q && !wsMatch) {
+          const hay = `${p.title} ${k} ${ws}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      return hasRun || hasPane;
+    });
+  }, [workspaces, runsByWs, workspacePanesByWs, query, stateFilter, kindFilter]);
   const canMoveWorkspaces = workspaces.length > 1;
 
   const [dragging, setDragging] = useState<DragState | null>(null);
@@ -444,10 +536,10 @@ export const OverviewScreen = memo(
       }}
       {...rootPan.panHandlers}
     >
-      {/* Slim Overview Header */}
+      {/* Slim Overview Header + Instant Search & Filter Bar */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>Workspace Overview</Text>
+          <Text style={[styles.title, { color: theme.text }]}>Overview</Text>
           <Text
             style={[
               styles.sub,
@@ -459,8 +551,28 @@ export const OverviewScreen = memo(
               ? hoverWs && hoverWs !== dragging.sourceWs
                 ? `Release to move to ${hoverWs === "home" ? "Home" : `/${hoverWs}`}`
                 : "Drag onto any workspace row to move"
-              : `${workspaces.length} workspaces · ${activeRuns.length} active · Pinch out to return`}
+              : `${workspaces.length} workspaces · ${activeRuns.length} threads`}
           </Text>
+        </View>
+        <View style={[styles.densityToggle, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+          <Pressable
+            style={[styles.densityBtn, compactMode && { backgroundColor: theme.bgElevated }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setCompactMode(true);
+            }}
+          >
+            <Text style={[styles.densityTxt, { color: compactMode ? theme.text : theme.textMuted }]}>Compact</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.densityBtn, !compactMode && { backgroundColor: theme.bgElevated }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setCompactMode(false);
+            }}
+          >
+            <Text style={[styles.densityTxt, { color: !compactMode ? theme.text : theme.textMuted }]}>Cards</Text>
+          </Pressable>
         </View>
         <Pressable
           style={({ pressed }) => [
@@ -477,6 +589,74 @@ export const OverviewScreen = memo(
         </Pressable>
       </View>
 
+      {/* Instant Search + Status/Kind Filter Chips */}
+      <View style={[styles.filterBar, { borderBottomColor: theme.border }]}>
+        <View style={[styles.searchRow, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
+          <TextInput
+            style={[styles.searchInput, { color: theme.text }]}
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Filter threads, workspaces, terminals…"
+            placeholderTextColor={theme.textDim}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          {query.length > 0 && (
+            <Pressable hitSlop={8} onPress={() => setQuery("")}>
+              <Text style={{ color: theme.textMuted, fontSize: 15, paddingHorizontal: 6 }}>×</Text>
+            </Pressable>
+          )}
+        </View>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChipsRow}>
+          {(["all", "input", "working", "done", "failed", "limited"] as const).map((st) => {
+            const on = stateFilter === st;
+            return (
+              <Pressable
+                key={st}
+                style={[
+                  styles.filterChip,
+                  {
+                    borderColor: on ? theme.accent : theme.border,
+                    backgroundColor: on ? theme.accentBg : theme.bgCard,
+                  },
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setStateFilter(on && st !== "all" ? "all" : st);
+                }}
+              >
+                <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textMuted }]}>
+                  {st === "all" ? "All" : st}
+                </Text>
+              </Pressable>
+            );
+          })}
+          {(["chat", "side", "term", "files", "diff", "web"] as const).map((k) => {
+            const on = kindFilter === k;
+            return (
+              <Pressable
+                key={k}
+                style={[
+                  styles.filterChip,
+                  {
+                    borderColor: on ? theme.accent : theme.border,
+                    backgroundColor: on ? theme.accentBg : theme.bgCard,
+                  },
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setKindFilter(on ? "all" : k);
+                }}
+              >
+                <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textSoft, fontFamily: MONO_FONT }]}>
+                  {k}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
       {/* Vertical Stack of Horizontal Workspace Strips */}
       <View
         ref={scrollWrapRef}
@@ -489,7 +669,7 @@ export const OverviewScreen = memo(
       >
       <FlatList
         ref={vScrollRef}
-        data={workspaces}
+        data={filteredWorkspaces}
         keyExtractor={(ws) => ws}
         scrollEnabled={!dragging}
         scrollEventThrottle={16}
@@ -507,12 +687,41 @@ export const OverviewScreen = memo(
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
         }
         renderItem={({ item: ws }) => {
-          const wsRuns = runsByWs.get(ws) ?? [];
+          const q = query.trim().toLowerCase();
+          const wsMatch = q ? ws.toLowerCase().includes(q) : false;
+          const rawRuns = runsByWs.get(ws) ?? [];
+          const wsRuns = rawRuns.filter((r) => {
+            const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
+            const st = runToInlineState(r);
+            if (kindFilter !== "all" && kindFilter !== k) return false;
+            if (stateFilter !== "all") {
+              if (stateFilter === "input") {
+                if (st !== "input" && st !== "woke") return false;
+              } else if (st !== stateFilter) return false;
+            }
+            if (q && !wsMatch) {
+              const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+          const rawPanes = workspacePanesByWs?.[ws] ?? [];
+          const wsPanes = rawPanes.filter((p) => {
+            const k = paneKindToBadge(p.kind);
+            if (kindFilter !== "all" && kindFilter !== k) return false;
+            if (stateFilter !== "all") return false;
+            if (q && !wsMatch) {
+              const hay = `${p.title} ${k} ${ws}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
           const isHome = ws === "home";
           const runningCnt = wsRuns.filter((r) => r.status === "running").length;
           const approvalCnt = wsRuns.filter((r) => r.status === "waiting_approval").length;
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
+          const totalItems = wsRuns.length + wsPanes.length;
           return (
             <View
               ref={(el) => {
@@ -533,7 +742,7 @@ export const OverviewScreen = memo(
                     {isHome ? "Home" : `/${ws}`}
                   </Text>
                   <Text style={[styles.wsCount, { color: theme.textMuted }]}>
-                    {wsRuns.length} {wsRuns.length === 1 ? "col" : "cols"}
+                    {totalItems}
                   </Text>
                   {isDropHover ? (
                     <View style={[styles.dropPill, { backgroundColor: theme.accent }]}>
@@ -543,19 +752,19 @@ export const OverviewScreen = memo(
                     <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
                       <PulseDot color={theme.err} size={6} active={isVisible} />
                       <Text style={[styles.livePillTxt, { color: theme.err }]}>
-                        {approvalCnt} needs approval
+                        {approvalCnt} input
                       </Text>
                     </View>
                   ) : runningCnt > 0 ? (
                     <View style={[styles.livePill, { backgroundColor: theme.warnBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
                       <PulseDot color={theme.warn} size={6} active={isVisible} />
                       <Text style={[styles.livePillTxt, { color: theme.warn }]}>
-                        {runningCnt} running
+                        {runningCnt} working
                       </Text>
                     </View>
                   ) : null}
                 </View>
-                {!isHome && !dragging && (
+                {!dragging && (
                   <View style={styles.wsQuickTools}>
                     <Pressable
                       style={({ pressed }) => [
@@ -565,28 +774,162 @@ export const OverviewScreen = memo(
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        onOpenToolForWorkspace(ws, "diff");
+                        onOpenToolForWorkspace(ws, "terminal");
                       }}
                     >
-                      <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Diff</Text>
+                      <Text style={[styles.wsToolTxt, { color: theme.textSoft, fontFamily: MONO_FONT }]}>&gt;_</Text>
                     </Pressable>
+                    {!isHome && (
+                      <>
+                        <Pressable
+                          style={({ pressed }) => [
+                            styles.wsToolChip,
+                            { borderColor: theme.border, backgroundColor: theme.bgCard },
+                            pressStyle(pressed, 0.94),
+                          ]}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            onOpenToolForWorkspace(ws, "diff");
+                          }}
+                        >
+                          <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Diff</Text>
+                        </Pressable>
+                        <Pressable
+                          style={({ pressed }) => [
+                            styles.wsToolChip,
+                            { borderColor: theme.border, backgroundColor: theme.bgCard },
+                            pressStyle(pressed, 0.94),
+                          ]}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            onOpenToolForWorkspace(ws, "files");
+                          }}
+                        >
+                          <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Files</Text>
+                        </Pressable>
+                      </>
+                    )}
                     <Pressable
                       style={({ pressed }) => [
                         styles.wsToolChip,
-                        { borderColor: theme.border, backgroundColor: theme.bgCard },
+                        { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
                         pressStyle(pressed, 0.94),
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        onOpenToolForWorkspace(ws, "files");
+                        onNewInWorkspace(ws);
                       }}
                     >
-                      <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Files</Text>
+                      <Text style={[styles.wsToolTxt, { color: theme.accent }]}>+</Text>
                     </Pressable>
                   </View>
                 )}
               </View>
 
+              {compactMode ? (
+                <View style={styles.compactGrid}>
+                  {wsRuns.map((run) => {
+                    const focused = !activePaneId && activeRunId === run.id;
+                    const title =
+                      (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 36) || "Untitled";
+                    const kind: MobileTileKind = run.thread_kind === "side" ? "side" : "chat";
+                    const st = runToInlineState(run);
+                    const stColor =
+                      st === "input"
+                        ? theme.warn
+                        : st === "failed" || st === "limited"
+                          ? theme.err
+                          : st === "working"
+                            ? theme.accent
+                            : st === "done" || st === "woke"
+                              ? theme.ok
+                              : theme.textMuted;
+                    return (
+                      <Pressable
+                        key={run.id}
+                        style={({ pressed }) => [
+                          styles.compactTile,
+                          {
+                            backgroundColor: focused ? theme.bgElevated : theme.bgCard,
+                            borderColor: focused ? theme.accent : theme.borderStrong,
+                          },
+                          pressStyle(pressed, 0.96),
+                        ]}
+                        onLongPress={(evt) => {
+                          if (!canMoveWorkspaces || draggingRef.current) return;
+                          const { pageX, pageY } = evt.nativeEvent;
+                          beginDrag(run, ws, title, pageX, pageY);
+                        }}
+                        onPress={() => {
+                          if (suppressPressRef.current || draggingRef.current) return;
+                          void Haptics.selectionAsync();
+                          onSelectRun(run);
+                        }}
+                      >
+                        <Text style={[styles.tileKind, { color: kind === "side" ? theme.accent : theme.textDim, borderColor: theme.border }]}>
+                          {kind}
+                        </Text>
+                        <Text style={[styles.tileTitle, { color: theme.text }]} numberOfLines={1}>
+                          {title}
+                        </Text>
+                        {st ? (
+                          <Text style={[styles.tileState, { color: stColor }]}>{st}</Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                  {wsPanes.map((pane) => {
+                    const focused = activePaneId === pane.id;
+                    const badge = paneKindToBadge(pane.kind);
+                    return (
+                      <Pressable
+                        key={pane.id}
+                        style={({ pressed }) => [
+                          styles.compactTile,
+                          {
+                            backgroundColor: focused ? theme.bgElevated : theme.bgCard,
+                            borderColor: focused ? theme.accent : theme.borderStrong,
+                          },
+                          pressStyle(pressed, 0.96),
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onSelectPane?.(pane);
+                        }}
+                      >
+                        <Text style={[styles.tileKind, { color: theme.ok, borderColor: theme.border }]}>
+                          {badge}
+                        </Text>
+                        <Text style={[styles.tileTitle, { color: theme.text }]} numberOfLines={1}>
+                          {pane.title}
+                        </Text>
+                        {onClosePane && (
+                          <Pressable
+                            hitSlop={8}
+                            onPress={() => {
+                              void Haptics.selectionAsync();
+                              onClosePane(pane);
+                            }}
+                          >
+                            <Text style={{ color: theme.textDim, fontSize: 13, marginLeft: 2 }}>×</Text>
+                          </Pressable>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                  {totalItems === 0 && (
+                    <Pressable
+                      style={[styles.compactTile, { borderStyle: "dashed", borderColor: theme.border, backgroundColor: "transparent" }]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onNewInWorkspace(ws);
+                      }}
+                    >
+                      <Text style={[styles.tileTitle, { color: theme.textMuted }]}>+ New chat</Text>
+                    </Pressable>
+                  )}
+                </View>
+              ) : (
               <FlatList
                 horizontal
                 data={wsRuns}
@@ -725,6 +1068,7 @@ export const OverviewScreen = memo(
                   </Pressable>
                 }
               />
+              )}
             </View>
           );
         }}
@@ -780,9 +1124,13 @@ export const OverviewScreen = memo(
       prev.runs === next.runs &&
       prev.workspaces === next.workspaces &&
       prev.activeRunId === next.activeRunId &&
+      prev.workspacePanesByWs === next.workspacePanesByWs &&
+      prev.activePaneId === next.activePaneId &&
       prev.refreshing === next.refreshing &&
       prev.onRefresh === next.onRefresh &&
       prev.onSelectRun === next.onSelectRun &&
+      prev.onSelectPane === next.onSelectPane &&
+      prev.onClosePane === next.onClosePane &&
       prev.onNewInWorkspace === next.onNewInWorkspace &&
       prev.onOpenToolForWorkspace === next.onOpenToolForWorkspace &&
       prev.onMoveRunToWorkspace === next.onMoveRunToWorkspace &&
@@ -795,6 +1143,90 @@ export const OverviewScreen = memo(
 
 const styles = StyleSheet.create({
   wrap: { flex: 1, position: "relative" },
+  densityToggle: {
+    flexDirection: "row",
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 2,
+    marginRight: 8,
+  },
+  densityBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  densityTxt: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  filterBar: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    gap: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  searchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    height: 36,
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 13,
+    paddingVertical: 0,
+  },
+  filterChipsRow: {
+    gap: 6,
+    paddingRight: 10,
+  },
+  filterChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 99,
+    borderWidth: 1,
+  },
+  filterChipTxt: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  compactGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingBottom: 6,
+  },
+  compactTile: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 32,
+    paddingHorizontal: 9,
+    borderRadius: 8,
+    borderWidth: 1,
+    maxWidth: "100%",
+  },
+  tileKind: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: "600",
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  tileTitle: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    maxWidth: 180,
+  },
+  tileState: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
   head: {
     flexDirection: "row",
     alignItems: "center",

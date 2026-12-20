@@ -1342,3 +1342,15 @@ export function workflowDisplayDescription(wf: WorkflowFileInfo): string {
 export function workflowStepCount(wf: WorkflowFileInfo): number {
   return wf.workflow?.steps?.length ?? wf.step_count ?? 0;
 }
+
+export type WorkspacePaneKind = "term" | "files" | "diff" | "preview" | "lab" | "screen" | "devices";
+
+export interface WorkspacePaneItem {
+  id: string;
+  kind: WorkspacePaneKind;
+  workspace: string;
+  title: string;
+  terminalId?: string;
+  fileJump?: { dir: string; path: string; line: number };
+  labInitial?: { lang: string; code: string };
+}

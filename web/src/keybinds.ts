@@ -37,7 +37,6 @@ export type KeybindActionId =
   | "settleFocused"
   | "settleAndNext"
   | "snoozeFocused"
-  | "toggleCalmMode"
   | "newTerminal"
   | "openFiles"
   | "openDiff"
@@ -120,7 +119,6 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "settleFocused", group: "Chat & Input", label: "Settle focused thread", defaultChord: "Alt+Shift+S" },
   { id: "settleAndNext", group: "Chat & Input", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
   { id: "snoozeFocused", group: "Chat & Input", label: "Snooze focused thread", defaultChord: "Alt+Z" },
-  { id: "toggleCalmMode", group: "Open & Views", label: "Toggle Calm Inbox Mode (pinned Inbox + 1 thread)", defaultChord: "Alt+Shift+F" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal", defaultChord: "Alt+T" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
