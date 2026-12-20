@@ -27,6 +27,9 @@ interface TerminalScreenProps {
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   initialWorkspace?: string;
+  initialTerminalId?: string;
+  embedded?: boolean;
+  onTerminalReady?: (info: TerminalInfo) => void;
   onSendToChat?: (snippet: string) => void;
 }
 
@@ -163,6 +166,9 @@ export function TerminalScreen({
   workspaces,
   workspaceDirs,
   initialWorkspace,
+  initialTerminalId,
+  embedded = false,
+  onTerminalReady,
   onSendToChat,
 }: TerminalScreenProps) {
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -209,6 +215,7 @@ export function TerminalScreen({
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const termRef = useRef<TerminalInfo | null>(null);
   termRef.current = term;
+  const lastResizeRef = useRef<{ id: string; cols: number; rows: number } | null>(null);
   const termWsRef = useRef("");
   termWsRef.current = termWs;
   const exitedRef = useRef(false);
@@ -401,11 +408,18 @@ export function TerminalScreen({
     }
   }, [appState, flushPendingChunks, openStreamForTerminal]);
 
-  // Reattach to an existing live shell on this host when returning to the Shell tool
+  // Reattach to an existing live shell on this host, or auto-start immediately when embedded as a workspace pane
   useEffect(() => {
     let cancelled = false;
     const seq = ++startSeqRef.current;
-    // Immediately clear stale state from previous host
+    const targetWs =
+      initialWorkspace && workspaces.includes(initialWorkspace)
+        ? initialWorkspace
+        : selectedWsRef.current || "home";
+    if (embedded && targetWs !== selectedWsRef.current) {
+      setSelectedWs(targetWs);
+    }
+    // Immediately clear stale state from previous host/pane
     setTerm(null);
     setTermWs("");
     setOutputLines([]);
@@ -413,35 +427,55 @@ export function TerminalScreen({
     setErrMsg("");
     setStreamState("idle");
     lastCursorRef.current = { termId: "", cursor: 0 };
-    void duetApi
-      .listTerminals(host)
-      .then((list) => {
-        if (cancelled || !mountedRef.current || startSeqRef.current !== seq || !Array.isArray(list)) return;
-        setAllTerms(list);
-        const alive = list.filter((t) => !t.exited);
-        if (alive.length === 0) return;
-        const wantDir =
-          selectedWsRef.current === "home" ? "." : workspaceDirsRef.current[selectedWsRef.current] || "";
-        const match =
-          (wantDir ? alive.find((t) => t.cwd === wantDir) : undefined) ?? alive[alive.length - 1];
-        if (!match) return;
-        const matchedWs =
-          Object.entries(workspaceDirsRef.current).find(([, dir]) => dir === match.cwd)?.[0] ||
-          (match.cwd === "." ? "home" : selectedWsRef.current);
-        setSelectedWs(matchedWs);
-        attachTerminal(match, matchedWs);
-      })
-      .catch(() => {
-        // Older host without GET /api/terminals — user can tap Start Shell normally
-      });
-    void duetApi
-      .sshHostsList(host)
-      .then((res) => {
-        if (!cancelled) setSshHosts(res.hosts || []);
-      })
-      .catch(() => {});
+    lastResizeRef.current = null;
+    if (embedded && !initialTerminalId) {
+      // Brand-new embedded workspace terminal pane: spawn directly without paying an extra
+      // sequential listTerminals() round-trip first (existing live terminals pass initialTerminalId).
+      void startTerminal(targetWs);
+    } else {
+      void duetApi
+        .listTerminals(host)
+        .then((list) => {
+          if (cancelled || !mountedRef.current || startSeqRef.current !== seq || !Array.isArray(list)) return;
+          setAllTerms(list);
+          const alive = list.filter((t) => !t.exited);
+          const wantDir = targetWs === "home" ? "." : workspaceDirsRef.current[targetWs] || "";
+          const match =
+            (initialTerminalId ? alive.find((t) => t.id === initialTerminalId) : undefined) ??
+            (wantDir ? alive.find((t) => t.cwd === wantDir) : undefined) ??
+            (!embedded ? alive[alive.length - 1] : undefined);
+          if (match) {
+            const matchedWs = embedded
+              ? targetWs
+              : Object.entries(workspaceDirsRef.current).find(([, dir]) => dir === match.cwd)?.[0] ||
+                (match.cwd === "." ? "home" : targetWs);
+            setSelectedWs(matchedWs);
+            attachTerminal(match, matchedWs);
+            onTerminalReady?.(match);
+            return;
+          }
+          if (embedded) {
+            void startTerminal(targetWs);
+          }
+        })
+        .catch(() => {
+          if (embedded && !cancelled && mountedRef.current && startSeqRef.current === seq) {
+            void startTerminal(targetWs);
+          }
+        });
+    }
+    const sshTimer = setTimeout(() => {
+      if (cancelled || !mountedRef.current) return;
+      void duetApi
+        .sshHostsList(host)
+        .then((res) => {
+          if (!cancelled) setSshHosts(res.hosts || []);
+        })
+        .catch(() => {});
+    }, 600);
     return () => {
       cancelled = true;
+      clearTimeout(sshTimer);
       subRef.current?.close();
       subRef.current = null;
       if (flushTimerRef.current) {
@@ -454,13 +488,22 @@ export function TerminalScreen({
       }
       pendingChunksRef.current = "";
     };
-  }, [host, attachTerminal]);
+  }, [host, initialWorkspace, initialTerminalId, embedded, attachTerminal]);
 
-  // Auto-resize host PTY to match mobile viewport width/height
+  // Auto-resize host PTY to match mobile viewport width/height (skip redundant resize right after create)
   useEffect(() => {
     if (!term || exited) return;
     const cols = Math.max(40, Math.min(180, Math.floor((winWidth - 24) / 7.2)));
     const rows = Math.max(16, Math.min(60, Math.floor((winHeight - 260) / 18)));
+    if (
+      lastResizeRef.current &&
+      lastResizeRef.current.id === term.id &&
+      lastResizeRef.current.cols === cols &&
+      lastResizeRef.current.rows === rows
+    ) {
+      return;
+    }
+    lastResizeRef.current = { id: term.id, cols, rows };
     void duetApi.terminalResize(host, term.id, cols, rows).catch(() => {});
   }, [host, term?.id, exited, winWidth, winHeight]);
 
@@ -482,8 +525,10 @@ export function TerminalScreen({
         void duetApi.deleteTerminal(host, info.id).catch(() => {});
         return;
       }
+      lastResizeRef.current = { id: info.id, cols, rows };
       setAllTerms((prev) => [info, ...prev.filter((t) => t.id !== info.id)]);
       attachTerminal(info, targetWs);
+      onTerminalReady?.(info);
     } catch (err) {
       if (!mountedRef.current || startSeqRef.current !== seq) return;
       setTerm(null);
@@ -610,6 +655,7 @@ export function TerminalScreen({
         behavior={Platform.OS === "ios" ? "padding" : undefined}
         keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 48 : 0}
       >
+        {!embedded && (
         <View style={[styles.topRow, { borderBottomColor: theme.border }]}>
           <ScrollView
             horizontal
@@ -677,6 +723,7 @@ export function TerminalScreen({
             </Pressable>
           )}
         </View>
+        )}
 
         {/* Multi-Terminal Tab Bar & SSH Launcher */}
         {(allTerms.length > 0 || sshHosts.length > 0) && (

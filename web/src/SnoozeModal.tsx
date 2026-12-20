@@ -1,8 +1,9 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { IconChevronDown, IconClock } from "./icons";
 import { attachModalFocusTrap } from "./modalFocus";
 import { api } from "./api";
 
-const SNOOZE_PRESETS_KEY = "duet.snoozePresets.v1";
+const SNOOZE_PRESETS_KEY = "duet.snoozePresets.v2";
 
 export type SnoozePresetKind = "relative" | "today_time" | "tomorrow_time" | "weekday_time";
 
@@ -17,11 +18,12 @@ export interface SnoozePreset {
 }
 
 export const DEFAULT_SNOOZE_PRESETS: SnoozePreset[] = [
-  { id: "p-1h", label: "+1h", kind: "relative", minutes: 60 },
-  { id: "p-3h", label: "+3h", kind: "relative", minutes: 180 },
-  { id: "p-today-18", label: "Today 18:00", kind: "today_time", hour: 18, minute: 0 },
-  { id: "p-tom-09", label: "Tomorrow 09:00", kind: "tomorrow_time", hour: 9, minute: 0 },
-  { id: "p-mon-09", label: "Monday 09:00", kind: "weekday_time", weekday: 1, hour: 9, minute: 0 },
+  { id: "p-30m", label: "+30 min", kind: "relative", minutes: 30 },
+  { id: "p-1h", label: "+1 hour", kind: "relative", minutes: 60 },
+  { id: "p-3h", label: "+3 hours", kind: "relative", minutes: 180 },
+  { id: "p-today-18", label: "Later today", kind: "today_time", hour: 18, minute: 0 },
+  { id: "p-tom-09", label: "Tomorrow", kind: "tomorrow_time", hour: 9, minute: 0 },
+  { id: "p-mon-09", label: "Next week", kind: "weekday_time", weekday: 1, hour: 9, minute: 0 },
 ];
 
 const WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -85,7 +87,7 @@ export function resolvePresetTargetMs(preset: SnoozePreset, nowMs = Date.now()):
   return d.getTime();
 }
 
-export function formatWakeTime(untilMs: number): string {
+export function formatWakeTime(untilMs: number, explicitDate = false): string {
   if (!untilMs || untilMs <= 0) return "";
   const d = new Date(untilMs);
   const now = new Date();
@@ -101,11 +103,24 @@ export function formatWakeTime(untilMs: number): string {
     d.getDate() === tomorrow.getDate();
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
-  if (sameDay) return `Today ${hh}:${mm}`;
-  if (isTomorrow) return `Tomorrow ${hh}:${mm}`;
+  if (!explicitDate && sameDay) return `Today ${hh}:${mm}`;
+  if (!explicitDate && isTomorrow) return `Tomorrow ${hh}:${mm}`;
   const day = WEEKDAY_NAMES[d.getDay()];
   const mon = d.toLocaleString(undefined, { month: "short" });
-  return `${day}, ${mon} ${d.getDate()} ${hh}:${mm}`;
+  return `${day}, ${mon} ${d.getDate()} · ${hh}:${mm}`;
+}
+
+function formatPresetSublabel(preset: SnoozePreset, untilMs: number): string {
+  const formatted = formatWakeTime(untilMs, preset.kind === "weekday_time");
+  if (formatted.toLowerCase() !== preset.label.trim().toLowerCase()) {
+    return formatted;
+  }
+  const d = new Date(untilMs);
+  const day = WEEKDAY_NAMES[d.getDay()];
+  const mon = d.toLocaleString(undefined, { month: "short" });
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${day}, ${mon} ${d.getDate()} · ${hh}:${mm}`;
 }
 
 function pad2(n: number): string {
@@ -127,6 +142,7 @@ export interface SnoozeModalProps {
   open: boolean;
   runIds: string[];
   runTitle?: string;
+  isRateLimited?: boolean;
   onClose: () => void;
   onDone?: (untilMs: number) => void;
 }
@@ -134,6 +150,7 @@ export interface SnoozeModalProps {
 export function SnoozeModal(props: SnoozeModalProps) {
   const [presets, setPresets] = createSignal<SnoozePreset[]>(loadSnoozePresets());
   const [editingPresets, setEditingPresets] = createSignal(false);
+  const [customOpen, setCustomOpen] = createSignal(false);
   const [customMode, setCustomMode] = createSignal<"relative" | "calendar">("relative");
   const [relAmount, setRelAmount] = createSignal("2");
   const [relUnit, setRelUnit] = createSignal<"minutes" | "hours" | "days">("hours");
@@ -143,6 +160,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
   const [submitting, setSubmitting] = createSignal(false);
   const [errMsg, setErrMsg] = createSignal("");
   let dialogRef: HTMLDivElement | undefined;
+  let relInputRef: HTMLInputElement | undefined;
 
   createEffect(
     () => props.open,
@@ -150,13 +168,14 @@ export function SnoozeModal(props: SnoozeModalProps) {
       if (!isOpen) return;
       setErrMsg("");
       setEditingPresets(false);
+      setCustomOpen(false);
       setPresets(loadSnoozePresets());
       const def = defaultCalendarFields();
       setCalDate(def.date);
       setCalTime(def.time);
       setRelAmount("2");
       setRelUnit("hours");
-      setLimitAutoResume(false);
+      setLimitAutoResume(Boolean(props.isRateLimited));
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -164,18 +183,41 @@ export function SnoozeModal(props: SnoozeModalProps) {
           props.onClose();
           return;
         }
-        // Frictionless 1-key quick snooze: press 1–9 (when not typing in inputs or editing presets)
-        if (
-          !editingPresets() &&
-          !submitting() &&
-          !e.metaKey &&
-          !e.ctrlKey &&
-          !e.altKey &&
-          /^[1-9]$/.test(e.key)
-        ) {
-          const ae = document.activeElement as HTMLElement | null;
-          const tag = ae?.tagName?.toLowerCase() ?? "";
-          if (tag === "input" || tag === "textarea" || tag === "select") return;
+        const ae = document.activeElement as HTMLElement | null;
+        const tag = ae?.tagName?.toLowerCase() ?? "";
+        const inInput = tag === "input" || tag === "textarea" || tag === "select";
+
+        // Enter submits custom snooze when custom panel is open
+        if (e.key === "Enter" && customOpen() && !editingPresets() && !submitting()) {
+          if (tag !== "button") {
+            const v = computeCustomSnooze(Date.now());
+            if (v.valid) {
+              e.preventDefault();
+              e.stopPropagation();
+              void submitSnooze(v.untilMs, v.durationMins);
+            }
+            return;
+          }
+        }
+
+        if (inInput || editingPresets() || submitting() || e.metaKey || e.ctrlKey || e.altKey) {
+          return;
+        }
+
+        // Press 'c' to toggle custom time picker
+        if (e.key === "c" || e.key === "C") {
+          e.preventDefault();
+          e.stopPropagation();
+          const next = !customOpen();
+          setCustomOpen(next);
+          if (next) {
+            requestAnimationFrame(() => relInputRef?.focus());
+          }
+          return;
+        }
+
+        // Frictionless 1-key quick snooze: press 1–9
+        if (/^[1-9]$/.test(e.key)) {
           const list = presets();
           const chosen = list[Number(e.key) - 1];
           if (chosen) {
@@ -306,11 +348,10 @@ export function SnoozeModal(props: SnoozeModalProps) {
     saveSnoozePresets(fresh);
   };
 
-  const headerTitle = createMemo(() => {
+  const headerSub = createMemo(() => {
     const n = props.runIds.length;
-    if (n > 1) return `Snooze ${n} threads`;
-    if (props.runTitle && props.runTitle.trim()) return `Snooze · ${props.runTitle.trim()}`;
-    return "Snooze thread";
+    if (n > 1) return `${n} threads`;
+    return props.runTitle?.trim() || "";
   });
 
   return (
@@ -333,20 +374,22 @@ export function SnoozeModal(props: SnoozeModalProps) {
           role="dialog"
           aria-modal="true"
           aria-label="Snooze thread"
-          style="width:min(500px, 100%);"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div class="proj-modal-head">
-            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-              <span style="font-size:14px;">⏰</span>
-              <strong style="font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                {headerTitle()}
-              </strong>
+          <div class="snooze-head">
+            <div class="snooze-head-title">
+              <IconClock size={14} class="snooze-head-ico" />
+              <strong>Snooze</strong>
+              <Show when={headerSub()}>
+                <span class="snooze-head-sep">·</span>
+                <span class="snooze-head-sub">{headerSub()}</span>
+              </Show>
             </div>
             <button
               type="button"
-              class="icon-btn"
+              class="icon-btn snooze-close-btn"
               title="Close (Esc)"
+              aria-label="Close snooze dialog"
               onClick={() => props.onClose()}
             >
               ×
@@ -354,59 +397,48 @@ export function SnoozeModal(props: SnoozeModalProps) {
           </div>
 
           {/* Quick Presets Section */}
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <span style="font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--text-muted);">
-                Quick Presets
-              </span>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <Show when={editingPresets()}>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    onClick={addPreset}
-                  >
-                    + Add
-                  </button>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    title="Reset presets to defaults"
-                    onClick={resetPresets}
-                  >
-                    Reset
-                  </button>
-                </Show>
-                <button
-                  type="button"
-                  class={`mini-btn ${editingPresets() ? "active" : ""}`}
-                  onClick={() => setEditingPresets((v) => !v)}
-                >
-                  {editingPresets() ? "Done" : "Edit"}
-                </button>
-              </div>
-            </div>
-
-            <Show
-              when={!editingPresets()}
-              fallback={
-                <div style="display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto;padding:6px;border:1px solid var(--border);border-radius:9px;background:rgba(0,0,0,0.16);">
+          <Show
+            when={!editingPresets()}
+            fallback={
+              <div class="snooze-edit-wrap">
+                <div class="snooze-edit-head">
+                  <span class="menu-section-label">Edit Presets</span>
+                  <div class="snooze-edit-acts">
+                    <button type="button" class="mini-btn" onClick={addPreset}>
+                      + Add
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      title="Reset presets to defaults"
+                      onClick={resetPresets}
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn active"
+                      onClick={() => setEditingPresets(false)}
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+                <div class="snooze-edit-list">
                   <For each={presets()} keyed={(p) => p.id}>
                     {(p) => {
                       const timeVal = () => `${pad2(p().hour ?? 9)}:${pad2(p().minute ?? 0)}`;
                       return (
-                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <div class="snooze-edit-row">
                           <input
-                            class="proj-input"
-                            style="height:28px;flex:1 1 110px;min-width:90px;font-size:11.5px;padding:0 8px;"
+                            class="proj-input snooze-edit-input"
                             type="text"
                             value={p().label}
                             placeholder="Label"
                             onInput={(e) => updatePreset(p().id, { label: e.currentTarget.value })}
                           />
                           <select
-                            class="proj-input"
-                            style="height:28px;width:108px;font-size:11.5px;padding:0 6px;"
+                            class="proj-input snooze-edit-select"
                             value={p().kind}
                             onChange={(e) => {
                               const k = e.currentTarget.value as SnoozePresetKind;
@@ -430,8 +462,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
                               <>
                                 <Show when={p().kind === "weekday_time"}>
                                   <select
-                                    class="proj-input"
-                                    style="height:28px;width:66px;font-size:11.5px;padding:0 4px;"
+                                    class="proj-input snooze-edit-dow"
                                     value={String(p().weekday ?? 1)}
                                     onChange={(e) =>
                                       updatePreset(p().id, { weekday: Number(e.currentTarget.value) })
@@ -443,8 +474,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
                                   </select>
                                 </Show>
                                 <input
-                                  class="proj-input mono"
-                                  style="height:28px;width:84px;font-size:11.5px;padding:0 6px;"
+                                  class="proj-input mono snooze-edit-time"
                                   type="time"
                                   value={timeVal()}
                                   onInput={(e) => {
@@ -458,8 +488,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
                             }
                           >
                             <input
-                              class="proj-input mono"
-                              style="height:28px;width:72px;font-size:11.5px;padding:0 6px;"
+                              class="proj-input mono snooze-edit-num"
                               type="number"
                               min="1"
                               value={String(p().minutes ?? 60)}
@@ -469,13 +498,12 @@ export function SnoozeModal(props: SnoozeModalProps) {
                                 updatePreset(p().id, { minutes: v });
                               }}
                             />
-                            <span style="font-size:11px;color:var(--text-muted);">min</span>
+                            <span class="snooze-edit-unit">min</span>
                           </Show>
                           <button
                             type="button"
                             class="icon-btn"
                             title="Remove preset"
-                            style="width:24px;height:24px;"
                             onClick={() => removePreset(p().id)}
                           >
                             ×
@@ -485,161 +513,194 @@ export function SnoozeModal(props: SnoozeModalProps) {
                     }}
                   </For>
                 </div>
-              }
-            >
-              <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(140px, 1fr));gap:6px;">
-                <For each={presets()} keyed={(p) => p.id}>
-                  {(p, idx) => {
-                    const targetMs = () => resolvePresetTargetMs(p());
-                    const kbdNum = () => (idx() < 9 ? idx() + 1 : 0);
-                    return (
-                      <button
-                        type="button"
-                        disabled={submitting()}
-                        style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:8px 10px;border-radius:9px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);cursor:pointer;text-align:left;transition:border-color 90ms ease, background 90ms ease;"
-                        onClick={() => {
-                          const now = Date.now();
-                          const ms = resolvePresetTargetMs(p(), now);
-                          const mins = Math.max(1, Math.round((ms - now) / 60000));
-                          void submitSnooze(ms, mins);
-                        }}
-                      >
-                        <span style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                          <span style="font-size:12.5px;font-weight:560;">{p().label}</span>
-                          <Show when={kbdNum() > 0}>
-                            <span class="kbd" style="font-size:10px;opacity:0.75;">{kbdNum()}</span>
-                          </Show>
-                        </span>
-                        <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
-                          {formatWakeTime(targetMs())}
-                        </span>
-                      </button>
-                    );
-                  }}
-                </For>
               </div>
-            </Show>
-          </div>
-
-          {/* Dual-Mode Custom Snooze */}
-          <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <span style="font-size:11px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--text-muted);">
-                Custom Snooze
-              </span>
-              <div class="segmented-group compact">
-                <button
-                  type="button"
-                  class={`seg-btn ${customMode() === "relative" ? "active" : ""}`}
-                  onClick={() => setCustomMode("relative")}
-                >
-                  Relative
-                </button>
-                <button
-                  type="button"
-                  class={`seg-btn ${customMode() === "calendar" ? "active" : ""}`}
-                  onClick={() => setCustomMode("calendar")}
-                >
-                  Date &amp; Time
-                </button>
-              </div>
-            </div>
-
-            <Show
-              when={customMode() === "relative"}
-              fallback={
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <input
-                    class="proj-input mono"
-                    type="date"
-                    style="flex:1;"
-                    value={calDate()}
-                    onInput={(e) => setCalDate(e.currentTarget.value)}
-                  />
-                  <input
-                    class="proj-input mono"
-                    type="time"
-                    style="width:130px;"
-                    value={calTime()}
-                    onInput={(e) => setCalTime(e.currentTarget.value)}
-                  />
-                </div>
-              }
-            >
-              <div style="display:flex;align-items:center;gap:8px;">
-                <input
-                  class="proj-input mono"
-                  type="number"
-                  min="1"
-                  step="1"
-                  style="width:110px;"
-                  value={relAmount()}
-                  onInput={(e) => setRelAmount(e.currentTarget.value)}
-                />
-                <div class="segmented-group compact" style="flex:1;">
-                  {(
-                    [
-                      { id: "minutes", label: "Minutes" },
-                      { id: "hours", label: "Hours" },
-                      { id: "days", label: "Days" },
-                    ] as const
-                  ).map((u) => (
+            }
+          >
+            <div class="snooze-preset-grid">
+              <For each={presets()} keyed={(p) => p.id}>
+                {(p, idx) => {
+                  const targetMs = () => resolvePresetTargetMs(p());
+                  const kbdNum = () => (idx() < 9 ? idx() + 1 : 0);
+                  return (
                     <button
                       type="button"
-                      class={`seg-btn ${relUnit() === u.id ? "active" : ""}`}
-                      style="flex:1;"
-                      onClick={() => setRelUnit(u.id)}
+                      class="snooze-preset-card"
+                      disabled={submitting()}
+                      onClick={() => {
+                        const now = Date.now();
+                        const ms = resolvePresetTargetMs(p(), now);
+                        const mins = Math.max(1, Math.round((ms - now) / 60000));
+                        void submitSnooze(ms, mins);
+                      }}
                     >
-                      {u.label}
+                      <span class="snooze-preset-top">
+                        <span class="snooze-preset-label">{p().label}</span>
+                        <Show when={kbdNum() > 0}>
+                          <span class="snooze-preset-kbd">{kbdNum()}</span>
+                        </Show>
+                      </span>
+                      <span class="snooze-preset-sub">
+                        {formatPresetSublabel(p(), targetMs())}
+                      </span>
                     </button>
-                  ))}
-                </div>
-              </div>
-            </Show>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
 
-            <Show
-              when={customValidation().valid}
-              fallback={
-                <div style="font-size:11.5px;color:var(--warn);">
-                  {customValidation().error}
-                </div>
-              }
-            >
-              <div style="font-size:11.5px;color:var(--text-muted);font-family:var(--mono);">
-                Wakes: {formatWakeTime(customValidation().untilMs)}
-              </div>
-            </Show>
-          </div>
+          {/* Rate-limit auto-resume — shown prominently only when thread is rate-limited */}
+          <Show when={props.isRateLimited}>
+            <label class="snooze-check-row">
+              <input
+                type="checkbox"
+                checked={limitAutoResume()}
+                onChange={(e) => setLimitAutoResume(e.currentTarget.checked)}
+              />
+              <span>Auto-resume when rate limits reset</span>
+            </label>
+          </Show>
 
-          {/* Rate-limit auto-resume checkbox */}
-          <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-soft);cursor:pointer;padding:6px 8px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);">
-            <input
-              type="checkbox"
-              checked={limitAutoResume()}
-              onChange={(e) => setLimitAutoResume(e.currentTarget.checked)}
-            />
-            <span>Auto-resume if rate-limited when limits reset</span>
-          </label>
+          {/* Expandable Custom Time Picker (tucked away by default for 1-key speed) */}
+          <Show when={customOpen()}>
+            <div class="snooze-custom-panel">
+              <div class="snooze-custom-head">
+                <div class="segmented-group compact">
+                  <button
+                    type="button"
+                    class={`seg-btn ${customMode() === "relative" ? "active" : ""}`}
+                    onClick={() => setCustomMode("relative")}
+                  >
+                    In…
+                  </button>
+                  <button
+                    type="button"
+                    class={`seg-btn ${customMode() === "calendar" ? "active" : ""}`}
+                    onClick={() => setCustomMode("calendar")}
+                  >
+                    Date &amp; Time
+                  </button>
+                </div>
+                <Show
+                  when={customValidation().valid}
+                  fallback={
+                    <span class="snooze-custom-err">{customValidation().error}</span>
+                  }
+                >
+                  <span class="snooze-custom-wake">
+                    Wakes {formatWakeTime(customValidation().untilMs)}
+                  </span>
+                </Show>
+              </div>
+
+              <Show
+                when={customMode() === "relative"}
+                fallback={
+                  <div class="snooze-custom-inputs">
+                    <input
+                      class="proj-input mono"
+                      type="date"
+                      style="flex:1;"
+                      value={calDate()}
+                      onInput={(e) => setCalDate(e.currentTarget.value)}
+                    />
+                    <input
+                      class="proj-input mono"
+                      type="time"
+                      style="width:124px;"
+                      value={calTime()}
+                      onInput={(e) => setCalTime(e.currentTarget.value)}
+                    />
+                  </div>
+                }
+              >
+                <div class="snooze-custom-inputs">
+                  <input
+                    ref={(el) => (relInputRef = el)}
+                    class="proj-input mono"
+                    type="number"
+                    min="1"
+                    step="1"
+                    style="width:88px;"
+                    value={relAmount()}
+                    onInput={(e) => setRelAmount(e.currentTarget.value)}
+                  />
+                  <div class="segmented-group compact" style="flex:1;">
+                    {(
+                      [
+                        { id: "minutes", label: "Minutes" },
+                        { id: "hours", label: "Hours" },
+                        { id: "days", label: "Days" },
+                      ] as const
+                    ).map((u) => (
+                      <button
+                        type="button"
+                        class={`seg-btn ${relUnit() === u.id ? "active" : ""}`}
+                        style="flex:1;"
+                        onClick={() => setRelUnit(u.id)}
+                      >
+                        {u.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </Show>
+
+              <Show when={!props.isRateLimited}>
+                <label class="snooze-check-row subtle">
+                  <input
+                    type="checkbox"
+                    checked={limitAutoResume()}
+                    onChange={(e) => setLimitAutoResume(e.currentTarget.checked)}
+                  />
+                  <span>Auto-resume if rate-limited</span>
+                </label>
+              </Show>
+            </div>
+          </Show>
 
           <Show when={errMsg()}>
             <div class="turn-error">{errMsg()}</div>
           </Show>
 
-          <div class="proj-create-foot">
-            <span class="proj-hint">
-              Snoozed threads hide from Inbox until wake time
-            </span>
-            <div style="display:flex;align-items:center;gap:8px;">
+          <div class="snooze-foot">
+            <div class="snooze-foot-left">
               <button
                 type="button"
-                class="mini-btn"
-                onClick={() => props.onClose()}
+                class={`snooze-link-btn ${customOpen() ? "active" : ""}`}
+                onClick={() => {
+                  const next = !customOpen();
+                  setCustomOpen(next);
+                  if (next) requestAnimationFrame(() => relInputRef?.focus());
+                }}
               >
-                Cancel
+                <span>Custom time</span>
+                <span class={`snooze-chev ${customOpen() ? "open" : ""}`}>
+                  <IconChevronDown size={11} />
+                </span>
+                <Show when={!customOpen()}>
+                  <span class="snooze-foot-kbd">C</span>
+                </Show>
               </button>
+              <Show when={!editingPresets()}>
+                <button
+                  type="button"
+                  class="snooze-link-btn muted"
+                  onClick={() => setEditingPresets(true)}
+                >
+                  Edit presets
+                </button>
+              </Show>
+            </div>
+            <Show
+              when={customOpen()}
+              fallback={
+                <span class="snooze-foot-hint">Press 1–{Math.min(9, presets().length)} · Esc</span>
+              }
+            >
               <button
                 type="button"
-                class="send-btn primary"
+                class="send-btn primary snooze-submit-btn"
                 disabled={!customValidation().valid || submitting() || props.runIds.length === 0}
                 onClick={() => {
                   const v = computeCustomSnooze(Date.now());
@@ -652,7 +713,7 @@ export function SnoozeModal(props: SnoozeModalProps) {
               >
                 {submitting() ? "Snoozing…" : "Snooze ↵"}
               </button>
-            </div>
+            </Show>
           </div>
         </div>
       </div>

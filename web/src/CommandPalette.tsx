@@ -143,8 +143,6 @@ export interface CommandPaletteProps {
   onSettleAll?: () => void;
   onOpenSettledDrawer?: () => void;
   onSnoozeFocused?: () => void;
-  onToggleCalmMode?: () => void;
-  calmMode?: boolean;
   onGoHome?: () => void;
   onToggleCollapse?: () => void;
   onMinimizeToDock?: () => void;
@@ -958,21 +956,6 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onJumpAttention?.();
-              },
-            },
-          ]
-        : []),
-      ...(props.onToggleCalmMode
-        ? [
-            {
-              id: "act-calm-mode",
-              group: "Actions",
-              title: props.calmMode ? "Exit Calm Inbox Mode" : "Enter Calm Inbox Mode",
-              sub: "Pin Inbox sidebar + single-thread focus (T3-style low-noise triage)",
-              shortcut: kbHint("toggleCalmMode"),
-              run: () => {
-                props.onClose();
-                props.onToggleCalmMode?.();
               },
             },
           ]

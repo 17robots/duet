@@ -1,7 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
+import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
@@ -535,6 +535,7 @@ export interface ThreadPaneProps {
   onRefreshDetail?: () => void;
   onSyncRun?: () => Promise<void> | void;
   onSettleRun: (payload: { note: string; cleanupWorktree: boolean; commitMessage: string }) => Promise<void>;
+  onSnoozeRun?: () => void;
   onUpdateMeta: (patch: { title?: string; pinned?: boolean }) => void;
   onForkRun: (stepId?: string) => void;
   onEditRewind?: (payload: {
@@ -3517,24 +3518,62 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
-            {/* One-click Settle Popover */}
+            {/* Instant 1-Click Settle + Optional Details Caret */}
             <div class="menu-anchor">
-              <button
-                type="button"
-                class={`icon-btn settle-trigger tp-hover-only ${settleOpen() ? "active" : ""}`}
-                title="Settle thread (/settle)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (settleOpen()) setSettleOpen(false);
-                  else void openSettlePopover();
-                }}
-              >
-                <span>Settle</span>
-              </button>
+              <div class={`settle-split-pill tp-hover-only ${settleOpen() ? "open" : ""}`}>
+                <button
+                  type="button"
+                  class="settle-split-main"
+                  disabled={settlingBusy()}
+                  title={`Settle thread now (${formatChord(props.keybinds?.settleFocused || "Alt+Shift+S")}) · Shift-click for note/commit options`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (e.shiftKey) {
+                      if (settleOpen()) setSettleOpen(false);
+                      else void openSettlePopover();
+                      return;
+                    }
+                    setSettleOpen(false);
+                    setSettlingBusy(true);
+                    void props
+                      .onSettleRun({
+                        note: "",
+                        cleanupWorktree: Boolean(run().worktree_path),
+                        commitMessage: "",
+                      })
+                      .catch((err) =>
+                        props.onNotify?.(err instanceof Error ? err.message : "Settle failed"),
+                      )
+                      .finally(() => setSettlingBusy(false));
+                  }}
+                >
+                  <IconCheck size={11} />
+                  <span>{settlingBusy() ? "Settling…" : "Settle"}</span>
+                </button>
+                <button
+                  type="button"
+                  class="settle-split-caret"
+                  aria-label="Settle with note or commit options"
+                  title="Settle with note, commit, or worktree options (/settle)"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (settleOpen()) setSettleOpen(false);
+                    else void openSettlePopover();
+                  }}
+                >
+                  <IconChevronDown size={10} />
+                </button>
+              </div>
               <Show when={settleOpen()}>
                 <div
                   class="glass-menu settle-popover"
                   onMouseDown={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setSettleOpen(false);
+                    }
+                  }}
                 >
                   <div class="settle-pop-head">
                     <strong>Settle Thread</strong>
@@ -3569,6 +3608,24 @@ export function ThreadPane(props: ThreadPaneProps) {
                     placeholder="Outcome note (e.g. Shipped PR #42)…"
                     value={settleNote()}
                     onInput={(e) => setSettleNote(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !settlingBusy()) {
+                        e.preventDefault();
+                        setSettlingBusy(true);
+                        setSettleErr("");
+                        void props
+                          .onSettleRun({
+                            note: settleNote().trim(),
+                            cleanupWorktree: settleCleanup(),
+                            commitMessage: settleCommitMsg().trim(),
+                          })
+                          .then(() => setSettleOpen(false))
+                          .catch((err) =>
+                            setSettleErr(err instanceof Error ? err.message : "Settle failed"),
+                          )
+                          .finally(() => setSettlingBusy(false));
+                      }
+                    }}
                   />
                   <Show when={settleInfo()?.worktree_path}>
                     <label class="settle-check-row">
@@ -3639,6 +3696,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                   class="glass-menu thread-more-menu"
                   onMouseDown={(e) => e.stopPropagation()}
                 >
+                  <Show when={props.onSnoozeRun}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onSnoozeRun?.();
+                      }}
+                    >
+                      <IconClock size={13} />
+                      <span class="menu-row-label">Snooze thread</span>
+                      <kbd>{formatChord(props.keybinds?.snoozeFocused || "Alt+Z")}</kbd>
+                    </button>
+                  </Show>
                   <Show when={!props.projectFree}>
                     <button
                       type="button"

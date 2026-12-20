@@ -1,0 +1,1666 @@
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+} from "solid-js";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconClock,
+  IconClose,
+  IconGrid,
+  IconHome,
+  IconPlus,
+  IconSearch,
+  IconSettings,
+  IconSidebar,
+} from "./icons";
+import { cleanPromptText } from "./MentionMenu";
+import { HOME_WS, isVirtualPaneId } from "./stripState";
+import type { RunRecord, StripColumn, TerminalInfo } from "./types";
+
+export type NavItemKind = "chat" | "side" | "term" | "files" | "diff" | "web" | "screen" | "img";
+export type NavItemState = "input" | "working" | "done" | "failed" | "limited" | "woke" | "";
+export type NavFooterBucket = "active" | "settled" | "snoozed" | "parked";
+
+export interface NavItem {
+  key: string;
+  paneId: string;
+  colId?: string;
+  workspace: string;
+  kind: NavItemKind;
+  title: string;
+  snippet: string;
+  state: NavItemState;
+  onStrip: boolean;
+  isFocused: boolean;
+  unread: boolean;
+  pinned: boolean;
+  run?: RunRecord;
+  updatedAt: number;
+}
+
+export interface WorkspaceNavigatorProps {
+  /** Whether Navigator is pinned open beside the strip */
+  pinned: boolean;
+  /** Whether Navigator is transiently opened via Cmd+B / mobile menu button */
+  transientOpen: boolean;
+  /** Whether Navigator is peeking due to left-edge hover */
+  hoverPeek: boolean;
+  /** Whether Navigator is expanded to 100% Spatial Overview (Alt+O) */
+  overview: boolean;
+  /** Alt key held (reveals 0..9 workspace jump badges and peeks sidebar when hidden) */
+  altPeek: boolean;
+  /** Ctrl key held (reveals 1..9 item jump badges and peeks sidebar when hidden) */
+  ctrlPeek: boolean;
+  /** Server connection indicator (only shown when disconnected) */
+  connected: boolean;
+  /** Active workspace name */
+  activeWorkspace: string;
+  /** Ordered workspaces to display */
+  workspaces: string[];
+  /** Workspace directories map */
+  workspaceDirs: Record<string, string>;
+  /** Columns per workspace */
+  columnsByWs: Record<string, StripColumn[]>;
+  /** Focused column ID on active workspace */
+  focusedColId: string;
+  /** All runs */
+  runs: RunRecord[];
+  /** Side chat metadata map */
+  sideMeta: Record<string, { parentRunId: string; parentTitle: string }>;
+  /** Live status overrides */
+  liveStatusById: Record<string, string>;
+  /** Live activity 1-line hints */
+  liveActivityById: Record<string, string>;
+  /** Unread run IDs */
+  unreadRunIds: Set<string>;
+  /** Parked run IDs */
+  parkedRunIds: Set<string>;
+  /** Virtual pane maps for crisp titles/snippets */
+  terminalsMap: Record<string, TerminalInfo>;
+  filesPanesMap: Record<string, { dir: string; initialPath?: string; initialLine?: number }>;
+  diffPanesMap: Record<string, { dir: string }>;
+  prPanesMap: Record<string, { dir: string; pr: { number: number | string; title?: string; repo?: string } }>;
+  previewPanesMap: Record<string, { url: string }>;
+  imagePanesMap: Record<string, { url: string; name: string }>;
+  /** Global triage counts (honest — excludes background running) */
+  waitingCount: number;
+  runningCount: number;
+  settledCount: number;
+  snoozedCount: number;
+  parkedCount: number;
+  /** Optional machine switcher label when connected/paired with remotes */
+  machineLabel?: string;
+  onOpenMachineMenu?: () => void;
+  /** Hover lifecycle callbacks */
+  onHoverEnter: () => void;
+  onHoverLeave: () => void;
+  /** Actions */
+  onTogglePin: () => void;
+  onCloseTransient: () => void;
+  onToggleOverview: () => void;
+  onCloseOverview: () => void;
+  onOpenPalette: () => void;
+  onOpenSettings: () => void;
+  onJumpAttention: () => void;
+  onSelectWorkspace: (ws: string) => void;
+  onSelectItem: (item: NavItem) => void;
+  onPrefetchRun: (runId: string) => void;
+  onNewChatInWorkspace: (ws: string) => void;
+  onNewWorkspace: () => void;
+  onSettleRun: (runId: string) => void;
+  onSnoozeRun: (run: RunRecord) => void;
+  onWakeSnoozedRun: (runId: string) => void;
+  onReopenRun: (run: RunRecord) => void;
+  onRestoreParkedRun: (runId: string) => void;
+  onClosePane: (colId: string, paneId: string, ws: string) => void;
+  onSweepWorkspace: (ws: string) => void;
+  onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
+  onStartOverviewDrag?: (e: PointerEvent, colId: string, fromWs: string, label: string) => void;
+  /** Tools menu actions */
+  onOpenPrs: () => void;
+  onOpenIssues: () => void;
+  onOpenUsage: () => void;
+  onOpenDevices: () => void;
+  onOpenConnect: () => void;
+  onOpenShortcuts: () => void;
+  onToggleLegacyTopbar: () => void;
+  legacyTopbarVisible: boolean;
+  /** Register Ctrl+1..9 jump callback */
+  onRegisterJumpIndex?: (fn: (idx1Based: number) => boolean) => void;
+}
+
+const TILE_JUMP_KEYS = "123456789abcdefghijklmnopqrstuvwxyz";
+const OVERVIEW_DENSITY_KEY = "duet.ui.ovDensity";
+const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
+
+function safeGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {}
+}
+
+function loadCollapsedSet(): Set<string> {
+  try {
+    const raw = safeGet(COLLAPSED_WS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x): x is string => typeof x === "string")) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function kindBadgeLabel(kind: NavItemKind): string {
+  switch (kind) {
+    case "side":
+      return "side";
+    case "term":
+      return "term";
+    case "files":
+      return "files";
+    case "diff":
+      return "diff";
+    case "web":
+      return "web";
+    case "screen":
+      return "scr";
+    case "img":
+      return "img";
+    default:
+      return "chat";
+  }
+}
+
+function classifyRunState(
+  run: RunRecord,
+  liveStatus: string | undefined,
+  unread: boolean,
+): NavItemState {
+  const st = (liveStatus || run.status || "").toLowerCase();
+  if (st === "waiting_approval" || st === "waiting_input" || st === "needs_input" || st === "paused") {
+    return "input";
+  }
+  if (st === "rate_limited") return "limited";
+  if (st === "error" || st === "failed") return "failed";
+  if (st === "running" || st === "starting" || st === "queued") return "working";
+  if (run.woke_from_snooze) return "woke";
+  if (unread && (st === "completed" || st === "done" || st === "idle")) return "done";
+  if (st === "completed" || st === "done") return "done";
+  return "";
+}
+
+function runDisplayTitle(r: RunRecord): string {
+  const t = (r.title || "").trim();
+  if (t) return t;
+  const cleaned = cleanPromptText(r.prompt || "", "").trim();
+  if (cleaned) return cleaned.slice(0, 72);
+  return "Untitled thread";
+}
+
+function formatShortTime(ts: number): string {
+  if (!ts || ts <= 0) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (sameDay) return `Today ${hh}:${mm}`;
+  const mon = d.toLocaleString(undefined, { month: "short" });
+  return `${mon} ${d.getDate()} ${hh}:${mm}`;
+}
+
+export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
+  const [footerBucket, setFooterBucket] = createSignal<NavFooterBucket>("active");
+  const [toolsOpen, setToolsOpen] = createSignal(false);
+  const [collapsedWs, setCollapsedWs] = createSignal<Set<string>>(loadCollapsedSet());
+
+  // Overview state
+  const [ovQuery, setOvQuery] = createSignal("");
+  const [ovStateFilter, setOvStateFilter] = createSignal<"all" | NavItemState>("all");
+  const [ovKindFilter, setOvKindFilter] = createSignal<"all" | NavItemKind>("all");
+  const [ovMinimized, setOvMinimized] = createSignal(safeGet(OVERVIEW_DENSITY_KEY) !== "cards");
+  const [ovSelectedKey, setOvSelectedKey] = createSignal<string>("");
+  const [ovJumpRowWs, setOvJumpRowWs] = createSignal<string | null>(null);
+
+  let ovSearchRef: HTMLInputElement | undefined;
+
+  const isOverlayPeek = createMemo(
+    () => !props.overview && !props.pinned && (props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek),
+  );
+
+  const runsById = createMemo(() => {
+    const map = new Map<string, RunRecord>();
+    for (const r of props.runs) map.set(r.id, r);
+    return map;
+  });
+
+  const toggleWsCollapsed = (ws: string) => {
+    setCollapsedWs((prev) => {
+      const next = new Set(prev);
+      if (next.has(ws)) next.delete(ws);
+      else next.add(ws);
+      safeSet(COLLAPSED_WS_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  };
+
+  const toggleOvDensity = () => {
+    setOvMinimized((v) => {
+      const next = !v;
+      safeSet(OVERVIEW_DENSITY_KEY, next ? "minimized" : "cards");
+      return next;
+    });
+  };
+
+  // Build unified single-source-of-truth items grouped by workspace
+  const itemsByWs = createMemo(() => {
+    const now = Date.now();
+    const rMap = runsById();
+    const out = new Map<string, NavItem[]>();
+
+    for (const ws of props.workspaces) {
+      const list: NavItem[] = [];
+      const seenRunIds = new Set<string>();
+      const cols = props.columnsByWs[ws] ?? [];
+      const isActiveWs = ws === props.activeWorkspace;
+
+      // 1) Strip columns in exact left-to-right Niri order
+      for (const col of cols) {
+        const isFocusedCol = isActiveWs && col.id === props.focusedColId;
+        for (let pi = 0; pi < col.runIds.length; pi++) {
+          const paneId = col.runIds[pi];
+          const isFocusedPane = isFocusedCol && pi === (col.activePane ?? 0);
+          if (!isVirtualPaneId(paneId)) {
+            const run = rMap.get(paneId);
+            if (!run) continue;
+            if (run.settled_at && run.settled_at > 0) continue;
+            if (run.snoozed_until && run.snoozed_until > now) continue;
+            seenRunIds.add(run.id);
+            const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
+            const unread = props.unreadRunIds.has(run.id);
+            const st = classifyRunState(run, props.liveStatusById[run.id], unread);
+            const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: isSide ? "side" : "chat",
+              title: runDisplayTitle(run),
+              snippet: hint,
+              state: st,
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread,
+              pinned: Boolean(run.pinned),
+              run,
+              updatedAt: run.updated_at || run.created_at || 0,
+            });
+          } else if (paneId.startsWith("term-")) {
+            const t = props.terminalsMap[paneId];
+            const shell = t?.shell ? t.shell.split("/").pop() || "shell" : "shell";
+            const cwd = t?.cwd || props.workspaceDirs[ws] || "";
+            const folder = cwd ? cwd.split("/").filter(Boolean).pop() || cwd : ws;
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "term",
+              title: `${shell} · ${folder}`,
+              snippet: cwd || "Interactive terminal",
+              state: t && !t.exited ? "working" : "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("files-")) {
+            const f = props.filesPanesMap[paneId];
+            const label = f?.initialPath ? f.initialPath.split("/").pop() || "Files" : "Files";
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "files",
+              title: label,
+              snippet: f?.initialPath || f?.dir || "Repo files",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("diff-") || paneId.startsWith("pr-")) {
+            const pr = props.prPanesMap[paneId];
+            const diff = props.diffPanesMap[paneId];
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "diff",
+              title: pr ? `PR #${pr.pr.number}${pr.pr.title ? ` ${pr.pr.title}` : ""}` : "Git Diff",
+              snippet: pr ? pr.dir : diff?.dir || "Working tree changes",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("preview-")) {
+            const p = props.previewPanesMap[paneId];
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "web",
+              title: p?.url ? p.url.replace(/^https?:\/\//, "") : "Dev Preview",
+              snippet: p?.url || "Live preview browser",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("computer-")) {
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "screen",
+              title: "Desktop Screen",
+              snippet: "Computer use studio",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("img-")) {
+            const img = props.imagePanesMap[paneId];
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "img",
+              title: img?.name || "Image",
+              snippet: img?.url || "Image preview",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("draft-")) {
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "chat",
+              title: "New chat",
+              snippet: "Draft composer",
+              state: "",
+              onStrip: true,
+              isFocused: isFocusedPane,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          }
+        }
+      }
+
+      // 2) Active off-strip runs belonging to this workspace (skip duplicates, settled, snoozed, parked, subagents)
+      if (ws !== HOME_WS) {
+        const offStrip = props.runs
+          .filter((r) => {
+            if (seenRunIds.has(r.id)) return false;
+            if ((r.workspace || "main") !== ws) return false;
+            if (r.settled_at && r.settled_at > 0) return false;
+            if (r.snoozed_until && r.snoozed_until > now) return false;
+            if (props.parkedRunIds.has(r.id)) return false;
+            if (r.thread_kind === "subagent") return false;
+            return true;
+          })
+          .sort((a, b) => (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0));
+
+        for (const run of offStrip) {
+          const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
+          const unread = props.unreadRunIds.has(run.id);
+          const st = classifyRunState(run, props.liveStatusById[run.id], unread);
+          const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
+          list.push({
+            key: `${ws}::${run.id}`,
+            paneId: run.id,
+            workspace: ws,
+            kind: isSide ? "side" : "chat",
+            title: runDisplayTitle(run),
+            snippet: hint,
+            state: st,
+            onStrip: false,
+            isFocused: false,
+            unread,
+            pinned: Boolean(run.pinned),
+            run,
+            updatedAt: run.updated_at || run.created_at || 0,
+          });
+        }
+      }
+
+      out.set(ws, list);
+    }
+    return out;
+  });
+
+  // Flat visible list for sidebar Ctrl+1..9 jumps
+  const sidebarJumpItems = createMemo(() => {
+    const collapsed = collapsedWs();
+    const map = itemsByWs();
+    const flat: NavItem[] = [];
+    for (const ws of props.workspaces) {
+      if (collapsed.has(ws)) continue;
+      const items = map.get(ws) ?? [];
+      for (const item of items) flat.push(item);
+    }
+    return flat;
+  });
+
+  createEffect(
+    () => props.onRegisterJumpIndex,
+    (register) => {
+      register?.((idx1Based: number) => {
+        const list = sidebarJumpItems();
+        const target = list[idx1Based - 1];
+        if (!target) return false;
+        props.onSelectItem(target);
+        return true;
+      });
+    },
+  );
+
+  // Overview counts & filtered rows
+  const allItemsFlat = createMemo(() => {
+    const map = itemsByWs();
+    const out: NavItem[] = [];
+    for (const ws of props.workspaces) {
+      const items = map.get(ws) ?? [];
+      for (const it of items) out.push(it);
+    }
+    return out;
+  });
+
+  const ovStateCounts = createMemo(() => {
+    const counts: Record<string, number> = {
+      all: 0,
+      input: 0,
+      working: 0,
+      done: 0,
+      failed: 0,
+      limited: 0,
+      woke: 0,
+    };
+    for (const it of allItemsFlat()) {
+      counts.all += 1;
+      if (it.state && it.state in counts) counts[it.state] += 1;
+    }
+    return counts;
+  });
+
+  const ovKindCounts = createMemo(() => {
+    const counts: Record<string, number> = {
+      chat: 0,
+      side: 0,
+      term: 0,
+      files: 0,
+      diff: 0,
+      web: 0,
+      screen: 0,
+    };
+    for (const it of allItemsFlat()) {
+      if (it.kind in counts) counts[it.kind] += 1;
+    }
+    return counts;
+  });
+
+  const ovFilteredRows = createMemo(() => {
+    const q = ovQuery().trim().toLowerCase();
+    const stFilter = ovStateFilter();
+    const kFilter = ovKindFilter();
+    const map = itemsByWs();
+    const hasFilter = Boolean(q || stFilter !== "all" || kFilter !== "all");
+
+    const rows: Array<{ ws: string; digit: number | null; items: NavItem[] }> = [];
+    const hasHomeFirst = props.workspaces[0] === HOME_WS;
+
+    props.workspaces.forEach((ws, idx) => {
+      const digit = hasHomeFirst
+        ? idx <= 9
+          ? idx
+          : null
+        : idx < 9
+          ? idx + 1
+          : null;
+      const raw = map.get(ws) ?? [];
+      const wsMatchesQuery = q ? ws.toLowerCase().includes(q) : false;
+      const filtered = raw.filter((item) => {
+        if (stFilter !== "all") {
+          if (stFilter === "input") {
+            if (item.state !== "input" && item.state !== "woke") return false;
+          } else if (item.state !== stFilter) {
+            return false;
+          }
+        }
+        if (kFilter !== "all" && item.kind !== kFilter) return false;
+        if (q && !wsMatchesQuery) {
+          const hay = `${item.title} ${item.snippet} ${item.workspace} ${kindBadgeLabel(item.kind)} ${item.state}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      if (hasFilter && filtered.length === 0) return;
+      rows.push({ ws, digit, items: filtered });
+    });
+
+    return rows;
+  });
+
+  const ovFlatVisible = createMemo(() => {
+    const out: NavItem[] = [];
+    for (const row of ovFilteredRows()) {
+      for (const it of row.items) out.push(it);
+    }
+    return out;
+  });
+
+  // Reset & auto-focus when opening Overview
+  createEffect(
+    () => props.overview,
+    (isOv) => {
+      if (isOv) {
+        setFooterBucket("active");
+        setToolsOpen(false);
+        setOvJumpRowWs(null);
+        const focused = allItemsFlat().find((x) => x.isFocused);
+        setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
+        requestAnimationFrame(() => {
+          ovSearchRef?.focus();
+        });
+      } else {
+        setOvQuery("");
+        setOvStateFilter("all");
+        setOvKindFilter("all");
+        setOvJumpRowWs(null);
+      }
+    },
+  );
+
+  // Keep selected item valid as filters narrow
+  createEffect(
+    () => [props.overview, ovFlatVisible()] as const,
+    ([isOv, flat]) => {
+      if (!isOv) return;
+      if (flat.length === 0) {
+        setOvSelectedKey("");
+        return;
+      }
+      const cur = ovSelectedKey();
+      if (!flat.some((x) => x.key === cur)) {
+        setOvSelectedKey(flat[0].key);
+      }
+    },
+  );
+
+  // Overview keyboard handler: Enter jump, Arrow nav, Alt+M toggle density, Vimium row->tile quick-jump
+  createEffect(
+    () => props.overview,
+    (isOv) => {
+      if (!isOv) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (!props.overview) return;
+        const key = e.key;
+        const lower = key.toLowerCase();
+
+        // Alt+M toggles Minimized <-> Cards inside Overview
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && lower === "m") {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleOvDensity();
+          return;
+        }
+
+        const jumpWs = ovJumpRowWs();
+        const searchHasText = ovQuery().trim().length > 0;
+        const inSearch = document.activeElement === ovSearchRef;
+
+        // Esc: first clear locked quick-jump row or search query, else close overview
+        if (key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (jumpWs) {
+            setOvJumpRowWs(null);
+            return;
+          }
+          if (searchHasText || ovStateFilter() !== "all" || ovKindFilter() !== "all") {
+            setOvQuery("");
+            setOvStateFilter("all");
+            setOvKindFilter("all");
+            return;
+          }
+          props.onCloseOverview();
+          return;
+        }
+
+        // If a quick-jump row is locked (e.g., user pressed `4`), next key (`1`..`9` or `a`..`z`) jumps immediately!
+        if (jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey && key.length === 1) {
+          const idx = TILE_JUMP_KEYS.indexOf(lower);
+          if (idx >= 0) {
+            const row = ovFilteredRows().find((r) => r.ws === jumpWs);
+            const target = row?.items[idx];
+            e.preventDefault();
+            e.stopPropagation();
+            if (target) {
+              setOvJumpRowWs(null);
+              props.onSelectItem(target);
+            } else {
+              setOvJumpRowWs(null);
+            }
+            return;
+          }
+        }
+
+        // Workspace digit lock (`0`..`9`) when search is empty (or Alt+<0..9> anytime in Overview)
+        const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code) || /^([0-9])$/.exec(key);
+        if (
+          digitMatch &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          (e.altKey || !searchHasText)
+        ) {
+          const digit = Number(digitMatch[1]);
+          const row = ovFilteredRows().find((r) => r.digit === digit);
+          if (row) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (row.items.length === 0) {
+              props.onSelectWorkspace(row.ws);
+              props.onCloseOverview();
+            } else if (row.items.length === 1 && !e.altKey) {
+              props.onSelectItem(row.items[0]);
+            } else {
+              setOvJumpRowWs(row.ws);
+              setOvSelectedKey(row.items[0].key);
+            }
+            return;
+          }
+        }
+
+        // Arrow navigation & Enter across filtered tiles
+        const flat = ovFlatVisible();
+        if (key === "Enter" && flat.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const chosen = flat.find((x) => x.key === ovSelectedKey()) ?? flat[0];
+          if (chosen) props.onSelectItem(chosen);
+          return;
+        }
+
+        if ((key === "ArrowRight" || key === "ArrowDown" || key === "Tab") && flat.length > 0) {
+          if (key === "ArrowRight" && inSearch && searchHasText) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const curIdx = flat.findIndex((x) => x.key === ovSelectedKey());
+          const nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % flat.length;
+          setOvSelectedKey(flat[nextIdx].key);
+          return;
+        }
+
+        if ((key === "ArrowLeft" || key === "ArrowUp") && flat.length > 0) {
+          if (key === "ArrowLeft" && inSearch && searchHasText) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const curIdx = flat.findIndex((x) => x.key === ovSelectedKey());
+          const nextIdx = curIdx <= 0 ? flat.length - 1 : curIdx - 1;
+          setOvSelectedKey(flat[nextIdx].key);
+          return;
+        }
+      };
+
+      window.addEventListener("keydown", onKeyDown, true);
+      onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
+    },
+  );
+
+  // Footer buckets (Settled / Snoozed / Parked)
+  const bucketRuns = createMemo(() => {
+    const b = footerBucket();
+    if (b === "active") return [] as RunRecord[];
+    const now = Date.now();
+    if (b === "settled") {
+      return props.runs
+        .filter((r) => Boolean(r.settled_at && r.settled_at > 0))
+        .sort((a, b2) => (b2.settled_at || 0) - (a.settled_at || 0))
+        .slice(0, 60);
+    }
+    if (b === "snoozed") {
+      return props.runs
+        .filter((r) => Boolean(r.snoozed_until && r.snoozed_until > now && !(r.settled_at && r.settled_at > 0)))
+        .sort((a, b2) => (a.snoozed_until || 0) - (b2.snoozed_until || 0));
+    }
+    return props.runs
+      .filter((r) => props.parkedRunIds.has(r.id) && !(r.settled_at && r.settled_at > 0))
+      .sort((a, b2) => (b2.updated_at || 0) - (a.updated_at || 0));
+  });
+
+  const wsDigitForIndex = (idx: number): number | null => {
+    const hasHomeFirst = props.workspaces[0] === HOME_WS;
+    if (hasHomeFirst) return idx <= 9 ? idx : null;
+    return idx < 9 ? idx + 1 : null;
+  };
+
+  const renderStatePill = (state: NavItemState) => (
+    <Show when={state}>
+      <span class={`nav-state-pill st-${state}`}>
+        <Show when={state === "working"}>
+          <span class="nav-spin-dot" aria-hidden="true" />
+        </Show>
+        <span>{state}</span>
+      </span>
+    </Show>
+  );
+
+  const renderKindPill = (kind: NavItemKind, alwaysShow = false) => (
+    <Show when={alwaysShow || kind !== "chat"}>
+      <span class={`nav-kind-pill k-${kind}`}>{kindBadgeLabel(kind)}</span>
+    </Show>
+  );
+
+  // Build quick lookup for Ctrl+1..9 index in sidebar
+  const ctrlIndexMap = createMemo(() => {
+    const m = new Map<string, number>();
+    const list = sidebarJumpItems();
+    for (let i = 0; i < Math.min(9, list.length); i++) {
+      m.set(list[i].key, i + 1);
+    }
+    return m;
+  });
+
+  return (
+    <>
+      {/* Subtle left-edge handle + hover zone when Navigator is hidden */}
+      <Show when={!props.pinned && !props.overview}>
+        <div
+          class={`nav-edge-trigger ${props.waitingCount > 0 ? "st-warn" : props.runningCount > 0 ? "st-working" : ""}`}
+          title="Hover for Navigator · Hold Alt for Workspaces · Hold Ctrl for Threads (⌘B)"
+          onMouseEnter={props.onHoverEnter}
+          onMouseLeave={props.onHoverLeave}
+          onClick={props.onTogglePin}
+        >
+          <span class="nav-edge-pill" aria-hidden="true" />
+        </div>
+      </Show>
+
+      {/* Backdrop for transient overlay / mobile drawer */}
+      <Show when={isOverlayPeek() && props.transientOpen}>
+        <div class="nav-backdrop" onMouseDown={props.onCloseTransient} />
+      </Show>
+
+      {/* Single Morphing Navigator Surface: Hidden | Pinned Sidebar | Expanded Overview */}
+      <aside
+        class={`nav-surface ${props.overview ? "mode-overview" : props.pinned ? "mode-pinned" : isOverlayPeek() ? "mode-peek" : "mode-hidden"} ${props.altPeek ? "is-alt-peek" : ""} ${props.ctrlPeek ? "is-ctrl-peek" : ""}`}
+        aria-label={props.overview ? "Spatial Workspace Overview" : "Workspace Navigator"}
+        onMouseEnter={() => {
+          if (isOverlayPeek()) props.onHoverEnter();
+        }}
+        onMouseLeave={() => {
+          if (isOverlayPeek()) props.onHoverLeave();
+        }}
+      >
+        {/* === HEADER === */}
+        <Show
+          when={!props.overview}
+          fallback={
+            /* Expanded Overview Top Search & Filter Bar */
+            <div class="nav-ov-bar">
+              <div class="nav-ov-search-row">
+                <button
+                  type="button"
+                  class="nav-icon-btn"
+                  title="Close Overview (Esc / Alt+O)"
+                  aria-label="Close Overview"
+                  onClick={props.onCloseOverview}
+                >
+                  <IconClose size={14} />
+                </button>
+                <div class="nav-ov-search-wrap">
+                  <IconSearch size={14} class="nav-ov-search-ico" />
+                  <input
+                    ref={(el) => (ovSearchRef = el)}
+                    type="text"
+                    class="nav-ov-search-input"
+                    value={ovQuery()}
+                    onInput={(e) => {
+                      setOvJumpRowWs(null);
+                      setOvQuery(e.currentTarget.value);
+                    }}
+                    placeholder="Filter threads, workspaces, terminals… or press 0–9 to quick-jump a row"
+                    aria-label="Search or filter overview"
+                  />
+                  <Show when={ovQuery()}>
+                    <button
+                      type="button"
+                      class="nav-ov-clear"
+                      onClick={() => {
+                        setOvQuery("");
+                        ovSearchRef?.focus();
+                      }}
+                      title="Clear filter"
+                    >
+                      ×
+                    </button>
+                  </Show>
+                </div>
+
+                <Show when={ovJumpRowWs()}>
+                  {(ws) => (
+                    <span class="nav-jump-hint-pill">
+                      Row {ws() === HOME_WS ? "Home" : `/${ws()}`} · press <strong>1–9</strong> / <strong>a–z</strong> · Esc
+                    </span>
+                  )}
+                </Show>
+
+                <div class="nav-ov-density" role="group" aria-label="Overview tile density">
+                  <button
+                    type="button"
+                    class={`nav-density-btn ${ovMinimized() ? "active" : ""}`}
+                    onClick={() => {
+                      setOvMinimized(true);
+                      safeSet(OVERVIEW_DENSITY_KEY, "minimized");
+                    }}
+                    title="Compact wrapping titles (Alt+M)"
+                  >
+                    Minimized
+                  </button>
+                  <button
+                    type="button"
+                    class={`nav-density-btn ${!ovMinimized() ? "active" : ""}`}
+                    onClick={() => {
+                      setOvMinimized(false);
+                      safeSet(OVERVIEW_DENSITY_KEY, "cards");
+                    }}
+                    title="2-line preview cards (Alt+M)"
+                  >
+                    Cards
+                  </button>
+                </div>
+              </div>
+
+              <div class="nav-ov-filters">
+                <div class="nav-chip-group">
+                  <button
+                    type="button"
+                    class={`nav-filter-chip ${ovStateFilter() === "all" ? "active" : ""}`}
+                    onClick={() => setOvStateFilter("all")}
+                  >
+                    All <span class="nav-chip-cnt">{ovStateCounts().all}</span>
+                  </button>
+                  <Show when={ovStateCounts().input + ovStateCounts().woke > 0 || ovStateFilter() === "input"}>
+                    <button
+                      type="button"
+                      class={`nav-filter-chip st-input ${ovStateFilter() === "input" ? "active" : ""}`}
+                      onClick={() => setOvStateFilter((v) => (v === "input" ? "all" : "input"))}
+                    >
+                      input <span class="nav-chip-cnt">{ovStateCounts().input + ovStateCounts().woke}</span>
+                    </button>
+                  </Show>
+                  <Show when={ovStateCounts().working > 0 || ovStateFilter() === "working"}>
+                    <button
+                      type="button"
+                      class={`nav-filter-chip st-working ${ovStateFilter() === "working" ? "active" : ""}`}
+                      onClick={() => setOvStateFilter((v) => (v === "working" ? "all" : "working"))}
+                    >
+                      working <span class="nav-chip-cnt">{ovStateCounts().working}</span>
+                    </button>
+                  </Show>
+                  <Show when={ovStateCounts().done > 0 || ovStateFilter() === "done"}>
+                    <button
+                      type="button"
+                      class={`nav-filter-chip st-done ${ovStateFilter() === "done" ? "active" : ""}`}
+                      onClick={() => setOvStateFilter((v) => (v === "done" ? "all" : "done"))}
+                    >
+                      done <span class="nav-chip-cnt">{ovStateCounts().done}</span>
+                    </button>
+                  </Show>
+                  <Show when={ovStateCounts().failed > 0 || ovStateFilter() === "failed"}>
+                    <button
+                      type="button"
+                      class={`nav-filter-chip st-failed ${ovStateFilter() === "failed" ? "active" : ""}`}
+                      onClick={() => setOvStateFilter((v) => (v === "failed" ? "all" : "failed"))}
+                    >
+                      failed <span class="nav-chip-cnt">{ovStateCounts().failed}</span>
+                    </button>
+                  </Show>
+                  <Show when={ovStateCounts().limited > 0 || ovStateFilter() === "limited"}>
+                    <button
+                      type="button"
+                      class={`nav-filter-chip st-limited ${ovStateFilter() === "limited" ? "active" : ""}`}
+                      onClick={() => setOvStateFilter((v) => (v === "limited" ? "all" : "limited"))}
+                    >
+                      limited <span class="nav-chip-cnt">{ovStateCounts().limited}</span>
+                    </button>
+                  </Show>
+                </div>
+
+                <span class="nav-filter-sep" aria-hidden="true" />
+
+                <div class="nav-chip-group">
+                  {(["chat", "side", "term", "files", "diff", "web"] as const).map((k) => (
+                    <Show when={ovKindCounts()[k] > 0 || ovKindFilter() === k}>
+                      <button
+                        type="button"
+                        class={`nav-filter-chip kind-chip ${ovKindFilter() === k ? "active" : ""}`}
+                        onClick={() => setOvKindFilter((v) => (v === k ? "all" : k))}
+                      >
+                        {kindBadgeLabel(k)} <span class="nav-chip-cnt">{ovKindCounts()[k]}</span>
+                      </button>
+                    </Show>
+                  ))}
+                </div>
+
+                <span class="spacer" />
+                <span class="nav-ov-kbd-legend">
+                  <span><kbd>0-9</kbd> row</span>
+                  <span><kbd>Alt+M</kbd> {ovMinimized() ? "cards" : "compact"}</span>
+                  <span><kbd>Enter</kbd> open</span>
+                </span>
+              </div>
+            </div>
+          }
+        >
+          {/* Sidebar Header (Pinned / Peek) */}
+          <div class="nav-head">
+            <div class="nav-brand">
+              <span class="brand-glyph">d</span>
+              <span class="brand-name">duet</span>
+              <Show when={!props.connected}>
+                <span class="t-dot err" title="Reconnecting to Duet server…" />
+              </Show>
+              <Show when={props.machineLabel}>
+                <button
+                  type="button"
+                  class="nav-machine-pill"
+                  onClick={() => props.onOpenMachineMenu?.()}
+                  title="Switch connected machine"
+                >
+                  {props.machineLabel}
+                </button>
+              </Show>
+            </div>
+
+            <div class="nav-head-actions">
+              <button
+                type="button"
+                class="nav-icon-btn"
+                title="Command Palette (⌘K)"
+                aria-label="Command Palette"
+                onClick={props.onOpenPalette}
+              >
+                <IconSearch size={13} />
+              </button>
+              <button
+                type="button"
+                class="nav-icon-btn"
+                title="Expanded Spatial Overview (Alt+O)"
+                aria-label="Open Spatial Overview"
+                onClick={props.onToggleOverview}
+              >
+                <IconGrid size={13} />
+              </button>
+              <button
+                type="button"
+                class={`nav-icon-btn ${props.pinned ? "active" : ""}`}
+                title={props.pinned ? "Hide Navigator (⌘B · hold Alt/Ctrl to peek)" : "Pin Navigator (⌘B)"}
+                aria-label={props.pinned ? "Hide Navigator" : "Pin Navigator"}
+                onClick={props.onTogglePin}
+              >
+                <IconSidebar size={13} />
+              </button>
+            </div>
+          </div>
+
+          {/* Honest single-line triage pill */}
+          <div class="nav-triage-wrap">
+            <Show
+              when={props.waitingCount > 0}
+              fallback={
+                <div class="nav-triage-clear">
+                  <IconCheck size={12} class="nav-clear-ico" />
+                  <span>All clear</span>
+                  <Show when={props.runningCount > 0}>
+                    <span class="nav-triage-working">· {props.runningCount} working</span>
+                  </Show>
+                </div>
+              }
+            >
+              <button
+                type="button"
+                class="nav-triage-btn"
+                onClick={props.onJumpAttention}
+                title="Jump to next thread needing attention (Alt+U)"
+              >
+                <span class="nav-warn-dot" aria-hidden="true" />
+                <span class="nav-triage-txt">{props.waitingCount} waiting</span>
+                <span class="spacer" />
+                <span class="nav-triage-arrow">{props.altPeek ? "Alt+U" : "→"}</span>
+              </button>
+            </Show>
+          </div>
+        </Show>
+
+        {/* === BODY === */}
+        <Show
+          when={!props.overview}
+          fallback={
+            /* Expanded Dense Spatial Matrix */
+            <div class="nav-ov-matrix">
+              <For
+                each={ovFilteredRows()}
+                fallback={
+                  <div class="nav-ov-empty">
+                    No matching threads or panes.{" "}
+                    <button
+                      type="button"
+                      class="nav-link-btn"
+                      onClick={() => {
+                        setOvQuery("");
+                        setOvStateFilter("all");
+                        setOvKindFilter("all");
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                }
+              >
+                {(row) => {
+                  const isHome = () => row.ws === HOME_WS;
+                  const isActiveWs = () => row.ws === props.activeWorkspace;
+                  const isLockedJump = () => ovJumpRowWs() === row.ws;
+                  const hasDone = () => row.items.some((i) => i.run && i.state === "done");
+                  return (
+                    <section
+                      class={`nav-ov-row ${isActiveWs() ? "is-active-ws" : ""} ${isLockedJump() ? "is-jump-locked" : ""}`}
+                      data-ov-drop-ws={row.ws}
+                    >
+                      <div
+                        class="nav-ov-ws-col"
+                        onClick={() => {
+                          props.onSelectWorkspace(row.ws);
+                          props.onCloseOverview();
+                        }}
+                        onContextMenu={(e) => props.onWorkspaceContextMenu?.(e, row.ws)}
+                        title={
+                          isHome()
+                            ? "Home · Live workspace (Alt+0)"
+                            : `/${row.ws}${props.workspaceDirs[row.ws] ? ` · ${props.workspaceDirs[row.ws]}` : ""}`
+                        }
+                      >
+                        <div class="nav-ov-ws-top">
+                          <Show when={row.digit !== null}>
+                            <span class={`nav-ws-digit ${isLockedJump() ? "locked" : ""}`}>{row.digit}</span>
+                          </Show>
+                          <Show when={isHome()}>
+                            <IconHome size={12} class="nav-ws-ico" />
+                          </Show>
+                          <span class="nav-ov-ws-name">{isHome() ? "Home" : row.ws}</span>
+                          <span class="nav-ov-ws-cnt">{row.items.length}</span>
+                        </div>
+                        <div class="nav-ov-ws-acts">
+                          <button
+                            type="button"
+                            class="nav-mini-btn"
+                            title={`New chat in ${isHome() ? "Home" : `/${row.ws}`}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onNewChatInWorkspace(row.ws);
+                              props.onCloseOverview();
+                            }}
+                          >
+                            <IconPlus size={11} />
+                          </button>
+                          <Show when={hasDone()}>
+                            <button
+                              type="button"
+                              class="nav-mini-btn settle"
+                              title={`Settle finished threads in /${row.ws}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onSweepWorkspace(row.ws);
+                              }}
+                            >
+                              <IconCheck size={11} />
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+
+                      <div class={`nav-ov-tiles ${ovMinimized() ? "is-compact" : "is-cards"}`}>
+                        <For
+                          each={row.items}
+                          fallback={
+                            <button
+                              type="button"
+                              class="nav-ov-empty-tile"
+                              onClick={() => {
+                                props.onNewChatInWorkspace(row.ws);
+                                props.onCloseOverview();
+                              }}
+                            >
+                              + New chat
+                            </button>
+                          }
+                        >
+                          {(item, idx) => {
+                            const isSel = () => ovSelectedKey() === item.key;
+                            const jumpChar = () =>
+                              isLockedJump() && idx() < TILE_JUMP_KEYS.length ? TILE_JUMP_KEYS[idx()] : "";
+                            return (
+                              <div
+                                role="button"
+                                tabindex={0}
+                                class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${item.isFocused ? "is-focused" : ""} ${item.onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${item.state ? `st-${item.state}` : ""}`}
+                                data-ov-drop-col={item.colId || undefined}
+                                data-ov-drop-col-ws={item.colId ? row.ws : undefined}
+                                onPointerDown={(e) => {
+                                  if (!item.colId) return;
+                                  if (e.target instanceof Element && e.target.closest("button")) return;
+                                  props.onStartOverviewDrag?.(e, item.colId, row.ws, item.title);
+                                }}
+                                onMouseEnter={() => {
+                                  setOvSelectedKey(item.key);
+                                  if (item.run) props.onPrefetchRun(item.run.id);
+                                }}
+                                onClick={() => props.onSelectItem(item)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    props.onSelectItem(item);
+                                  }
+                                }}
+                              >
+                                <div class="nav-ov-tile-main">
+                                  <Show when={jumpChar()}>
+                                    <span class="nav-tile-jump-kbd">{jumpChar()}</span>
+                                  </Show>
+                                  {renderKindPill(item.kind, true)}
+                                  <span class="nav-ov-tile-title">{item.title}</span>
+                                  {renderStatePill(item.state)}
+                                  <div class="nav-ov-tile-acts">
+                                    <Show when={item.run}>
+                                      {(r) => (
+                                        <>
+                                          <button
+                                            type="button"
+                                            class="nav-tile-act"
+                                            title="Settle thread"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              props.onSettleRun(r().id);
+                                            }}
+                                          >
+                                            <IconCheck size={11} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="nav-tile-act"
+                                            title="Snooze thread"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              props.onSnoozeRun(r());
+                                            }}
+                                          >
+                                            <IconClock size={11} />
+                                          </button>
+                                        </>
+                                      )}
+                                    </Show>
+                                    <Show when={item.colId}>
+                                      {(cid) => (
+                                        <button
+                                          type="button"
+                                          class="nav-tile-act close"
+                                          title="Close pane from strip"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            props.onClosePane(cid(), item.paneId, item.workspace);
+                                          }}
+                                        >
+                                          ×
+                                        </button>
+                                      )}
+                                    </Show>
+                                  </div>
+                                </div>
+                                <Show when={!ovMinimized() && item.snippet}>
+                                  <div class="nav-ov-tile-sub">{item.snippet}</div>
+                                </Show>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </section>
+                  );
+                }}
+              </For>
+            </div>
+          }
+        >
+          {/* Sidebar Body: Active Workspaces OR Footer Bucket (Settled / Snoozed / Parked) */}
+          <Show
+            when={footerBucket() === "active"}
+            fallback={
+              <div class="nav-bucket-view">
+                <div class="nav-bucket-head">
+                  <button
+                    type="button"
+                    class="nav-bucket-back"
+                    onClick={() => setFooterBucket("active")}
+                  >
+                    ← Workspaces
+                  </button>
+                  <span class="nav-bucket-title">
+                    {footerBucket() === "settled"
+                      ? "Settled"
+                      : footerBucket() === "snoozed"
+                        ? "Snoozed"
+                        : "Parked"}
+                  </span>
+                </div>
+                <div class="nav-bucket-list">
+                  <For
+                    each={bucketRuns()}
+                    fallback={<div class="nav-bucket-empty">Nothing here right now.</div>}
+                  >
+                    {(r) => (
+                      <div class="nav-bucket-row">
+                        <button
+                          type="button"
+                          class="nav-bucket-hit"
+                          onClick={() => {
+                            if (footerBucket() === "parked") props.onRestoreParkedRun(r.id);
+                            else if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r.id);
+                            else props.onReopenRun(r);
+                          }}
+                        >
+                          <span class="nav-bucket-name">{runDisplayTitle(r)}</span>
+                          <span class="nav-bucket-meta">
+                            /{r.workspace || "main"}
+                            {footerBucket() === "snoozed" && r.snoozed_until
+                              ? ` · wakes ${formatShortTime(r.snoozed_until)}`
+                              : ""}
+                          </span>
+                        </button>
+                        <Show when={footerBucket() === "snoozed"}>
+                          <button
+                            type="button"
+                            class="nav-bucket-act"
+                            onClick={() => props.onWakeSnoozedRun(r.id)}
+                          >
+                            Wake
+                          </button>
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </div>
+            }
+          >
+            <div class="nav-ws-scroll">
+              <For each={props.workspaces} keyed={(ws) => ws}>
+                {(ws, idx) => {
+                  const isHome = () => ws() === HOME_WS;
+                  const isActiveWs = () => ws() === props.activeWorkspace;
+                  const items = () => itemsByWs().get(ws()) ?? [];
+                  const isCollapsed = () => collapsedWs().has(ws());
+                  const digit = () => wsDigitForIndex(idx());
+                  const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
+                  const hasWorking = () => items().some((i) => i.state === "working");
+                  return (
+                    <div
+                      class={`nav-ws-group ${isActiveWs() ? "active" : ""}`}
+                      data-vtabs-drop-ws={ws()}
+                    >
+                      <div
+                        class="nav-ws-row"
+                        onContextMenu={(e) => props.onWorkspaceContextMenu?.(e, ws())}
+                      >
+                        <button
+                          type="button"
+                          class="nav-ws-toggle"
+                          aria-label={isCollapsed() ? `Expand ${ws()}` : `Collapse ${ws()}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleWsCollapsed(ws());
+                          }}
+                        >
+                          <IconChevronDown
+                            size={11}
+                            class={`nav-caret ${isCollapsed() ? "is-collapsed" : ""}`}
+                          />
+                        </button>
+
+                        <button
+                          type="button"
+                          class="nav-ws-hit"
+                          onClick={() => props.onSelectWorkspace(ws())}
+                          title={
+                            isHome()
+                              ? "Home · Live (Alt+0)"
+                              : `/${ws()}${props.workspaceDirs[ws()] ? ` · ${props.workspaceDirs[ws()]}` : ""}`
+                          }
+                        >
+                          <Show when={props.altPeek && digit() !== null}>
+                            <span class="nav-alt-keycap">{digit()}</span>
+                          </Show>
+                          <Show when={isHome()}>
+                            <IconHome size={12} class="nav-ws-ico" />
+                          </Show>
+                          <span class="nav-ws-name">{isHome() ? "Home" : ws()}</span>
+                          <Show when={isCollapsed() && items().length > 0}>
+                            <span class="nav-ws-cnt">{items().length}</span>
+                          </Show>
+                          <Show when={isCollapsed() && hasUrgent()}>
+                            <span class="nav-ws-dot warn" />
+                          </Show>
+                          <Show when={isCollapsed() && !hasUrgent() && hasWorking()}>
+                            <span class="nav-ws-dot working" />
+                          </Show>
+                        </button>
+
+                        <button
+                          type="button"
+                          class="nav-ws-add"
+                          title={`New chat in ${isHome() ? "Home" : `/${ws()}`}`}
+                          aria-label={`New chat in ${ws()}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onNewChatInWorkspace(ws());
+                          }}
+                        >
+                          <IconPlus size={12} />
+                        </button>
+                      </div>
+
+                      <Show when={!isCollapsed()}>
+                        <div class="nav-ws-items">
+                          <For each={items()}>
+                            {(item) => {
+                              const ctrlNum = () => ctrlIndexMap().get(item.key);
+                              return (
+                                <div
+                                  role="button"
+                                  tabindex={0}
+                                  class={`nav-item ${item.isFocused ? "is-focused" : ""} ${item.onStrip ? "on-strip" : ""} ${item.unread ? "is-unread" : ""}`}
+                                  onMouseEnter={() => {
+                                    if (item.run) props.onPrefetchRun(item.run.id);
+                                  }}
+                                  onClick={() => props.onSelectItem(item)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      props.onSelectItem(item);
+                                    }
+                                  }}
+                                >
+                                  <Show when={props.ctrlPeek && ctrlNum()}>
+                                    <span class="nav-ctrl-keycap">{ctrlNum()}</span>
+                                  </Show>
+                                  {renderKindPill(item.kind, false)}
+                                  <span class="nav-item-title">{item.title}</span>
+                                  {renderStatePill(item.state)}
+                                  <div class="nav-item-acts">
+                                    <Show when={item.run}>
+                                      {(r) => (
+                                        <>
+                                          <button
+                                            type="button"
+                                            class="nav-item-act"
+                                            title="Settle thread"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              props.onSettleRun(r().id);
+                                            }}
+                                          >
+                                            <IconCheck size={11} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="nav-item-act"
+                                            title="Snooze (Alt+Z)"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              props.onSnoozeRun(r());
+                                            }}
+                                          >
+                                            <IconClock size={11} />
+                                          </button>
+                                        </>
+                                      )}
+                                    </Show>
+                                    <Show when={item.colId}>
+                                      {(cid) => (
+                                        <button
+                                          type="button"
+                                          class="nav-item-act close"
+                                          title="Close pane from strip"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            props.onClosePane(cid(), item.paneId, item.workspace);
+                                          }}
+                                        >
+                                          ×
+                                        </button>
+                                      )}
+                                    </Show>
+                                  </div>
+                                </div>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+
+              <button
+                type="button"
+                class="nav-add-ws-btn"
+                onClick={props.onNewWorkspace}
+                title="Add or open another workspace"
+              >
+                <IconPlus size={11} />
+                <span>Add workspace</span>
+              </button>
+            </div>
+          </Show>
+        </Show>
+
+        {/* === QUIET FOOTER (Sidebar Mode) === */}
+        <Show when={!props.overview}>
+          <div class="nav-foot">
+            <div class="nav-foot-left">
+              <button
+                type="button"
+                class={`nav-foot-btn ${footerBucket() === "settled" ? "active" : ""}`}
+                onClick={() => setFooterBucket((b) => (b === "settled" ? "active" : "settled"))}
+                title="Settled threads"
+              >
+                Settled
+                <Show when={props.settledCount > 0}>
+                  <span class="nav-foot-cnt">{props.settledCount}</span>
+                </Show>
+              </button>
+              <Show when={props.snoozedCount > 0 || footerBucket() === "snoozed"}>
+                <button
+                  type="button"
+                  class={`nav-foot-btn ${footerBucket() === "snoozed" ? "active" : ""}`}
+                  onClick={() => setFooterBucket((b) => (b === "snoozed" ? "active" : "snoozed"))}
+                  title="Snoozed threads"
+                >
+                  Snoozed <span class="nav-foot-cnt">{props.snoozedCount}</span>
+                </button>
+              </Show>
+              <Show when={props.parkedCount > 0 || footerBucket() === "parked"}>
+                <button
+                  type="button"
+                  class={`nav-foot-btn ${footerBucket() === "parked" ? "active" : ""}`}
+                  onClick={() => setFooterBucket((b) => (b === "parked" ? "active" : "parked"))}
+                  title="Parked threads"
+                >
+                  Parked <span class="nav-foot-cnt">{props.parkedCount}</span>
+                </button>
+              </Show>
+            </div>
+
+            <div class="nav-foot-right">
+              <div class="nav-tools-anchor">
+                <button
+                  type="button"
+                  class={`nav-foot-btn ${toolsOpen() ? "active" : ""}`}
+                  onClick={() => setToolsOpen((v) => !v)}
+                  title="Tools & Views"
+                >
+                  Tools
+                  <IconChevronDown size={10} />
+                </button>
+                <Show when={toolsOpen()}>
+                  <div class="glass-menu nav-tools-popover">
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenPrs();
+                      }}
+                    >
+                      <span class="menu-row-label">PRs &amp; Diff</span>
+                      <span class="spacer" />
+                      <span class="kbd">Alt+D</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenIssues();
+                      }}
+                    >
+                      <span class="menu-row-label">Issues</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenUsage();
+                      }}
+                    >
+                      <span class="menu-row-label">Usage &amp; Limits</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenDevices();
+                      }}
+                    >
+                      <span class="menu-row-label">Devices</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenConnect();
+                      }}
+                    >
+                      <span class="menu-row-label">Phone &amp; Remote Pairing…</span>
+                    </button>
+                    <div class="menu-divider" />
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onOpenShortcuts();
+                      }}
+                    >
+                      <span class="menu-row-label">Keyboard Shortcuts</span>
+                      <span class="spacer" />
+                      <span class="kbd">Alt+/</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
+                        props.onToggleLegacyTopbar();
+                      }}
+                    >
+                      <span class="menu-row-label">
+                        {props.legacyTopbarVisible ? "Hide Classic Top Bar" : "Show Classic Top Bar"}
+                      </span>
+                    </button>
+                  </div>
+                </Show>
+              </div>
+
+              <button
+                type="button"
+                class="nav-icon-btn"
+                title="Settings (Alt+,)"
+                aria-label="Settings"
+                onClick={props.onOpenSettings}
+              >
+                <IconSettings size={13} />
+              </button>
+            </div>
+          </div>
+        </Show>
+      </aside>
+    </>
+  );
+}

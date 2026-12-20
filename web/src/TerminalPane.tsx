@@ -196,7 +196,6 @@ let xtermLoader: Promise<{
   Terminal: typeof import("@xterm/xterm").Terminal;
   FitAddon: typeof import("@xterm/addon-fit").FitAddon;
   WebLinksAddon: typeof import("@xterm/addon-web-links").WebLinksAddon;
-  SearchAddon: typeof import("@xterm/addon-search").SearchAddon;
 }> | null = null;
 
 function loadXterm() {
@@ -205,14 +204,12 @@ function loadXterm() {
       import("@xterm/xterm"),
       import("@xterm/addon-fit"),
       import("@xterm/addon-web-links"),
-      import("@xterm/addon-search"),
       import("@xterm/xterm/css/xterm.css"),
     ])
-      .then(([xt, fit, webLinks, search]) => ({
+      .then(([xt, fit, webLinks]) => ({
         Terminal: xt.Terminal,
         FitAddon: fit.FitAddon,
         WebLinksAddon: webLinks.WebLinksAddon,
-        SearchAddon: search.SearchAddon,
       }))
       .catch((err) => {
         xtermLoader = null;
@@ -220,6 +217,28 @@ function loadXterm() {
       });
   }
   return xtermLoader;
+}
+
+let searchAddonLoader: Promise<typeof import("@xterm/addon-search").SearchAddon> | null = null;
+
+function loadSearchAddon() {
+  if (!searchAddonLoader) {
+    searchAddonLoader = import("@xterm/addon-search")
+      .then((m) => m.SearchAddon)
+      .catch((err) => {
+        searchAddonLoader = null;
+        throw err;
+      });
+  }
+  return searchAddonLoader;
+}
+
+/** Eagerly warms @xterm/xterm + core addons in the background or alongside POST /api/terminals. */
+export function preloadTerminalRuntime(): Promise<void> {
+  return loadXterm().then(
+    () => undefined,
+    () => undefined,
+  );
 }
 
 const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
@@ -331,9 +350,86 @@ function TerminalSlot(props: {
       let cleanupFn: (() => void) | null = null;
       setStreamDisconnected(false);
 
+      // Start SSE stream immediately in parallel with loadXterm() so initial shell output is
+      // already buffered by the time xterm finishes mounting.
+      let pendingOut = "";
+      let writeRafId = 0;
+      let exitedEarly = false;
+      const flushOutput = () => {
+        if (writeRafId) {
+          cancelAnimationFrame(writeRafId);
+          writeRafId = 0;
+        }
+        if (disposed || !pendingOut || !termInstance) {
+          if (disposed) pendingOut = "";
+          return;
+        }
+        const chunk = pendingOut;
+        pendingOut = "";
+        termInstance.write(chunk);
+      };
+
+      let consecutiveErrors = 0;
+      let activeStream: { close: () => void } | null = null;
+      const connectStream = () => {
+        if (disposed || props.split.exited) return;
+        activeStream?.close();
+        consecutiveErrors = 0;
+        setStreamDisconnected(false);
+        const stream = openEventStream(`/api/terminals/${encodeURIComponent(termId)}/stream`, {
+          events: ["data", "exit"],
+          onOpen: () => {
+            consecutiveErrors = 0;
+            if (!disposed) setStreamDisconnected(false);
+          },
+          onMessage: (event, data) => {
+            consecutiveErrors = 0;
+            if (!disposed && streamDisconnected()) setStreamDisconnected(false);
+            if (event === "exit") {
+              if (termInstance) {
+                flushOutput();
+                if (!disposed) setStreamDisconnected(false);
+                props.onExited();
+              } else {
+                exitedEarly = true;
+              }
+              stream.close();
+              return;
+            }
+            if (event === "data") {
+              try {
+                const parsed = JSON.parse(data) as { data: string };
+                if (!parsed.data) return;
+                pendingOut += parsed.data;
+                if (!termInstance) return;
+                if (pendingOut.length >= 32768) {
+                  flushOutput();
+                } else if (!writeRafId) {
+                  writeRafId = requestAnimationFrame(flushOutput);
+                }
+              } catch {
+                // Ignore malformed chunk
+              }
+            }
+          },
+          onError: () => {
+            consecutiveErrors += 1;
+            if (disposed || props.split.exited || consecutiveErrors >= 6) {
+              stream.close();
+              if (!disposed && !props.split.exited) {
+                setStreamDisconnected(true);
+              }
+            }
+          },
+        });
+        activeStream = stream;
+      };
+      reconnectStreamFn = connectStream;
+      connectStream();
+
       void loadXterm()
         .then(
-          ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks, SearchAddon: XSearch }) => {
+          ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }) => {
             if (disposed || !hostRef) return;
             const term = new XTerm({
               cursorBlink: props.paneFocused && props.active && !props.overviewMode,
@@ -351,19 +447,26 @@ function TerminalSlot(props: {
               const safe = safeExternalOpenUrl(uri);
               if (safe) window.open(safe, "_blank", "noopener,noreferrer");
             });
-          const search = new XSearch({ highlightLimit: 1000 });
 
-          term.loadAddon(fit);
-          term.loadAddon(webLinks);
-          term.loadAddon(search);
-          term.open(hostRef);
+            term.loadAddon(fit);
+            term.loadAddon(webLinks);
+            term.open(hostRef);
 
-          termInstance = term;
-          searchInstance = search;
+            termInstance = term;
+            let searchDisp: { dispose: () => void } | null = null;
 
-          const searchDisp = search.onDidChangeResults((ev) => {
-            props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
-          });
+            // Load SearchAddon asynchronously after initial paint so it never delays terminal open.
+            void loadSearchAddon()
+              .then((XSearch) => {
+                if (disposed || termInstance !== term) return;
+                const search = new XSearch({ highlightLimit: 1000 });
+                term.loadAddon(search);
+                searchInstance = search;
+                searchDisp = search.onDidChangeResults((ev) => {
+                  props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
+                });
+              })
+              .catch(() => {});
 
           // Serialized + coalesced input queue: first keystroke sends immediately (0ms delay),
           // while rapid key-repeat or pastes coalesce into at most 1 in-flight HTTP POST in strict FIFO order.
@@ -450,7 +553,6 @@ function TerminalSlot(props: {
           let fitRafId = 0;
           let resizeTimerId = 0;
           let initTimerId = 0;
-          let focusTimerId = 0;
 
           const sendPtyResize = (cols: number, rows: number, immediate: boolean) => {
             if (cols <= 0 || rows <= 0) return;
@@ -503,9 +605,20 @@ function TerminalSlot(props: {
             });
           };
 
+          // Flush any SSE data buffered while xterm was loading, fit immediately, and focus without artificial delay.
+          if (pendingOut) {
+            flushOutput();
+          }
+          if (exitedEarly) {
+            setStreamDisconnected(false);
+            props.onExited();
+          }
           fitRafId = requestAnimationFrame(() => {
             fitRafId = 0;
             syncSize(true);
+            if (!disposed && props.paneFocused && props.active && !props.overviewMode) {
+              term.focus();
+            }
           });
           initTimerId = window.setTimeout(() => {
             initTimerId = 0;
@@ -535,95 +648,16 @@ function TerminalSlot(props: {
           });
           ro.observe(hostRef);
 
-          // Batch rapid SSE output chunks to at most one term.write() per animation frame
-          // (flushing immediately if buffered output exceeds 32KB so burst streams stay smooth).
-          let pendingOut = "";
-          let writeRafId = 0;
-          const flushOutput = () => {
-            if (writeRafId) {
-              cancelAnimationFrame(writeRafId);
-              writeRafId = 0;
-            }
-            if (disposed || !pendingOut) {
-              pendingOut = "";
-              return;
-            }
-            const chunk = pendingOut;
-            pendingOut = "";
-            term.write(chunk);
-          };
-
-          let consecutiveErrors = 0;
-          let activeStream: { close: () => void } | null = null;
-          const connectStream = () => {
-            if (disposed || props.split.exited) return;
-            activeStream?.close();
-            consecutiveErrors = 0;
-            setStreamDisconnected(false);
-            const stream = openEventStream(`/api/terminals/${encodeURIComponent(termId)}/stream`, {
-              events: ["data", "exit"],
-              onOpen: () => {
-                consecutiveErrors = 0;
-                if (!disposed) setStreamDisconnected(false);
-              },
-              onMessage: (event, data) => {
-                consecutiveErrors = 0;
-                if (!disposed && streamDisconnected()) setStreamDisconnected(false);
-                if (event === "exit") {
-                  flushOutput();
-                  if (!disposed) setStreamDisconnected(false);
-                  props.onExited();
-                  stream.close();
-                  return;
-                }
-                if (event === "data") {
-                  try {
-                    const parsed = JSON.parse(data) as { data: string };
-                    if (!parsed.data) return;
-                    pendingOut += parsed.data;
-                    if (pendingOut.length >= 32768) {
-                      flushOutput();
-                    } else if (!writeRafId) {
-                      writeRafId = requestAnimationFrame(flushOutput);
-                    }
-                  } catch {
-                    // Ignore malformed chunk
-                  }
-                }
-              },
-              onError: () => {
-                consecutiveErrors += 1;
-                if (disposed || props.split.exited || consecutiveErrors >= 6) {
-                  stream.close();
-                  if (!disposed && !props.split.exited) {
-                    setStreamDisconnected(true);
-                  }
-                }
-              },
-            });
-            activeStream = stream;
-          };
-          reconnectStreamFn = connectStream;
-          connectStream();
-
-          if (props.paneFocused && props.active && !props.overviewMode) {
-            focusTimerId = window.setTimeout(() => {
-              focusTimerId = 0;
-              if (!disposed) term.focus();
-            }, 60);
-          }
-
           cleanupFn = () => {
             if (fitRafId) cancelAnimationFrame(fitRafId);
             if (writeRafId) cancelAnimationFrame(writeRafId);
             if (resizeTimerId) window.clearTimeout(resizeTimerId);
             if (initTimerId) window.clearTimeout(initTimerId);
-            if (focusTimerId) window.clearTimeout(focusTimerId);
             pendingInput = "";
             pendingOut = "";
             reconnectStreamFn = null;
             props.onRegister(termId, null);
-            searchDisp.dispose();
+            searchDisp?.dispose();
             unsubXtermTheme();
             ro.disconnect();
             dataDisp.dispose();
@@ -639,7 +673,15 @@ function TerminalSlot(props: {
 
       return () => {
         disposed = true;
-        cleanupFn?.();
+        if (cleanupFn) {
+          cleanupFn();
+        } else {
+          if (writeRafId) cancelAnimationFrame(writeRafId);
+          pendingOut = "";
+          reconnectStreamFn = null;
+          activeStream?.close();
+          activeStream = null;
+        }
       };
     },
   );

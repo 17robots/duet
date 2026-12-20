@@ -25,9 +25,11 @@ interface FilesScreenProps {
   host: PairedHost;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
+  initialWorkspace?: string;
   initialDir?: string;
   initialPath?: string;
   initialLine?: number;
+  embedded?: boolean;
   onQuoteToChat?: (snippet: string) => void;
   onRunInLab?: (lang: string, code: string) => void;
 }
@@ -38,22 +40,32 @@ export function FilesScreen({
   host,
   workspaces,
   workspaceDirs,
+  initialWorkspace,
   initialDir,
   initialPath,
   initialLine,
+  embedded = false,
   onQuoteToChat,
   onRunInLab,
 }: FilesScreenProps) {
   const { theme } = useTheme();
   const { width: winWidth } = useWindowDimensions();
   const projectList = workspaces.filter((w) => w !== "home");
-  const [selectedWs, setSelectedWs] = useState(projectList[0] || "main");
+  const [selectedWs, setSelectedWs] = useState(
+    initialWorkspace && initialWorkspace !== "home" && projectList.includes(initialWorkspace)
+      ? initialWorkspace
+      : projectList[0] || "main",
+  );
 
   useEffect(() => {
+    if (embedded && initialWorkspace && initialWorkspace !== "home" && projectList.includes(initialWorkspace)) {
+      if (selectedWs !== initialWorkspace) setSelectedWs(initialWorkspace);
+      return;
+    }
     if (projectList.length > 0 && !projectList.includes(selectedWs)) {
       setSelectedWs(projectList[0]);
     }
-  }, [workspaces.join(","), selectedWs]);
+  }, [workspaces.join(","), selectedWs, embedded, initialWorkspace]);
 
   const [overrideDir, setOverrideDir] = useState<string | null>(initialDir || null);
   const [tree, setTree] = useState<FileTreeEntry[]>([]);
@@ -632,6 +644,7 @@ export function FilesScreen({
   // File Browser Mode
   return (
     <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
+      {!embedded && (
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
@@ -660,6 +673,7 @@ export function FilesScreen({
           );
         })}
       </ScrollView>
+      )}
 
       <View style={[styles.searchWrap, { flexDirection: "row", gap: 6, alignItems: "center" }]}>
         <Pressable

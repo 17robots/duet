@@ -1,21 +1,25 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api, getApiTarget, openEventStream, setApiTarget } from "./api";
 import {
+  IconActivity,
   IconAlertTriangle,
   IconBranch,
   IconCheck,
   IconChevronDown,
+  IconCircleDot,
   IconFlask,
   IconFolder,
   IconGitPr,
   IconGlobe,
   IconGrid,
   IconHome,
+  IconInbox,
   IconMenu,
   IconMessage,
   IconPaperclip,
   IconPlus,
   IconSettings,
+  IconSmartphone,
   IconSparkles,
   IconTerminal,
 } from "./icons";
@@ -33,7 +37,7 @@ import {
 } from "./keybinds";
 import { attachModalFocusTrap } from "./modalFocus";
 import { MachineSwitcher } from "./MachineSwitcher";
-import type { VerticalTabsFilter } from "./ThreadTabsSidebar";
+import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   BASE_WORKSPACES,
   type ClosedPaneEntry,
@@ -42,8 +46,6 @@ import {
   type DragPayload,
   HOME_WS,
   LAYOUT_STORAGE_KEY,
-  OVERVIEW_BASE_HEIGHT,
-  OVERVIEW_SCALE,
   WS_MODEL_PREFS_KEY,
   type WsModelPref,
   ensureHomeAtTop,
@@ -53,7 +55,6 @@ import {
   loadWsModelPrefs,
   makeColId,
   nextWidthFromPresets,
-  overviewBaseWidth,
 } from "./stripState";
 import {
   type BuiltinSlashCommand,
@@ -81,7 +82,6 @@ import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMe
 import { VoiceInputButton } from "./VoiceInput";
 
 // Lazy-loaded heavy modals & secondary panes to cut initial JS parse/eval roughly in half
-const ThreadTabsSidebar = lazy(() => import("./ThreadTabsSidebar"), { export: "ThreadTabsSidebar" });
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
 const SnoozeModal = lazy(() => import("./SnoozeModal"), { export: "SnoozeModal" });
 
@@ -128,7 +128,28 @@ const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const PrPane = lazy(() => import("./PrPane"), { export: "PrPane" });
 const ProjectCreatorModal = lazy(() => import("./ProjectCreatorModal"), { export: "ProjectCreatorModal" });
 const SettingsModal = lazy(() => import("./SettingsModal"), { export: "SettingsModal" });
-const TerminalPane = lazy(() => import("./TerminalPane"), { export: "TerminalPane" });
+const loadTerminalPaneModule = () => import("./TerminalPane");
+const TerminalPane = lazy(loadTerminalPaneModule, { export: "TerminalPane" });
+let terminalRuntimePreloadStarted = false;
+function preloadTerminalPaneAndXterm() {
+  if (terminalRuntimePreloadStarted) return;
+  terminalRuntimePreloadStarted = true;
+  void loadTerminalPaneModule()
+    .then((m) => m.preloadTerminalRuntime())
+    .catch(() => {
+      terminalRuntimePreloadStarted = false;
+    });
+}
+if (typeof window !== "undefined") {
+  const schedulePreload = () => preloadTerminalPaneAndXterm();
+  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+    .requestIdleCallback;
+  if (typeof ric === "function") {
+    ric(schedulePreload, { timeout: 2000 });
+  } else {
+    window.setTimeout(schedulePreload, 1500);
+  }
+}
 const CheatsheetModal = lazy(() => import("./CheatsheetModal"), { export: "CheatsheetModal" });
 const UsageDashboardModal = lazy(() => import("./UsageDashboardModal"), { export: "UsageDashboardModal" });
 const PullRequestsModal = lazy(() => import("./PullRequestsModal"), { export: "PullRequestsModal" });
@@ -463,10 +484,8 @@ function AppMain() {
   const [homeIssuesErr, setHomeIssuesErr] = createSignal("");
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
-  const [railPeekOpen, setRailPeekOpen] = createSignal(false);
-  const [railHidden, setRailHidden] = createSignal(
-    safeStorageGet("duet.ui.railHidden") === "1",
-  );
+  const [, setRailPeekOpen] = createSignal(false);
+  const [railHidden, setRailHidden] = createSignal(true);
   let railPeekTimer: number | null = null;
   let railPeekSuppressUntil = 0;
   const openRailPeek = () => {
@@ -476,13 +495,6 @@ function AppMain() {
       railPeekTimer = null;
     }
     setRailPeekOpen(true);
-  };
-  const scheduleCloseRailPeek = () => {
-    if (railPeekTimer !== null) window.clearTimeout(railPeekTimer);
-    railPeekTimer = window.setTimeout(() => {
-      railPeekTimer = null;
-      setRailPeekOpen(false);
-    }, 150);
   };
   const toggleRailHidden = () => {
     if (railPeekTimer !== null) {
@@ -501,37 +513,13 @@ function AppMain() {
   };
 
   const [topbarHidden, setTopbarHidden] = createSignal(
-    safeStorageGet("duet.ui.topbarHidden") === "1",
+    safeStorageGet("duet.ui.classicTopbar") !== "1",
   );
-  const [topbarPeekOpen, setTopbarPeekOpen] = createSignal(false);
-  let topbarPeekTimer: number | null = null;
-  let topbarPeekSuppressUntil = 0;
-  const openTopbarPeek = () => {
-    if (performance.now() < topbarPeekSuppressUntil) return;
-    if (topbarPeekTimer !== null) {
-      window.clearTimeout(topbarPeekTimer);
-      topbarPeekTimer = null;
-    }
-    setTopbarPeekOpen(true);
-  };
-  const scheduleCloseTopbarPeek = () => {
-    if (topbarPeekTimer !== null) window.clearTimeout(topbarPeekTimer);
-    topbarPeekTimer = window.setTimeout(() => {
-      topbarPeekTimer = null;
-      setTopbarPeekOpen(false);
-    }, 170);
-  };
   const toggleTopbarHidden = () => {
-    if (topbarPeekTimer !== null) {
-      window.clearTimeout(topbarPeekTimer);
-      topbarPeekTimer = null;
-    }
-    topbarPeekSuppressUntil = performance.now() + 280;
-    setTopbarPeekOpen(false);
     setTopbarHidden((v) => {
       const next = !v;
       try {
-        localStorage.setItem("duet.ui.topbarHidden", next ? "1" : "0");
+        localStorage.setItem("duet.ui.classicTopbar", next ? "0" : "1");
       } catch {}
       return next;
     });
@@ -615,12 +603,12 @@ function AppMain() {
   );
   const [stripDragColId, setStripDragColId] = createSignal<string | null>(null);
   const [stripDropTargetId, setStripDropTargetId] = createSignal<string | null>(null);
-  const [railDropWs, setRailDropWs] = createSignal("");
-  const [vtabsDragRunId, setVtabsDragRunId] = createSignal("");
-  const [vtabsDropWs, setVtabsDropWs] = createSignal("");
-  const [vtabsDropRunId, setVtabsDropRunId] = createSignal("");
-  const [vtabsDragWs, setVtabsDragWs] = createSignal("");
-  const [vtabsDropWsPos, setVtabsDropWsPos] = createSignal<{ ws: string; pos: "before" | "after" } | null>(null);
+  const [, setRailDropWs] = createSignal("");
+  const [, setVtabsDragRunId] = createSignal("");
+  const [, setVtabsDropWs] = createSignal("");
+  const [, setVtabsDropRunId] = createSignal("");
+  const [, setVtabsDragWs] = createSignal("");
+  const [, setVtabsDropWsPos] = createSignal<{ ws: string; pos: "before" | "after" } | null>(null);
   const [pointerDrag, setPointerDrag] = createSignal<{
     kind: "ov-col" | "ov-ws" | "strip-col" | "vtab-run" | "vtabs-ws";
     label: string;
@@ -1070,19 +1058,6 @@ function AppMain() {
     return col.runIds.some((id) => u.includes(id));
   };
 
-  const wsUnreadCount = (ws: string) => {
-    const u = unreadRunIds();
-    if (u.length === 0) return 0;
-    const uSet = new Set(u);
-    let n = 0;
-    for (const r of runs()) {
-      if (!r.archived && r.thread_kind !== "subagent" && (r.workspace || "main") === ws && uSet.has(r.id)) {
-        n += 1;
-      }
-    }
-    return n;
-  };
-
   const wsDefaultWorktree = (ws: string): boolean => {
     if (isHomeWorkspace(ws)) return false;
     return Boolean(wsModelPrefs()[ws]?.defaultWorktree);
@@ -1140,15 +1115,19 @@ function AppMain() {
 
   // Modes: Normal Workspace Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
-  const [overviewMounted, setOverviewMounted] = createSignal(false);
-  const [overviewClosing, setOverviewClosing] = createSignal(false);
+  const [, setOverviewMounted] = createSignal(false);
+  const [, setOverviewClosing] = createSignal(false);
   const [overviewAnim, setOverviewAnim] = createSignal(false);
   const [overviewSettled, setOverviewSettled] = createSignal(false);
-  const [ovExitOrigin, setOvExitOrigin] = createSignal<string>("");
+  const [, setOvExitOrigin] = createSignal<string>("");
   let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let overviewSettleTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
-  const [quickSnoozeTarget, setQuickSnoozeTarget] = createSignal<{ runId: string; title: string } | null>(null);
+  const [quickSnoozeTarget, setQuickSnoozeTarget] = createSignal<{
+    runId: string;
+    title: string;
+    isRateLimited?: boolean;
+  } | null>(null);
 
   // Named Workspace Switcher / Creator Popover
   const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
@@ -1157,10 +1136,21 @@ function AppMain() {
   const [newWsDir, setNewWsDir] = createSignal("");
   let wsInputRef: HTMLInputElement | undefined;
 
-  // Sleek "+ New" split dropdown menu, Column Layout menu, & Attention Inbox
+  // Sleek "+ New" split dropdown menu, Tools menu, Column Layout menu, & Attention Inbox
   const [newMenuOpen, setNewMenuOpen] = createSignal(false);
+  const [toolsMenuOpen, setToolsMenuOpen] = createSignal(false);
   const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
   const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
+
+  const closeTopbarPopovers = () => {
+    setWsMenuOpen(false);
+    setWsCreateOpen(false);
+    setNewMenuOpen(false);
+    setToolsMenuOpen(false);
+    setLayoutMenuOpen(false);
+    setMachineMenuOpen(false);
+    setAttentionInboxOpen(false);
+  };
   const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
     safeStorageGet("duet.home.mode") === "default" ? "default" : "conductor",
   );
@@ -1214,10 +1204,10 @@ function AppMain() {
 
   // Drag-and-Drop in Overview (columns & workspace rows)
   const [dragging, setDragging] = createSignal<DragPayload | null>(null);
-  const [dropTargetWs, setDropTargetWs] = createSignal<string>("");
-  const [dropTargetCol, setDropTargetCol] = createSignal<string>("");
-  const [draggingWs, setDraggingWs] = createSignal<string | null>(null);
-  const [dropWsTarget, setDropWsTarget] = createSignal<{
+  const [, setDropTargetWs] = createSignal<string>("");
+  const [, setDropTargetCol] = createSignal<string>("");
+  const [, setDraggingWs] = createSignal<string | null>(null);
+  const [, setDropWsTarget] = createSignal<{
     ws: string;
     pos: "before" | "after";
   } | null>(null);
@@ -1239,27 +1229,94 @@ function AppMain() {
   } | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
-  // Settle Drawer (Working / Settled), Usage Popover, Workspace Presets, Remote Connections & Queued Follow-ups
-  const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(
-    safeStorageGet("duet.ui.vtabsPinned") === "1",
+  // Unified Navigator pin/peek state (defaults to pinned on desktop >= 900px, hidden drawer on narrow viewports)
+  const initialNavPinned = (() => {
+    const saved = safeStorageGet("duet.ui.navPinned");
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+    return typeof window !== "undefined" ? window.innerWidth >= 900 : true;
+  })();
+  const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
+  const [vtabsPinned, setVtabsPinned] = createSignal(initialNavPinned);
+  const [vtabsHoverPeek, setVtabsHoverPeek] = createSignal(false);
+  const [, setVtabsMounted] = createSignal(true);
+  let vtabsHoverTimer: number | null = null;
+  let vtabsHoverSuppressUntil = 0;
+
+  // Right-edge touch pull-to-spawn gesture (mobile web / touchscreens)
+  const EDGE_SPAWN_OPTIONS = [
+    { id: "chat", label: "+ New Chat" },
+    { id: "side", label: "✦ Side Chat" },
+    { id: "term", label: ">_ Terminal" },
+    { id: "files", label: "Files" },
+    { id: "diff", label: "Diff" },
+  ] as const;
+  const [edgeSpawnOpen, setEdgeSpawnOpen] = createSignal(false);
+  const [edgeSpawnIdx, setEdgeSpawnIdx] = createSignal(0);
+  let edgeTouchStart: { x: number; y: number } | null = null;
+
+  const inboxVisible = createMemo(
+    () => settledDrawerOpen() || vtabsHoverPeek() || vtabsPinned(),
   );
-  const [vtabsPinned, setVtabsPinned] = createSignal(
-    safeStorageGet("duet.ui.vtabsPinned") === "1",
-  );
+
+  const openVtabsHoverPeek = () => {
+    if (performance.now() < vtabsHoverSuppressUntil) return;
+    if (altPeek() || overviewMode() || vtabsPinned() || settledDrawerOpen()) return;
+    if (vtabsHoverTimer !== null) {
+      window.clearTimeout(vtabsHoverTimer);
+      vtabsHoverTimer = null;
+    }
+    setVtabsMounted(true);
+    setVtabsHoverPeek(true);
+  };
+
+  const cancelVtabsHoverClose = () => {
+    if (vtabsHoverTimer !== null) {
+      window.clearTimeout(vtabsHoverTimer);
+      vtabsHoverTimer = null;
+    }
+  };
+
+  const scheduleCloseVtabsHoverPeek = () => {
+    if (!vtabsHoverPeek() || settledDrawerOpen() || vtabsPinned()) return;
+    if (vtabsHoverTimer !== null) window.clearTimeout(vtabsHoverTimer);
+    vtabsHoverTimer = window.setTimeout(() => {
+      vtabsHoverTimer = null;
+      if (settledDrawerOpen() || vtabsPinned()) return;
+      const ae = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
+      if (ae && ae.closest(".nav-surface") && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
+        return;
+      }
+      setVtabsHoverPeek(false);
+    }, 230);
+  };
+
+  const dismissUnpinnedInbox = (suppressMs = 340) => {
+    cancelVtabsHoverClose();
+    if (suppressMs > 0) vtabsHoverSuppressUntil = performance.now() + suppressMs;
+    setVtabsHoverPeek(false);
+    if (!vtabsPinned()) setSettledDrawerOpen(false);
+  };
+
   const toggleVtabsPinned = () => {
+    cancelVtabsHoverClose();
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      setSettledDrawerOpen((v) => !v);
+      return;
+    }
     setVtabsPinned((v) => {
       const next = !v;
       try {
-        localStorage.setItem("duet.ui.vtabsPinned", next ? "1" : "0");
+        localStorage.setItem("duet.ui.navPinned", next ? "1" : "0");
       } catch {}
-      if (next) setSettledDrawerOpen(true);
+      setSettledDrawerOpen(false);
+      setVtabsHoverPeek(false);
+      if (!next) vtabsHoverSuppressUntil = performance.now() + 340;
       return next;
     });
   };
-  const [settledTab, setSettledTab] = createSignal<VerticalTabsFilter>("inbox");
   const [liveColWidths, setLiveColWidths] = createSignal<Record<string, ColumnWidthPreset>>({});
   const [liveActivityHints, setLiveActivityHints] = createSignal<Record<string, string>>({});
-  const [settledSearch, setSettledSearch] = createSignal("");
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
   const [workspacePresets, setWorkspacePresets] = createSignal<Record<string, WorkspacePreset>>({});
@@ -1303,7 +1360,7 @@ function AppMain() {
   };
 
   const blurStaleColumnInput = (targetColId: string) => {
-    const ae = document.activeElement as HTMLElement | null;
+    const ae = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
     if (!ae || ae === document.body) return;
     const aeCol = ae.closest(".strip-col, .strip-col-warm");
     if (!aeCol) return;
@@ -1345,8 +1402,8 @@ function AppMain() {
         !!ae &&
         (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable);
       if (
-        ae?.closest(".modal-backdrop, .glass-menu") ||
-        (aeIsEditable && ae?.closest(".vtabs-sidebar, .chrome-bar, .ctrl-row-hud"))
+        ae?.closest?.(".modal-backdrop, .glass-menu") ||
+        (aeIsEditable && ae?.closest?.(".nav-surface, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud"))
       ) {
         return;
       }
@@ -1376,13 +1433,6 @@ function AppMain() {
       if (attempt < 8) requestAnimationFrame(() => tryFocus(attempt + 1));
     };
     tryFocus(0);
-  };
-
-  const scrollOvStrip = (ws: string, direction: -1 | 1) => {
-    const el = ovStripRefs.get(ws);
-    if (!el) return;
-    const step = Math.max(360, Math.round(el.clientWidth * 0.72));
-    springScrollTo(el, "left", el.scrollLeft + direction * step, { omega: 34 });
   };
 
   // Untransformed layout offsets relative to a scroll container (immune to CSS scale3d transitions).
@@ -1622,19 +1672,6 @@ function AppMain() {
 
   const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
-
-  const allOpenStripRunIds = createMemo(() => {
-    const s = new Set<string>();
-    const map = columnsByWs();
-    for (const ws of Object.keys(map)) {
-      for (const c of map[ws] ?? []) {
-        for (const id of c.runIds) {
-          if (!isVirtualPaneId(id)) s.add(id);
-        }
-      }
-    }
-    return s;
-  });
 
   // Cross-project Live threads surfaced directly inside the ⌂ Home row:
   // every running, waiting_input, waiting_approval, rate_limited, failed, or unread thread
@@ -1940,28 +1977,6 @@ function AppMain() {
         a.firstApproval?.id === b.firstApproval?.id,
     },
   );
-
-  // PERF-1: Single O(R) per-workspace running/attention counts memo over runs() + liveStatusById()
-  const wsStatusCounts = createMemo(() => {
-    const stMap = liveStatusById();
-    const byWs = new Map<string, { running: number; attn: number }>();
-    for (const r of runs()) {
-      if (r.archived || r.thread_kind === "subagent") continue;
-      const ws = r.workspace || "main";
-      let rec = byWs.get(ws);
-      if (!rec) {
-        rec = { running: 0, attn: 0 };
-        byWs.set(ws, rec);
-      }
-      const s = stMap[r.id] ?? r.status;
-      if (s === "running") {
-        rec.running += 1;
-      } else if (s === "waiting_approval" || s === "waiting_input" || s === "rate_limited" || s === "failed") {
-        rec.attn += 1;
-      }
-    }
-    return byWs;
-  });
 
   const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
@@ -3081,16 +3096,31 @@ function AppMain() {
     },
   );
 
+  const estimateInitialTerminalSize = (): { cols: number; rows: number } => {
+    if (typeof window === "undefined") return { cols: 90, rows: 30 };
+    const preset = appearance().defaultToolWidth;
+    const widthFrac = preset === "narrow" ? 0.33 : preset === "wide" ? 0.67 : preset === "full" ? 1.0 : 0.5;
+    const navOffset = vtabsPinned() ? 244 : 0;
+    const availW = Math.max(320, (window.innerWidth - navOffset) * widthFrac - 24);
+    const availH = Math.max(200, window.innerHeight - 96);
+    const cols = Math.max(40, Math.min(220, Math.floor(availW / 7.8)));
+    const rows = Math.max(12, Math.min(80, Math.floor(availH / 16.5)));
+    return { cols, rows };
+  };
+
   const spawnTerminalColumn = async (
     ws = activeWorkspace(),
     cwd?: string,
     sshTarget = "",
     initCmd = "",
   ) => {
+    // Ensure TerminalPane + xterm chunks load in parallel with POST /api/terminals (never sequentially).
+    preloadTerminalPaneAndXterm();
     ensureWorkspaceRegistered(ws);
     const dir = (cwd ?? workspaceDirOf(ws)) || ".";
+    const { cols, rows } = estimateInitialTerminalSize();
     try {
-      const info = await api.createTerminal({ cwd: dir, cols: 90, rows: 30, ssh_target: sshTarget });
+      const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: sshTarget });
       const colId = makeColId();
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
       insertColumnsAfterFocused(ws, [
@@ -4139,51 +4169,6 @@ function AppMain() {
     focusColumn(newColId, targetWs);
   };
 
-  const focusedThreadInfoSummary = createMemo(() => {
-    void runStatusVersion();
-    const fCol = focusedCol();
-    const fPane = fCol ? fCol.runIds[fCol.activePane] ?? fCol.runIds[0] : "";
-    let targetRunId = fPane && !isVirtualPaneId(fPane) ? fPane : "";
-    if (!targetRunId && fPane.startsWith("pr-")) {
-      targetRunId = prPanesMap()[fPane]?.sourceRunId || "";
-    }
-    if (!targetRunId) return null;
-    const detail = detailsCache.get(targetRunId);
-    const sideList = sideChatsForParent(targetRunId);
-    const prKeys = new Set<string>();
-    for (const p of extractPrsFromDetail(detail)) prKeys.add(prCacheKey(p));
-    for (const sp of sideChatPrsForList(sideList)) prKeys.add(prCacheKey(sp.pr));
-
-    const subIds = new Set<string>();
-    let liveSubs = 0;
-    for (const r of subagentsByParentMap().get(targetRunId) ?? EMPTY_SUBAGENT_RUNS) {
-      subIds.add(r.id);
-      const st = detailsCache.get(r.id)?.run.status ?? r.status;
-      if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
-        liveSubs += 1;
-      }
-    }
-    for (const ch of detail?.children ?? []) {
-      if (ch.run.thread_kind === "subagent" && !subIds.has(ch.run.id)) {
-        subIds.add(ch.run.id);
-        const st = ch.run.status;
-        if (st === "running" || st === "pending" || st === "waiting_approval" || st === "waiting_input") {
-          liveSubs += 1;
-        }
-      }
-    }
-
-    return {
-      runId: targetRunId,
-      open: Boolean(threadInfoOpenByRun()[targetRunId]),
-      prCount: prKeys.size,
-      sideCount: sideList.length,
-      subCount: subIds.size,
-      liveSubs,
-      total: prKeys.size + sideList.length + subIds.size,
-    };
-  });
-
   const allWorkspaceSideChats = createMemo<Array<SideChatSummaryItem & { parentTitle: string }>>(() => {
     const ws = activeWorkspace();
     const minSet = new Set(minimizedSideIds());
@@ -4586,44 +4571,14 @@ function AppMain() {
   };
 
   const toggleInboxRail = () => {
-    if (settledDrawerOpen() && settledTab() === "inbox" && !vtabsPinned()) {
-      setSettledDrawerOpen(false);
+    cancelVtabsHoverClose();
+    if (inboxVisible() && !vtabsPinned()) {
+      dismissUnpinnedInbox(320);
       return;
     }
-    setSettledTab("inbox");
+    setVtabsMounted(true);
+    setVtabsHoverPeek(false);
     setSettledDrawerOpen(true);
-  };
-
-  // Calm Inbox Mode (Alt+Shift+F): T3-style pinned Inbox sidebar + single-thread Focus Mode + hidden workspace rail
-  const calmModeActive = createMemo(
-    () => zenFocusMode() && vtabsPinned() && settledDrawerOpen(),
-  );
-  const toggleCalmMode = () => {
-    if (calmModeActive()) {
-      setZenFocusMode(false);
-      setVtabsPinned(false);
-      setSettledDrawerOpen(false);
-      try {
-        localStorage.setItem("duet.ui.vtabsPinned", "0");
-      } catch {}
-      showToast("Returned to multi-column strip");
-      return;
-    }
-    setOverviewMode(false);
-    setSettledTab("inbox");
-    setVtabsPinned(true);
-    setSettledDrawerOpen(true);
-    try {
-      localStorage.setItem("duet.ui.vtabsPinned", "1");
-    } catch {}
-    if (!railHidden()) {
-      setRailHidden(true);
-      try {
-        localStorage.setItem("duet.ui.railHidden", "1");
-      } catch {}
-    }
-    setZenFocusMode(true);
-    showToast("Calm Inbox Mode — pinned Inbox + single thread");
   };
 
   // Pick next thread for flow triage: attention queue first, then unread/active inbox threads
@@ -4693,16 +4648,14 @@ function AppMain() {
         keepFocus,
       );
       if (jumpNext) {
-        if (!jumpToNextFlowThread(runId)) {
-          setZenFocusMode(false);
-        }
+        jumpToNextFlowThread(runId);
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed settling thread");
     }
   };
 
-  // Flow-preserving 1-key snooze (Alt+Z): opens SnoozeModal with 1–5 instant preset keys
+  // Flow-preserving 1-key snooze (Alt+Z): opens SnoozeModal with instant preset keys
   const snoozeFocusedThread = () => {
     const curCol = focusedCol();
     const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
@@ -4712,7 +4665,8 @@ function AppMain() {
     }
     const rec = runsById().get(runId);
     const title = (rec?.title || "").trim() || cleanPromptText(rec?.prompt || "", "Thread");
-    setQuickSnoozeTarget({ runId, title });
+    const st = liveStatusById()[runId] ?? rec?.status ?? "";
+    setQuickSnoozeTarget({ runId, title, isRateLimited: st === "rate_limited" });
   };
 
   // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
@@ -5314,7 +5268,7 @@ function AppMain() {
   const refreshLinkedRemotes = () => {
     void api
       .connectRemotesList()
-      .then((list) => setLinkedRemotes(list))
+      .then((list) => setLinkedRemotes(Array.isArray(list) ? list : []))
       .catch(() => {});
   };
 
@@ -6784,8 +6738,8 @@ function AppMain() {
 
       const onKeyDown = (e: KeyboardEvent) => {
         const kb = keybinds();
-        const aeEl = document.activeElement as HTMLElement | null;
-        const targetEl = (e.target as HTMLElement | null) ?? aeEl;
+        const aeEl = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
+        const targetEl = e.target instanceof Element ? (e.target as HTMLElement) : aeEl;
         const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane"));
         const inDiff = Boolean(targetEl?.closest(".diff-pane"));
         const inInput = Boolean(
@@ -6907,6 +6861,12 @@ function AppMain() {
             setAttentionInboxOpen(false);
             return;
           }
+          if (toolsMenuOpen()) {
+            e.preventDefault();
+            e.stopPropagation();
+            setToolsMenuOpen(false);
+            return;
+          }
           if (layoutMenuOpen()) {
             e.preventDefault();
             e.stopPropagation();
@@ -6949,10 +6909,10 @@ function AppMain() {
           ) {
             return;
           }
-          if (settledDrawerOpen() && !vtabsPinned()) {
+          if (inboxVisible() && !vtabsPinned()) {
             e.preventDefault();
             e.stopPropagation();
-            setSettledDrawerOpen(false);
+            dismissUnpinnedInbox(320);
             return;
           }
           if (overviewMode()) {
@@ -6987,89 +6947,18 @@ function AppMain() {
         }
         if (matchAct("toggleVerticalTabs")) {
           e.preventDefault();
-          if (settledDrawerOpen()) {
-            if (vtabsPinned()) {
-              setVtabsPinned(false);
-              try {
-                localStorage.setItem("duet.ui.vtabsPinned", "0");
-              } catch {}
-            }
-            setSettledDrawerOpen(false);
-          } else {
-            setSettledTab("working");
-            setSettledDrawerOpen(true);
-          }
+          toggleVtabsPinned();
           return;
         }
 
-        // Overview mode direct keyboard navigation: arrows / hjkl to browse all cards, Enter to open, S to settle
-        if (
-          overviewMode() &&
-          !e.altKey &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !modalOpen() &&
-          !openThreadOpen() &&
-          !quickLaunchOpen() &&
-          !importModalOpen() &&
-          !connectModalOpen()
-        ) {
-          const tag = (e.target as HTMLElement | null)?.tagName;
-          const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-          if (!inInput) {
-            const ovCols = activeColumns();
-            const ovIdx = ovCols.findIndex((c) => c.id === focusedColId());
-            if (e.key === "ArrowLeft" || e.key === "h") {
-              e.preventDefault();
-              if (ovCols.length > 0) {
-                const nextIdx = ovIdx > 0 ? ovIdx - 1 : 0;
-                focusColumn(ovCols[nextIdx].id, activeWorkspace());
-              }
-              return;
-            }
-            if (e.key === "ArrowRight" || e.key === "l") {
-              e.preventDefault();
-              if (ovCols.length > 0) {
-                const nextIdx = ovIdx >= 0 ? Math.min(ovCols.length - 1, ovIdx + 1) : 0;
-                focusColumn(ovCols[nextIdx].id, activeWorkspace());
-              }
-              return;
-            }
-            if (e.key === "ArrowDown" || e.key === "j") {
-              e.preventDefault();
-              focusWindowOrWorkspace(1);
-              return;
-            }
-            if (e.key === "ArrowUp" || e.key === "k") {
-              e.preventDefault();
-              focusWindowOrWorkspace(-1);
-              return;
-            }
-            if (e.key === "Enter") {
-              e.preventDefault();
-              if (ovIdx >= 0) {
-                selectOverviewColumn(activeWorkspace(), ovCols[ovIdx].id);
-              } else {
-                setOverviewMode(false);
-              }
-              return;
-            }
-            if (e.key === "s" && !e.shiftKey) {
-              if (ovIdx >= 0) {
-                const c = ovCols[ovIdx];
-                const rid = c.runIds[c.activePane] ?? c.runIds[0];
-                if (rid && !isVirtualPaneId(rid)) {
-                  e.preventDefault();
-                  void settleRunAction(rid, c.id, activeWorkspace(), {
-                    note: "",
-                    cleanupWorktree: false,
-                    commitMessage: "",
-                  }).catch((err) => showError(err instanceof Error ? err.message : "Failed settling thread"));
-                }
-              }
-              return;
-            }
+        // Overview keyboard navigation (search, 0-9 row->tile quick-jump, arrows, Enter, Esc, Alt+M)
+        // is handled directly by WorkspaceNavigator. Allow Alt+O to toggle out of Overview anytime.
+        if (overviewMode()) {
+          if (matchAct("toggleOverview")) {
+            e.preventDefault();
+            setOverviewMode(false);
           }
+          return;
         }
 
         if (matchAct("goHome")) {
@@ -7120,8 +7009,8 @@ function AppMain() {
             }
             return;
           }
-          // Only route Ctrl+1..9 to the vertical Threads drawer when it's popped open as a transient overlay
-          if (settledDrawerOpen() && !vtabsPinned() && sidebarJumpFn) {
+          // Route Ctrl+1..9 to Navigator when it's peeking via Ctrl-hold or transient overlay
+          if ((ctrlPeek() || (inboxVisible() && !vtabsPinned())) && sidebarJumpFn) {
             if (sidebarJumpFn(n)) {
               e.preventDefault();
               e.stopPropagation();
@@ -7228,9 +7117,6 @@ function AppMain() {
         } else if (matchAct("snoozeFocused")) {
           e.preventDefault();
           snoozeFocusedThread();
-        } else if (matchAct("toggleCalmMode")) {
-          e.preventDefault();
-          toggleCalmMode();
         } else if (matchAct("newWorktreeChat")) {
           e.preventDefault();
           setOverviewMode(false);
@@ -7422,6 +7308,7 @@ function AppMain() {
           !lightboxImage() &&
           !ctxMenu() &&
           !wsMenuOpen() &&
+          !toolsMenuOpen() &&
           !layoutMenuOpen() &&
           !newMenuOpen() &&
           !machineMenuOpen() &&
@@ -9031,7 +8918,10 @@ function AppMain() {
       commit_message: payload.commitMessage,
     });
     if (!res.ok) throw new Error(res.error || "Failed settling thread");
-    if (!preserveFocus) setZenFocusMode(false);
+    const wasFocused =
+      focusedCol()?.runIds.includes(runId) ?? false;
+    const stayCalm = preserveFocus || zenFocusMode();
+    if (!stayCalm) setZenFocusMode(false);
     // Remove pane from strip locally right away
     setColumnsByWs((prev) => {
       const list = (prev[ws] ?? [])
@@ -9040,6 +8930,9 @@ function AppMain() {
       return { ...prev, [ws]: list };
     });
     await refreshRunsAndUsage();
+    if (stayCalm && wasFocused && !preserveFocus) {
+      jumpToNextFlowThread(runId);
+    }
     const runObj = runsById().get(runId);
     const label = (
       (runObj?.title || "").trim() ||
@@ -9061,10 +8954,10 @@ function AppMain() {
     try {
       const res = await api.settleAll(ws, "");
       await refreshRunsAndUsage();
-      showError(
+      showToast(
         res.settled_count > 0
-          ? `Settled ${res.settled_count} finished ${res.settled_count === 1 ? "thread" : "threads"} in /${ws}.`
-          : `No finished unpinned threads to settle in /${ws}.`,
+          ? `Settled ${res.settled_count} finished ${res.settled_count === 1 ? "thread" : "threads"}`
+          : `No finished unpinned threads to settle`,
       );
     } catch (err) {
       showError(err instanceof Error ? err.message : "Bulk settle failed");
@@ -9539,233 +9432,6 @@ function AppMain() {
       (r?.title || "").trim() ||
       cleanPromptText(r?.prompt || "", r?.workflow_name || "Thread");
     return { label: label.slice(0, 36), status: r?.status || "completed" };
-  };
-
-  // Ultra-lightweight native card for Overview mode (~12 DOM nodes vs ~1,750 for a scaled ThreadPane).
-  // Renders directly at native card size with zero markdown parsing, zero xterm/diff/iframe cloning,
-  // and zero 860x760 transform:scale offscreen GPU textures.
-  const renderOverviewCard = (col: () => StripColumn, ws: () => string) => {
-    const activeRid = () => col().runIds[col().activePane] ?? col().runIds[0] ?? "";
-    const extraCount = () => Math.max(0, col().runIds.length - 1);
-    const info = createMemo(() => {
-      const rid = activeRid();
-      const curWs = ws();
-      if (!rid) {
-        return {
-          kind: "draft" as const,
-          title: "New chat",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: "",
-          replyLine: "",
-          metaLine: curWs === HOME_WS ? "Home · no project" : `/${curWs}`,
-        };
-      }
-      if (rid.startsWith("draft-")) {
-        const d = drafts()[rid];
-        const p = (d?.prompt || "").trim();
-        return {
-          kind: "draft" as const,
-          title: d?.sideOf ? `Side · ${d.sideOf.parentTitle}` : "New chat",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: d?.workflow === "conductor" ? "Conductor" : "",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: p ? p.slice(0, 200) : "",
-          replyLine: "",
-          metaLine: p ? "" : curWs === HOME_WS ? "Home · no project" : `/${curWs} · Ready to prompt`,
-        };
-      }
-      if (rid.startsWith("term-")) {
-        const t = terminalsMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: t?.shell ? t.shell.split("/").pop() || "Terminal" : "Terminal",
-          dotCls: "ok",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Shell",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: t?.cwd || workspaceDirOf(curWs) || "",
-          replyLine: "",
-          metaLine: "Interactive PTY terminal",
-        };
-      }
-      if (rid.startsWith("files-")) {
-        const fp = filesPanesMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: fp?.path ? fp.path.split("/").pop() || "Files" : "Files",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Files",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: fp?.path || fp?.dir || "",
-          replyLine: "",
-          metaLine: "File viewer",
-        };
-      }
-      if (rid.startsWith("diff-")) {
-        const df = diffPanesMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: "PR & Diff",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Diff",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: df?.dir || "",
-          replyLine: "",
-          metaLine: "Changes & checkpoints",
-        };
-      }
-      if (rid.startsWith("pr-")) {
-        const pp = prPanesMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: pp ? `PR #${pp.pr.number}` : "Pull Request",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "PR",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: pp?.pr.titleHint || pp?.pr.repo || "",
-          replyLine: "",
-          metaLine: "Pull Request · CI & Diff",
-        };
-      }
-      if (rid.startsWith("preview-")) {
-        const pv = previewPanesMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: "Browser Preview",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Web",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: pv?.url || "",
-          replyLine: "",
-          metaLine: "Live preview",
-        };
-      }
-      if (rid.startsWith("computer-")) {
-        return {
-          kind: "virtual" as const,
-          title: "Computer Use",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Desktop",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: "",
-          replyLine: "",
-          metaLine: "Live screen control",
-        };
-      }
-      if (rid.startsWith("img-")) {
-        const im = imagePanesMap()[rid];
-        return {
-          kind: "virtual" as const,
-          title: im?.name || "Image",
-          dotCls: "",
-          wsTag: curWs === HOME_WS ? "Home" : `/${curWs}`,
-          srcTag: "Image",
-          liveLine: "",
-          liveWarn: false,
-          promptLine: im?.name || "",
-          replyLine: "",
-          metaLine: "Attachment preview",
-        };
-      }
-      const det = detailsMap()[rid];
-      const rec = det?.run ?? runsById().get(rid);
-      const st = liveStatusById()[rid] ?? rec?.status ?? "completed";
-      const dotCls =
-        st === "running"
-          ? "running"
-          : st === "waiting_approval" || st === "waiting_input" || st === "rate_limited"
-            ? "warn"
-            : st === "failed" || st === "rejected"
-              ? "err"
-              : "ok";
-      const title =
-        (rec?.title || "").trim() ||
-        cleanPromptText(rec?.prompt || "", rec?.workflow_name || "Thread") ||
-        "Thread";
-      const realWs = (rec?.workspace || "").trim() || curWs;
-      const wsTag = realWs === HOME_WS ? "Home" : `/${realWs}`;
-      const srcTag = importSourceLabel(rec?.external_ref, rec?.workflow_name);
-      const liveLine = liveActivityById()[rid] || "";
-      const liveWarn = st === "waiting_input" || st === "waiting_approval";
-      const promptLine = cleanPromptText(rec?.prompt || "", "").slice(0, 180);
-      let replyLine = "";
-      let turnCount = 0;
-      if (det && det.steps.length > 0) {
-        turnCount = det.steps.length;
-        for (let si = det.steps.length - 1; si >= 0; si--) {
-          const out = (det.steps[si].output || "").trim();
-          if (out) {
-            replyLine = out.replace(/```[\s\S]*?```/g, " [code] ").replace(/[#*_`>\[\]]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
-            break;
-          }
-        }
-      }
-      const metaParts: string[] = [];
-      if (turnCount > 0) metaParts.push(`${turnCount}t`);
-      if (rec?.effort) metaParts.push(rec.effort);
-      return {
-        kind: "thread" as const,
-        title,
-        dotCls,
-        wsTag,
-        srcTag,
-        liveLine,
-        liveWarn,
-        promptLine,
-        replyLine,
-        metaLine: metaParts.join(" · "),
-      };
-    });
-
-    return (
-      <div class={`ov-card ov-card-${info().kind}`}>
-        <div class="ov-card-head">
-          <span class={`t-dot ${info().dotCls}`} />
-          <span class="ov-card-title">{info().title}</span>
-          <span class="ov-card-tag">{info().wsTag}</span>
-          <Show when={info().srcTag}>
-            <span class="ov-card-tag muted">{info().srcTag}</span>
-          </Show>
-          <Show when={extraCount() > 0}>
-            <span class="ov-card-tag muted">+{extraCount()}</span>
-          </Show>
-        </div>
-        <div class="ov-card-body">
-          <Show when={info().liveLine}>
-            <div class={`ov-card-live ${info().liveWarn ? "warn" : ""}`}>{info().liveLine}</div>
-          </Show>
-          <Show when={info().promptLine}>
-            <div class="ov-card-prompt">{info().promptLine}</div>
-          </Show>
-          <Show when={info().replyLine}>
-            <div class="ov-card-reply">{info().replyLine}</div>
-          </Show>
-          <Show when={!info().promptLine && !info().replyLine && !info().liveLine && info().metaLine}>
-            <div class="ov-card-empty">{info().metaLine}</div>
-          </Show>
-        </div>
-        <Show when={info().kind === "thread" && info().metaLine}>
-          <div class="ov-card-foot">{info().metaLine}</div>
-        </Show>
-      </div>
-    );
   };
 
   const renderColumnInner = (
@@ -11145,6 +10811,17 @@ function AppMain() {
                         })
                         .catch((err) => showError(err instanceof Error ? err.message : "Sync failed"))
                     }
+                    onSnoozeRun={() => {
+                      const rec = runsById().get(rid());
+                      const title =
+                        (rec?.title || "").trim() || cleanPromptText(rec?.prompt || "", "Thread");
+                      const st = liveStatusById()[rid()] ?? rec?.status ?? "";
+                      setQuickSnoozeTarget({
+                        runId: rid(),
+                        title,
+                        isRateLimited: st === "rate_limited",
+                      });
+                    }}
                     onSettleRun={(payload) => settleRunAction(rid(), col().id, ws(), payload)}
                     onUpdateMeta={(patch) => updateRunMetaAction(rid(), patch)}
                     onForkRun={(stepId) => void forkRunAction(rid(), stepId ?? "", ws())}
@@ -11297,71 +10974,128 @@ function AppMain() {
     );
   };
 
-  const topbarAnyPopoverOpen = createMemo(
-    () =>
-      wsMenuOpen() ||
-      newMenuOpen() ||
-      layoutMenuOpen() ||
-      machineMenuOpen() ||
-      attentionInboxOpen(),
-  );
-
   // Compact keycap label while holding Alt (strips leading "Alt+" since Alt is already held)
   const altHintLabel = (chord: string): string =>
     formatChord(chord)
       .replace(/^Alt\+/i, "")
       .replace(/^Shift\+/i, "⇧");
 
+  const snoozedCount = createMemo(() => {
+    const now = nowMs();
+    return runs().filter(
+      (r) => Boolean(r.snoozed_until && r.snoozed_until > now && !(r.settled_at && r.settled_at > 0)),
+    ).length;
+  });
+
+  const handleSelectNavItem = (item: NavItem) => {
+    if (!vtabsPinned()) dismissUnpinnedInbox(320);
+    setOverviewMode(false);
+    if (item.colId) {
+      const ws = item.workspace;
+      const col = (columnsByWs()[ws] ?? []).find((c) => c.id === item.colId);
+      if (col) {
+        const paneIdx = col.runIds.indexOf(item.paneId);
+        if (paneIdx >= 0 && paneIdx !== col.activePane) {
+          setColumnsByWs((prev) => ({
+            ...prev,
+            [ws]: (prev[ws] ?? []).map((c) =>
+              c.id === col.id ? { ...c, activePane: paneIdx } : c,
+            ),
+          }));
+        }
+        selectOverviewColumn(ws, col.id);
+        return;
+      }
+    }
+    if (item.run) {
+      if (item.run.thread_kind === "subagent") openSubagentRunFromSidebar(item.run);
+      else jumpToRun(item.run);
+    } else {
+      goToWorkspace(item.workspace);
+    }
+  };
+
+  const handleStripEdgeTouchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 1 || overviewMode()) return;
+    const t = e.touches[0];
+    const vw = typeof window !== "undefined" ? window.innerWidth : 0;
+    if (vw > 0 && t.clientX >= vw - 28) {
+      edgeTouchStart = { x: t.clientX, y: t.clientY };
+    } else {
+      edgeTouchStart = null;
+    }
+  };
+
+  const handleStripEdgeTouchMove = (e: TouchEvent) => {
+    if (!edgeTouchStart || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - edgeTouchStart.x;
+    const dy = t.clientY - edgeTouchStart.y;
+    if (!edgeSpawnOpen()) {
+      if (dx < -40 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        setEdgeSpawnOpen(true);
+        setEdgeSpawnIdx(0);
+      }
+    } else {
+      const step = Math.round(dy / 44);
+      const next = Math.max(0, Math.min(EDGE_SPAWN_OPTIONS.length - 1, step));
+      setEdgeSpawnIdx(next);
+    }
+  };
+
+  const handleStripEdgeTouchEnd = () => {
+    const wasOpen = edgeSpawnOpen();
+    const chosen = EDGE_SPAWN_OPTIONS[edgeSpawnIdx()]?.id ?? "chat";
+    edgeTouchStart = null;
+    setEdgeSpawnOpen(false);
+    setEdgeSpawnIdx(0);
+    if (!wasOpen) return;
+    const ws = activeWorkspace();
+    if (chosen === "chat") spawnDraftColumn("quick", ws);
+    else if (chosen === "side") spawnSideChatForRun();
+    else if (chosen === "term") void spawnTerminalColumn(ws);
+    else if (chosen === "files") spawnFilesColumn(ws);
+    else if (chosen === "diff") spawnDiffColumn(ws);
+  };
+
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${settledDrawerOpen() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${inboxVisible() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
     >
-      {/* Top-edge hover trigger + subtle edge handle when Top Chrome Bar is hidden */}
-      <Show when={topbarHidden()}>
-        <div
-          class={`topbar-hover-edge ${topbarPeekOpen() || topbarAnyPopoverOpen() || altPeek() ? "is-open" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
-          title="Hover top edge or hold Alt to peek top bar (Alt+Shift+B)"
-          onMouseEnter={openTopbarPeek}
-          onMouseLeave={scheduleCloseTopbarPeek}
-          onClick={openTopbarPeek}
-        />
-      </Show>
-
-      {/* Whisper-quiet 38px Top Chrome (auto-peeks smoothly when hidden or holding Alt) */}
+      {/* Classic Top Chrome Bar — hidden by default in unified Navigator mode; opt-in via Tools -> Show Classic Top Bar */}
+      <Show when={!topbarHidden()}>
       <header
-        class={`chrome-bar ${topbarHidden() ? "is-hidden" : ""} ${topbarPeekOpen() || topbarAnyPopoverOpen() || altPeek() ? "peek-open" : ""}`}
-        onMouseEnter={() => {
-          if (topbarHidden()) openTopbarPeek();
-        }}
-        onMouseLeave={() => {
-          if (topbarHidden()) scheduleCloseTopbarPeek();
-        }}
+        class="chrome-bar"
       >
         <div class="chrome-left">
           <div class="brand-lockup">
             <span class="brand-glyph">d</span>
             <span class="brand-name">duet</span>
           </div>
-          <span class={connected() ? "t-dot ok" : "t-dot err"} title="Live Dyn SSE stream" />
+          <Show when={!connected()}>
+            <span class="t-dot err" title="Reconnecting to Duet server…" />
+          </Show>
 
-          {/* Top-Bar Machine Switcher (Local ↔ Linked Remote Machines / Online Relay) */}
-          <MachineSwitcher
-            open={machineMenuOpen()}
-            switching={switchingMachine()}
-            activeRemote={activeRemote()}
-            linkedRemotes={linkedRemotes()}
-            onToggle={() => {
-              setWsMenuOpen(false);
-              setNewMenuOpen(false);
-              setMachineMenuOpen((v) => !v);
-              refreshLinkedRemotes();
-            }}
-            onSwitchMachine={(hostId) => void switchActiveMachine(hostId)}
-            onOpenConnect={() => {
-              setMachineMenuOpen(false);
-              setConnectModalOpen(true);
-            }}
-          />
+          {/* Top-Bar Machine Switcher — shown only when connected to or paired with remote machines */}
+          <Show when={Boolean(activeRemote()) || linkedRemotes().length > 0}>
+            <MachineSwitcher
+              open={machineMenuOpen()}
+              switching={switchingMachine()}
+              activeRemote={activeRemote()}
+              linkedRemotes={linkedRemotes()}
+              onToggle={() => {
+                const next = !machineMenuOpen();
+                closeTopbarPopovers();
+                setMachineMenuOpen(next);
+                if (next) refreshLinkedRemotes();
+              }}
+              onSwitchMachine={(hostId) => void switchActiveMachine(hostId)}
+              onOpenConnect={() => {
+                setMachineMenuOpen(false);
+                setConnectModalOpen(true);
+              }}
+            />
+          </Show>
 
           {/* Interactive Workspace Switcher & Creator */}
           <div class="ws-menu-anchor">
@@ -11369,9 +11103,9 @@ function AppMain() {
               type="button"
               class={`ws-crumb-btn has-alt-hint ${isHomeWorkspace(activeWorkspace()) ? "is-home" : ""} ${wsMenuOpen() ? "open" : ""}`}
               onClick={() => {
-                setNewMenuOpen(false);
-                setMachineMenuOpen(false);
-                setWsMenuOpen((v) => !v);
+                const next = !wsMenuOpen();
+                closeTopbarPopovers();
+                setWsMenuOpen(next);
               }}
               title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
             >
@@ -11587,199 +11321,158 @@ function AppMain() {
             </button>
           </Show>
 
-          {/* One-click Jump to ⌂ Home (Live across all repos) / return to previous project */}
-          <button
-            type="button"
-            class={`live-strip-pill has-alt-hint ${isHomeWorkspace(activeWorkspace()) ? "active" : ""}`}
-            title={
-              isHomeWorkspace(activeWorkspace())
-                ? `Return to /${lastProjectWs()} (or Alt+J)`
-                : "Jump to Home — see all live running, waiting-for-input, and unread threads across every repo (Alt+0)"
-            }
-            onClick={(e) => {
-              e.stopPropagation();
-              setNewMenuOpen(false);
-              setWsMenuOpen(false);
-              setMachineMenuOpen(false);
-              setLayoutMenuOpen(false);
-              toggleLiveHome();
-            }}
-          >
-            <span
-              class={
-                globalStatusCounts().approval > 0
-                  ? "t-dot warn"
-                  : globalStatusCounts().running > 0
-                    ? "t-dot running"
-                    : "t-dot ok"
-              }
-            />
-            <span>Live</span>
-            <Show when={liveActiveCount() > 0}>
-              <strong>{liveActiveCount()}</strong>
-            </Show>
-            <span class="alt-kbd-hint" aria-hidden="true">
-              {altHintLabel(keybinds().goHome)}
-            </span>
-          </button>
-
-          {/* Unified Calm Inbox Trigger Pill: single click opens/closes Mission Rail on Inbox */}
-          <button
-            type="button"
-            class={`vtabs-top-pill ${settledDrawerOpen() ? "open" : ""}`}
-            title={`Toggle Inbox & Threads Rail (${formatChord(keybinds().toggleVerticalTabs)})`}
-            onClick={(e) => {
-              e.stopPropagation();
-              setNewMenuOpen(false);
-              setWsMenuOpen(false);
-              setMachineMenuOpen(false);
-              setLayoutMenuOpen(false);
-              setSettledDrawerOpen((v) => !v);
-            }}
-          >
-            <span class="vtabs-top-seg">
+          {/* Home Live shortcut — shown in strip mode when not already on Home */}
+          <Show when={!isHomeWorkspace(activeWorkspace())}>
+            <button
+              type="button"
+              class="live-strip-pill has-alt-hint"
+              title="Jump to Home — live threads across every repo (Alt+0)"
+              onClick={(e) => {
+                e.stopPropagation();
+                closeTopbarPopovers();
+                toggleLiveHome();
+              }}
+            >
               <span
                 class={
-                  urgentAttentionCount() > 0
+                  globalStatusCounts().approval > 0
                     ? "t-dot warn"
                     : globalStatusCounts().running > 0
                       ? "t-dot running"
                       : "t-dot ok"
                 }
               />
-              <span>Inbox</span>
-              <Show when={urgentAttentionCount() > 0}>
-                <strong>{urgentAttentionCount()}</strong>
+              <span>Live</span>
+              <Show when={liveActiveCount() > 0}>
+                <strong>{liveActiveCount()}</strong>
               </Show>
-            </span>
-            <Show when={globalStatusCounts().running > 0}>
-              <span class="vtabs-top-sep" />
-              <span class="vtabs-top-seg muted">
-                <span>Working</span>
-                <strong>{globalStatusCounts().running}</strong>
+              <span class="alt-kbd-hint" aria-hidden="true">
+                {altHintLabel(keybinds().goHome)}
               </span>
-            </Show>
-          </button>
+            </button>
+          </Show>
 
-          {/* 1-click Calm Inbox Mode (T3-style pinned Inbox + single-thread Focus) */}
-          <button
-            type="button"
-            class={`chrome-btn has-alt-hint ${calmModeActive() ? "active" : ""}`}
-            title={
-              calmModeActive()
-                ? `Exit Calm Inbox Mode back to strip (${formatChord(keybinds().toggleCalmMode)})`
-                : `Enter Calm Inbox Mode: pinned Inbox + 1 focused thread (${formatChord(keybinds().toggleCalmMode)})`
-            }
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleCalmMode();
-            }}
-          >
-            <span>{calmModeActive() ? "Calm · On" : "Calm"}</span>
-            <span class="alt-kbd-hint" aria-hidden="true">
-              {altHintLabel(keybinds().toggleCalmMode)}
-            </span>
-          </button>
-
-          {/* Ambient Live Status Summary — single unified needs-you callout */}
-          <div class="chrome-status-strip">
-            <Show when={urgentAttentionCount() > 0 || attentionInboxOpen()}>
-              <div class="menu-anchor">
-                <button
-                  type="button"
-                  class={`status-pill has-alt-hint ${urgentAttentionCount() > 0 ? "st-warn" : "st-muted"} clickable`}
-                  title={`Attention Inbox (Alt+A) · Next (${formatChord(keybinds().jumpAttention)})`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setNewMenuOpen(false);
-                    setWsMenuOpen(false);
-                    setLayoutMenuOpen(false);
-                    setAttentionInboxOpen((v) => !v);
-                  }}
+          {/* Single Unified Inbox Trigger + Anchored Attention Quick-Jump Popover (Alt+A) */}
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class={`vtabs-top-pill has-alt-hint ${inboxVisible() ? "open" : ""} ${urgentAttentionCount() > 0 ? "has-urgent" : ""}`}
+              title={
+                urgentAttentionCount() > 0
+                  ? `${urgentAttentionCount()} waiting on you · Toggle Inbox (${formatChord(keybinds().toggleVerticalTabs)}) · Jump next (${formatChord(keybinds().jumpAttention)})`
+                  : `Toggle Inbox (${formatChord(keybinds().toggleVerticalTabs)})`
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                closeTopbarPopovers();
+                toggleInboxRail();
+              }}
+            >
+              <span class="vtabs-top-seg">
+                <Show
+                  when={urgentAttentionCount() > 0 || globalStatusCounts().running > 0}
+                  fallback={<IconInbox size={12} class="vtabs-top-ico" />}
                 >
-                  <span class="t-dot warn" />
-                  <span>{urgentAttentionCount()} needs you</span>
-                  <span class="alt-kbd-hint" aria-hidden="true">
-                    {altHintLabel(keybinds().jumpAttention)}
-                  </span>
-                </button>
-                <Show when={attentionInboxOpen()}>
-                  <div
-                    class="glass-menu attention-inbox-pop"
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    <div class="ws-menu-head">
-                      <span class="menu-section-label">Attention Inbox</span>
-                      <div style="display:flex;align-items:center;gap:6px;">
-                        <Show when={unreadRunIds().length > 0}>
+                  <span
+                    class={
+                      urgentAttentionCount() > 0
+                        ? "t-dot warn"
+                        : "t-dot running"
+                    }
+                  />
+                </Show>
+                <span>Inbox</span>
+                <Show when={urgentAttentionCount() > 0}>
+                  <strong class="vtabs-top-urgent">{urgentAttentionCount()}</strong>
+                </Show>
+              </span>
+              <Show when={globalStatusCounts().running > 0}>
+                <span class="vtabs-top-sep" />
+                <span class="vtabs-top-seg muted">
+                  <strong>{globalStatusCounts().running}</strong>
+                  <span>working</span>
+                </span>
+              </Show>
+              <span class="alt-kbd-hint" aria-hidden="true">
+                {altHintLabel(keybinds().toggleVerticalTabs)}
+              </span>
+            </button>
+
+            <Show when={attentionInboxOpen()}>
+              <div
+                class="glass-menu attention-inbox-pop"
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <div class="ws-menu-head">
+                  <span class="menu-section-label">Needs Attention</span>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <Show when={unreadRunIds().length > 0}>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => setUnreadRunIds([])}
+                      >
+                        Mark read
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => {
+                        setAttentionInboxOpen(false);
+                        jumpToNextAttention();
+                      }}
+                    >
+                      Next ({formatChord(keybinds().jumpAttention)})
+                    </button>
+                  </div>
+                </div>
+                <Show
+                  when={attentionRuns().length > 0}
+                  fallback={
+                    <div class="inbox-empty">All clear — nothing waiting on you.</div>
+                  }
+                >
+                  <div class="menu-list inbox-list">
+                    <For each={attentionRuns().slice(0, 12)} keyed={(x) => x.run.id}>
+                      {(item) => {
+                        const label = () =>
+                          (item().run.title || "").trim() ||
+                          cleanPromptText(item().run.prompt, "Thread");
+                        const badge = () =>
+                          item().status === "waiting_approval"
+                            ? { text: "Approval", cls: "warn" }
+                            : item().status === "waiting_input"
+                              ? { text: "Needs input", cls: "warn" }
+                              : item().status === "rate_limited"
+                                ? { text: "Limit", cls: "warn" }
+                                : item().status === "failed"
+                                  ? { text: "Failed", cls: "err" }
+                                  : item().run.woke_from_snooze
+                                    ? { text: "Woke", cls: "ok" }
+                                    : item().prio === 3
+                                      ? { text: "New reply", cls: "ok" }
+                                      : { text: "Done", cls: "muted" };
+                        return (
                           <button
                             type="button"
-                            class="mini-btn"
-                            onClick={() => setUnreadRunIds([])}
+                            class="menu-row inbox-row"
+                            onClick={() => {
+                              setAttentionInboxOpen(false);
+                              jumpToRun(item().run);
+                            }}
                           >
-                            Mark all read
+                            <span class={`t-dot ${badge().cls}`} />
+                            <span class="inbox-copy">
+                              <span class="menu-row-label">{label()}</span>
+                              <span class="menu-row-path">
+                                /{item().run.workspace || "main"} · {badge().text}
+                              </span>
+                            </span>
                           </button>
-                        </Show>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => {
-                            setAttentionInboxOpen(false);
-                            jumpToNextAttention();
-                          }}
-                        >
-                          Next ({formatChord(keybinds().jumpAttention)})
-                        </button>
-                      </div>
-                    </div>
-                    <Show
-                      when={attentionRuns().length > 0}
-                      fallback={
-                        <div class="inbox-empty">All clear — no threads waiting on you.</div>
-                      }
-                    >
-                      <div class="menu-list inbox-list">
-                        <For each={attentionRuns().slice(0, 12)} keyed={(x) => x.run.id}>
-                          {(item) => {
-                            const label = () =>
-                              (item().run.title || "").trim() ||
-                              cleanPromptText(item().run.prompt, "Thread");
-                            const badge = () =>
-                              item().status === "waiting_approval"
-                                ? { text: "Approval", cls: "warn" }
-                                : item().status === "waiting_input"
-                                  ? { text: "Needs input", cls: "warn" }
-                                  : item().status === "rate_limited"
-                                    ? { text: "Limit", cls: "warn" }
-                                    : item().status === "failed"
-                                      ? { text: "Failed", cls: "err" }
-                                      : item().run.woke_from_snooze
-                                        ? { text: "Woke", cls: "ok" }
-                                        : item().prio === 3
-                                          ? { text: "New reply", cls: "ok" }
-                                          : { text: "Done", cls: "muted" };
-                            return (
-                              <button
-                                type="button"
-                                class="menu-row inbox-row"
-                                onClick={() => {
-                                  setAttentionInboxOpen(false);
-                                  jumpToRun(item().run);
-                                }}
-                              >
-                                <span class={`t-dot ${badge().cls}`} />
-                                <span class="inbox-copy">
-                                  <span class="menu-row-label">{label()}</span>
-                                  <span class="menu-row-path">
-                                    /{item().run.workspace || "main"} · {badge().text}
-                                  </span>
-                                </span>
-                              </button>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </Show>
+                        );
+                      }}
+                    </For>
                   </div>
                 </Show>
               </div>
@@ -11788,38 +11481,6 @@ function AppMain() {
         </div>
 
         <div class="chrome-right">
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => setPrInboxOpen(true)}
-            title="Pull Requests Inbox (All Projects)"
-          >
-            PRs
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => setIssuesOpen(true)}
-            title="Issues Browser & Tracker"
-          >
-            Issues
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => setUsageDashOpen(true)}
-            title="Usage & 5h/7d Rate-Limits Dashboard"
-          >
-            Usage
-          </button>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => setDeviceHubOpen(true)}
-            title="Mobile Device Hub (Emulators & ADB)"
-          >
-            Devices
-          </button>
           <Show when={serverUpdated()}>
             <button
               type="button"
@@ -11851,7 +11512,7 @@ function AppMain() {
                 type="button"
                 class="split-pill-main"
                 onClick={() => {
-                  setNewMenuOpen(false);
+                  closeTopbarPopovers();
                   setZenFocusMode(false);
                   spawnDraftColumn("quick");
                 }}
@@ -11867,8 +11528,9 @@ function AppMain() {
                 title="Open Terminal, Files, PR/Diff, Preview, or Code Lab"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setWsMenuOpen(false);
-                  setNewMenuOpen((v) => !v);
+                  const next = !newMenuOpen();
+                  closeTopbarPopovers();
+                  setNewMenuOpen(next);
                 }}
               >
                 <IconChevronDown size={11} />
@@ -12038,8 +11700,96 @@ function AppMain() {
             </Show>
           </div>
 
-          {/* Workspace Column Layout Switcher (toggle focused width or preset layouts) */}
-          <Show when={focusedCol()}>
+          {/* Consolidated Tools Popover (PRs, Issues, Usage, Devices, Remote Machines) */}
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class={`chrome-btn tools-menu-btn ${toolsMenuOpen() ? "active" : ""}`}
+              title="PRs, Issues, Usage, Devices & Remote Machines"
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = !toolsMenuOpen();
+                closeTopbarPopovers();
+                setToolsMenuOpen(next);
+              }}
+            >
+              <span>Tools</span>
+              <IconChevronDown size={10} class="pill-caret" />
+            </button>
+            <Show when={toolsMenuOpen()}>
+              <div
+                class="glass-menu tools-popover"
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <div class="menu-section-label">Workspace Tools</div>
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setPrInboxOpen(true);
+                    }}
+                  >
+                    <IconGitPr size={13} class="menu-ico" />
+                    <span class="menu-row-label">Pull Requests</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setIssuesOpen(true);
+                    }}
+                  >
+                    <IconCircleDot size={13} class="menu-ico" />
+                    <span class="menu-row-label">Issues Tracker</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setUsageDashOpen(true);
+                    }}
+                  >
+                    <IconActivity size={13} class="menu-ico" />
+                    <span class="menu-row-label">Usage &amp; Limits</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      setDeviceHubOpen(true);
+                    }}
+                  >
+                    <IconSmartphone size={13} class="menu-ico" />
+                    <span class="menu-row-label">Mobile Devices</span>
+                  </button>
+                </div>
+                <Show when={!activeRemote() && linkedRemotes().length === 0}>
+                  <div class="menu-divider" />
+                  <div class="menu-list">
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsMenuOpen(false);
+                        setConnectModalOpen(true);
+                      }}
+                    >
+                      <IconGlobe size={13} class="menu-ico" />
+                      <span class="menu-row-label">Pair Remote Machine…</span>
+                    </button>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+          </div>
+
+          {/* Workspace Column Layout Switcher — strip mode only */}
+          <Show when={!zenFocusMode() && focusedCol()}>
             {(col) => {
               const curMeta = () =>
                 ALL_WIDTH_PRESETS.find((w) => w.id === col().width) ?? ALL_WIDTH_PRESETS[0];
@@ -12051,9 +11801,9 @@ function AppMain() {
                     title={`Column layout: ${curMeta().label} (${curMeta().pct}) · click to switch or Alt+R to cycle`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setNewMenuOpen(false);
-                      setWsMenuOpen(false);
-                      setLayoutMenuOpen((v) => !v);
+                      const next = !layoutMenuOpen();
+                      closeTopbarPopovers();
+                      setLayoutMenuOpen(next);
                     }}
                   >
                     <span class="layout-sym">{curMeta().short}</span>
@@ -12310,7 +12060,6 @@ function AppMain() {
                           type="button"
                           class="menu-row"
                           onClick={() => {
-                            setSettledTab("working");
                             setSettledDrawerOpen((v) => !v);
                             setLayoutMenuOpen(false);
                           }}
@@ -12372,35 +12121,11 @@ function AppMain() {
             }}
           </Show>
 
-          <Show when={focusedThreadInfoSummary()}>
-            {(info) => (
-              <button
-                type="button"
-                class={`chrome-btn chrome-info-btn has-alt-hint ${info().open ? "active" : ""} ${info().liveSubs > 0 ? "is-live" : ""}`}
-                onClick={() => {
-                  setNewMenuOpen(false);
-                  setWsMenuOpen(false);
-                  setLayoutMenuOpen(false);
-                  toggleThreadInfoForRun(info().runId);
-                }}
-                title={`Thread Info: ${info().prCount} PRs · ${info().sideCount} side chats · ${info().subCount} subagents (${formatChord(keybinds().toggleThreadInfo)})`}
-              >
-                <span>Info</span>
-                <Show when={info().liveSubs > 0}>
-                  <span class="subagent-live-dot" />
-                </Show>
-                <span class="alt-kbd-hint" aria-hidden="true">
-                  {altHintLabel(keybinds().toggleThreadInfo)}
-                </span>
-              </button>
-            )}
-          </Show>
-
           <button
             type="button"
             class={`chrome-btn icon-only has-alt-hint ${overviewMode() ? "active" : ""}`}
             onClick={() => {
-              setNewMenuOpen(false);
+              closeTopbarPopovers();
               setZenFocusMode(false);
               setOverviewMode((v) => !v);
             }}
@@ -12476,10 +12201,11 @@ function AppMain() {
           </button>
         </div>
       </header>
+      </Show>
 
       {/* Main Workspace Canvas */}
       <main
-        class={`strip-stage ${railHidden() ? "rail-hidden" : ""} ${settledDrawerOpen() && vtabsPinned() ? "vtabs-pinned" : ""}`}
+        class={`strip-stage rail-hidden ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
           if (machineMenuOpen()) {
@@ -12491,234 +12217,128 @@ function AppMain() {
             setWsCreateOpen(false);
           }
           if (newMenuOpen()) setNewMenuOpen(false);
+          if (toolsMenuOpen()) setToolsMenuOpen(false);
           if (layoutMenuOpen()) setLayoutMenuOpen(false);
-          if (settledDrawerOpen() && !vtabsPinned()) setSettledDrawerOpen(false);
+          if (attentionInboxOpen()) setAttentionInboxOpen(false);
+          if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
           if (minimizedDockOpen()) setMinimizedDockOpen(false);
           if (sideDockOpen()) setSideDockOpen(false);
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
-        {/* Far-left minimal Workspace workspace rail with Home pin, hover Quick-Peek, and Alt-hold vertical peek */}
-        <nav
-          class={`ws-dots-rail ${railPeekOpen() || Boolean(railDropWs()) || Boolean(stripDragColId()) || (altPeek() && !settledDrawerOpen() && !overviewMode()) ? "peek-open" : ""} ${altPeek() ? "alt-peeking" : ""} ${railHidden() ? "is-hidden" : ""} ${globalStatusCounts().approval > 0 || urgentAttentionCount() > 0 ? "st-warn" : globalStatusCounts().running > 0 ? "st-running" : ""}`}
-          aria-label="Workspaces"
-          title={railHidden() ? "Hover left edge to peek workspaces (Alt+B · hold Alt)" : undefined}
-          onMouseEnter={openRailPeek}
-          onMouseLeave={() => {
-            if (!stripDragColId() && !vtabsDragRunId()) scheduleCloseRailPeek();
-          }}
-        >
-          <Show when={!railHidden()}>
-            <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-              {(ws, idx) => {
-                const isHome = () => isHomeWorkspace(ws());
-                const st = () => workspaceStatus(ws());
-                const isActive = () => activeWorkspace() === ws();
-                const count = () => columnsForWorkspace(ws()).length;
-                const hasUnread = () => wsUnreadCount(ws()) > 0;
-                return (
-                  <>
-                    <button
-                      type="button"
-                      data-rail-drop-ws={ws()}
-                      class={`ws-dot-btn ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${hasUnread() ? "has-unread" : ""} ${railDropWs() === ws() ? "drop-hover" : ""} st-${st()}`}
-                      title={isHome() ? `Home (${count()}) · Alt+0 · right-click for actions` : `/${ws()} (${count()}) · right-click for actions`}
-                      onClick={() => goToWorkspace(ws())}
-                      onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
-                    >
-                      <Show when={!isHome()} fallback={<span class="ws-home-glyph"><IconHome size={12} /></span>}>
-                        <span class="ws-dot-pill" />
-                      </Show>
-                    </button>
-                    <Show when={isHome() && idx() === 0}>
-                      <span class="ws-rail-sep" aria-hidden="true" />
-                    </Show>
-                  </>
-                );
-              }}
-            </For>
+        {/* Minimal floating corner trigger when Navigator is hidden (mouse & mobile access) */}
+        <Show when={!vtabsPinned() && !overviewMode() && !settledDrawerOpen() && !vtabsHoverPeek() && !altPeek() && !ctrlPeek()}>
+          <div class="nav-float-trigger">
             <button
               type="button"
-              class="ws-dot-add"
-              title="Open or create project workspace"
-              aria-label="Open or create project workspace"
-              onClick={(e) => {
-                e.stopPropagation();
-                openProjectCreator("open");
+              class="nav-float-btn"
+              title="Open Navigator (⌘B · hover left edge · hold Alt/Ctrl)"
+              aria-label="Open Navigator"
+              onClick={() => {
+                if (typeof window !== "undefined" && window.innerWidth < 768) {
+                  setSettledDrawerOpen(true);
+                } else {
+                  toggleVtabsPinned();
+                }
               }}
             >
-              +
+              <IconMenu size={13} />
+              <Show when={urgentAttentionCount() > 0}>
+                <span class="nav-float-badge">{urgentAttentionCount()}</span>
+              </Show>
             </button>
             <button
               type="button"
-              class="ws-dot-hide"
-              title="Hide workspace rail (Alt+B · hover left edge anytime to peek)"
-              aria-label="Hide workspace rail"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleRailHidden();
+              class="nav-float-btn"
+              title="Spatial Overview (Alt+O)"
+              aria-label="Open Spatial Overview"
+              onClick={() => {
+                setZenFocusMode(false);
+                setOverviewMode(true);
               }}
             >
-              ‹
-            </button>
-          </Show>
-
-          {/* Left Rail Quick-Peek: hover rail (or left edge when hidden) to see every row name + live status badges */}
-          <div class="ws-rail-peek" onMouseDown={(e) => e.stopPropagation()}>
-            <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-              {(ws, idx) => {
-                const isHome = () => isHomeWorkspace(ws());
-                const st = () => workspaceStatus(ws());
-                const isActive = () => activeWorkspace() === ws();
-                const count = () => columnsForWorkspace(ws()).length;
-                const runningCount = () =>
-                  isHome()
-                    ? globalStatusCounts().running
-                    : (wsStatusCounts().get(ws())?.running ?? 0);
-                const attnCount = () =>
-                  isHome()
-                    ? globalStatusCounts().approval
-                    : (wsStatusCounts().get(ws())?.attn ?? 0);
-                return (
-                  <>
-                    <button
-                      type="button"
-                      data-rail-drop-ws={ws()}
-                      class={`ws-peek-row ${isActive() ? "active" : ""} ${isHome() ? "is-home" : ""} ${railDropWs() === ws() ? "drop-hover" : ""}`}
-                      onClick={() => {
-                        setRailPeekOpen(false);
-                        setAltPeek(false);
-                        goToWorkspace(ws());
-                      }}
-                      onContextMenu={(e) => openWorkspaceContextMenu(e, ws())}
-                    >
-                      <Show when={isHome() || idx() <= 9}>
-                        <span class={`ws-peek-num ${altPeek() ? "lit" : ""}`}>
-                          {isHome() ? 0 : idx()}
-                        </span>
-                      </Show>
-                      <span
-                        class={`ws-peek-dot ${
-                          st() === "running"
-                            ? "running"
-                            : st() === "warn"
-                              ? "warn"
-                              : st() === "ok"
-                                ? "ok"
-                                : ""
-                        }`}
-                      />
-                      <span class="ws-peek-name">
-                        {isHome() ? "Home" : `/${ws()}`}
-                      </span>
-                      <span class="spacer" />
-                      <Show when={runningCount() > 0}>
-                        <span class="ws-peek-badge running">{runningCount()}●</span>
-                      </Show>
-                      <Show when={attnCount() > 0}>
-                        <span class="ws-peek-badge warn">{attnCount()}!</span>
-                      </Show>
-                      <Show when={wsUnreadCount(ws()) > 0}>
-                        <span class="ws-peek-badge unread">•{wsUnreadCount(ws())}</span>
-                      </Show>
-                      <Show when={count() > 0}>
-                        <span class="ws-peek-count">{count()}</span>
-                      </Show>
-                    </button>
-                    <Show when={isHome() && idx() === 0}>
-                      <div class="ws-peek-divider" />
-                    </Show>
-                  </>
-                );
-              }}
-            </For>
-            <div class="ws-peek-divider" />
-            <button
-              type="button"
-              class="ws-peek-row ws-peek-toggle"
-              onClick={() => toggleRailHidden()}
-            >
-              <span class="ws-peek-name">{railHidden() ? "⇥ Pin workspace rail" : "⇤ Hide rail"}</span>
-              <span class="spacer" />
-              <span class={`ws-peek-num ${altPeek() ? "lit" : ""}`}>
-                {altPeek() ? altHintLabel(keybinds().toggleRail) : formatChord(keybinds().toggleRail)}
-              </span>
+              <IconGrid size={13} />
             </button>
           </div>
-        </nav>
+        </Show>
 
-        {/* Left Multi-Project Mission Rail — lazy-loaded & mounted only when open or pinned */}
-        <Show when={settledDrawerOpen() || vtabsPinned()}>
-          <Loading fallback={null}>
-            <ThreadTabsSidebar
-          open={settledDrawerOpen()}
+        {/* Single Morphing Workspace Navigator: Hidden (Alt/Ctrl/Hover Peek) | Pinned Sidebar | Expanded Searchable Overview */}
+        <WorkspaceNavigator
           pinned={vtabsPinned()}
-          tab={settledTab()}
-          search={settledSearch()}
-          runs={runs()}
+          transientOpen={settledDrawerOpen() && !vtabsPinned()}
+          hoverPeek={vtabsHoverPeek() && !settledDrawerOpen() && !vtabsPinned()}
+          overview={overviewMode()}
+          altPeek={altPeek()}
+          ctrlPeek={ctrlPeek()}
+          connected={connected()}
           activeWorkspace={activeWorkspace()}
-          liveMode={isHomeWorkspace(activeWorkspace())}
-          liveActiveCount={liveActiveCount()}
-          runningCount={globalStatusCounts().running}
-          attentionCount={globalStatusCounts().approval}
-          openRunIds={activeWsOpenRunIds()}
-          allOpenRunIds={allOpenStripRunIds()}
-          parkedRunIds={parkedRunIdSet()}
-          unreadRunIds={unreadRunIdSet()}
+          workspaces={visibleWorkspaces()}
+          workspaceDirs={workspaceDirs()}
+          columnsByWs={columnsByWs()}
+          focusedColId={focusedColId()}
+          runs={runs()}
+          sideMeta={sideMeta()}
           liveStatusById={liveStatusById()}
           liveActivityById={liveActivityById()}
-          focusedRunId={focusedCol()?.runIds[focusedCol()?.activePane ?? 0]}
-          workingCount={globalStatusCounts().working}
-          parkedCount={minimizedThreads().length}
+          unreadRunIds={unreadRunIdSet()}
+          parkedRunIds={parkedRunIdSet()}
+          terminalsMap={terminalsMap()}
+          filesPanesMap={filesPanesMap()}
+          diffPanesMap={diffPanesMap()}
+          prPanesMap={prPanesMap()}
+          previewPanesMap={previewPanesMap()}
+          imagePanesMap={imagePanesMap()}
+          waitingCount={urgentAttentionCount()}
+          runningCount={globalStatusCounts().running}
           settledCount={globalStatusCounts().settled}
-          doneWorkingCount={globalStatusCounts().done}
-          onTabChange={(t) => setSettledTab(t)}
-          onSearchChange={(q) => setSettledSearch(q)}
-          onToggleLiveMode={() => toggleLiveHome()}
+          snoozedCount={snoozedCount()}
+          parkedCount={minimizedThreads().length}
+          machineLabel={
+            activeRemote()
+              ? activeRemote()!.name
+              : linkedRemotes().length > 0
+                ? "Local"
+                : undefined
+          }
+          onOpenMachineMenu={() => setConnectModalOpen(true)}
+          onHoverEnter={openVtabsHoverPeek}
+          onHoverLeave={scheduleCloseVtabsHoverPeek}
           onTogglePin={() => toggleVtabsPinned()}
-          onClose={() => {
-            if (vtabsPinned()) {
-              setVtabsPinned(false);
-              try {
-                localStorage.setItem("duet.ui.vtabsPinned", "0");
-              } catch {}
-            }
-            setSettledDrawerOpen(false);
+          onCloseTransient={() => dismissUnpinnedInbox(300)}
+          onToggleOverview={() => {
+            setZenFocusMode(false);
+            setOverviewMode((v) => !v);
           }}
-          onOpenRun={(r) => {
-            if (!vtabsPinned()) setSettledDrawerOpen(false);
-            if (r.thread_kind === "subagent") {
-              openSubagentRunFromSidebar(r);
-            } else {
-              jumpToRun(r);
-            }
+          onCloseOverview={() => setOverviewMode(false)}
+          onOpenPalette={() => {
+            setModalMode("palette");
+            setModalOpen(true);
           }}
-          sideMeta={sideMeta()}
+          onOpenSettings={() => {
+            if (!settingsOpen()) setSettingsTab("general");
+            setSettingsOpen((v) => !v);
+          }}
+          onJumpAttention={() => {
+            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            jumpToNextFlowThread();
+          }}
+          onSelectWorkspace={(ws) => {
+            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            setOverviewMode(false);
+            goToWorkspace(ws);
+          }}
+          onSelectItem={(item) => handleSelectNavItem(item)}
           onPrefetchRun={(rid) => {
             if (!detailsMap()[rid]) void ensureRunDetail(rid, false);
           }}
-          onOpenWorkspace={(ws) => {
-            if (!vtabsPinned()) setSettledDrawerOpen(false);
-            goToWorkspace(ws);
+          onNewChatInWorkspace={(ws) => {
+            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            setOverviewMode(false);
+            spawnDraftColumn("quick", ws);
           }}
-          onParkRun={(r) => {
-            minimizeThreadToDock(r.id, r.workspace || "main");
-          }}
-          onRestoreParkedRun={(id) => {
-            if (!vtabsPinned()) setSettledDrawerOpen(false);
-            restoreMinimizedThread(id);
-          }}
-          onStackRun={(r) => {
-            if (!vtabsPinned()) setSettledDrawerOpen(false);
-            openRunStackedBelow(r);
-          }}
-          onNewThread={() => {
-            setZenFocusMode(false);
-            spawnDraftColumn("quick");
-          }}
-          onNewWorktreeThread={() => {
-            setZenFocusMode(false);
-            spawnDraftColumn("quick", activeWorkspace(), "", undefined, undefined, true);
+          onNewWorkspace={() => {
+            setProjectCreatorTab("open");
+            setProjectCreatorOpen(true);
           }}
           onSettleRun={(id) => {
             const r = runsById().get(id);
@@ -12730,390 +12350,57 @@ function AppMain() {
               commitMessage: "",
             }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
           }}
-          onApproveRun={(id) => void approveRunGate(id, false)}
-          onSweepAll={() => void settleAllAction(activeWorkspace())}
-          onDeleteRun={(id) =>
-            void api.deleteRun(id).then(() => {
-              autoTiledRunIds.delete(id);
-              detailReqSeq.delete(id);
-              lastSseRunEventAt.delete(id);
-              detailAccessOrder.delete(id);
-              lastChunkEventIdByRun.delete(id);
-              setLiveActivityHints((prev) => {
-                if (!(id in prev)) return prev;
-                const next = { ...prev };
-                delete next[id];
-                return next;
-              });
-              return refreshRunsAndUsage();
-            })
-          }
-          onRefreshRuns={() => void refreshRunsAndUsage()}
-          onMarkUnread={(id) => markRunUnread(id)}
-          onNewThreadInWorkspace={(ws) => {
-            setZenFocusMode(false);
-            spawnDraftColumn("quick", ws);
-          }}
-          workspaceDirs={workspaceDirs()}
-          onToast={(msg) => showToast(msg)}
-          onReorderRunColumns={(dragRunId, targetRunId) => {
-            const ws = activeWorkspace();
-            setColumnsByWs((prev) => {
-              const list = [...(prev[ws] ?? [])];
-              const fromIdx = list.findIndex((c) => c.runIds.includes(dragRunId));
-              const toIdx = list.findIndex((c) => c.runIds.includes(targetRunId));
-              if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
-              const [moved] = list.splice(fromIdx, 1);
-              list.splice(toIdx, 0, moved);
-              return { ...prev, [ws]: list };
-            });
-          }}
-          workspaceOrder={workspaces()}
-          onReorderWorkspace={(srcWs, tgtWs, pos) => moveWorkspaceTo(srcWs, tgtWs, pos)}
-          onMoveRunToWorkspace={(runId, targetWs) => moveRunToWorkspaceAction(runId, "", "", targetWs)}
-          onMoveColumnToWorkspace={(colId, targetWs) =>
-            dropColumnInto(targetWs, undefined, { colId, fromWs: activeWorkspace() }, false)
-          }
-          pointerDragRunId={vtabsDragRunId()}
-          pointerDropWs={vtabsDropWs()}
-          pointerDropRunId={vtabsDropRunId()}
-          pointerDragWs={vtabsDragWs()}
-          pointerDropWsPos={vtabsDropWsPos()}
-          pointerDragActive={Boolean(pointerDrag())}
-          onPointerDragRun={(e, r, title) =>
-            startDesktopPointerDrag(e, {
-              kind: "vtab-run",
+          onSnoozeRun={(r) => {
+            const st = liveStatusById()[r.id] || r.status;
+            setQuickSnoozeTarget({
               runId: r.id,
-              fromWs: r.workspace || "main",
-              label: title,
-            })
-          }
-          onPointerDragWs={(e, wsName) => {
-            e.stopPropagation();
-            e.preventDefault();
-            startDesktopPointerDrag(e, {
-              kind: "vtabs-ws",
-              fromWs: wsName,
+              title: r.title || cleanPromptText(r.prompt || "", "Thread"),
+              isRateLimited: st === "rate_limited",
             });
           }}
-          ctrlPeek={ctrlPeek()}
-          altPeek={altPeek()}
+          onWakeSnoozedRun={(rid) => {
+            void api.wakeRun(rid).then(() => refreshRunsAndUsage());
+          }}
+          onReopenRun={(r) => {
+            void api.unarchiveRun(r.id).then(() => {
+              void refreshRunsAndUsage();
+              jumpToRun(r);
+            });
+          }}
+          onRestoreParkedRun={(id) => {
+            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            restoreMinimizedThread(id);
+          }}
+          onClosePane={(colId, paneId, ws) => closePane(colId, paneId, ws)}
+          onSweepWorkspace={(ws) => void settleAllAction(ws)}
+          onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
+          onStartOverviewDrag={(e, colId, fromWs, label) =>
+            startDesktopPointerDrag(e, { kind: "ov-col", colId, fromWs, label })
+          }
+          onOpenPrs={() => setPrInboxOpen(true)}
+          onOpenIssues={() => setIssuesOpen(true)}
+          onOpenUsage={() => setUsageDashOpen(true)}
+          onOpenDevices={() => setDeviceHubOpen(true)}
+          onOpenConnect={() => setConnectModalOpen(true)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+          onToggleLegacyTopbar={() => toggleTopbarHidden()}
+          legacyTopbarVisible={!topbarHidden()}
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
           }}
         />
-          </Loading>
-        </Show>
 
-        {/* View 1: Frameless Workspace Expanded-Out Overview (layered smoothly over kept-warm strip) */}
-        <Show when={overviewMounted()}>
-          <div
-            ref={(el) => (ovContainerRef = el)}
-            class={`strip-overview ${overviewClosing() ? "is-closing" : ""}`}
-            onMouseDown={(e) => {
-              if (e.target === e.currentTarget) setOverviewMode(false);
-            }}
-          >
-              <div
-                class="ov-workspaces"
-                style={ovExitOrigin() ? `transform-origin:${ovExitOrigin()};` : undefined}
-              >
-                <For each={visibleWorkspaces()} keyed={(ws) => ws}>
-                  {(ws, wsIdx) => {
-                    const isHome = () => isHomeWorkspace(ws());
-                    const cols = () => columnsForWorkspace(ws());
-                    const isActiveWs = () => activeWorkspace() === ws();
-                    const isEmpty = () => cols().length === 0;
-                    const isRegisteredWs = () => !isHome() && workspaces().includes(ws());
-                    const wsOrderIdx = () => workspaces().indexOf(ws());
-                    const minWsOrderIdx = () => (workspaces()[0] === HOME_WS ? 1 : 0);
-                    const isDraggingThisWs = () => draggingWs() === ws();
-                    const dropPos = () => {
-                      const t = dropWsTarget();
-                      return t && t.ws === ws() ? t.pos : null;
-                    };
-                    return (
-                      <section
-                        ref={(el) => registerElRef(ovRibbonRefs, ws(), el)}
-                        data-ov-drop-ws={ws()}
-                        class={`ov-ribbon ${isActiveWs() ? "active" : ""} ${isEmpty() ? "empty" : ""} ${dropTargetWs() === ws() ? "drop-hover" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropPos() === "before" ? "drop-ws-before" : ""} ${dropPos() === "after" ? "drop-ws-after" : ""}`}
-                      >
-                        <div class="ov-ribbon-meta">
-                          <Show when={isRegisteredWs()}>
-                            <span
-                              class="ov-ws-grip"
-                              title="Drag workspace row up or down to reorder"
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onPointerDown={(e) => {
-                                e.stopPropagation();
-                                e.preventDefault();
-                                startDesktopPointerDrag(e, { kind: "ov-ws", fromWs: ws() });
-                              }}
-                            >
-                              ⋮⋮
-                            </span>
-                          </Show>
-                          <span class={`ov-ws-label ${isActiveWs() ? "active" : ""}`}>
-                            {isHome() ? "home" : ws()}
-                          </span>
-                          <Show when={!isHome() && wsIdx() <= 9}>
-                            <span class="ov-ws-kbd" title={`Jump to /${ws()} with Alt+${wsIdx()}`}>
-                              Alt+{wsIdx()}
-                            </span>
-                          </Show>
-                          <Show when={isRegisteredWs() && workspaces().length > minWsOrderIdx() + 1}>
-                            <div class="ov-ws-reorder">
-                              <button
-                                type="button"
-                                class="ov-ws-ord-btn"
-                                disabled={wsOrderIdx() <= minWsOrderIdx()}
-                                title={`Move workspace up (${formatChord(keybinds().moveWsUp)})`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveWorkspaceOrder(ws(), -1);
-                                }}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                class="ov-ws-ord-btn"
-                                disabled={wsOrderIdx() >= workspaces().length - 1}
-                                title={`Move workspace down (${formatChord(keybinds().moveWsDown)})`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveWorkspaceOrder(ws(), 1);
-                                }}
-                              >
-                                ↓
-                              </button>
-                            </div>
-                          </Show>
-                          <Show
-                            when={
-                              isHome()
-                                ? (columnsByWs()[HOME_WS]?.length ?? 0) > 0
-                                : cols().length > 0
-                            }
-                          >
-                            <span class="ov-ws-count">
-                              {isHome() ? (columnsByWs()[HOME_WS]?.length ?? 0) : cols().length}
-                            </span>
-                          </Show>
-                          <Show when={isHome() && liveActiveCount() > 0}>
-                            <span class="ov-live-pill" title="Active, waiting-for-input, or unread threads across all projects">
-                              <span class="t-dot running" />
-                              <span>live</span>
-                              <strong>{liveActiveCount()}</strong>
-                            </span>
-                          </Show>
-                          <Show when={cols().length > 3}>
-                            <div class="ov-scroll-nav">
-                              <button
-                                type="button"
-                                class="ov-scroll-btn"
-                                title="Scroll row left (or Shift+Wheel / ←)"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  scrollOvStrip(ws(), -1);
-                                }}
-                              >
-                                ‹
-                              </button>
-                              <button
-                                type="button"
-                                class="ov-scroll-btn"
-                                title="Scroll row right (or Shift+Wheel / →)"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  scrollOvStrip(ws(), 1);
-                                }}
-                              >
-                                ›
-                              </button>
-                            </div>
-                          </Show>
-                          <Show when={cols().length > 0}>
-                            <button
-                              type="button"
-                              class="ov-sweep-btn"
-                              title={`Settle all finished unpinned threads in /${ws()}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void settleAllAction(ws());
-                              }}
-                            >
-                              Settle finished
-                            </button>
-                          </Show>
-                        </div>
-
-                        <div
-                          class="ov-strip"
-                          ref={(el) => registerElRef(ovStripRefs, ws(), el)}
-                          onWheel={(e) => {
-                            if (e.shiftKey && Math.abs(e.deltaY) > 0 && Math.abs(e.deltaX) < Math.abs(e.deltaY)) {
-                              e.preventDefault();
-                              e.currentTarget.scrollLeft += e.deltaY;
-                            }
-                          }}
-                        >
-                          <For
-                            each={cols()}
-                            keyed={(c) => c.id}
-                            fallback={
-                              <button
-                                type="button"
-                                class="ov-empty-frame"
-                                style={`width:${Math.round(580 * OVERVIEW_SCALE)}px; height:${Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE)}px;`}
-                                title={`Start a thread in ${ws()} or drop a column here`}
-                                onClick={() => spawnDraftColumn("quick", ws())}
-                              >
-                                +
-                              </button>
-                            }
-                          >
-                            {(col, i) => {
-                              const baseW = () => overviewBaseWidth(col().width);
-                              const scaledW = () => Math.round(baseW() * OVERVIEW_SCALE);
-                              const scaledH = Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE);
-                              const isFocused = () =>
-                                isActiveWs() && focusedColId() === col().id;
-                              const colSt = () => columnPrimaryStatus(col());
-                              const badge = () => statusMeta(colSt());
-                              const primaryRunId = () => {
-                                const cur = col().runIds[col().activePane] ?? col().runIds[0];
-                                return cur && !isVirtualPaneId(cur) ? cur : col().runIds.find((id) => !isVirtualPaneId(id)) ?? "";
-                              };
-                              return (
-                                <div
-                                  ref={(el) => registerElRef(ovSlotRefs, col().id, el)}
-                                  data-ov-drop-col={col().id}
-                                  data-ov-drop-col-ws={ws()}
-                                  class={`ov-window-slot ${isFocused() ? "focused" : ""} ${dropTargetCol() === col().id ? "drop-before" : ""} ${dragging()?.colId === col().id ? "is-drag-source" : ""}`}
-                                  style={`width:${scaledW()}px; height:${scaledH}px;`}
-                                  onPointerDown={(e) => {
-                                    const target = e.target as HTMLElement | null;
-                                    if (target?.closest("button, a, input, textarea, select")) return;
-                                    startDesktopPointerDrag(e, {
-                                      kind: "ov-col",
-                                      colId: col().id,
-                                      fromWs: ws(),
-                                    });
-                                  }}
-                                  onMouseEnter={() => {
-                                    const rid = primaryRunId();
-                                    if (rid && !detailsMap()[rid]) void ensureRunDetail(rid, false);
-                                  }}
-                                  onClick={() => {
-                                    selectOverviewColumn(ws(), col().id);
-                                  }}
-                                >
-                                  {renderOverviewCard(col, ws)}
-
-                                  {/* Ctrl+1..9 shortcut badge on active Overview row cards */}
-                                  <Show when={isActiveWs() && (i() < 8 || i() === cols().length - 1)}>
-                                    <span class="ctrl-idx-badge ov-idx-badge" aria-hidden="true">
-                                      {i() < 8 ? i() + 1 : 9}
-                                    </span>
-                                  </Show>
-
-                                  {/* Crisp status badge visible even zoomed out */}
-                                  <span class={`ov-status-badge status-pill st-${badge().cls}`}>
-                                    <Show when={colSt() === "running"}>
-                                      <span class="mini-spinner" />
-                                    </Show>
-                                    <Show when={colSt() === "waiting_approval" || colSt() === "waiting_input"}>
-                                      <span class="t-dot warn" />
-                                    </Show>
-                                    <Show when={badge().icon}>
-                                      <span>{badge().icon}</span>
-                                    </Show>
-                                    <span>
-                                      {col().id.startsWith("live-") && primaryRunId()
-                                        ? `/${runsById().get(primaryRunId())?.workspace || "main"} · ${badge().label}`
-                                        : badge().label}
-                                    </span>
-                                  </span>
-
-                                  <div class="ov-card-actions">
-                                    <Show when={col().id.startsWith("live-") && primaryRunId()}>
-                                      {(rid) => {
-                                        const targetRun = () => runsById().get(rid());
-                                        const targetWs = () => targetRun()?.workspace || "main";
-                                        return (
-                                          <button
-                                            type="button"
-                                            class="ov-settle-chip"
-                                            title={`Jump to this thread in /${targetWs()}`}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              const r = targetRun();
-                                              if (r) jumpToRun(r);
-                                            }}
-                                          >
-                                            ↗ /{targetWs()}
-                                          </button>
-                                        );
-                                      }}
-                                    </Show>
-                                    <Show when={primaryRunId()}>
-                                      {(rid) => (
-                                        <button
-                                          type="button"
-                                          class="ov-settle-chip"
-                                          title="Settle thread (moves to Settled · Undo available)"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void settleRunAction(rid(), col().id, ws(), {
-                                              note: "",
-                                              cleanupWorktree: false,
-                                              commitMessage: "",
-                                            }).catch((err) =>
-                                              showError(err instanceof Error ? err.message : "Failed settling thread"),
-                                            );
-                                          }}
-                                        >
-                                          Settle
-                                        </button>
-                                      )}
-                                    </Show>
-                                    <button
-                                      type="button"
-                                      class="ov-close-chip"
-                                      title="Close column"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const rid = col().runIds[0];
-                                        if (rid) closePane(col().id, rid, ws());
-                                      }}
-                                    >
-                                      ×
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            }}
-                          </For>
-
-                          <Show when={!isEmpty()}>
-                            <button
-                              type="button"
-                              class="ov-add-slot"
-                              style={`height:${Math.round(OVERVIEW_BASE_HEIGHT * OVERVIEW_SCALE)}px;`}
-                              title={`Open a new thread in ${ws()}`}
-                              onClick={() => spawnDraftColumn("quick", ws())}
-                            >
-                              +
-                            </button>
-                          </Show>
-                        </div>
-                      </section>
-                    );
-                  }}
-                </For>
-              </div>
-            </div>
+        {/* Right-edge touch pull-to-spawn HUD (mobile web / touchscreens) */}
+        <Show when={edgeSpawnOpen()}>
+          <div class="edge-spawn-hud" aria-live="polite">
+            <For each={EDGE_SPAWN_OPTIONS}>
+              {(opt, idx) => (
+                <div class={`edge-spawn-item ${edgeSpawnIdx() === idx() ? "active" : ""}`}>
+                  <span>{opt.label}</span>
+                </div>
+              )}
+            </For>
+          </div>
         </Show>
 
         <div
@@ -13132,6 +12419,10 @@ function AppMain() {
           <div
             class={`ws-strip-shell ${zenFocusMode() && focusedCol() ? "zen-behind" : ""}`}
             ref={(el) => (stripShellRef = el)}
+            onTouchStart={handleStripEdgeTouchStart}
+            onTouchMove={handleStripEdgeTouchMove}
+            onTouchEnd={handleStripEdgeTouchEnd}
+            onTouchCancel={handleStripEdgeTouchEnd}
           >
             <Show when={activeRaceGroup()}>
               {(race) => {
@@ -13628,7 +12919,7 @@ function AppMain() {
                       style={!isCollapsed() && customW() ? `width: ${customW()}px;` : undefined}
                       onMouseDown={() => focusColumn(col().id, stripWs(), false, false)}
                       onClick={(e) => {
-                        const target = e.target as HTMLElement | null;
+                        const target = e.target instanceof Element ? e.target : null;
                         if (target?.closest("button, a, input, textarea, select, summary, [contenteditable]")) {
                           return;
                         }
@@ -13648,7 +12939,7 @@ function AppMain() {
                           <div
                             class={`strip-spine st-${spineStatus()} ${hasUnread() ? "unread" : ""}`}
                             onPointerDown={(e) => {
-                              const target = e.target as HTMLElement | null;
+                              const target = e.target instanceof Element ? e.target : null;
                               if (target?.closest(".strip-spine-dock-btn")) return;
                               startDesktopPointerDrag(e, {
                                 kind: "strip-col",
@@ -13781,7 +13072,6 @@ function AppMain() {
                   class="mini-counter-pill"
                   title="Column position in this row (Ctrl+1..9 to jump · hold Ctrl to preview titles)"
                   onClick={() => {
-                    setSettledTab("working");
                     setSettledDrawerOpen((v) => !v);
                   }}
                 >
@@ -14228,12 +13518,9 @@ function AppMain() {
             }}
             onSettleAll={() => void settleAllAction(activeWorkspace())}
             onOpenSettledDrawer={() => {
-              setSettledTab("settled");
               setSettledDrawerOpen(true);
             }}
             onSnoozeFocused={() => snoozeFocusedThread()}
-            onToggleCalmMode={() => toggleCalmMode()}
-            calmMode={calmModeActive()}
           />
         </Loading>
       </Show>
@@ -14246,6 +13533,7 @@ function AppMain() {
               open={true}
               runIds={[target().runId]}
               runTitle={target().title}
+              isRateLimited={target().isRateLimited}
               onClose={() => setQuickSnoozeTarget(null)}
               onDone={(untilMs) => {
                 const rid = target().runId;
@@ -14257,10 +13545,8 @@ function AppMain() {
                   ),
                 );
                 void refreshRunsAndUsage();
-                if (calmModeActive() || zenFocusMode()) {
-                  if (!jumpToNextFlowThread(rid)) {
-                    setZenFocusMode(false);
-                  }
+                if (zenFocusMode()) {
+                  jumpToNextFlowThread(rid);
                 }
                 showToast(`Snoozed "${label}"`, {
                   undoLabel: "Wake",

@@ -1897,13 +1897,13 @@ export function subscribeTerminalStream(
       req.setRequestHeader("Last-Event-ID", String(cursor));
     }
 
-    // If SSE takes >1.4s to yield a ready frame (e.g. buffered HTTPS proxy / iOS HTTP/2),
-    // activate incremental JSON delta polling seamlessly on the same byte cursor.
+    // If SSE takes >350ms to yield a ready frame (e.g. buffered HTTPS proxy / iOS HTTP/2 / Relay),
+    // activate incremental JSON delta polling immediately on the same byte cursor so prompts never stall.
     sseWatchdog = setTimeout(() => {
       if (!closed && !exited && !sseLive) {
         schedulePoll(0);
       }
-    }, 1400);
+    }, 350);
 
     const flush = () => {
       const text = req.responseText || "";

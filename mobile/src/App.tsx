@@ -64,19 +64,57 @@ import {
   type SyncStatePayload,
   type ThreadGroupRecord,
   type WorkflowFileInfo,
+  type WorkspacePaneItem,
+  type WorkspacePaneKind,
 } from "./types";
 
 type ToolId = "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices";
 
 const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; title: string; short: string; sub: string; badge: string }> = [
-  { id: "files", title: "Files & Editor", short: "Files", sub: "Browse, grep, edit & inspect repo files", badge: "CODE" },
-  { id: "diff", title: "Git, jj & PRs", short: "Diff", sub: "Changes, Jujutsu, PR Review, Issues & Radar", badge: "GIT" },
-  { id: "terminal", title: "Live Shell", short: "Shell", sub: "Multi-PTY & SSH interactive terminal", badge: "PTY" },
-  { id: "preview", title: "Dev Preview", short: "Preview", sub: "Shared CDP browser, ports & console errors", badge: "WEB" },
-  { id: "lab", title: "Code Lab", short: "Lab", sub: "Run & check polyglot scratchpads on host", badge: "RUN" },
-  { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View, click, type & drive desktop windows", badge: "LIVE" },
-  { id: "devices", title: "Device Hub", short: "Devices", sub: "Android ADB & AVD control + Logcat", badge: "ADB" },
+  { id: "files", title: "Files", short: "Files", sub: "Browse, grep, edit & inspect repo files", badge: "files" },
+  { id: "diff", title: "Diff & PRs", short: "Diff", sub: "Changes, Jujutsu, PR Review & Issues", badge: "diff" },
+  { id: "terminal", title: "Terminal", short: "Term", sub: "Interactive workspace terminal & SSH", badge: "term" },
+  { id: "preview", title: "Dev Preview", short: "Preview", sub: "Shared CDP browser, ports & console errors", badge: "web" },
+  { id: "lab", title: "Code Lab", short: "Lab", sub: "Run & check polyglot scratchpads on host", badge: "lab" },
+  { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View, click, type & drive desktop windows", badge: "scr" },
+  { id: "devices", title: "Devices", short: "Devices", sub: "Android ADB & AVD control + Logcat", badge: "dev" },
 ];
+
+const MOBILE_EDGE_SPAWN = [
+  { id: "chat", label: "+ New Chat", badge: "chat" },
+  { id: "side", label: "✦ Side Chat", badge: "side" },
+  { id: "term", label: ">_ Terminal", badge: "term" },
+  { id: "files", label: "Files", badge: "files" },
+  { id: "diff", label: "Diff", badge: "diff" },
+] as const;
+
+function toolIdToPaneKind(tool: ToolId): WorkspacePaneKind {
+  return tool === "terminal" ? "term" : tool;
+}
+
+function paneKindToToolId(kind: WorkspacePaneKind): ToolId {
+  return kind === "term" ? "terminal" : kind;
+}
+
+function defaultPaneTitle(kind: WorkspacePaneKind, ws: string): string {
+  const label = ws === "home" ? "Home" : ws;
+  switch (kind) {
+    case "term":
+      return `shell · ${label}`;
+    case "files":
+      return `Files · ${label}`;
+    case "diff":
+      return `Diff · ${label}`;
+    case "preview":
+      return "Dev Preview";
+    case "lab":
+      return "Code Lab";
+    case "screen":
+      return "Desktop Screen";
+    case "devices":
+      return "Devices";
+  }
+}
 
 const DECK_ROW_H = 54;
 const DECK_ROW_GAP = 6;
@@ -157,10 +195,23 @@ function DuetMobileInner() {
     });
   }, []);
 
-  // Chat-first state: null openRunId = full-screen blank New Chat ready to type
+  // Unified Workspace Panes: terminals, files, diffs, previews live directly on each workspace's horizontal strip
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
   const activeToolRef = useRef<ToolId | null>(activeTool);
   activeToolRef.current = activeTool;
+  const [workspacePanesByWs, setWorkspacePanesByWs] = useState<Record<string, WorkspacePaneItem[]>>({});
+  const workspacePanesByWsRef = useRef(workspacePanesByWs);
+  workspacePanesByWsRef.current = workspacePanesByWs;
+  const [activePaneId, setActivePaneId] = useState<string | null>(null);
+  const activePaneIdRef = useRef<string | null>(activePaneId);
+  activePaneIdRef.current = activePaneId;
+
+  // Right-edge pull-to-spawn gesture state
+  const [edgeSpawnOpen, setEdgeSpawnOpen] = useState(false);
+  const [edgeSpawnIdx, setEdgeSpawnIdx] = useState(0);
+  const edgeSpawnOpenRef = useRef(false);
+  const edgeSpawnIdxRef = useRef(0);
+  const rightEdgeSpawnCallbackRef = useRef<(kind: (typeof MOBILE_EDGE_SPAWN)[number]["id"]) => void>(() => {});
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewMounted, setOverviewMounted] = useState(false);
   const [overviewPeeking, setOverviewPeeking] = useState(false);
@@ -672,7 +723,53 @@ function DuetMobileInner() {
     }),
   ).current;
 
-  // Swipe right from left edge inside a tool view to return straight to Chat
+  // Right-edge pull-to-spawn gesture: pull left past detent -> quick release = New Chat; slide up/down = Side Chat / Term / Files / Diff
+  const rightEdgeSpawnPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gs) =>
+        gs.dx < -14 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.1,
+      onPanResponderMove: (_evt, gs) => {
+        if (!edgeSpawnOpenRef.current) {
+          if (gs.dx < -34) {
+            edgeSpawnOpenRef.current = true;
+            edgeSpawnIdxRef.current = 0;
+            setEdgeSpawnOpen(true);
+            setEdgeSpawnIdx(0);
+            void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          }
+          return;
+        }
+        const nextIdx = Math.max(
+          0,
+          Math.min(MOBILE_EDGE_SPAWN.length - 1, Math.round(gs.dy / 42)),
+        );
+        if (nextIdx !== edgeSpawnIdxRef.current) {
+          edgeSpawnIdxRef.current = nextIdx;
+          setEdgeSpawnIdx(nextIdx);
+          void Haptics.selectionAsync();
+        }
+      },
+      onPanResponderRelease: () => {
+        const wasOpen = edgeSpawnOpenRef.current;
+        const chosen = MOBILE_EDGE_SPAWN[edgeSpawnIdxRef.current]?.id ?? "chat";
+        edgeSpawnOpenRef.current = false;
+        edgeSpawnIdxRef.current = 0;
+        setEdgeSpawnOpen(false);
+        setEdgeSpawnIdx(0);
+        if (wasOpen) {
+          rightEdgeSpawnCallbackRef.current(chosen);
+        }
+      },
+      onPanResponderTerminate: () => {
+        edgeSpawnOpenRef.current = false;
+        edgeSpawnIdxRef.current = 0;
+        setEdgeSpawnOpen(false);
+        setEdgeSpawnIdx(0);
+      },
+    }),
+  ).current;
+
+  // Swipe right from left edge inside a workspace pane to open Navigator drawer, or glide horizontally across strip
   const toolBackPan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (evt, gs) =>
@@ -681,6 +778,7 @@ function DuetMobileInner() {
         if (gs.dx > 48) {
           void Haptics.selectionAsync();
           setFileJump(null);
+          setActivePaneId(null);
           setActiveTool(null);
         }
       },
@@ -915,7 +1013,6 @@ function DuetMobileInner() {
 
   const handleStageTouchStart = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
     if (
-      activeToolRef.current !== null ||
       drawerOpenRef.current ||
       overviewOpenRef.current ||
       wsDeckPinnedRef.current ||
@@ -941,7 +1038,6 @@ function DuetMobileInner() {
     singleHoldTimerRef.current = setTimeout(() => {
       if (
         singleHoldStartRef.current &&
-        activeToolRef.current === null &&
         multiModeRef.current === "none" &&
         !drawerOpenRef.current &&
         !overviewOpenRef.current
@@ -2594,6 +2690,7 @@ function DuetMobileInner() {
     async (run: RunRecord) => {
       void Haptics.selectionAsync();
       closeDrawer();
+      setActivePaneId(null);
       setActiveTool(null);
       setOpenRunId(run.id);
       setUnreadRunIds((prev) => {
@@ -2892,10 +2989,93 @@ function DuetMobileInner() {
   );
   moveRunToWorkspaceRef.current = moveRunToWorkspace;
 
-  const setToolClearingJump = useCallback((tool: ToolId | null) => {
-    setFileJump(null);
-    setActiveTool(tool);
+  const openWorkspacePane = useCallback(
+    (
+      kind: WorkspacePaneKind,
+      opts?: {
+        ws?: string;
+        title?: string;
+        terminalId?: string;
+        fileJump?: { dir: string; path: string; line: number };
+        labInitial?: { lang: string; code: string };
+        forceNew?: boolean;
+      },
+    ) => {
+      const targetWs = opts?.ws || activeStripWsRef.current || draftWorkspace || "home";
+      setDraftWorkspace(targetWs);
+      const existing = workspacePanesByWsRef.current[targetWs] ?? [];
+      let chosen = !opts?.forceNew
+        ? existing.find((p) =>
+            opts?.terminalId ? p.terminalId === opts.terminalId : p.kind === kind,
+          )
+        : undefined;
+      if (!chosen) {
+        chosen = {
+          id: `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind,
+          workspace: targetWs,
+          title: opts?.title || defaultPaneTitle(kind, targetWs),
+          terminalId: opts?.terminalId,
+          fileJump: opts?.fileJump,
+          labInitial: opts?.labInitial,
+        };
+        setWorkspacePanesByWs((prev) => ({
+          ...prev,
+          [targetWs]: [...(prev[targetWs] ?? []), chosen!],
+        }));
+      } else if (opts?.fileJump || opts?.labInitial || opts?.title) {
+        const updated: WorkspacePaneItem = {
+          ...chosen,
+          title: opts.title || chosen.title,
+          fileJump: opts.fileJump ?? chosen.fileJump,
+          labInitial: opts.labInitial ?? chosen.labInitial,
+        };
+        chosen = updated;
+        setWorkspacePanesByWs((prev) => ({
+          ...prev,
+          [targetWs]: (prev[targetWs] ?? []).map((p) => (p.id === updated.id ? updated : p)),
+        }));
+      }
+      if (opts?.fileJump) setFileJump(opts.fileJump);
+      else if (kind !== "files") setFileJump(null);
+      if (opts?.labInitial) setLabInitial(opts.labInitial);
+      setActivePaneId(chosen.id);
+      setActiveTool(paneKindToToolId(kind));
+    },
+    [draftWorkspace],
+  );
+
+  const closeWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
+    setWorkspacePanesByWs((prev) => ({
+      ...prev,
+      [pane.workspace]: (prev[pane.workspace] ?? []).filter((p) => p.id !== pane.id),
+    }));
+    if (activePaneIdRef.current === pane.id) {
+      setActivePaneId(null);
+      setActiveTool(null);
+    }
   }, []);
+
+  const selectWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
+    setDraftWorkspace(pane.workspace);
+    setFileJump(pane.fileJump ?? null);
+    if (pane.labInitial) setLabInitial(pane.labInitial);
+    setActivePaneId(pane.id);
+    setActiveTool(paneKindToToolId(pane.kind));
+  }, []);
+
+  const setToolClearingJump = useCallback(
+    (tool: ToolId | null) => {
+      if (!tool) {
+        setFileJump(null);
+        setActivePaneId(null);
+        setActiveTool(null);
+        return;
+      }
+      openWorkspacePane(toolIdToPaneKind(tool));
+    },
+    [openWorkspacePane],
+  );
 
   const startBlankChat = useCallback(
     (ws?: string, parentRun: RunRecord | null = null) => {
@@ -2959,10 +3139,13 @@ function DuetMobileInner() {
         return;
       }
 
-      setFileJump({ dir: targetDir, path: relPath, line });
-      setActiveTool("files");
+      const jump = { dir: targetDir, path: relPath, line };
+      openWorkspacePane("files", {
+        title: relPath.split("/").pop() || "Files",
+        fileJump: jump,
+      });
     },
-    [showBriefHud],
+    [showBriefHud, openWorkspacePane],
   );
 
   const handleRefreshThread = useCallback(async () => {
@@ -3428,10 +3611,18 @@ function DuetMobileInner() {
   const handleOverviewOpenTool = useCallback(
     (ws: string, tool: "files" | "diff" | "terminal") => {
       setSelectedWsFilter(ws);
-      setToolClearingJump(tool);
+      openWorkspacePane(toolIdToPaneKind(tool), { ws });
       closeOverviewAnimated(0);
     },
-    [setToolClearingJump, closeOverviewAnimated],
+    [openWorkspacePane, closeOverviewAnimated],
+  );
+
+  const handleOverviewSelectPane = useCallback(
+    (pane: WorkspacePaneItem) => {
+      selectWorkspacePane(pane);
+      closeOverviewAnimated(0);
+    },
+    [selectWorkspacePane, closeOverviewAnimated],
   );
 
   const handleOverviewClose = useCallback(() => {
@@ -3474,10 +3665,9 @@ function DuetMobileInner() {
 
   const openCodeInLab = useCallback(
     (lang: string, code: string) => {
-      setLabInitial({ lang, code });
-      setToolClearingJump("lab");
+      openWorkspacePane("lab", { labInitial: { lang, code } });
     },
-    [setToolClearingJump],
+    [openWorkspacePane],
   );
 
   const paletteActions = useMemo<PaletteActionItem[]>(
@@ -3553,23 +3743,114 @@ function DuetMobileInner() {
     );
   }
 
+  // Auto-discover running host terminals into their matching workspace strip (desktop <-> mobile parity)
+  useEffect(() => {
+    if (!activeHost || !connected) return;
+    let cancelled = false;
+    void duetApi
+      .listTerminals(activeHost)
+      .then((list) => {
+        if (cancelled || !Array.isArray(list)) return;
+        const alive = list.filter((t) => !t.exited);
+        if (alive.length === 0) return;
+        setWorkspacePanesByWs((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const t of alive) {
+            const ws =
+              Object.entries(workspaceDirsRef.current).find(([, dir]) => dir === t.cwd)?.[0] ||
+              "home";
+            const cur = next[ws] ?? [];
+            if (cur.some((p) => p.terminalId === t.id)) continue;
+            const shell = (t.shell || "shell").split("/").pop() || "shell";
+            const folder = ws === "home" ? "Home" : ws;
+            next[ws] = [
+              ...cur,
+              {
+                id: `term-${t.id}`,
+                kind: "term",
+                workspace: ws,
+                title: `${shell} · ${folder}`,
+                terminalId: t.id,
+              },
+            ];
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeHost, connected]);
+
+  const activeWsPanes = useMemo(
+    () => workspacePanesByWs[activeStripWs] ?? [],
+    [workspacePanesByWs, activeStripWs],
+  );
+
+  const activePane = useMemo(() => {
+    if (!activePaneId) return null;
+    for (const list of Object.values(workspacePanesByWs)) {
+      const hit = list.find((p) => p.id === activePaneId);
+      if (hit) return hit;
+    }
+    return null;
+  }, [activePaneId, workspacePanesByWs]);
+
+  rightEdgeSpawnCallbackRef.current = (choice) => {
+    const ws = activeStripWsRef.current || draftWorkspace || "home";
+    if (choice === "chat") {
+      startBlankChat(ws);
+    } else if (choice === "side") {
+      const parent = openRunIdRef.current ? detailsMapRef.current[openRunIdRef.current]?.run ?? null : null;
+      startBlankChat(ws, parent);
+    } else if (choice === "term") {
+      openWorkspacePane("term", { ws, forceNew: false });
+    } else if (choice === "files") {
+      openWorkspacePane("files", { ws });
+    } else if (choice === "diff") {
+      openWorkspacePane("diff", { ws });
+    }
+  };
+
   const glideColumn = (delta: -1 | 1, interactive = false) => {
-    if (wsColumns.length < 2) {
+    const stripItems: Array<
+      { type: "run"; run: RunRecord } | { type: "pane"; pane: WorkspacePaneItem }
+    > = [
+      ...wsColumns.map((run) => ({ type: "run" as const, run })),
+      ...activeWsPanes.map((pane) => ({ type: "pane" as const, pane })),
+    ];
+    if (stripItems.length < 2) {
       snapStageBackX();
       return;
     }
-    const idx = openRunId ? wsColumns.findIndex((r) => r.id === openRunId) : -1;
+    const idx = activePane
+      ? stripItems.findIndex((it) => it.type === "pane" && it.pane.id === activePane.id)
+      : openRunId
+        ? stripItems.findIndex((it) => it.type === "run" && it.run.id === openRunId)
+        : -1;
     const nextIdx =
       idx < 0
         ? delta > 0
           ? 0
-          : wsColumns.length - 1
-        : (idx + delta + wsColumns.length) % wsColumns.length;
-    const target = wsColumns[nextIdx];
+          : stripItems.length - 1
+        : (idx + delta + stripItems.length) % stripItems.length;
+    const target = stripItems[nextIdx];
     if (!target) {
       snapStageBackX();
       return;
     }
+    const activateTarget = () => {
+      if (target.type === "run") {
+        setActivePaneId(null);
+        setActiveTool(null);
+        void openThread(target.run);
+      } else {
+        selectWorkspacePane(target.pane);
+      }
+    };
     const winW = winWidth;
     if (interactive) {
       Animated.timing(stageSlideX, {
@@ -3577,12 +3858,12 @@ function DuetMobileInner() {
         duration: 85,
         useNativeDriver: true,
       }).start(() => {
-        void openThread(target);
+        activateTarget();
         triggerStageSlide("x", delta > 0 ? Math.min(120, winW * 0.3) : -Math.min(120, winW * 0.3));
       });
     } else {
       triggerStageSlide("x", delta > 0 ? 48 : -48);
-      void openThread(target);
+      activateTarget();
     }
   };
 
@@ -3725,61 +4006,90 @@ function DuetMobileInner() {
               style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
               onPress={() => {
                 void Haptics.selectionAsync();
-                setToolClearingJump(null);
+                openDrawer();
               }}
             >
-              <Text style={[styles.backChatTxt, { color: theme.text }]}>‹ Chat</Text>
+              <Text style={[styles.backChatTxt, { color: theme.text }]}>☰</Text>
             </Pressable>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.toolSwitchRow}
+            <View style={styles.paneHeadTitleWrap}>
+              <Text style={[styles.paneHeadKind, { color: theme.accent, borderColor: theme.border }]}>
+                {activePane?.kind || (activeTool === "terminal" ? "term" : activeTool)}
+              </Text>
+              <Text style={[styles.paneHeadTitle, { color: theme.text }]} numberOfLines={1}>
+                {activePane?.title || defaultPaneTitle(toolIdToPaneKind(activeTool!), activeStripWs)}
+              </Text>
+            </View>
+            {wsColumns.length + activeWsPanes.length > 1 && (
+              <View style={styles.paneStepper}>
+                <Pressable
+                  hitSlop={6}
+                  style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    glideColumn(-1, false);
+                  }}
+                >
+                  <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>‹</Text>
+                </Pressable>
+                <Pressable
+                  hitSlop={6}
+                  style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    glideColumn(1, false);
+                  }}
+                >
+                  <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>›</Text>
+                </Pressable>
+              </View>
+            )}
+            <Pressable
+              hitSlop={6}
+              style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                handleOpenOverviewZero();
+              }}
             >
-              {toolItems.map((t) => {
-                const on = activeTool === t.id;
-                return (
-                  <Pressable
-                    key={t.id}
-                    style={[
-                      styles.toolSwitchPill,
-                      { borderColor: on ? theme.accent : theme.border },
-                      on && { backgroundColor: theme.accentBg },
-                    ]}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      setToolClearingJump(t.id);
-                    }}
-                  >
-                    <Text style={[styles.toolSwitchTxt, { color: on ? theme.accent : theme.textMuted }]}>
-                      {t.title}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+              <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>⊞</Text>
+            </Pressable>
+            <Pressable
+              hitSlop={6}
+              style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                if (activePane) closeWorkspacePane(activePane);
+                else setToolClearingJump(null);
+              }}
+            >
+              <Text style={[styles.paneMiniTxt, { color: theme.textMuted }]}>×</Text>
+            </Pressable>
           </View>
 
           <View style={{ flex: 1 }}>
             {activeTool === "files" && (
               <FilesScreen
-                key={activeHost.id}
+                key={`${activeHost.id}-${activePane?.id || "files"}`}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
-                initialDir={fileJump?.dir}
-                initialPath={fileJump?.path}
-                initialLine={fileJump?.line}
+                initialWorkspace={activePane?.workspace || activeWsForTools}
+                initialDir={activePane?.fileJump?.dir || fileJump?.dir}
+                initialPath={activePane?.fileJump?.path || fileJump?.path}
+                initialLine={activePane?.fileJump?.line || fileJump?.line}
+                embedded={true}
                 onQuoteToChat={sendToolSnippetToChat}
                 onRunInLab={openCodeInLab}
               />
             )}
             {activeTool === "diff" && (
               <DiffScreen
-                key={activeHost.id}
+                key={`${activeHost.id}-${activePane?.id || "diff"}`}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
-                initialWorkspace={activeWsForTools}
+                initialWorkspace={activePane?.workspace || activeWsForTools}
+                embedded={true}
                 onOpenRun={openRunById}
                 onFixInThread={(ws, prompt) => {
                   void startNewThread({
@@ -3800,7 +4110,7 @@ function DuetMobileInner() {
                 host={activeHost}
                 onDrivePrompt={(prompt) => {
                   void startNewThread({
-                    workspace: activeWsForTools || "home",
+                    workspace: activePane?.workspace || activeWsForTools || "home",
                     prompt,
                     provider: defaultProvider,
                     mode: "default",
@@ -3813,11 +4123,26 @@ function DuetMobileInner() {
             )}
             {activeTool === "terminal" && (
               <TerminalScreen
-                key={activeHost.id}
+                key={`${activeHost.id}-${activePane?.id || "term"}`}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
-                initialWorkspace={activeWsForTools || draftWorkspace || "home"}
+                initialWorkspace={activePane?.workspace || activeWsForTools || draftWorkspace || "home"}
+                initialTerminalId={activePane?.terminalId}
+                embedded={true}
+                onTerminalReady={(info) => {
+                  if (!activePane || activePane.terminalId === info.id) return;
+                  const shell = (info.shell || "shell").split("/").pop() || "shell";
+                  const ws = activePane.workspace;
+                  setWorkspacePanesByWs((prev) => ({
+                    ...prev,
+                    [ws]: (prev[ws] ?? []).map((p) =>
+                      p.id === activePane.id
+                        ? { ...p, terminalId: info.id, title: `${shell} · ${ws === "home" ? "Home" : ws}` }
+                        : p,
+                    ),
+                  }));
+                }}
                 onSendToChat={sendToolSnippetToChat}
               />
             )}
@@ -3938,6 +4263,36 @@ function DuetMobileInner() {
       </Animated.View>
       </View>
 
+      {/* Subtle Right-Edge Pull-to-Spawn Gesture Zone (pull left -> New Chat; slide up/down -> Side / Term / Files / Diff) */}
+      {!overviewOpen && !drawerOpen && !wsDeckOpen && (
+        <View
+          style={styles.rightEdgeZone}
+          {...rightEdgeSpawnPan.panHandlers}
+        />
+      )}
+
+      {/* Floating Magnetic Right-Edge Spawn HUD */}
+      {edgeSpawnOpen && (
+        <View pointerEvents="none" style={[styles.edgeSpawnHud, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
+          {MOBILE_EDGE_SPAWN.map((opt, idx) => {
+            const on = edgeSpawnIdx === idx;
+            return (
+              <View
+                key={opt.id}
+                style={[
+                  styles.edgeSpawnRow,
+                  on && { backgroundColor: theme.accent },
+                ]}
+              >
+                <Text style={[styles.edgeSpawnTxt, { color: on ? theme.accentText : theme.textMuted }]}>
+                  {opt.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      )}
+
       {/* Continuous Real-Time Cross-Zoom Workspace Overview Overlay (pre-warmed for zero mount hitch) */}
       {(overviewMounted || overviewOpen) && (
         <Animated.View
@@ -3959,9 +4314,13 @@ function DuetMobileInner() {
               workspaces={workspaces}
               runs={runs}
               activeRunId={openRunId}
+              workspacePanesByWs={workspacePanesByWs}
+              activePaneId={activePaneId}
               refreshing={refreshing}
               onRefresh={handleOverviewRefresh}
               onSelectRun={handleOverviewSelectRun}
+              onSelectPane={handleOverviewSelectPane}
+              onClosePane={closeWorkspacePane}
               onNewInWorkspace={handleOverviewNewInWorkspace}
               onOpenToolForWorkspace={handleOverviewOpenTool}
               onMoveRunToWorkspace={moveRunToWorkspace}
@@ -5916,4 +6275,74 @@ const styles = StyleSheet.create({
   childTitle: { flex: 1, fontSize: 12.5 },
   childMoreBtn: { paddingHorizontal: 8, paddingVertical: 4 },
   childMoreTxt: { fontSize: 11.5, fontWeight: "600" },
+  paneHeadTitleWrap: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+  },
+  paneHeadKind: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: "700",
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  paneHeadTitle: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  paneStepper: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  paneMiniBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 7,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  paneMiniTxt: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  rightEdgeZone: {
+    position: "absolute",
+    top: 96,
+    bottom: 96,
+    right: 0,
+    width: 22,
+    zIndex: 20,
+  },
+  edgeSpawnHud: {
+    position: "absolute",
+    right: 14,
+    top: "36%",
+    zIndex: 50,
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 6,
+    gap: 4,
+    shadowColor: "#000",
+    shadowOpacity: 0.34,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 12,
+  },
+  edgeSpawnRow: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 9,
+  },
+  edgeSpawnTxt: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
 });

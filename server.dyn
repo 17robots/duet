@@ -6013,6 +6013,9 @@ fn conn_worker_entry(slot: *ConnSlot) {
     slot.active = false
     sync.unlock(&app.conn_lock)
   }
+  // Disable Nagle's algorithm so keep-alive HTTP responses, terminal keystrokes, and SSE frames
+  // flush immediately instead of hitting Linux's 40ms delayed-ACK stall.
+  socket.no_delay(conn.descriptor, true) catch {}
   // Enforce per-socket read/write timeouts (15s initial header read, 30s send) to defend against Slowloris & stalled clients
   socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
   socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}

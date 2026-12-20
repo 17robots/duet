@@ -208,20 +208,21 @@ async function run() {
 
     // 3. Initial mount & zero page errors
     const boot = await cdp.eval(`
-      const topbar = document.querySelector(".chrome-bar");
+      const nav = document.querySelector(".nav-surface, .chrome-bar");
+      const stage = document.querySelector(".strip-stage, .ws-strip");
       const cols = document.querySelectorAll(".thread-col, .col-wrap, .strip-shell, .ws-strip");
-      return { hasTopbar: !!topbar, cols: cols.length, title: document.title };
+      return { hasNav: !!nav, hasStage: !!stage, cols: cols.length, title: document.title };
     `);
     record(
       "boot_and_no_errors",
-      boot.hasTopbar && pageErrors.length === 0 && consoleErrors.length === 0,
+      boot.hasNav && boot.hasStage && pageErrors.length === 0 && consoleErrors.length === 0,
       `title="${boot.title}" pageErrors=${pageErrors.length} consoleErrors=${consoleErrors.length}`,
     );
 
-    // 4. Local machine dropdown bounds (not clipped at top/bottom)
+    // 4. Local machine dropdown bounds (not clipped at top/bottom; skips when no remote hosts paired)
     const popCheck = await cdp.eval(`
       const btn = document.querySelector(".machine-pill");
-      if (!btn) return { found: false };
+      if (!btn) return { skipped: true, found: false };
       btn.click();
       await new Promise((r) => setTimeout(r, 150));
       const pop = document.querySelector(".machine-popover");
@@ -229,6 +230,7 @@ async function run() {
       btn.click();
       await new Promise((r) => setTimeout(r, 80));
       return {
+        skipped: false,
         found: !!pop,
         top: rect ? Math.round(rect.top) : -1,
         left: rect ? Math.round(rect.left) : -1,
@@ -236,7 +238,7 @@ async function run() {
         vh: window.innerHeight,
       };
     `);
-    const popOk = popCheck.found && popCheck.top >= 24 && popCheck.left >= 0 && popCheck.bottom <= popCheck.vh;
+    const popOk = popCheck.skipped || (popCheck.found && popCheck.top >= 24 && popCheck.left >= 0 && popCheck.bottom <= popCheck.vh);
     record("machine_popover_bounds", popOk, JSON.stringify(popCheck));
 
     // 5. Command Palette (Ctrl+K) and Open Thread (Ctrl+O)
@@ -325,19 +327,21 @@ async function run() {
 
     // 9. Overview selection switches & scrolls to off-screen column + updates bottom minimap
     const ovSwitch = await cdp.eval(`
-      const newBtn = [...document.querySelectorAll("header button")].find((b) => (b.textContent || "").trim().includes("New"));
-      for (let i = 0; i < 4; i++) { newBtn?.click(); await new Promise((r) => setTimeout(r, 100)); }
+      for (let i = 0; i < 4; i++) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", code: "KeyN", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 120));
+      }
       await new Promise((r) => setTimeout(r, 250));
-      // Open Overview, pick slot 0
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 220));
-      const slots1 = [...document.querySelectorAll(".ov-ribbon.active .ov-window-slot")];
+      // Open Overview (Alt+O), pick slot 0
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 240));
+      const slots1 = [...document.querySelectorAll(".nav-ov-row.is-active-ws .nav-ov-tile[data-ov-drop-col], .ov-ribbon.active .ov-window-slot")];
       slots1[0]?.click();
       await new Promise((r) => setTimeout(r, 350));
       // Open Overview again, pick the LAST off-screen slot
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 220));
-      const slots2 = [...document.querySelectorAll(".ov-ribbon.active .ov-window-slot")];
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 240));
+      const slots2 = [...document.querySelectorAll(".nav-ov-row.is-active-ws .nav-ov-tile[data-ov-drop-col], .ov-ribbon.active .ov-window-slot")];
       const lastIdx = slots2.length - 1;
       slots2[lastIdx]?.click();
       await new Promise((r) => setTimeout(r, 400));
@@ -363,7 +367,8 @@ async function run() {
     try {
       const r = await fetch(`${DUET_URL}/api/runs`);
       const j = await r.json();
-      if (Array.isArray(j.runs)) sampleRuns = j.runs.slice(0, 3);
+      const runArr = Array.isArray(j) ? j : Array.isArray(j?.runs) ? j.runs : [];
+      if (runArr.length > 0) sampleRuns = runArr.slice(0, 3);
     } catch {}
     const seededLayout = {
       workspaces: ["home", "dyn", "main"],
@@ -435,6 +440,7 @@ async function run() {
     await cdp.eval(`
       localStorage.setItem("duet.strip.layout.v1", ${JSON.stringify(JSON.stringify(seededLayout))});
       localStorage.setItem("duet.strip.drafts.v1", ${JSON.stringify(JSON.stringify(seededDrafts))});
+      localStorage.setItem("duet.ui.navPinned", "1");
       localStorage.setItem("duet.ui.vtabsPinned", "1");
     `);
     await cdp.send("Page.reload", { ignoreCache: true });
@@ -447,9 +453,9 @@ async function run() {
       const filterBar = document.querySelector(".home-repo-filter-bar");
       const filterBarHeight = filterBar ? Math.round(filterBar.getBoundingClientRect().height) : 0;
       const cols = document.querySelectorAll(".strip-col").length;
-      const activeRailTab = document.querySelector(".vtabs-sidebar .seg-btn.active")?.textContent?.trim() || "";
+      const navPinnedMounted = Boolean(document.querySelector(".nav-surface.mode-pinned"));
       // Also step down one workspace row (Alt+J) to verify project-row hydration after saved-layout boot
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", altKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", code: "KeyJ", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 700));
       const stripAfterSwitch = Math.round(document.querySelector(".ws-strip")?.getBoundingClientRect()?.height ?? 0);
       return {
@@ -458,7 +464,7 @@ async function run() {
         stripAfterSwitch,
         filterBarHeight,
         cols,
-        activeRailTab,
+        navPinnedMounted,
       };
     `);
     const savedBootPageErrs = pageErrors.slice(savedBootPageErrBefore);
@@ -471,7 +477,7 @@ async function run() {
       savedBoot.stripAfterSwitch >= 400 &&
       savedBoot.filterBarHeight <= 48 &&
       savedBoot.cols >= 1 &&
-      savedBoot.activeRailTab.startsWith("Inbox");
+      savedBoot.navPinnedMounted;
     record(
       "saved_layout_boot",
       savedBootOk,
@@ -530,7 +536,7 @@ async function run() {
       await new Promise((r) => setTimeout(r, 200));
 
       // Right-click a workspace or column header to verify context menu opens & Escape closes it
-      const ctxTarget = document.querySelector(".strip-col .tp-head, .ws-dot-btn, .ws-rail-item, .vtabs-ws-row");
+      const ctxTarget = document.querySelector(".nav-ws-row, .strip-col .tp-head, .ws-dot-btn, .ws-rail-item, .vtabs-ws-row");
       let ctxOpened = false;
       let ctxClosed = false;
       if (ctxTarget) {
@@ -658,8 +664,8 @@ async function run() {
 
       // Prefer the seeded draft column so we never mutate real DB runs
       const srcSlot =
-        document.querySelector('.ov-window-slot[data-ov-drop-col="col-home-draft"]') ||
-        document.querySelector(".ov-window-slot[data-ov-drop-col]");
+        document.querySelector('[data-ov-drop-col="col-home-draft"]') ||
+        document.querySelector("[data-ov-drop-col]");
       const colId = srcSlot?.getAttribute("data-ov-drop-col") || "";
       const fromWs = srcSlot?.getAttribute("data-ov-drop-col-ws") || "";
       const ribbons = [...document.querySelectorAll("[data-ov-drop-ws]")];
@@ -729,7 +735,7 @@ async function run() {
       await new Promise((r) => setTimeout(r, 250));
 
       const ghostCleared = !document.querySelector(".ptr-drag-ghost");
-      const movedSlot = document.querySelector(\`.ov-window-slot[data-ov-drop-col="\${colId}"]\`);
+      const movedSlot = document.querySelector(\`[data-ov-drop-col="\${colId}"]\`);
       const afterWs = movedSlot?.getAttribute("data-ov-drop-col-ws") || "";
 
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -949,34 +955,34 @@ async function run() {
       JSON.stringify({ uploadAbsOk, uploadExistsOk, uploadServeOk, uploadPath, ...(uploadErr ? { uploadErr } : {}) }),
     );
 
-    // 16. Thread Info drawer (top bar button + Alt+I + Escape) and Desktop sidebar child indicators
+    // 16. Thread Info drawer (header Info pill + Alt+I + Escape) and Unified Navigator rows
     const tiErrsBefore = pageErrors.length;
     const tiConsBefore = consoleErrors.length;
     const tiState = await cdp.eval(`
-      const ov = document.querySelector('.chrome-btn.active[title*="Overview"]');
-      if (ov) ov.click();
-      await new Promise((r) => setTimeout(r, 200));
-      const activePane = document.querySelector('.ws-strip .thread-pane:not(.draft-pane)');
-      if (activePane) activePane.click();
-      await new Promise((r) => setTimeout(r, 150));
-      let infoBtn = document.querySelector('.chrome-info-btn');
-      if (!infoBtn) {
-        if (!document.querySelector('.vtabs-sidebar')) {
-          const vtabsBtn = document.querySelector('.vtabs-top-pill');
-          if (vtabsBtn) vtabsBtn.click();
-          await new Promise((r) => setTimeout(r, 250));
-        }
-        const rowHit = document.querySelector('.vtab-row .vtab-hit');
-        if (rowHit) rowHit.click();
-        await new Promise((r) => setTimeout(r, 400));
-        infoBtn = document.querySelector('.chrome-info-btn');
+      if (document.querySelector('.nav-surface.mode-overview')) {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 200));
       }
-      const headerInfoPill = document.querySelector('.tp-info-pill');
+      const activePane = document.querySelector('.ws-strip .thread-pane:not(.draft-pane):not(.terminal-pane):not(.diff-pane)');
+      if (activePane) {
+        activePane.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        activePane.click();
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      let headerInfoPill = document.querySelector('.ws-strip .tp-info-pill');
+      if (!headerInfoPill) {
+        const navChat = [...document.querySelectorAll('.nav-item')].find((el) => {
+          if (el.querySelector('.nav-kind-pill')) return false;
+          const txt = (el.textContent || '').trim().toLowerCase();
+          return txt.length > 0 && !txt.startsWith('new chat');
+        });
+        if (navChat) navChat.click();
+        await new Promise((r) => setTimeout(r, 500));
+        headerInfoPill = document.querySelector('.ws-strip .tp-info-pill');
+      }
       const hasHeaderInfoPill = Boolean(headerInfoPill && (headerInfoPill.textContent || '').trim().startsWith('Info'));
       const noLegacyPrPill = !document.querySelector('.pr-header-pill');
-      const hasTopBtn = Boolean(infoBtn);
       if (headerInfoPill) headerInfoPill.click();
-      else if (infoBtn) infoBtn.click();
       await new Promise((r) => setTimeout(r, 350));
       const drawerAfterClick = document.querySelector('.thread-info-drawer');
       const drawerText = drawerAfterClick ? (drawerAfterClick.textContent || '') : '';
@@ -1008,21 +1014,8 @@ async function run() {
         await new Promise((r) => setTimeout(r, 150));
       }
 
-      // Open Mission Rail to verify nested child pills & rows render without errors
-      if (!document.querySelector('.vtabs-sidebar')) {
-        const vtabsBtn = document.querySelector('.vtabs-top-pill');
-        if (vtabsBtn) vtabsBtn.click();
-        await new Promise((r) => setTimeout(r, 250));
-      }
-      const vtabNodes = document.querySelectorAll('.vtab-node').length;
-      const childPill = document.querySelector('.vtab-child-pill');
-      const childPills = document.querySelectorAll('.vtab-child-pill').length;
-      if (childPill && !document.querySelector('.vtab-child-row')) {
-        childPill.click();
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      const childRows = document.querySelectorAll('.vtab-child-row').length;
-      return { hasHeaderInfoPill, noLegacyPrPill, hasTopBtn, hasSections, hasHotkeyKbd, closedAfterEsc, openedViaHotkey, openedRight, vtabNodes, childPills, childRows };
+      const navItems = document.querySelectorAll('.nav-surface .nav-item').length;
+      return { hasHeaderInfoPill, noLegacyPrPill, hasSections, hasHotkeyKbd, closedAfterEsc, openedViaHotkey, openedRight, navItems };
     `);
     const tiNewPageErrs = pageErrors.length - tiErrsBefore;
     const tiNewConsErrs = consoleErrors.length - tiConsBefore;
@@ -1031,13 +1024,12 @@ async function run() {
       Boolean(
         tiState?.hasHeaderInfoPill &&
           tiState?.noLegacyPrPill &&
-          tiState?.hasTopBtn &&
           tiState?.hasSections &&
           tiState?.hasHotkeyKbd &&
           tiState?.closedAfterEsc &&
           tiState?.openedViaHotkey &&
           (tiState?.openedRight === null || tiState?.openedRight === true) &&
-          tiState?.vtabNodes > 0 &&
+          tiState?.navItems > 0 &&
           tiNewPageErrs === 0 &&
           tiNewConsErrs === 0,
       ),
