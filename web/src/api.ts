@@ -1450,10 +1450,15 @@ export const api = {
     jsonFetch<TerminalTailResponse>(
       `/api/terminals/tail?id=${encodeURIComponent(opts?.id ?? "")}&dir=${encodeURIComponent(opts?.dir ?? "")}`,
     ),
-  desktopNotify: (title: string, body: string, urgency: "low" | "normal" | "critical" = "normal") =>
+  desktopNotify: (
+    title: string,
+    body: string,
+    urgency: "low" | "normal" | "critical" = "normal",
+    runId = "",
+  ) =>
     localJsonFetch<{ ok: boolean }>("/api/notify", {
       method: "POST",
-      body: JSON.stringify({ title, body, urgency }),
+      body: JSON.stringify({ title, body, urgency, run_id: runId }),
     }).catch(() => ({ ok: false })),
   runBoardList: (runId: string) =>
     jsonFetch<BoardNoteRecord[]>(`/api/runs/${encodeURIComponent(runId)}/board`),

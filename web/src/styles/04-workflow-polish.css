@@ -1293,6 +1293,17 @@
   animation: fadeSlideUp 100ms var(--ease-snap);
 }
 
+.toast.glass-toast.clickable {
+  cursor: pointer;
+  pointer-events: auto;
+  transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+
+.toast.glass-toast.clickable:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
 .toast-undo-btn {
   height: 22px;
   padding: 0 8px;

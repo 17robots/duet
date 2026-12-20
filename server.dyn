@@ -876,6 +876,176 @@ fn api_terminals_tail(response: *http.Response, request: *const http.Request, ap
   }
 }
 
+struct NiriWindowInfo {
+  id: u64,
+  app_id: str,
+}
+
+fn parse_niri_duet_window_id(raw_json: str) u64 in region {
+  trimmed := strings.trim(raw_json)
+  if trimmed.len == 0 { return 0 }
+  empty: []NiriWindowInfo
+  wins := json.unmarshal_bytes<[]NiriWindowInfo>(trimmed) catch empty
+  for w in wins {
+    if w.app_id == "duet" && w.id > 0 {
+      return w.id
+    }
+  }
+  return 0
+}
+
+fn raise_desktop_window() {
+  region {
+    // Signal duet-desktop's raise watcher (~/.local/share/duet/desktop.raise).
+    home := strings.trim(process.environment_or("HOME", ""))
+    if home.len > 0 {
+      dir := strings.format("{}/.local/share/duet", home)
+      _ = fs.make_directory_all(dir) catch {}
+      raise_path := strings.format("{}/desktop.raise", dir)
+      _ = fs.write_text(raise_path, "raise\n") catch {}
+    }
+    // On niri (Wayland), focus the duet window directly via IPC so it raises across apps/workspaces.
+    niri_sock := strings.trim(process.environment_or("NIRI_SOCKET", ""))
+    if niri_sock.len > 0 {
+      niri := process.find_executable("niri") catch ""
+      if niri.len > 0 {
+        list_argv: [4]str = [niri, "msg", "-j", "windows"]
+        res := run_lab_cmd_timeout(niri, list_argv[..], ".", 256 * KiB, 3) catch { break CmdCaptured{} }
+        win_id := parse_niri_duet_window_id(res.output)
+        if win_id > 0 {
+          id_str := strings.format("{}", win_id)
+          focus_argv: [6]str = [niri, "msg", "action", "focus-window", "--id", id_str]
+          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch { break CmdCaptured{} }
+        }
+      }
+    }
+  }
+}
+
+fn notify_worker_entry(slot: *NotifyWorkerSlot) {
+  eng := slot.eng
+  defer {
+    sync.lock(&eng.worker_lock)
+    slot.done = true
+    slot.active = false
+    sync.unlock(&eng.worker_lock)
+  }
+
+  region {
+    title := #clone(strings.from_bytes(slot.title[..slot.title_len]))
+    body := #clone(strings.from_bytes(slot.body[..slot.body_len]))
+    urg := #clone(strings.from_bytes(slot.urgency[..slot.urgency_len]))
+    run_id := #clone(strings.from_bytes(slot.run_id[..slot.run_id_len]))
+
+    ns := process.find_executable("notify-send") catch ""
+    if ns.len == 0 { return }
+
+    if run_id.len > 0 {
+      argv: [10]str = [
+        ns,
+        "--app-name=duet",
+        "--icon=duet",
+        "-u",
+        urg,
+        "-A",
+        "default=Open",
+        "--",
+        title,
+        body,
+      ]
+      res := run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 300) catch { break CmdCaptured{} }
+      if !res.timed_out && strings.trim(res.output) == "default" {
+        emit_event(eng, run_id, "", "focus_run", run_id)
+        raise_desktop_window()
+        return
+      }
+      // Fallback for older libnotify builds without -A/--action support.
+      if !res.timed_out &&
+        res.exit.code != 0 &&
+        (strings.contains(res.errors, "Unknown option") ||
+          strings.contains(res.errors, "unrecognized option") ||
+          strings.contains(res.errors, "-A"))
+      {
+        fallback_argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
+        _ = run_lab_cmd_timeout(ns, fallback_argv[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+      }
+      return
+    }
+
+    argv_plain: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
+    _ = run_lab_cmd_timeout(ns, argv_plain[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+  }
+}
+
+fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: str) {
+  region {
+    safe_title := truncate_utf8_bytes(title, 159)
+    safe_body := truncate_utf8_bytes(body, 319)
+    safe_run_id := truncate_utf8_bytes(run_id, 63)
+
+    sync.lock(&eng.worker_lock)
+    slot_idx: isize = -1
+    for *slot, i in eng.notify_workers[..] {
+      if !slot.active && !slot.starting {
+        if slot.needs_join && slot.tmem.thread != nil {
+          slot.starting = true
+          slot.needs_join = false
+          sync.unlock(&eng.worker_lock)
+          posix.join(slot.tmem.thread) catch {}
+          sync.lock(&eng.worker_lock)
+          slot.tmem.thread = nil
+          slot_idx = #cast(isize, i)
+          break
+        }
+        slot_idx = #cast(isize, i)
+        break
+      }
+    }
+    if slot_idx < 0 {
+      sync.unlock(&eng.worker_lock)
+      // All async click-wait slots busy; fire a non-blocking notification instead of dropping it.
+      ns := process.find_executable("notify-send") catch ""
+      if ns.len > 0 {
+        argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", safe_title, safe_body]
+        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+      }
+      return
+    }
+    slot := &eng.notify_workers[#cast(usize, slot_idx)]
+    slot.active = true
+    slot.starting = true
+    slot.done = false
+    slot.eng = eng
+    slot.title_len = copy_small(slot.title[..], safe_title)
+    slot.body_len = copy_small(slot.body[..], safe_body)
+    slot.urgency_len = copy_small(slot.urgency[..], urg)
+    slot.run_id_len = copy_small(slot.run_id[..], safe_run_id)
+    slot.tmem.thread = nil
+    sync.unlock(&eng.worker_lock)
+
+    #clear(&slot.tmem.mem)
+    spawn_ok := true
+    in slot.tmem.mem {
+      slot.tmem.thread = posix.spawn<NotifyWorkerSlot>(notify_worker_entry, slot, thread.SpawnOptions{}) catch {
+        spawn_ok = false
+        break nil
+      }
+    }
+    if !spawn_ok {
+      sync.lock(&eng.worker_lock)
+      slot.active = false
+      slot.starting = false
+      slot.needs_join = false
+      sync.unlock(&eng.worker_lock)
+      return
+    }
+    sync.lock(&eng.worker_lock)
+    slot.needs_join = true
+    slot.starting = false
+    sync.unlock(&eng.worker_lock)
+  }
+}
+
 fn api_desktop_notify(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<DesktopNotifyRequest>(request.body) catch {
@@ -889,20 +1059,8 @@ fn api_desktop_notify(response: *http.Response, request: *const http.Request, ap
     if urg != "low" && urg != "critical" {
       urg = "normal"
     }
-    ns := process.find_executable("notify-send") catch ""
-    if ns.len > 0 {
-      argv: [8]str = [
-        ns,
-        "--app-name=duet",
-        "--icon=duet",
-        "-u",
-        urg,
-        "--",
-        title,
-        body,
-      ]
-      _ = run_lab_cmd(ns, argv[..], ".") catch { break CmdCaptured{} }
-    }
+    run_id := strings.trim(req.run_id)
+    spawn_desktop_notify(app.eng, title, body, urg, run_id)
     try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
   }
 }

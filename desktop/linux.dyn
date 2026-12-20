@@ -1189,7 +1189,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
       _ = fs.remove(pid_path) catch {}
     }
   }
-  state.raise_timeout_id = timeout_add(500, #cast(rawptr, on_raise_poll), &state)
+  state.raise_timeout_id = timeout_add(150, #cast(rawptr, on_raise_poll), &state)
   defer {
     if state.raise_timeout_id != 0 {
       _ = source_remove(state.raise_timeout_id)
