@@ -1108,14 +1108,14 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     print_hook_decision(is_antigravity, "deny", "Invalid DUET_RUN_ID")
     return 0
   }
-  // Read full PreToolUse JSON payload from stdin using raw fd 0 read so blank lines never truncate JSON.
+  // Read full PreToolUse JSON payload from stdin using raw io.read so blank lines never truncate JSON.
   b := strings.make_builder(1024)
   in_buf: [4096]u8
   const MaxHookStdinBytes: usize = 2 * MiB
   for strings.len(&b) < MaxHookStdinBytes {
-    rn := posix_read_fd(0, &in_buf[0], in_buf.len)
-    if rn <= 0 { break }
-    take := #cast(usize, rn)
+    rn := io.read(console.stdin(), in_buf[..]) catch 0
+    if rn == 0 { break }
+    take := rn
     avail := MaxHookStdinBytes - strings.len(&b)
     if take > avail { take = avail }
     strings.push(&b, strings.from_bytes(in_buf[..take]))

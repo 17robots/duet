@@ -12,18 +12,10 @@ use "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
+use "std/net/socket"
 use "std/process"
 use "std/sync"
 use "std/time"
-
-struct PosixPollFd {
-  fd: i32,
-  events: i16,
-  revents: i16,
-}
-
-extern fn posix_poll "poll"(fds: *PosixPollFd, nfds: u64, timeout_ms: i32) i32
-extern fn posix_lseek "lseek"(fd: i32, offset: i64, whence: i32) i64
 
 struct ChatMessage {
   role: str,
@@ -396,12 +388,18 @@ fn sync_antigravity_live_thoughts(
       return
     }
     if file_size <= st.transcript_offset { return }
-    // Seek directly to st.transcript_offset so large transcripts never re-read from byte 0
-    // and never stop syncing past 16 MiB.
+    // Stream past st.transcript_offset using a fixed stack buffer so large transcripts never
+    // allocate the full file in memory and never stop syncing past 16 MiB.
     f := fs.open(tpath) catch { return }
     defer fs.close(&f)
-    seek_res := posix_lseek(#cast(i32, f.descriptor), #cast(i64, st.transcript_offset), 0)
-    if seek_res < 0 { return }
+    skip_rem := st.transcript_offset
+    skip_buf: [16384]u8
+    for skip_rem > 0 {
+      want := if skip_rem < skip_buf.len { skip_rem } else { skip_buf.len }
+      sn := fs.read(&f, skip_buf[..want]) catch { return }
+      if sn == 0 { return }
+      skip_rem -= sn
+    }
     delta_cap: usize = file_size - st.transcript_offset
     if delta_cap > 4 * MiB { delta_cap = 4 * MiB }
     raw_buf := #alloc([]u8, delta_cap)
@@ -1138,9 +1136,8 @@ fn run_streaming_process_with_perm(
   child_exit_cached := process.Exit{}
 
   for {
-    pfd := PosixPollFd{ fd: #cast(i32, pipe.input), events: 1, revents: 0 }
-    prc := posix_poll(&pfd, 1, 250)
-    if prc == 0 {
+    ready_ev := socket.wait(pipe.input, socket.PollReadable, 250 * time.Millisecond) catch socket.PollReadable
+    if ready_ev == 0 {
       if is_run_cancelled(eng, run_id) {
         process.terminate_tree(child) catch {}
         break

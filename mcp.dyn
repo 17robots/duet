@@ -15,8 +15,6 @@ use "std/net/http"
 use "std/process"
 use "std/time"
 
-extern fn posix_read_fd "read"(fd: i32, buf: *u8, count: usize) isize
-
 fn push_json_value(b: *strings.Builder, v: *const json.Value) in region {
   if v == nil || v.kind == .Missing || v.kind == .Null {
     strings.push(b, "null")
@@ -582,13 +580,13 @@ fn cmd_mcp_server() i32 in region {
         }
         break
       }
-      rn := posix_read_fd(0, &read_buf[0], read_buf.len)
-      if rn <= 0 {
+      rn := io.read(console.stdin(), read_buf[..]) catch 0
+      if rn == 0 {
         eof = true
       } else {
         // Guard against unbounded single-line memory exhaustion (8 MiB max JSON-RPC message)
         if strings.len(&pending) < 8 * MiB {
-          strings.push(&pending, strings.from_bytes(read_buf[..#cast(usize, rn)]))
+          strings.push(&pending, strings.from_bytes(read_buf[..rn]))
         }
       }
     }
