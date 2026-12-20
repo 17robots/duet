@@ -13,10 +13,12 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type {
   ComputerScreenshotResponse,
   ComputerStatusResponse,
@@ -30,6 +32,8 @@ interface ComputerUseScreenProps {
 
 export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProps) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const [status, setStatus] = useState<ComputerStatusResponse | null>(null);
   const [shot, setShot] = useState<ComputerScreenshotResponse | null>(null);
   const [shotFetchedAt, setShotFetchedAt] = useState(0);
@@ -37,6 +41,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const targetWinIdRef = useRef(0);
   targetWinIdRef.current = targetWinId;
   const captureInFlightRef = useRef(false);
+  const captureSeqRef = useRef(0);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -47,6 +52,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const [watching, setWatching] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
+  const [zoomScale, setZoomScale] = useState<1 | 2>(2);
   const [winPickerOpen, setWinPickerOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [errMsg, setErrMsg] = useState("");
@@ -55,23 +61,26 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     async (winId?: number, silent = false) => {
       const effectiveWinId = winId ?? targetWinIdRef.current;
       if (silent && captureInFlightRef.current) return;
+      const seq = ++captureSeqRef.current;
       captureInFlightRef.current = true;
       if (!silent) setCapturing(true);
       setErrMsg("");
       try {
         const res = await duetApi.computerScreenshot(host, effectiveWinId);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || captureSeqRef.current !== seq) return;
         if (!res.ok) setErrMsg(res.error || "Screenshot failed");
         else {
           setShot(res);
           setShotFetchedAt(res.ts || res.captured_at || Date.now());
         }
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || captureSeqRef.current !== seq) return;
         if (!silent) setErrMsg(err instanceof Error ? err.message : "Capture failed");
       } finally {
-        captureInFlightRef.current = false;
-        if (!silent && mountedRef.current) setCapturing(false);
+        if (captureSeqRef.current === seq) {
+          captureInFlightRef.current = false;
+          if (mountedRef.current) setCapturing(false);
+        }
       }
     },
     [host],
@@ -141,10 +150,19 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const previewSource = shotPath ? authImageSource(host, shotPath, 1024) : null;
   const fullSource = shotPath ? authImageSource(host, shotPath) : null;
 
+  const naturalW = status?.outputs?.[0]?.width || status?.screen_width || 1600;
+  const naturalH = status?.outputs?.[0]?.height || status?.screen_height || 900;
+  const aspect = naturalW > 0 && naturalH > 0 ? naturalW / naturalH : 16 / 9;
+  const baseZoomW = Math.max(winWidth, Math.min(naturalW, winWidth * zoomScale));
+  const baseZoomH = Math.round(baseZoomW / aspect);
+  const modalImgWidth = Math.max(winWidth, baseZoomW);
+  const modalImgHeight = Math.max(Math.min(winHeight * 0.7, baseZoomH), baseZoomH);
+
   return (
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 48 : 0}
     >
       {/* Slim Header Bar */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
@@ -291,16 +309,40 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
       {/* Fullscreen Zoom Modal */}
       <Modal visible={zoomOpen} transparent animationType="fade" onRequestClose={() => setZoomOpen(false)}>
         <View style={styles.modalBg}>
-          <Pressable style={styles.modalClose} onPress={() => setZoomOpen(false)}>
-            <Text style={styles.modalCloseTxt}>Done</Text>
-          </Pressable>
+          <View style={[styles.modalTopControls, { top: insets.top + 12 }]}>
+            <Pressable
+              hitSlop={8}
+              style={styles.modalBtn}
+              onPress={() => setZoomScale((s) => (s === 2 ? 1 : 2))}
+            >
+              <Text style={styles.modalCloseTxt}>{zoomScale === 2 ? "1× Fit" : "2× Zoom"}</Text>
+            </Pressable>
+            <Pressable hitSlop={8} style={styles.modalBtn} onPress={() => setZoomOpen(false)}>
+              <Text style={styles.modalCloseTxt}>Done</Text>
+            </Pressable>
+          </View>
           <ScrollView
-            horizontal
-            contentContainerStyle={{ alignItems: "center", justifyContent: "center" }}
+            style={{ flex: 1, width: "100%" }}
+            contentContainerStyle={styles.modalScrollContent}
+            maximumZoomScale={3}
+            minimumZoomScale={1}
+            bouncesZoom
+            showsVerticalScrollIndicator={false}
           >
-            {fullSource ? (
-              <Image source={fullSource} style={styles.modalImg} resizeMode="contain" />
-            ) : null}
+            <ScrollView
+              horizontal
+              nestedScrollEnabled
+              contentContainerStyle={styles.modalScrollContent}
+              showsHorizontalScrollIndicator={false}
+            >
+              {fullSource ? (
+                <Image
+                  source={fullSource}
+                  style={{ width: modalImgWidth, height: modalImgHeight }}
+                  resizeMode="contain"
+                />
+              ) : null}
+            </ScrollView>
           </ScrollView>
         </View>
       </Modal>
@@ -355,7 +397,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   winTitle: { fontSize: 13, fontWeight: "500", flex: 1 },
-  winSub: { fontSize: 11, fontFamily: "monospace" },
+  winSub: { fontSize: 11, fontFamily: MONO_FONT },
   stage: {
     flex: 1,
     padding: 14,
@@ -414,16 +456,23 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     alignItems: "center",
   },
-  modalClose: {
+  modalTopControls: {
     position: "absolute",
-    top: 48,
-    right: 18,
+    right: 16,
     zIndex: 10,
+    flexDirection: "row",
+    gap: 8,
+  },
+  modalBtn: {
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: 999,
-    backgroundColor: "rgba(255,255,255,0.14)",
+    backgroundColor: "rgba(255,255,255,0.16)",
+  },
+  modalScrollContent: {
+    flexGrow: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   modalCloseTxt: { color: "#ffffff", fontSize: 13, fontWeight: "600" },
-  modalImg: { width: 920, height: 520 },
 });

@@ -424,6 +424,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.defaultPrevented) return;
     if (effectiveStatus() !== "pending") return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     const typing = tag === "INPUT" || tag === "TEXTAREA";

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { attachModalFocusTrap } from "./modalFocus";
 import { IconLink, IconSearch } from "./icons";
 import { RichText } from "./markdown";
 import { openInExternalBrowser } from "./PrCard";
@@ -45,6 +46,7 @@ export function IssuesModal(props: IssuesModalProps) {
   const [newAssignee, setNewAssignee] = createSignal("");
 
   let searchRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let listSeq = 0;
   let detailSeq = 0;
 
@@ -242,7 +244,11 @@ export function IssuesModal(props: IssuesModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef, { initialFocus: () => searchRef });
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -314,9 +320,11 @@ export function IssuesModal(props: IssuesModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="ql-modal"
           style="width:min(1040px,95vw);height:min(84vh,780px);display:flex;flex-direction:column;overflow:hidden;"
           role="dialog"
+          aria-modal="true"
           aria-label="Issues Browser"
           onMouseDown={(e) => e.stopPropagation()}
         >

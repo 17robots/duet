@@ -1,4 +1,5 @@
-import { For, Show } from "solid-js";
+import { For, Show, createEffect } from "solid-js";
+import { attachModalFocusTrap } from "./modalFocus";
 import { IconBranch, ProviderIcon } from "./icons";
 import { type BuiltinSlashCommand, type ContextTag, MentionComposer } from "./MentionMenu";
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
@@ -56,6 +57,12 @@ export interface QuickLaunchModalProps {
 
 export function QuickLaunchModal(props: QuickLaunchModalProps) {
   const isHome = (ws: string) => ws === HOME_WS;
+  let dialogRef: HTMLDivElement | undefined;
+
+  createEffect(
+    () => true,
+    () => attachModalFocusTrap(dialogRef),
+  );
 
   return (
     <div
@@ -65,8 +72,10 @@ export function QuickLaunchModal(props: QuickLaunchModalProps) {
       }}
     >
       <div
+        ref={(el) => (dialogRef = el)}
         class="ql-modal"
         role="dialog"
+        aria-modal="true"
         aria-label="Quick Spin-Up Chat"
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {

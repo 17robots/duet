@@ -157,10 +157,16 @@ fn has_forbidden_duet_segment(canon: str) bool {
   }
   idx := strings.find(canon, "/.duet") catch { return true }
   rest := canon[idx..]
-  // Only allow isolated worktree subdirectories under `/.duet/worktrees/<id>(/...)`,
-  // and NEVER allow a nested `/.duet` segment inside a worktree.
+  // Only allow isolated worktree/JJ workspace subdirectories under `/.duet/worktrees/<id>(/...)`
+  // or `/.duet/workspaces/<id>(/...)`, and NEVER allow a nested `/.duet` segment inside them.
+  sub_off: usize = 0
   if strings.starts_with(rest, "/.duet/worktrees/") && rest.len > 17 {
-    after_wt := rest[17..]
+    sub_off = 17
+  } else if strings.starts_with(rest, "/.duet/workspaces/") && rest.len > 18 {
+    sub_off = 18
+  }
+  if sub_off > 0 {
+    after_wt := rest[sub_off..]
     if after_wt == ".duet" ||
       strings.starts_with(after_wt, ".duet/") ||
       strings.contains(after_wt, "/.duet/") ||
@@ -215,12 +221,19 @@ fn eq_ascii_ci(a: str, b: str) bool {
 }
 
 fn is_sensitive_rel_path(rel_path: str) bool {
-  // Block access to .duet/ (write-only secrets vault, DB, config), .git/ internals, and duet.dcf
+  // Block access to .duet/ (write-only secrets vault, DB, config), .git/.jj internals, duet.dcf, and .env* files
   start: usize = 0
   for i in 0..(rel_path.len + 1) {
     if i == rel_path.len || rel_path[i] == '/' || rel_path[i] == '\\' {
       seg := rel_path[start..i]
-      if eq_ascii_ci(seg, ".duet") || eq_ascii_ci(seg, ".git") || eq_ascii_ci(seg, "duet.dcf") {
+      if eq_ascii_ci(seg, ".duet") ||
+        eq_ascii_ci(seg, ".git") ||
+        eq_ascii_ci(seg, ".jj") ||
+        eq_ascii_ci(seg, "duet.dcf") ||
+        eq_ascii_ci(seg, ".duet.dcf") ||
+        eq_ascii_ci(seg, ".env") ||
+        (seg.len > 5 && eq_ascii_ci(seg[..5], ".env."))
+      {
         return true
       }
       start = i + 1
@@ -358,30 +371,30 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
       }
     }
   }
-  ws_list := list_workspace_summaries_db(eng)
-  for w in ws_list {
-    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, w.cwd) {
-      wc := canonical_path(w.cwd)
-      if wc.len > 0 && !is_forbidden_system_dir(wc) {
-        roots_tmp[rcnt] = wc
-        rcnt += 1
-      }
-    }
-  }
+  // Only trust explicitly registered workspace roots from sync_state.workspace_dirs_json
+  // (plus isolated worktrees/JJ workspaces nested directly under an already-registered root).
+  // Historical `runs.cwd` rows are NEVER promoted into the allowlist so unvalidated run fields
+  // cannot poison the workspace boundary.
   runs := list_runs(eng, 200)
   for r in runs {
-    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.worktree_path) {
+    if rcnt < MaxWorkspaceDirCacheRoots && r.worktree_path.len > 0 && push_unique_raw_path(raw_seen[..], &raw_cnt, r.worktree_path) {
       wc := canonical_path(r.worktree_path)
-      if wc.len > 0 && !is_forbidden_system_dir(wc) {
-        roots_tmp[rcnt] = wc
-        rcnt += 1
-      }
-    }
-    if rcnt < MaxWorkspaceDirCacheRoots && push_unique_raw_path(raw_seen[..], &raw_cnt, r.cwd) {
-      wc := canonical_path(r.cwd)
-      if wc.len > 0 && !is_forbidden_system_dir(wc) {
-        roots_tmp[rcnt] = wc
-        rcnt += 1
+      if wc.len > 0 && !is_forbidden_system_dir(wc) &&
+        (strings.contains(wc, "/.duet/worktrees/") || strings.contains(wc, "/.duet/workspaces/"))
+      {
+        wt_allowed := cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, wc)
+        if !wt_allowed {
+          for i in 0..rcnt {
+            if is_path_within_canonical(roots_tmp[i], wc) {
+              wt_allowed = true
+              break
+            }
+          }
+        }
+        if wt_allowed {
+          roots_tmp[rcnt] = wc
+          rcnt += 1
+        }
       }
     }
   }
@@ -536,7 +549,8 @@ fn write_project_file(
   if fs.is_symbolic_link(linfo) {
     return FileWriteResponse{ ok: false, path: rel_path, error: "Refusing to write through symbolic link" }
   }
-  fs.write_text(full, content) catch err {
+  tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
+  fs.write_atomic_text(full, tmp_full, content) catch err {
     return FileWriteResponse{
       ok: false,
       path: rel_path,
@@ -1381,7 +1395,7 @@ fn copy_worktree_env_files(repo_root: str, wt_path: str) {
       dst := strings.format("{}/{}", wt_path, name)
       if fs.exists(src) && !fs.exists(dst) {
         raw := read_text_capped(src, 512 * KiB) catch { continue }
-        fs.write_all(dst, raw) catch {}
+        _ = write_private_text(dst, raw)
       }
     }
   }
@@ -1621,14 +1635,64 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   }
 }
 
+fn is_allowed_upload_magic(name: str, data: []const u8) bool in region {
+  if data.len < 4 { return false }
+  low := strings.ascii_lower(name)
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if data.len >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+    data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A {
+    return true
+  }
+  // JPEG: FF D8 FF
+  if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF { return true }
+  // GIF: GIF87a / GIF89a
+  if data.len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' &&
+    (data[4] == '7' || data[4] == '9') && data[5] == 'a' {
+    return true
+  }
+  // WebP / WAV: RIFF....WEBP or RIFF....WAVE
+  if data.len >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+    ((data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') ||
+     (data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E')) {
+    return true
+  }
+  // BMP: BM
+  if data[0] == 'B' && data[1] == 'M' { return true }
+  // ICO: 00 00 01 00
+  if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && data[3] == 0x00 { return true }
+  // ISO BMFF (AVIF / HEIC / MP4 / M4A): ....ftyp
+  if data.len >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p' { return true }
+  // WebM / Matroska: 1A 45 DF A3
+  if data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 { return true }
+  // Ogg: OggS
+  if data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S' { return true }
+  // MP3 (ID3 or MPEG frame sync)
+  if (data[0] == 'I' && data[1] == 'D' && data[2] == '3') || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0) { return true }
+  // PDF: %PDF-
+  if data.len >= 5 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' && data[4] == '-' { return true }
+  // Plain text / JSON / Markdown / CSV / HTML uploads (only if non-image extension)
+  if strings.ends_with(low, ".txt") || strings.ends_with(low, ".md") || strings.ends_with(low, ".json") ||
+    strings.ends_with(low, ".csv") || strings.ends_with(low, ".html") || strings.ends_with(low, ".htm") ||
+    strings.ends_with(low, ".log") {
+    return true
+  }
+  return false
+}
+
 fn save_uploaded_image(name: str, data_b64: str) UploadResponse!io.IoErr in region {
-  fs.make_directory_all(".duet/uploads") catch {}
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    _ = fs.make_directory_all(".duet") catch {}
+  }
+  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch {
+    _ = fs.make_directory_all(".duet/uploads") catch {}
+  }
   safe := sanitize_upload_name(name)
   fname := strings.format("{}-{}", unix_ms(), safe)
   rel_path := strings.format(".duet/uploads/{}", fname)
   decoded := decode_base64(data_b64)
   if decoded.len == 0 { fail .InvalidInput }
-  try fs.write_all(rel_path, decoded)
+  if !is_allowed_upload_magic(safe, decoded) { fail .InvalidInput }
+  if !write_private_bytes(rel_path, decoded) { fail .PermissionDenied }
   abs_path := rel_path
   cwd := cu_resolve_abs_cwd()
   if cwd.len > 0 && strings.starts_with(cwd, "/") {
@@ -3248,9 +3312,25 @@ fn apply_worktree_to_base(
   st_cap := run_lab_cmd(git, st_argv[..], wt) catch { break CmdCaptured{} }
   if strings.trim(st_cap.output).len > 0 {
     add_argv: [3]str = [git, "add", "-A"]
-    _ = run_lab_cmd(git, add_argv[..], wt) catch { break CmdCaptured{} }
+    add_cap := run_lab_cmd(git, add_argv[..], wt) catch err {
+      return WorktreeMergeResult{ ok: false, error: strings.format("git add -A failed in worktree: {}", err) }
+    }
+    if add_cap.exit.code != 0 {
+      err_txt := strings.trim(add_cap.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(add_cap.output) }
+      if err_txt.len == 0 { err_txt = "git add -A failed in worktree" }
+      return WorktreeMergeResult{ ok: false, error: err_txt }
+    }
     cm_argv: [4]str = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
-    _ = run_lab_cmd(git, cm_argv[..], wt) catch { break CmdCaptured{} }
+    cm_cap := run_lab_cmd(git, cm_argv[..], wt) catch err {
+      return WorktreeMergeResult{ ok: false, error: strings.format("git commit failed in worktree: {}", err) }
+    }
+    if cm_cap.exit.code != 0 {
+      err_txt := strings.trim(cm_cap.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(cm_cap.output) }
+      if err_txt.len == 0 { err_txt = "git commit failed in worktree (check git user.name/email or pre-commit hooks)" }
+      return WorktreeMergeResult{ ok: false, error: err_txt }
+    }
   }
 
   // Resolve branch or commit SHA from worktree HEAD
@@ -3383,6 +3463,7 @@ fn save_knowledge_doc(raw_dir: str, rel_path: str, content: str) bool in region 
   if !is_path_within(cwd, full) { return false }
   linfo := fs.link_metadata(full) catch fs.Metadata{}
   if fs.is_symbolic_link(linfo) { return false }
-  fs.write_text(full, content) catch { return false }
+  tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
+  fs.write_atomic_text(full, tmp_full, content) catch { return false }
   return true
 }

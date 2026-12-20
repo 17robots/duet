@@ -20,6 +20,8 @@ struct TerminalSlot {
   starting: bool,
   closing: bool,
   exited: bool,
+  exited_at: i64,
+  reaped: bool,
   needs_join: bool,
   in_use: i32,
   exit_code: u32,
@@ -170,6 +172,8 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     if slot_fin.active && !slot_fin.closing && slot_fin.has_term && slot_fin.term.process == wait_term.process {
       slot_fin.closing = true
       slot_fin.exited = true
+      slot_fin.exited_at = unix_ms()
+      slot_fin.reaped = exit.finished
       slot_fin.exit_code = exit.code
       for slot_fin.in_use > 0 {
         _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
@@ -289,6 +293,17 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
     fail .PermissionDenied
   }
   sync.lock(&eng.term_lock)
+  // Auto-reclaim exited terminal slots older than 60s (so abandoned exited shells never exhaust MaxTerminals).
+  now_term := unix_ms()
+  for *slot in eng.terminals[..] {
+    if slot.active && slot.exited && !slot.starting && !slot.closing && !slot.has_term && slot.in_use == 0 &&
+      slot.exited_at > 0 && now_term - slot.exited_at > 60_000
+    {
+      empty_r: []u8
+      slot.ring = empty_r
+      slot.active = false
+    }
+  }
   slot_idx: isize = -1
   for *slot, i in eng.terminals[..] {
     if !slot.active && !slot.starting && !slot.closing {
@@ -306,6 +321,34 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       break
     }
   }
+  // If all slots are active, evict the oldest already-exited slot immediately.
+  if slot_idx < 0 {
+    oldest_exited: isize = -1
+    oldest_ts: i64 = now_term + 1
+    for *slot, i in eng.terminals[..] {
+      if slot.active && slot.exited && !slot.starting && !slot.closing && !slot.has_term && slot.in_use == 0 {
+        if slot.exited_at < oldest_ts {
+          oldest_ts = slot.exited_at
+          oldest_exited = #cast(isize, i)
+        }
+      }
+    }
+    if oldest_exited >= 0 {
+      ev_slot := &eng.terminals[#cast(usize, oldest_exited)]
+      empty_ev: []u8
+      ev_slot.ring = empty_ev
+      ev_slot.active = false
+      if ev_slot.needs_join && ev_slot.thread != nil {
+        ev_slot.starting = true
+        ev_slot.needs_join = false
+        sync.unlock(&eng.term_lock)
+        posix.join(ev_slot.thread) catch {}
+        sync.lock(&eng.term_lock)
+        ev_slot.thread = nil
+      }
+      slot_idx = oldest_exited
+    }
+  }
   if slot_idx < 0 {
     sync.unlock(&eng.term_lock)
     fail .Capacity
@@ -318,6 +361,9 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   eng.terminals[idx].active = true
   eng.terminals[idx].starting = true
   eng.terminals[idx].closing = false
+  eng.terminals[idx].exited = false
+  eng.terminals[idx].exited_at = 0
+  eng.terminals[idx].reaped = false
   eng.terminals[idx].in_use = 0
   eng.terminals[idx].has_term = false
   eng.terminals[idx].id_len = 0
@@ -656,7 +702,8 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
   // Mark closing while keeping active=true so no concurrent spawn can reuse this slot until in_use drains.
   slot.closing = true
   slot.exited = true
-  has_term := slot.has_term
+  if slot.exited_at == 0 { slot.exited_at = unix_ms() }
+  has_term := slot.has_term && !slot.reaped
   term := slot.term
   sync.condition_broadcast(&eng.term_cond)
   if has_term {
@@ -670,6 +717,7 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
   }
   has_term = slot.has_term
   term = slot.term
+  if slot.reaped { term.running = false }
   slot.has_term = false
   slot.term = pty.Terminal{}
   empty_ring: []u8
@@ -683,6 +731,38 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
     pty.close(&term)
   }
   return true
+}
+
+fn shutdown_all_terminals(eng: *Engine) {
+  for i in 0..MaxTerminals {
+    region scratch {
+      tid_buf: [32]u8
+      tid_len: usize = 0
+      sync.lock(&eng.term_lock)
+      slot := &eng.terminals[i]
+      if slot.active && slot.id_len > 0 {
+        tid_len = slot.id_len
+        if tid_len > tid_buf.len { tid_len = tid_buf.len }
+        for k in 0..tid_len { tid_buf[k] = slot.id_buf[k] }
+      }
+      sync.unlock(&eng.term_lock)
+      if tid_len > 0 {
+        _ = close_terminal_session(eng, strings.from_bytes(tid_buf[..tid_len]))
+      }
+    }
+    sync.lock(&eng.term_lock)
+    slot := &eng.terminals[i]
+    if slot.needs_join && slot.thread != nil {
+      slot.starting = true
+      slot.needs_join = false
+      sync.unlock(&eng.term_lock)
+      posix.join(slot.thread) catch {}
+      sync.lock(&eng.term_lock)
+      slot.thread = nil
+      slot.starting = false
+    }
+    sync.unlock(&eng.term_lock)
+  }
 }
 
 fn strip_ansi_bytes(raw: str) str in region {

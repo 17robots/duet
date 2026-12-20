@@ -21,7 +21,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeDuetStream } from "./api";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
@@ -40,7 +40,7 @@ import { notifyLocalEvent, registerPushForHost } from "./notifications";
 import { OverviewScreen } from "./OverviewScreen";
 import { clearPrInspectCache } from "./prUtils";
 import { TerminalScreen } from "./TerminalScreen";
-import { ThemeProvider, useTheme } from "./theme";
+import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
 import { pressStyle, PulseDot, SheetModal } from "./ui";
 import {
@@ -107,6 +107,9 @@ function cleanSnippet(raw: string): string {
 
 function DuetMobileInner() {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
+  const insetsRef = useRef(insets);
+  insetsRef.current = insets;
   const { width: winWidth, height: winHeight } = useWindowDimensions();
   const drawerWidth = Math.min(320, Math.round(winWidth * 0.84));
   const drawerWidthRef = useRef(drawerWidth);
@@ -140,6 +143,8 @@ function DuetMobileInner() {
 
   // Chat-first state: null openRunId = full-screen blank New Chat ready to type
   const [activeTool, setActiveTool] = useState<ToolId | null>(null);
+  const activeToolRef = useRef<ToolId | null>(activeTool);
+  activeToolRef.current = activeTool;
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewMounted, setOverviewMounted] = useState(false);
   const [overviewPeeking, setOverviewPeeking] = useState(false);
@@ -875,7 +880,13 @@ function DuetMobileInner() {
   };
 
   const handleStageTouchStart = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
-    if (drawerOpenRef.current || overviewOpenRef.current || wsDeckPinnedRef.current || keyboardOpenRef.current) {
+    if (
+      activeToolRef.current !== null ||
+      drawerOpenRef.current ||
+      overviewOpenRef.current ||
+      wsDeckPinnedRef.current ||
+      keyboardOpenRef.current
+    ) {
       return;
     }
     const touches = evt.nativeEvent.touches;
@@ -886,17 +897,24 @@ function DuetMobileInner() {
     if (workspacesRef.current.length < 2 || multiModeRef.current !== "none") return;
     const t = touches[0];
     const winH = winHeightRef.current;
-    // Keep top header buttons and bottom composer/input area free for normal controls & cursor dragging
-    if (t.pageY < 58 || t.pageY > winH - 116) return;
+    const topSafeLimit = insetsRef.current.top + 56;
+    // Keep Dynamic Island / top header buttons and bottom composer/input area free
+    if (t.pageY < topSafeLimit || t.pageY > winH - 116) return;
     clearSingleHoldTimer();
     singlePanCapturedRef.current = false;
     singleHoldStartRef.current = { x: t.pageX, y: t.pageY };
     const anchorY = t.pageY;
     singleHoldTimerRef.current = setTimeout(() => {
-      if (singleHoldStartRef.current && multiModeRef.current === "none" && !drawerOpenRef.current && !overviewOpenRef.current) {
+      if (
+        singleHoldStartRef.current &&
+        activeToolRef.current === null &&
+        multiModeRef.current === "none" &&
+        !drawerOpenRef.current &&
+        !overviewOpenRef.current
+      ) {
         enterWsScrub(anchorY, true);
       }
-    }, 270);
+    }, 550);
   };
 
   const handleStageTouchMove = (evt: { nativeEvent: { touches: ReadonlyArray<{ pageX: number; pageY: number }> } }) => {
@@ -1146,7 +1164,14 @@ function DuetMobileInner() {
   const syncGenRef = useRef(0);
   const issuesGenRef = useRef(0);
   const syncInFlightRef = useRef(false);
-  const syncPendingOptsRef = useRef<{ full: boolean; force: boolean; openRun: boolean } | null>(null);
+  const inFlightHostKeyRef = useRef("");
+  const consecutivePollFailuresRef = useRef(0);
+  const syncPendingOptsRef = useRef<{
+    host: PairedHost;
+    full: boolean;
+    force: boolean;
+    openRun: boolean;
+  } | null>(null);
   const syncPendingWaitersRef = useRef<Array<() => void>>([]);
   const coalescedSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appStateRef = useRef<string>(AppState.currentState || "active");
@@ -1304,7 +1329,16 @@ function DuetMobileInner() {
           next[idx] = d.run;
           return next;
         });
-      } catch {}
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        if (
+          /\b404\b|not found/i.test(msg) &&
+          hostKeyOf(activeHostRef.current) === reqHostKey &&
+          openRunIdRef.current === runId
+        ) {
+          setOpenRunId(null);
+        }
+      }
     },
     [],
   );
@@ -1497,17 +1531,28 @@ function DuetMobileInner() {
 
       if (syncInFlightRef.current) {
         const cur = syncPendingOptsRef.current;
-        syncPendingOptsRef.current = {
-          full: Boolean(cur?.full || full),
-          force: Boolean(cur?.force || force),
-          openRun: Boolean(cur?.openRun || openRun),
-        };
+        if (cur && hostKeyOf(cur.host) === reqHostKey) {
+          syncPendingOptsRef.current = {
+            host,
+            full: Boolean(cur.full || full),
+            force: Boolean(cur.force || force),
+            openRun: Boolean(cur.openRun || openRun),
+          };
+        } else {
+          syncPendingOptsRef.current = {
+            host,
+            full,
+            force,
+            openRun,
+          };
+        }
         return new Promise<void>((resolve) => {
           syncPendingWaitersRef.current.push(resolve);
         });
       }
 
       syncInFlightRef.current = true;
+      inFlightHostKeyRef.current = reqHostKey;
       const gen = ++syncGenRef.current;
       const reqStartedAt = Date.now();
 
@@ -1517,6 +1562,7 @@ function DuetMobileInner() {
           const boot = await duetApi.bootstrap(host);
           if (gen !== syncGenRef.current || hostKeyOf(activeHostRef.current) !== reqHostKey) return;
 
+          consecutivePollFailuresRef.current = 0;
           const freshRuns = boot.runs ?? [];
           lastRunsRefreshAtRef.current = Date.now();
           if (boot.runs_etag) {
@@ -1556,6 +1602,7 @@ function DuetMobileInner() {
           const res = await duetApi.runsConditional(host, force);
           if (gen !== syncGenRef.current || hostKeyOf(activeHostRef.current) !== reqHostKey) return;
 
+          consecutivePollFailuresRef.current = 0;
           lastRunsRefreshAtRef.current = Date.now();
           setConnected(true);
           const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
@@ -1567,37 +1614,51 @@ function DuetMobileInner() {
           }
         }
       } catch {
-        if (full && hostKeyOf(activeHostRef.current) === reqHostKey) {
-          const fallback = await pickReachableUrl(host.urls, {
-            currentUrl: host.activeUrl,
-            expectedHostId: host.hostId,
-          });
-          if (
-            fallback &&
-            fallback.url !== host.activeUrl &&
-            activeHostRef.current?.id === host.id &&
-            activeHostRef.current?.activeUrl === host.activeUrl
-          ) {
-            const nextHosts = hostsRef.current.map((h) =>
-              h.id === host.id
-                ? { ...h, activeUrl: fallback.url, hostId: h.hostId || fallback.hostId }
-                : h,
-            );
-            hostsRef.current = nextHosts;
-            setHosts(nextHosts);
-            persistHosts(nextHosts, host.id);
-          } else {
-            setConnected(false);
+        if (hostKeyOf(activeHostRef.current) === reqHostKey) {
+          consecutivePollFailuresRef.current = full
+            ? consecutivePollFailuresRef.current + 2
+            : consecutivePollFailuresRef.current + 1;
+          if (full || consecutivePollFailuresRef.current >= 2) {
+            const fallback = await pickReachableUrl(host.urls, {
+              currentUrl: host.activeUrl,
+              expectedHostId: host.hostId,
+            });
+            if (
+              fallback &&
+              fallback.url !== host.activeUrl &&
+              activeHostRef.current?.id === host.id &&
+              activeHostRef.current?.activeUrl === host.activeUrl
+            ) {
+              consecutivePollFailuresRef.current = 0;
+              const nextHosts = hostsRef.current.map((h) =>
+                h.id === host.id
+                  ? { ...h, activeUrl: fallback.url, hostId: h.hostId || fallback.hostId }
+                  : h,
+              );
+              hostsRef.current = nextHosts;
+              setHosts(nextHosts);
+              persistHosts(nextHosts, host.id);
+            } else {
+              setConnected(false);
+            }
           }
         }
       } finally {
         syncInFlightRef.current = false;
+        inFlightHostKeyRef.current = "";
         const nextOpts = syncPendingOptsRef.current;
         const waiters = syncPendingWaitersRef.current;
         syncPendingOptsRef.current = null;
         syncPendingWaitersRef.current = [];
-        if (nextOpts && hostKeyOf(activeHostRef.current) === reqHostKey) {
-          void syncHostRef.current(host, nextOpts).finally(() => {
+        const currentActiveHost = activeHostRef.current;
+        if (nextOpts && currentActiveHost) {
+          const switchedHost = hostKeyOf(currentActiveHost) !== reqHostKey;
+          const dispatchOpts = {
+            full: Boolean(nextOpts.full || switchedHost),
+            force: Boolean(nextOpts.force || switchedHost),
+            openRun: Boolean(nextOpts.openRun),
+          };
+          void syncHostRef.current(currentActiveHost, dispatchOpts).finally(() => {
             for (const resolve of waiters) resolve();
           });
         } else {
@@ -1643,6 +1704,7 @@ function DuetMobileInner() {
     seenBootIdRef.current = 0;
     seenSyncVersionRef.current = -1;
     lastEventIdRef.current = 0;
+    consecutivePollFailuresRef.current = 0;
     deletedRunIdsRef.current.clear();
     lastLocalMutationAtRef.current = {};
     lastRunEventAtRef.current = {};
@@ -1666,15 +1728,15 @@ function DuetMobileInner() {
     }
   }, [activeHost, overviewOpen, drawerOpen, syncHost, loadIssues]);
 
-  // Track AppState to suspend SSE while backgrounded and run a unified catch-up sync on foreground resume
+  // Track AppState to suspend SSE only when truly backgrounded (keep alive during transient iOS "inactive")
   useEffect(() => {
     const sub = AppState.addEventListener("change", (nextState) => {
       appStateRef.current = nextState;
-      const nowActive = nextState === "active";
-      setIsAppActive(nowActive);
-      if (nextState === "background" || nextState === "inactive") {
+      const keepStreamAlive = nextState !== "background";
+      setIsAppActive(keepStreamAlive);
+      if (nextState === "background") {
         backgroundedAtRef.current = Date.now();
-      } else if (nowActive) {
+      } else if (nextState === "active") {
         const awayMs = backgroundedAtRef.current > 0 ? Date.now() - backgroundedAtRef.current : 0;
         backgroundedAtRef.current = 0;
         const host = activeHostRef.current;
@@ -1714,12 +1776,12 @@ function DuetMobileInner() {
         const lastDetailAt = lastDetailFetchAtRef.current[curOpenId] ?? 0;
         const detailCooldownOk = now - lastDetailAt >= 4_500;
         if (
-          !cached ||
-          (detailCooldownOk &&
-            (hasStaleStep ||
-              (hasPendingOpt && silentMs > 2_000) ||
-              (isLive && silentMs > (connectedRef.current ? 8_000 : 3_500)) ||
-              (!connectedRef.current && silentMs > 4_000)))
+          detailCooldownOk &&
+          (!cached ||
+            hasStaleStep ||
+            (hasPendingOpt && silentMs > 2_000) ||
+            (isLive && silentMs > (connectedRef.current ? 8_000 : 3_500)) ||
+            (!connectedRef.current && silentMs > 4_000))
         ) {
           openNeedsRefresh = true;
         }
@@ -2256,6 +2318,7 @@ function DuetMobileInner() {
     });
 
     return () => {
+      flushPendingDeltas();
       if (deltaTimer) clearTimeout(deltaTimer);
       if (coalescedSyncTimerRef.current) {
         clearTimeout(coalescedSyncTimerRef.current);
@@ -2297,6 +2360,8 @@ function DuetMobileInner() {
   }, []);
 
   const handleSelectHost = (host: PairedHost) => {
+    activeHostIdRef.current = host.id;
+    activeHostRef.current = host;
     setActiveHostId(host.id);
     resetHostSessionState();
     persistHosts(hostsRef.current, host.id);
@@ -2306,8 +2371,10 @@ function DuetMobileInner() {
     const next = [host, ...hostsRef.current.filter((h) => h.id !== host.id)];
     hostsRef.current = next;
     activeHostIdRef.current = host.id;
+    activeHostRef.current = host;
     setHosts(next);
     setActiveHostId(host.id);
+    setConnectOpen(false);
     resetHostSessionState();
     persistHosts(next, host.id);
   };
@@ -2561,8 +2628,8 @@ function DuetMobileInner() {
   );
 
   const handleVaultArchiveRun = useCallback(
-    async (runId: string) => {
-      if (!activeHost) return;
+    async (runId: string): Promise<boolean> => {
+      if (!activeHost) return false;
       try {
         await duetApi.vaultArchiveRun(activeHost, runId);
         const now = Date.now();
@@ -2574,8 +2641,10 @@ function DuetMobileInner() {
         );
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         showBriefHud("Moved to Archive Vault");
+        return true;
       } catch (e) {
         showBriefHud(e instanceof Error ? e.message : "Vault archive failed", 2000);
+        return false;
       }
     },
     [activeHost, showBriefHud],
@@ -2990,6 +3059,41 @@ function DuetMobileInner() {
     }
   };
 
+  // Stable memoized callbacks passed to ThreadScreen so streaming chunks don't churn prop identities
+  const startNewThreadRef = useRef(startNewThread);
+  startNewThreadRef.current = startNewThread;
+  const startRaceRef = useRef(startRace);
+  startRaceRef.current = startRace;
+  const handleVerifyRaceRef = useRef(handleVerifyRace);
+  handleVerifyRaceRef.current = handleVerifyRace;
+  const handleAdoptRaceWinnerRef = useRef(handleAdoptRaceWinner);
+  handleAdoptRaceWinnerRef.current = handleAdoptRaceWinner;
+
+  const handleStartNewThreadCb = useCallback(
+    (payload: Parameters<typeof startNewThread>[0]) => startNewThreadRef.current(payload),
+    [],
+  );
+  const handleStartRaceCb = useCallback(
+    (payload: Parameters<typeof startRace>[0]) => startRaceRef.current(payload),
+    [],
+  );
+  const handleVerifyRaceCb = useCallback((gid: string) => {
+    void handleVerifyRaceRef.current(gid);
+  }, []);
+  const handleAdoptRaceWinnerCb = useCallback((gid: string, wid: string) => {
+    void handleAdoptRaceWinnerRef.current(gid, wid);
+  }, []);
+  const handleSelectColumnCb = useCallback(
+    (r: RunRecord) => {
+      void openThread(r);
+    },
+    [openThread],
+  );
+  const handleStartSideChatCb = useCallback(
+    (parentRun: RunRecord) => startBlankChat(parentRun.workspace, parentRun),
+    [startBlankChat],
+  );
+
   const childrenByParent = useMemo(() => {
     const sides = new Map<string, RunRecord[]>();
     const subs = new Map<string, RunRecord[]>();
@@ -3369,6 +3473,7 @@ function DuetMobileInner() {
         >
           <View style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
             <Pressable
+              hitSlop={8}
               style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -3409,6 +3514,7 @@ function DuetMobileInner() {
           <View style={{ flex: 1 }}>
             {activeTool === "files" && (
               <FilesScreen
+                key={activeHost.id}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
@@ -3419,6 +3525,7 @@ function DuetMobileInner() {
             )}
             {activeTool === "diff" && (
               <DiffScreen
+                key={activeHost.id}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
@@ -3438,6 +3545,7 @@ function DuetMobileInner() {
             )}
             {activeTool === "screen" && (
               <ComputerUseScreen
+                key={activeHost.id}
                 host={activeHost}
                 onDrivePrompt={(prompt) => {
                   void startNewThread({
@@ -3454,6 +3562,7 @@ function DuetMobileInner() {
             )}
             {activeTool === "terminal" && (
               <TerminalScreen
+                key={activeHost.id}
                 host={activeHost}
                 workspaces={workspaces}
                 workspaceDirs={workspaceDirs}
@@ -3475,6 +3584,7 @@ function DuetMobileInner() {
           ]}
         >
         <ThreadScreen
+          key={activeHost.id}
           host={activeHost}
           connected={connected}
           detail={activeDetail}
@@ -3491,7 +3601,7 @@ function DuetMobileInner() {
           issues={issues}
           activeRace={activeRace}
           onChangeDraftWorkspace={setDraftWorkspace}
-          onSelectColumn={(r) => void openThread(r)}
+          onSelectColumn={handleSelectColumnCb}
           onGlideColumn={glideColumn}
           onGlideWorkspace={glideWorkspace}
           onDragStageX={updateStageDragX}
@@ -3504,12 +3614,12 @@ function DuetMobileInner() {
           hydratingThread={Boolean(openRunId && !activeDetail)}
           drawerBadgeCount={drawerBadge.count}
           drawerBadgeTone={drawerBadge.tone}
-          onStartNewThread={startNewThread}
-          onStartSideChat={(parentRun) => startBlankChat(parentRun.workspace, parentRun)}
+          onStartNewThread={handleStartNewThreadCb}
+          onStartSideChat={handleStartSideChatCb}
           onClearDraftParent={handleClearDraftParent}
-          onStartRace={startRace}
-          onVerifyRace={(gid) => void handleVerifyRace(gid)}
-          onAdoptRaceWinner={(gid, wid) => void handleAdoptRaceWinner(gid, wid)}
+          onStartRace={handleStartRaceCb}
+          onVerifyRace={handleVerifyRaceCb}
+          onAdoptRaceWinner={handleAdoptRaceWinnerCb}
           onOpenDrawer={openDrawer}
           onOpenOverview={handleOpenOverviewZero}
           onNewChat={handleNewChatDefault}
@@ -3553,6 +3663,7 @@ function DuetMobileInner() {
         >
           <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
             <OverviewScreen
+              key={activeHost.id}
               isVisible={overviewOpen || overviewPeeking}
               workspaces={workspaces}
               runs={runs}
@@ -3734,7 +3845,7 @@ function DuetMobileInner() {
                             fontSize: 10.5,
                             fontWeight: "600",
                             color: isCur ? theme.accent : theme.textMuted,
-                            fontFamily: "monospace",
+                            fontFamily: MONO_FONT,
                           }}
                         >
                           {isCur ? "current" : `${wsRuns.length}`}
@@ -3759,6 +3870,7 @@ function DuetMobileInner() {
           style={[
             styles.wsHudWrap,
             {
+              top: insets.top + 18,
               opacity: wsHudAnim,
               transform: [
                 {
@@ -4682,6 +4794,7 @@ function DuetMobileInner() {
       >
         <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
           <ControlsModal
+            key={activeHost.id}
             host={activeHost}
             workspace={activeWsForTools || "home"}
             activeRuns={runs}
@@ -4828,6 +4941,7 @@ function DuetMobileInner() {
       {/* Guest Thread Share Modal */}
       {guestShareRun && (
         <GuestShareModal
+          key={`${activeHost.id}:${guestShareRun.id}`}
           visible={Boolean(guestShareRun)}
           host={activeHost}
           runId={guestShareRun.id}
@@ -4862,11 +4976,92 @@ function DuetMobileInner() {
   );
 }
 
+interface RootErrorBoundaryState {
+  hasError: boolean;
+  errorMsg: string;
+  resetKey: number;
+}
+
+class RootErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  RootErrorBoundaryState
+> {
+  state: RootErrorBoundaryState = { hasError: false, errorMsg: "", resetKey: 0 };
+
+  static getDerivedStateFromError(error: Error): Partial<RootErrorBoundaryState> {
+    return {
+      hasError: true,
+      errorMsg: error?.message || "An unexpected error occurred.",
+    };
+  }
+
+  componentDidCatch(_error: Error, _info: React.ErrorInfo) {
+    // Error captured by boundary UI
+  }
+
+  handleReset = () => {
+    this.setState((prev) => ({
+      hasError: false,
+      errorMsg: "",
+      resetKey: prev.resetKey + 1,
+    }));
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <SafeAreaView
+          style={{
+            flex: 1,
+            backgroundColor: "#09090b",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+            gap: 14,
+          }}
+        >
+          <Text style={{ color: "#f1f1f3", fontSize: 18, fontWeight: "700" }}>
+            Something went wrong
+          </Text>
+          <Text
+            style={{
+              color: "#a1a1aa",
+              fontSize: 13,
+              textAlign: "center",
+              fontFamily: MONO_FONT,
+            }}
+            numberOfLines={6}
+          >
+            {this.state.errorMsg}
+          </Text>
+          <Pressable
+            onPress={this.handleReset}
+            style={{
+              backgroundColor: "#f4f4f5",
+              paddingHorizontal: 18,
+              paddingVertical: 10,
+              borderRadius: 10,
+              marginTop: 4,
+            }}
+          >
+            <Text style={{ color: "#09090b", fontSize: 14, fontWeight: "700" }}>
+              Reset &amp; Retry
+            </Text>
+          </Pressable>
+        </SafeAreaView>
+      );
+    }
+    return <React.Fragment key={this.state.resetKey}>{this.props.children}</React.Fragment>;
+  }
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
       <ThemeProvider>
-        <DuetMobileInner />
+        <RootErrorBoundary>
+          <DuetMobileInner />
+        </RootErrorBoundary>
       </ThemeProvider>
     </SafeAreaProvider>
   );
@@ -4972,9 +5167,9 @@ const styles = StyleSheet.create({
   threadBody: { flex: 1, minWidth: 0, gap: 2 },
   threadTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
   threadTitle: { fontSize: 13, fontWeight: "500", flex: 1 },
-  threadAgo: { fontSize: 10.5, fontFamily: "monospace" },
+  threadAgo: { fontSize: 10.5, fontFamily: MONO_FONT },
   threadMeta: { flexDirection: "row", alignItems: "center", gap: 5 },
-  threadWs: { fontSize: 10.5, fontFamily: "monospace" },
+  threadWs: { fontSize: 10.5, fontFamily: MONO_FONT },
   srcTag: { paddingHorizontal: 4, paddingVertical: 0, borderRadius: 4, borderWidth: 0 },
   srcTagTxt: { fontSize: 10, fontWeight: "500" },
   runningTxt: { fontSize: 11, fontWeight: "500" },
@@ -5045,7 +5240,7 @@ const styles = StyleSheet.create({
   },
   toolsSheetHead: { gap: 2 },
   toolsSheetTitle: { fontSize: 16, fontWeight: "700" },
-  toolsSheetSub: { fontSize: 12, fontFamily: "monospace" },
+  toolsSheetSub: { fontSize: 12, fontFamily: MONO_FONT },
   toolsGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -5065,7 +5260,7 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: 5,
   },
-  toolBadgeTxt: { fontSize: 10, fontWeight: "700", fontFamily: "monospace" },
+  toolBadgeTxt: { fontSize: 10, fontWeight: "700", fontFamily: MONO_FONT },
   toolTileTitle: { fontSize: 14, fontWeight: "600", marginTop: 2 },
   toolTileSub: { fontSize: 11.5, lineHeight: 16 },
   machinesRow: {
@@ -5080,7 +5275,6 @@ const styles = StyleSheet.create({
   machinesRowTxt: { flex: 1, fontSize: 13.5, fontWeight: "600" },
   wsHudWrap: {
     position: "absolute",
-    top: 72,
     left: 0,
     right: 0,
     alignItems: "center",
@@ -5109,7 +5303,7 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     borderWidth: 1,
   },
-  drawerDropChipTxt: { fontSize: 12, fontWeight: "600", fontFamily: "monospace" },
+  drawerDropChipTxt: { fontSize: 12, fontWeight: "600", fontFamily: MONO_FONT },
   drawerDragGrip: {
     alignSelf: "center",
     paddingHorizontal: 5,
@@ -5134,7 +5328,7 @@ const styles = StyleSheet.create({
     elevation: 10,
   },
   drawerGhostTitle: { fontSize: 12.5, fontWeight: "700" },
-  drawerGhostSub: { fontSize: 11, fontWeight: "600", fontFamily: "monospace" },
+  drawerGhostSub: { fontSize: 11, fontWeight: "600", fontFamily: MONO_FONT },
   childPill: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 999,

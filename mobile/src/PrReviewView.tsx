@@ -2,7 +2,8 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Linking,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,7 +12,7 @@ import {
   View,
 } from "react-native";
 import { duetApi, openSafeExternalUrl } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, PrFullResponse } from "./types";
 
 interface PrReviewViewProps {
@@ -239,6 +240,10 @@ export function PrReviewView({
   const loc = data?.loc_breakdown;
 
   return (
+    <KeyboardAvoidingView
+      style={{ flex: 1 }}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+    >
     <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
       <View style={styles.topRow}>
         {onBack ? (
@@ -296,8 +301,8 @@ export function PrReviewView({
 
       {loc && (
         <Text style={[styles.mono, { color: theme.textMuted }]}>
-          Code +{loc.code_add} / -{loc.code_del}
-          {loc.gen_add + loc.gen_del > 0 ? ` · Generated +${loc.gen_add}/-${loc.gen_del}` : ""}
+          Code +{loc.code_add ?? 0} / -{loc.code_del ?? 0}
+          {(loc.gen_add ?? 0) + (loc.gen_del ?? 0) > 0 ? ` · Generated +${loc.gen_add ?? 0}/-${loc.gen_del ?? 0}` : ""}
           {pr?.reviewDecision ? ` · ${pr.reviewDecision}` : ""}
         </Text>
       )}
@@ -584,6 +589,7 @@ export function PrReviewView({
         </>
       )}
     </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -591,12 +597,12 @@ const styles = StyleSheet.create({
   body: { padding: 12, paddingBottom: 32, gap: 9 },
   center: { paddingVertical: 32, alignItems: "center" },
   topRow: { flexDirection: "row", alignItems: "center", gap: 7 },
-  prNum: { fontSize: 14, fontWeight: "800", fontFamily: "monospace" },
+  prNum: { fontSize: 14, fontWeight: "800", fontFamily: MONO_FONT },
   title: { fontSize: 15.5, fontWeight: "700" },
   metaRow: { flexDirection: "row", alignItems: "center", gap: 8 },
   stateBadge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 },
   stateTxt: { fontSize: 10.5, fontWeight: "800" },
-  mono: { fontSize: 11.5, fontFamily: "monospace" },
+  mono: { fontSize: 11.5, fontFamily: MONO_FONT },
   secLabel: { fontSize: 10.5, fontWeight: "700", letterSpacing: 0.7, marginTop: 4 },
   card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
   stackRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 11, paddingVertical: 9 },

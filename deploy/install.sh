@@ -10,8 +10,12 @@ INSTALL_SERVICE=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --prefix) PREFIX="$2"; shift 2 ;;
-    --port) PORT="$2"; shift 2 ;;
+    --prefix)
+      if [[ $# -lt 2 ]]; then echo "error: --prefix requires a value" >&2; exit 1; fi
+      PREFIX="$2"; shift 2 ;;
+    --port)
+      if [[ $# -lt 2 ]]; then echo "error: --port requires a value" >&2; exit 1; fi
+      PORT="$2"; shift 2 ;;
     --no-service) INSTALL_SERVICE=0; shift ;;
     -h|--help)
       echo "Usage: $0 [--prefix ~/.local] [--port 4321] [--no-service]"
@@ -23,6 +27,22 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+validate_safe_path() {
+  local label="$1"
+  local val="$2"
+  if [[ -z "${val}" ]]; then
+    echo "error: ${label} must not be empty" >&2
+    exit 1
+  fi
+  if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* || "${val}" =~ [[:cntrl:]\"\'\`\\] ]]; then
+    echo "error: ${label} contains disallowed characters (control characters, quotes, or backslashes)" >&2
+    exit 1
+  fi
+}
+
+PREFIX="${PREFIX/#\~/$HOME}"
+validate_safe_path "--prefix" "${PREFIX}"
 
 if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   echo "error: --port must be a valid TCP port (1-65535), got '${PORT}'" >&2
@@ -58,11 +78,16 @@ else
   printf '%s\n' "${ROOT_DIR}" > "${PREFIX}/share/duet/root"
   WORKDIR="${ROOT_DIR}"
 fi
+validate_safe_path "WORKDIR" "${WORKDIR}"
 
 if [[ -f "${ROOT_DIR}/desktop/duet.desktop" ]]; then
+  DESKTOP_EXEC="${PREFIX}/bin/duet-desktop"
+  if [[ "${DESKTOP_EXEC}" == *[[:space:]]* ]]; then
+    DESKTOP_EXEC="\"${DESKTOP_EXEC}\""
+  fi
   while IFS= read -r line || [[ -n "${line}" ]]; do
     if [[ "${line}" == "Exec=duet-desktop"* ]]; then
-      printf 'Exec=%s/bin/duet-desktop%s\n' "${PREFIX}" "${line#Exec=duet-desktop}"
+      printf 'Exec=%s%s\n' "${DESKTOP_EXEC}" "${line#Exec=duet-desktop}"
     else
       printf '%s\n' "${line}"
     fi
@@ -81,6 +106,10 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t 
 
 if [[ "${INSTALL_SERVICE}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
   mkdir -p "${HOME}/.config/systemd/user"
+  SAFE_PATH="${PATH//\\/\\\\}"
+  SAFE_PATH="${SAFE_PATH//\"/\\\"}"
+  SAFE_PATH="${SAFE_PATH//$'\n'/}"
+  SAFE_PATH="${SAFE_PATH//$'\r'/}"
   cat > "${HOME}/.config/systemd/user/duet.service" <<EOF
 [Unit]
 Description=duet Local Multi-Agent Orchestrator
@@ -88,8 +117,9 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${WORKDIR}
-Environment="PATH=${PATH}"
+UMask=0077
+WorkingDirectory="${WORKDIR}"
+Environment="PATH=${SAFE_PATH}"
 ExecStart="${PREFIX}/bin/duet" serve --port ${PORT}
 Restart=on-failure
 RestartSec=2

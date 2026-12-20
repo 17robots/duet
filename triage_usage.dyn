@@ -224,7 +224,15 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
     for rid in req.run_ids {
       if rid.len == 0 { continue }
       if req.action == "delete" {
+        run_found := true
+        run_rec := get_run(app.eng, rid) catch {
+          run_found = false
+          break RunRecord{}
+        }
         if delete_run_db(app.eng, rid) {
+          if run_found && run_rec.worktree_path.len > 0 {
+            cleanup_isolated_workspace(app.eng, &run_rec, true)
+          }
           emit_event(app.eng, rid, "", "run_deleted", rid)
         }
         count += 1
@@ -469,7 +477,8 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       try send_api_error(response, 400, "refusing to overwrite symbolic link")
       return
     }
-    fs.write_text(full, req.content) catch {
+    tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
+    fs.write_atomic_text(full, tmp_full, req.content) catch {
       try send_api_error(response, 500, "failed to save plan file")
       return
     }
@@ -814,11 +823,11 @@ def rate_for(model, provider):
         cp = custom_prices[model]
         if cp["map_to"] and cp["map_to"] in custom_prices:
             cp = custom_prices[cp["map_to"]]
-        return (cp["in"], cp["out"], cp["cr"] if cp["cr"] >= 0 else cp["in"] * 0.1, cp["cw"] if cp["cw"] >= 0 else cp["in"] * 1.25), True
+        return (cp["in"], cp["out"], cp["cr"] if cp["cr"] >= 0 else cp["in"] * 0.1, cp["cw"] if cp["cw"] >= 0 else cp["in"] * 1.25), True, True
     for k, v in default_rates.items():
         if k in m or k in (provider or "").lower():
-            return v, True
-    return (2.0, 8.0, 0.2, 2.0), False
+            return v, True, False
+    return (2.0, 8.0, 0.2, 2.0), False, False
 
 runs = con.execute("""
     SELECT r.id, r.workspace, r.created_at, r.input_tokens, r.output_tokens, r.cost_micros,
@@ -836,6 +845,7 @@ by_model = {}
 unpriced = []
 tot_in, tot_out, tot_cr, tot_cw, tot_reason = 0, 0, 0, 0, 0
 tot_cost, tot_cache_savings = 0.0, 0.0
+period_runs = 0
 rate_limited_providers = {}
 
 for r in runs:
@@ -844,11 +854,12 @@ for r in runs:
         rate_limited_providers[prov] = {"resets_at": res_at, "message": rl_msg}
     if created < since_ms:
         continue
-    rates, known = rate_for(model, prov)
+    period_runs += 1
+    rates, known, is_custom = rate_for(model, prov)
     if not known and (inp + outp) > 0 and model and model not in unpriced:
         unpriced.append(model)
     calc_cost = (inp * rates[0] + outp * rates[1] + cr * rates[2] + cw * rates[3]) / 1_000_000.0
-    cost = (cmicros / 1_000_000.0) if cmicros > 0 else calc_cost
+    cost = calc_cost if is_custom else ((cmicros / 1_000_000.0) if cmicros > 0 else calc_cost)
     savings = (cr * max(0.0, rates[0] - rates[2])) / 1_000_000.0
     tot_in += inp; tot_out += outp; tot_cr += cr; tot_cw += cw; tot_reason += reas
     tot_cost += cost; tot_cache_savings += savings
@@ -925,7 +936,7 @@ print(json.dumps({
         "cache_read_tokens": tot_cr,
         "cache_write_tokens": tot_cw,
         "reasoning_tokens": tot_reason,
-        "runs": len(runs),
+        "runs": period_runs,
     },
     "series": [buckets[k] for k in sorted(buckets.keys())],
     "by_provider": sorted(by_provider.values(), key=lambda x: -x["cost"]),
@@ -1266,6 +1277,7 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
     tmode := if req.thread_mode.len > 0 { req.thread_mode } else { "new" }
     wmode := if req.workspace_mode.len > 0 { req.workspace_mode } else { "checkout" }
     wf := if req.workflow.len > 0 { req.workflow } else { "quick" }
+    next_at := unix_ms() + mins * 60_000
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -1273,15 +1285,15 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
          name=?1, workspace=?2, workflow=?3, provider=?4, model=?5, prompt=?6, cwd=?7,
          interval_mins=?8, schedule_type=?9, weekdays=?10, run_at=?11, gate_script=?12,
          thread_mode=?13, target_run_id=?14, workspace_mode=?15, webhook_secret=?16,
-         webhook_filter=?17, coalesce_secs=?18
-       WHERE id=?19`,
+         webhook_filter=?17, coalesce_secs=?18, next_run_at=?19
+       WHERE id=?20`,
     ) catch {
       sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "schedule update failed")
       return
     }
     stmt := prep.statement
-    sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, id) catch {}
+    sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, next_at, id) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })

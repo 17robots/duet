@@ -1,6 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { type KeybindActionId, type KeybindMap, formatChord, getChord } from "./keybinds";
 import { RichText } from "./markdown";
+import { attachModalFocusTrap } from "./modalFocus";
 import type {
   LabLanguageInfo,
   LabRunResponse,
@@ -121,6 +123,7 @@ export interface CommandPaletteProps {
   runs: RunRecord[];
   workflows: WorkflowFileInfo[];
   workspaces: string[];
+  keybinds?: KeybindMap;
   onClose: () => void;
   onSelectRun: (run: RunRecord) => void;
   onSpawnDraft: (workflowName?: string, prefillPrompt?: string) => void;
@@ -176,6 +179,7 @@ export interface CommandPaletteProps {
 
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
+  const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [searchHits, setSearchHits] = createSignal<RunSearchHit[]>([]);
   const [labLanguages, setLabLanguages] = createSignal<LabLanguageInfo[]>([]);
   const [activeLang, setActiveLang] = createSignal("dyn");
@@ -184,15 +188,36 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [running, setRunning] = createSignal(false);
   const [debouncedMermaid, setDebouncedMermaid] = createSignal(LAB_STARTERS.mermaid);
   let inputRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
+  let listRef: HTMLDivElement | undefined;
+
+  const kbHint = (action: KeybindActionId): string | undefined => {
+    const ch = getChord(action, props.keybinds);
+    return ch && ch.trim() ? formatChord(ch) : undefined;
+  };
 
   createEffect(
-    () => props.open && props.mode === "palette",
-    (shouldFocus) => {
-      if (shouldFocus) {
+    () => [props.open, props.mode] as const,
+    ([open, mode]) => {
+      if (!open) return;
+      if (mode === "palette") {
         setQuery("");
+        setSelectedIdx(0);
         setSearchHits([]);
         requestAnimationFrame(() => inputRef?.focus());
       }
+      const cleanup = attachModalFocusTrap(dialogRef, {
+        initialFocus: () => (mode === "palette" ? inputRef : null),
+      });
+      return cleanup;
+    },
+  );
+
+  // Reset selectedIdx when query changes (KB-1)
+  createEffect(
+    () => query(),
+    () => {
+      setSelectedIdx(0);
     },
   );
 
@@ -315,7 +340,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Open Thread…",
               sub: "Search and open any Working, Settled, or External App thread (T3 Code, Codex, Claude)",
-              shortcut: "Ctrl+O",
+              shortcut: kbHint("openThread"),
               run: () => {
                 props.onClose();
                 props.onOpenThreadPicker?.("", "all");
@@ -328,7 +353,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "New Chat",
         sub: "Opens a fresh chat column immediately to the right",
-        shortcut: "Alt+N",
+        shortcut: kbHint("newChat"),
         run: () => {
           props.onClose();
           props.onSpawnDraft();
@@ -339,7 +364,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Side Chat",
         sub: "Branch a side conversation from the focused thread (or type /side)",
-        shortcut: "Alt+S",
+        shortcut: kbHint("sideChat"),
         run: () => {
           props.onClose();
           props.onSpawnSideChat();
@@ -350,7 +375,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "New Terminal",
         sub: "Opens a live interactive shell (native Dyn PTY) beside your chat",
-        shortcut: "Alt+T",
+        shortcut: kbHint("newTerminal"),
         run: () => {
           props.onClose();
           props.onSpawnTerminal();
@@ -361,7 +386,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Files Viewer",
         sub: "Browse project files with syntax highlighting, inline Run, and Ask Chat",
-        shortcut: "Alt+P",
+        shortcut: kbHint("openFiles"),
         run: () => {
           props.onClose();
           props.onSpawnFiles();
@@ -372,7 +397,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open PR & Diff View",
         sub: "Inspect local Git changes, recent commits, and GitHub Pull Requests",
-        shortcut: "Alt+D",
+        shortcut: kbHint("openDiff"),
         run: () => {
           props.onClose();
           props.onSpawnDiff();
@@ -383,7 +408,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Live Dev Preview",
         sub: "Preview localhost dev servers (5173, 3000, 8080…) with viewport presets",
-        shortcut: "Alt+V",
+        shortcut: kbHint("openPreview"),
         run: () => {
           props.onClose();
           props.onSpawnPreview();
@@ -394,7 +419,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Settings",
         sub: "Workspace project roots, providers & models, duet.dcf config, keybindings",
-        shortcut: "Alt+,",
+        shortcut: kbHint("openSettings"),
         run: () => {
           props.onClose();
           props.onOpenSettings();
@@ -405,7 +430,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Open Code Lab (All Languages)",
         sub: "Run & check Dyn, DCF, TypeScript, Python, Rust, Go, C, Zig, Lua, Bash, Mermaid",
-        shortcut: "Alt+Shift+E",
+        shortcut: kbHint("openLab"),
         run: () => props.onOpenLab(),
       },
       {
@@ -413,7 +438,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Toggle Workspace Overview",
         sub: "Zoom out to inspect all workspaces and live columns",
-        shortcut: "Alt+O",
+        shortcut: kbHint("toggleOverview"),
         run: () => {
           props.onClose();
           props.onToggleOverview();
@@ -426,7 +451,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Toggle Left Workspace Rail",
               sub: "Hide or show the left workspace dots rail (hover left edge to peek)",
-              shortcut: "Alt+B",
+              shortcut: kbHint("toggleRail"),
               run: () => {
                 props.onClose();
                 props.onToggleRail?.();
@@ -441,7 +466,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Toggle Thread Info",
               sub: "Inspect PRs, non-empty side chats, and active subagents for the focused thread",
-              shortcut: "Alt+I",
+              shortcut: kbHint("toggleThreadInfo"),
               run: () => {
                 props.onClose();
                 props.onToggleThreadInfo?.();
@@ -456,7 +481,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Toggle Top Bar",
               sub: "Hide or pin the top chrome bar (hover top edge anytime to peek)",
-              shortcut: "Alt+Shift+B",
+              shortcut: kbHint("toggleTopbar"),
               run: () => {
                 props.onClose();
                 props.onToggleTopbar?.();
@@ -469,7 +494,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "Actions",
         title: "Cycle Focused Column Width",
         sub: "1/3 → 1/2 → 2/3 → Full",
-        shortcut: "Alt+R",
+        shortcut: kbHint("cycleWidth"),
         run: () => {
           props.onClose();
           props.onCycleWidth();
@@ -482,7 +507,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Jump to Home Row (No Project)",
               sub: "Project-free scratchpad & general chats at top of stack",
-              shortcut: "Alt+0",
+              shortcut: kbHint("goHome"),
               run: () => {
                 props.onClose();
                 props.onGoHome?.();
@@ -497,7 +522,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Quick Spin-Up Chat",
               sub: "Pick any row and spin up a new chat without leaving where you are",
-              shortcut: "Alt+X",
+              shortcut: kbHint("quickLaunch"),
               run: () => {
                 props.onClose();
                 props.onQuickLaunch?.();
@@ -722,7 +747,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Collapse / Expand Column Spine",
               sub: "Shrink focused column into a slim vertical spine on the strip",
-              shortcut: "Alt+M",
+              shortcut: kbHint("toggleCollapse"),
               run: () => {
                 props.onClose();
                 props.onToggleCollapse?.();
@@ -737,7 +762,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Minimize Thread to Bottom Dock",
               sub: "Hide thread from strip without settling or archiving it",
-              shortcut: "Alt+Shift+M",
+              shortcut: kbHint("minimizeToDock"),
               run: () => {
                 props.onClose();
                 props.onMinimizeToDock?.();
@@ -752,7 +777,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Reopen Last Closed Thread or Draft",
               sub: "Undo the most recent Alt+W close and pop it back into its strip",
-              shortcut: "Alt+Shift+T",
+              shortcut: kbHint("reopenClosed"),
               run: () => {
                 props.onClose();
                 props.onReopenClosed?.();
@@ -795,7 +820,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Approve Waiting Gate in Focused Thread",
               sub: "Approve the active approval prompt without touching the mouse",
-              shortcut: "Alt+Y",
+              shortcut: kbHint("approveFocused"),
               run: () => {
                 props.onClose();
                 props.onApproveFocused?.();
@@ -810,7 +835,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Approve Gate & Jump to Next Attention",
               sub: "Approve focused thread and immediately jump to the next waiting agent",
-              shortcut: "Alt+Shift+Y",
+              shortcut: kbHint("approveAndNext"),
               run: () => {
                 props.onClose();
                 props.onApproveAndNext?.();
@@ -825,7 +850,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Navigate Back to Previous Thread / Row",
               sub: "Step backward through your recent workspace & column visits",
-              shortcut: "Alt+-",
+              shortcut: kbHint("navBack"),
               run: () => {
                 props.onClose();
                 props.onNavBack?.();
@@ -840,7 +865,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Navigate Forward in Visit History",
               sub: "Step forward through your recent workspace & column visits",
-              shortcut: "Alt+=",
+              shortcut: kbHint("navForward"),
               run: () => {
                 props.onClose();
                 props.onNavForward?.();
@@ -911,7 +936,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Show Keyboard Shortcuts Cheatsheet",
               sub: "Quick 3-column reference of all live workspace & thread chords",
-              shortcut: "Alt+/",
+              shortcut: kbHint("showShortcuts"),
               run: () => {
                 props.onClose();
                 props.onShowShortcuts?.();
@@ -926,7 +951,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Jump to Next Thread Needing Attention",
               sub: "Cycle across workspaces to approval gates, failures, or finished runs",
-              shortcut: "Alt+U",
+              shortcut: kbHint("jumpAttention"),
               run: () => {
                 props.onClose();
                 props.onJumpAttention?.();
@@ -941,7 +966,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Toggle Vertical Tabs Sidebar",
               sub: "Browse active threads, settled history, pin/restore, or sweep finished",
-              shortcut: "Ctrl+B",
+              shortcut: kbHint("toggleVerticalTabs"),
               run: () => {
                 props.onClose();
                 props.onOpenSettledDrawer?.();
@@ -1050,7 +1075,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         group: "External Apps",
         title: `Search T3 Code, Codex, Claude & OpenCode for "${rawQ}"`,
         sub: "Open Thread switcher — import & open matching external threads in one click",
-        shortcut: "Ctrl+O",
+        shortcut: kbHint("openThread"),
         run: () => {
           props.onClose();
           props.onOpenThreadPicker?.(rawQ, "external");
@@ -1071,7 +1096,13 @@ export function CommandPalette(props: CommandPaletteProps) {
         <Show
           when={props.mode === "palette"}
           fallback={
-            <div class="modal-card lab-card glass-dialog">
+            <div
+              ref={(el) => (dialogRef = el)}
+              class="modal-card lab-card glass-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Code Lab"
+            >
               <div class="modal-head">
                 <div>
                   <div class="modal-title">Code Lab</div>
@@ -1202,35 +1233,93 @@ export function CommandPalette(props: CommandPaletteProps) {
             </div>
           }
         >
-          <div class="modal-card glass-dialog">
+          <div
+            ref={(el) => (dialogRef = el)}
+            class="modal-card glass-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Command Palette"
+          >
             <div class="palette-search-row">
-              <span class="palette-icon">⌘</span>
+              <span class="palette-icon" aria-hidden="true">⌘</span>
               <input
                 ref={inputRef}
                 class="palette-input"
                 type="text"
+                role="combobox"
+                aria-expanded="true"
+                aria-controls="duet-palette-list"
+                aria-label="Search commands, workflows, and threads"
                 placeholder="Jump to thread, open Code Lab, launch .dcf workflow…"
                 value={query()}
                 onInput={(e) => setQuery(e.currentTarget.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Escape") props.onClose();
-                  if (e.key === "Enter") {
-                    const first = items()[0];
-                    if (first) first.run();
+                  const list = items();
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    props.onClose();
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    if (list.length > 0) {
+                      const next = (selectedIdx() + 1) % list.length;
+                      setSelectedIdx(next);
+                      requestAnimationFrame(() => {
+                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
+                      });
+                    }
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    if (list.length > 0) {
+                      const next = (selectedIdx() - 1 + list.length) % list.length;
+                      setSelectedIdx(next);
+                      requestAnimationFrame(() => {
+                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
+                      });
+                    }
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    if (list.length > 0) {
+                      setSelectedIdx(0);
+                      requestAnimationFrame(() => {
+                        listRef?.querySelector<HTMLElement>('[data-palette-idx="0"]')?.scrollIntoView({ block: "nearest" });
+                      });
+                    }
+                  } else if (e.key === "End") {
+                    e.preventDefault();
+                    if (list.length > 0) {
+                      const last = list.length - 1;
+                      setSelectedIdx(last);
+                      requestAnimationFrame(() => {
+                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${last}"]`)?.scrollIntoView({ block: "nearest" });
+                      });
+                    }
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const idx = Math.max(0, Math.min(selectedIdx(), list.length - 1));
+                    const picked = list[idx];
+                    if (picked) picked.run();
                   }
                 }}
               />
               <span class="kbd">ESC</span>
             </div>
 
-            <div class="palette-list">
+            <div ref={(el) => (listRef = el)} id="duet-palette-list" class="palette-list" role="listbox">
               <For
                 each={items()}
                 keyed={(item) => item.id}
                 fallback={<div class="palette-empty">No matching commands or threads.</div>}
               >
-                {(item) => (
-                  <button type="button" class="palette-item" onClick={() => item().run()}>
+                {(item, idx) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={selectedIdx() === idx() ? "true" : "false"}
+                    data-palette-idx={idx()}
+                    class={`palette-item ${selectedIdx() === idx() ? "active" : ""}`}
+                    onMouseEnter={() => setSelectedIdx(idx())}
+                    onClick={() => item().run()}
+                  >
                     <div class="palette-item-left">
                       <span class="palette-group">{item().group}</span>
                       <span class="palette-title">{item().title}</span>

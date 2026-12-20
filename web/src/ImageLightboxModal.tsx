@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   api,
+  downloadAuthorizedAsset,
   fetchAuthorizedBlobUrl,
   getApiTarget,
   isRemoteApiTarget,
@@ -8,7 +9,13 @@ import {
   resolveAssetUrl,
 } from "./api";
 import { IconDownload, IconEdit } from "./icons";
-import { safeExternalOpenUrl, safeImageUrl } from "./urlSafety";
+import { attachModalFocusTrap } from "./modalFocus";
+import {
+  isSafeRasterContentType,
+  isSvgOrHtmlPath,
+  safeExternalOpenUrl,
+  safeImageUrl,
+} from "./urlSafety";
 
 export interface ImageLightboxModalProps {
   url: string;
@@ -154,6 +161,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
   const [textDraft, setTextDraft] = createSignal<{ x: number; y: number; leftPct: number; topPct: number; value: string } | null>(null);
   const [attachBusy, setAttachBusy] = createSignal(false);
 
+  let dialogRef: HTMLDivElement | undefined;
   let imgRef: HTMLImageElement | undefined;
   let canvasRef: HTMLCanvasElement | undefined;
   let textInputRef: HTMLInputElement | undefined;
@@ -191,6 +199,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
   });
 
   const [displayUrl, setDisplayUrl] = createSignal("");
+  const [displayContentType, setDisplayContentType] = createSignal("");
   let activeBlobRevoke: (() => void) | null = null;
   let activeBlobShared = false;
   const revokeActiveBlob = () => {
@@ -199,6 +208,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
       activeBlobRevoke = null;
       activeBlobShared = false;
     }
+    setDisplayContentType("");
   };
   onCleanup(revokeActiveBlob);
 
@@ -231,6 +241,7 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
           }
           activeBlobRevoke = res.revoke;
           activeBlobShared = false;
+          setDisplayContentType(res.contentType || "");
           setDisplayUrl(res.url);
         })
         .catch(() => {
@@ -395,7 +406,11 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -482,7 +497,14 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
 
   return (
     <div class="modal-backdrop lightbox-backdrop" onMouseDown={handleClose}>
-      <div class="lightbox-frame" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        ref={(el) => (dialogRef = el)}
+        class="lightbox-frame"
+        role="dialog"
+        aria-modal="true"
+        aria-label={currentName() || "Image viewer"}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div class="lightbox-head" style="flex-wrap:wrap;gap:6px;">
           <span class="lightbox-title">{currentName()}</span>
 
@@ -568,23 +590,37 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
             title="Open in system image viewer"
             onClick={() => {
               const url = currentUrl();
+              const downloadName = currentName() || props.name || "image";
+              const unsafeExt = isSvgOrHtmlPath(url) || isSvgOrHtmlPath(props.name);
               if (needsAuthorizedFetch(url)) {
                 const cur = displayUrl();
-                if (cur && cur.startsWith("blob:")) {
-                  const prevRevoke = activeBlobRevoke;
-                  if (prevRevoke && !activeBlobShared) {
-                    activeBlobShared = true;
-                    activeBlobRevoke = () => {
-                      window.setTimeout(prevRevoke, 60_000);
-                    };
+                const ct = displayContentType();
+                if (cur && cur.startsWith("blob:") && ct) {
+                  if (!unsafeExt && isSafeRasterContentType(ct)) {
+                    const prevRevoke = activeBlobRevoke;
+                    if (prevRevoke && !activeBlobShared) {
+                      activeBlobShared = true;
+                      activeBlobRevoke = () => {
+                        window.setTimeout(prevRevoke, 60_000);
+                      };
+                    }
+                    window.open(cur, "_blank", "noopener,noreferrer");
+                  } else {
+                    void downloadAuthorizedAsset(url, downloadName).catch((err) =>
+                      props.onError(err instanceof Error ? err.message : "Could not download image"),
+                    );
                   }
-                  window.open(cur, "_blank", "noopener,noreferrer");
                   return;
                 }
                 void fetchAuthorizedBlobUrl(url)
                   .then((res) => {
-                    window.open(res.url, "_blank", "noopener,noreferrer");
-                    window.setTimeout(res.revoke, 60_000);
+                    if (!unsafeExt && isSafeRasterContentType(res.contentType)) {
+                      window.open(res.url, "_blank", "noopener,noreferrer");
+                      window.setTimeout(res.revoke, 60_000);
+                    } else {
+                      res.revoke();
+                      return downloadAuthorizedAsset(url, downloadName);
+                    }
                   })
                   .catch((err) =>
                     props.onError(err instanceof Error ? err.message : "Could not open image externally"),
@@ -601,6 +637,16 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
                     props.onError(err instanceof Error ? err.message : "Could not open image externally"),
                   );
               } else {
+                if (unsafeExt) {
+                  if (url.startsWith("/api/")) {
+                    void downloadAuthorizedAsset(url, downloadName).catch((err) =>
+                      props.onError(err instanceof Error ? err.message : "Could not download file"),
+                    );
+                    return;
+                  }
+                  props.onError("Blocked opening SVG/HTML directly in browser tab");
+                  return;
+                }
                 const safeOpen = safeExternalOpenUrl(url);
                 if (safeOpen) {
                   window.open(safeOpen, "_blank", "noopener,noreferrer");

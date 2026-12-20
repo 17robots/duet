@@ -665,13 +665,27 @@ fn hook_to_lower(s: str) str in region {
 
 fn normalize_shell_for_guard(raw_cmd: str) str in region {
   // Collapse whitespace (tabs/newlines/multiple spaces) to single spaces, lowercase ASCII,
+  // normalize shell subshell/substitution delimiters into `;` segment separators,
   // and strip simple backslash/quote obfuscation used to evade substring checks.
-  b := strings.make_builder(raw_cmd.len)
+  b := strings.make_builder(raw_cmd.len + 16)
   prev_space := true
   for i in 0..raw_cmd.len {
     ch := raw_cmd[i]
     if ch == '\\' || ch == '\'' || ch == '"' { continue }
-    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+    if ch == '\n' || ch == '\r' {
+      strings.push_byte(&b, ';')
+      prev_space = false
+      continue
+    }
+    if ch == '(' || ch == ')' || ch == '`' {
+      strings.push_byte(&b, ';')
+      prev_space = false
+      continue
+    }
+    if ch == '$' && i + 1 < raw_cmd.len && raw_cmd[i + 1] == '(' {
+      continue
+    }
+    if ch == ' ' || ch == '\t' {
       if !prev_space {
         strings.push_byte(&b, ' ')
         prev_space = true
@@ -683,6 +697,46 @@ fn normalize_shell_for_guard(raw_cmd: str) str in region {
     prev_space = false
   }
   return strings.trim(strings.text(&b))
+}
+
+// Strip leading env assignments (`FOO=1`) and wrapper commands (`env`, `command`, `nice`, `nohup`, `timeout 10`, `time`, `exec`)
+// so `env rm -rf /` or `FOO=1 git push --force` is inspected cleanly.
+fn strip_shell_wrappers(seg: str) str {
+  cur := strings.trim(seg)
+  for _ in 0..8 {
+    if cur.len == 0 { break }
+    sp := strings.find_byte(cur, ' ') catch cur.len
+    tok := cur[..sp]
+    rest := if sp < cur.len { strings.trim(cur[sp + 1..]) } else { "" }
+    if strings.contains(tok, "=") && tok[0] != '=' && tok[0] != '-' {
+      cur = rest
+      continue
+    }
+    if tok == "env" || tok == "command" || tok == "nice" || tok == "nohup" || tok == "time" || tok == "exec" ||
+      strings.ends_with(tok, "/env")
+    {
+      // Skip optional flags like `env -i` or `nice -n 10`
+      cur = rest
+      for cur.len > 0 && cur[0] == '-' {
+        sp2 := strings.find_byte(cur, ' ') catch cur.len
+        cur = if sp2 < cur.len { strings.trim(cur[sp2 + 1..]) } else { "" }
+      }
+      continue
+    }
+    if tok == "timeout" {
+      // Skip flags and duration argument
+      cur = rest
+      for cur.len > 0 && cur[0] == '-' {
+        sp2 := strings.find_byte(cur, ' ') catch cur.len
+        cur = if sp2 < cur.len { strings.trim(cur[sp2 + 1..]) } else { "" }
+      }
+      sp3 := strings.find_byte(cur, ' ') catch cur.len
+      cur = if sp3 < cur.len { strings.trim(cur[sp3 + 1..]) } else { "" }
+      continue
+    }
+    break
+  }
+  return cur
 }
 
 fn shell_has_rm_rf(norm: str) bool {
@@ -697,7 +751,7 @@ fn shell_has_rm_rf(norm: str) bool {
         break
       }
     }
-    seg := strings.trim(norm[pos..seg_end])
+    seg := strip_shell_wrappers(norm[pos..seg_end])
     if seg == "rm" || strings.starts_with(seg, "rm ") || strings.contains(seg, "/rm ") {
       has_r := false
       has_f := false
@@ -739,7 +793,7 @@ fn shell_has_dangerous_chmod(norm: str) bool {
         break
       }
     }
-    seg := strings.trim(norm[pos..seg_end])
+    seg := strip_shell_wrappers(norm[pos..seg_end])
     if strings.starts_with(seg, "chmod ") || strings.contains(seg, "/chmod ") {
       has_r := false
       has_777 := false
@@ -756,7 +810,7 @@ fn shell_has_dangerous_chmod(norm: str) bool {
           for ci in 1..tok.len {
             if tok[ci] == 'r' { has_r = true }
           }
-        } else if tok == "777" || tok == "0777" || tok == "a+rwx" {
+        } else if tok == "777" || tok == "0777" || tok == "a+rwx" || tok == "a=rwx" || tok == "ugo+rwx" || tok == "ugo=rwx" {
           has_777 = true
         }
       }
@@ -779,11 +833,14 @@ fn shell_has_dangerous_git(norm: str) bool {
         break
       }
     }
-    seg := strings.trim(norm[pos..seg_end])
+    seg := strip_shell_wrappers(norm[pos..seg_end])
     if strings.starts_with(seg, "git ") || strings.contains(seg, "/git ") {
-      if strings.contains(seg, " push ") &&
-        (strings.contains(seg, " --force") || strings.contains(seg, " -f ") || strings.ends_with(seg, " -f")) {
-        return true
+      if strings.contains(seg, " push ") {
+        if strings.contains(seg, " --force") || strings.contains(seg, " -f ") || strings.ends_with(seg, " -f") ||
+          strings.contains(seg, " +") || strings.contains(seg, " --delete")
+        {
+          return true
+        }
       }
       if strings.contains(seg, " reset ") && strings.contains(seg, " --hard") { return true }
       if strings.contains(seg, " clean ") && (strings.contains(seg, " -f") || strings.contains(seg, " --force")) { return true }
@@ -795,18 +852,49 @@ fn shell_has_dangerous_git(norm: str) bool {
   return false
 }
 
+fn shell_has_dangerous_segment_op(norm: str) bool {
+  pos: usize = 0
+  for pos < norm.len {
+    seg_end := norm.len
+    for k in pos..norm.len {
+      ch := norm[k]
+      if ch == ';' || ch == '&' || ch == '|' {
+        seg_end = k
+        break
+      }
+    }
+    seg := strip_shell_wrappers(norm[pos..seg_end])
+    if strings.starts_with(seg, "sudo ") || seg == "sudo" ||
+      strings.starts_with(seg, "doas ") || strings.starts_with(seg, "pkexec ") ||
+      strings.starts_with(seg, "eval ") ||
+      strings.starts_with(seg, "mkfs") || strings.contains(seg, "/mkfs") ||
+      (strings.starts_with(seg, "dd ") && strings.contains(seg, "if=")) ||
+      (strings.starts_with(seg, "find ") && (strings.contains(seg, " -delete") || strings.contains(seg, " -exec rm"))) ||
+      ((strings.starts_with(seg, "xargs ") || strings.contains(seg, " xargs ")) &&
+        (strings.contains(seg, " rm ") || strings.ends_with(seg, " rm"))) ||
+      ((strings.starts_with(seg, "sh -c ") || strings.starts_with(seg, "bash -c ") || strings.starts_with(seg, "zsh -c ") ||
+        strings.starts_with(seg, "/bin/sh -c ") || strings.starts_with(seg, "/bin/bash -c ")) &&
+        (strings.contains(seg, "rm ") || strings.contains(seg, "git push") || strings.contains(seg, "sudo") ||
+          strings.contains(seg, "curl ") || strings.contains(seg, "wget ") || strings.contains(seg, "base64")))
+    {
+      return true
+    }
+    if seg_end >= norm.len { break }
+    pos = seg_end + 1
+  }
+  return false
+}
+
 fn is_dangerous_shell_cmd(raw_cmd: str) bool in region {
   low := normalize_shell_for_guard(raw_cmd)
   if low.len == 0 { return false }
-  if shell_has_rm_rf(low) || shell_has_dangerous_git(low) || shell_has_dangerous_chmod(low) { return true }
+  if shell_has_rm_rf(low) || shell_has_dangerous_git(low) || shell_has_dangerous_chmod(low) || shell_has_dangerous_segment_op(low) {
+    return true
+  }
   if strings.contains(low, "rm -rf") || strings.contains(low, "rm -fr") ||
     strings.contains(low, "git push --force") || strings.contains(low, "git push -f") ||
     strings.contains(low, "git reset --hard") || strings.contains(low, "git clean -f") ||
     strings.contains(low, "git checkout -- .") ||
-    strings.starts_with(low, "sudo ") || strings.contains(low, " sudo ") || strings.contains(low, ";sudo ") || strings.contains(low, "&sudo ") || strings.contains(low, "|sudo ") || strings.contains(low, "(sudo ") || strings.contains(low, "`sudo ") ||
-    strings.starts_with(low, "doas ") || strings.contains(low, " doas ") ||
-    strings.starts_with(low, "pkexec ") || strings.contains(low, " pkexec ") ||
-    strings.starts_with(low, "eval ") || strings.contains(low, "; eval ") || strings.contains(low, "&& eval ") ||
     strings.contains(low, "drop table") || strings.contains(low, "drop database") ||
     strings.contains(low, "truncate ") || strings.contains(low, "mkfs") ||
     strings.contains(low, "dd if=") || strings.contains(low, "chmod -r 777") ||
@@ -815,7 +903,9 @@ fn is_dangerous_shell_cmd(raw_cmd: str) bool in region {
     strings.contains(low, "| zsh") || strings.contains(low, "|zsh") ||
     strings.contains(low, "| /bin/sh") || strings.contains(low, "| /bin/bash") ||
     strings.contains(low, "| /usr/bin/env sh") || strings.contains(low, "| /usr/bin/env bash") ||
-    strings.contains(low, ":(){") {
+    strings.contains(low, "bash <") || strings.contains(low, "sh <") ||
+    strings.contains(low, ".duet/secrets") ||
+    strings.contains(low, ":;;") || strings.contains(low, ":(){") {
     return true
   }
   return false
@@ -834,8 +924,9 @@ fn is_readonly_duet_mcp_tool(tool_name: str) bool {
 }
 
 fn is_readonly_tool_name(name: str) bool {
+  // Note: WebFetch is excluded because outbound HTTP fetches can exfiltrate data or probe internal services in read_only mode.
   if name == "Read" || name == "Glob" || name == "Grep" || name == "LS" ||
-    name == "WebFetch" || name == "WebSearch" || name == "TodoRead" ||
+    name == "WebSearch" || name == "TodoRead" ||
     name == "TodoWrite" || name == "TaskList" || name == "TaskGet" ||
     name == "NotebookRead" ||
     name == "read_file" || name == "search_web" || name == "list_resources" ||
@@ -860,19 +951,29 @@ fn is_edit_tool_name(name: str) bool {
     name == "write_to_file" || name == "replace_file_content" || name == "multi_replace_file_content"
 }
 
-fn is_protected_edit_target(path: str) bool {
+fn has_protected_edit_segment(path: str) bool {
   if path.len == 0 { return false }
   start: usize = 0
   for i in 0..(path.len + 1) {
     if i == path.len || path[i] == '/' || path[i] == '\\' {
       seg := path[start..i]
-      if eq_ascii_ci(seg, ".duet") || eq_ascii_ci(seg, ".git") ||
+      if eq_ascii_ci(seg, ".duet") || eq_ascii_ci(seg, ".git") || eq_ascii_ci(seg, ".jj") ||
         eq_ascii_ci(seg, "duet.dcf") || eq_ascii_ci(seg, ".duet.dcf")
       {
         return true
       }
       start = i + 1
     }
+  }
+  return false
+}
+
+fn is_protected_edit_target(path: str) bool {
+  if has_protected_edit_segment(path) { return true }
+  // Resolve symlinks on existing/parent paths so a repo symlink to .duet/.git/.jj cannot bypass protection.
+  region {
+    canon := canonical_parent_path(path)
+    if canon.len > 0 && has_protected_edit_segment(canon) { return true }
   }
   return false
 }
@@ -933,8 +1034,7 @@ fn hook_remember_tool_allowed(run_id: str, tool_name: str) in region {
 
 fn post_hook_audit(base_url: str, run_id: str, tool: str, detail: str, decision: str, reason: str) in region {
   if base_url.len == 0 { return }
-  clipped := detail
-  if clipped.len > 180 { clipped = clipped[..180] }
+  clipped := truncate_utf8_bytes(detail, 180)
   body := json.marshal<ApprovalAuditEntry>(ApprovalAuditEntry{
     ts: unix_ms(),
     run_id: run_id,
@@ -1008,15 +1108,17 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     print_hook_decision(is_antigravity, "deny", "Invalid DUET_RUN_ID")
     return 0
   }
-  // Read full PreToolUse JSON payload from stdin
-  b := strings.make_builder(512)
-  for {
-    line := console.read_line() catch { break }
-    if line.len == 0 { break }
-    strings.push(&b, line)
-    if line[line.len - 1] != '\n' {
-      strings.push_byte(&b, '\n')
-    }
+  // Read full PreToolUse JSON payload from stdin using raw io.read so blank lines never truncate JSON.
+  b := strings.make_builder(1024)
+  in_buf: [4096]u8
+  const MaxHookStdinBytes: usize = 2 * MiB
+  for strings.len(&b) < MaxHookStdinBytes {
+    rn := io.read(console.stdin(), in_buf[..]) catch 0
+    if rn == 0 { break }
+    take := rn
+    avail := MaxHookStdinBytes - strings.len(&b)
+    if take > avail { take = avail }
+    strings.push(&b, strings.from_bytes(in_buf[..take]))
   }
   raw_in := strings.trim(strings.text(&b))
   if raw_in.len == 0 {
@@ -1051,9 +1153,15 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   }
   if tool_name.len == 0 { tool_name = "Tool" }
 
-  // If no Duet run context is attached, fail open cleanly so standalone CLI/IDE usage never hangs or alters rules.
+  // If no Duet run context is attached: allow standalone Antigravity CLI when DUET_URL is also unset,
+  // but fail closed when invoked from inside a Duet-spawned agent (DUET_URL set) or Claude hook.
   if run_id.len == 0 {
-    print_hook_decision(is_antigravity, "allow", "")
+    duet_url_env := process.environment_or("DUET_URL", "")
+    if is_antigravity && duet_url_env.len == 0 {
+      print_hook_decision(is_antigravity, "allow", "")
+      return 0
+    }
+    print_hook_decision(is_antigravity, "deny", "Missing DUET_RUN_ID in hook environment")
     return 0
   }
 
@@ -1479,7 +1587,13 @@ fn main() i32 {
     if sub == "delegate" { return cmd_delegate(eng, args[2..]) }
     if sub == "serve" {
       port := eng_port(eng)
-      if port_override > 0 { port = port_override }
+      if port_override > 0 {
+        port = port_override
+        // Keep engine config port in sync so DUET_URL in spawned agents and /api/bootstrap report the actual port.
+        sync.lock(&eng.config_lock)
+        eng.config_box.value.port = port
+        sync.unlock(&eng.config_lock)
+      }
       if launch_app || launch_open {
         spawn_desktop_app(port, launch_app)
       }

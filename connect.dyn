@@ -217,18 +217,24 @@ fn generate_random_hex(num_bytes: usize) str in region {
 }
 
 // Human-friendly 8-char code ("A7K9-M3P2") without visually ambiguous O/0/I/1/L.
+// Uses rejection sampling (< 248, multiple of 31) to avoid modulo bias.
 fn generate_pairing_code() str in region {
   alphabet := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-  raw: [8]u8
-  if !read_random_bytes(raw[..]) { return "" }
+  limit: u8 = 248 // 8 * 31
   out := #alloc([]u8, 9)
-  for i in 0..4 {
-    out[i] = alphabet[#cast(usize, raw[i]) % alphabet.len]
+  pos: usize = 0
+  buf: [32]u8
+  for pos < 8 {
+    if !read_random_bytes(buf[..]) { return "" }
+    for b in buf {
+      if b >= limit { continue }
+      dst_idx := if pos < 4 { pos } else { pos + 1 }
+      out[dst_idx] = alphabet[#cast(usize, b) % alphabet.len]
+      pos += 1
+      if pos >= 8 { break }
+    }
   }
   out[4] = '-'
-  for i in 0..4 {
-    out[5 + i] = alphabet[#cast(usize, raw[4 + i]) % alphabet.len]
-  }
   return strings.from_bytes(out)
 }
 

@@ -1,10 +1,10 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { type AuthImageSource, duetApi } from "./api";
 import { MarkdownView } from "./MarkdownView";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost } from "./types";
 
 export interface ExtractedProposedPlan {
@@ -107,12 +107,26 @@ export function ProposedPlanCard({
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState("");
   const [saveErr, setSaveErr] = useState("");
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
     await Clipboard.setStringAsync(plan.content);
     void Haptics.selectionAsync();
     setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1600);
   };
 
   const handleSave = async () => {
@@ -315,7 +329,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 9,
     fontSize: 12,
-    fontFamily: "monospace",
+    fontFamily: MONO_FONT,
   },
   saveGoBtn: {
     height: 34,

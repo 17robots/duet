@@ -109,6 +109,9 @@ struct EventRingHalfBox {
 
 nocopy struct Engine {
   config_lock: sync.Mutex,
+  cfg_mutate_lock: sync.Mutex,
+  cfg_mutate_cond: sync.Condition,
+  cfg_mutate_busy: bool,
   config_cond: sync.Condition,
   config_writing: bool,
   config_write_seq: u64,
@@ -506,6 +509,8 @@ fn init_engine_with_opts(
       db_path = strings.format("{}/.local/share/duet/duet.sqlite3", home)
     }
   }
+  // Keep resolved DB path in config so Python helpers (usage dashboard, vault, PRs) always open the exact DB.
+  cfg.database = db_path
   init_pair_rate_limiter()
   init_relay_globals()
   init_import_globals()
@@ -826,65 +831,78 @@ fn init_engine_with_opts(
   sq_execute(db, `CREATE TABLE IF NOT EXISTS schedule_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', signature_ok INTEGER NOT NULL DEFAULT 1, payload_preview TEXT NOT NULL DEFAULT '', rendered_prompt TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE TABLE IF NOT EXISTS workflow_questions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, workflow_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'decision', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', choices_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', answer_choice TEXT NOT NULL DEFAULT '', answer_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, answered_at INTEGER NOT NULL DEFAULT 0);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(run_id UNINDEXED, title, content, tokenize='unicode61');`, schema_buf[..]) catch {}
+  // Drop legacy triggers that scanned `WHERE run_id = ?` (O(N) full-table FTS5 scan under eng.db_gate)
+  // and install O(log N) rowid-keyed triggers using runs.rowid as messages_fts.rowid.
+  sq_execute(db, `DROP TRIGGER IF EXISTS trg_runs_fts_ins; DROP TRIGGER IF EXISTS trg_runs_fts_upd; DROP TRIGGER IF EXISTS trg_runs_fts_del; DROP TRIGGER IF EXISTS trg_steps_fts_ins; DROP TRIGGER IF EXISTS trg_steps_fts_upd; DROP TRIGGER IF EXISTS trg_steps_fts_del;`, schema_buf[..]) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_runs_fts_ins AFTER INSERT ON runs BEGIN
-       DELETE FROM messages_fts WHERE run_id = NEW.id;
-       INSERT INTO messages_fts(run_id, title, content) VALUES (NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note);
+    `CREATE TRIGGER trg_runs_fts_ins AFTER INSERT ON runs BEGIN
+       DELETE FROM messages_fts WHERE rowid = NEW.rowid;
+       INSERT INTO messages_fts(rowid, run_id, title, content) VALUES (NEW.rowid, NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note);
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_runs_fts_upd AFTER UPDATE OF title, prompt, settle_note ON runs BEGIN
-       DELETE FROM messages_fts WHERE run_id = OLD.id;
-       INSERT INTO messages_fts(run_id, title, content)
-       VALUES (NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note || ' ' || COALESCE((SELECT group_concat(prompt || ' ' || output, ' ') FROM run_steps WHERE run_id = NEW.id), ''));
+    `CREATE TRIGGER trg_runs_fts_upd AFTER UPDATE OF title, prompt, settle_note ON runs BEGIN
+       DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+       INSERT INTO messages_fts(rowid, run_id, title, content)
+       VALUES (NEW.rowid, NEW.id, NEW.title, NEW.prompt || ' ' || NEW.settle_note || ' ' || COALESCE((SELECT group_concat(prompt || ' ' || output, ' ') FROM run_steps WHERE run_id = NEW.id), ''));
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_runs_fts_del AFTER DELETE ON runs BEGIN
-       DELETE FROM messages_fts WHERE run_id = OLD.id;
+    `CREATE TRIGGER trg_runs_fts_del AFTER DELETE ON runs BEGIN
+       DELETE FROM messages_fts WHERE rowid = OLD.rowid;
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_steps_fts_ins AFTER INSERT ON run_steps BEGIN
-       DELETE FROM messages_fts WHERE run_id = NEW.run_id;
-       INSERT INTO messages_fts(run_id, title, content)
-       SELECT r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
+    `CREATE TRIGGER trg_steps_fts_ins AFTER INSERT ON run_steps BEGIN
+       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = NEW.run_id);
+       INSERT INTO messages_fts(rowid, run_id, title, content)
+       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
        FROM runs r WHERE r.id = NEW.run_id;
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_steps_fts_upd AFTER UPDATE OF prompt, output ON run_steps BEGIN
-       DELETE FROM messages_fts WHERE run_id = NEW.run_id;
-       INSERT INTO messages_fts(run_id, title, content)
-       SELECT r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
+    `CREATE TRIGGER trg_steps_fts_upd AFTER UPDATE OF prompt, output ON run_steps BEGIN
+       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = NEW.run_id);
+       INSERT INTO messages_fts(rowid, run_id, title, content)
+       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
        FROM runs r WHERE r.id = NEW.run_id;
      END;`,
     schema_buf[..],
   ) catch {}
   sq_execute(
     db,
-    `CREATE TRIGGER IF NOT EXISTS trg_steps_fts_del AFTER DELETE ON run_steps BEGIN
-       DELETE FROM messages_fts WHERE run_id = OLD.run_id;
-       INSERT INTO messages_fts(run_id, title, content)
-       SELECT r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
+    `CREATE TRIGGER trg_steps_fts_del AFTER DELETE ON run_steps
+     WHEN EXISTS (SELECT 1 FROM runs WHERE id = OLD.run_id) BEGIN
+       DELETE FROM messages_fts WHERE rowid = (SELECT rowid FROM runs WHERE id = OLD.run_id);
+       INSERT INTO messages_fts(rowid, run_id, title, content)
+       SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
        FROM runs r WHERE r.id = OLD.run_id;
      END;`,
     schema_buf[..],
   ) catch {}
-  // One-time backfill of messages_fts for existing databases where FTS table is empty
+  // One-time migration/backfill so messages_fts.rowid matches runs.rowid cleanly
   sq_execute(
     db,
-    `INSERT INTO messages_fts(run_id, title, content)
-     SELECT r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
+    `DELETE FROM messages_fts
+     WHERE EXISTS (
+       SELECT 1 FROM messages_fts f LEFT JOIN runs r ON r.rowid = f.rowid
+       WHERE r.id IS NULL OR r.id != f.run_id LIMIT 1
+     );`,
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    `INSERT INTO messages_fts(rowid, run_id, title, content)
+     SELECT r.rowid, r.id, r.title, r.prompt || ' ' || r.settle_note || ' ' || COALESCE((SELECT group_concat(s.prompt || ' ' || s.output, ' ') FROM run_steps s WHERE s.run_id = r.id), '')
      FROM runs r
      WHERE NOT EXISTS (SELECT 1 FROM messages_fts LIMIT 1);`,
     schema_buf[..],
@@ -899,6 +917,7 @@ fn init_engine_with_opts(
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_parent_created ON runs(parent_run_id, created_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_external_ref ON runs(external_ref);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_external_ref_uniq ON runs(external_ref) WHERE external_ref != '';", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_workspace ON runs(workspace, archived);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at);", schema_buf[..]) catch {}
@@ -974,6 +993,9 @@ fn init_engine_with_opts(
 
   eng := #alloc(Engine)
   eng.config_lock = sync.mutex()
+  eng.cfg_mutate_lock = sync.mutex()
+  eng.cfg_mutate_cond = sync.condition()
+  eng.cfg_mutate_busy = false
   eng.config_cond = sync.condition()
   eng.config_writing = false
   eng.config_write_seq = 0
@@ -1007,6 +1029,22 @@ fn init_engine_with_opts(
   eng.term_seq = 0
   eng.last_event_id = query_max_event_id(eng)
   return eng
+}
+
+fn cfg_mutate_gate_enter(eng: *Engine) {
+  sync.lock(&eng.cfg_mutate_lock)
+  for eng.cfg_mutate_busy {
+    _ = sync.condition_wait_timeout(&eng.cfg_mutate_cond, &eng.cfg_mutate_lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  eng.cfg_mutate_busy = true
+  sync.unlock(&eng.cfg_mutate_lock)
+}
+
+fn cfg_mutate_gate_leave(eng: *Engine) {
+  sync.lock(&eng.cfg_mutate_lock)
+  eng.cfg_mutate_busy = false
+  sync.condition_broadcast(&eng.cfg_mutate_cond)
+  sync.unlock(&eng.cfg_mutate_lock)
 }
 
 fn invalidate_providers_cache(eng: *Engine) {
@@ -1099,6 +1137,7 @@ fn close_engine(eng: *Engine) {
   eng.workflows_cache = JsonCache{}
   eng.ring_halves[0] = EventRingHalfBox{}
   eng.ring_halves[1] = EventRingHalfBox{}
+  shutdown_all_terminals(eng)
   for *ts in eng.terminals[..] {
     ts.* = TerminalSlot{}
   }
@@ -1534,6 +1573,14 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
 
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
+    tx_buf: [256]u8
+    try sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..])
+    tx_committed := false
+    defer {
+      if !tx_committed {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      }
+    }
 
     prep_run := try sq_prepare(
       eng.db,
@@ -1616,6 +1663,8 @@ fn insert_run(eng: *Engine, run: RunRecord, steps: []StepRecord) !io.IoErr {
         step.seq,
       )
     }
+    try sq_execute(eng.db, "COMMIT;", tx_buf[..])
+    tx_committed = true
   }
 }
 
@@ -2173,7 +2222,9 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
   tx_buf: [256]u8
   sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
+  // Delete `runs` BEFORE `run_steps` so trg_steps_fts_del skips O(N) per-step FTS rebuilds.
   del_sqls: [10]str = [
+    "DELETE FROM runs WHERE id = ?1",
     "DELETE FROM events WHERE run_id = ?1",
     "DELETE FROM run_steps WHERE run_id = ?1",
     "DELETE FROM run_prompts WHERE run_id = ?1",
@@ -2183,7 +2234,6 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
     "DELETE FROM guest_messages WHERE run_id = ?1",
     "DELETE FROM guest_shares WHERE run_id = ?1",
     "DELETE FROM workflow_questions WHERE run_id = ?1",
-    "DELETE FROM runs WHERE id = ?1",
   ]
   for sql in del_sqls {
     prep := sq_prepare(eng.db, sql) catch { continue }
@@ -4140,11 +4190,16 @@ fn compact_run_db(
   insert_seq := max_seq + 1
   if insert_seq <= #cast(i64, steps.len) { insert_seq = #cast(i64, steps.len) + 1 }
   bump_pending_step_id: str = ""
+  compact_ts: i64 = now
   if is_auto && steps.len > 0 {
     tail := steps[steps.len - 1]
-    if tail.status == "pending" && strings.starts_with(tail.step_id, "steer_") {
+    if (tail.status == "pending" || tail.status == "running") && strings.starts_with(tail.step_id, "steer_") {
       insert_seq = tail.seq
       bump_pending_step_id = tail.step_id
+      // Order compact checkpoint strictly BEFORE the triggering steer turn (ORDER BY started_at ASC, seq ASC)
+      if tail.started_at > 1 {
+        compact_ts = tail.started_at - 1
+      }
     }
   }
   c_step_id := strings.format("compact_{}", insert_seq)
@@ -4159,6 +4214,11 @@ fn compact_run_db(
   est_tok: i64 = #cast(i64, (summary.len + 3) / 4)
 
   sqlite.checkout(&eng.db_gate)
+  tx_buf: [256]u8
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
   if bump_pending_step_id.len > 0 {
     p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch {
       break sqlite.Prepared{}
@@ -4177,23 +4237,38 @@ fn compact_run_db(
       started_at, finished_at, seq
     ) VALUES(?1, ?2, ?3, 'compact', ?4, ?5, '[]', ?6, '', '', 'completed', 0, 1, 0, 1, ?7, '', ?8, ?8, ?9)`,
   ) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     sqlite.checkin(&eng.db_gate)
     fail .InvalidInput
   }
   s_ins := p_ins.statement
-  sqlite.run(&s_ins, run_id, c_step_id, c_title, prov, model, c_prompt, summary, now, insert_seq) catch {}
+  ins_ok := true
+  sqlite.run(&s_ins, run_id, c_step_id, c_title, prov, model, c_prompt, summary, compact_ts, insert_seq) catch {
+    ins_ok = false
+  }
   sqlite.finalize(&s_ins)
+  if !ins_ok {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
 
   p_upd := sq_prepare(
     eng.db,
     "UPDATE runs SET session_id = '', context_tokens = ?1, status = CASE WHEN status = 'failed' THEN 'completed' ELSE status END, error = CASE WHEN status = 'failed' THEN '' ELSE error END, updated_at = ?2 WHERE id = ?3",
   ) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
     sqlite.checkin(&eng.db_gate)
     fail .InvalidInput
   }
   s_upd := p_upd.statement
   sqlite.run(&s_upd, est_tok, now, run_id) catch {}
   sqlite.finalize(&s_upd)
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
   sqlite.checkin(&eng.db_gate)
   notify_events(eng)
 
@@ -5046,7 +5121,30 @@ fn replace_imported_steps_db(
       }
     }
 
+    // Re-verify under db_gate that no local steer/coordinator started while external source was being read.
+    if has_local_running_child(eng, run_id) || has_active_coordinator(eng, run_id) {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return
+    }
+    has_active_steer := false
+    p_st := sq_prepare(
+      eng.db,
+      "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'steer_%' AND status IN ('pending', 'running') LIMIT 1",
+    ) catch { break sqlite.Prepared{} }
+    if p_st.statement.handle != nil {
+      s_st := p_st.statement
+      has_active_steer = sqlite.first(&s_st, run_id) catch false
+      sqlite.finalize(&s_st)
+    }
+    if has_active_steer {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return
+    }
+
+    pushed_ids: []i64
+    pushed_count: usize = 0
     if best_matched < activities.len {
+      pushed_ids = #alloc([]i64, activities.len - best_matched)
       prep_ev_ins := sq_prepare(
         eng.db,
         "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -5059,6 +5157,8 @@ fn replace_imported_steps_db(
         ev := activities[i]
         ev_id := next_event_id(eng)
         sqlite.run(&stmt_ev_ins, ev_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+        pushed_ids[pushed_count] = ev_id
+        pushed_count += 1
       }
       sqlite.finalize(&stmt_ev_ins)
     }
@@ -5094,6 +5194,16 @@ fn replace_imported_steps_db(
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
+    // Mirror newly committed imported activity events into the live SSE ring buffer so SSE fast-path never skips them.
+    if pushed_count > 0 {
+      sync.lock(&eng.lock)
+      for j in 0..pushed_count {
+        ev := activities[best_matched + j]
+        push_event_ring_locked(eng, pushed_ids[j], run_id, ev.step_id, ev.kind, ev.text, ev.ts)
+      }
+      sync.condition_broadcast(&eng.event_cond)
+      sync.unlock(&eng.lock)
+    }
   }
 }
 
@@ -5124,6 +5234,7 @@ fn set_kv_setting_db(eng: *Engine, key: str, val: str) {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, key, val, now) catch {}
+  invalidate_app_settings_cache(eng)
 }
 
 fn create_pairing_code_db(eng: *Engine, code: str, ttl_ms: i64) i64 {

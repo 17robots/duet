@@ -528,10 +528,20 @@ export function ModelPicker(props: ModelPickerProps) {
                           return (
                             <div
                               class={`menu-row mp-item ${isSel() ? "active" : ""}`}
+                              role="button"
+                              tabindex={0}
+                              aria-pressed={isSel() ? "true" : "false"}
                               style={`display:flex;align-items:center;gap:6px;cursor:pointer;${hidden() ? "opacity:0.5;" : ""}`}
                               onClick={() => {
                                 props.onChange(group.prov.id, m.id);
                                 setOpen(false);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  props.onChange(group.prov.id, m.id);
+                                  setOpen(false);
+                                }
                               }}
                             >
                               <ProviderIcon

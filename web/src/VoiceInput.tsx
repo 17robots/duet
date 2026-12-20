@@ -473,7 +473,7 @@ export function ReadAloudBar(props: ReadAloudBarProps) {
     <Show when={ttsState().active || props.alwaysShow}>
       <div
         class={`read-aloud-bar ${props.class ?? ""}`}
-        style="position:fixed;bottom:18px;right:20px;z-index:950;max-width:520px;width:calc(100vw - 36px);background:var(--surface-elevated);border:1px solid var(--border-strong);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:9px 12px;display:flex;flex-direction:column;gap:7px;font-size:12px;color:var(--text);"
+        style="position:fixed;bottom:18px;right:20px;z-index:var(--z-floating, 50);max-width:520px;width:calc(100vw - 36px);background:var(--surface-elevated);border:1px solid var(--border-strong);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.45);padding:9px 12px;display:flex;flex-direction:column;gap:7px;font-size:12px;color:var(--text);"
       >
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span
@@ -1314,7 +1314,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
       <Show when={settingsOpen()}>
         <div
           class="glass-menu"
-          style="position:absolute;bottom:calc(100% + 8px);right:0;z-index:900;width:320px;max-height:460px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;"
+          style="position:absolute;bottom:calc(100% + 8px);right:0;z-index:var(--z-popover, 120);width:320px;max-height:460px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;"
         >
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <strong style="font-size:12.5px;">Voice &amp; Microphone</strong>

@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconBookmark, IconGitPr, IconSearch } from "./icons";
+import { attachModalFocusTrap } from "./modalFocus";
 import {
   type PrReference,
   fetchPrInspectCached,
@@ -87,6 +88,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   const [confirmBulkClose, setConfirmBulkClose] = createSignal(false);
 
   let searchInputRef: HTMLInputElement | undefined;
+  let dialogRef: HTMLDivElement | undefined;
   let loadSeq = 0;
 
   const extractPrLabels = (pr: PrSummary): string[] => {
@@ -410,6 +412,14 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     });
   };
 
+  createEffect(
+    () => props.open,
+    (isOpen) => {
+      if (!isOpen) return;
+      return attachModalFocusTrap(dialogRef, { initialFocus: () => searchInputRef });
+    },
+  );
+
   return (
     <Show when={props.open}>
       <div
@@ -419,9 +429,11 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="ql-modal"
           style="width:min(920px,94vw);max-height:84vh;display:flex;flex-direction:column;overflow:hidden;"
           role="dialog"
+          aria-modal="true"
           aria-label="Pull Requests Inbox"
           onMouseDown={(e) => e.stopPropagation()}
         >
@@ -516,7 +528,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               >
                 {loading() ? "Refreshing…" : "↻ Refresh"}
               </button>
-              <button type="button" class="icon-btn" title="Close (Esc)" onClick={() => props.onClose()}>
+              <button type="button" class="icon-btn" title="Close (Esc)" aria-label="Close Pull Requests Inbox" onClick={() => props.onClose()}>
                 ×
               </button>
             </div>
@@ -692,6 +704,8 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                     const tone = () => rowChecksTone(item());
                     return (
                       <div
+                        role="button"
+                        tabindex={0}
                         style={`display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:8px;border:1px solid ${selected() ? "rgba(251,113,133,0.55)" : "var(--border)"};background:${selected() ? "rgba(251,113,133,0.08)" : hovered() ? "rgba(255,255,255,0.04)" : "var(--surface)"};cursor:pointer;transition:background 100ms ease;`}
                         onPointerEnter={() => handleRowPointerEnter(item().rowKey)}
                         onPointerLeave={() => {
@@ -700,6 +714,13 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                         onClick={() => {
                           props.onOpenPr(item().ref, item().dir);
                           props.onClose();
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault();
+                            props.onOpenPr(item().ref, item().dir);
+                            props.onClose();
+                          }
                         }}
                       >
                         {/* Drag-select checkbox handle */}

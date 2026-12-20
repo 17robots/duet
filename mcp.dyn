@@ -553,12 +553,45 @@ fn cmd_mcp_server() i32 in region {
   base_url := trim_trailing_slash(process.environment_or("DUET_URL", "http://127.0.0.1:4321"))
   run_id := process.environment_or("DUET_RUN_ID", "")
 
+  // Read raw bytes from stdin fd 0 so empty/blank lines (`\n`) never cause premature EOF exit.
+  pending := strings.make_builder(4096)
+  read_buf: [4096]u8
+  eof := false
+
   for {
-    region {
-      line := console.read_line() catch {
+    line: str = ""
+    has_line := false
+    for !has_line {
+      cur := strings.text(&pending)
+      nl_idx := strings.find_byte(cur, '\n') catch cur.len
+      if nl_idx < cur.len {
+        line = #clone(cur[..nl_idx])
+        rem := #clone(cur[(nl_idx + 1)..])
+        strings.clear(&pending)
+        if rem.len > 0 { strings.push(&pending, rem) }
+        has_line = true
         break
       }
-      if line.len == 0 { break }
+      if eof {
+        if cur.len > 0 {
+          line = #clone(cur)
+          strings.clear(&pending)
+          has_line = true
+        }
+        break
+      }
+      rn := io.read(console.stdin(), read_buf[..]) catch 0
+      if rn == 0 {
+        eof = true
+      } else {
+        // Guard against unbounded single-line memory exhaustion (8 MiB max JSON-RPC message)
+        if strings.len(&pending) < 8 * MiB {
+          strings.push(&pending, strings.from_bytes(read_buf[..rn]))
+        }
+      }
+    }
+    if !has_line { break }
+    region {
       trimmed := strings.trim(line)
       if trimmed.len == 0 { continue }
 

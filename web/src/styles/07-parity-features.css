@@ -9,7 +9,7 @@
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.64);
-  z-index: 900;
+  z-index: var(--z-modal, 200);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -85,7 +85,7 @@ mark.duet-find-mark.active {
 /* === Floating Selection Actions Popover (Cite / Side chat / Read from here) === */
 .selection-popover {
   position: fixed;
-  z-index: 860;
+  z-index: var(--z-popover, 120);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -228,7 +228,7 @@ mark.duet-find-mark.active {
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 820;
+  z-index: var(--z-floating, 50);
   width: 420px;
   height: 280px;
   border-radius: 10px;
@@ -256,7 +256,7 @@ mark.duet-find-mark.active {
   left: 50%;
   transform: translateX(-50%);
   bottom: 18px;
-  z-index: 840;
+  z-index: var(--z-floating, 50);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -406,4 +406,96 @@ mark.duet-find-mark.active {
   border-bottom: 1px solid var(--border);
   font-size: 11px;
   color: var(--text-soft);
+}
+
+/* LD-3: Brief highlight flash when jumping to a matched Settings search section */
+.settings-search-flash {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  transition: outline-color 220ms var(--ease), box-shadow 220ms var(--ease);
+}
+
+/* LD-2: Reveal hover-only controls on keyboard :focus-within */
+.tp-header:focus-within .tp-quiet-meta,
+.tp-header:focus-within .tp-hover-only,
+.diff-line:focus-within .diff-comment-btn,
+.diff-split-cell:focus-within .diff-comment-btn,
+.ov-window-slot:focus-within .ov-card-actions,
+.turn-block:focus-within .turn-copy-btn,
+.msg-user-wrap:focus-within .msg-icon-btn,
+.msg-bubble-wrap:focus-within .msg-icon-btn {
+  opacity: 1 !important;
+  pointer-events: auto !important;
+}
+
+/* LD-2: Reveal hover-only controls permanently on touch / coarse pointer devices */
+@media (hover: none) {
+  .tp-quiet-meta,
+  .tp-hover-only,
+  .diff-comment-btn,
+  .ov-card-actions,
+  .turn-copy-btn,
+  .msg-icon-btn {
+    opacity: 1 !important;
+    pointer-events: auto !important;
+  }
+}
+
+/* LD-1: Responsive layout adjustments for tablet & compact viewports */
+@media (max-width: 900px) {
+  .chrome-bar {
+    padding: 0 8px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .chrome-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .chrome-right {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .settings-layout {
+    grid-template-columns: 175px minmax(0, 1fr);
+  }
+  .floating-mini-player {
+    width: min(360px, calc(100vw - 24px));
+    height: min(240px, 42vh);
+    right: 12px;
+    bottom: 12px;
+  }
+}
+
+@media (max-width: 680px) {
+  .chrome-bar {
+    height: auto;
+    min-height: 40px;
+    padding: 4px 8px;
+    flex-wrap: wrap;
+  }
+  .settings-layout {
+    display: flex;
+    flex-direction: column;
+    grid-template-columns: 1fr;
+  }
+  .settings-nav {
+    width: 100%;
+    max-height: 168px;
+    overflow-y: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .floating-mini-player {
+    width: calc(100vw - 20px);
+    height: min(220px, 38vh);
+    right: 10px;
+    left: 10px;
+    bottom: 10px;
+  }
+  .welcome-clone-grid {
+    grid-template-columns: 1fr !important;
+  }
 }

@@ -3,7 +3,9 @@
 // - html-preview: headless PNG render + exact contentHeight + console capture
 // - Shared browser automation: status, open, snapshot (@e1.. refs), click, fill, press, evaluate, screenshot, close
 
+import dns from "node:dns";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 
@@ -112,6 +114,130 @@ async function getPages() {
   }
 }
 
+function getBlockedLocalPorts() {
+  const duetPort = Number(process.env.DUET_PORT || 4321);
+  const ports = new Set([4321, CDP_PORT]);
+  if (Number.isFinite(duetPort) && duetPort > 0) ports.add(duetPort);
+  return ports;
+}
+
+function parseIpv4Octets(ip) {
+  const parts = String(ip || "").split(".");
+  if (parts.length !== 4) return null;
+  const out = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function parseIpv6Groups(rawIp) {
+  let s = String(rawIp || "").toLowerCase().trim().replace(/^\[|\]$/g, "");
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx >= 0) s = s.slice(0, zoneIdx);
+  if (!s.includes(":")) return null;
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) into two hex groups
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIpv4Octets(s.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && left.length + right.length >= 8) return null;
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  const rawGroups = [...left, ...Array(missing).fill("0"), ...right];
+  if (rawGroups.length !== 8) return null;
+  const groups = [];
+  for (const g of rawGroups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    groups.push(parseInt(g, 16));
+  }
+  return groups;
+}
+
+function isBlockedIpv4Octets(octets, effPort) {
+  if (!octets) return true;
+  const [a, b, c, d] = octets;
+  // Unspecified 0.0.0.0/8
+  if (a === 0) return true;
+  // Link-local / cloud metadata 169.254.0.0/16
+  if (a === 169 && b === 254) return true;
+  // Alibaba Cloud metadata 100.100.100.200
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  // Loopback 127.0.0.0/8 on Duet / CDP ports
+  if (a === 127 && getBlockedLocalPorts().has(effPort)) return true;
+  return false;
+}
+
+function isBlockedResolvedAddress(rawIp, effPort) {
+  const ip = String(rawIp || "").toLowerCase().trim().replace(/^\[|\]$/g, "");
+  const zoneIdx = ip.indexOf("%");
+  const cleanIp = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+  const ipVer = net.isIP(cleanIp);
+  if (ipVer === 4) {
+    return isBlockedIpv4Octets(parseIpv4Octets(cleanIp), effPort);
+  }
+  if (ipVer === 6) {
+    const g = parseIpv6Groups(cleanIp);
+    if (!g) return true;
+    const allZero = g.every((x) => x === 0);
+    // Unspecified ::
+    if (allZero) return true;
+    // Loopback ::1 on Duet / CDP ports
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+      return getBlockedLocalPorts().has(effPort);
+    }
+    // Link-local fe80::/10
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+      return true;
+    }
+    // IPv4-mapped IPv6 ::ffff:a.b.c.d
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return isBlockedIpv4Octets([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff], effPort);
+    }
+    // IPv4-compatible IPv6 ::a.b.c.d
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && (g[6] !== 0 || g[7] > 1)) {
+      return isBlockedIpv4Octets([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff], effPort);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return isBlockedIpv4Octets([g[6] >> 8, g[6] & 0xff, g[7] >> 8, g[7] & 0xff], effPort);
+    }
+    return false;
+  }
+  return true;
+}
+
+const DNS_CACHE_TTL_MS = 10_000;
+const dnsLookupCache = new Map();
+
+async function lookupHostAddresses(host) {
+  const now = Date.now();
+  const cached = dnsLookupCache.get(host);
+  if (cached && now - cached.ts < DNS_CACHE_TTL_MS) {
+    return cached.addresses;
+  }
+  const records = await Promise.race([
+    dns.promises.lookup(host, { all: true }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("DNS timeout")), 4000)),
+  ]);
+  const addresses = Array.isArray(records) ? records.map((r) => String(r?.address || "")).filter(Boolean) : [];
+  dnsLookupCache.set(host, { ts: now, addresses });
+  return addresses;
+}
+
 function isObfuscatedIpHost(rawHost) {
   const h = String(rawHost || "").toLowerCase().replace(/\.+$/, "");
   if (!h) return false;
@@ -129,7 +255,13 @@ function isObfuscatedIpHost(rawHost) {
 function isIpv6MappedOrSpecial(host) {
   if (!host.includes(":")) return false;
   if (host === "::") return true;
-  if (host.startsWith("fe80:") || host === "fd00:ec2::254") return true;
+  const g = parseIpv6Groups(host);
+  if (!g) return true;
+  // Block link-local fe80::/10 and AWS IPv6 IMDS fd00:ec2::254
+  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+    return true;
+  }
   // Block all IPv4-mapped IPv6 (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6
   if (host.includes(":ffff:") || host.startsWith("::ffff:") || host.includes(".")) return true;
   // Block expanded IPv6 unspecified/loopback other than canonical "::1"
@@ -184,13 +316,123 @@ function isSafeNavigationUrl(rawUrl) {
   ) {
     return false;
   }
-  const duetPort = Number(process.env.DUET_PORT || 4321);
   const effPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
   const isLoop = host === "localhost" || host === "127.0.0.1" || host.startsWith("127.") || host === "::1";
-  if (isLoop && (effPort === duetPort || effPort === 4321 || effPort === CDP_PORT)) {
+  if (isLoop && getBlockedLocalPorts().has(effPort)) {
     return false;
   }
   return true;
+}
+
+async function isSafeNavigationUrlAsync(rawUrl) {
+  if (!isSafeNavigationUrl(rawUrl)) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const effPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  if (net.isIP(host)) {
+    return !isBlockedResolvedAddress(host, effPort);
+  }
+  if (host === "localhost") {
+    return !isBlockedResolvedAddress("127.0.0.1", effPort);
+  }
+  try {
+    const addresses = await lookupHostAddresses(host);
+    if (addresses.length === 0) return false;
+    for (const addr of addresses) {
+      if (isBlockedResolvedAddress(addr, effPort)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isBlockedEvaluateExpression(expr) {
+  const s = String(expr || "");
+  if (!s) return false;
+  const low = s.toLowerCase();
+  // Block dangerous non-http schemes
+  if (/\b(?:file|chrome|devtools|view-source):\/\//i.test(low)) return true;
+  // Block cloud metadata endpoints and obfuscated IP literals
+  if (
+    low.includes("169.254.") ||
+    low.includes("100.100.100.200") ||
+    low.includes("metadata.google.internal") ||
+    low.includes("metadata.goog") ||
+    low.includes("fd00:ec2::254") ||
+    low.includes("2130706433") ||
+    low.includes("2852039166") ||
+    low.includes("0x7f000001") ||
+    low.includes("0xa9fea9fe") ||
+    low.includes("0177.0.0.1")
+  ) {
+    return true;
+  }
+  // Block direct references to CDP inspection paths
+  if (/\/(?:json\/(?:list|version|new|activate|close)|devtools\/(?:browser|page))\b/i.test(low)) {
+    return true;
+  }
+  // Block explicit references to Duet or CDP ports
+  for (const port of getBlockedLocalPorts()) {
+    const portRe = new RegExp(`:${port}(?![0-9])`);
+    if (portRe.test(low)) return true;
+  }
+  return false;
+}
+
+async function attachNavigationGuard(cdp) {
+  await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
+  cdp.on("Fetch.requestPaused", (p) => {
+    const reqUrl = String(p?.request?.url || "");
+    if (
+      reqUrl.startsWith("data:") ||
+      reqUrl.startsWith("blob:") ||
+      reqUrl === "about:blank"
+    ) {
+      cdp.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
+      return;
+    }
+    isSafeNavigationUrlAsync(reqUrl)
+      .then((ok) => {
+        if (ok) {
+          return cdp.send("Fetch.continueRequest", { requestId: p.requestId });
+        }
+        return cdp.send("Fetch.failRequest", {
+          requestId: p.requestId,
+          errorReason: "BlockedByClient",
+        });
+      })
+      .catch(() => {
+        cdp
+          .send("Fetch.failRequest", {
+            requestId: p.requestId,
+            errorReason: "BlockedByClient",
+          })
+          .catch(() => {});
+      });
+  });
+}
+
+async function enforceCurrentPageSafe(cdp) {
+  const res = await cdp.send("Runtime.evaluate", {
+    expression: `location.href`,
+    returnByValue: true,
+  });
+  const href = String(res?.result?.value || "").trim();
+  if (!href || href === "about:blank") return href;
+  const safe = await isSafeNavigationUrlAsync(href);
+  if (!safe) {
+    await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+    throw new Error(
+      `Blocked page URL: current page navigated to disallowed target (${href.slice(0, 120)}); reset to about:blank`
+    );
+  }
+  return href;
 }
 
 async function launchChromeProcess(chrome, noSandbox) {
@@ -207,6 +449,7 @@ async function launchChromeProcess(chrome, noSandbox) {
     "--disable-sync",
     "--disable-default-apps",
     "--mute-audio",
+    "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND, MAP *.metadata.google.internal ~NOTFOUND, MAP metadata.goog ~NOTFOUND, MAP *.metadata.goog ~NOTFOUND",
     "--js-flags=--max-old-space-size=256",
     `--remote-debugging-port=${CDP_PORT}`,
     `--user-data-dir=${PROFILE_DIR}`,
@@ -221,7 +464,7 @@ async function launchChromeProcess(chrome, noSandbox) {
   }
   child.unref();
 
-  const waitSteps = noSandbox ? 40 : 20;
+  const waitSteps = 40;
   for (let i = 0; i < waitSteps; i++) {
     await new Promise((r) => setTimeout(r, 150));
     const pages = await getPages();
@@ -252,15 +495,14 @@ async function ensureChrome() {
     throw new Error("No Chrome/Chromium binary found (install google-chrome or chromium)");
   }
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
-  const forceNoSandbox = shouldDefaultNoSandbox();
-  pages = await launchChromeProcess(chrome, forceNoSandbox);
+  const useNoSandbox = shouldDefaultNoSandbox();
+  pages = await launchChromeProcess(chrome, useNoSandbox);
   if (pages !== null) return pages;
-  if (!forceNoSandbox) {
-    // Fallback only if kernel user namespaces prohibit Chrome's sandbox
-    pages = await launchChromeProcess(chrome, true);
-    if (pages !== null) return pages;
-  }
-  throw new Error("Timed out starting headless Chrome CDP server");
+  throw new Error(
+    useNoSandbox
+      ? "Timed out starting headless Chrome CDP server"
+      : "Timed out starting sandboxed headless Chrome CDP server (set DUET_BROWSER_NO_SANDBOX=1 only if kernel user namespaces are disabled)"
+  );
 }
 
 class CdpSession {
@@ -556,7 +798,7 @@ async function cmdStatus() {
 async function cmdOpen(flags) {
   const url = flags.url || flags._[0] || "";
   if (!url) throw new Error("open requires --url <url>");
-  if (!isSafeNavigationUrl(url)) {
+  if (!(await isSafeNavigationUrlAsync(url))) {
     throw new Error("Blocked URL: only http(s) URLs outside metadata and Duet loopback ports are allowed");
   }
   const pages = await ensureChrome();
@@ -564,20 +806,7 @@ async function cmdOpen(flags) {
   const liveErrs = [];
   attachErrorListeners(cdp, liveErrs);
   try {
-    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
-    cdp.on("Fetch.requestPaused", (p) => {
-      const reqUrl = String(p?.request?.url || "");
-      if (
-        reqUrl.startsWith("data:") ||
-        reqUrl.startsWith("blob:") ||
-        reqUrl === "about:blank" ||
-        isSafeNavigationUrl(reqUrl)
-      ) {
-        cdp.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
-      } else {
-        cdp.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }).catch(() => {});
-      }
-    });
+    await attachNavigationGuard(cdp);
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: ERROR_HOOK_SCRIPT }).catch(() => {});
     const loaded = new Promise((resolve) => {
       cdp.on("Page.loadEventFired", () => resolve());
@@ -592,6 +821,7 @@ async function cmdOpen(flags) {
     await cdp.send("Page.navigate", { url });
     await loaded;
     await new Promise((r) => setTimeout(r, 300));
+    await enforceCurrentPageSafe(cdp);
     const pageErrs = await readPageErrors(cdp);
     const mergedErrs = appendErrors([], [...liveErrs, ...pageErrs]);
     saveStoredErrors(mergedErrs);
@@ -625,6 +855,8 @@ async function cmdErrors() {
   }
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const pageErrs = await readPageErrors(cdp);
     const merged = appendErrors(stored, pageErrs);
     saveStoredErrors(merged);
@@ -652,6 +884,8 @@ async function cmdInspectAt(flags) {
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const evalRes = await cdp.send("Runtime.evaluate", {
       expression: `((xp, yp) => {
         const vw = window.innerWidth || 1280;
@@ -738,6 +972,8 @@ async function cmdSnapshot() {
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const res = await cdp.send("Runtime.evaluate", {
       expression: `(() => {
         const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="tab"],[role="link"],[contenteditable="true"]'));
@@ -772,6 +1008,8 @@ async function cmdAction(cmd, flags) {
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const target = flags.target || flags.selector || "";
     const value = flags.value || flags.text || "";
     const key = flags.key || "Enter";
@@ -816,6 +1054,7 @@ async function cmdAction(cmd, flags) {
       }
     }
     await new Promise((r) => setTimeout(r, 250));
+    await enforceCurrentPageSafe(cdp);
     const meta = await cdp.send("Runtime.evaluate", {
       expression: `({ url: location.href, title: document.title || "" })`,
       returnByValue: true,
@@ -840,14 +1079,20 @@ async function cmdAction(cmd, flags) {
 async function cmdEvaluate(flags) {
   const expr = flags.expr || flags.expression || flags._[0] || "";
   if (!expr) throw new Error("evaluate requires --expr <javascript>");
+  if (isBlockedEvaluateExpression(expr)) {
+    throw new Error("Blocked expression: references to metadata endpoints, blocked schemes, or Duet/CDP ports are not allowed");
+  }
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const res = await cdp.send("Runtime.evaluate", {
       expression: expr,
       awaitPromise: true,
       returnByValue: true,
     });
+    await enforceCurrentPageSafe(cdp);
     if (res?.exceptionDetails) {
       return {
         ok: false,
@@ -866,6 +1111,8 @@ async function cmdScreenshot(flags) {
   const pages = await ensureChrome();
   const { cdp } = await openTargetPage(pages);
   try {
+    await attachNavigationGuard(cdp);
+    await enforceCurrentPageSafe(cdp);
     const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
     fs.mkdirSync(path.dirname(outPng), { recursive: true });
     fs.writeFileSync(outPng, Buffer.from(shot.data, "base64"));

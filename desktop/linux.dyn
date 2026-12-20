@@ -30,14 +30,23 @@ struct GdkEventKey {
   keyval: u32,
 }
 
+struct GError {
+  domain: u32,
+  code: c.int,
+  message: cstr,
+}
+
 struct ChildWindowSlot {
   active: bool,
+  is_guest: bool,
   window: rawptr,
   view: rawptr,
   zoom_pct: i32,
   fullscreen: bool,
   last_crash_ms: i64,
   crash_count: i32,
+  url_buf: [1024]u8,
+  url_len: usize,
 }
 
 struct DesktopWindowState {
@@ -60,8 +69,16 @@ struct DesktopWindowState {
   children: [32]ChildWindowSlot,
 }
 
+extern fn g_free "g_free"(mem: rawptr)
 extern fn set_program_name "g_set_prgname"(name: cstr)
 extern fn gtk_start "gtk_init_check"(argc: rawptr, argv: rawptr) c.int
+extern fn get_current_event_time "gtk_get_current_event_time"() u32
+extern fn file_chooser_native_new "gtk_file_chooser_native_new"(title: cstr, parent: rawptr, action: c.int, accept_label: cstr, cancel_label: cstr) rawptr
+extern fn native_dialog_run "gtk_native_dialog_run"(dialog: rawptr) c.int
+extern fn file_chooser_set_overwrite "gtk_file_chooser_set_do_overwrite_confirmation"(chooser: rawptr, confirm: c.int)
+extern fn file_chooser_set_folder "gtk_file_chooser_set_current_folder"(chooser: rawptr, folder: cstr) c.int
+extern fn file_chooser_set_name "gtk_file_chooser_set_current_name"(chooser: rawptr, name: cstr)
+extern fn file_chooser_get_uri "gtk_file_chooser_get_uri"(chooser: rawptr) cstr
 extern fn window_new "gtk_window_new"(kind: c.int) rawptr
 extern fn window_set_title "gtk_window_set_title"(window: rawptr, title: cstr)
 extern fn window_set_icon_name "gtk_window_set_icon_name"(window: rawptr, name: cstr)
@@ -91,12 +108,15 @@ extern fn object_ref "g_object_ref"(object: rawptr) rawptr
 extern fn object_unref "g_object_unref"(object: rawptr)
 extern fn web_view_new "webkit_web_view_new"() rawptr
 extern fn web_view_new_with_related "webkit_web_view_new_with_related_view"(related: rawptr) rawptr
+extern fn web_view_new_with_context "webkit_web_view_new_with_context"(ctx: rawptr) rawptr
+extern fn web_context_new_ephemeral "webkit_web_context_new_ephemeral"() rawptr
 extern fn web_view_set_bg "webkit_web_view_set_background_color"(view: rawptr, rgba: *const GdkRGBA)
 extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: cstr)
 extern fn web_view_uri "webkit_web_view_get_uri"(view: rawptr) cstr
 extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: cstr, base_uri: cstr)
+extern fn web_view_eval_js "webkit_web_view_evaluate_javascript"(view: rawptr, script: cstr, length: isize, world_name: cstr, source_uri: cstr, cancellable: rawptr, callback: rawptr, user_data: rawptr)
 extern fn web_view_reload "webkit_web_view_reload"(view: rawptr)
 extern fn web_view_reload_bypass "webkit_web_view_reload_bypass_cache"(view: rawptr)
 extern fn web_view_set_zoom "webkit_web_view_set_zoom_level"(view: rawptr, zoom: f64)
@@ -106,6 +126,9 @@ extern fn uri_request_uri "webkit_uri_request_get_uri"(request: rawptr) cstr
 extern fn policy_decision_use "webkit_policy_decision_use"(decision: rawptr)
 extern fn policy_decision_ignore "webkit_policy_decision_ignore"(decision: rawptr)
 extern fn download_set_destination "webkit_download_set_destination"(download: rawptr, uri: cstr)
+extern fn download_get_destination "webkit_download_get_destination"(download: rawptr) cstr
+extern fn download_get_web_view "webkit_download_get_web_view"(download: rawptr) rawptr
+extern fn download_cancel "webkit_download_cancel"(download: rawptr)
 extern fn download_set_overwrite "webkit_download_set_allow_overwrite"(download: rawptr, allow: c.int)
 extern fn web_view_settings "webkit_web_view_get_settings"(view: rawptr) rawptr
 extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboard"(settings: rawptr, enabled: c.int)
@@ -122,12 +145,39 @@ extern fn mem_pressure_set_kill "webkit_memory_pressure_settings_set_kill_thresh
 extern fn mem_pressure_set_poll "webkit_memory_pressure_settings_set_poll_interval"(settings: rawptr, secs: f64)
 extern fn data_manager_set_mem_pressure "webkit_website_data_manager_set_memory_pressure_settings"(settings: rawptr)
 
-fn window_state_path() str in region {
-  home := process.environment_or("HOME", "")
+fn ensure_duet_data_dir() str in region {
+  home := trimmed_slashes(process.environment_or("HOME", ""))
   if home.len == 0 { return "" }
-  dir := strings.format("{}/.local/share/duet", home)
-  _ = fs.make_directory_all(dir) catch {}
-  return strings.format("{}/window.txt", dir)
+  share_dir := strings.format("{}/.local/share", home)
+  _ = fs.make_directory_all(share_dir) catch {}
+  dir := strings.format("{}/duet", share_dir)
+  if !fs.exists(dir) {
+    _ = fs.make_directory_mode(dir, 0o700) catch {
+      _ = fs.make_directory_all(dir) catch {}
+    }
+  } else {
+    d := fs.open(dir) catch { return dir }
+    defer fs.close(&d)
+    fs.set_permissions(&d, 0o700) catch {}
+  }
+  return dir
+}
+
+fn write_private_text(path: str, text: str) {
+  if path.len == 0 { return }
+  _ = fs.remove(path) catch {}
+  f := fs.create_private(path) catch { return }
+  defer fs.close(&f)
+  fs.set_permissions(&f, 0o600) catch {}
+  _ = fs.write(&f, strings.as_bytes(text)) catch {}
+}
+
+fn platform_server_log_path() str in region {
+  return state_file_path("server.log")
+}
+
+fn window_state_path() str in region {
+  return state_file_path("window.txt")
 }
 
 fn load_window_size(out_w: *c.int, out_h: *c.int) {
@@ -142,7 +192,7 @@ fn load_window_size(out_w: *c.int, out_h: *c.int) {
     if x_pos == 0 || x_pos + 1 >= trimmed.len { return }
     w := parse.value<u64>(trimmed[..x_pos]) catch 0
     h := parse.value<u64>(trimmed[x_pos + 1..]) catch 0
-    if w >= 800 && w <= 7680 && h >= 500 && h <= 4320 {
+    if w >= 480 && w <= 7680 && h >= 500 && h <= 4320 {
       out_w.* = #cast(c.int, w)
       out_h.* = #cast(c.int, h)
     }
@@ -150,11 +200,7 @@ fn load_window_size(out_w: *c.int, out_h: *c.int) {
 }
 
 fn theme_bg_path() str in region {
-  home := process.environment_or("HOME", "")
-  if home.len == 0 { return "" }
-  dir := strings.format("{}/.local/share/duet", home)
-  _ = fs.make_directory_all(dir) catch {}
-  return strings.format("{}/theme-bg.txt", dir)
+  return state_file_path("theme-bg.txt")
 }
 
 fn hex_nibble(ch: u8) i32 {
@@ -198,20 +244,18 @@ fn parse_hex_rgba(hex: str) GdkRGBA {
 }
 
 fn save_window_size(w: c.int, h: c.int) {
-  if w < 800 || w > 7680 || h < 500 || h > 4320 { return }
+  if w < 480 || w > 7680 || h < 500 || h > 4320 { return }
   region {
     path := window_state_path()
     if path.len == 0 { return }
     txt := strings.format("{}x{}\n", w, h)
-    _ = fs.write_text(path, txt) catch {}
+    write_private_text(path, txt)
   }
 }
 
 fn state_file_path(name: str) str in region {
-  home := process.environment_or("HOME", "")
-  if home.len == 0 { return "" }
-  dir := strings.format("{}/.local/share/duet", home)
-  _ = fs.make_directory_all(dir) catch {}
+  dir := ensure_duet_data_dir()
+  if dir.len == 0 { return "" }
   return strings.format("{}/{}", dir, name)
 }
 
@@ -229,9 +273,9 @@ fn save_window_maximized(maximized: bool) {
     path := state_file_path("window-max.txt")
     if path.len == 0 { return }
     if maximized {
-      _ = fs.write_text(path, "1\n") catch {}
+      write_private_text(path, "1\n")
     } else {
-      _ = fs.write_text(path, "0\n") catch {}
+      write_private_text(path, "0\n")
     }
   }
 }
@@ -285,6 +329,73 @@ fn load_html_safe(view: rawptr, html: str) {
   }
 }
 
+fn eval_js_safe(view: rawptr, js: str) {
+  if view == nil || js.len == 0 { return }
+  region {
+    cs := c.cstr_from_str(js) catch nil
+    if cs != nil {
+      web_view_eval_js(view, cs, -1, nil, nil, nil, nil, nil)
+    }
+  }
+}
+
+fn escape_js_single_quoted(src: str) str in region {
+  b := strings.make_builder(src.len + 16)
+  for ch in src {
+    if ch == '\\' {
+      strings.push(&b, "\\\\")
+    } else if ch == '\'' {
+      strings.push(&b, "\\'")
+    } else if ch == '\n' {
+      strings.push(&b, " ")
+    } else if ch == '\r' {
+      continue
+    } else if ch == '<' {
+      strings.push(&b, "\\u003c")
+    } else if ch == '>' {
+      strings.push(&b, "\\u003e")
+    } else if ch >= 0x20 && ch != 0x7f {
+      strings.push_byte(&b, ch)
+    }
+  }
+  return strings.text(&b)
+}
+
+fn show_in_page_toast(view: rawptr, message: str, duration_ms: i32) {
+  if view == nil || message.len == 0 { return }
+  region {
+    safe_msg := escape_js_single_quoted(message)
+    js := strings.format(
+      `(()=>{{try{{const id='__duet_desktop_toast';let el=document.getElementById(id);if(!el){{el=document.createElement('div');el.id=id;Object.assign(el.style,{{position:'fixed',left:'50%',bottom:'24px',transform:'translateX(-50%)',zIndex:'2147483647',padding:'8px 16px',borderRadius:'999px',background:'rgba(17,20,28,0.94)',color:'#f8fafc',border:'1px solid rgba(255,255,255,0.16)',boxShadow:'0 8px 28px rgba(0,0,0,0.45)',font:'500 13px/1.35 system-ui,-apple-system,sans-serif',pointerEvents:'none',transition:'opacity 160ms ease',opacity:'0'}});(document.body||document.documentElement).appendChild(el);}}el.textContent='{}';el.style.opacity='1';clearTimeout(window.__duetDesktopToastTimer);window.__duetDesktopToastTimer=setTimeout(()=>{{el.style.opacity='0';setTimeout(()=>{{if(el.style.opacity==='0'&&el.parentNode)el.parentNode.removeChild(el);}},180);}},{});}}catch(e){{}}}})();`,
+      safe_msg,
+      duration_ms,
+    )
+    eval_js_safe(view, js)
+  }
+}
+
+fn reload_view_or_url(view: rawptr, fallback_url: str, bypass_cache: bool) {
+  if view == nil { return }
+  region {
+    cur_uri := ""
+    raw_uri := web_view_uri(view)
+    if raw_uri != nil {
+      cur_uri = c.str_from_cstr(raw_uri, 8192) catch ""
+    }
+    if cur_uri.len == 0 || starts_with_ascii_ci(cur_uri, "about:") || !is_http_or_https_url(cur_uri) {
+      if is_http_or_https_url(fallback_url) {
+        load_uri_safe(view, fallback_url)
+        return
+      }
+    }
+    if bypass_cache {
+      web_view_reload_bypass(view)
+    } else {
+      web_view_reload(view)
+    }
+  }
+}
+
 fn load_css_safe(prov: rawptr, css: str) {
   if prov == nil { return }
   region {
@@ -315,7 +426,7 @@ fn platform_try_raise_existing() bool {
     if clean_exe != "duet-desktop" && !strings.ends_with(clean_exe, "/duet-desktop") {
       return false
     }
-    _ = fs.write_text(raise_path, "raise\n") catch {}
+    write_private_text(raise_path, "raise\n")
     return true
   }
 }
@@ -375,91 +486,203 @@ fn sanitize_download_name(raw: str) str in region {
   return out
 }
 
-fn hex_digit_upper(v: u8) u8 {
-  if v < 10 { return '0' + v }
-  return 'A' + (v - 10)
-}
-
-fn percent_encode_file_path(path: str) str in region {
-  b := strings.make_builder(path.len + 24)
-  for i in 0..path.len {
-    ch := path[i]
-    unreserved :=
-      (ch >= 'a' && ch <= 'z') ||
-      (ch >= 'A' && ch <= 'Z') ||
-      (ch >= '0' && ch <= '9') ||
-      ch == '/' || ch == '.' || ch == '-' || ch == '_' || ch == '~'
-    if unreserved {
-      strings.push_byte(&b, ch)
-    } else {
-      strings.push_byte(&b, '%')
-      strings.push_byte(&b, hex_digit_upper((ch >> 4) & 0x0f))
-      strings.push_byte(&b, hex_digit_upper(ch & 0x0f))
+fn parse_xdg_user_dirs_download(home: str) str in region {
+  cfg_home := trimmed_slashes(process.environment_or("XDG_CONFIG_HOME", ""))
+  cfg_path := if cfg_home.len > 0 {
+    strings.format("{}/user-dirs.dirs", cfg_home)
+  } else {
+    strings.format("{}/.config/user-dirs.dirs", home)
+  }
+  raw := fs.read_text(cfg_path) catch ""
+  if raw.len == 0 { return "" }
+  start: usize = 0
+  for i in 0..(raw.len + 1) {
+    if i == raw.len || raw[i] == '\n' {
+      line := strings.trim(raw[start..i])
+      if strings.starts_with(line, "XDG_DOWNLOAD_DIR=") {
+        val := strings.trim(line[17..])
+        if val.len >= 2 && ((val[0] == '"' && val[val.len - 1] == '"') || (val[0] == '\'' && val[val.len - 1] == '\'')) {
+          val = val[1..val.len - 1]
+        }
+        if val == "$HOME" {
+          return home
+        }
+        if strings.starts_with(val, "$HOME/") {
+          return strings.format("{}{}", home, val[5..])
+        }
+        if val.len > 0 && val[0] == '/' {
+          return trimmed_slashes(val)
+        }
+      }
+      start = i + 1
     }
   }
-  return strings.text(&b)
+  return ""
 }
 
-fn path_occupied(path: str) bool {
-  if fs.exists(path) { return true }
-  _ = fs.link_metadata(path) catch { return false }
-  return true
+fn resolve_downloads_dir() str in region {
+  env_dl := strings.trim(process.environment_or("XDG_DOWNLOAD_DIR", ""))
+  if env_dl.len > 0 && env_dl[0] == '/' {
+    return trimmed_slashes(env_dl)
+  }
+  home := trimmed_slashes(process.environment_or("HOME", ""))
+  if home.len == 0 { return "" }
+  from_xdg := parse_xdg_user_dirs_download(home)
+  if from_xdg.len > 0 { return from_xdg }
+  return strings.format("{}/Downloads", home)
 }
 
-fn on_download_decide_dest(download: rawptr, suggested: cstr, _user_data: rawptr) c.int {
+fn download_parent_window(download: rawptr, st: *DesktopWindowState) rawptr {
+  if st == nil { return nil }
+  dl_view := download_get_web_view(download)
+  if dl_view != nil {
+    if dl_view == st.view { return st.window }
+    for i in 0..st.children.len {
+      if st.children[i].active && st.children[i].view == dl_view {
+        return st.children[i].window
+      }
+    }
+  }
+  return st.window
+}
+
+fn download_target_view(download: rawptr, st: *DesktopWindowState) rawptr {
+  dl_view := download_get_web_view(download)
+  if dl_view != nil { return dl_view }
+  if st != nil { return st.view }
+  return nil
+}
+
+fn basename_of_uri(uri: str) str {
+  if uri.len == 0 { return "" }
+  i := uri.len
+  for i > 0 {
+    i -= 1
+    if uri[i] == '/' {
+      if i + 1 < uri.len { return uri[i + 1..] }
+      return uri
+    }
+  }
+  return uri
+}
+
+fn on_download_decide_dest(download: rawptr, suggested: cstr, user_data: rawptr) c.int {
   if download == nil { return 0 }
   region {
-    home := process.environment_or("HOME", "")
-    if home.len == 0 { return 0 }
-    dl_dir := strings.format("{}/Downloads", home)
-    _ = fs.make_directory_all(dl_dir) catch {}
     raw_name := ""
     if suggested != nil {
       raw_name = c.str_from_cstr(suggested, 512) catch ""
     }
     fname := sanitize_download_name(raw_name)
-    dest_path := strings.format("{}/{}", dl_dir, fname)
-    if path_occupied(dest_path) {
-      // Disambiguate colliding filenames (including dangling symlinks) instead of overwriting
-      dot_idx: isize = -1
-      for i in 0..fname.len {
-        if fname[i] == '.' { dot_idx = #cast(isize, i) }
-      }
-      stem := if dot_idx > 0 { fname[..#cast(usize, dot_idx)] } else { fname }
-      ext := if dot_idx > 0 { fname[#cast(usize, dot_idx)..] } else { "" }
-      found_slot := false
-      for n in 1..1000 {
-        cand := strings.format("{}/{} ({}){}", dl_dir, stem, n, ext)
-        if !path_occupied(cand) {
-          dest_path = cand
-          found_slot = true
-          break
-        }
-      }
-      if !found_slot {
-        dest_path = strings.format("{}/{}-{}{}", dl_dir, stem, monotonic_ms(), ext)
+    dl_dir := resolve_downloads_dir()
+    if dl_dir.len > 0 {
+      _ = fs.make_directory_all(dl_dir) catch {}
+    }
+
+    parent_win: rawptr = nil
+    if user_data != nil {
+      parent_win = download_parent_window(download, #cast(*DesktopWindowState, user_data))
+    }
+
+    c_title := c.cstr_from_str("Save Download") catch nil
+    c_accept := c.cstr_from_str("Save") catch nil
+    c_cancel := c.cstr_from_str("Cancel") catch nil
+    if c_title == nil || c_accept == nil || c_cancel == nil {
+      download_cancel(download)
+      return 1
+    }
+    // GTK_FILE_CHOOSER_ACTION_SAVE = 1
+    dialog := file_chooser_native_new(c_title, parent_win, 1, c_accept, c_cancel)
+    if dialog == nil {
+      download_cancel(download)
+      return 1
+    }
+    file_chooser_set_overwrite(dialog, 1)
+    if dl_dir.len > 0 {
+      c_dir := c.cstr_from_str(dl_dir) catch nil
+      if c_dir != nil {
+        _ = file_chooser_set_folder(dialog, c_dir)
       }
     }
-    dest_uri := strings.format("file://{}", percent_encode_file_path(dest_path))
-    c_uri := c.cstr_from_str(dest_uri) catch nil
-    if c_uri == nil { return 0 }
-    download_set_overwrite(download, 0)
-    download_set_destination(download, c_uri)
+    c_name := c.cstr_from_str(fname) catch nil
+    if c_name != nil {
+      file_chooser_set_name(dialog, c_name)
+    }
+
+    resp := native_dialog_run(dialog)
+    // GTK_RESPONSE_ACCEPT = -3
+    if resp == -3 {
+      chosen_uri := file_chooser_get_uri(dialog)
+      object_unref(dialog)
+      if chosen_uri != nil {
+        uri_str := c.str_from_cstr(chosen_uri, 4096) catch ""
+        if starts_with_ascii_ci(uri_str, "file://") {
+          download_set_overwrite(download, 1)
+          download_set_destination(download, chosen_uri)
+          g_free(#cast(rawptr, chosen_uri))
+          return 1
+        }
+        g_free(#cast(rawptr, chosen_uri))
+      }
+      download_cancel(download)
+      return 1
+    }
+    object_unref(dialog)
+    download_cancel(download)
   }
   return 1
 }
 
-fn on_context_download_started(_ctx: rawptr, download: rawptr, _user_data: rawptr) {
+fn on_download_finished(download: rawptr, user_data: rawptr) {
   if download == nil { return }
-  connect_signal_safe(download, "decide-destination", #cast(rawptr, on_download_decide_dest), nil)
+  region {
+    raw_dest := download_get_destination(download)
+    dest := if raw_dest != nil { c.str_from_cstr(raw_dest, 4096) catch "" } else { "" }
+    name := basename_of_uri(dest)
+    if dest.len > 0 {
+      console.println("duet-desktop: download saved to {}", dest)
+    }
+    st: *DesktopWindowState = if user_data != nil { #cast(*DesktopWindowState, user_data) } else { nil }
+    target := download_target_view(download, st)
+    if target != nil {
+      toast_msg := if name.len > 0 { strings.format("Saved {}", name) } else { "Download saved" }
+      show_in_page_toast(target, toast_msg, 3000)
+    }
+  }
+}
+
+fn on_download_failed(download: rawptr, err: *const GError, user_data: rawptr) {
+  if download == nil { return }
+  // WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER = 400
+  if err != nil && err.code == 400 { return }
+  region {
+    err_msg := ""
+    if err != nil && err.message != nil {
+      err_msg = c.str_from_cstr(err.message, 512) catch ""
+    }
+    if err_msg.len > 0 {
+      console.eprintln("duet-desktop: download failed: {}", err_msg)
+    } else {
+      console.eprintln("duet-desktop: download failed")
+    }
+    st: *DesktopWindowState = if user_data != nil { #cast(*DesktopWindowState, user_data) } else { nil }
+    target := download_target_view(download, st)
+    if target != nil {
+      toast_msg := if err_msg.len > 0 { strings.format("Download failed: {}", err_msg) } else { "Download failed" }
+      show_in_page_toast(target, toast_msg, 3500)
+    }
+  }
+}
+
+fn on_context_download_started(_ctx: rawptr, download: rawptr, user_data: rawptr) {
+  if download == nil { return }
+  connect_signal_safe(download, "decide-destination", #cast(rawptr, on_download_decide_dest), user_data)
+  connect_signal_safe(download, "finished", #cast(rawptr, on_download_finished), user_data)
+  connect_signal_safe(download, "failed", #cast(rawptr, on_download_failed), user_data)
 }
 
 fn zoom_state_path() str in region {
-  home := process.environment_or("HOME", "")
-  if home.len == 0 { return "" }
-  dir := strings.format("{}/.local/share/duet", home)
-  _ = fs.make_directory_all(dir) catch {}
-  return strings.format("{}/zoom.txt", dir)
+  return state_file_path("zoom.txt")
 }
 
 fn load_zoom_pct() i32 {
@@ -481,7 +704,7 @@ fn save_zoom_pct(pct: i32) {
     path := zoom_state_path()
     if path.len == 0 { return }
     txt := strings.format("{}\n", pct)
-    _ = fs.write_text(path, txt) catch {}
+    write_private_text(path, txt)
   }
 }
 
@@ -514,25 +737,17 @@ fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawpt
     return 1
   }
 
-  // F5 or Ctrl+R reloads (Ctrl+Shift+R bypasses cache)
+  // F5 or Ctrl+Shift+R reloads (never capture bare Ctrl+R so bash/vim/xterm receive it)
   if kv == 0xffc2 {
-    if ctrl || shift {
-      web_view_reload_bypass(st.view)
-    } else {
-      web_view_reload(st.view)
-    }
+    reload_view_or_url(st.view, st.start_url, ctrl || shift)
     return 1
   }
-  if ctrl && !alt && (kv == 0x072 || kv == 0x052) {
-    if shift {
-      web_view_reload_bypass(st.view)
-    } else {
-      web_view_reload(st.view)
-    }
+  if ctrl && shift && !alt && (kv == 0x072 || kv == 0x052) {
+    reload_view_or_url(st.view, st.start_url, true)
     return 1
   }
 
-  // Accidental Quit Guard on Ctrl+Q: first press shows a brief title hint, second within 1,500ms quits cleanly
+  // Accidental Quit Guard on Ctrl+Q: first press shows title hint + in-page toast, second within 1,500ms quits cleanly
   if ctrl && !alt && (kv == 0x071 || kv == 0x051) {
     now_ms := monotonic_ms()
     elapsed := now_ms - st.last_quit_press_ms
@@ -543,6 +758,7 @@ fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawpt
     }
     st.last_quit_press_ms = now_ms
     set_window_title_safe(st.window, "Duet — press Ctrl+Q again to quit")
+    show_in_page_toast(st.view, "Press Ctrl+Q again to quit", 1500)
     return 1
   }
 
@@ -677,15 +893,38 @@ fn on_child_close(_view: rawptr, user_data: rawptr) {
   }
 }
 
+fn child_slot_set_url(slot: *ChildWindowSlot, uri: str) {
+  n := uri.len
+  if n > slot.url_buf.len { n = slot.url_buf.len }
+  for i in 0..n { slot.url_buf[i] = uri[i] }
+  slot.url_len = n
+}
+
+fn child_slot_url(slot: *const ChildWindowSlot) str {
+  return strings.from_bytes(slot.url_buf[..slot.url_len])
+}
+
+fn is_guest_view(st: *DesktopWindowState, view: rawptr) bool {
+  if st == nil || view == nil || view == st.view { return false }
+  for i in 0..st.children.len {
+    if st.children[i].active && st.children[i].view == view {
+      return st.children[i].is_guest
+    }
+  }
+  return false
+}
+
 fn on_child_window_destroy(_widget: rawptr, user_data: rawptr) {
   if user_data == nil { return }
   slot := #cast(*ChildWindowSlot, user_data)
   slot.active = false
+  slot.is_guest = false
   slot.window = nil
   slot.view = nil
   slot.fullscreen = false
   slot.last_crash_ms = 0
   slot.crash_count = 0
+  slot.url_len = 0
 }
 
 fn apply_child_zoom(slot: *ChildWindowSlot, next_pct: i32) {
@@ -717,26 +956,18 @@ fn on_child_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawptr
     return 1
   }
 
-  // F5 or Ctrl+R reloads this popout view (Ctrl+Shift+R bypasses cache)
+  // F5 or Ctrl+Shift+R reloads this popout view (never capture bare Ctrl+R)
   if kv == 0xffc2 {
-    if ctrl || shift {
-      web_view_reload_bypass(slot.view)
-    } else {
-      web_view_reload(slot.view)
-    }
+    reload_view_or_url(slot.view, child_slot_url(slot), ctrl || shift)
     return 1
   }
-  if ctrl && !alt && (kv == 0x072 || kv == 0x052) {
-    if shift {
-      web_view_reload_bypass(slot.view)
-    } else {
-      web_view_reload(slot.view)
-    }
+  if ctrl && shift && !alt && (kv == 0x072 || kv == 0x052) {
+    reload_view_or_url(slot.view, child_slot_url(slot), true)
     return 1
   }
 
-  // Ctrl+W closes only this popout window
-  if ctrl && !alt && !shift && (kv == 0x077 || kv == 0x057) {
+  // Ctrl+Shift+W closes only this popout window (never capture bare Ctrl+W so bash/vim/xterm receive it)
+  if ctrl && shift && !alt && (kv == 0x077 || kv == 0x057) {
     window_close(slot.window)
     return 1
   }
@@ -772,7 +1003,7 @@ fn destroy_child_windows(st: *DesktopWindowState) {
   }
 }
 
-fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, user_data: rawptr) c.int {
+fn on_web_decide_policy(view: rawptr, decision: rawptr, decision_type: c.int, user_data: rawptr) c.int {
   if decision == nil || user_data == nil { return 0 }
   // 0 = NAVIGATION_ACTION, 1 = NEW_WINDOW_ACTION
   if decision_type != 0 && decision_type != 1 { return 0 }
@@ -792,12 +1023,28 @@ fn on_web_decide_policy(_view: rawptr, decision: rawptr, decision_type: c.int, u
     policy_decision_ignore(decision)
     return 1
   }
+  if is_guest_view(st, view) {
+    if !is_local_duet_uri(uri, st.base_host) {
+      _ = show_uri_on_window(st.window, raw_uri, get_current_event_time(), nil)
+      policy_decision_ignore(decision)
+      return 1
+    }
+    if !is_guest_popup_uri(uri) {
+      policy_decision_ignore(decision)
+      return 1
+    }
+    if decision_type == 1 {
+      policy_decision_use(decision)
+      return 1
+    }
+    return 0
+  }
   if decision_type == 1 && is_local_duet_popup_uri(uri, st.base_host) {
     policy_decision_use(decision)
     return 1
   }
   if decision_type == 1 || !is_local_duet_uri(uri, st.base_host) {
-    _ = show_uri_on_window(st.window, raw_uri, 0, nil)
+    _ = show_uri_on_window(st.window, raw_uri, get_current_event_time(), nil)
     policy_decision_ignore(decision)
     return 1
   }
@@ -880,8 +1127,39 @@ fn renderer_crash_page(reason: str, url: str) str in region {
     }
   }
   return strings.format(
-    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:540px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#f87171}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}</style></head><body><main><h1>duet renderer stopped</h1><p>The WebKit web process terminated ({}). Your local server and threads are unaffected. Press Ctrl+R or click below to reload.</p>{}</main></body></html>",
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:540px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#f87171}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}</style></head><body><main><h1>duet renderer stopped</h1><p>The WebKit web process terminated ({}). Your local server and threads are unaffected. Press Ctrl+Shift+R, F5, or click below to reload.</p>{}</main></body></html>",
     safe_reason,
+    reload_btn,
+  )
+}
+
+fn server_exited_page(exit_code: u32, exit_signal: u32, log_path: str, url: str) str in region {
+  tail := read_log_tail(log_path, 480)
+  log_block := ""
+  if tail.len > 0 {
+    log_block = strings.format("<pre>{}</pre>", escape_html_text(tail))
+  }
+  log_hint := if log_path.len > 0 {
+    strings.format("Inspect logs at <code>{}</code> or run <code>duet serve</code> in a terminal.", escape_html_text(log_path))
+  } else {
+    "Run <code>duet serve</code> in a terminal or check <code>journalctl --user -u duet.service</code> for details."
+  }
+  reload_btn := ""
+  if is_http_or_https_url(url) {
+    safe_url := escape_html_text(url)
+    if safe_url.len > 0 {
+      reload_btn = strings.format(
+        "<a class=\"btn\" href=\"{}\">Reconnect</a>",
+        safe_url,
+      )
+    }
+  }
+  return strings.format(
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#fbbf24}}p{{line-height:1.5;color:#94a3b8;margin:0 0 12px}}code{{background:rgba(255,255,255,.07);padding:2px 6px;border-radius:5px;color:#e2e8f0;font-size:13px}}pre{{background:#0b0e16;border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:12px;color:#cbd5e1;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;margin:0 0 14px}}.actions{{display:flex;align-items:center;gap:12px;margin-top:8px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>Local duet server stopped</h1><p>The managed <code>duet serve</code> process exited (code {}, signal {}). Restart <code>duet-desktop</code> or start <code>duet serve</code> manually, then reconnect.</p><p>{}</p>{}<div class=\"actions\">{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to reconnect.</span></div></main></body></html>",
+    exit_code,
+    exit_signal,
+    log_hint,
+    log_block,
     reload_btn,
   )
 }
@@ -927,6 +1205,14 @@ fn on_web_process_terminated(view: rawptr, reason: c.int, user_data: rawptr) {
 
   region {
     target_url := if is_main { st.start_url } else { "" }
+    if !is_main {
+      for i in 0..st.children.len {
+        if st.children[i].active && st.children[i].view == view {
+          target_url = child_slot_url(&st.children[i])
+          break
+        }
+      }
+    }
     raw_uri := web_view_uri(view)
     if raw_uri != nil {
       cur_uri := c.str_from_cstr(raw_uri, 8192) catch ""
@@ -955,32 +1241,50 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     return nil
   }
   if !is_local_duet_popup_uri(uri, st.base_host) {
-    _ = show_uri_on_window(st.window, raw_uri, 0, nil)
+    _ = show_uri_on_window(st.window, raw_uri, get_current_event_time(), nil)
+    return nil
+  }
+
+  guest_popup := is_guest_popup_uri(uri)
+  if is_guest_view(st, parent_view) && !guest_popup {
     return nil
   }
 
   child_win := window_new(0)
   if child_win == nil { return nil }
-  child_view := web_view_new_with_related(parent_view)
+  child_view: rawptr = nil
+  if guest_popup {
+    // Isolate guest share views in a fresh ephemeral WebKitWebContext (no shared cookies/storage/opener).
+    ephem_ctx := web_context_new_ephemeral()
+    if ephem_ctx == nil {
+      widget_destroy(child_win)
+      return nil
+    }
+    connect_signal_safe(ephem_ctx, "download-started", #cast(rawptr, on_context_download_started), user_data)
+    child_view = web_view_new_with_context(ephem_ctx)
+    object_unref(ephem_ctx)
+  } else {
+    child_view = web_view_new_with_related(parent_view)
+  }
   if child_view == nil {
     widget_destroy(child_win)
     return nil
   }
   region {
-    set_window_title_safe(child_win, "duet")
+    set_window_title_safe(child_win, if guest_popup { "duet (guest)" } else { "duet" })
     set_window_icon_safe(child_win, "duet")
     window_set_default_size(child_win, 920, 840)
 
     web_view_set_bg(child_view, &st.bg_rgba)
     settings := web_view_settings(child_view)
-    // Allow clipboard access in local ?popout= windows, but deny in ?guest= / #guest= windows.
-    settings_clipboard(settings, if is_popout_popup_uri(uri) { 1 } else { 0 })
+    // Disable unrestricted JS clipboard access on child/popout/guest views (only main trusted window enables it).
+    settings_clipboard(settings, 0)
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)
     if !st.media_enabled {
       settings_enable_media(settings, 0)
     }
-    if process.environment_or("DUET_DEVTOOLS", "").len > 0 {
+    if !guest_popup && process.environment_or("DUET_DEVTOOLS", "").len > 0 {
       settings_developer_extras(settings, 1)
     }
     if st.zoom_pct != 100 {
@@ -988,7 +1292,9 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     }
 
     container_add(child_win, child_view)
-    connect_signal_safe(child_view, "ready-to-show", #cast(rawptr, on_child_ready_to_show), child_win)
+    if !guest_popup {
+      connect_signal_safe(child_view, "ready-to-show", #cast(rawptr, on_child_ready_to_show), child_win)
+    }
     connect_signal_safe(child_view, "close", #cast(rawptr, on_child_close), child_win)
     connect_signal_safe(child_view, "decide-policy", #cast(rawptr, on_web_decide_policy), user_data)
     connect_signal_safe(child_view, "create", #cast(rawptr, on_web_create), user_data)
@@ -998,19 +1304,27 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
       if !st.children[i].active {
         st.children[i] = ChildWindowSlot{
           active: true,
+          is_guest: guest_popup,
           window: child_win,
           view: child_view,
           zoom_pct: st.zoom_pct,
           fullscreen: false,
           last_crash_ms: 0,
           crash_count: 0,
+          url_len: 0,
         }
+        child_slot_set_url(&st.children[i], uri)
         slot_ptr := #cast(rawptr, &st.children[i])
         connect_signal_safe(child_win, "destroy", #cast(rawptr, on_child_window_destroy), slot_ptr)
         connect_signal_safe(child_win, "key-press-event", #cast(rawptr, on_child_key_press), slot_ptr)
         break
       }
     }
+  }
+  if guest_popup {
+    load_uri_safe(child_view, uri)
+    widget_show_all(child_win)
+    return nil
   }
   // WebKitWebView::create transfers a full reference to its caller while child_win holds its container ref.
   _ = object_ref(child_view)
@@ -1050,7 +1364,7 @@ fn sample_window_geometry(st: *DesktopWindowState) {
     cur_w: c.int = 0
     cur_h: c.int = 0
     window_get_size(st.window, &cur_w, &cur_h)
-    if cur_w >= 800 && cur_h >= 500 && (cur_w != st.last_w || cur_h != st.last_h) {
+    if cur_w >= 480 && cur_h >= 500 && (cur_w != st.last_w || cur_h != st.last_h) {
       st.last_w = cur_w
       st.last_h = cur_h
     }
@@ -1126,7 +1440,6 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   // across window launches, while index.html (Cache-Control: no-store) always picks up updates.
   web_ctx := web_view_context(view)
   web_context_set_cache_model(web_ctx, 1)
-  connect_signal_safe(web_ctx, "download-started", #cast(rawptr, on_context_download_started), nil)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
   settings_smooth_scrolling(settings, 1)
@@ -1165,6 +1478,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   if state.zoom_pct != 100 {
     web_view_set_zoom(view, #cast(f64, state.zoom_pct) / 100.0)
   }
+  connect_signal_safe(web_ctx, "download-started", #cast(rawptr, on_context_download_started), &state)
   connect_signal_safe(window, "key-press-event", #cast(rawptr, on_window_key_press), &state)
   connect_signal_safe(window, "delete-event", #cast(rawptr, on_window_delete), &state)
   connect_signal_safe(view, "decide-policy", #cast(rawptr, on_web_decide_policy), &state)
@@ -1173,7 +1487,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
 
   container_add(window, view)
   if problem.len > 0 {
-    load_html_safe(view, problem_page(problem))
+    load_html_safe(view, problem_page(problem, url))
   } else {
     load_uri_safe(view, url)
   }
@@ -1181,7 +1495,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   if pid_path.len > 0 {
     self_pid := strings.trim(fs.read_link("/proc/self") catch "")
     if self_pid.len > 0 {
-      _ = fs.write_text(pid_path, strings.format("{}\n", self_pid)) catch {}
+      write_private_text(pid_path, strings.format("{}\n", self_pid))
     }
   }
   defer {
@@ -1205,6 +1519,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
 
   last_geo_ms: i64 = 0
   last_server_check_ms := monotonic_ms()
+  server_died := false
   for widget_visible(window) != 0 {
     _ = main_iteration(1)
     if widget_visible(window) == 0 { break }
@@ -1216,11 +1531,16 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     if server.running {
       if now_ms - last_server_check_ms >= 500 || now_ms < last_server_check_ms {
         last_server_check_ms = now_ms
-        if server_has_exited(server) { return 1 }
+        if server_has_exited(server) {
+          server_died = true
+          region scratch {
+            load_html_safe(state.view, server_exited_page(server.exit_code, server.exit_signal, server.log_path, state.start_url))
+          }
+        }
       }
     }
   }
   save_window_maximized(state.was_max)
   save_window_size(state.last_w, state.last_h)
-  return 0
+  return if server_died { 1 } else { 0 }
 }

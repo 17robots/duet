@@ -13,6 +13,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "./theme";
 
 /** Crisp native-feel tactile press feedback for cards, pills, and icon buttons. */
@@ -238,6 +239,7 @@ export function SheetModal({
   sheetStyle?: StyleProp<ViewStyle>;
 }) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const dragY = useRef(new Animated.Value(0)).current;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -310,6 +312,7 @@ export function SheetModal({
             {
               backgroundColor: theme.bgCard,
               borderColor: theme.borderStrong,
+              paddingBottom: Math.max(24, insets.bottom + 12),
               transform: [{ translateY: dragY }],
             },
             sheetStyle,

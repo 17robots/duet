@@ -1,8 +1,8 @@
 import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
-import { useTheme } from "./theme";
+import { MONO_FONT, useTheme } from "./theme";
 import type {
   DiagnosticsResourcesResponse,
   PairedHost,
@@ -103,7 +103,7 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
     }
   };
 
-  const handleCleanup = async (target: "worktrees" | "logs" | "browser" | "all") => {
+  const executeCleanup = async (target: "worktrees" | "logs" | "browser" | "all") => {
     setBusyMsg(`Cleaning ${target}…`);
     try {
       const out = await duetApi.maintenanceCleanup(host, target, 7);
@@ -114,6 +114,29 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
       setErr(e instanceof Error ? e.message : "Cleanup failed");
       setBusyMsg("");
     }
+  };
+
+  const handleCleanup = (target: "worktrees" | "logs" | "browser" | "all") => {
+    const label =
+      target === "worktrees"
+        ? "stale worktrees"
+        : target === "logs"
+          ? "old logs"
+          : target === "browser"
+            ? "browser cache"
+            : "all stale data";
+    Alert.alert(
+      `Clean ${label}?`,
+      `This will permanently delete ${label} older than 7 days on ${host.name}.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Clean Now",
+          style: "destructive",
+          onPress: () => void executeCleanup(target),
+        },
+      ],
+    );
   };
 
   const hostInfo = res?.host;
@@ -195,7 +218,7 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                     <Text style={[styles.procTitle, { color: theme.text }]} numberOfLines={1}>
                       {p.name}{" "}
-                      <Text style={{ color: theme.textDim, fontFamily: "monospace", fontSize: 11 }}>
+                      <Text style={{ color: theme.textDim, fontFamily: MONO_FONT, fontSize: 11 }}>
                         #{p.pid}
                       </Text>
                     </Text>
@@ -257,13 +280,13 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
                   </Pressable>
                   <Pressable
                     style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                    onPress={() => void handleCleanup("worktrees")}
+                    onPress={() => handleCleanup("worktrees")}
                   >
                     <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Worktrees</Text>
                   </Pressable>
                   <Pressable
                     style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                    onPress={() => void handleCleanup("logs")}
+                    onPress={() => handleCleanup("logs")}
                   >
                     <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Clean Logs</Text>
                   </Pressable>
@@ -286,7 +309,7 @@ const styles = StyleSheet.create({
   hostGrid: { flexDirection: "row", flexWrap: "wrap", padding: 12, gap: 10 },
   hostStat: { width: "47%", gap: 2 },
   statLbl: { fontSize: 11 },
-  statVal: { fontSize: 13.5, fontWeight: "700", fontFamily: "monospace" },
+  statVal: { fontSize: 13.5, fontWeight: "700", fontFamily: MONO_FONT },
   procRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 10 },
   procTitle: { fontSize: 13, fontWeight: "600" },
   subTxt: { fontSize: 11.5 },

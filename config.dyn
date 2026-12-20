@@ -132,17 +132,21 @@ fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest)
   }
   fs.make_directory_all(dir_path) catch {}
   out_path := strings.format("{}/{}.dcf", dir_path, slug)
-  fs.write_text(out_path, req.source) catch err {
+  tmp_out := strings.format("{}/.{}.{}.tmp", dir_path, slug, generate_random_hex(6))
+  fs.write_atomic_text(out_path, tmp_out, req.source) catch err {
     return SaveWorkflowResponse{
       ok: false,
       error: strings.format("Failed writing workflow file: {}", err),
     }
   }
-  // If renamed from an existing file inside dir_path, remove the old file safely
+  // If renamed from an existing file inside dir_path, remove the old file safely (rejecting symlinks)
   orig := strings.trim(req.original_file)
   dir_prefix := strings.format("{}/", trim_trailing_slash(dir_path))
   if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_prefix) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
-    fs.remove(orig) catch {}
+    linfo := fs.link_metadata(orig) catch fs.Metadata{}
+    if !fs.is_symbolic_link(linfo) && is_path_within(dir_path, orig) {
+      fs.remove(orig) catch {}
+    }
   }
   loaded := load_workflow_file(out_path, schema_path)
   return SaveWorkflowResponse{
@@ -277,7 +281,7 @@ fn find_provider(cfg: *const DuetConfig, id: str) ProviderConfig!io.IoErr {
 }
 
 fn probe_http_endpoint(endpoint: str) bool in region {
-  if endpoint.len == 0 { return false }
+  if endpoint.len == 0 || !is_safe_probe_endpoint_url(endpoint) { return false }
   pool := http.ClientPool{ timeout_ns: 600 * time.Millisecond }
   defer http.pool_close(&pool)
   no_headers: []const http.Header

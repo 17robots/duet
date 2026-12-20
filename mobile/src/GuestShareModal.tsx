@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -21,13 +22,22 @@ import { isRfc1918LanUrl } from "./hosts";
 import { useTheme } from "./theme";
 import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
 
+const SAFE_GUEST_PATH_RE = /^\/(?:\?|#)guest=[A-Za-z0-9._-]+$/;
+
 function buildGuestShareUrl(activeUrl: string, token: string, urlPath?: string): string {
   const base = activeUrl.replace(/\/+$/, "");
   const cleanPath = (urlPath || "").trim();
-  if (cleanPath && cleanPath.startsWith("/?guest=")) {
+  if (cleanPath && SAFE_GUEST_PATH_RE.test(cleanPath)) {
     return `${base}${cleanPath}`;
   }
   return `${base}/?guest=${encodeURIComponent(token)}`;
+}
+
+function maskGuestShareUrl(fullUrl: string): string {
+  return fullUrl.replace(/((?:\?|#)guest=)([A-Za-z0-9._%-]+)/, (_m, prefix: string, tok: string) => {
+    const tail = tok.length > 6 ? tok.slice(-4) : "";
+    return `${prefix}••••••${tail}`;
+  });
 }
 
 interface GuestShareModalProps {
@@ -90,7 +100,7 @@ export function GuestShareModal({
     try {
       const res = await duetApi.guestShareCreate(host, runId, label.trim() || "Guest link", allowMessages);
       if (res.ok && (res.url_path || res.token)) {
-        if (res.url_path && !res.url_path.startsWith("/?guest=")) {
+        if (res.url_path && !SAFE_GUEST_PATH_RE.test(res.url_path.trim())) {
           setErr("Server returned an unexpected guest share URL path.");
           return;
         }
@@ -133,38 +143,64 @@ export function GuestShareModal({
   const doCopyUrl = async (fullUrl: string) => {
     await Clipboard.setStringAsync(fullUrl);
     void Haptics.selectionAsync();
-    setFeedback(isCleartextHttp ? "Copied cleartext HTTP share URL (unencrypted)." : "Copied share URL.");
-  };
-
-  const doCopy = async (token: string) => {
-    const fullUrl = buildGuestShareUrl(host.activeUrl, token);
-    await doCopyUrl(fullUrl);
+    setFeedback(
+      isCleartextHttp
+        ? "Copied cleartext HTTP share URL to clipboard (unencrypted — contains bearer token; clear clipboard after pasting)."
+        : "Copied share URL to clipboard (contains bearer token — clear clipboard after pasting).",
+    );
   };
 
   const doShareUrl = async (fullUrl: string) => {
     try {
-      await Share.share({ message: fullUrl, url: fullUrl });
+      await Share.share(Platform.OS === "ios" ? { url: fullUrl } : { message: fullUrl });
     } catch {
       // user cancelled or share unavailable
     }
   };
 
-  const handleCopy = (token: string) => {
+  const handleCopyUrl = (fullUrl: string) => {
+    if (isCleartextHttp) {
+      Alert.alert(
+        "Cleartext HTTP Link",
+        "This link uses unencrypted HTTP and contains a guest access token. Copying it also exposes the token on the system clipboard.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Copy Anyway", style: "destructive", onPress: () => void doCopyUrl(fullUrl) },
+        ],
+      );
+      return;
+    }
+    Alert.alert(
+      "Copy Guest Share Link?",
+      "This link contains a bearer access token. Copying places it on the system clipboard where other apps may read it.",
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Copy Link", onPress: () => void doCopyUrl(fullUrl) },
+      ],
+    );
+  };
+
+  const handleShareUrl = (fullUrl: string) => {
     if (isCleartextHttp) {
       Alert.alert(
         "Cleartext HTTP Link",
         "This link uses unencrypted HTTP. Switch to an HTTPS endpoint before sharing over untrusted networks.",
         [
           { text: "Cancel", style: "cancel" },
-          { text: "Copy Anyway", style: "destructive", onPress: () => void doCopy(token) },
+          { text: "Share Anyway", style: "destructive", onPress: () => void doShareUrl(fullUrl) },
         ],
       );
       return;
     }
-    void doCopy(token);
+    void doShareUrl(fullUrl);
   };
 
-  const handleRevoke = async (token: string) => {
+  const handleCopy = (token: string) => {
+    const fullUrl = buildGuestShareUrl(host.activeUrl, token);
+    handleCopyUrl(fullUrl);
+  };
+
+  const doRevoke = async (token: string) => {
     try {
       await duetApi.guestShareRevoke(host, token);
       void Haptics.selectionAsync();
@@ -173,6 +209,17 @@ export function GuestShareModal({
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Revoke failed");
     }
+  };
+
+  const handleRevoke = (token: string, shareLabel?: string) => {
+    Alert.alert(
+      "Revoke Guest Share?",
+      `Revoking "${shareLabel || "Guest Link"}" will immediately cut off access for anyone using this link.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Revoke", style: "destructive", onPress: () => void doRevoke(token) },
+      ],
+    );
   };
 
   const handleDecide = async (mid: number, approve: boolean) => {
@@ -194,6 +241,10 @@ export function GuestShareModal({
       onRequestClose={onClose}
     >
       <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+        <KeyboardAvoidingView
+          style={styles.safe}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
         <View style={[styles.header, { borderBottomColor: theme.border }]}>
           <View style={{ flex: 1 }}>
             <Text style={[styles.title, { color: theme.text }]}>Guest Share</Text>
@@ -202,6 +253,7 @@ export function GuestShareModal({
             </Text>
           </View>
           <Pressable
+            hitSlop={8}
             style={[styles.closeBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
             onPress={onClose}
           >
@@ -264,17 +316,19 @@ export function GuestShareModal({
             {createdUrl ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 4 }}>
                 <Text style={[styles.hintTxt, { color: theme.textSoft, flex: 1 }]} numberOfLines={1}>
-                  {createdUrl}
+                  {maskGuestShareUrl(createdUrl)}
                 </Text>
                 <Pressable
+                  hitSlop={8}
                   style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                  onPress={() => void doCopyUrl(createdUrl)}
+                  onPress={() => handleCopyUrl(createdUrl)}
                 >
                   <Text style={[styles.smallTxt, { color: theme.text }]}>Copy</Text>
                 </Pressable>
                 <Pressable
+                  hitSlop={8}
                   style={[styles.smallBtn, { borderColor: theme.accent, backgroundColor: theme.accentBg }]}
-                  onPress={() => void doShareUrl(createdUrl)}
+                  onPress={() => handleShareUrl(createdUrl)}
                 >
                   <Text style={[styles.smallTxt, { color: theme.accent }]}>Share</Text>
                 </Pressable>
@@ -347,14 +401,16 @@ export function GuestShareModal({
                       </Text>
                     </View>
                     <Pressable
+                      hitSlop={8}
                       style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                       onPress={() => handleCopy(s.token)}
                     >
                       <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Copy</Text>
                     </Pressable>
                     <Pressable
+                      hitSlop={8}
                       style={[styles.smallBtn, { borderColor: theme.err }]}
-                      onPress={() => void handleRevoke(s.token)}
+                      onPress={() => handleRevoke(s.token, s.label)}
                     >
                       <Text style={[styles.smallTxt, { color: theme.err }]}>Revoke</Text>
                     </Pressable>
@@ -364,6 +420,7 @@ export function GuestShareModal({
             </View>
           )}
         </ScrollView>
+        </KeyboardAvoidingView>
       </SafeAreaView>
     </Modal>
   );
@@ -401,7 +458,14 @@ const styles = StyleSheet.create({
   shareRow: { flexDirection: "row", alignItems: "center", gap: 7, padding: 12 },
   msgRow: { padding: 12, gap: 4 },
   msgBody: { fontSize: 12.5 },
-  smallBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  smallBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    minHeight: 34,
+    justifyContent: "center",
+    borderRadius: 7,
+    borderWidth: 1,
+  },
   smallTxt: { fontSize: 11.5, fontWeight: "600" },
   emptyTxt: { padding: 14, fontSize: 12.5 },
   okTxt: { fontSize: 12, fontWeight: "600" },

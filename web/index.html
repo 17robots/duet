@@ -44,7 +44,12 @@
         // Start /api/bootstrap (and focused thread detail from saved layout) immediately in
         // parallel with JS/CSS download & parse so App() mounts with data already in memory.
         try {
+          var hasGuestSession = false;
+          try {
+            hasGuestSession = Boolean(sessionStorage.getItem("duet.guest.token"));
+          } catch (e) {}
           var isGuestMode =
+            hasGuestSession ||
             /(?:^|[?&])guest=/.test(window.location.search || "") ||
             /(?:^|[#&])guest=/.test(window.location.hash || "");
           var isRelayPath = (window.location.pathname || "").indexOf("/m/") === 0;

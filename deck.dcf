@@ -130,10 +130,25 @@ recipes {
     sh = """
       PREFIX_DIR="{{prefix}}"
       PREFIX_DIR="${PREFIX_DIR/#\\~/$HOME}"
+      BAD_CHARS='[[:cntrl:]\\"'"'"'`]'
+      if [[ -z "$PREFIX_DIR" || "$PREFIX_DIR" == *$'\\n'* || "$PREFIX_DIR" == *$'\\r'* || "$PREFIX_DIR" =~ $BAD_CHARS ]]; then
+        echo "error: PREFIX contains disallowed characters" >&2
+        exit 1
+      fi
       mkdir -p "$PREFIX_DIR/bin" "$PREFIX_DIR/share/applications" "$PREFIX_DIR/share/duet" "$PREFIX_DIR/share/icons/hicolor/scalable/apps"
       install -m 755 build/duet build/duet-desktop "$PREFIX_DIR/bin/"
-      printf '%s\n' "$(pwd)" > "$PREFIX_DIR/share/duet/root"
-      sed "s|^Exec=duet-desktop|Exec=$PREFIX_DIR/bin/duet-desktop|" desktop/duet.desktop > "$PREFIX_DIR/share/applications/duet.desktop"
+      printf '%s\\n' "$(pwd)" > "$PREFIX_DIR/share/duet/root"
+      DESKTOP_EXEC="$PREFIX_DIR/bin/duet-desktop"
+      if [[ "$DESKTOP_EXEC" == *[[:space:]]* ]]; then
+        DESKTOP_EXEC="\\"$DESKTOP_EXEC\\""
+      fi
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "Exec=duet-desktop"* ]]; then
+          printf 'Exec=%s%s\\n' "$DESKTOP_EXEC" "${line#Exec=duet-desktop}"
+        else
+          printf '%s\\n' "$line"
+        fi
+      done < desktop/duet.desktop > "$PREFIX_DIR/share/applications/duet.desktop"
       chmod 644 "$PREFIX_DIR/share/applications/duet.desktop"
       install -m 644 web/public/icon.svg "$PREFIX_DIR/share/icons/hicolor/scalable/apps/duet.svg"
       command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX_DIR/share/applications" 2>/dev/null || true
@@ -146,8 +161,23 @@ recipes {
     doc = "Install and start the always-on systemd --user duet.service"
     deps = [build]
     sh = """
+      WORKDIR="$(pwd)"
+      PORT="{{port}}"
+      BAD_CHARS='[[:cntrl:]\\"'"'"'`]'
+      if [[ -z "$WORKDIR" || "$WORKDIR" == *$'\\n'* || "$WORKDIR" == *$'\\r'* || "$WORKDIR" =~ $BAD_CHARS ]]; then
+        echo "error: working directory contains disallowed characters" >&2
+        exit 1
+      fi
+      if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+        echo "error: port must be 1-65535, got '$PORT'" >&2
+        exit 1
+      fi
+      SAFE_PATH="${PATH//\\\\/\\\\\\\\}"
+      SAFE_PATH="${SAFE_PATH//\\"/\\\\\\"}"
+      SAFE_PATH="${SAFE_PATH//$'\\n'/}"
+      SAFE_PATH="${SAFE_PATH//$'\\r'/}"
       mkdir -p "$HOME/.config/systemd/user"
-      printf '[Unit]\nDescription=duet Local Multi-Agent Orchestrator\nAfter=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=%s\nEnvironment="PATH=%s"\nExecStart=%s/build/duet serve --port %s\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n' "$(pwd)" "$PATH" "$(pwd)" "{{port}}" > "$HOME/.config/systemd/user/duet.service"
+      printf '[Unit]\\nDescription=duet Local Multi-Agent Orchestrator\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUMask=0077\\nWorkingDirectory="%s"\\nEnvironment="PATH=%s"\\nExecStart="%s/build/duet" serve --port %s\\nRestart=on-failure\\nRestartSec=2\\n\\n[Install]\\nWantedBy=default.target\\n' "$WORKDIR" "$SAFE_PATH" "$WORKDIR" "$PORT" > "$HOME/.config/systemd/user/duet.service"
       systemctl --user daemon-reload
       systemctl --user reset-failed duet.service 2>/dev/null || true
       systemctl --user enable duet.service

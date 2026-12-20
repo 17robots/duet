@@ -749,7 +749,9 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   }
   if mcp_count == 0 { return "" }
 
-  fs.make_directory_all(".duet") catch {}
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    _ = fs.make_directory_all(".duet") catch {}
+  }
   w := json.region_writer(1024)
   json.object_begin(&w)
   json.key(&w, "mcpServers")
@@ -791,8 +793,13 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   json.object_end(&w)
   json.object_end(&w)
   encoded := json.finish(&w) catch { return "" }
-  path := ".duet/mcp-runtime.json"
-  tmp_path := strings.format(".duet/mcp-runtime.{}.tmp", generate_random_hex(8))
+  ws_tag := if workspace.len > 0 { sanitize_mcp_key(workspace) } else { "default" }
+  if ws_tag.len == 0 { ws_tag = "default" }
+  if ws_tag.len > 48 { ws_tag = ws_tag[..48] }
+  path := strings.format(".duet/mcp-runtime-{}.json", ws_tag)
+  tmp_path := strings.format(".duet/mcp-runtime-{}.{}.tmp", ws_tag, generate_random_hex(8))
+  hook_cfg_gate_enter(eng)
+  defer hook_cfg_gate_leave(eng)
   fs.write_atomic_text(path, tmp_path, encoded) catch { return "" }
   return path
 }
@@ -1149,16 +1156,14 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
     strings.push(&b, "\n\n")
   }
   strings.push(&b, "Original prompt:\n")
-  p_trim := strings.trim(run.prompt)
-  if p_trim.len > 1200 { p_trim = p_trim[..1200] }
+  p_trim := truncate_utf8_bytes(strings.trim(run.prompt), 1200)
   strings.push(&b, p_trim)
   strings.push(&b, "\n")
   if steps.len > 0 {
     last := steps[steps.len - 1]
     if last.output.len > 0 {
       strings.push(&b, "\nLatest assistant output:\n")
-      out_trim := strings.trim(last.output)
-      if out_trim.len > 1600 { out_trim = out_trim[..1600] }
+      out_trim := truncate_utf8_bytes(strings.trim(last.output), 1600)
       strings.push(&b, out_trim)
       strings.push(&b, "\n")
     }
@@ -1188,7 +1193,7 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
     hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 10 * time.Second }
     defer http.pool_close(&pool)
-    resp := http.client_fetch(&pool, post_url, "POST", hdrs[..], body, 2) catch err {
+    resp := http.client_fetch(&pool, post_url, "POST", hdrs[..], body, 0) catch err {
       return HandoffRunResponse{
         ok: false,
         mode: "peer",

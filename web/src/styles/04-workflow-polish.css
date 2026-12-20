@@ -1159,7 +1159,7 @@
 
 /* Image Lightbox Modal */
 .lightbox-backdrop {
-  z-index: 90;
+  z-index: var(--z-lightbox, 250);
 }
 
 .lightbox-frame {
@@ -3070,7 +3070,7 @@
   padding-top: min(14vh, 120px);
   padding-left: 16px;
   padding-right: 16px;
-  z-index: 80;
+  z-index: var(--z-modal, 200);
 }
 
 .ql-modal {
@@ -4117,7 +4117,7 @@
   position: fixed;
   min-width: 214px;
   max-width: 268px;
-  z-index: 120;
+  z-index: var(--z-context-menu, 300);
   animation: ctx-menu-in 95ms var(--ease-neovide);
 }
 
@@ -4695,7 +4695,7 @@
   top: 10px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 95;
+  z-index: var(--z-floating, 50);
   display: inline-flex;
   align-items: center;
   gap: 9px;

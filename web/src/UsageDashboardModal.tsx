@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
+import { attachModalFocusTrap } from "./modalFocus";
 import { IconCheck, ProviderIcon } from "./icons";
 import { t } from "./i18n";
 import type { ProviderStatus, UsageDashboardResponse } from "./types";
@@ -127,6 +128,7 @@ function fmtBucketLabel(ts: number, period: "24h" | "7d" | "30d"): string {
 }
 
 export function UsageDashboardModal(props: UsageDashboardModalProps) {
+  let dialogRef: HTMLDivElement | undefined;
   const [period, setPeriod] = createSignal<"24h" | "7d" | "30d">("7d");
   const [metric, setMetric] = createSignal<"cost" | "tokens">("cost");
   const [data, setData] = createSignal<UsageDashboardResponse | null>(null);
@@ -400,9 +402,11 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
       return () => {
         window.clearInterval(timer);
         window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
       };
     },
   );
@@ -416,6 +420,7 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="glass-dialog"
           role="dialog"
           aria-modal="true"

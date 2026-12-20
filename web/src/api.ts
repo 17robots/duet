@@ -274,6 +274,10 @@ export function openEventStream(
   }
 
   // Remote authenticated: fetch() + ReadableStream SSE parser with Authorization: Bearer header
+  const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
+  const allowedEvents = new Set(
+    handlers.events ?? ["message", "ping", "ready", "duet", "data", "exit"],
+  );
   let closed = false;
   let ctrl: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -307,6 +311,14 @@ export function openEventStream(
         cache: "no-store",
         signal: ctrl.signal,
       });
+      if (res.status === 401 || res.status === 403) {
+        closed = true;
+        handlers.onError?.(new Error(`HTTP ${res.status}`), {
+          managedReconnect: true,
+          closed: true,
+        });
+        return;
+      }
       if (!res.ok || !res.body) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -333,13 +345,23 @@ export function openEventStream(
         curEvent = "";
         curData = [];
         curId = "";
-        handlers.onMessage?.(evName, payload, evId);
+        if (allowedEvents.has(evName)) {
+          handlers.onMessage?.(evName, payload, evId);
+        }
       };
 
       while (!closed) {
         const { value, done } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
+        if (buf.length > MAX_SSE_BUFFER_BYTES) {
+          buf = "";
+          curData = [];
+          try {
+            await reader.cancel();
+          } catch {}
+          throw new Error("SSE buffer limit exceeded (4 MiB)");
+        }
         let nlIdx = buf.indexOf("\n");
         while (nlIdx !== -1) {
           let line = buf.slice(0, nlIdx);

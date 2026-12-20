@@ -37,8 +37,28 @@ function hostMetaKey(hostId: string): string {
   return `duet.host.meta.${safeStoreId(hostId)}`;
 }
 
+const preservedUnreadableHostIds = new Set<string>();
+const explicitlyDeletedHostIds = new Set<string>();
+let hostIdsReadFailed = false;
+
+async function safeGetItem(
+  key: string,
+  opts?: SecureStore.SecureStoreOptions,
+): Promise<{ value: string | null; failed: boolean }> {
+  try {
+    const value = opts
+      ? await SecureStore.getItemAsync(key, opts)
+      : await SecureStore.getItemAsync(key);
+    return { value, failed: false };
+  } catch {
+    return { value: null, failed: true };
+  }
+}
+
 export async function deleteHostData(hostId: string): Promise<void> {
   if (!hostId) return;
+  preservedUnreadableHostIds.delete(hostId);
+  explicitlyDeletedHostIds.add(hostId);
   await Promise.all([
     SecureStore.deleteItemAsync(hostTokenKey(hostId), TOKEN_STORE_OPTS).catch(() => {}),
     SecureStore.deleteItemAsync(legacyHostTokenKey(hostId), TOKEN_STORE_OPTS).catch(() => {}),
@@ -50,22 +70,27 @@ export async function deleteHostToken(hostId: string): Promise<void> {
   await deleteHostData(hostId);
 }
 
-async function readHostToken(hostId: string): Promise<string | null> {
-  const cur = await SecureStore.getItemAsync(hostTokenKey(hostId), TOKEN_STORE_OPTS).catch(() => null);
-  if (cur) return cur;
-  return SecureStore.getItemAsync(legacyHostTokenKey(hostId), TOKEN_STORE_OPTS).catch(() => null);
+async function readHostToken(hostId: string): Promise<{ token: string | null; failed: boolean }> {
+  const cur = await safeGetItem(hostTokenKey(hostId), TOKEN_STORE_OPTS);
+  if (cur.value) return { token: cur.value, failed: false };
+  const leg = await safeGetItem(legacyHostTokenKey(hostId), TOKEN_STORE_OPTS);
+  if (leg.value) return { token: leg.value, failed: false };
+  return { token: null, failed: cur.failed || leg.failed };
 }
 
 export async function loadPairedHosts(): Promise<{ hosts: PairedHost[]; activeId: string | null }> {
   try {
-    const [idsRaw, activeId] = await Promise.all([
-      SecureStore.getItemAsync(HOST_IDS_KEY, TOKEN_STORE_OPTS).catch(() =>
-        SecureStore.getItemAsync(HOST_IDS_KEY),
-      ),
-      SecureStore.getItemAsync(ACTIVE_HOST_KEY, TOKEN_STORE_OPTS).catch(() =>
-        SecureStore.getItemAsync(ACTIVE_HOST_KEY),
-      ),
-    ]);
+    let idsRes = await safeGetItem(HOST_IDS_KEY, TOKEN_STORE_OPTS);
+    if (idsRes.failed) {
+      idsRes = await safeGetItem(HOST_IDS_KEY);
+    }
+    let activeRes = await safeGetItem(ACTIVE_HOST_KEY, TOKEN_STORE_OPTS);
+    if (activeRes.failed) {
+      activeRes = await safeGetItem(ACTIVE_HOST_KEY);
+    }
+    const idsRaw = idsRes.value;
+    const activeId = activeRes.value;
+    hostIdsReadFailed = idsRes.failed;
 
     if (idsRaw) {
       const ids = JSON.parse(idsRaw) as string[];
@@ -74,20 +99,25 @@ export async function loadPairedHosts(): Promise<{ hosts: PairedHost[]; activeId
           ids
             .filter((id): id is string => typeof id === "string" && id.length > 0)
             .map(async (id): Promise<PairedHost | null> => {
-              const [metaStr, token] = await Promise.all([
-                SecureStore.getItemAsync(hostMetaKey(id), TOKEN_STORE_OPTS).catch(() => null),
+              const [metaRes, tokRes] = await Promise.all([
+                safeGetItem(hostMetaKey(id), TOKEN_STORE_OPTS),
                 readHostToken(id),
               ]);
-              if (!metaStr || !token) return null;
+              if (metaRes.failed || tokRes.failed) {
+                preservedUnreadableHostIds.add(id);
+                return null;
+              }
+              if (!metaRes.value || !tokRes.token) return null;
               try {
-                const m = JSON.parse(metaStr) as StoredHostMeta;
+                const m = JSON.parse(metaRes.value) as StoredHostMeta;
                 if (!m || typeof m.activeUrl !== "string") return null;
+                preservedUnreadableHostIds.delete(id);
                 return {
                   id: m.id || id,
                   hostId: typeof m.hostId === "string" && m.hostId ? m.hostId : undefined,
                   name: m.name || "duet host",
                   deviceId: m.deviceId || "",
-                  token,
+                  token: tokRes.token,
                   activeUrl: m.activeUrl,
                   urls: Array.isArray(m.urls) ? m.urls : [m.activeUrl],
                   addedAt: typeof m.addedAt === "number" ? m.addedAt : Date.now(),
@@ -114,14 +144,18 @@ export async function loadPairedHosts(): Promise<{ hosts: PairedHost[]; activeId
           parsed
             .filter((m): m is StoredHostMeta => Boolean(m && typeof m.id === "string" && typeof m.activeUrl === "string"))
             .map(async (m): Promise<PairedHost | null> => {
-              const token = await readHostToken(m.id);
-              if (!token) return null;
+              const tokRes = await readHostToken(m.id);
+              if (tokRes.failed) {
+                preservedUnreadableHostIds.add(m.id);
+                return null;
+              }
+              if (!tokRes.token) return null;
               return {
                 id: m.id,
                 hostId: typeof m.hostId === "string" && m.hostId ? m.hostId : undefined,
                 name: m.name || "duet host",
                 deviceId: m.deviceId || "",
-                token,
+                token: tokRes.token,
                 activeUrl: m.activeUrl,
                 urls: Array.isArray(m.urls) ? m.urls : [m.activeUrl],
                 addedAt: typeof m.addedAt === "number" ? m.addedAt : Date.now(),
@@ -131,7 +165,7 @@ export async function loadPairedHosts(): Promise<{ hosts: PairedHost[]; activeId
         const hosts = hydrated.filter((h): h is PairedHost => h !== null);
         const resolvedActive =
           activeId && hosts.some((h) => h.id === activeId) ? activeId : hosts[0]?.id || null;
-        if (hosts.length > 0) {
+        if (hosts.length > 0 && preservedUnreadableHostIds.size === 0) {
           try {
             await savePairedHosts(hosts, resolvedActive);
             await SecureStore.deleteItemAsync(LEGACY_HOSTS_META_KEY).catch(() => {});
@@ -168,12 +202,41 @@ export async function loadPairedHosts(): Promise<{ hosts: PairedHost[]; activeId
 
     return { hosts: [], activeId: null };
   } catch {
+    hostIdsReadFailed = true;
     return { hosts: [], activeId: null };
   }
 }
 
 export async function savePairedHosts(hosts: PairedHost[], activeId: string | null): Promise<void> {
-  const ids = hosts.map((h) => h.id);
+  const mergedIds = new Set<string>(hosts.map((h) => h.id));
+  for (const h of hosts) {
+    preservedUnreadableHostIds.delete(h.id);
+    explicitlyDeletedHostIds.delete(h.id);
+  }
+  for (const id of preservedUnreadableHostIds) {
+    if (!explicitlyDeletedHostIds.has(id)) {
+      mergedIds.add(id);
+    }
+  }
+  if (hostIdsReadFailed) {
+    const existingRes = await safeGetItem(HOST_IDS_KEY, TOKEN_STORE_OPTS);
+    if (!existingRes.failed) {
+      hostIdsReadFailed = false;
+      if (existingRes.value) {
+        try {
+          const parsed = JSON.parse(existingRes.value) as unknown;
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) {
+              if (typeof id === "string" && id && !explicitlyDeletedHostIds.has(id)) {
+                mergedIds.add(id);
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+  const ids = Array.from(mergedIds);
 
   await Promise.all(
     hosts.map(async (h) => {
@@ -295,17 +358,42 @@ export function isPrivateOrTailscaleUrl(rawUrl: string): boolean {
   }
 }
 
-/** True when sending secrets over cleartext http:// to any non-Tailscale, non-loopback host. */
+export function isLoopbackHostname(rawHostname: string): boolean {
+  const h = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return false;
+  if (h === "localhost" || h === "::1" || h === "0:0:0:0:0:0:0:1") return true;
+  const ip = parseIpv4Octets(h);
+  return Boolean(ip && ip[0] === 127);
+}
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const p = new URL(rawUrl);
+    return isLoopbackHostname(p.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function originOfUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** True when sending secrets over cleartext http:// to any non-loopback host (including CGNAT/Tailscale HTTP). */
 export function isInsecureSecretTransport(rawUrl: string): boolean {
   try {
     const p = new URL(rawUrl);
-    return p.protocol === "http:" && !isTailscaleOrLoopbackHostname(p.hostname);
+    return p.protocol !== "https:" && !isLoopbackHostname(p.hostname);
   } catch {
     return true;
   }
 }
 
-/** True when transport is TLS (https://), WireGuard Tailscale (100.64.0.0/10 / .ts.net), or loopback. */
+/** True only when transport is TLS (https://) or loopback (127.0.0.0/8, ::1, localhost). */
 export function isEncryptedTransport(rawUrl: string): boolean {
   return !isInsecureSecretTransport(rawUrl);
 }
@@ -373,7 +461,7 @@ export function parseQrOrDeepLink(raw: string): QrPairPayload | null {
       return null;
     }
   }
-  if (trimmed.startsWith("duet://pair")) {
+  if (/^duet:\/\/pair(?:\?|$)/i.test(trimmed)) {
     try {
       const qIdx = trimmed.indexOf("?");
       if (qIdx < 0) return null;
@@ -447,10 +535,10 @@ export interface PickReachableUrlOptions {
 }
 
 /**
- * Races all candidate URLs (Tailscale IP, MagicDNS, Wi-Fi LAN, Tunnel URL)
- * and returns the fastest reachable, verified duet endpoint + latency in ms.
- * Never silently downgrades a host with https:// endpoints to cleartext http://
- * (except WireGuard-encrypted Tailscale 100.64.0.0/10 / .ts.net or loopback).
+ * Races candidate URLs and returns the fastest reachable, verified duet endpoint + latency in ms.
+ * - Never silently downgrades a host with https:// endpoints to cleartext http:// (even over Tailscale CGNAT/.ts.net)
+ *   without explicit consent (`allowCleartextFallback` / `allowCleartextDowngrade`).
+ * - Never fails over across different origins when `currentUrl` is set without `expectedHostId` pinning.
  */
 export async function pickReachableUrl(
   urls: string[],
@@ -463,10 +551,18 @@ export async function pickReachableUrl(
     unique.some((u) => /^https:\/\//i.test(u)) ||
     Boolean(opts?.currentUrl && /^https:\/\//i.test(opts.currentUrl.trim()));
   const allowCleartext = Boolean(opts?.allowCleartextFallback ?? opts?.allowCleartextDowngrade);
-  const candidates =
+  let candidates =
     hasHttps && !allowCleartext
-      ? unique.filter((u) => /^https:\/\//i.test(u) || isTailscaleOrLoopbackUrl(u))
+      ? unique.filter((u) => /^https:\/\//i.test(u) || isLoopbackUrl(u))
       : unique;
+
+  // Do not fail over across different origins without host_id pinning
+  if (opts?.currentUrl && !opts?.expectedHostId) {
+    const curOrigin = originOfUrl(opts.currentUrl);
+    if (curOrigin) {
+      candidates = candidates.filter((u) => originOfUrl(u) === curOrigin);
+    }
+  }
   if (candidates.length === 0) return null;
 
   type ReachableCandidate = { url: string; latencyMs: number; hostId?: string };
@@ -478,10 +574,10 @@ export async function pickReachableUrl(
   );
   const ok = checks.filter((x): x is ReachableCandidate => x !== null);
   if (ok.length === 0) return null;
-  // Prefer TLS (https://) over Tailscale/loopback http:// over LAN cleartext http://
+  // Prefer TLS (https://) over loopback over other http://
   ok.sort((a, b) => {
-    const aRank = a.url.startsWith("https://") ? 0 : isTailscaleOrLoopbackUrl(a.url) ? 1 : 2;
-    const bRank = b.url.startsWith("https://") ? 0 : isTailscaleOrLoopbackUrl(b.url) ? 1 : 2;
+    const aRank = a.url.startsWith("https://") ? 0 : isLoopbackUrl(a.url) ? 1 : 2;
+    const bRank = b.url.startsWith("https://") ? 0 : isLoopbackUrl(b.url) ? 1 : 2;
     if (aRank !== bRank) return aRank - bRank;
     return a.latencyMs - b.latencyMs;
   });
@@ -542,11 +638,23 @@ export async function claimPairingOnUrls(
     );
   }
 
-  const serverUrls = sanitizeUrls(Array.isArray(data.urls) ? data.urls : []);
-  const allUrls = sanitizeUrls([reachable.url, ...serverUrls, ...cleanCandidateUrls]);
-  const clientId = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const hostId =
     (typeof data.host_id === "string" && data.host_id.trim()) || reachable.hostId || undefined;
+  const confirmedOrigins = new Set(cleanCandidateUrls.map(originOfUrl).filter(Boolean));
+  const requireHttps = hasHttpsCandidate || /^https:\/\//i.test(reachable.url);
+  const serverUrls = sanitizeUrls(Array.isArray(data.urls) ? data.urls : []).filter((u) => {
+    // Never let server-returned failover URLs downgrade an HTTPS pairing to cleartext HTTP
+    if (requireHttps && !/^https:\/\//i.test(u) && !isLoopbackUrl(u)) {
+      return false;
+    }
+    const orig = originOfUrl(u);
+    if (orig && confirmedOrigins.has(orig)) return true;
+    // Only accept additional server-injected origins when host_id pinning is available
+    // and the URL is a private/Tailscale/loopback address (not arbitrary public origins).
+    return Boolean(hostId) && isPrivateOrTailscaleUrl(u);
+  });
+  const allUrls = sanitizeUrls([reachable.url, ...serverUrls, ...cleanCandidateUrls]);
+  const clientId = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   return {
     id: clientId,
     hostId,

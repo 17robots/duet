@@ -1,7 +1,8 @@
 import QRCode from "qrcode";
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconCheck, IconGlobe, IconRefresh, IconSmartphone, IconTerminal } from "./icons";
+import { attachModalFocusTrap } from "./modalFocus";
 import type {
   ActivePairingCode,
   ConnectStatusResponse,
@@ -60,6 +61,14 @@ export function ConnectModal(props: ConnectModalProps) {
   const [launchHostId, setLaunchHostId] = createSignal<string | null>(null);
   const [launchPrompt, setLaunchPrompt] = createSignal("");
   const [launching, setLaunching] = createSignal(false);
+  const [confirmRevokeDevId, setConfirmRevokeDevId] = createSignal("");
+  const [confirmUnlinkId, setConfirmUnlinkId] = createSignal("");
+  let dialogRef: HTMLDivElement | undefined;
+  let confirmTimer: number | undefined;
+
+  onCleanup(() => {
+    if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+  });
 
   const renderQr = async (payload: string) => {
     if (!payload) {
@@ -86,11 +95,19 @@ export function ConnectModal(props: ConnectModalProps) {
     setLoading(true);
     setErrorMsg("");
     try {
+      const warnings: string[] = [];
       const [res, linked, rly] = await Promise.all([
         api.connectStatus(),
-        api.connectRemotesList().catch(() => [] as LinkedRemoteHost[]),
-        api.connectRelayGet().catch(() => null),
+        api.connectRemotesList().catch((err) => {
+          warnings.push(err instanceof Error ? `Linked machines: ${err.message}` : "Could not load linked machines");
+          return [] as LinkedRemoteHost[];
+        }),
+        api.connectRelayGet().catch((err) => {
+          warnings.push(err instanceof Error ? `Relay status: ${err.message}` : "Could not load relay status");
+          return null;
+        }),
       ]);
+      if (warnings.length > 0) setErrorMsg(warnings.join(" · "));
       setStatus(res);
       setRemotes(linked);
       if (rly) {
@@ -274,7 +291,9 @@ export function ConnectModal(props: ConnectModalProps) {
     try {
       await navigator.clipboard.writeText(txt);
       props.onToast?.("Copied Online Relay URL");
-    } catch {}
+    } catch {
+      setErrorMsg("Could not copy Online Relay URL to clipboard");
+    }
   };
 
   const copyCode = async () => {
@@ -285,7 +304,7 @@ export function ConnectModal(props: ConnectModalProps) {
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 1800);
     } catch {
-      // ignore
+      setErrorMsg("Could not copy pairing code to clipboard");
     }
   };
 
@@ -295,6 +314,8 @@ export function ConnectModal(props: ConnectModalProps) {
       if (!isOpen) return;
       setOkMsg("");
       setErrorMsg("");
+      setConfirmRevokeDevId("");
+      setConfirmUnlinkId("");
       void refresh(true);
     },
   );
@@ -310,7 +331,11 @@ export function ConnectModal(props: ConnectModalProps) {
         }
       };
       window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
+      return () => {
+        window.removeEventListener("keydown", onKey);
+        cleanupTrap();
+      };
     },
   );
 
@@ -328,7 +353,13 @@ export function ConnectModal(props: ConnectModalProps) {
           }
         }}
       >
-        <div class="connect-modal" role="dialog" aria-modal="true" aria-label="Duet Connect & Phone Sync">
+        <div
+          ref={(el) => (dialogRef = el)}
+          class="connect-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Duet Connect & Phone Sync"
+        >
           <div class="import-head">
             <div class="import-head-title">
               <IconSmartphone size={15} class="import-head-ico" />
@@ -371,12 +402,13 @@ export function ConnectModal(props: ConnectModalProps) {
                 type="button"
                 class="icon-btn"
                 title="Refresh network & devices"
+                aria-label="Refresh network and devices"
                 disabled={loading()}
                 onClick={() => void refresh(false)}
               >
                 <IconRefresh size={13} />
               </button>
-              <button type="button" class="icon-btn" title="Close (Esc)" onClick={() => props.onClose()}>
+              <button type="button" class="icon-btn" title="Close (Esc)" aria-label="Close Duet Connect" onClick={() => props.onClose()}>
                 ×
               </button>
             </div>
@@ -544,9 +576,22 @@ export function ConnectModal(props: ConnectModalProps) {
                             <button
                               type="button"
                               class="mini-btn danger"
-                              onClick={() => void revokeDevice(dev().id, dev().name)}
+                              onClick={() => {
+                                const id = dev().id;
+                                if (confirmRevokeDevId() !== id) {
+                                  setConfirmRevokeDevId(id);
+                                  if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+                                  confirmTimer = window.setTimeout(() => {
+                                    confirmTimer = undefined;
+                                    setConfirmRevokeDevId("");
+                                  }, 4000);
+                                  return;
+                                }
+                                setConfirmRevokeDevId("");
+                                void revokeDevice(id, dev().name);
+                              }}
                             >
-                              Revoke
+                              {confirmRevokeDevId() === dev().id ? "Confirm revoke?" : "Revoke"}
                             </button>
                           </div>
                         )}
@@ -737,9 +782,22 @@ export function ConnectModal(props: ConnectModalProps) {
                           <button
                             type="button"
                             class="mini-btn danger"
-                            onClick={() => void handleDeleteRemote(host().id, host().name)}
+                            onClick={() => {
+                              const id = host().id;
+                              if (confirmUnlinkId() !== id) {
+                                setConfirmUnlinkId(id);
+                                if (confirmTimer !== undefined) window.clearTimeout(confirmTimer);
+                                confirmTimer = window.setTimeout(() => {
+                                  confirmTimer = undefined;
+                                  setConfirmUnlinkId("");
+                                }, 4000);
+                                return;
+                              }
+                              setConfirmUnlinkId("");
+                              void handleDeleteRemote(id, host().name);
+                            }}
                           >
-                            Unlink
+                            {confirmUnlinkId() === host().id ? "Confirm unlink?" : "Unlink"}
                           </button>
                         </div>
                         <Show when={launchHostId() === host().id}>

@@ -664,9 +664,18 @@ export function ActivityWindow(props: ActivityWindowProps) {
                           <div style="display:flex;flex-direction:column;">
                             <div
                               class={`t3-step-row ${item().category === "command" ? "cmd" : "tool"}`}
+                              role="button"
+                              tabindex={0}
+                              aria-expanded={isRowOpen() ? "true" : "false"}
                               style="cursor:pointer;"
                               title="Click to inspect full output & details"
                               onClick={() => toggleRowExpanded(item().key)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  toggleRowExpanded(item().key);
+                                }
+                              }}
                             >
                               <Show
                                 when={item().category === "command"}
