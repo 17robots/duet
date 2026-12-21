@@ -1,6 +1,7 @@
 // Safe project file tree/reader, Git status/diff/log inspector, and GitHub PR viewer.
 
 use "core/io"
+use "core/slice"
 use "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
@@ -783,45 +784,161 @@ fn get_git_file_diff(cwd: str, path: str) str in region {
   return run_git_capture(dir, show_args[..])
 }
 
-fn list_github_prs(cwd: str) PrListResponse in region {
-  dir := cwd
-  if dir.len == 0 { dir = "." }
-  gh_b := process.find_executable("gh") catch ""
-  if gh_b.len == 0 {
-    return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
+const PrCacheCap: usize = 32
+const PrCacheTtlMs: i64 = 10_000
+
+struct PrCacheEntry {
+  used: bool,
+  cached_at_ms: i64,
+  key_buf: [768]u8,
+  key_len: usize,
+  payload: JsonCache,
+}
+
+nocopy struct PrCache {
+  lock: sync.Mutex,
+  entries: [PrCacheCap]PrCacheEntry,
+}
+
+g_pr_cache: PrCache
+
+fn pr_cache_canon_dir(raw_dir: str) str in region {
+  d := trim_trailing_slash(strings.trim(raw_dir))
+  if d.len == 0 { d = "." }
+  c := canonical_path(d)
+  if c.len > 0 { return c }
+  return d
+}
+
+fn pr_cache_list_key(raw_dir: str) str in region {
+  return strings.format("list:{}", pr_cache_canon_dir(raw_dir))
+}
+
+fn pr_cache_inspect_key(raw_dir: str, target: str) str in region {
+  return strings.format("inspect:{}\t{}", pr_cache_canon_dir(raw_dir), strings.trim(target))
+}
+
+fn pr_cache_stack_key(raw_dir: str) str in region {
+  return strings.format("stack:{}", pr_cache_canon_dir(raw_dir))
+}
+
+fn pr_cache_get(key: str, force: bool, now_ms: i64) str in region {
+  if force || key.len == 0 || key.len > 768 { return "" }
+  cap: usize = 4096
+  for _ in 0..4 {
+    buf := #alloc([]u8, cap)
+    n: usize = 0
+    need: usize = 0
+    stale: JsonCache
+    sync.lock(&g_pr_cache.lock)
+    for i in 0..PrCacheCap {
+      ent := &g_pr_cache.entries[i]
+      if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
+        fresh :=
+          ent.payload.json.len > 0 &&
+          now_ms >= ent.cached_at_ms &&
+          (now_ms - ent.cached_at_ms) < PrCacheTtlMs
+        if fresh {
+          if ent.payload.json.len <= buf.len {
+            n = slice.copy<u8>(buf[..ent.payload.json.len], ent.payload.json)
+          } else {
+            need = ent.payload.json.len
+          }
+        } else {
+          stale = #take(&ent.payload)
+          ent.used = false
+          ent.cached_at_ms = 0
+          ent.key_len = 0
+        }
+        break
+      }
+    }
+    sync.unlock(&g_pr_cache.lock)
+    _ = stale.json.len
+    if n > 0 { return #cast(str, buf[..n]) }
+    if need == 0 { return "" }
+    cap = need
   }
-  argv: [8]str = [
-    gh_b,
-    "pr",
-    "list",
-    "--limit",
-    "20",
-    "--json",
-    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft",
-    "--state",
-  ]
-  // Pass --state open as 9th arg cleanly.
-  argv9: [9]str = [
-    gh_b,
-    "pr",
-    "list",
-    "--limit",
-    "20",
-    "--state",
-    "open",
-    "--json",
-    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft",
-  ]
-  _ = argv
-  cap := run_lab_cmd(gh_b, argv9[..], dir) catch err {
-    return PrListResponse{ available: false, error: strings.format("gh failed: {}", err) }
+  return ""
+}
+
+fn pr_cache_get_now(key: str, force: bool) str in region {
+  return pr_cache_get(key, force, unix_ms())
+}
+
+fn pr_cache_put_at(key: str, json_text: str, now_ms: i64) {
+  if key.len == 0 || key.len > 768 || json_text.len == 0 { return }
+  next: JsonCache
+  in next.mem {
+    next.json = #clone(json_text)
   }
-  if cap.exit.code != 0 {
-    msg := strings.trim(cap.errors)
-    if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
-    return PrListResponse{ available: true, error: msg }
+  old: JsonCache
+  sync.lock(&g_pr_cache.lock)
+  target_idx: isize = -1
+  free_idx: isize = -1
+  oldest_idx: usize = 0
+  oldest_ts: i64 = 0
+  have_oldest := false
+  for i in 0..PrCacheCap {
+    ent := &g_pr_cache.entries[i]
+    if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
+      target_idx = #cast(isize, i)
+      break
+    }
+    if !ent.used {
+      if free_idx < 0 { free_idx = #cast(isize, i) }
+      continue
+    }
+    expired := now_ms < ent.cached_at_ms || (now_ms - ent.cached_at_ms) >= PrCacheTtlMs
+    if expired && free_idx < 0 {
+      free_idx = #cast(isize, i)
+    }
+    if !have_oldest || ent.cached_at_ms < oldest_ts {
+      have_oldest = true
+      oldest_ts = ent.cached_at_ms
+      oldest_idx = i
+    }
   }
-  root := json.parse(cap.output) catch {
+  slot_idx: usize = oldest_idx
+  if target_idx >= 0 {
+    slot_idx = #cast(usize, target_idx)
+  } else if free_idx >= 0 {
+    slot_idx = #cast(usize, free_idx)
+  }
+  slot := &g_pr_cache.entries[slot_idx]
+  if slot.used {
+    old = #take(&slot.payload)
+  }
+  slot.payload = #take(&next)
+  slot.used = true
+  slot.cached_at_ms = now_ms
+  slot.key_len = copy_fixed(slot.key_buf[..], key)
+  sync.unlock(&g_pr_cache.lock)
+  _ = old.json.len
+}
+
+fn pr_cache_put(key: str, json_text: str) {
+  pr_cache_put_at(key, json_text, unix_ms())
+}
+
+fn invalidate_pr_cache() {
+  old_payloads: [PrCacheCap]JsonCache
+  sync.lock(&g_pr_cache.lock)
+  for i in 0..PrCacheCap {
+    ent := &g_pr_cache.entries[i]
+    if ent.used {
+      old_payloads[i] = #take(&ent.payload)
+      ent.used = false
+      ent.cached_at_ms = 0
+      ent.key_len = 0
+    }
+  }
+  sync.unlock(&g_pr_cache.lock)
+  _ = old_payloads[0].json.len
+}
+
+fn parse_github_pr_list_json(raw: str) PrListResponse in region {
+  root := json.parse(raw) catch {
     return PrListResponse{ available: true, error: "Failed to parse gh pr list JSON" }
   }
   if !json.is_array(root) { return PrListResponse{ available: true } }
@@ -833,6 +950,32 @@ fn list_github_prs(cwd: str) PrListResponse in region {
     num_val := json.object_get(item, "number")
     draft_val := json.object_get(item, "isDraft")
     num_txt := if num_val != nil { num_val.text } else { "" }
+
+    rollup := json.object_get(item, "statusCheckRollup")
+    pass_cnt: i64 = 0
+    fail_cnt: i64 = 0
+    pend_cnt: i64 = 0
+    total_cnt: i64 = 0
+    if json.is_array(rollup) {
+      rn := json.count(rollup)
+      for j in 0..rn {
+        ck := json.at(rollup, j)
+        cst := json_str(ck, "status")
+        cconc := json_str(ck, "conclusion")
+        cstate := json_str(ck, "state")
+        bucket := classify_check_bucket(cst, cconc, cstate)
+        total_cnt += 1
+        case bucket {
+          "pass" => { pass_cnt += 1 }
+          "fail" => { fail_cnt += 1 }
+          "pending" => { pend_cnt += 1 }
+          _ => {}
+        }
+      }
+    }
+
+    lbls := parse_issue_labels(json.object_get(item, "labels"), "name")
+
     items[i] = PrSummary{
       number: num_txt,
       title: json_str(item, "title"),
@@ -843,9 +986,43 @@ fn list_github_prs(cwd: str) PrListResponse in region {
       url: json_str(item, "url"),
       updated_at: json_str(item, "updatedAt"),
       is_draft: json.is_bool(draft_val) && draft_val.boolean,
+      checks_passed: pass_cnt,
+      checks_failed: fail_cnt,
+      checks_pending: pend_cnt,
+      checks_total: total_cnt,
+      labels: lbls,
     }
   }
   return PrListResponse{ available: true, prs: items }
+}
+
+fn list_github_prs(cwd: str) PrListResponse in region {
+  dir := cwd
+  if dir.len == 0 { dir = "." }
+  gh_b := process.find_executable("gh") catch ""
+  if gh_b.len == 0 {
+    return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
+  }
+  argv: [9]str = [
+    gh_b,
+    "pr",
+    "list",
+    "--limit",
+    "20",
+    "--state",
+    "open",
+    "--json",
+    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft,statusCheckRollup,labels",
+  ]
+  cap := run_lab_cmd(gh_b, argv[..], dir) catch err {
+    return PrListResponse{ available: false, error: strings.format("gh failed: {}", err) }
+  }
+  if cap.exit.code != 0 {
+    msg := strings.trim(cap.errors)
+    if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
+    return PrListResponse{ available: true, error: msg }
+  }
+  return parse_github_pr_list_json(cap.output)
 }
 
 fn is_safe_pr_target(raw: str) bool {
@@ -2214,7 +2391,17 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   }
 }
 
-fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
+fn first_failed_check_run_id(checks: []const PrCheckItem) str {
+  for c in checks {
+    if c.bucket == "fail" || c.state == "FAILURE" || c.state == "ERROR" {
+      rid := extract_actions_run_id(c.link)
+      if rid.len > 0 { return rid }
+    }
+  }
+  return ""
+}
+
+fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   if !is_safe_pr_target(pr_number) {
@@ -2241,6 +2428,8 @@ fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
         it := json.at(arr, i)
         bucket := json_str(it, "bucket")
         st := json_str(it, "state")
+        link := json_str(it, "link")
+        if link.len == 0 { link = json_str(it, "detailsUrl") }
         if bucket == "fail" || st == "FAILURE" || st == "ERROR" {
           has_fail = true
         }
@@ -2249,27 +2438,46 @@ fn get_pr_checks(raw_dir: str, pr_number: str) PrChecksResponse in region {
           state: st,
           bucket: bucket,
           workflow: json_str(it, "workflow"),
-          link: json_str(it, "link"),
+          link: link,
         }
         cnt += 1
       }
     }
   }
   failed_logs: str = ""
-  if has_fail {
-    id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-    id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
-    id_arr := json.parse(strings.trim(id_cap.output)) catch nil
-    if json.is_array(id_arr) && json.count(id_arr) > 0 {
-      first := json.at(id_arr, 0)
-      db_id := json.object_get(first, "databaseId")
-      if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) {
-        lf_argv: [5]str = [gh, "run", "view", db_id.text, "--log-failed"]
-        lf_cap := run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
-        txt := strings.trim(lf_cap.output)
-        if txt.len > 8192 { txt = txt[txt.len - 8192..] }
-        failed_logs = txt
+  if include_logs && has_fail {
+    repo := pr_owner_repo_from_url(pr_number)
+    run_id := first_failed_check_run_id(items[..cnt])
+    if run_id.len == 0 {
+      id_cap := CmdCaptured{}
+      if repo.len > 0 {
+        id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+      } else {
+        id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
       }
+      id_arr := json.parse(strings.trim(id_cap.output)) catch nil
+      if json.is_array(id_arr) && json.count(id_arr) > 0 {
+        first := json.at(id_arr, 0)
+        db_id := json.object_get(first, "databaseId")
+        if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) {
+          run_id = db_id.text
+        }
+      }
+    }
+    if run_id.len > 0 && is_digits_only(run_id) {
+      lf_cap := CmdCaptured{}
+      if repo.len > 0 {
+        lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+      } else {
+        lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+      }
+      txt := strings.trim(lf_cap.output)
+      if txt.len > 8192 { txt = txt[txt.len - 8192..] }
+      failed_logs = txt
     }
   }
   return PrChecksResponse{
@@ -2403,6 +2611,12 @@ fn extract_github_pr_repo(url: str) str {
   s2 := strings.find_byte(after_owner, '/') catch after_owner.len
   if s2 == 0 { return "" }
   return rest[..s1 + 1 + s2]
+}
+
+fn pr_owner_repo_from_url(pr_url: str) str {
+  repo := extract_github_pr_repo(pr_url)
+  if repo.len > 0 && is_safe_github_repo_slug(repo) { return repo }
+  return ""
 }
 
 fn extract_actions_run_id(link: str) str {

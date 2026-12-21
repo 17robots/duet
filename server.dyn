@@ -107,6 +107,23 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
   }
 }
 
+fn send_json_raw(response: *http.Response, status: u16, encoded: str) !io.IoErr {
+  sec_hdrs: [3]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+    http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+    http.Header{ name: "X-Frame-Options", value: "DENY" },
+  ]
+  try http.respond(
+    response,
+    encoded,
+    http.ResponseOptions{
+      status: status,
+      content_type: "application/json; charset=utf-8",
+      headers: sec_hdrs[..],
+    },
+  )
+}
+
 fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
   try send_json_value<ApiError>(response, status, ApiError{ error: msg })
 }
@@ -1197,7 +1214,22 @@ fn api_prs_list(response: *http.Response, request: *const http.Request, app: *Se
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
+    force := qparam(request, "force", "") == "1"
+    cache_key := pr_cache_list_key(dir)
+    cached := pr_cache_get_now(cache_key, force)
+    if cached.len > 0 {
+      try send_json_raw(response, 200, cached)
+      return
+    }
     res := list_github_prs(dir)
+    if res.available && res.error.len == 0 {
+      encoded := json.marshal<PrListResponse>(res) catch ""
+      if encoded.len > 0 {
+        pr_cache_put(cache_key, encoded)
+        try send_json_raw(response, 200, encoded)
+        return
+      }
+    }
     try send_json_value<PrListResponse>(response, 200, res)
   }
 }
@@ -1258,7 +1290,9 @@ fn api_prs_checks(response: *http.Response, request: *const http.Request, app: *
       return
     }
     number := try http.param(request, "number")
-    res := get_pr_checks(dir, number)
+    logs_q := strings.trim(qparam(request, "logs", ""))
+    include_logs := logs_q == "1" || logs_q == "true"
+    res := get_pr_checks(dir, number, include_logs)
     try send_json_value<PrChecksResponse>(response, 200, res)
   }
 }
@@ -1273,6 +1307,7 @@ fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *S
     }
     number := try http.param(request, "number")
     res := rerun_pr_failed_checks(dir, number)
+    invalidate_pr_cache()
     st: u16 = 200
     if !res.ok { st = 400 }
     try send_json_value<PrRerunResponse>(response, st, res)
@@ -1295,11 +1330,29 @@ fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: 
     pr_num := strings.trim(http.query_or(request, "number", num_buf[..], "") catch "")
     diff_q := strings.trim(http.query_or(request, "diff", diff_buf[..], "") catch "")
     logs_q := strings.trim(http.query_or(request, "logs", logs_buf[..], "") catch "")
+    force := qparam(request, "force", "") == "1"
     target := pr_url
     if target.len == 0 { target = pr_num }
     include_diff := diff_q == "1" || diff_q == "true"
     include_logs := logs_q == "1" || logs_q == "true"
+    cacheable := !include_diff && !include_logs && target.len > 0
+    cache_key := if cacheable { pr_cache_inspect_key(dir, target) } else { "" }
+    if cacheable {
+      cached := pr_cache_get_now(cache_key, force)
+      if cached.len > 0 {
+        try send_json_raw(response, 200, cached)
+        return
+      }
+    }
     res := inspect_github_pr(dir, target, include_diff, include_logs)
+    if cacheable && res.ok && res.error.len == 0 {
+      encoded := json.marshal<PrInspectResponse>(res) catch ""
+      if encoded.len > 0 {
+        pr_cache_put(cache_key, encoded)
+        try send_json_raw(response, 200, encoded)
+        return
+      }
+    }
     try send_json_value<PrInspectResponse>(response, 200, res)
   }
 }
@@ -1315,6 +1368,7 @@ fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     res := merge_github_pr(&req)
+    invalidate_pr_cache()
     st: u16 = 200
     if !res.ok { st = 400 }
     try send_json_value<PrActionResponse>(response, st, res)
@@ -1332,6 +1386,7 @@ fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     res := ready_github_pr(&req)
+    invalidate_pr_cache()
     st: u16 = 200
     if !res.ok { st = 400 }
     try send_json_value<PrActionResponse>(response, st, res)
@@ -1349,6 +1404,7 @@ fn api_prs_rerun_target(response: *http.Response, request: *const http.Request, 
       return
     }
     res := rerun_github_pr_checks_by_target(&req)
+    invalidate_pr_cache()
     st: u16 = 200
     if !res.ok { st = 400 }
     try send_json_value<PrActionResponse>(response, st, res)

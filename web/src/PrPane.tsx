@@ -10,6 +10,7 @@ import {
   prStateLabel,
 } from "./PrCard";
 import { PrPeekDrawer } from "./PrPeekDrawer";
+import { Spinner } from "./PrShared";
 import type { ColumnWidthPreset } from "./types";
 
 export interface PrPaneProps {
@@ -45,11 +46,14 @@ const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
 
 export function PrPane(props: PrPaneProps) {
   const [refreshing, setRefreshing] = createSignal(false);
+  const [refreshToken, setRefreshToken] = createSignal(0);
   const info = createMemo(() => getCachedPr(prCacheKey(props.pr)));
   const kind = createMemo(() => prStateKind(info(), props.pr.draftHint));
 
   const handleRefresh = async () => {
+    if (refreshing()) return;
     setRefreshing(true);
+    setRefreshToken((v) => v + 1);
     try {
       await fetchPrInspectCached(props.pr, props.dir, { force: true });
     } finally {
@@ -77,14 +81,16 @@ export function PrPane(props: PrPaneProps) {
           <button
             type="button"
             class="icon-btn"
-            title="Refresh PR status & CI checks"
+            title={refreshing() ? "Refreshing PR status & CI checks…" : "Refresh PR status & CI checks"}
             disabled={refreshing()}
             onClick={(e) => {
               e.stopPropagation();
               void handleRefresh();
             }}
           >
-            {refreshing() ? "…" : "↻"}
+            <Show when={refreshing()} fallback="↻">
+              <Spinner size={12} />
+            </Show>
           </button>
           <Show when={props.onOpenDiffColumn}>
             <button
@@ -182,6 +188,7 @@ export function PrPane(props: PrPaneProps) {
           pr={props.pr}
           dir={props.dir}
           activeRunId={props.activeRunId}
+          refreshToken={refreshToken()}
           onClose={() => props.onClosePane()}
           onOpenDiffColumn={props.onOpenDiffColumn}
           onFixCi={props.onFixCi}

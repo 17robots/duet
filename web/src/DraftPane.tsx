@@ -2,10 +2,11 @@ import { For, Show } from "solid-js";
 import { useAppContext } from "./AppContext";
 import { IconBranch, IconFolder, IconHome, IconPaperclip } from "./icons";
 import { formatChord } from "./keybinds";
-import { MentionComposer } from "./MentionMenu";
+import { MentionComposer, tagsToParsedAttachments } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
 import { type DraftState, HOME_WS } from "./stripState";
 import type { ColumnWidthPreset } from "./types";
+import { UserMessageBubble } from "./UserMessageBubble";
 import { VoiceInputButton } from "./VoiceInput";
 
 export interface DraftPaneProps {
@@ -221,36 +222,61 @@ export function DraftPane(props: DraftPaneProps) {
         </div>
       </header>
 
-      {/* Calm, uncluttered empty chat canvas — or sleek Side Chat handoff note */}
-      <div class="empty-chat-canvas">
-        <Show
-          when={props.draft.sideOf}
-          fallback={
-            <div class="empty-chat-mark">
-              <span class="brand-glyph lg">
-                {isHome() ? <IconHome size={20} /> : "d"}
-              </span>
-              <div class="empty-chat-sub">
-                {isHome() ? "Home · no project" : `/${props.ws}`}
+      {/* Calm, uncluttered empty chat canvas — or instant optimistic message slide-in while launching */}
+      <Show
+        when={props.draft.launching}
+        fallback={
+          <div class="empty-chat-canvas">
+            <Show
+              when={props.draft.sideOf}
+              fallback={
+                <div class="empty-chat-mark">
+                  <span class="brand-glyph lg">
+                    {isHome() ? <IconHome size={20} /> : "d"}
+                  </span>
+                  <div class="empty-chat-sub">
+                    {isHome() ? "Home · no project" : `/${props.ws}`}
+                  </div>
+                </div>
+              }
+            >
+              {(side) => (
+                <div class="side-canvas-note">
+                  <span class="side-badge-pill lg">
+                    <IconBranch size={13} />
+                    <span>Side Chat</span>
+                  </span>
+                  <div class="side-canvas-parent">↳ {side().parentTitle}</div>
+                  <p>
+                    Context from the parent thread is attached automatically. Explore a
+                    tangent or ask another model without cluttering your main thread.
+                  </p>
+                </div>
+              )}
+            </Show>
+          </div>
+        }
+      >
+        <div class="tp-stream draft-launching-stream">
+          <div class="tp-stream-inner">
+            <div class="turn-block optimistic-turn">
+              <UserMessageBubble
+                text={props.draft.submittedPrompt || props.draft.prompt}
+                attachments={tagsToParsedAttachments(props.draft.submittedTags || props.draft.tags)}
+                onOpenImage={(src, alt) => app.setLightboxImage({ url: src, name: alt || "image" })}
+              />
+              <div class="optimistic-think">
+                <span class="wave-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span class="shimmer-text">Thinking…</span>
               </div>
             </div>
-          }
-        >
-          {(side) => (
-            <div class="side-canvas-note">
-              <span class="side-badge-pill lg">
-                <IconBranch size={13} />
-                <span>Side Chat</span>
-              </span>
-              <div class="side-canvas-parent">↳ {side().parentTitle}</div>
-              <p>
-                Context from the parent thread is attached automatically. Explore a
-                tangent or ask another model without cluttering your main thread.
-              </p>
-            </div>
-          )}
-        </Show>
-      </div>
+          </div>
+        </div>
+      </Show>
 
       <div class={props.isZen ? "zen-composer-wrap" : "strip-composer-wrap"}>
         <form
@@ -264,6 +290,7 @@ export function DraftPane(props: DraftPaneProps) {
             dir={props.draft.cwd}
             dataAttr={props.rid}
             rows={2}
+            disabled={props.draft.launching}
             placeholder={
               props.draft.sideOf
                 ? "Ask a side question… / for commands & skills, @ for files"

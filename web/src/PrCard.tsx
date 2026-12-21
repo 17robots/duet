@@ -14,6 +14,7 @@ import {
 } from "@duet/core/pr";
 import { api } from "./api";
 import { IconGitPr } from "./icons";
+import { Spinner } from "./PrShared";
 import type { PrInspectResponse } from "./types";
 import { safeHttpUrl } from "./urlSafety";
 
@@ -57,6 +58,98 @@ const [prCacheTick, setPrCacheTick] = createSignal(0);
 
 const PR_CACHE_TTL_MS = 45_000;
 const PR_CACHE_MAX_ENTRIES = 128;
+const PR_LIVE_POLL_MS = 10_000;
+
+interface MountedPrWatch {
+  ref: PrReference;
+  dir: string;
+  count: number;
+}
+
+const mountedPrWatchers = new Map<string, MountedPrWatch>();
+let prLivePollTimer: number | null = null;
+let prFocusListenersAttached = false;
+
+function isPrEntryOpenAndPending(key: string): boolean {
+  const entry = prCache.get(key);
+  if (!entry) return false;
+  const d = entry.data;
+  const st = (d.state || "").toUpperCase();
+  if (st === "MERGED" || st === "CLOSED") return false;
+  return (d.checks_pending ?? 0) > 0;
+}
+
+export function isPrCacheStale(key: string): boolean {
+  const entry = prCache.get(key);
+  if (!entry) return true;
+  return Date.now() - entry.fetchedAt >= PR_CACHE_TTL_MS;
+}
+
+function pollActiveWatchers(refreshStale = false) {
+  if (typeof document !== "undefined" && document.hidden) return;
+  for (const [key, watch] of mountedPrWatchers.entries()) {
+    const entry = prCache.get(key);
+    const st = (entry?.data.state || "").toUpperCase();
+    if (st === "MERGED" || st === "CLOSED") continue;
+    if (isPrEntryOpenAndPending(key) || (refreshStale && isPrCacheStale(key))) {
+      void fetchPrInspectCached(watch.ref, watch.dir, { force: true });
+    }
+  }
+}
+
+function onPrWindowWake() {
+  if (typeof document !== "undefined" && document.hidden) return;
+  pollActiveWatchers(true);
+}
+
+function ensureLiveCoordinator() {
+  if (typeof window === "undefined") return;
+  if (mountedPrWatchers.size > 0) {
+    if (prLivePollTimer === null) {
+      prLivePollTimer = window.setInterval(() => pollActiveWatchers(false), PR_LIVE_POLL_MS);
+    }
+    if (!prFocusListenersAttached) {
+      prFocusListenersAttached = true;
+      window.addEventListener("focus", onPrWindowWake);
+      document.addEventListener("visibilitychange", onPrWindowWake);
+    }
+  } else {
+    if (prLivePollTimer !== null) {
+      window.clearInterval(prLivePollTimer);
+      prLivePollTimer = null;
+    }
+    if (prFocusListenersAttached) {
+      prFocusListenersAttached = false;
+      window.removeEventListener("focus", onPrWindowWake);
+      document.removeEventListener("visibilitychange", onPrWindowWake);
+    }
+  }
+}
+
+export function registerPrLiveWatch(ref: PrReference, dir: string): () => void {
+  const key = prCacheKey(ref);
+  const existing = mountedPrWatchers.get(key);
+  if (existing) {
+    existing.count += 1;
+    existing.ref = ref;
+    existing.dir = dir;
+  } else {
+    mountedPrWatchers.set(key, { ref, dir, count: 1 });
+  }
+  ensureLiveCoordinator();
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    const cur = mountedPrWatchers.get(key);
+    if (!cur) return;
+    cur.count -= 1;
+    if (cur.count <= 0) {
+      mountedPrWatchers.delete(key);
+    }
+    ensureLiveCoordinator();
+  };
+}
 
 function setPrCacheEntry(key: string, entry: PrCacheEntry) {
   if (prCache.has(key)) {
@@ -161,15 +254,34 @@ export function InlinePrCard(props: InlinePrCardProps) {
   const key = createMemo(() => prCacheKey(props.pr));
   const info = createMemo(() => getCachedPr(key()));
   const [loading, setLoading] = createSignal(false);
+  const [refreshing, setRefreshing] = createSignal(false);
 
   createEffect(
-    () => [props.pr.url, props.dir] as const,
-    ([, dir]) => {
-      if (getCachedPr(prCacheKey(props.pr))) return;
-      setLoading(true);
-      void fetchPrInspectCached(props.pr, dir).finally(() => setLoading(false));
+    () => [props.pr.url, props.pr.number, props.dir] as const,
+    ([, , dir]) => {
+      const k = prCacheKey(props.pr);
+      const unregister = registerPrLiveWatch(props.pr, dir);
+      const cached = peekCachedPr(k);
+      if (!cached || isPrCacheStale(k)) {
+        if (!cached) setLoading(true);
+        void fetchPrInspectCached(props.pr, dir, { force: Boolean(cached) }).finally(() =>
+          setLoading(false),
+        );
+      }
+      return unregister;
     },
   );
+
+  const handleManualRefresh = async (e: MouseEvent) => {
+    e.stopPropagation();
+    if (refreshing()) return;
+    setRefreshing(true);
+    try {
+      await fetchPrInspectCached(props.pr, props.dir, { force: true });
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const kind = createMemo(() => prStateKind(info(), props.pr.draftHint));
   const checks = createMemo(() => prChecksSummary(info()));
@@ -180,9 +292,14 @@ export function InlinePrCard(props: InlinePrCardProps) {
     const i = info();
     const total = i?.checks?.length ?? 0;
     if (!i || total === 0) return null;
-    if (i.checks_fail > 0) return { tone: "fail" as const, text: `${i.checks_fail} failed` };
-    if (i.checks_pending > 0) return { tone: "pending" as const, text: `${i.checks_pass}/${total}` };
-    return { tone: "pass" as const, text: `${i.checks_pass}/${total}` };
+    if (i.checks_fail > 0) return { tone: "fail" as const, text: `✕ ${i.checks_fail} failed` };
+    if (i.checks_pending > 0) {
+      return {
+        tone: "pending" as const,
+        text: `checks running (${i.checks_pass}/${total})`,
+      };
+    }
+    return { tone: "pass" as const, text: `✓ ${i.checks_pass}/${total}` };
   });
 
   return (
@@ -203,7 +320,9 @@ export function InlinePrCard(props: InlinePrCardProps) {
       }}
     >
       <span class={`pr-inline-glyph st-${kind()}`} aria-hidden="true">
-        <IconGitPr size={13} />
+        <Show when={loading() && !info()} fallback={<IconGitPr size={13} />}>
+          <Spinner size={11} />
+        </Show>
       </span>
       <span class="pr-inline-num">#{props.pr.number}</span>
       <span class="pr-inline-title">{titleText()}</span>
@@ -211,14 +330,30 @@ export function InlinePrCard(props: InlinePrCardProps) {
       <Show when={compactChecks()}>
         {(ck) => (
           <span class={`pr-inline-chk tone-${ck().tone}`} title={checks().label}>
-            <span class={`pr-chk-dot tone-${ck().tone}`} />
+            <Show when={ck().tone === "pending"}>
+              <Spinner size={11} />
+            </Show>
             <span>{ck().text}</span>
           </span>
         )}
       </Show>
       <Show when={loading() && !info()}>
-        <span class="pr-inline-loading">…</span>
+        <span class="pr-inline-loading" style="display:inline-flex;align-items:center;gap:4px;">
+          <Spinner size={11} />
+        </span>
       </Show>
+      <button
+        type="button"
+        class={`pr-inline-refresh ${refreshing() ? "is-busy" : ""}`}
+        title={`Refresh PR #${props.pr.number} status & checks`}
+        aria-label={`Refresh PR #${props.pr.number}`}
+        disabled={refreshing()}
+        onClick={(e) => void handleManualRefresh(e)}
+      >
+        <Show when={refreshing()} fallback="↻">
+          <Spinner size={10} />
+        </Show>
+      </button>
       <button
         type="button"
         class="pr-inline-ext"

@@ -76,7 +76,7 @@ import {
   type ThreadActionsContextValue,
   type ThreadMode,
 } from "./MobileContexts";
-import { ChipPill, confirmStartIssueConductor, pressStyle, PulseDot, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
+import { ChipPill, confirmStartIssueConductor, pressStyle, PulseDot, ShimmerText, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
   isT3SyncedRun,
@@ -1375,8 +1375,51 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   const hiddenTurnCount = Math.max(0, (detail?.steps.length ?? 0) - visibleTurnCount);
   const runIdForRender = run?.id ?? "";
+  const runDirForRender = run?.worktree_path || run?.cwd || ".";
   const runPromptForRender = run?.prompt ?? "";
   const hasNextWaitingCol = Boolean(nextWaitingCol);
+
+  // Track initial step_ids per runId so opening/scrolling historical threads never flickers,
+  // while newly appended user/optimistic turns slide in smoothly.
+  const initialStepsTrackerRef = useRef<{
+    runId: string;
+    seeded: boolean;
+    initialIds: Set<string>;
+    initialCount: number;
+    seededAt: number;
+  }>({ runId: "", seeded: false, initialIds: new Set<string>(), initialCount: 0, seededAt: 0 });
+
+  const allStepsForTracker = detail?.steps ?? [];
+  if (initialStepsTrackerRef.current.runId !== runIdForRender) {
+    initialStepsTrackerRef.current = {
+      runId: runIdForRender,
+      seeded: false,
+      initialIds: new Set<string>(),
+      initialCount: 0,
+      seededAt: Date.now(),
+    };
+  }
+  if (runIdForRender && !initialStepsTrackerRef.current.seeded && allStepsForTracker.length > 0) {
+    const tracker = initialStepsTrackerRef.current;
+    for (const s of allStepsForTracker) {
+      if (!s.step_id.startsWith("opt-")) {
+        tracker.initialIds.add(s.step_id);
+      }
+    }
+    tracker.initialCount = allStepsForTracker.length;
+    tracker.seededAt = Date.now();
+    tracker.seeded = true;
+  }
+
+  // After a newly appended turn renders once, mark its step_id as seen so virtualized
+  // scroll unmount/remount never replays the entrance animation.
+  useEffect(() => {
+    const tracker = initialStepsTrackerRef.current;
+    if (!runIdForRender || tracker.runId !== runIdForRender || !tracker.seeded) return;
+    for (const s of allStepsForTracker) {
+      tracker.initialIds.add(s.step_id);
+    }
+  }, [runIdForRender, allStepsForTracker]);
 
   const dismissKeyboardIfOpen = useCallback(() => {
     if (keyboardVisibleRef.current) Keyboard.dismiss();
@@ -1471,12 +1514,22 @@ export const ThreadScreen = memo(function ThreadScreen({
       if (!runIdForRender) return null;
       const absIdx = hiddenTurnCount + localIdx;
       const prevStepId = absIdx > 0 ? detail?.steps?.[absIdx - 1]?.step_id || "" : "";
+      const tracker = initialStepsTrackerRef.current;
+      const shouldAnimateEntrance =
+        step.step_id.startsWith("opt-") ||
+        (tracker.runId === runIdForRender &&
+          tracker.seeded &&
+          !tracker.initialIds.has(step.step_id) &&
+          (absIdx >= tracker.initialCount ||
+            (step.started_at > 0 && step.started_at >= tracker.seededAt - 2000)));
       return (
         <Pressable onPress={dismissKeyboardIfOpen}>
           <TurnRow
             runId={runIdForRender}
+            runDir={runDirForRender}
             step={step}
             prevStepId={prevStepId}
+            animateEntrance={shouldAnimateEntrance}
             fallbackPrompt={absIdx === 0 ? runPromptForRender : ""}
             acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
             approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
@@ -1515,6 +1568,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     },
     [
       runIdForRender,
+      runDirForRender,
       runPromptForRender,
       hiddenTurnCount,
       detail?.steps,
@@ -1699,30 +1753,61 @@ export const ThreadScreen = memo(function ThreadScreen({
     return (
       <>
         {/* Live Tasks Progress Card */}
-        {tasks.length > 0 && doneCnt < tasks.length && (
-          <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-            <Text style={[styles.promptTitle, { color: theme.text }]}>
-              Tasks · {doneCnt}/{tasks.length}
-            </Text>
+        {tasks.length > 0 && doneCnt < tasks.length && (() => {
+          const hasActiveTask = tasks.some(
+            (t) => t.status === "in_progress" || t.status === "running",
+          );
+          return (
+          <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard, gap: 7 }]}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {hasActiveTask ? <PulseDot color={theme.accent} size={6} active /> : null}
+                <Text style={[styles.promptTitle, { color: theme.text, fontSize: 13 }]}>
+                  Tasks {doneCnt}/{tasks.length}
+                </Text>
+              </View>
+              <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: theme.textMuted }}>
+                {Math.round((doneCnt / tasks.length) * 100)}%
+              </Text>
+            </View>
             {tasks.map((t, i) => {
               const isDone = t.status === "done" || t.status === "completed";
               const isRunningTask = t.status === "in_progress" || t.status === "running";
+              if (isRunningTask) {
+                return (
+                  <View key={`task-${i}`} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <PulseDot color={theme.accent} size={6} active />
+                    <ShimmerText
+                      style={{
+                        flex: 1,
+                        fontSize: 12.5,
+                        color: theme.text,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t.text}
+                    </ShimmerText>
+                  </View>
+                );
+              }
               return (
                 <Text
                   key={`task-${i}`}
                   style={{
                     fontSize: 12.5,
-                    color: isRunningTask ? theme.text : isDone ? theme.textMuted : theme.textSoft,
-                    fontWeight: isRunningTask ? "600" : "400",
+                    color: isDone ? theme.textMuted : theme.textSoft,
+                    fontWeight: "400",
+                    textDecorationLine: isDone ? "line-through" : "none",
                   }}
                 >
-                  {isDone ? "✓ " : isRunningTask ? "● " : "○ "}
+                  {isDone ? "✓ " : "○ "}
                   {t.text}
                 </Text>
               );
             })}
           </View>
-        )}
+          );
+        })()}
 
         {/* Live Inspectable Subagents */}
         {allChildren.length > 0 && (

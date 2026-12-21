@@ -129,6 +129,25 @@ select {
   flex-shrink: 0;
 }
 
+.duet-spinner {
+  display: inline-block;
+  border-radius: 999px;
+  border-style: solid;
+  border-color: rgba(148, 163, 184, 0.25);
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  animation: duetSpin 0.72s linear infinite;
+  will-change: transform;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+@keyframes duetSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -148,12 +167,22 @@ select {
 .doc-hidden .t-dot.running,
 .doc-hidden .t-dot.warn,
 .doc-hidden .mini-spinner,
+.doc-hidden .duet-spinner,
+.doc-hidden .tasks-head-dot.live,
+.doc-hidden .pr-live-poll-dot,
 .doc-hidden .shimmer-text,
 .doc-hidden .shimmer-text-soft,
 .doc-hidden .wave-dots span,
 .doc-hidden .ws-strip-shell.zen-active .strip-col.zen-column,
 .doc-hidden .codex-voice-dot {
   animation-play-state: paused !important;
+}
+
+.doc-hidden .shimmer-text,
+.doc-hidden .shimmer-text-soft {
+  background-image: none !important;
+  -webkit-text-fill-color: currentColor !important;
+  color: var(--muted, var(--text-muted)) !important;
 }
 
 .status-pill {
@@ -526,12 +555,24 @@ body.is-pointer-dragging iframe {
 /* Stop infinite GPU/compositor ticks inside hidden warm workspaces without universal * selectors */
 .ws-strip-warm .t-dot,
 .ws-strip-warm .mini-spinner,
+.ws-strip-warm .duet-spinner,
+.ws-strip-warm .tasks-head-dot.live,
+.ws-strip-warm .pr-live-poll-dot,
 .ws-strip-warm .shimmer-text,
 .ws-strip-warm .shimmer-text-soft,
 .ws-strip-warm .wave-dots span,
 .ws-strip-warm .subagent-live-dot,
-.ws-strip-warm .turn-block {
+.ws-strip-warm .turn-block,
+.ws-strip-warm .optimistic-turn,
+.ws-strip-warm .turn-enter-slide {
   animation: none !important;
+}
+
+.ws-strip-warm .shimmer-text,
+.ws-strip-warm .shimmer-text-soft {
+  background-image: none !important;
+  -webkit-text-fill-color: currentColor !important;
+  color: var(--muted, var(--text-muted)) !important;
 }
 
 .ws-strip-warm .thread-pane {

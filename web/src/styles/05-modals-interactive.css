@@ -1678,6 +1678,8 @@
 
 .tasks-head-dot.live {
   background: var(--accent);
+  animation: pulse 1.8s ease-in-out infinite;
+  will-change: opacity;
 }
 
 .tasks-head-dot.ok {

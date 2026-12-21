@@ -169,14 +169,65 @@ export function sortPrChecks(checks: PrCheckItem[]): PrCheckItem[] {
   return [...checks].sort((a, b) => rank(a.bucket) - rank(b.bucket) || a.name.localeCompare(b.name));
 }
 
+export function Spinner(props: {
+  size?: number;
+  strokeWidth?: number;
+  class?: string;
+  label?: string;
+}) {
+  const size = () => props.size ?? 12;
+  const bw = () => props.strokeWidth ?? (size() <= 11 ? 1.5 : 1.75);
+  return (
+    <span
+      class={`duet-spinner ${props.class ?? ""}`}
+      style={`width:${size()}px;height:${size()}px;border-width:${bw()}px;`}
+      role={props.label ? "status" : undefined}
+      aria-label={props.label}
+      aria-hidden={props.label ? undefined : "true"}
+    />
+  );
+}
+
 export function prInboxChecksTone(
   info: PrInspectResponse | null | undefined,
+  summary?: PrSummary | null,
 ): "failing" | "running" | "passing" | "none" {
   const { tone } = prChecksSummary(info);
   if (tone === "fail") return "failing";
   if (tone === "pending") return "running";
   if (tone === "pass") return "passing";
+  if (summary) {
+    const failed = summary.checks_failed ?? 0;
+    const pending = summary.checks_pending ?? 0;
+    const passed = summary.checks_passed ?? 0;
+    const total = summary.checks_total ?? failed + pending + passed;
+    if (failed > 0) return "failing";
+    if (pending > 0) return "running";
+    if (total > 0 && passed > 0) return "passing";
+  }
   return "none";
+}
+
+export function prSummaryChecksCounts(
+  info: PrInspectResponse | null | undefined,
+  summary?: PrSummary | null,
+): { passed: number; failed: number; pending: number; total: number } {
+  if (info && info.checks && info.checks.length > 0) {
+    return {
+      passed: info.checks_pass,
+      failed: info.checks_fail,
+      pending: info.checks_pending,
+      total: info.checks.length,
+    };
+  }
+  if (summary) {
+    const passed = summary.checks_passed ?? 0;
+    const failed = summary.checks_failed ?? 0;
+    const pending = summary.checks_pending ?? 0;
+    const total = summary.checks_total ?? passed + failed + pending;
+    return { passed, failed, pending, total };
+  }
+  return { passed: 0, failed: 0, pending: 0, total: 0 };
 }
 
 export async function togglePrFileViewedOptimistic(
@@ -366,15 +417,21 @@ export function DiffInlineCommentForm(props: {
 
 export function PrCheckPill(props: { check: PrCheckItem }) {
   const cls = () => prCheckBucketCls(props.check.bucket);
+  const isPending = () => props.check.bucket === "pending";
   const glyph = () => prCheckBucketGlyph(props.check.bucket, "•");
   const safeLink = () => safeHttpUrl(props.check.link);
   const title = () => `${props.check.name}: ${props.check.state}`;
+  const icon = () => (
+    <Show when={isPending()} fallback={<span>{glyph()}</span>}>
+      <Spinner size={10} />
+    </Show>
+  );
   return (
     <Show
       when={safeLink()}
       fallback={
         <span class={`pr-check-pill ${cls()}`} title={title()}>
-          <span>{glyph()}</span>
+          {icon()}
           <span>{props.check.name}</span>
         </span>
       }
@@ -387,7 +444,7 @@ export function PrCheckPill(props: { check: PrCheckItem }) {
           rel="noopener noreferrer"
           title={title()}
         >
-          <span>{glyph()}</span>
+          {icon()}
           <span>{props.check.name}</span>
         </a>
       )}
@@ -403,36 +460,50 @@ export function PrMetadataTagEditor(props: {
   placeholder: string;
   inputWidth?: string;
   value: string;
+  busy?: boolean;
+  removingItem?: string;
   onInput: (val: string) => void;
   onAdd: (val: string) => void;
   onRemove: (item: string) => void;
 }) {
   return (
     <div style="display:flex;flex-direction:column;gap:4px;">
-      <span style="font-size:11px;color:var(--text-dim);">{props.label}</span>
+      <span style="font-size:11px;color:var(--text-dim);display:inline-flex;align-items:center;gap:5px;">
+        <span>{props.label}</span>
+        <Show when={props.busy && !props.removingItem}>
+          <Spinner size={10} />
+        </Show>
+      </span>
       <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
         <For each={props.items}>
-          {(item) => (
-            <span class="tp-tag" style="display:inline-flex;align-items:center;gap:4px;">
-              <span>
-                {props.prefix || ""}
-                {item}
+          {(item) => {
+            const isRemoving = () => Boolean(props.removingItem && props.removingItem === item);
+            return (
+              <span class="tp-tag" style="display:inline-flex;align-items:center;gap:4px;">
+                <span>
+                  {props.prefix || ""}
+                  {item}
+                </span>
+                <button
+                  type="button"
+                  style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;display:inline-flex;align-items:center;"
+                  title={`Remove ${props.removeVerb} ${item}`}
+                  disabled={props.busy}
+                  onClick={() => props.onRemove(item)}
+                >
+                  <Show when={isRemoving()} fallback="×">
+                    <Spinner size={9} />
+                  </Show>
+                </button>
               </span>
-              <button
-                type="button"
-                style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;"
-                title={`Remove ${props.removeVerb} ${item}`}
-                onClick={() => props.onRemove(item)}
-              >
-                ×
-              </button>
-            </span>
-          )}
+            );
+          }}
         </For>
         <form
-          style="display:inline-flex;gap:4px;"
+          style="display:inline-flex;gap:4px;align-items:center;"
           onSubmit={(e) => {
             e.preventDefault();
+            if (props.busy) return;
             const raw = props.value.trim();
             const cleaned = props.prefix === "@" ? raw.replace(/^@/, "") : raw;
             if (!cleaned) return;
@@ -444,6 +515,7 @@ export function PrMetadataTagEditor(props: {
             style={`width:${props.inputWidth || "120px"};height:22px;font-size:11px;`}
             placeholder={props.placeholder}
             value={props.value}
+            disabled={props.busy}
             onInput={(e) => props.onInput(e.currentTarget.value)}
           />
         </form>
@@ -455,6 +527,8 @@ export function PrMetadataTagEditor(props: {
 export function PrConfirmAction(props: {
   confirming: boolean;
   disabled?: boolean;
+  busy?: boolean;
+  busyLabel?: string;
   triggerLabel: string;
   triggerClass?: string;
   triggerStyle?: string;
@@ -472,33 +546,39 @@ export function PrConfirmAction(props: {
       fallback={
         <button
           type="button"
-          class={props.triggerClass || "mini-btn danger-text"}
+          class={`${props.triggerClass || "mini-btn danger-text"} pr-inline-spinner-btn`}
           style={props.triggerStyle}
           title={props.triggerTitle}
-          disabled={props.disabled}
+          disabled={props.disabled || props.busy}
           onClick={() => props.onRequest()}
         >
-          {props.triggerLabel}
+          <Show when={props.busy}>
+            <Spinner size={11} />
+          </Show>
+          <span>{props.busy && props.busyLabel ? props.busyLabel : props.triggerLabel}</span>
         </button>
       }
     >
       <span style="display:inline-flex;align-items:center;gap:4px;">
         <button
           type="button"
-          class={props.confirmClass || "mini-btn"}
+          class={`${props.confirmClass || "mini-btn"} pr-inline-spinner-btn`}
           style={
             props.confirmStyle ||
             "background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
           }
-          disabled={props.disabled}
+          disabled={props.disabled || props.busy}
           onClick={() => props.onConfirm()}
         >
-          {props.confirmLabel}
+          <Show when={props.busy}>
+            <Spinner size={11} />
+          </Show>
+          <span>{props.busy && props.busyLabel ? props.busyLabel : props.confirmLabel}</span>
         </button>
         <button
           type="button"
           class="mini-btn"
-          disabled={props.disabled}
+          disabled={props.disabled || props.busy}
           onClick={() => props.onCancel()}
         >
           Cancel

@@ -4,8 +4,10 @@ import type { EventRecord, RunPromptRecord } from "./types";
 import {
   filterTimelineByVisibility,
   filterTimelineItems,
+  formatClockTime,
   groupConsecutiveToolRuns,
   normalizeTimeline,
+  summarizeActivityNatural,
   type ActivityCategoryFilter,
   type ActivityVisibilityMode,
   type TimelineEntry,
@@ -57,7 +59,8 @@ function formatWorkedDuration(startMs: number, endMs: number, nowMs: number): st
   if (!startMs) return "";
   const end = endMs > 0 ? endMs : nowMs;
   const sec = Math.max(0, (end - startMs) / 1000);
-  if (sec < 60) return `${sec.toFixed(1)}s`;
+  if (sec < 10) return `${sec.toFixed(1)}s`;
+  if (sec < 60) return `${Math.round(sec)}s`;
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}m ${s}s`;
@@ -188,11 +191,34 @@ export function ActivityWindow(props: ActivityWindowProps) {
     return formatWorkedDuration(props.startedAt ?? 0, fin, now);
   });
 
+  const finishedClock = createMemo(() => {
+    if (props.running) return "";
+    const fin = props.finishedAt ?? 0;
+    if (fin > 0) return formatClockTime(fin);
+    const list = items();
+    const lastTs = list.length > 0 ? list[list.length - 1].ts : 0;
+    return lastTs > 0 ? formatClockTime(lastTs) : "";
+  });
+
+  const naturalSummary = createMemo(() => summarizeActivityNatural(items()));
+
+  const lastCommandSummary = createMemo(() => {
+    const list = items();
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].category === "command") {
+        const clean = list[i].summary.replace(/^\$\s*/, "").trim();
+        if (clean) return clean.length > 88 ? `${clean.slice(0, 88)}…` : clean;
+      }
+    }
+    return "";
+  });
+
   const activeHeadline = createMemo(() => {
     const list = items();
     const last = list[list.length - 1];
+    const dur = elapsed();
     if (props.running) {
-      if (toolVis() === "zen") return "Working…";
+      if (toolVis() === "zen") return dur ? `Working for ${dur}…` : "Working…";
       if (last?.category === "command") {
         const clean = last.summary.replace(/^\$\s*/, "");
         return `Running ${clean.length > 44 ? `${clean.slice(0, 44)}…` : clean}`;
@@ -204,30 +230,13 @@ export function ActivityWindow(props: ActivityWindowProps) {
         const snip = last.summary.length > 56 ? `${last.summary.slice(0, 56)}…` : last.summary;
         return `Thinking: ${snip}`;
       }
-      return "Thinking…";
+      return dur ? `Working for ${dur}…` : "Thinking…";
     }
-    const dur = elapsed();
     const head = dur ? `Worked for ${dur}` : "Thought process";
     if (toolVis() === "zen") {
       return failedCount() > 0 ? `${head} · ${failedCount()} failed` : head;
     }
-    const actions: string[] = [];
-    if (cmdCount() > 0) {
-      actions.push(`ran ${cmdCount()} ${cmdCount() === 1 ? "command" : "commands"}`);
-    }
-    if (toolCount() > 0) {
-      actions.push(`${toolCount()} ${toolCount() === 1 ? "tool" : "tools"}`);
-    }
-    if (approvalCount() > 0) {
-      actions.push(`${approvalCount()} ${approvalCount() === 1 ? "approval" : "approvals"}`);
-    }
-    if (actions.length > 0) {
-      return `${head} · ${actions.join(", ")}`;
-    }
-    if (thoughtCount() > 0) {
-      return `${head} · ${thoughtCount()} ${thoughtCount() === 1 ? "thought" : "thoughts"}`;
-    }
-    return items().length > 0 ? `${head} · ${items().length} steps` : head;
+    return head;
   });
 
   // Auto-scroll live peek or expanded window while streaming (deduplicated RAF)
@@ -270,42 +279,88 @@ export function ActivityWindow(props: ActivityWindowProps) {
   return (
     <Show when={items().length > 0 || props.running}>
       <div class={`t3-think ${expanded() ? "open" : ""} ${props.running ? "live" : ""} ${props.compact ? "compact" : ""}`}>
-        {/* Whisper-quiet inline disclosure line with wave shimmer while active */}
-        <button
-          type="button"
-          class="t3-think-trigger"
-          disabled={items().length === 0}
-          onClick={() => {
-            if (items().length > 0) toggleOpen();
-          }}
-        >
-          <Show when={props.running}>
-            <span class="wave-dots" aria-hidden="true">
-              <span />
-              <span />
-              <span />
+        {/* Whisper-quiet inline disclosure row with sweeping word-flash while active + completion clock */}
+        <div class="t3-think-head-row">
+          <button
+            type="button"
+            class={`t3-think-trigger ${!props.running ? "is-settled" : ""}`}
+            disabled={items().length === 0}
+            onClick={() => {
+              if (items().length > 0) toggleOpen();
+            }}
+          >
+            <Show when={props.running}>
+              <span class="wave-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+            </Show>
+            <span class={`t3-think-label ${props.running ? "shimmer-text" : ""}`}>
+              {activeHeadline()}
+            </span>
+            <Show when={failedCount() > 0}>
+              <span
+                style="font-size:10px;padding:0 5px;border-radius:999px;background:rgba(251,113,133,0.16);color:var(--err);font-weight:600;"
+                title={`${failedCount()} failed tool/command call(s)`}
+              >
+                {failedCount()} err
+              </span>
+            </Show>
+            <Show when={props.running && elapsed() && !activeHeadline().includes(elapsed())}>
+              <span class="t3-think-dur">{elapsed()}</span>
+            </Show>
+            <Show when={items().length > 0}>
+              <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
+                <IconChevronDown size={11} />
+              </span>
+            </Show>
+          </button>
+          <Show when={finishedClock()}>
+            <span class="t3-think-clock" title="Completed time">
+              {finishedClock()}
             </span>
           </Show>
-          <span class={`t3-think-label ${props.running ? "shimmer-text" : ""}`}>
-            {activeHeadline()}
-          </span>
-          <Show when={failedCount() > 0}>
-            <span
-              style="font-size:10px;padding:0 5px;border-radius:999px;background:rgba(251,113,133,0.16);color:var(--err);font-weight:600;"
-              title={`${failedCount()} failed tool/command call(s)`}
+        </div>
+
+        {/* Calm natural-language work summary for completed turns with actions */}
+        <Show when={!props.running && !expanded() && toolVis() !== "zen" && naturalSummary()}>
+          <div class="t3-work-summary-wrap">
+            <button
+              type="button"
+              class="t3-work-summary"
+              title="Click to inspect full work log"
+              onClick={() => toggleOpen()}
             >
-              {failedCount()} err
-            </span>
-          </Show>
-          <Show when={props.running && elapsed()}>
-            <span class="t3-think-dur">{elapsed()}</span>
-          </Show>
-          <Show when={items().length > 0}>
-            <span class={`t3-think-chev ${expanded() ? "open" : ""}`}>
-              <IconChevronDown size={11} />
-            </span>
-          </Show>
-        </button>
+              <svg
+                class="t3-work-glyph"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+              </svg>
+              <span class="t3-work-summary-text">{naturalSummary()}</span>
+            </button>
+            <Show when={lastCommandSummary()}>
+              <button
+                type="button"
+                class="t3-work-cmd"
+                title="Click to inspect command output"
+                onClick={() => toggleOpen()}
+              >
+                <span class="t3-work-cmd-prompt" aria-hidden="true">&gt;_</span>
+                <code class="t3-work-cmd-text">{lastCommandSummary()}</code>
+              </button>
+            </Show>
+          </div>
+        </Show>
 
         {/* Live compact scrolling peek while actively thinking/running (suppressed in Zen mode) */}
         <Show when={props.running && !expanded() && toolVis() !== "zen" && peekItems().length > 0}>

@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import {
   filterTimelineByVisibility,
   filterTimelineItems,
+  formatClockTime,
   groupConsecutiveToolRuns,
   normalizeTimeline,
+  summarizeActivityNatural,
 } from "./activityNormalize";
 import type { EventRecord, RunPromptRecord } from "./types";
 
@@ -97,5 +99,19 @@ describe("activityNormalize", () => {
     expect(filterTimelineItems(items, "hide_ok", "command").map((x) => x.failed)).toEqual([true]);
     expect(filterTimelineItems(items, "all", "command").length).toBe(2);
     expect(filterTimelineItems(items, "zen", "thought").length).toBe(1);
+  });
+
+  test("re-exports summarizeActivityNatural and formatClockTime", () => {
+    const evs: EventRecord[] = [
+      { id: 1, run_id: "r1", step_id: "s1", kind: "tool", text: "gh pr view 21", ts: 1 },
+      { id: 2, run_id: "r1", step_id: "s1", kind: "command", text: "$ bun test", ts: 2 },
+      { id: 3, run_id: "r1", step_id: "s1", kind: "tool", text: "custom_action foo", ts: 3 },
+    ];
+    const items = normalizeTimeline(evs);
+    expect(summarizeActivityNatural(items)).toBe(
+      "Read 1 pull request, ran 1 command, and performed 1 other action",
+    );
+    expect(formatClockTime(0)).toBe("");
+    expect(formatClockTime(new Date(2026, 0, 1, 0, 26).getTime())).toBe("12:26 AM");
   });
 });

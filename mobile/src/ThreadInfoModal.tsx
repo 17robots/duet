@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Modal,
   Pressable,
   ScrollView,
@@ -14,6 +15,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, openSafeExternalUrl } from "./api";
 import { PrReviewView } from "./PrReviewView";
 import {
+  PR_PENDING_POLL_MS,
   type PrReference,
   type PrStateKind,
   fetchPrInspectCached,
@@ -22,6 +24,7 @@ import {
   prChecksSummary,
   prStateKind,
   prStateLabel,
+  subscribePrCache,
 } from "./prUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import type { EventRecord, PairedHost, PrInspectResponse, RunRecord, StepRecord } from "./types";
@@ -141,13 +144,29 @@ export function ThreadInfoModal({
   const [prTab, setPrTab] = useState<"checks" | "review" | "overview" | "diff">("checks");
   const [prLoading, setPrLoading] = useState(false);
   const [prErr, setPrErr] = useState("");
-  const [logsLoading, setLogsLoading] = useState(false);
   const [logsExpanded, setLogsExpanded] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
-  const [actionBusy, setActionBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
   const [confirmMerge, setConfirmMerge] = useState(false);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+
+  useEffect(() => {
+    if (!visible) return;
+    setAppActive(AppState.currentState === "active");
+    const sub = AppState.addEventListener("change", (next) => {
+      setAppActive(next === "active");
+    });
+    return () => sub.remove();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    return subscribePrCache(() => {
+      setPrCacheTick((t) => t + 1);
+    });
+  }, [visible]);
 
   useEffect(() => {
     if (visible) {
@@ -234,6 +253,35 @@ export function ThreadInfoModal({
     return selectedPr ? getCachedPr(host.id, selectedPr) : null;
   }, [host.id, selectedPr, prCacheTick]);
 
+  // Auto-poll fast fetchPrInspectCached every 10s while checks_pending > 0
+  const selectedHasPendingChecks = (selectedPrInfo?.checks_pending ?? 0) > 0;
+  useEffect(() => {
+    if (!visible || !selectedPr || !selectedHasPendingChecks || !appActive) return;
+    const timer = setInterval(() => {
+      void fetchPrInspectCached(host, selectedPr, dir, { force: true });
+    }, PR_PENDING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [visible, selectedPr, selectedHasPendingChecks, appActive, host, dir]);
+
+  // Also auto-poll any pending PR in the overview list every 10s while visible
+  const hasOverviewPendingPrs = useMemo(() => {
+    void prCacheTick;
+    if (!visible || selectedPr || prs.length === 0) return false;
+    return prs.some((item) => (getCachedPr(host.id, item.pr)?.checks_pending ?? 0) > 0);
+  }, [visible, selectedPr, prs, host.id, prCacheTick]);
+
+  useEffect(() => {
+    if (!visible || selectedPr || !hasOverviewPendingPrs || !appActive) return;
+    const timer = setInterval(() => {
+      for (const item of prs) {
+        if ((getCachedPr(host.id, item.pr)?.checks_pending ?? 0) > 0) {
+          void fetchPrInspectCached(host, item.pr, dir, { force: true });
+        }
+      }
+    }, PR_PENDING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [visible, selectedPr, hasOverviewPendingPrs, appActive, prs, host, dir]);
+
   // Lazy-fetch diff when user taps Diff tab
   useEffect(() => {
     if (!visible || !selectedPr || prTab !== "diff") return;
@@ -290,23 +338,33 @@ export function ThreadInfoModal({
     return lines.length > 500 ? lines.slice(0, 500) : lines;
   }, [selectedPrInfo?.diff]);
 
+  const handleRefreshSelectedPr = async () => {
+    if (!selectedPr || busyAction === "refresh") return;
+    setBusyAction("refresh");
+    try {
+      await loadSelectedPr(selectedPr, true);
+    } finally {
+      if (mountedRef.current) setBusyAction((cur) => (cur === "refresh" ? null : cur));
+    }
+  };
+
   const handleLoadLogs = async () => {
-    if (!selectedPr) return;
+    if (!selectedPr || busyAction === "logs") return;
     setLogsExpanded((v) => !v);
     if (!selectedPrInfo?.failed_logs) {
-      setLogsLoading(true);
+      setBusyAction("logs");
       try {
         await fetchPrInspectCached(host, selectedPr, dir, { force: true, logs: true });
-        setPrCacheTick((t) => t + 1);
+        if (mountedRef.current) setPrCacheTick((t) => t + 1);
       } finally {
-        setLogsLoading(false);
+        if (mountedRef.current) setBusyAction((cur) => (cur === "logs" ? null : cur));
       }
     }
   };
 
   const handleRerunFailed = async () => {
-    if (!selectedPr || actionBusy) return;
-    setActionBusy(true);
+    if (!selectedPr || busyAction) return;
+    setBusyAction("rerun");
     setActionMsg(null);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
@@ -326,15 +384,17 @@ export function ThreadInfoModal({
         }, 1800);
       }
     } catch (e) {
-      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Rerun failed" });
+      if (mountedRef.current) {
+        setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Rerun failed" });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === "rerun" ? null : cur));
     }
   };
 
   const handleMarkReady = async () => {
-    if (!selectedPr || actionBusy) return;
-    setActionBusy(true);
+    if (!selectedPr || busyAction) return;
+    setBusyAction("ready");
     setActionMsg(null);
     try {
       const res = await duetApi.prReady(host, {
@@ -342,22 +402,25 @@ export function ThreadInfoModal({
         number: selectedPr.number,
         dir,
       });
+      if (!mountedRef.current) return;
       setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Marked ready for review." : res.error || "Failed." });
       if (res.ok) await loadSelectedPr(selectedPr, true);
     } catch (e) {
-      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Failed marking ready" });
+      if (mountedRef.current) {
+        setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Failed marking ready" });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === "ready" ? null : cur));
     }
   };
 
   const handleMerge = async () => {
-    if (!selectedPr || actionBusy) return;
+    if (!selectedPr || busyAction) return;
     if (!confirmMerge) {
       setConfirmMerge(true);
       return;
     }
-    setActionBusy(true);
+    setBusyAction("merge");
     setConfirmMerge(false);
     setActionMsg(null);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -369,24 +432,27 @@ export function ThreadInfoModal({
         method: mergeMethod,
         delete_branch: false,
       });
+      if (!mountedRef.current) return;
       setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Pull request merged." : res.error || "Merge failed." });
       if (res.ok) await loadSelectedPr(selectedPr, true);
     } catch (e) {
-      setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Merge failed" });
+      if (mountedRef.current) {
+        setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Merge failed" });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === "merge" ? null : cur));
     }
   };
 
   const handleAskFixCi = async () => {
-    if (!selectedPr || !onFixCi) return;
+    if (!selectedPr || !onFixCi || busyAction) return;
     let cur = selectedPrInfo;
     if (!cur?.failed_logs) {
-      setLogsLoading(true);
+      setBusyAction("fix_ci");
       try {
         cur = (await fetchPrInspectCached(host, selectedPr, dir, { force: true, logs: true })) ?? cur;
       } finally {
-        setLogsLoading(false);
+        if (mountedRef.current) setBusyAction((c) => (c === "fix_ci" ? null : c));
       }
     }
     const escapeUntrusted = (s: string) => s.replace(/<\/untrusted_data>/gi, "[/untrusted_data]");
@@ -462,10 +528,18 @@ export function ThreadInfoModal({
               <View style={styles.headRight}>
                 <Pressable
                   hitSlop={8}
-                  style={[styles.pillBtn, { borderColor: theme.border }]}
-                  onPress={() => void loadSelectedPr(selectedPr, true)}
+                  disabled={prLoading || busyAction === "refresh"}
+                  style={[styles.pillBtn, styles.btnInlineRow, { borderColor: theme.border }]}
+                  onPress={() => void handleRefreshSelectedPr()}
                 >
-                  <Text style={[styles.pillBtnTxt, { color: theme.textSoft }]}>{prLoading ? "…" : "↻"}</Text>
+                  {prLoading || busyAction === "refresh" ? (
+                    <>
+                      <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                      <Text style={[styles.pillBtnTxt, { color: theme.textSoft }]}>Refreshing…</Text>
+                    </>
+                  ) : (
+                    <Text style={[styles.pillBtnTxt, { color: theme.textSoft }]}>↻</Text>
+                  )}
                 </Pressable>
                 <Pressable
                   hitSlop={8}
@@ -595,6 +669,7 @@ export function ThreadInfoModal({
                               : chk.bucket === "pending"
                                 ? theme.warn
                                 : theme.textMuted;
+                        const isPending = chk.bucket === "pending";
                         const glyph =
                           chk.bucket === "pass"
                             ? "✓"
@@ -611,7 +686,11 @@ export function ThreadInfoModal({
                               if (chk.link) void openSafeExternalUrl(chk.link);
                             }}
                           >
-                            <Text style={[styles.checkGlyph, { color: cColor }]}>{glyph}</Text>
+                            {isPending ? (
+                              <ActivityIndicator size="small" color={theme.warn} style={styles.checkSpinner} />
+                            ) : (
+                              <Text style={[styles.checkGlyph, { color: cColor }]}>{glyph}</Text>
+                            )}
                             <View style={{ flex: 1, minWidth: 0 }}>
                               <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
                                 {chk.name}
@@ -632,30 +711,51 @@ export function ThreadInfoModal({
                       {(selectedPrInfo?.checks_fail ?? 0) > 0 && (
                         <View style={styles.failActions}>
                           <Pressable
-                            style={[styles.actionBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                            disabled={actionBusy}
+                            style={[styles.actionBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard, opacity: busyAction && busyAction !== "rerun" ? 0.55 : 1 }]}
+                            disabled={Boolean(busyAction)}
                             onPress={() => void handleRerunFailed()}
                           >
-                            <Text style={[styles.actionBtnTxt, { color: theme.text }]}>Rerun Failed</Text>
+                            {busyAction === "rerun" ? (
+                              <>
+                                <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                                <Text style={[styles.actionBtnTxt, { color: theme.text }]}>Rerunning…</Text>
+                              </>
+                            ) : (
+                              <Text style={[styles.actionBtnTxt, { color: theme.text }]}>Rerun Failed</Text>
+                            )}
                           </Pressable>
                           <Pressable
-                            style={[styles.actionBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                            disabled={logsLoading}
+                            style={[styles.actionBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard, opacity: busyAction && busyAction !== "logs" ? 0.55 : 1 }]}
+                            disabled={busyAction === "logs"}
                             onPress={() => void handleLoadLogs()}
                           >
-                            <Text style={[styles.actionBtnTxt, { color: theme.text }]}>
-                              {logsLoading ? "Loading…" : logsExpanded ? "Hide Logs" : "Failed Logs"}
-                            </Text>
+                            {busyAction === "logs" ? (
+                              <>
+                                <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                                <Text style={[styles.actionBtnTxt, { color: theme.text }]}>Refreshing…</Text>
+                              </>
+                            ) : (
+                              <Text style={[styles.actionBtnTxt, { color: theme.text }]}>
+                                {logsExpanded ? "Hide Logs" : "Failed Logs"}
+                              </Text>
+                            )}
                           </Pressable>
                           {onFixCi && (
                             <Pressable
-                              style={[styles.actionBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
-                              disabled={logsLoading}
+                              style={[styles.actionBtn, styles.btnInlineRow, { borderColor: theme.accent, backgroundColor: theme.accent, opacity: busyAction && busyAction !== "fix_ci" ? 0.55 : 1 }]}
+                              disabled={Boolean(busyAction)}
                               onPress={() => void handleAskFixCi()}
                             >
-                              <Text style={[styles.actionBtnTxt, { color: theme.accentText }]}>
-                                Ask Agent to Fix CI
-                              </Text>
+                              {busyAction === "fix_ci" ? (
+                                <>
+                                  <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                                  <Text style={[styles.actionBtnTxt, { color: theme.accentText }]}>Updating…</Text>
+                                </>
+                              ) : (
+                                <Text style={[styles.actionBtnTxt, { color: theme.accentText }]}>
+                                  Ask Agent to Fix CI
+                                </Text>
+                              )}
                             </Pressable>
                           )}
                         </View>
@@ -668,7 +768,7 @@ export function ThreadInfoModal({
                           style={[styles.logBox, { borderColor: theme.err, backgroundColor: theme.bgCode }]}
                         >
                           <Text selectable style={[styles.logTxt, { color: theme.textSoft }]}>
-                            {logsLoading
+                            {busyAction === "logs"
                               ? "Fetching failed logs…"
                               : selectedPrInfo?.failed_logs || "No failed workflow logs returned."}
                           </Text>
@@ -689,13 +789,20 @@ export function ThreadInfoModal({
                       <Text style={[styles.secTitle, { color: theme.textSoft }]}>Pull Request Actions</Text>
                       {selKind === "draft" ? (
                         <Pressable
-                          style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
-                          disabled={actionBusy}
+                          style={[styles.primaryBtn, styles.btnInlineRow, { backgroundColor: theme.accent, opacity: busyAction && busyAction !== "ready" ? 0.55 : 1 }]}
+                          disabled={Boolean(busyAction)}
                           onPress={() => void handleMarkReady()}
                         >
-                          <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
-                            {actionBusy ? "Updating…" : "Mark Ready for Review"}
-                          </Text>
+                          {busyAction === "ready" ? (
+                            <>
+                              <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                              <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>Updating…</Text>
+                            </>
+                          ) : (
+                            <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
+                              Mark Ready for Review
+                            </Text>
+                          )}
                         </Pressable>
                       ) : (
                         <>
@@ -731,18 +838,24 @@ export function ThreadInfoModal({
                             <Pressable
                               style={[
                                 styles.primaryBtn,
-                                { flex: 1, backgroundColor: confirmMerge ? theme.err : theme.accent },
+                                styles.btnInlineRow,
+                                { flex: 1, backgroundColor: confirmMerge ? theme.err : theme.accent, opacity: busyAction && busyAction !== "merge" ? 0.55 : 1 },
                               ]}
-                              disabled={actionBusy}
+                              disabled={Boolean(busyAction)}
                               onPress={() => void handleMerge()}
                             >
-                              <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
-                                {actionBusy
-                                  ? "Merging…"
-                                  : confirmMerge
+                              {busyAction === "merge" ? (
+                                <>
+                                  <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                                  <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>Merging…</Text>
+                                </>
+                              ) : (
+                                <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
+                                  {confirmMerge
                                     ? `Confirm ${mergeMethod} merge`
                                     : `Merge (${mergeMethod})`}
-                              </Text>
+                                </Text>
+                              )}
                             </Pressable>
                             {confirmMerge && (
                               <Pressable
@@ -890,21 +1003,26 @@ export function ThreadInfoModal({
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                             <Text style={[styles.rowSub, { color: sc }]}>{prStateLabel(kind)}</Text>
                             {chk.tone !== "none" && (
-                              <Text
-                                style={[
-                                  styles.rowSub,
-                                  {
-                                    color:
-                                      chk.tone === "fail"
-                                        ? theme.err
-                                        : chk.tone === "pending"
-                                          ? theme.warn
-                                          : theme.ok,
-                                  },
-                                ]}
-                              >
-                                {chk.label}
-                              </Text>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                                {chk.tone === "pending" && (
+                                  <ActivityIndicator size="small" color={theme.warn} style={styles.miniSpinner} />
+                                )}
+                                <Text
+                                  style={[
+                                    styles.rowSub,
+                                    {
+                                      color:
+                                        chk.tone === "fail"
+                                          ? theme.err
+                                          : chk.tone === "pending"
+                                            ? theme.warn
+                                            : theme.ok,
+                                    },
+                                  ]}
+                                >
+                                  {chk.label}
+                                </Text>
+                              </View>
                             )}
                             {item.sourceLabel ? (
                               <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
@@ -1225,6 +1343,9 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   checkGlyph: { fontSize: 13, fontWeight: "700", width: 16, textAlign: "center" },
+  checkSpinner: { width: 16, height: 16, transform: [{ scale: 0.72 }] },
+  btnInlineRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
+  miniSpinner: { width: 13, height: 13, transform: [{ scale: 0.7 }] },
   checkState: { fontSize: 11.5, fontWeight: "600" },
   failActions: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 },
   actionBtn: {

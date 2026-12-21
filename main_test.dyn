@@ -3667,3 +3667,162 @@ fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
     testing.expect(ic_ok, "PRAGMA integrity_check must return ok")
   }
 }
+
+fn test_pr_speed_rollup_repo_and_cache() {
+  region {
+    // 1. statusCheckRollup + labels parsing and JSON serialization for list_github_prs
+    raw_prs := `[
+      {
+        "number": 42,
+        "title": "Speed up PR endpoints",
+        "state": "OPEN",
+        "author": {"login": "alice"},
+        "headRefName": "feat/pr-speed",
+        "baseRefName": "main",
+        "url": "https://github.com/17robots/duet/pull/42",
+        "updatedAt": "2026-12-21T05:00:00Z",
+        "isDraft": false,
+        "statusCheckRollup": [
+          {"name": "unit", "status": "COMPLETED", "conclusion": "SUCCESS"},
+          {"context": "ci/lint", "state": "SUCCESS"},
+          {"name": "e2e", "status": "COMPLETED", "conclusion": "FAILURE"},
+          {"name": "build", "status": "IN_PROGRESS", "conclusion": ""},
+          {"name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED"}
+        ],
+        "labels": [{"name": "perf"}, {"name": "backend"}]
+      },
+      {
+        "number": 43,
+        "title": "WIP draft",
+        "state": "OPEN",
+        "author": {"login": "bob"},
+        "headRefName": "wip/draft",
+        "baseRefName": "main",
+        "url": "https://github.com/17robots/duet/pull/43",
+        "updatedAt": "2026-12-21T04:00:00Z",
+        "isDraft": true,
+        "statusCheckRollup": [],
+        "labels": []
+      }
+    ]`
+    parsed := parse_github_pr_list_json(raw_prs)
+    testing.expect(parsed.available && parsed.error.len == 0, "PR list JSON should parse cleanly")
+    testing.expect(parsed.prs.len == 2, "should parse 2 PR items")
+    p0 := parsed.prs[0]
+    testing.expect(p0.number == "42" && p0.author == "alice" && !p0.is_draft, "PR #42 metadata mismatch")
+    testing.expect(p0.checks_passed == 2, "PR #42 should have 2 passed checks")
+    testing.expect(p0.checks_failed == 1, "PR #42 should have 1 failed check")
+    testing.expect(p0.checks_pending == 1, "PR #42 should have 1 pending check")
+    testing.expect(p0.checks_total == 5, "PR #42 should have 5 total checks")
+    testing.expect(p0.labels.len == 2 && p0.labels[0] == "perf" && p0.labels[1] == "backend", "PR #42 labels mismatch")
+
+    p1 := parsed.prs[1]
+    testing.expect(p1.is_draft && p1.checks_total == 0 && p1.checks_passed == 0 && p1.labels.len == 0, "PR #43 empty rollup/labels mismatch")
+
+    encoded := json.marshal<PrListResponse>(parsed) catch ""
+    testing.expect(strings.contains(encoded, `"checks_passed":2`), "marshaled PR JSON should contain checks_passed")
+    testing.expect(strings.contains(encoded, `"checks_failed":1`), "marshaled PR JSON should contain checks_failed")
+    testing.expect(strings.contains(encoded, `"checks_pending":1`), "marshaled PR JSON should contain checks_pending")
+    testing.expect(strings.contains(encoded, `"checks_total":5`), "marshaled PR JSON should contain checks_total")
+    testing.expect(strings.contains(encoded, `"labels":["perf","backend"]`), "marshaled PR JSON should contain labels array")
+
+    // 2. owner/repo extraction from PR URL (avoiding redundant `gh repo view`) and failed run ID extraction
+    testing.expect(
+      pr_owner_repo_from_url("https://github.com/17robots/duet/pull/42") == "17robots/duet",
+      "valid GitHub PR URL should yield owner/repo without gh repo view fallback",
+    )
+    testing.expect(
+      pr_owner_repo_from_url("https://ghe.internal.example/org/repo/pull/9") == "",
+      "non-github.com URL should return empty to trigger gh repo view fallback",
+    )
+    testing.expect(
+      pr_owner_repo_from_url("https://github.com/bad..owner/repo/pull/1") == "",
+      "unsafe owner/repo slug must be rejected",
+    )
+
+    checks: [3]PrCheckItem = [
+      PrCheckItem{
+        name: "lint",
+        state: "SUCCESS",
+        bucket: "pass",
+        workflow: "CI",
+        link: "https://github.com/17robots/duet/actions/runs/111111/job/1",
+      },
+      PrCheckItem{
+        name: "test",
+        state: "FAILURE",
+        bucket: "fail",
+        workflow: "CI",
+        link: "https://github.com/17robots/duet/actions/runs/222222/job/2",
+      },
+      PrCheckItem{
+        name: "build",
+        state: "FAILURE",
+        bucket: "fail",
+        workflow: "CI",
+        link: "https://github.com/17robots/duet/actions/runs/333333/job/3",
+      },
+    ]
+    testing.expect(
+      first_failed_check_run_id(checks[..]) == "222222",
+      "should extract run ID from first failed check link and skip passing checks",
+    )
+    no_run_checks: [1]PrCheckItem = [
+      PrCheckItem{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/build/9" },
+    ]
+    testing.expect(
+      first_failed_check_run_id(no_run_checks[..]) == "",
+      "external non-Actions check link should return empty run ID",
+    )
+
+    // 3. Short-TTL PR cache store / hit / force bypass / TTL expiry / eviction / invalidation
+    invalidate_pr_cache()
+    list_k1 := pr_cache_list_key(".")
+    list_k2 := pr_cache_list_key("./")
+    testing.expect(list_k1 == list_k2, "canonical dir should normalize PR list cache keys")
+
+    pr_cache_put_at(list_k1, `{"available":true,"prs":[]}`, 100_000)
+    testing.expect(
+      pr_cache_get(list_k2, false, 105_000) == `{"available":true,"prs":[]}`,
+      "PR cache should hit within 10s TTL",
+    )
+    testing.expect(
+      pr_cache_get(list_k2, true, 105_000) == "",
+      "PR cache must bypass when force=true",
+    )
+    testing.expect(
+      pr_cache_get(list_k2, false, 106_000) == `{"available":true,"prs":[]}`,
+      "force bypass should not wipe a still-fresh entry on its own",
+    )
+    testing.expect(
+      pr_cache_get(list_k2, false, 110_000) == "",
+      "PR cache must expire after 10s TTL",
+    )
+
+    insp_42 := pr_cache_inspect_key(".", "42")
+    insp_43 := pr_cache_inspect_key(".", "43")
+    pr_cache_put_at(insp_42, `{"ok":true,"number":"42"}`, 200_000)
+    pr_cache_put_at(insp_43, `{"ok":true,"number":"43"}`, 200_001)
+    testing.expect(pr_cache_get(insp_42, false, 205_000) == `{"ok":true,"number":"42"}`, "inspect key #42 should hit")
+    testing.expect(pr_cache_get(insp_43, false, 205_000) == `{"ok":true,"number":"43"}`, "inspect key #43 should hit")
+
+    // Capacity eviction beyond 32 entries
+    for idx in 0..(PrCacheCap + 4) {
+      region scratch {
+        k := strings.format("inspect:/repo\t{}", idx)
+        v := strings.format(`{{"n":{}}}`, idx)
+        pr_cache_put_at(k, v, 300_000 + #cast(i64, idx))
+      }
+    }
+    newest_k := strings.format("inspect:/repo\t{}", PrCacheCap + 3)
+    testing.expect(
+      pr_cache_get(newest_k, false, 305_000) == strings.format(`{{"n":{}}}`, PrCacheCap + 3),
+      "newest entry should survive fixed-capacity eviction",
+    )
+
+    // Invalidation clears all entries
+    invalidate_pr_cache()
+    testing.expect(pr_cache_get(newest_k, false, 305_000) == "", "invalidate_pr_cache must clear all cached entries")
+    testing.expect(pr_cache_get(insp_42, false, 205_000) == "", "invalidate_pr_cache must clear inspect entries")
+  }
+}

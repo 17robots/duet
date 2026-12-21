@@ -12,9 +12,11 @@ import {
 import {
   PrConfirmAction,
   PrFilterPillGroup,
+  Spinner,
   extractNamedStrings,
   prInboxChecksTone,
   prRefFromSummary,
+  prSummaryChecksCounts,
 } from "./PrShared";
 import type { PrSummary, SavedViewRecord } from "./types";
 import { safeHttpUrl } from "./urlSafety";
@@ -66,7 +68,10 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
 
   // Hover & Speed actions
   const [hoveredKey, setHoveredKey] = createSignal("");
-  const [busyRowKey, setBusyRowKey] = createSignal("");
+  const [busyRowAction, setBusyRowAction] = createSignal<{
+    rowKey: string;
+    action: "merge_clean" | "ready" | "close" | "checkout";
+  } | null>(null);
   const [pendingAction, setPendingAction] = createSignal<{
     rowKey: string;
     action: "merge_clean" | "close";
@@ -109,9 +114,9 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     await Promise.all(Array.from({ length: count }, () => worker()));
   };
 
-  const loadAllPrs = async () => {
+  const loadAllPrs = async (force = false, opts?: { silent?: boolean }) => {
     const seq = ++loadSeq;
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
     setErrors([]);
     const wsList = props.workspaces.length > 0 ? props.workspaces : [props.activeWorkspace || "main"];
     const targets: Array<{ ws: string; dir: string }> = [];
@@ -129,7 +134,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     await Promise.all(
       targets.map(async ({ ws, dir }) => {
         try {
-          const res = await api.prsList(dir);
+          const res = await api.prsList(dir, force);
           if (res.error) {
             nextErrs.push(`${ws}: ${res.error}`);
             return;
@@ -155,14 +160,26 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     nextRows.sort((a, b) => (b.pr.updated_at || "").localeCompare(a.pr.updated_at || ""));
     setRows(nextRows);
     setErrors(nextErrs);
-    setLoading(false);
+    if (!opts?.silent) setLoading(false);
 
-    // Background hydrate checks for top PRs with bounded concurrency (4)
-    void hydratePrBatch(nextRows.slice(0, 18), seq, 4);
+    // Background hydrate checks for rows missing summary check counts (bounded concurrency 4)
+    const needsHydrate = nextRows
+      .filter((r) => (r.pr.checks_total ?? 0) === 0 && !getCachedPr(prCacheKey(r.ref)))
+      .slice(0, 12);
+    if (needsHydrate.length > 0) {
+      void hydratePrBatch(needsHydrate, seq, 4);
+    }
   };
 
   const rowChecksTone = (item: InboxPrRow) =>
-    prInboxChecksTone(getCachedPr(prCacheKey(item.ref)));
+    prInboxChecksTone(getCachedPr(prCacheKey(item.ref)), item.pr);
+
+  const rowChecksCounts = (item: InboxPrRow) =>
+    prSummaryChecksCounts(getCachedPr(prCacheKey(item.ref)), item.pr);
+
+  const hasPendingChecks = createMemo(() =>
+    rows().some((item) => rowChecksCounts(item).pending > 0),
+  );
 
   const filteredRows = createMemo(() => {
     const rawQ = query().trim().toLowerCase();
@@ -228,9 +245,23 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
       setConfirmBulkClose(false);
       setSelectedKeys(new Set<string>());
       setViewsDropdownOpen(false);
-      void loadAllPrs();
+      void loadAllPrs(false);
       void loadSavedViews();
       requestAnimationFrame(() => searchInputRef?.focus());
+    },
+  );
+
+  // Auto-poll every 10s while modal is open and any listed PR has checks_pending > 0
+  createEffect(
+    () => [props.open, hasPendingChecks()] as const,
+    ([isOpen, pending]) => {
+      if (!isOpen || !pending) return;
+      const timer = window.setInterval(() => {
+        if (!document.hidden) {
+          void loadAllPrs(true, { silent: true });
+        }
+      }, 10_000);
+      return () => window.clearInterval(timer);
     },
   );
 
@@ -307,9 +338,9 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   };
 
   const runSpeedAction = async (item: InboxPrRow, action: "merge_clean" | "ready" | "close") => {
-    if (busyRowKey()) return;
+    if (busyRowAction()) return;
     setPendingAction(null);
-    setBusyRowKey(item.rowKey);
+    setBusyRowAction({ rowKey: item.rowKey, action });
     setStatusMsg(null);
     try {
       const res = await api.prMutate(item.pr.number, {
@@ -328,14 +359,24 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                 ? `Marked PR #${item.pr.number} ready`
                 : `Closed PR #${item.pr.number}`,
         });
-        await loadAllPrs();
+        await loadAllPrs(true, { silent: true });
       } else {
         setStatusMsg({ ok: false, text: res.error || `PR #${item.pr.number} ${action} failed` });
       }
     } catch (err) {
       setStatusMsg({ ok: false, text: err instanceof Error ? err.message : "Action failed" });
     } finally {
-      setBusyRowKey("");
+      setBusyRowAction(null);
+    }
+  };
+
+  const runRowCheckout = async (item: InboxPrRow) => {
+    if (busyRowAction() || !props.onCheckoutPr) return;
+    setBusyRowAction({ rowKey: item.rowKey, action: "checkout" });
+    try {
+      await Promise.resolve(props.onCheckoutPr(item.pr.number, item.dir));
+    } finally {
+      setBusyRowAction(null);
     }
   };
 
@@ -366,7 +407,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
           ? `Closed ${okCount} pull ${okCount === 1 ? "request" : "requests"}.`
           : `Closed ${okCount} PRs (${failCount} failed).`,
     });
-    await loadAllPrs();
+    await loadAllPrs(true, { silent: true });
   };
 
   const handleRowSelectPointerDown = (rowKey: string, e: PointerEvent) => {
@@ -502,13 +543,22 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                 </Show>
               </div>
 
+              <Show when={hasPendingChecks()}>
+                <span class="pr-live-poll-tag" title="Auto-updating pending CI checks every 10s">
+                  <span class="pr-live-poll-dot" aria-hidden="true" />
+                  <span>Live</span>
+                </span>
+              </Show>
               <button
                 type="button"
-                class="mini-btn"
+                class="mini-btn pr-inline-spinner-btn"
                 disabled={loading()}
-                onClick={() => void loadAllPrs()}
+                onClick={() => void loadAllPrs(true)}
               >
-                {loading() ? "Refreshing…" : "↻ Refresh"}
+                <Show when={loading()} fallback="↻">
+                  <Spinner size={11} />
+                </Show>
+                <span>{loading() ? "Refreshing…" : "Refresh"}</span>
               </button>
               <button type="button" class="icon-btn" title="Close (Esc)" aria-label="Close Pull Requests Inbox" onClick={() => props.onClose()}>
                 ×
@@ -594,10 +644,12 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               <PrConfirmAction
                 confirming={confirmBulkClose()}
                 disabled={bulkBusy()}
-                triggerLabel={bulkBusy() ? "Closing…" : `Bulk Close (${selectedKeys().size})`}
+                busy={bulkBusy()}
+                busyLabel="Closing…"
+                triggerLabel={`Bulk Close (${selectedKeys().size})`}
                 triggerClass="primary-btn"
                 triggerStyle="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
-                confirmLabel={bulkBusy() ? "Closing…" : `Confirm Close ${selectedKeys().size} PRs?`}
+                confirmLabel={`Confirm Close ${selectedKeys().size} PRs?`}
                 confirmClass="primary-btn"
                 confirmStyle="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
                 onRequest={() => setConfirmBulkClose(true)}
@@ -628,7 +680,12 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
           <div style="flex:1;min-height:220px;overflow:auto;padding:8px 12px;display:flex;flex-direction:column;gap:6px;user-select:none;">
             <Show
               when={!loading() || rows().length > 0}
-              fallback={<div class="files-empty">Loading pull requests across workspaces…</div>}
+              fallback={
+                <div class="files-empty" style="display:inline-flex;align-items:center;gap:8px;justify-content:center;width:100%;">
+                  <Spinner size={14} />
+                  <span class="shimmer-text">Loading pull requests across workspaces…</span>
+                </div>
+              }
             >
               <Show
                 when={filteredRows().length > 0}
@@ -642,8 +699,11 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                   {(item) => {
                     const selected = () => selectedKeys().has(item().rowKey);
                     const hovered = () => hoveredKey() === item().rowKey;
-                    const busy = () => busyRowKey() === item().rowKey;
+                    const rowBusyAct = () =>
+                      busyRowAction()?.rowKey === item().rowKey ? busyRowAction()!.action : null;
+                    const busy = () => rowBusyAct() !== null;
                     const tone = () => rowChecksTone(item());
+                    const counts = () => rowChecksCounts(item());
                     return (
                       <div
                         role="button"
@@ -698,14 +758,33 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                             <Show when={tone() !== "none"}>
                               <span
                                 class={`conn-badge ${tone() === "passing" ? "ok" : tone() === "failing" ? "err" : "warn"}`}
+                                style="display:inline-flex;align-items:center;gap:4px;"
                               >
-                                {tone() === "passing"
-                                  ? "✓ Passing"
-                                  : tone() === "failing"
-                                    ? "✕ Failing"
-                                    : "⋯ Running"}
+                                <Show when={tone() === "running"}>
+                                  <Spinner size={10} />
+                                </Show>
+                                <span>
+                                  {tone() === "passing"
+                                    ? counts().total > 0
+                                      ? `✓ ${counts().passed}/${counts().total}`
+                                      : "✓ Passing"
+                                    : tone() === "failing"
+                                      ? counts().failed > 0
+                                        ? `✕ ${counts().failed} failed`
+                                        : "✕ Failing"
+                                      : counts().total > 0
+                                        ? `${counts().passed}/${counts().total} running`
+                                        : "Running"}
+                                </span>
                               </span>
                             </Show>
+                            <For each={item().labels.slice(0, 3)}>
+                              {(lbl) => (
+                                <span class="tp-tag" style="font-size:10px;opacity:0.88;">
+                                  {lbl}
+                                </span>
+                              )}
+                            </For>
                           </div>
                           <div style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--text-dim);flex-wrap:wrap;">
                             <span class="tp-tag">{item().workspace}</span>
@@ -731,57 +810,77 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                                 <Show when={item().pr.is_draft}>
                                   <button
                                     type="button"
-                                    class="mini-btn active-pill"
-                                    disabled={busy()}
+                                    class="mini-btn active-pill pr-inline-spinner-btn"
+                                    disabled={Boolean(busyRowAction())}
                                     title="Mark pull request ready for review"
                                     onClick={() => void runSpeedAction(item(), "ready")}
                                   >
-                                    Ready
+                                    <Show when={rowBusyAct() === "ready"}>
+                                      <Spinner size={10} />
+                                    </Show>
+                                    <span>{rowBusyAct() === "ready" ? "Ready…" : "Ready"}</span>
                                   </button>
                                 </Show>
                                 <Show when={!item().pr.is_draft}>
                                   <button
                                     type="button"
-                                    class="mini-btn"
-                                    disabled={busy()}
+                                    class="mini-btn pr-inline-spinner-btn"
+                                    disabled={Boolean(busyRowAction())}
                                     title="Squash merge PR (stripping AI credits)"
                                     onClick={() =>
                                       setPendingAction({ rowKey: item().rowKey, action: "merge_clean" })
                                     }
                                   >
-                                    Merge
+                                    <Show when={rowBusyAct() === "merge_clean"}>
+                                      <Spinner size={10} />
+                                    </Show>
+                                    <span>{rowBusyAct() === "merge_clean" ? "Merging…" : "Merge"}</span>
                                   </button>
                                 </Show>
                                 <button
                                   type="button"
-                                  class="mini-btn danger-text"
-                                  disabled={busy()}
+                                  class="mini-btn danger-text pr-inline-spinner-btn"
+                                  disabled={Boolean(busyRowAction())}
                                   title="Close PR"
                                   onClick={() =>
                                     setPendingAction({ rowKey: item().rowKey, action: "close" })
                                   }
                                 >
-                                  Close
+                                  <Show when={rowBusyAct() === "close"}>
+                                    <Spinner size={10} />
+                                  </Show>
+                                  <span>{rowBusyAct() === "close" ? "Closing…" : "Close"}</span>
                                 </button>
                               </>
                             }
                           >
                             <button
                               type="button"
-                              class="mini-btn"
+                              class="mini-btn pr-inline-spinner-btn"
                               style={`background:${pendingAction()?.action === "close" ? "var(--err)" : "var(--ok)"};color:#fff;border-color:transparent;font-weight:600;`}
-                              disabled={busy()}
+                              disabled={Boolean(busyRowAction())}
                               onClick={() => {
                                 const act = pendingAction()?.action;
                                 if (act) void runSpeedAction(item(), act);
                               }}
                             >
-                              {pendingAction()?.action === "close" ? "Confirm Close?" : "Confirm Merge?"}
+                              <Show when={busy()}>
+                                <Spinner size={10} />
+                              </Show>
+                              <span>
+                                {rowBusyAct() === "close"
+                                  ? "Closing…"
+                                  : rowBusyAct() === "merge_clean"
+                                    ? "Merging…"
+                                    : pendingAction()?.action === "close"
+                                      ? "Confirm Close?"
+                                      : "Confirm Merge?"}
+                              </span>
                             </button>
                             <button
                               type="button"
                               class="mini-btn"
-                              disabled={busy()}
+                              disabled={Boolean(busyRowAction())}
                               onClick={() => setPendingAction(null)}
                             >
                               Cancel
@@ -790,13 +889,15 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                           <Show when={props.onCheckoutPr}>
                             <button
                               type="button"
-                              class="mini-btn"
+                              class="mini-btn pr-inline-spinner-btn"
+                              disabled={Boolean(busyRowAction())}
                               title="Checkout PR locally"
-                              onClick={() => {
-                                props.onCheckoutPr?.(item().pr.number, item().dir);
-                              }}
+                              onClick={() => void runRowCheckout(item())}
                             >
-                              Checkout
+                              <Show when={rowBusyAct() === "checkout"}>
+                                <Spinner size={10} />
+                              </Show>
+                              <span>{rowBusyAct() === "checkout" ? "Checkout…" : "Checkout"}</span>
                             </button>
                           </Show>
                           <Show when={props.onSendPrompt}>

@@ -456,6 +456,11 @@ export interface PrSummary {
   url: string;
   updated_at: string;
   is_draft: boolean;
+  checks_passed?: number;
+  checks_failed?: number;
+  checks_pending?: number;
+  checks_total?: number;
+  labels?: string[];
 }
 
 export interface PrListResponse {

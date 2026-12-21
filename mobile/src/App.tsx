@@ -415,7 +415,7 @@ function DuetMobileInner() {
 
   useEffect(() => {
     openRunIdRef.current = openRunId;
-    if (openRunId) {
+    if (openRunId && !openRunId.startsWith("opt-run-")) {
       setRecentRunIds((prev) => [openRunId, ...prev.filter((id) => id !== openRunId)].slice(0, 12));
     }
   }, [openRunId]);
@@ -1228,6 +1228,7 @@ function DuetMobileInner() {
     async (runId: string, opts?: { full?: boolean }) => {
       const host = activeHostRef.current;
       if (!host) return;
+      if (runId.startsWith("opt-run-")) return;
       if (deletedRunIdsRef.current.has(runId)) return;
       const reqHostKey = hostKeyOf(host);
       const nextSeq = (detailReqSeqRef.current[runId] ?? 0) + 1;
@@ -1495,6 +1496,10 @@ function DuetMobileInner() {
       const newlyCreated: RunRecord[] = [];
       for (const cur of prevRuns) {
         if (seenIds.has(cur.id)) continue;
+        if (cur.id.startsWith("opt-run-")) {
+          newlyCreated.push(cur);
+          continue;
+        }
         const delAt = deletedRunIdsRef.current.get(cur.id);
         if (delAt) continue;
         const localMutAt = lastLocalMutationAtRef.current[cur.id] ?? 0;
@@ -2792,34 +2797,104 @@ function DuetMobileInner() {
       const safeTitle = draftSideContext.parentTitle.replace(/"/g, "'");
       finalPrompt = `<side_chat parent="${safeTitle}">\n${draftSideContext.context}\n</side_chat>\n\n${finalPrompt}`;
     }
-    const created = await duetApi.createRun(activeHost, {
+
+    const ts = Date.now();
+    const tempRunId = `opt-run-${ts}-${Math.random().toString(36).slice(2, 6)}`;
+    const tempStepId = `opt-${ts}-${Math.random().toString(36).slice(2, 6)}`;
+    const prevOpenRunId = openRunIdRef.current;
+    const chosenProvider = payload.provider || defaultProvider;
+    const optRun: RunRecord = {
+      id: tempRunId,
       workspace: ws,
-      workflow: payload.workflow || "quick",
+      workflow_name: payload.workflow || "quick",
+      title: "",
       prompt: finalPrompt,
-      provider: payload.provider || defaultProvider,
-      model: payload.model ?? "",
-      effort: payload.effort ?? "",
-      use_worktree: payload.useWorktree ?? false,
-      cwd,
+      status: "running",
+      cwd: cwd || ".",
       parent_run_id: payload.parentRunId ?? draftParentRun?.id ?? "",
       thread_kind: payload.threadKind ?? (draftParentRun ? "side" : "main"),
-      mode: payload.mode,
-      verify_loop_max: payload.verifyLoopMax,
-    });
-    const now = Date.now();
-    deletedRunIdsRef.current.delete(created.run.id);
-    lastLocalMutationAtRef.current[created.run.id] = now;
-    setDraftParentRun(null);
-    setDraftSideContext(null);
-    setDetailsMap((prev) => {
-      const next: Record<string, RunDetailResponse> = { ...prev, [created.run.id]: created };
-      return pruneDetailsMap(next, [created.run.id, openRunIdRef.current]);
-    });
-    setRuns((prev) => [created.run, ...prev.filter((r) => r.id !== created.run.id)]);
-    setOpenRunId(created.run.id);
+      effort: payload.effort ?? "",
+      interaction_mode: payload.mode,
+      verify_loop_max: payload.verifyLoopMax ?? 0,
+      created_at: ts,
+      updated_at: ts,
+      finished_at: 0,
+      error: "",
+    };
+    const optStep: StepRecord = {
+      run_id: tempRunId,
+      step_id: tempStepId,
+      title: "Turn 1",
+      kind: "agent",
+      provider: chosenProvider,
+      model: payload.model ?? "",
+      prompt: finalPrompt,
+      status: "running",
+      approval_required: false,
+      approved: true,
+      output: "",
+      error: "",
+      started_at: ts,
+      finished_at: 0,
+      seq: 1,
+    };
+    const optDetail: RunDetailResponse = {
+      run: optRun,
+      steps: [optStep],
+      events: [],
+    };
+
+    lastLocalMutationAtRef.current[tempRunId] = ts;
+    setDetailsMap((prev) => ({ ...prev, [tempRunId]: optDetail }));
+    setRuns((prev) => [optRun, ...prev]);
+    setOpenRunId(tempRunId);
     setToolClearingJump(null);
     closeOverviewAnimated(0);
     closeDrawer();
+
+    try {
+      const created = await duetApi.createRun(activeHost, {
+        workspace: ws,
+        workflow: payload.workflow || "quick",
+        prompt: finalPrompt,
+        provider: chosenProvider,
+        model: payload.model ?? "",
+        effort: payload.effort ?? "",
+        use_worktree: payload.useWorktree ?? false,
+        cwd,
+        parent_run_id: payload.parentRunId ?? draftParentRun?.id ?? "",
+        thread_kind: payload.threadKind ?? (draftParentRun ? "side" : "main"),
+        mode: payload.mode,
+        verify_loop_max: payload.verifyLoopMax,
+      });
+      const now = Date.now();
+      delete lastLocalMutationAtRef.current[tempRunId];
+      deletedRunIdsRef.current.delete(created.run.id);
+      lastLocalMutationAtRef.current[created.run.id] = now;
+      setDraftParentRun(null);
+      setDraftSideContext(null);
+      setDetailsMap((prev) => {
+        const next: Record<string, RunDetailResponse> = { ...prev, [created.run.id]: created };
+        delete next[tempRunId];
+        return pruneDetailsMap(next, [created.run.id, openRunIdRef.current]);
+      });
+      setRuns((prev) => [
+        created.run,
+        ...prev.filter((r) => r.id !== created.run.id && r.id !== tempRunId),
+      ]);
+      setOpenRunId((cur) => (cur === tempRunId ? created.run.id : cur));
+    } catch (err) {
+      delete lastLocalMutationAtRef.current[tempRunId];
+      setDetailsMap((prev) => {
+        if (!(tempRunId in prev)) return prev;
+        const next = { ...prev };
+        delete next[tempRunId];
+        return next;
+      });
+      setRuns((prev) => prev.filter((r) => r.id !== tempRunId));
+      setOpenRunId((cur) => (cur === tempRunId ? prevOpenRunId : cur));
+      throw err;
+    }
   };
 
   const startRace = async (payload: StartRacePayload) => {

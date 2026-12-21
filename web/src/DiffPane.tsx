@@ -11,14 +11,20 @@ import {
   IconWrapText,
 } from "./icons";
 import { RichText } from "./markdown";
+import { fetchPrInspectCached, getCachedPr, prCacheKey } from "./PrCard";
 import {
   AutoCollapsedDiffNotice,
   type DiffFileChunk,
   DiffInlineCommentForm,
   PrCheckPill,
   PrDiffStat,
+  Spinner,
   computeLocBreakdown,
+  extractNamedStrings,
   isAutoCollapsedChunk,
+  prInboxChecksTone,
+  prRefFromSummary,
+  prSummaryChecksCounts,
   splitDiffByFile,
   togglePrFileViewedOptimistic,
   windowDiffRows,
@@ -1111,6 +1117,8 @@ export function DiffPane(props: DiffPaneProps) {
   const [gitLoading, setGitLoading] = createSignal(false);
   const [jjLoading, setJjLoading] = createSignal(false);
   const [prsLoading, setPrsLoading] = createSignal(false);
+  const [openingPrNum, setOpeningPrNum] = createSignal("");
+  const [prDetailLoading, setPrDetailLoading] = createSignal(false);
   const [fileActBusy, setFileActBusy] = createSignal(false);
   const [confirmDiscardFile, setConfirmDiscardFile] = createSignal("");
   const [fileActMsg, setFileActMsg] = createSignal("");
@@ -1726,12 +1734,12 @@ export function DiffPane(props: DiffPaneProps) {
   let openPrSeq = 0;
   let fileDiffSeq = 0;
 
-  const loadPrs = async () => {
+  const loadPrs = async (force = false) => {
     const seq = ++prsLoadSeq;
     const dir = props.dir;
     setPrsLoading(true);
     try {
-      const res = await api.prsList(dir);
+      const res = await api.prsList(dir, force);
       if (seq !== prsLoadSeq || props.dir !== dir) return;
       setPrs(res);
     } catch {
@@ -1742,28 +1750,48 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
-  const openPr = async (num: string) => {
+  const openPr = async (num: string, force = false) => {
     const seq = ++openPrSeq;
     const dir = props.dir;
-    setPrsLoading(true);
+    const summaryMatch = prs()?.prs.find((p) => String(p.number) === String(num));
+    const prRef = summaryMatch
+      ? prRefFromSummary(summaryMatch)
+      : { url: "", repo: "", number: String(num) };
+    setOpeningPrNum(String(num));
+    setPrDetailLoading(true);
     setCiMsg("");
     setShowFailedLogs(false);
     setExpandedPrFiles(new Set<string>());
     try {
-      const [detail, viewedRes, checksRes] = await Promise.all([
+      const [detail, viewedRes, inspectRes, checksRes] = await Promise.all([
         api.prDetail(num, dir),
         api.prViewedGet(num, dir).catch(() => ({ pr_number: num, files: [] as string[] })),
+        fetchPrInspectCached(prRef, dir, { force }).catch(() => null),
         api.prChecks(num, dir).catch(() => null),
       ]);
       if (seq !== openPrSeq || props.dir !== dir) return;
       setSelectedPr(detail);
       setPrViewed(new Set(viewedRes.files));
-      setPrChecks(checksRes);
+      if (checksRes) {
+        setPrChecks(checksRes);
+      } else if (inspectRes && inspectRes.ok) {
+        setPrChecks({
+          ok: true,
+          pr_number: String(num),
+          checks: inspectRes.checks,
+          failed_logs: inspectRes.failed_logs,
+        });
+      } else {
+        setPrChecks(null);
+      }
     } catch {
       if (seq !== openPrSeq || props.dir !== dir) return;
-      setSelectedPr(null);
+      if (!selectedPr()) setSelectedPr(null);
     } finally {
-      if (seq === openPrSeq) setPrsLoading(false);
+      if (seq === openPrSeq) {
+        setOpeningPrNum("");
+        setPrDetailLoading(false);
+      }
     }
   };
 
@@ -1779,6 +1807,11 @@ export function DiffPane(props: DiffPaneProps) {
       setCiMsg(res.ok ? res.message || "Re-triggered failed CI jobs" : res.error || "Rerun failed");
       const fresh = await api.prChecks(prNum, props.dir).catch(() => null);
       if (fresh) setPrChecks(fresh);
+      const summaryMatch = prs()?.prs.find((p) => String(p.number) === String(prNum));
+      const prRef = summaryMatch
+        ? prRefFromSummary(summaryMatch)
+        : { url: selectedPr()?.url || "", repo: "", number: String(prNum) };
+      void fetchPrInspectCached(prRef, props.dir, { force: true });
     } catch (err) {
       setCiMsg(err instanceof Error ? err.message : "CI rerun failed");
     } finally {
@@ -2225,6 +2258,24 @@ export function DiffPane(props: DiffPaneProps) {
           <span class="tp-tag" title="Files marked reviewed">
             ✓ {reviewedCount()}/{git()!.changed.length}
           </span>
+        </Show>
+        <Show when={tab() === "prs"}>
+          <button
+            type="button"
+            class="mini-btn pr-inline-spinner-btn"
+            disabled={prsLoading() || prDetailLoading()}
+            title="Refresh pull requests & CI checks"
+            onClick={() => {
+              const cur = selectedPr();
+              if (cur) void openPr(cur.number, true);
+              else void loadPrs(true);
+            }}
+          >
+            <Show when={prsLoading() || prDetailLoading()} fallback="↻">
+              <Spinner size={11} />
+            </Show>
+            <span>{prsLoading() || prDetailLoading() ? "Refreshing…" : "Refresh"}</span>
+          </button>
         </Show>
         <Show when={tab() === "prs" && selectedPr()}>
           <button type="button" class="mini-btn" onClick={() => setSelectedPr(null)}>
@@ -3451,8 +3502,11 @@ export function DiffPane(props: DiffPaneProps) {
                 {(pr) => (
                   <div class="pr-detail-wrap">
                     <div class="pr-detail-head">
-                      <div class="pr-detail-title">
-                        #{pr().number} {pr().title}
+                      <div class="pr-detail-title" style="display:flex;align-items:center;gap:8px;">
+                        <span>#{pr().number} {pr().title}</span>
+                        <Show when={prDetailLoading()}>
+                          <Spinner size={12} label="Refreshing pull request" />
+                        </Show>
                       </div>
                       <div class="pr-detail-meta">
                         <span class="status-pill st-ok">{pr().state}</span>
@@ -3507,11 +3561,14 @@ export function DiffPane(props: DiffPaneProps) {
                         </button>
                         <button
                           type="button"
-                          class="mini-btn"
+                          class="mini-btn pr-inline-spinner-btn"
                           disabled={rerunningCi()}
                           onClick={() => void handleRerunFailedCi(pr().number)}
                         >
-                          {rerunningCi() ? "Rerunning…" : "↻ Rerun Failed"}
+                          <Show when={rerunningCi()} fallback="↻">
+                            <Spinner size={11} />
+                          </Show>
+                          <span>{rerunningCi() ? "Rerunning…" : "Rerun Failed"}</span>
                         </button>
                       </Show>
                     </div>
@@ -3633,10 +3690,11 @@ export function DiffPane(props: DiffPaneProps) {
             }
           >
             <Show
-              when={!prsLoading() && prs()}
+              when={prs()}
               fallback={
-                <div class="files-empty">
-                  <span class="mini-spinner" />
+                <div class="files-empty" style="display:inline-flex;align-items:center;gap:8px;justify-content:center;width:100%;">
+                  <Spinner size={14} />
+                  <span class="shimmer-text">Loading pull requests…</span>
                 </div>
               }
             >
@@ -3655,29 +3713,79 @@ export function DiffPane(props: DiffPaneProps) {
                     when={res().prs.length > 0}
                     fallback={<div class="files-empty">No open pull requests in this repo.</div>}
                   >
+                    <Show when={openingPrNum()}>
+                      <div
+                        style="display:flex;align-items:center;gap:8px;padding:7px 10px;margin-bottom:8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);font-size:12px;"
+                      >
+                        <Spinner size={12} />
+                        <span class="shimmer-text">Loading PR #{openingPrNum()} diff &amp; checks…</span>
+                      </div>
+                    </Show>
                     <div class="pr-list">
                       <For each={res().prs} keyed={(p) => p.number}>
-                        {(pr) => (
-                          <button
-                            type="button"
-                            class="pr-card"
-                            onClick={() => void openPr(pr().number)}
-                          >
-                            <div class="pr-card-top">
-                              <span class="pr-num">#{pr().number}</span>
-                              <span class="pr-title">{pr().title}</span>
-                              <Show when={pr().is_draft}>
-                                <span class="tp-tag">Draft</span>
-                              </Show>
-                            </div>
-                            <div class="pr-card-sub">
-                              <span>
-                                {pr().head_ref} → {pr().base_ref}
-                              </span>
-                              <span>@{pr().author}</span>
-                            </div>
-                          </button>
-                        )}
+                        {(pr) => {
+                          const ref = () => prRefFromSummary(pr());
+                          const cached = () => getCachedPr(prCacheKey(ref()));
+                          const tone = () => prInboxChecksTone(cached(), pr());
+                          const counts = () => prSummaryChecksCounts(cached(), pr());
+                          const labels = () =>
+                            extractNamedStrings((pr() as { labels?: unknown }).labels, "name");
+                          const isOpening = () => openingPrNum() === String(pr().number);
+                          return (
+                            <button
+                              type="button"
+                              class="pr-card"
+                              disabled={Boolean(openingPrNum()) && !isOpening()}
+                              onClick={() => void openPr(pr().number)}
+                            >
+                              <div class="pr-card-top">
+                                <span class="pr-num">#{pr().number}</span>
+                                <span class="pr-title">{pr().title}</span>
+                                <Show when={isOpening()}>
+                                  <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--accent);">
+                                    <Spinner size={11} />
+                                    <span>Loading…</span>
+                                  </span>
+                                </Show>
+                                <Show when={pr().is_draft}>
+                                  <span class="tp-tag">Draft</span>
+                                </Show>
+                                <Show when={tone() !== "none"}>
+                                  <span
+                                    class={`conn-badge ${tone() === "passing" ? "ok" : tone() === "failing" ? "err" : "warn"}`}
+                                    style="display:inline-flex;align-items:center;gap:4px;"
+                                  >
+                                    <Show when={tone() === "running"}>
+                                      <Spinner size={10} />
+                                    </Show>
+                                    <span>
+                                      {tone() === "passing"
+                                        ? counts().total > 0
+                                          ? `✓ ${counts().passed}/${counts().total}`
+                                          : "✓ Passing"
+                                        : tone() === "failing"
+                                          ? counts().failed > 0
+                                            ? `✕ ${counts().failed} failed`
+                                            : "✕ Failing"
+                                          : counts().total > 0
+                                            ? `${counts().passed}/${counts().total} running`
+                                            : "Running"}
+                                    </span>
+                                  </span>
+                                </Show>
+                                <For each={labels().slice(0, 2)}>
+                                  {(lbl) => <span class="tp-tag">{lbl}</span>}
+                                </For>
+                              </div>
+                              <div class="pr-card-sub">
+                                <span>
+                                  {pr().head_ref} → {pr().base_ref}
+                                </span>
+                                <span>@{pr().author}</span>
+                              </div>
+                            </button>
+                          );
+                        }}
                       </For>
                     </div>
                   </Show>

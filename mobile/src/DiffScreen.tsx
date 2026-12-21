@@ -86,6 +86,7 @@ export function DiffScreen({
   const [branchBusy, setBranchBusy] = useState(false);
   const [genMsgBusy, setGenMsgBusy] = useState(false);
   const [prs, setPrs] = useState<PrListResponse | null>(null);
+  const [prsLoading, setPrsLoading] = useState(false);
   const [selectedPrNum, setSelectedPrNum] = useState<string | null>(null);
   const [radar, setRadar] = useState<ConflictRadarResponse | null>(null);
   const [mergingId, setMergingId] = useState("");
@@ -252,11 +253,14 @@ export function DiffScreen({
   const loadPrs = useCallback(async () => {
     const key = `${host.id}:${activeDir}`;
     prsLoadedKeyRef.current = key;
+    setPrsLoading(true);
     try {
       const prData = await duetApi.prsList(host, activeDir).catch(() => null);
       if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(prData);
     } catch {
       if (mountedRef.current && prsLoadedKeyRef.current === key) setPrs(null);
+    } finally {
+      if (mountedRef.current && prsLoadedKeyRef.current === key) setPrsLoading(false);
     }
   }, [host, activeDir]);
 
@@ -280,6 +284,7 @@ export function DiffScreen({
     prsLoadedKeyRef.current = "";
     radarLoadedKeyRef.current = "";
     setPrs(null);
+    setPrsLoading(false);
     setRadar(null);
     setSelectedPrNum(null);
     setAuditRes(null);
@@ -685,7 +690,16 @@ export function DiffScreen({
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
         refreshControl={
-          <RefreshControl refreshing={loading} onRefresh={() => void loadAll()} tintColor={theme.accent} />
+          <RefreshControl
+            refreshing={subTab === "prs" ? prsLoading : loading}
+            onRefresh={() => {
+              if (subTab === "prs") void loadPrs();
+              else if (subTab === "jj") void loadJj();
+              else if (subTab === "radar") void loadRadar();
+              else void loadAll();
+            }}
+            tintColor={theme.accent}
+          />
         }
       >
         {errMsg ? <Text style={[styles.errTxt, { color: theme.err }]}>{errMsg}</Text> : null}
@@ -1203,30 +1217,139 @@ export function DiffScreen({
           </View>
         ) : subTab === "prs" ? (
             <View style={{ gap: 8 }}>
-              {(prs?.prs ?? []).map((pr) => (
+              <View style={styles.prListHeader}>
+                <Text style={[styles.prListCount, { color: theme.textMuted }]}>
+                  {prsLoading && !prs
+                    ? "Loading pull requests…"
+                    : `${(prs?.prs ?? []).length} open ${(prs?.prs ?? []).length === 1 ? "pull request" : "pull requests"}`}
+                </Text>
                 <Pressable
-                  key={pr.number}
-                  style={[styles.prCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
+                  style={[styles.prRefreshBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                  disabled={prsLoading}
                   onPress={() => {
                     void Haptics.selectionAsync();
-                    setSelectedPrNum(String(pr.number));
+                    void loadPrs();
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <Text style={[styles.prTitle, { color: theme.text, flex: 1 }]} numberOfLines={2}>
-                      #{pr.number} {pr.title}
-                    </Text>
-                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: "600" }}>Review ›</Text>
-                  </View>
-                  <Text style={[styles.prMeta, { color: theme.textMuted }]}>
-                    {pr.author} · {pr.head_ref || pr.branch || "branch"} · {pr.is_draft ? "DRAFT" : pr.state}
-                  </Text>
+                  {prsLoading ? (
+                    <>
+                      <ActivityIndicator size="small" color={theme.accent} style={styles.prMiniSpinner} />
+                      <Text style={[styles.prRefreshTxt, { color: theme.textSoft }]}>Refreshing…</Text>
+                    </>
+                  ) : (
+                    <Text style={[styles.prRefreshTxt, { color: theme.accent }]}>↻ Refresh</Text>
+                  )}
                 </Pressable>
-              ))}
-              {(prs?.prs ?? []).length === 0 && !loading && (
-                <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                  {prs?.error || "No open pull requests."}
-                </Text>
+              </View>
+
+              {prsLoading && !prs ? (
+                <View style={styles.prLoadingWrap}>
+                  <ActivityIndicator color={theme.accent} />
+                  <Text style={[styles.prMeta, { color: theme.textMuted }]}>
+                    Fetching open pull requests…
+                  </Text>
+                </View>
+              ) : (
+                <>
+                  {(prs?.prs ?? []).map((pr) => {
+                    const cFailed = pr.checks_failed ?? 0;
+                    const cPending = pr.checks_pending ?? 0;
+                    const cPassed = pr.checks_passed ?? 0;
+                    const cTotal = pr.checks_total ?? cPassed + cFailed + cPending;
+                    const hasChecks = cTotal > 0;
+                    const prLabels = pr.labels ?? [];
+                    return (
+                      <Pressable
+                        key={pr.number}
+                        style={[styles.prCard, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setSelectedPrNum(String(pr.number));
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <Text style={[styles.prTitle, { color: theme.text, flex: 1 }]} numberOfLines={2}>
+                            #{pr.number} {pr.title}
+                          </Text>
+                          <Text style={{ color: theme.accent, fontSize: 12, fontWeight: "600" }}>Review ›</Text>
+                        </View>
+                        <Text style={[styles.prMeta, { color: theme.textMuted }]}>
+                          {pr.author} · {pr.head_ref || pr.branch || "branch"} · {pr.is_draft ? "DRAFT" : pr.state}
+                        </Text>
+                        {(hasChecks || prLabels.length > 0) && (
+                          <View style={styles.prBadgeRow}>
+                            {hasChecks && (
+                              <View
+                                style={[
+                                  styles.prCiPill,
+                                  {
+                                    borderColor:
+                                      cFailed > 0
+                                        ? theme.err
+                                        : cPending > 0
+                                          ? theme.warn
+                                          : theme.ok,
+                                    backgroundColor:
+                                      cFailed > 0
+                                        ? theme.errBg
+                                        : cPending > 0
+                                          ? theme.warnBg
+                                          : theme.okBg,
+                                  },
+                                ]}
+                              >
+                                {cPending > 0 && cFailed === 0 && (
+                                  <ActivityIndicator
+                                    size="small"
+                                    color={theme.warn}
+                                    style={styles.prMiniSpinner}
+                                  />
+                                )}
+                                <Text
+                                  style={[
+                                    styles.prCiPillTxt,
+                                    {
+                                      color:
+                                        cFailed > 0
+                                          ? theme.err
+                                          : cPending > 0
+                                            ? theme.warn
+                                            : theme.ok,
+                                    },
+                                  ]}
+                                >
+                                  {cFailed > 0
+                                    ? `✕ ${cFailed} failed · ${cPassed}/${cTotal}`
+                                    : cPending > 0
+                                      ? `${cPending} running · ${cPassed}/${cTotal}`
+                                      : `✓ ${cPassed}/${cTotal} checks`}
+                                </Text>
+                              </View>
+                            )}
+                            {prLabels.slice(0, 5).map((lbl) => (
+                              <View
+                                key={lbl}
+                                style={[
+                                  styles.prLabelPill,
+                                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                                ]}
+                              >
+                                <Text style={[styles.prLabelTxt, { color: theme.textSoft }]} numberOfLines={1}>
+                                  {lbl}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                  {(prs?.prs ?? []).length === 0 && !prsLoading && (
+                    <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                      {prs?.error || "No open pull requests."}
+                    </Text>
+                  )}
+                </>
               )}
             </View>
         ) : (
@@ -1576,5 +1699,69 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 10,
     borderWidth: 1,
+  },
+  prListHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  prListCount: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  prRefreshBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  prRefreshTxt: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  prLoadingWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 28,
+    gap: 8,
+  },
+  prBadgeRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 5,
+  },
+  prCiPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  prCiPillTxt: {
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  prMiniSpinner: {
+    width: 12,
+    height: 12,
+    transform: [{ scale: 0.65 }],
+  },
+  prLabelPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  prLabelTxt: {
+    fontSize: 10.5,
+    fontWeight: "500",
   },
 });

@@ -329,10 +329,37 @@ describe("@duet/core api", () => {
     await api.guestState("tok-1");
     expect(calls[2].opts?.headers).toEqual({ "X-Guest-Token": "tok-1" });
 
-    await api.prInspect({ url: "https://github.com/a/b/pull/1", diff: true, logs: true });
+    await api.prInspect({ url: "https://github.com/a/b/pull/1", diff: true, logs: true, force: true });
     expect(calls[3].path).toContain("/api/prs/inspect?");
     expect(calls[3].path).toContain("diff=1");
     expect(calls[3].path).toContain("logs=1");
+    expect(calls[3].path).toContain("force=1");
+
+    await api.prsList("/tmp/repo", true);
+    expect(calls[4].path).toContain("/api/prs?dir=%2Ftmp%2Frepo&force=1");
+
+    await api.prFull("21", "/tmp/repo", { skipStack: true });
+    expect(calls[5].path).toContain("/api/prs/21/full?dir=%2Ftmp%2Frepo&skip_stack=1");
+  });
+
+  test("summarizeActivityNatural and formatClockTime format T3 work summaries", async () => {
+    const { summarizeActivityNatural, formatClockTime } = await import("./activity");
+    expect(
+      summarizeActivityNatural([
+        { category: "tool", summary: "Read pull request #21", text: "" },
+        { category: "command", summary: "deck run build-bin", text: "" },
+        { category: "tool", summary: "update_tasks", text: "" },
+        { category: "tool", summary: "notify_done", text: "" },
+      ]),
+    ).toBe("Read 1 pull request, ran 1 command, and performed 2 other actions");
+    expect(
+      summarizeActivityNatural([
+        { category: "tool", summary: "Read App.tsx", text: "" },
+        { category: "tool", summary: "Edit App.tsx", text: "" },
+      ]),
+    ).toBe("Read 1 file and edited 1 file");
+    expect(formatClockTime(0)).toBe("");
+    expect(formatClockTime(new Date(2026, 0, 1, 0, 26).getTime())).toBe("12:26 AM");
   });
 
   test("createHostBoundCoreApi dispatches per host with leading host arg", async () => {

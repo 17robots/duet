@@ -1899,6 +1899,26 @@ button.conn-badge.clickable:hover {
   }
 }
 
+@keyframes t3MsgSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes t3TextSweep {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
 @keyframes thinkShimmer {
   0%,
   100% {
@@ -1938,7 +1958,6 @@ button.conn-badge.clickable:hover {
   animation: glassPop 130ms var(--ease) both;
 }
 
-[data-motion="smooth"] .optimistic-turn,
 [data-motion="smooth"] .jump-bottom-btn,
 [data-motion="smooth"] .codex-voice-bar {
   animation: turnFadeIn 155ms var(--ease) both;
@@ -1961,17 +1980,45 @@ button.conn-badge.clickable:hover {
   transform: scale(0.975);
 }
 
-/* Pure GPU-composited opacity pulse (avoids 60fps background-position + text-clip CPU repaints) */
+/* T3 Code horizontal light-sweep word shimmer */
 .shimmer-text {
-  color: var(--accent);
-  animation: thinkShimmer 1.8s ease-in-out infinite;
-  will-change: opacity;
+  display: inline-block;
+  color: var(--muted, var(--text-muted));
+  background-image: linear-gradient(
+    90deg,
+    var(--muted, var(--text-muted)) 0%,
+    var(--muted, var(--text-muted)) 34%,
+    var(--fg, var(--text)) 50%,
+    var(--muted, var(--text-muted)) 66%,
+    var(--muted, var(--text-muted)) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 120% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: t3TextSweep 1.75s linear infinite;
 }
 
 .shimmer-text-soft {
-  color: var(--text-soft);
-  animation: thinkShimmer 2.0s ease-in-out infinite;
-  will-change: opacity;
+  display: inline-block;
+  color: var(--text-dim);
+  background-image: linear-gradient(
+    90deg,
+    var(--text-dim) 0%,
+    var(--text-dim) 34%,
+    var(--text-soft) 50%,
+    var(--text-dim) 66%,
+    var(--text-dim) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 120% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: t3TextSweep 2.1s linear infinite;
 }
 
 .wave-dots {
@@ -2007,12 +2054,27 @@ button.conn-badge.clickable:hover {
   transition-duration: 0.01ms !important;
 }
 
+[data-motion="reduced"] .shimmer-text,
+[data-motion="reduced"] .shimmer-text-soft {
+  animation: none !important;
+  background-image: none !important;
+  -webkit-text-fill-color: currentColor !important;
+  color: var(--muted, var(--text-muted)) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  .shimmer-text,
+  .shimmer-text-soft {
+    animation: none !important;
+    background-image: none !important;
+    -webkit-text-fill-color: currentColor !important;
+    color: var(--muted, var(--text-muted)) !important;
   }
 }
 
@@ -2026,29 +2088,136 @@ button.conn-badge.clickable:hover {
   margin-bottom: 4px;
 }
 
+.t3-think-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
 .t3-think-trigger {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 6px 2px 2px;
-  border: none;
-  border-radius: 6px;
+  padding: 2px 7px 2px 3px;
+  border: 1px solid transparent;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 480;
   cursor: pointer;
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  min-width: 0;
+  max-width: 100%;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.t3-think-trigger.is-settled {
+  padding: 2px 8px;
+  border-color: var(--border);
+  background: rgba(255, 255, 255, 0.025);
 }
 
 .t3-think-trigger:hover {
   color: var(--text-soft);
-  background: rgba(255, 255, 255, 0.035);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.t3-think-trigger.is-settled:hover {
+  border-color: var(--border-strong);
 }
 
 .t3-think-label {
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.t3-think-clock {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.t3-work-summary-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.t3-work-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.t3-work-summary:hover {
+  color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.t3-work-glyph {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.t3-work-summary-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-work-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.024);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: var(--mono);
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
+  align-self: flex-start;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.t3-work-cmd:hover {
+  color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.t3-work-cmd-prompt {
+  color: var(--text-dim);
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+.t3-work-cmd-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: inherit;
 }
 
 .t3-think-dur {

@@ -6644,14 +6644,26 @@ function AppMain() {
       showError("Type a prompt or choose a workflow to launch.");
       return;
     }
-    setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: true } }));
+    const prevPrompt = draft.prompt;
+    const prevTags = draft.tags;
+    const basePrompt = prompt || (draft.workflow === "quick" ? "" : `Run ${draft.workflow}`);
+    setDrafts((prev) => ({
+      ...prev,
+      [draftId]: {
+        ...draft,
+        launching: true,
+        submittedPrompt: basePrompt,
+        submittedTags: prevTags,
+        prompt: "",
+        tags: [],
+      },
+    }));
     beginLocalCreate();
     try {
       const rawDraftCwd = draft.cwd.trim();
       const wsDir = ws === HOME_WS ? "." : workspaceDirOf(ws);
       const cwd = rawDraftCwd && rawDraftCwd !== "." ? rawDraftCwd : wsDir || ".";
-      const basePrompt = prompt || (draft.workflow === "quick" ? "" : `Run ${draft.workflow}`);
-      let finalPrompt = await buildTaggedPrompt(basePrompt, draft.tags, cwd);
+      let finalPrompt = await buildTaggedPrompt(basePrompt, prevTags, cwd);
       if (draft.sideOf?.parentContext) {
         finalPrompt = `<side_chat parent="${draft.sideOf.parentTitle}">\n${draft.sideOf.parentContext}\n</side_chat>\n\n${finalPrompt}`;
       }
@@ -6711,7 +6723,17 @@ function AppMain() {
       });
       focusColumn(colId, ws);
     } catch (err) {
-      setDrafts((prev) => ({ ...prev, [draftId]: { ...draft, launching: false } }));
+      setDrafts((prev) => ({
+        ...prev,
+        [draftId]: {
+          ...draft,
+          launching: false,
+          prompt: prevPrompt,
+          tags: prevTags,
+          submittedPrompt: undefined,
+          submittedTags: undefined,
+        },
+      }));
       showError(err instanceof Error ? err.message : "Failed to start thread");
     } finally {
       finishLocalCreate();
@@ -8368,7 +8390,7 @@ function AppMain() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
-                    onSteer={(note, prov, model, eff, mode) => {
+                    onSteer={async (note, prov, model, eff, mode) => {
                       clearRunUnreadDivider(rid());
                       rememberWsModelPref(ws(), {
                         provider: prov,
@@ -8395,17 +8417,18 @@ function AppMain() {
                         enqueueOffline();
                         return;
                       }
-                      void api
-                        .steerRun(rid(), note, prov, model, eff ?? "", mode ?? "")
-                        .then(() => ensureRunDetail(rid()))
-                        .catch((err) => {
-                          const msg = err instanceof Error ? err.message : String(err);
-                          if (/failed to fetch|networkerror|load failed|fetch/i.test(msg)) {
-                            enqueueOffline();
-                          } else {
-                            showError(msg);
-                          }
-                        });
+                      try {
+                        await api.steerRun(rid(), note, prov, model, eff ?? "", mode ?? "");
+                        void ensureRunDetail(rid());
+                      } catch (err) {
+                        const msg = err instanceof Error ? err.message : String(err);
+                        if (/failed to fetch|networkerror|load failed|fetch/i.test(msg)) {
+                          enqueueOffline();
+                          return;
+                        }
+                        showError(msg);
+                        throw err;
+                      }
                     }}
                   />
                 )}

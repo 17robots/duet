@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -10,6 +10,7 @@ import {
   View,
 } from "react-native";
 import { duetApi, openSafeExternalUrl } from "./api";
+import { parsePrUrl, prChecksSummary, type PrReference, usePrInspect } from "./prUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, PrFullResponse } from "./types";
 import { contrastOnFill } from "./ui";
@@ -46,7 +47,8 @@ export function PrReviewView({
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [viewedSaving, setViewedSaving] = useState<Record<string, boolean>>({});
 
   // Review form
   const [reviewBody, setReviewBody] = useState("");
@@ -66,6 +68,32 @@ export function PrReviewView({
   const [reactOpenId, setReactOpenId] = useState<string | null>(null);
 
   const loadReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const prRef = useMemo<PrReference>(() => {
+    const rawUrl = data?.pr?.url || prUrlHint || "";
+    const parsed = rawUrl ? parsePrUrl(rawUrl) : null;
+    if (parsed) return { ...parsed, titleHint: data?.pr?.title || prTitleHint };
+    return {
+      url: rawUrl,
+      repo: data?.owner_repo || "",
+      number: String(prNumber),
+      titleHint: data?.pr?.title || prTitleHint,
+    };
+  }, [data?.pr?.url, data?.pr?.title, data?.owner_repo, prUrlHint, prTitleHint, prNumber]);
+
+  // Fast reactive PR inspection + 10s auto-polling whenever checks_pending > 0
+  const {
+    data: inspectData,
+    loading: inspectLoading,
+    refresh: refreshInspect,
+  } = usePrInspect(host, prRef, { dir });
 
   const load = useCallback(async () => {
     const reqId = ++loadReqIdRef.current;
@@ -73,16 +101,16 @@ export function PrReviewView({
     setErr("");
     try {
       const res = await duetApi.prFull(host, prNumber, dir);
-      if (reqId !== loadReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       if (!res.ok) {
         setErr(res.error || "Could not load full PR review details");
       }
       setData(res);
     } catch (e) {
-      if (reqId !== loadReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
       setErr(e instanceof Error ? e.message : "Failed loading PR");
     } finally {
-      if (reqId === loadReqIdRef.current) setLoading(false);
+      if (mountedRef.current && reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [host, prNumber, dir]);
 
@@ -92,13 +120,50 @@ export function PrReviewView({
     void load();
   }, [load]);
 
+  const handleRefreshAll = async () => {
+    if (busyAction === "refresh") return;
+    setBusyAction("refresh");
+    try {
+      await Promise.all([load(), refreshInspect(true)]);
+    } finally {
+      if (mountedRef.current) setBusyAction((cur) => (cur === "refresh" ? null : cur));
+    }
+  };
+
+  const handleRerunFailed = async () => {
+    if (busyAction) return;
+    setBusyAction("rerun");
+    setErr("");
+    setStatusMsg("");
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    try {
+      const res = await duetApi.prRerun(host, {
+        url: inspectData?.url || prRef.url,
+        number: String(prNumber),
+        dir,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) setErr(res.error || "Rerun failed");
+      else {
+        setStatusMsg(res.message || "Re-triggered failed checks.");
+        void refreshInspect(true);
+      }
+    } catch (e) {
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Rerun failed");
+    } finally {
+      if (mountedRef.current) setBusyAction((cur) => (cur === "rerun" ? null : cur));
+    }
+  };
+
   const submitReview = async (event: "APPROVE" | "COMMENT" | "REQUEST_CHANGES") => {
-    if (busy) return;
+    if (busyAction) return;
     if (event === "REQUEST_CHANGES" && !reviewBody.trim()) {
       setErr("Add a note explaining requested changes.");
       return;
     }
-    setBusy(true);
+    const actionKey =
+      event === "APPROVE" ? "approve" : event === "REQUEST_CHANGES" ? "request_changes" : "comment";
+    setBusyAction(actionKey);
     setErr("");
     setStatusMsg("");
     try {
@@ -107,6 +172,7 @@ export function PrReviewView({
         event,
         body: reviewBody.trim(),
       });
+      if (!mountedRef.current) return;
       if (!res.ok) {
         setErr(res.error || "Review failed");
       } else {
@@ -122,16 +188,17 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Review failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Review failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
   };
 
   const handleReplyThread = async (threadId: string) => {
     const body = replyBody.trim();
-    if (!body || busy) return;
-    setBusy(true);
+    if (!body || busyAction) return;
+    const actionKey = `reply:${threadId}`;
+    setBusyAction(actionKey);
     setErr("");
     try {
       const res = await duetApi.prReviewAction(host, prNumber, "reply", {
@@ -139,6 +206,7 @@ export function PrReviewView({
         thread_id: threadId,
         body,
       });
+      if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || "Reply failed");
       else {
         void Haptics.selectionAsync();
@@ -148,15 +216,16 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Reply failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Reply failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
   };
 
   const handleToggleResolve = async (threadId: string, currentlyResolved: boolean) => {
-    if (busy) return;
-    setBusy(true);
+    if (busyAction) return;
+    const actionKey = `resolve:${threadId}`;
+    setBusyAction(actionKey);
     setErr("");
     try {
       const res = await duetApi.prReviewAction(host, prNumber, "resolve", {
@@ -164,21 +233,23 @@ export function PrReviewView({
         thread_id: threadId,
         resolved: !currentlyResolved,
       });
+      if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || "Could not update thread");
       else {
         void Haptics.selectionAsync();
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Resolve failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Resolve failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
   };
 
   const handleReact = async (commentId: string, reaction = "THUMBS_UP") => {
-    if (busy || !commentId) return;
-    setBusy(true);
+    if (busyAction || !commentId) return;
+    const actionKey = `react:${commentId}`;
+    setBusyAction(actionKey);
     setErr("");
     setReactOpenId(null);
     try {
@@ -187,6 +258,7 @@ export function PrReviewView({
         comment_id: commentId,
         reaction,
       });
+      if (!mountedRef.current) return;
       if (!res.ok) {
         setErr(res.error || "Reaction failed");
       } else {
@@ -194,15 +266,15 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Reaction failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Reaction failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
   };
 
   const handleSubmitInlineComment = async () => {
-    if (busy || !inlinePath.trim() || !inlineBody.trim()) return;
-    setBusy(true);
+    if (busyAction || !inlinePath.trim() || !inlineBody.trim()) return;
+    setBusyAction("inline_comment");
     setErr("");
     try {
       const res = await duetApi.prReviewAction(host, prNumber, "comment", {
@@ -211,6 +283,7 @@ export function PrReviewView({
         line: Number(inlineLine) || 1,
         body: inlineBody.trim(),
       });
+      if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || "Inline comment failed");
       else {
         setInlinePath("");
@@ -220,30 +293,66 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Inline comment failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Inline comment failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === "inline_comment" ? null : cur));
     }
   };
 
   const handleToggleViewed = async (filePath: string, currentlyViewed: boolean) => {
-    if (busy) return;
-    setBusy(true);
+    if (viewedSaving[filePath]) return;
+    const nextViewed = !currentlyViewed;
+    void Haptics.selectionAsync();
     setErr("");
+    const prevViewed = data?.viewed_files ?? [];
+    const prevStale = data?.stale_viewed_files ?? [];
+
+    // Optimistic local state update without triggering a full 4-gh reload
+    setData((prev) => {
+      if (!prev) return prev;
+      const curViewed = prev.viewed_files ?? [];
+      const updatedViewed = nextViewed
+        ? curViewed.includes(filePath)
+          ? curViewed
+          : [...curViewed, filePath]
+        : curViewed.filter((p) => p !== filePath);
+      const updatedStale = nextViewed
+        ? (prev.stale_viewed_files ?? []).filter((p) => p !== filePath)
+        : prev.stale_viewed_files;
+      return {
+        ...prev,
+        viewed_files: updatedViewed,
+        stale_viewed_files: updatedStale,
+      };
+    });
+    setViewedSaving((prev) => ({ ...prev, [filePath]: true }));
     try {
-      await duetApi.prViewedSet(host, prNumber, dir, filePath, !currentlyViewed);
-      void Haptics.selectionAsync();
-      void load();
+      await duetApi.prViewedSet(host, prNumber, dir, filePath, nextViewed);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Could not update reviewed state");
+      if (mountedRef.current) {
+        setData((prev) =>
+          prev
+            ? { ...prev, viewed_files: prevViewed, stale_viewed_files: prevStale }
+            : prev,
+        );
+        setErr(e instanceof Error ? e.message : "Could not update reviewed state");
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setViewedSaving((prev) => {
+          if (!prev[filePath]) return prev;
+          const copy = { ...prev };
+          delete copy[filePath];
+          return copy;
+        });
+      }
     }
   };
 
   const handleMutate = async (action: string, value = "", method = mergeMethod) => {
-    if (busy) return;
-    setBusy(true);
+    if (busyAction) return;
+    const actionKey = action === "remove_label" ? `remove_label:${value}` : action;
+    setBusyAction(actionKey);
     setErr("");
     setStatusMsg("");
     try {
@@ -255,6 +364,7 @@ export function PrReviewView({
         delete_branch: deleteBranchOnMerge,
         strip_agent_credits: stripAiCredits,
       });
+      if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || `PR ${action} failed`);
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -263,29 +373,31 @@ export function PrReviewView({
         if (action === "add_reviewer") setReviewerInput("");
         setConfirmMerge(false);
         void load();
+        void refreshInspect(true);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Action failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Action failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
   };
 
   const handleCheckoutWorktree = async () => {
-    if (busy) return;
-    setBusy(true);
+    if (busyAction) return;
+    setBusyAction("checkout");
     setErr("");
     try {
       const res = await duetApi.gitCheckoutPr(host, dir, prNumber, true);
+      if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || "Checkout failed");
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setStatusMsg(`Checked out PR #${prNumber}${res.branch ? ` (${res.branch})` : ""}`);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Checkout failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Checkout failed");
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusyAction((cur) => (cur === "checkout" ? null : cur));
     }
   };
 
@@ -299,6 +411,13 @@ export function PrReviewView({
   const threads = data?.review_threads ?? [];
   const unresolvedCount = threads.filter((t) => !t.is_resolved).length;
   const loc = data?.loc_breakdown;
+  const checksSummary = prChecksSummary(inspectData);
+  const sortedChecks = useMemo(() => {
+    const list = inspectData?.checks ?? [];
+    const rank = (b: string) => (b === "fail" ? 0 : b === "pending" ? 1 : b === "pass" ? 2 : 3);
+    return [...list].sort((a, b) => rank(a.bucket) - rank(b.bucket) || a.name.localeCompare(b.name));
+  }, [inspectData?.checks]);
+  const isBusy = Boolean(busyAction);
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
@@ -314,10 +433,18 @@ export function PrReviewView({
         <Text style={[styles.prNum, { color: theme.accent }]}>#{prNumber}</Text>
         <View style={{ flex: 1 }} />
         <Pressable
-          style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-          onPress={() => void load()}
+          style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+          disabled={busyAction === "refresh" || loading}
+          onPress={() => void handleRefreshAll()}
         >
-          <Text style={[styles.smallTxt, { color: theme.textSoft }]}>↻</Text>
+          {busyAction === "refresh" || (loading && Boolean(data)) ? (
+            <>
+              <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+              <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Refreshing…</Text>
+            </>
+          ) : (
+            <Text style={[styles.smallTxt, { color: theme.textSoft }]}>↻</Text>
+          )}
         </Pressable>
         {url ? (
           <Pressable
@@ -373,6 +500,81 @@ export function PrReviewView({
         </View>
       ) : (
         <>
+          {/* Live CI Checks Summary & Auto-Polling */}
+          {(sortedChecks.length > 0 || inspectLoading) && (
+            <>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0 }]}>
+                    CI CHECKS{checksSummary.label ? ` · ${checksSummary.label.toUpperCase()}` : ""}
+                  </Text>
+                  {(inspectLoading || (inspectData?.checks_pending ?? 0) > 0) && (
+                    <ActivityIndicator size="small" color={theme.warn} style={styles.miniSpinner} />
+                  )}
+                </View>
+                {(inspectData?.checks_fail ?? 0) > 0 && (
+                  <Pressable
+                    style={[styles.tinyBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                    disabled={isBusy}
+                    onPress={() => void handleRerunFailed()}
+                  >
+                    {busyAction === "rerun" ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                        <Text style={[styles.tinyTxt, { color: theme.text }]}>Rerunning…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.tinyTxt, { color: theme.text }]}>Rerun Failed</Text>
+                    )}
+                  </Pressable>
+                )}
+              </View>
+              {sortedChecks.length > 0 && (
+                <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+                  {sortedChecks.slice(0, 12).map((chk, idx) => {
+                    const isPending = chk.bucket === "pending";
+                    const cColor =
+                      chk.bucket === "pass"
+                        ? theme.ok
+                        : chk.bucket === "fail"
+                          ? theme.err
+                          : isPending
+                            ? theme.warn
+                            : theme.textMuted;
+                    const glyph =
+                      chk.bucket === "pass" ? "✓" : chk.bucket === "fail" ? "✕" : chk.bucket === "skipping" ? "○" : "⋯";
+                    return (
+                      <Pressable
+                        key={`${chk.name}-${idx}`}
+                        style={[
+                          styles.stackRow,
+                          idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                        ]}
+                        onPress={() => {
+                          if (chk.link) void openSafeExternalUrl(chk.link);
+                        }}
+                      >
+                        {isPending ? (
+                          <ActivityIndicator size="small" color={theme.warn} style={styles.miniSpinner} />
+                        ) : (
+                          <Text style={{ fontSize: 12, fontWeight: "700", color: cColor, width: 14, textAlign: "center" }}>
+                            {glyph}
+                          </Text>
+                        )}
+                        <Text style={[styles.stackTitle, { color: theme.text }]} numberOfLines={1}>
+                          {chk.name}
+                        </Text>
+                        <Text style={[styles.tinyTxt, { color: cColor }]}>
+                          {(chk.state || chk.bucket || "pending").toLowerCase()}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </>
+          )}
+
           {/* Stacked PR Layers */}
           {stack.length > 1 && (
             <>
@@ -509,25 +711,46 @@ export function PrReviewView({
             />
             <View style={styles.btnWrap}>
               <Pressable
-                style={[styles.actBtn, { backgroundColor: theme.ok }]}
-                disabled={busy}
+                style={[styles.actBtn, styles.btnInlineRow, { backgroundColor: theme.ok, opacity: isBusy && busyAction !== "approve" ? 0.55 : 1 }]}
+                disabled={isBusy}
                 onPress={() => void submitReview("APPROVE")}
               >
-                <Text style={[styles.actTxt, { color: contrastOnFill(theme.ok) }]}>Approve</Text>
+                {busyAction === "approve" ? (
+                  <>
+                    <ActivityIndicator size="small" color={contrastOnFill(theme.ok)} style={styles.miniSpinner} />
+                    <Text style={[styles.actTxt, { color: contrastOnFill(theme.ok) }]}>Posting…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.actTxt, { color: contrastOnFill(theme.ok) }]}>Approve</Text>
+                )}
               </Pressable>
               <Pressable
-                style={[styles.actBtn, { borderWidth: 1, borderColor: theme.borderStrong, backgroundColor: theme.bgElevated }]}
-                disabled={busy || !reviewBody.trim()}
+                style={[styles.actBtn, styles.btnInlineRow, { borderWidth: 1, borderColor: theme.borderStrong, backgroundColor: theme.bgElevated, opacity: (isBusy && busyAction !== "comment") || !reviewBody.trim() ? 0.55 : 1 }]}
+                disabled={isBusy || !reviewBody.trim()}
                 onPress={() => void submitReview("COMMENT")}
               >
-                <Text style={[styles.actTxt, { color: theme.text }]}>Comment</Text>
+                {busyAction === "comment" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                    <Text style={[styles.actTxt, { color: theme.text }]}>Posting…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.actTxt, { color: theme.text }]}>Comment</Text>
+                )}
               </Pressable>
               <Pressable
-                style={[styles.actBtn, { borderWidth: 1, borderColor: theme.err }]}
-                disabled={busy}
+                style={[styles.actBtn, styles.btnInlineRow, { borderWidth: 1, borderColor: theme.err, opacity: isBusy && busyAction !== "request_changes" ? 0.55 : 1 }]}
+                disabled={isBusy}
                 onPress={() => void submitReview("REQUEST_CHANGES")}
               >
-                <Text style={[styles.actTxt, { color: theme.err }]}>Req Changes</Text>
+                {busyAction === "request_changes" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.err} style={styles.miniSpinner} />
+                    <Text style={[styles.actTxt, { color: theme.err }]}>Posting…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.actTxt, { color: theme.err }]}>Req Changes</Text>
+                )}
               </Pressable>
             </View>
           </View>
@@ -555,23 +778,43 @@ export function PrReviewView({
                       {th.line ? `:${th.line}` : ""}
                     </Text>
                     <Pressable
-                      style={[styles.tinyBtn, { borderColor: th.is_resolved ? theme.ok : theme.border }]}
-                      disabled={busy}
+                      style={[styles.tinyBtn, styles.btnInlineRow, { borderColor: th.is_resolved ? theme.ok : theme.border }]}
+                      disabled={isBusy}
                       onPress={() => void handleToggleResolve(th.id, th.is_resolved)}
                     >
-                      <Text style={[styles.tinyTxt, { color: th.is_resolved ? theme.ok : theme.textSoft }]}>
-                        {th.is_resolved ? "✓ Resolved" : "Resolve"}
-                      </Text>
+                      {busyAction === `resolve:${th.id}` ? (
+                        <>
+                          <ActivityIndicator size="small" color={th.is_resolved ? theme.ok : theme.textSoft} style={styles.miniSpinner} />
+                          <Text style={[styles.tinyTxt, { color: th.is_resolved ? theme.ok : theme.textSoft }]}>
+                            {th.is_resolved ? "Updating…" : "Resolving…"}
+                          </Text>
+                        </>
+                      ) : (
+                        <Text style={[styles.tinyTxt, { color: th.is_resolved ? theme.ok : theme.textSoft }]}>
+                          {th.is_resolved ? "✓ Resolved" : "Resolve"}
+                        </Text>
+                      )}
                     </Pressable>
                   </View>
                   {(th.comments ?? []).map((c) => (
                     <View key={c.id} style={styles.commentItem}>
                       <View style={styles.commentHead}>
                         <Text style={[styles.commentAuthor, { color: theme.text }]}>{c.author}</Text>
-                        <Pressable onPress={() => setReactOpenId((cur) => (cur === c.id ? null : c.id))}>
-                          <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>
-                            👍 {c.reactions?.THUMBS_UP || ""} +
-                          </Text>
+                        <Pressable
+                          disabled={isBusy}
+                          style={styles.btnInlineRow}
+                          onPress={() => setReactOpenId((cur) => (cur === c.id ? null : c.id))}
+                        >
+                          {busyAction === `react:${c.id}` ? (
+                            <>
+                              <ActivityIndicator size="small" color={theme.textMuted} style={styles.miniSpinner} />
+                              <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>Updating…</Text>
+                            </>
+                          ) : (
+                            <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>
+                              👍 {c.reactions?.THUMBS_UP || ""} +
+                            </Text>
+                          )}
                         </Pressable>
                       </View>
                       {reactOpenId === c.id && (
@@ -589,6 +832,7 @@ export function PrReviewView({
                           ).map((r) => (
                             <Pressable
                               key={r.k}
+                              disabled={isBusy}
                               onPress={() => void handleReact(c.id, r.k)}
                               style={[styles.tinyBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                             >
@@ -613,11 +857,18 @@ export function PrReviewView({
                         onChangeText={setReplyBody}
                       />
                       <Pressable
-                        style={[styles.smallBtn, { backgroundColor: theme.accent, borderColor: theme.accent }]}
-                        disabled={busy || !replyBody.trim()}
+                        style={[styles.smallBtn, styles.btnInlineRow, { backgroundColor: theme.accent, borderColor: theme.accent, opacity: isBusy || !replyBody.trim() ? 0.55 : 1 }]}
+                        disabled={isBusy || !replyBody.trim()}
                         onPress={() => void handleReplyThread(th.id)}
                       >
-                        <Text style={[styles.smallTxt, { color: theme.accentText }]}>Send</Text>
+                        {busyAction === `reply:${th.id}` ? (
+                          <>
+                            <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                            <Text style={[styles.smallTxt, { color: theme.accentText }]}>Posting…</Text>
+                          </>
+                        ) : (
+                          <Text style={[styles.smallTxt, { color: theme.accentText }]}>Send</Text>
+                        )}
                       </Pressable>
                     </View>
                   ) : (
@@ -660,11 +911,18 @@ export function PrReviewView({
                 onChangeText={setInlineBody}
               />
               <Pressable
-                style={[styles.smallBtn, { backgroundColor: theme.accent, borderColor: theme.accent }]}
-                disabled={busy || !inlinePath.trim() || !inlineBody.trim()}
+                style={[styles.smallBtn, styles.btnInlineRow, { backgroundColor: theme.accent, borderColor: theme.accent, opacity: isBusy || !inlinePath.trim() || !inlineBody.trim() ? 0.55 : 1 }]}
+                disabled={isBusy || !inlinePath.trim() || !inlineBody.trim()}
                 onPress={() => void handleSubmitInlineComment()}
               >
-                <Text style={[styles.smallTxt, { color: theme.accentText }]}>Post</Text>
+                {busyAction === "inline_comment" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                    <Text style={[styles.smallTxt, { color: theme.accentText }]}>Posting…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.smallTxt, { color: theme.accentText }]}>Post</Text>
+                )}
               </Pressable>
             </View>
           </View>
@@ -679,10 +937,18 @@ export function PrReviewView({
                 {labels.map((lbl) => (
                   <Pressable
                     key={lbl}
-                    style={[styles.labelChip, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
+                    disabled={isBusy}
+                    style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
                     onPress={() => void handleMutate("remove_label", lbl)}
                   >
-                    <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{lbl} ×</Text>
+                    {busyAction === `remove_label:${lbl}` ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                        <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{lbl} ×</Text>
+                    )}
                   </Pressable>
                 ))}
               </View>
@@ -697,11 +963,18 @@ export function PrReviewView({
                 autoCapitalize="none"
               />
               <Pressable
-                style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                disabled={!labelInput.trim() || busy}
+                style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: !labelInput.trim() || isBusy ? 0.55 : 1 }]}
+                disabled={!labelInput.trim() || isBusy}
                 onPress={() => void handleMutate("add_label", labelInput.trim())}
               >
-                <Text style={[styles.smallTxt, { color: theme.text }]}>+ Label</Text>
+                {busyAction === "add_label" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                    <Text style={[styles.smallTxt, { color: theme.text }]}>Updating…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.smallTxt, { color: theme.text }]}>+ Label</Text>
+                )}
               </Pressable>
             </View>
             <View style={styles.inlineRow}>
@@ -714,48 +987,83 @@ export function PrReviewView({
                 autoCapitalize="none"
               />
               <Pressable
-                style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                disabled={!reviewerInput.trim() || busy}
+                style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: !reviewerInput.trim() || isBusy ? 0.55 : 1 }]}
+                disabled={!reviewerInput.trim() || isBusy}
                 onPress={() => void handleMutate("add_reviewer", reviewerInput.trim().replace(/^@/, ""))}
               >
-                <Text style={[styles.smallTxt, { color: theme.text }]}>+ Reviewer</Text>
+                {busyAction === "add_reviewer" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                    <Text style={[styles.smallTxt, { color: theme.text }]}>Updating…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.smallTxt, { color: theme.text }]}>+ Reviewer</Text>
+                )}
               </Pressable>
             </View>
 
             <View style={styles.btnWrap}>
               <Pressable
-                style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                disabled={busy}
+                style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: isBusy && busyAction !== "checkout" ? 0.55 : 1 }]}
+                disabled={isBusy}
                 onPress={() => void handleCheckoutWorktree()}
               >
-                <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Checkout Worktree</Text>
+                {busyAction === "checkout" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                    <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Checking out…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Checkout Worktree</Text>
+                )}
               </Pressable>
               {state === "OPEN" && (
                 <>
                   <Pressable
-                    style={[styles.smallBtn, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg }]}
-                    disabled={busy}
+                    style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg, opacity: isBusy && busyAction !== "auto_merge" && busyAction !== "disable_auto_merge" ? 0.55 : 1 }]}
+                    disabled={isBusy}
                     onPress={() => void handleMutate(pr?.autoMergeRequest ? "disable_auto_merge" : "auto_merge", "", mergeMethod)}
                   >
-                    <Text style={[styles.smallTxt, { color: theme.accent }]}>
-                      {pr?.autoMergeRequest ? "Disable Auto-Merge" : "Auto-Merge"}
-                    </Text>
+                    {busyAction === "auto_merge" || busyAction === "disable_auto_merge" ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.accent} style={styles.miniSpinner} />
+                        <Text style={[styles.smallTxt, { color: theme.accent }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.smallTxt, { color: theme.accent }]}>
+                        {pr?.autoMergeRequest ? "Disable Auto-Merge" : "Auto-Merge"}
+                      </Text>
+                    )}
                   </Pressable>
                   <Pressable
-                    style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                    disabled={busy}
+                    style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: isBusy && busyAction !== "ready" && busyAction !== "draft" ? 0.55 : 1 }]}
+                    disabled={isBusy}
                     onPress={() => void handleMutate(isDraft ? "ready" : "draft")}
                   >
-                    <Text style={[styles.smallTxt, { color: theme.textSoft }]}>
-                      {isDraft ? "Mark Ready" : "Convert to Draft"}
-                    </Text>
+                    {busyAction === "ready" || busyAction === "draft" ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                        <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.smallTxt, { color: theme.textSoft }]}>
+                        {isDraft ? "Mark Ready" : "Convert to Draft"}
+                      </Text>
+                    )}
                   </Pressable>
                   <Pressable
-                    style={[styles.smallBtn, { borderColor: theme.err, backgroundColor: theme.errBg }]}
-                    disabled={busy}
+                    style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.err, backgroundColor: theme.errBg, opacity: isBusy && busyAction !== "close" ? 0.55 : 1 }]}
+                    disabled={isBusy}
                     onPress={() => void handleMutate("close")}
                   >
-                    <Text style={[styles.smallTxt, { color: theme.err }]}>Close PR</Text>
+                    {busyAction === "close" ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.err} style={styles.miniSpinner} />
+                        <Text style={[styles.smallTxt, { color: theme.err }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.smallTxt, { color: theme.err }]}>Close PR</Text>
+                    )}
                   </Pressable>
                 </>
               )}
@@ -804,17 +1112,27 @@ export function PrReviewView({
                 <Pressable
                   style={[
                     styles.actBtn,
-                    { backgroundColor: confirmMerge ? theme.warn : theme.ok, marginLeft: "auto" },
+                    styles.btnInlineRow,
+                    { backgroundColor: confirmMerge ? theme.warn : theme.ok, marginLeft: "auto", opacity: isBusy && busyAction !== "merge_clean" ? 0.55 : 1 },
                   ]}
-                  disabled={busy}
+                  disabled={isBusy}
                   onPress={() => {
                     if (!confirmMerge) setConfirmMerge(true);
                     else void handleMutate("merge_clean", "", mergeMethod);
                   }}
                 >
-                  <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
-                    {confirmMerge ? `Confirm ${mergeMethod}` : "Merge PR"}
-                  </Text>
+                  {busyAction === "merge_clean" ? (
+                    <>
+                      <ActivityIndicator size="small" color={contrastOnFill(confirmMerge ? theme.warn : theme.ok)} style={styles.miniSpinner} />
+                      <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
+                        Merging…
+                      </Text>
+                    </>
+                  ) : (
+                    <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
+                      {confirmMerge ? `Confirm ${mergeMethod}` : "Merge PR"}
+                    </Text>
+                  )}
                 </Pressable>
               </View>
             )}
@@ -859,4 +1177,6 @@ const styles = StyleSheet.create({
   labelChip: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999, borderWidth: 1 },
   okTxt: { fontSize: 12, fontWeight: "600" },
   errTxt: { fontSize: 12 },
+  btnInlineRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
+  miniSpinner: { width: 13, height: 13, transform: [{ scale: 0.7 }] },
 });
