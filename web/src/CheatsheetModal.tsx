@@ -65,20 +65,32 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
           <div class="shortcuts-col-title">Spatial HUDs, Mouse &amp; Desktop</div>
           <div class="shortcuts-gestures-grid">
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Switch vertical workspace rows</span>
+              <span class="shortcuts-label">Switch workspace rows</span>
               <kbd class="kbd">Alt+0–9</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Switch horizontal columns in row</span>
+              <span class="shortcuts-label">Jump to thread/pane 1–9 (instant)</span>
               <kbd class="kbd">Ctrl+1–9</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Peek topbar &amp; workspace keycaps</span>
+              <span class="shortcuts-label">Peek Navigator &amp; workspace keycaps</span>
               <kbd class="kbd">Hold Alt</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Peek horizontal row column HUD</span>
+              <span class="shortcuts-label">Peek Navigator &amp; 1–9 thread badges</span>
               <kbd class="kbd">Hold Ctrl</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Filter active threads only</span>
+              <kbd class="kbd">Alt+Shift+A</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Overview: row → tile quick-jump</span>
+              <kbd class="kbd">0–9 → 1–9 / a–z</kbd>
+            </div>
+            <div class="shortcuts-row">
+              <span class="shortcuts-label">Overview: toggle compact ↔ cards</span>
+              <kbd class="kbd">Alt+M</kbd>
             </div>
             <div class="shortcuts-row">
               <span class="shortcuts-label">Horizontal pan on workspace strip</span>
@@ -93,7 +105,7 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
               <kbd class="kbd">Header Dbl-click</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Park column / tab to Mission Rail</span>
+              <span class="shortcuts-label">Park column / tab to Parked bucket</span>
               <kbd class="kbd">Middle-click</kbd>
             </div>
             <div class="shortcuts-row">
