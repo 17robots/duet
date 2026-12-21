@@ -289,9 +289,7 @@ fn gpi_derive_repo_slug(url: str) str in region {
   if strings.ends_with(slug, ".git") && slug.len > 4 {
     slug = slug[..slug.len - 4]
   }
-  if slug.len == 0 || slug == "." || slug == ".." {
-    return "repo"
-  }
+  if slug.len == 0 || slug == "." || slug == ".." { return "repo" }
   return slug
 }
 
@@ -1632,12 +1630,12 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
         a: [5]str = ["pr", "close", num, "--comment", req.comment]
         c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
         rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
+        out = gpi_combine_out_err(c.output, c.errors)
       } else {
         a: [3]str = ["pr", "close", num]
         c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
         rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
+        out = gpi_combine_out_err(c.output, c.errors)
       }
     } else if req.action == "reopen" {
       a: [3]str = ["pr", "reopen", num]
@@ -2245,12 +2243,12 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
         a: [5]str = ["issue", "close", clean_num, "--comment", req.body]
         c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
         rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
+        out = gpi_combine_out_err(c.output, c.errors)
       } else {
         a: [3]str = ["issue", "close", clean_num]
         c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
         rc = c.exit.code
-      out = gpi_combine_out_err(c.output, c.errors)
+        out = gpi_combine_out_err(c.output, c.errors)
       }
     } else if req.action == "reopen" {
       a: [3]str = ["issue", "reopen", clean_num]
@@ -2570,7 +2568,9 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
     err_msg := ""
     if req.action == "create_file" {
       parent := diag_path_dirname(full1)
-      if parent.len > 0 { _ = fs.make_directory_all(parent) catch {} }
+      if parent.len > 0 {
+        _ = fs.make_directory_all(parent) catch {}
+      }
       if !fs.exists(full1) {
         fs.write_text(full1, "") catch {
           ok = false
@@ -2589,7 +2589,9 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
         return
       }
       parent2 := diag_path_dirname(full2)
-      if parent2.len > 0 { _ = fs.make_directory_all(parent2) catch {} }
+      if parent2.len > 0 {
+        _ = fs.make_directory_all(parent2) catch {}
+      }
       fs.rename(full1, full2) catch {
         ok = false
         err_msg = "failed to rename path"
@@ -3011,10 +3013,7 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       json.field(&w, "ok", c.exit.code == 0)
     } else if req.action == "key" {
       kc := req.value
-      if kc == "home" || kc.len == 0 { kc = "3" }
-      else if kc == "back" { kc = "4" }
-      else if kc == "recents" { kc = "187" }
-      else if kc == "power" || kc == "rotate" { kc = "26" }
+      if kc == "home" || kc.len == 0 { kc = "3" } else if kc == "back" { kc = "4" } else if kc == "recents" { kc = "187" } else if kc == "power" || kc == "rotate" { kc = "26" }
       if !gpi_is_safe_keycode(kc) {
         try http.json(response, 200, `{"ok":false,"error":"invalid keycode"}`)
         return

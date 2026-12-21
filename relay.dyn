@@ -32,7 +32,6 @@ g_tmp_seq: UniqueTmpSeq
 fn init_relay_globals() {
   g_tmp_seq.lock = sync.mutex()
   g_relay_rt.lock = sync.mutex()
-  g_relay_exec_pool.lock = sync.mutex()
 }
 
 fn has_crlf_or_nul(s: str) bool {
@@ -99,7 +98,7 @@ fn curl_config_escape(s: str) str in region {
 }
 
 fn write_curl_headers_config(path: str, headers: []const str) bool {
-  region {
+  region sec(label: "relay.curl_headers", limit: 64 * KiB, zero_on_exit: true) {
     b := strings.make_builder(256)
     for h in headers {
       if h.len == 0 { continue }
@@ -392,31 +391,20 @@ fn relay_exec_local_request(
 
 const MaxRelayExecWorkers: usize = 8
 
-nocopy struct RelayExecWorkerSlot {
-  active: bool,
-  starting: bool,
-  needs_join: bool,
+struct RelayExecJob {
   local_port: u16,
   relay_url: str,
   machine_id: str,
   secret: str,
   mtok: str,
   poll: RelayPollResponse,
-  job_mem: region,
-  tmem: ThreadMem,
-  // Per-slot persistent HTTP client pools owned exclusively by this slot's worker thread
-  // while active=true (zero lock contention across concurrent workers).
-  local_pool: http.ClientPool,
-  resp_pool: http.ClientPool,
-  resp_pool_warm: bool,
+  mem: region = region(label: "relay.exec_job", limit: 8 * MiB),
 }
 
-nocopy struct RelayExecPool {
-  lock: sync.Mutex,
-  slots: [MaxRelayExecWorkers]RelayExecWorkerSlot,
+struct RelayExecWorkerArgs {
+  jobs: *sync.Channel<RelayExecJob>,
+  anchors_src: *const http.ClientPool,
 }
-
-g_relay_exec_pool: RelayExecPool
 
 fn relay_post_idempotent_pooled(
   pool: *http.ClientPool,
@@ -454,7 +442,7 @@ fn relay_execute_and_respond(
   cur_mtok: str,
   parsed: *const RelayPollResponse,
 ) {
-  region {
+  region exec_req(label: "relay.exec", limit: 8 * MiB) {
     resp := relay_exec_local_request(local_pool, local_port, parsed)
     resp.machine_id = machine_id
     resp.secret = ""
@@ -476,117 +464,38 @@ fn relay_execute_and_respond(
   }
 }
 
-fn relay_exec_worker_entry(slot: *RelayExecWorkerSlot) {
-  defer {
-    slot.relay_url = ""
-    slot.machine_id = ""
-    slot.secret = ""
-    slot.mtok = ""
-    slot.poll = RelayPollResponse{}
-    #clear(&slot.job_mem)
-    sync.lock(&g_relay_exec_pool.lock)
-    slot.active = false
-    sync.unlock(&g_relay_exec_pool.lock)
-  }
+fn relay_execute_job(
+  local_pool: *http.ClientPool,
+  resp_pool: *http.ClientPool,
+  resp_pool_warm: *bool,
+  job: *RelayExecJob,
+) {
   relay_execute_and_respond(
-    &slot.local_pool,
-    &slot.resp_pool,
-    &slot.resp_pool_warm,
-    slot.local_port,
-    slot.relay_url,
-    slot.machine_id,
-    slot.secret,
-    slot.mtok,
-    &slot.poll,
+    local_pool,
+    resp_pool,
+    resp_pool_warm,
+    job.local_port,
+    job.relay_url,
+    job.machine_id,
+    job.secret,
+    job.mtok,
+    &job.poll,
   )
 }
 
-fn dispatch_relay_exec_job(
-  inline_local_pool: *http.ClientPool,
-  inline_resp_pool: *http.ClientPool,
-  inline_resp_warm: *bool,
-  local_port: u16,
-  relay_url: str,
-  machine_id: str,
-  secret: str,
-  cur_mtok: str,
-  parsed: *const RelayPollResponse,
-) {
-  sync.lock(&g_relay_exec_pool.lock)
-  slot_idx: isize = -1
-  for *slot, i in g_relay_exec_pool.slots[..] {
-    if !slot.active && !slot.starting {
-      if slot.needs_join && slot.tmem.thread != nil {
-        slot.starting = true
-        slot.needs_join = false
-        sync.unlock(&g_relay_exec_pool.lock)
-        posix.join(slot.tmem.thread) catch {}
-        sync.lock(&g_relay_exec_pool.lock)
-        slot.tmem.thread = nil
-        slot_idx = #cast(isize, i)
-        break
-      }
-      slot_idx = #cast(isize, i)
-      break
-    }
+fn relay_exec_worker_entry(args: *RelayExecWorkerArgs) {
+  // Per-worker persistent HTTP client pools owned exclusively by this worker thread (zero lock contention).
+  local_pool := http.ClientPool{ timeout_ns: 20 * time.Second, max_response_bytes: MaxRelayLocalRespBytes }
+  defer http.pool_close(&local_pool)
+  resp_pool := http.ClientPool{ timeout_ns: 15 * time.Second, max_response_bytes: 64 * KiB }
+  defer http.pool_close(&resp_pool)
+  resp_pool.tls_anchors = args.anchors_src.tls_anchors
+  resp_pool_warm := false
+  for {
+    job := sync.receive(args.jobs) catch { break }
+    relay_execute_job(&local_pool, &resp_pool, &resp_pool_warm, &job)
+    // job.mem auto-releases at iteration end.
   }
-  if slot_idx < 0 {
-    sync.unlock(&g_relay_exec_pool.lock)
-    // All worker slots busy: run inline rather than dropping the request
-    relay_execute_and_respond(inline_local_pool, inline_resp_pool, inline_resp_warm, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
-    return
-  }
-  slot := &g_relay_exec_pool.slots[#cast(usize, slot_idx)]
-  slot.active = true
-  slot.starting = true
-  slot.local_port = local_port
-  slot.tmem.thread = nil
-  sync.unlock(&g_relay_exec_pool.lock)
-
-  #clear(&slot.job_mem)
-  in slot.job_mem {
-    slot.relay_url = #clone(relay_url)
-    slot.machine_id = #clone(machine_id)
-    slot.secret = #clone(secret)
-    slot.mtok = #clone(cur_mtok)
-    slot.poll = RelayPollResponse{
-      has_request: parsed.has_request,
-      req_id: #clone(parsed.req_id),
-      method: #clone(parsed.method),
-      path: #clone(parsed.path),
-      content_type: #clone(parsed.content_type),
-      auth_header: #clone(parsed.auth_header),
-      guest_token: #clone(parsed.guest_token),
-      body_b64: #clone(parsed.body_b64),
-    }
-  }
-  #clear(&slot.tmem.mem)
-  spawn_ok := true
-  in slot.tmem.mem {
-    slot.tmem.thread = posix.spawn<RelayExecWorkerSlot>(relay_exec_worker_entry, slot, thread.SpawnOptions{}) catch {
-      spawn_ok = false
-      break nil
-    }
-  }
-  if !spawn_ok {
-    slot.relay_url = ""
-    slot.machine_id = ""
-    slot.secret = ""
-    slot.mtok = ""
-    slot.poll = RelayPollResponse{}
-    #clear(&slot.job_mem)
-    sync.lock(&g_relay_exec_pool.lock)
-    slot.active = false
-    slot.starting = false
-    slot.needs_join = false
-    sync.unlock(&g_relay_exec_pool.lock)
-    relay_execute_and_respond(inline_local_pool, inline_resp_pool, inline_resp_warm, local_port, relay_url, machine_id, secret, cur_mtok, parsed)
-    return
-  }
-  sync.lock(&g_relay_exec_pool.lock)
-  slot.needs_join = true
-  slot.starting = false
-  sync.unlock(&g_relay_exec_pool.lock)
 }
 
 fn relay_tunnel_entry(args: *RelayTunnelArgs) {
@@ -602,7 +511,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
   last_mid_len: usize = 0
   last_sec_buf: [256]u8
   last_sec_len: usize = 0
-  region tunnel_roots {
+  region tunnel_roots(label: "relay.tunnel") {
     poll_pool := http.ClientPool{ timeout_ns: 25 * time.Second, max_response_bytes: 4 * MiB }
     defer http.pool_close(&poll_pool)
     reg_pool := http.ClientPool{ timeout_ns: 10 * time.Second, max_response_bytes: 64 * KiB }
@@ -617,9 +526,18 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
     reg_pool_warm := false
     inline_resp_warm := false
 
+    jobs := sync.channel<RelayExecJob>(MaxRelayExecWorkers)
+    worker_args := RelayExecWorkerArgs{ jobs: jobs, anchors_src: &poll_pool }
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    defer sync.close(jobs)
+    for _ in 0..MaxRelayExecWorkers {
+      thread.scope_spawn(&scope, relay_exec_worker_entry, &worker_args, thread.SpawnOptions{}) catch {}
+    }
+
     for {
       sleep_secs: i64 = 0
-      region {
+      region tick(label: "relay.tunnel_tick", limit: 8 * MiB) {
         st := load_relay_status(eng)
         if !st.enabled || st.url.len == 0 {
           if mtok_len > 0 || reg_pool_warm {
@@ -762,21 +680,43 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                   relay_rt_set_state(true, "")
                   poll_body := strings.trim(http.response_body_str(&poll_http))
                   if poll_body.len > 0 {
-                    parsed := json.unmarshal<RelayPollResponse>(poll_body) catch {
-                      break RelayPollResponse{}
+                    // Parse directly into job.mem so transferring to a worker via sync.Channel + #take requires zero payload field clones.
+                    job := RelayExecJob{
+                      local_port: local_port,
+                      mem: region(label: "relay.exec_job", limit: 8 * MiB),
                     }
-                    if parsed.has_request && is_safe_relay_id(parsed.req_id, 64) {
-                      dispatch_relay_exec_job(
-                        &inline_local_pool,
-                        &inline_resp_pool,
-                        &inline_resp_warm,
-                        local_port,
-                        st.url,
-                        st.machine_id,
-                        secret,
-                        cur_mtok,
-                        &parsed,
-                      )
+                    in job.mem {
+                      job.poll = json.unmarshal<RelayPollResponse>(poll_body) catch {
+                        break RelayPollResponse{}
+                      }
+                    }
+                    if job.poll.has_request && is_safe_relay_id(job.poll.req_id, 64) {
+                      in job.mem {
+                        job.relay_url = #clone(st.url)
+                        job.machine_id = #clone(st.machine_id)
+                        job.secret = #clone(secret)
+                        job.mtok = #clone(cur_mtok)
+                      }
+                      queued := sync.try_send(jobs, #take(&job)) catch false
+                      if !queued {
+                        // All worker slots + queue full: run inline rather than dropping the request.
+                        parsed := json.unmarshal<RelayPollResponse>(poll_body) catch {
+                          break RelayPollResponse{}
+                        }
+                        if parsed.has_request {
+                          relay_execute_and_respond(
+                            &inline_local_pool,
+                            &inline_resp_pool,
+                            &inline_resp_warm,
+                            local_port,
+                            st.url,
+                            st.machine_id,
+                            secret,
+                            cur_mtok,
+                            &parsed,
+                          )
+                        }
+                      }
                     }
                   }
                 }
@@ -837,8 +777,8 @@ struct RelayPendingReq {
   resp_status: u16,
   resp_ct: str,
   resp_body_b64: str,
-  req_mem: region,
-  resp_mem: region,
+  req_mem: region = region(label: "relay.pending_req", limit: 6 * MiB),
+  resp_mem: region = region(label: "relay.pending_resp", limit: 6 * MiB),
 }
 
 struct RelayConnSlot {
@@ -958,9 +898,7 @@ fn relay_register_authorize(
   now: i64,
   presented_mtok: str,
 ) bool {
-  if !existing_match || existing_tok.len == 0 {
-    return true
-  }
+  if !existing_match || existing_tok.len == 0 { return true }
   is_fresh := (now - last_seen) < RelayMachineLeaseMs
   if is_fresh {
     // Active machine slot: caller MUST prove ownership with matching X-Machine-Token
@@ -969,14 +907,12 @@ fn relay_register_authorize(
   }
   // Stale slot (>= 60s inactive): allow fresh re-registration without X-Machine-Token,
   // but still reject a mismatched non-empty token.
-  if presented_mtok.len > 0 && !constant_time_eq(presented_mtok, existing_tok) {
-    return false
-  }
+  if presented_mtok.len > 0 && !constant_time_eq(presented_mtok, existing_tok) { return false }
   return true
 }
 
 fn relay_api_register(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
-  region {
+  region sec(label: "relay.register", limit: 64 * KiB, zero_on_exit: true) {
     if relay_has_query_secret(request) {
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
@@ -1067,7 +1003,7 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
 }
 
 fn relay_api_machines(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
-  region {
+  region req(label: "relay.machines", limit: 256 * KiB) {
     if relay_has_query_secret(request) {
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
@@ -1115,7 +1051,7 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
 }
 
 fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
-  region {
+  region req(label: "relay.poll", limit: 8 * MiB) {
     if relay_has_query_secret(request) {
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
@@ -1172,9 +1108,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
           break
         }
       }
-      if found_idx >= 0 || unix_ms() >= deadline {
-        break
-      }
+      if found_idx >= 0 || unix_ms() >= deadline { break }
       _ = sync.condition_wait_timeout(&app.cond, &app.lock, 2 * time.Second) catch .TimedOut
     }
     sync.unlock(&app.lock)
@@ -1205,7 +1139,7 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
 }
 
 fn relay_api_respond(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
-  region {
+  region handler(label: "relay.respond", limit: 8 * MiB) {
     if relay_has_query_secret(request) {
       try send_api_error(response, 400, "relay secret must be passed in X-Relay-Secret or Authorization header, not query string")
       return
@@ -1297,7 +1231,7 @@ fn relay_proxy_machine_request(
   mid: str,
   sub_path: str,
 ) !io.IoErr {
-  region {
+  region req(label: "relay.proxy", limit: 8 * MiB) {
 
     if !is_safe_relay_id(mid, 64) {
       try send_api_error(response, 400, "invalid machine id")
@@ -1644,25 +1578,27 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
-    region {
-      buf_mem: region
+    region req_big(label: "relay.large_req", limit: 6 * MiB) {
       big_buf: []u8
-      in buf_mem {
-        big_buf = #alloc([]u8, big_cap)
-      }
+      chunk_buf: [..]u8
       big_used := used
-      if big_used > big_cap {
+      if big_used > max_req_bytes {
         err_resp := http.Response{ output: output, closing: true }
         send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
         return
       }
-      if big_used > 0 {
-        _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
-      }
-      used = 0
 
       if !head_res.chunked {
-        // Content-Length is known: read exact remaining bytes in O(N) and frame ONCE.
+        // Content-Length is known: fallibly allocate exact buffer and read remaining bytes in O(N).
+        big_buf = #try_alloc([]u8, needed) catch {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
+          return
+        }
+        if big_used > 0 {
+          _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
+        }
+        used = 0
         for big_used < needed {
           if ended {
             err_resp := http.Response{ output: output, closing: true }
@@ -1679,46 +1615,44 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
           }
         }
       } else {
-        // Chunked body: advance incremental chunk boundary cursor in O(N) total before framing ONCE.
+        // Chunked body: grow dynamically via built-in [..]u8 (zero-copy 64 MiB virtual lane above 16 KiB).
+        #reserve(&chunk_buf, big_cap)
+        for i in 0..big_used {
+          #push(&chunk_buf, base_storage[i])
+        }
+        used = 0
         chunk_pos := head_res.consumed
         in_trailers := false
+        rd_tmp: [8192]u8
         for {
-          scan_rc := advance_chunked_scan(big_buf, big_used, &chunk_pos, &in_trailers)
+          scan_rc := advance_chunked_scan(chunk_buf[..], chunk_buf.len, &chunk_pos, &in_trailers)
           if scan_rc != 0 { break }
           if ended {
             err_resp := http.Response{ output: output, closing: true }
             send_api_error(&err_resp, 413, "incomplete request body") catch {}
             return
           }
-          if big_used >= big_cap {
-            if big_cap >= max_req_bytes {
-              err_resp := http.Response{ output: output, closing: true }
-              send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
-              return
-            }
-            next_cap := big_cap * 2
-            if next_cap > max_req_bytes { next_cap = max_req_bytes }
-            next_mem: region
-            next_buf: []u8
-            in next_mem {
-              next_buf = #alloc([]u8, next_cap)
-            }
-            _ = slice.copy<u8>(next_buf[..big_used], big_buf[..big_used])
-            old_mem := #take(&buf_mem)
-            buf_mem = #take(&next_mem)
-            big_buf = next_buf
-            big_cap = next_cap
-            #clear(&old_mem)
+          if chunk_buf.len >= max_req_bytes {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "request body exceeds 4 MiB limit") catch {}
+            return
           }
-          n := io.read(input, big_buf[big_used..]) catch {
+          avail := max_req_bytes - chunk_buf.len
+          want := if avail < rd_tmp.len { avail } else { rd_tmp.len }
+          n := io.read(input, rd_tmp[..want]) catch {
             return
           }
           if n == 0 {
             ended = true
           } else {
-            big_used += n
+            #reserve(&chunk_buf, chunk_buf.len + n)
+            for i in 0..n {
+              #push(&chunk_buf, rd_tmp[i])
+            }
           }
         }
+        big_buf = chunk_buf[..]
+        big_used = chunk_buf.len
       }
 
       framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
@@ -1771,7 +1705,7 @@ fn relay_conn_worker(slot: *RelayConnSlot) {
   // Enforce per-socket read/write timeouts (35s > 24s max proxy wait & 18s long-poll)
   socket.receive_timeout(conn.descriptor, 35 * time.Second) catch {}
   socket.send_timeout(conn.descriptor, 35 * time.Second) catch {}
-  region {
+  region conn_mem(label: "relay.conn", limit: 256 * KiB) {
     // Start with 64 KiB per connection and grow on-demand up to 4 MiB only for large requests
     storage := #alloc([]u8, 64 * KiB)
     relay_serve_dynamic_http(

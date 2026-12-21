@@ -65,13 +65,9 @@ fn cli_self_exe(argv0: str) str in region {
   if cand.len > 0 {
     linked := fs.read_link(cand) catch ""
     if linked.len > 0 {
-      if strings.starts_with(linked, "/") {
-        return linked
-      }
+      if strings.starts_with(linked, "/") { return linked }
       parent := cli_directory_of(cand)
-      if parent.len > 0 {
-        return strings.format("{}/{}", cli_trimmed_slashes(parent), linked)
-      }
+      if parent.len > 0 { return strings.format("{}/{}", cli_trimmed_slashes(parent), linked) }
     }
     return cand
   }
@@ -79,13 +75,9 @@ fn cli_self_exe(argv0: str) str in region {
 }
 
 fn cli_resolve_runtime_home(argv0: str) str in region {
-  if fs.exists("duet.dcf") && fs.exists("schemas/providers.schema.dcf") {
-    return ""
-  }
+  if fs.exists("duet.dcf") && fs.exists("schemas/providers.schema.dcf") { return "" }
   env_home := process.environment_or("DUET_HOME", "")
-  if env_home.len > 0 && cli_is_duet_home(env_home) {
-    return cli_trimmed_slashes(env_home)
-  }
+  if env_home.len > 0 && cli_is_duet_home(env_home) { return cli_trimmed_slashes(env_home) }
   self_exe := cli_self_exe(argv0)
   if self_exe.len > 0 {
     exe_dir := cli_directory_of(self_exe)
@@ -116,7 +108,7 @@ struct LaunchAppArgs {
 
 fn launch_desktop_app_entry(args: *LaunchAppArgs) {
   time.sleep(450 * time.Millisecond)
-  region {
+  region launch(label: "cli.launch_app", limit: 64 * KiB) {
     url := strings.format("http://127.0.0.1:{}", args.port)
 
     if args.frameless {
@@ -285,7 +277,7 @@ fn cmd_run(eng: *Engine, args: []str) i32 in region {
 
   for {
     drained := false
-    region {
+    region tick(label: "cli.run_tick", limit: 2 * MiB) {
       // Read from the live RAM event ring (falling back to SQLite on wrap) so streaming
       // `chunk` events — which never write to SQLite — print in real time for `duet run`.
       evs := get_events_after(eng, cursor, 100)
@@ -632,7 +624,7 @@ fn cmd_ask(args: []str) i32 in region out {
   deadline := unix_ms() + timeout_sec * 1000
   no_hdrs: []http.Header
   for unix_ms() < deadline {
-    region {
+    region tick(label: "cli.ask_poll", limit: 512 * KiB) {
       p_resp := http.client_fetch(&pool, poll_url, "GET", no_hdrs, "", 0) catch {
         time.sleep(300 * time.Millisecond)
         continue
@@ -695,9 +687,7 @@ fn normalize_shell_for_guard(raw_cmd: str) str in region {
       prev_space = false
       continue
     }
-    if ch == '$' && i + 1 < raw_cmd.len && raw_cmd[i + 1] == '(' {
-      continue
-    }
+    if ch == '$' && i + 1 < raw_cmd.len && raw_cmd[i + 1] == '(' { continue }
     if ch == ' ' || ch == '\t' {
       if !prev_space {
         strings.push_byte(&b, ' ')
@@ -888,7 +878,7 @@ fn shell_has_dangerous_segment_op(norm: str) bool {
       ((strings.starts_with(seg, "sh -c ") || strings.starts_with(seg, "bash -c ") || strings.starts_with(seg, "zsh -c ") ||
         strings.starts_with(seg, "/bin/sh -c ") || strings.starts_with(seg, "/bin/bash -c ")) &&
         (strings.contains(seg, "rm ") || strings.contains(seg, "git push") || strings.contains(seg, "sudo") ||
-          strings.contains(seg, "curl ") || strings.contains(seg, "wget ") || strings.contains(seg, "base64")))
+        strings.contains(seg, "curl ") || strings.contains(seg, "wget ") || strings.contains(seg, "base64")))
     {
       return true
     }
@@ -949,12 +939,8 @@ fn is_readonly_tool_name(name: str) bool {
     is_readonly_duet_mcp_tool(name) {
     return true
   }
-  if strings.starts_with(name, "mcp__duet__") {
-    return is_readonly_duet_mcp_tool(name[11..])
-  }
-  if strings.starts_with(name, "mcp_duet_") {
-    return is_readonly_duet_mcp_tool(name[9..])
-  }
+  if strings.starts_with(name, "mcp__duet__") { return is_readonly_duet_mcp_tool(name[11..]) }
+  if strings.starts_with(name, "mcp_duet_") { return is_readonly_duet_mcp_tool(name[9..]) }
   return false
 }
 
@@ -997,9 +983,7 @@ fn shell_has_control_operators(cmd: str) bool {
     if ch == ';' || ch == '|' || ch == '&' || ch == '`' || ch == '\n' || ch == '\r' || ch == '>' || ch == '<' {
       return true
     }
-    if ch == '$' && i + 1 < cmd.len && cmd[i + 1] == '(' {
-      return true
-    }
+    if ch == '$' && i + 1 < cmd.len && cmd[i + 1] == '(' { return true }
   }
   return false
 }
@@ -1361,7 +1345,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   deadline := unix_ms() + 600 * 1000
   no_hdrs: []http.Header
   for unix_ms() < deadline {
-    region {
+    region tick(label: "cli.hook_poll", limit: 512 * KiB) {
       p_resp := http.client_fetch(&pool, poll_url, "GET", no_hdrs, "", 0) catch {
         time.sleep(220 * time.Millisecond)
         continue
@@ -1478,7 +1462,7 @@ fn cmd_open(args: []str, port_override: u16) i32 in region {
 }
 
 fn main() i32 {
-  region {
+  region app(label: "duet.app") {
     empty_args: []str
     args := process.arguments() catch empty_args
 
@@ -1549,22 +1533,26 @@ fn main() i32 {
 
     argv0: str = ""
     if args.len > 0 { argv0 = args[0] }
-    runtime_home := cli_resolve_runtime_home(argv0)
-    if runtime_home.len > 0 {
-      if !config_explicit {
-        config_path = strings.format("{}/duet.dcf", runtime_home)
-      }
-      providers_schema = strings.format("{}/schemas/providers.schema.dcf", runtime_home)
-      workflow_schema = strings.format("{}/schemas/workflow.schema.dcf", runtime_home)
-      if !web_explicit {
-        cand_web := strings.format("{}/web/dist", runtime_home)
-        cand_web_alt := strings.format("{}/web-dist", runtime_home)
-        if fs.exists(cand_web) {
-          web_dir = cand_web
-        } else if fs.exists(cand_web_alt) {
-          web_dir = cand_web_alt
-        } else {
-          web_dir = cand_web
+    region boot(label: "duet.boot", limit: 256 * KiB) {
+      runtime_home := cli_resolve_runtime_home(argv0)
+      if runtime_home.len > 0 {
+        if !config_explicit {
+          in app { config_path = strings.format("{}/duet.dcf", runtime_home) }
+        }
+        in app {
+          providers_schema = strings.format("{}/schemas/providers.schema.dcf", runtime_home)
+          workflow_schema = strings.format("{}/schemas/workflow.schema.dcf", runtime_home)
+        }
+        if !web_explicit {
+          cand_web := strings.format("{}/web/dist", runtime_home)
+          cand_web_alt := strings.format("{}/web-dist", runtime_home)
+          if fs.exists(cand_web) {
+            in app { web_dir = #clone(cand_web) }
+          } else if fs.exists(cand_web_alt) {
+            in app { web_dir = #clone(cand_web_alt) }
+          } else {
+            in app { web_dir = #clone(cand_web) }
+          }
         }
       }
     }

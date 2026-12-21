@@ -504,15 +504,9 @@ fn parse_xdg_user_dirs_download(home: str) str in region {
         if val.len >= 2 && ((val[0] == '"' && val[val.len - 1] == '"') || (val[0] == '\'' && val[val.len - 1] == '\'')) {
           val = val[1..val.len - 1]
         }
-        if val == "$HOME" {
-          return home
-        }
-        if strings.starts_with(val, "$HOME/") {
-          return strings.format("{}{}", home, val[5..])
-        }
-        if val.len > 0 && val[0] == '/' {
-          return trimmed_slashes(val)
-        }
+        if val == "$HOME" { return home }
+        if strings.starts_with(val, "$HOME/") { return strings.format("{}{}", home, val[5..]) }
+        if val.len > 0 && val[0] == '/' { return trimmed_slashes(val) }
       }
       start = i + 1
     }
@@ -522,9 +516,7 @@ fn parse_xdg_user_dirs_download(home: str) str in region {
 
 fn resolve_downloads_dir() str in region {
   env_dl := strings.trim(process.environment_or("XDG_DOWNLOAD_DIR", ""))
-  if env_dl.len > 0 && env_dl[0] == '/' {
-    return trimmed_slashes(env_dl)
-  }
+  if env_dl.len > 0 && env_dl[0] == '/' { return trimmed_slashes(env_dl) }
   home := trimmed_slashes(process.environment_or("HOME", ""))
   if home.len == 0 { return "" }
   from_xdg := parse_xdg_user_dirs_download(home)
@@ -538,9 +530,7 @@ fn download_parent_window(download: rawptr, st: *DesktopWindowState) rawptr {
   if dl_view != nil {
     if dl_view == st.view { return st.window }
     for i in 0..st.children.len {
-      if st.children[i].active && st.children[i].view == dl_view {
-        return st.children[i].window
-      }
+      if st.children[i].active && st.children[i].view == dl_view { return st.children[i].window }
     }
   }
   return st.window
@@ -691,9 +681,7 @@ fn load_zoom_pct() i32 {
     if path.len == 0 { return 100 }
     raw := fs.read_text(path) catch { return 100 }
     val := parse.value<u64>(strings.trim(raw)) catch 100
-    if val >= 60 && val <= 200 {
-      return #cast(i32, val)
-    }
+    if val >= 60 && val <= 200 { return #cast(i32, val) }
   }
   return 100
 }
@@ -807,9 +795,7 @@ fn has_valid_origin_port(orig: str) bool {
 }
 
 fn is_local_duet_uri(uri: str, base_host: str) bool {
-  if starts_with_ascii_ci(uri, "about:") || starts_with_ascii_ci(uri, "blob:") {
-    return true
-  }
+  if starts_with_ascii_ci(uri, "about:") || starts_with_ascii_ci(uri, "blob:") { return true }
   buf: [512]u8
   region scratch(buf[..]) {
     orig := url_origin(uri)
@@ -820,22 +806,14 @@ fn is_local_duet_uri(uri: str, base_host: str) bool {
     // Reject userinfo '@' and backslash authority confusion
     if strings.contains(orig, "@") || strings.contains(orig, "\\") { return false }
     if !has_valid_origin_port(orig) { return false }
-    if base_host.len > 0 {
-      return orig == base_host
-    }
+    if base_host.len > 0 { return orig == base_host }
     // When base_host is empty, only allow explicit loopback origins with a valid numeric port.
     p_ipv4 := "http://127.0.0.1:"
-    if strings.starts_with(orig, p_ipv4) {
-      return is_valid_port_str(orig[p_ipv4.len..])
-    }
+    if strings.starts_with(orig, p_ipv4) { return is_valid_port_str(orig[p_ipv4.len..]) }
     p_local := "http://localhost:"
-    if strings.starts_with(orig, p_local) {
-      return is_valid_port_str(orig[p_local.len..])
-    }
+    if strings.starts_with(orig, p_local) { return is_valid_port_str(orig[p_local.len..]) }
     p_ipv6 := "http://[::1]:"
-    if strings.starts_with(orig, p_ipv6) {
-      return is_valid_port_str(orig[p_ipv6.len..])
-    }
+    if strings.starts_with(orig, p_ipv6) { return is_valid_port_str(orig[p_ipv6.len..]) }
   }
   return false
 }
@@ -858,9 +836,7 @@ fn query_has_param(query: str, name: str) bool {
   for pos < query.len {
     amp := strings.find_byte(query[pos..], '&') catch (query.len - pos)
     seg := query[pos..pos + amp]
-    if seg.len > name.len && strings.starts_with(seg, name) && seg[name.len] == '=' {
-      return true
-    }
+    if seg.len > name.len && strings.starts_with(seg, name) && seg[name.len] == '=' { return true }
     if pos + amp >= query.len { break }
     pos += amp + 1
   }
@@ -907,9 +883,7 @@ fn child_slot_url(slot: *const ChildWindowSlot) str {
 fn is_guest_view(st: *DesktopWindowState, view: rawptr) bool {
   if st == nil || view == nil || view == st.view { return false }
   for i in 0..st.children.len {
-    if st.children[i].active && st.children[i].view == view {
-      return st.children[i].is_guest
-    }
+    if st.children[i].active && st.children[i].view == view { return st.children[i].is_guest }
   }
   return false
 }
@@ -1016,9 +990,7 @@ fn on_web_decide_policy(view: rawptr, decision: rawptr, decision_type: c.int, us
   uri := c.str_from_cstr(raw_uri, 8192) catch { return 0 }
   st := #cast(*DesktopWindowState, user_data)
   if !starts_with_ascii_ci(uri, "http://") && !starts_with_ascii_ci(uri, "https://") {
-    if starts_with_ascii_ci(uri, "about:") || starts_with_ascii_ci(uri, "blob:") {
-      return 0
-    }
+    if starts_with_ascii_ci(uri, "about:") || starts_with_ascii_ci(uri, "blob:") { return 0 }
     // Block data:, file://, and unexpected schemes in top-level desktop navigation
     policy_decision_ignore(decision)
     return 1
@@ -1059,9 +1031,7 @@ fn gst_plugin_dir_has_autodetect(dir_list: str) bool {
       entry := strings.trim(dir_list[start..i])
       if entry.len > 0 {
         region scratch {
-          if strings.ends_with(entry, "libgstautodetect.so") && fs.exists(entry) {
-            return true
-          }
+          if strings.ends_with(entry, "libgstautodetect.so") && fs.exists(entry) { return true }
           cand := strings.format("{}/libgstautodetect.so", trimmed_slashes(entry))
           if fs.exists(cand) { return true }
         }
@@ -1237,18 +1207,14 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
   if raw_uri == nil { return nil }
   uri := c.str_from_cstr(raw_uri, 8192) catch { return nil }
   st := #cast(*DesktopWindowState, user_data)
-  if !starts_with_ascii_ci(uri, "http://") && !starts_with_ascii_ci(uri, "https://") {
-    return nil
-  }
+  if !starts_with_ascii_ci(uri, "http://") && !starts_with_ascii_ci(uri, "https://") { return nil }
   if !is_local_duet_popup_uri(uri, st.base_host) {
     _ = show_uri_on_window(st.window, raw_uri, get_current_event_time(), nil)
     return nil
   }
 
   guest_popup := is_guest_popup_uri(uri)
-  if is_guest_view(st, parent_view) && !guest_popup {
-    return nil
-  }
+  if is_guest_view(st, parent_view) && !guest_popup { return nil }
 
   child_win := window_new(0)
   if child_win == nil { return nil }
@@ -1333,9 +1299,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
 
 fn url_origin(url: str) str in region {
   if url.len < 8 { return "" }
-  if !starts_with_ascii_ci(url, "http://") && !starts_with_ascii_ci(url, "https://") {
-    return ""
-  }
+  if !starts_with_ascii_ci(url, "http://") && !starts_with_ascii_ci(url, "https://") { return "" }
   for i in 0..url.len {
     ch := url[i]
     if ch < 0x20 || ch == 0x7f { return "" }

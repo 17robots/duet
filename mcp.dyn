@@ -188,7 +188,7 @@ fn mcp_wait_prompt_answer(
   defer http.pool_close(&poll_pool)
   deadline := unix_ms() + 600 * 1000
   for unix_ms() < deadline {
-    region {
+    region tick(label: "mcp.prompt_poll", limit: 256 * KiB) {
       p_body := mcp_http_get_with_pool(&poll_pool, poll_url)
       cur := json.unmarshal<RunPromptRecord>(p_body) catch {
         time.sleep(250 * time.Millisecond)
@@ -209,13 +209,13 @@ fn secret_temp_dir() str {
   return ".duet/secrets"
 }
 
-fn write_secret_temp_file(secret_val: str) str in region {
-  dir := secret_temp_dir()
-  path := strings.format("{}/tmp-secret-{}-{}.txt", dir, unix_ms(), generate_random_hex(8))
-  if !write_private_text(path, strings.format("{}\n", secret_val)) {
-    return ""
+fn write_secret_temp_file(secret_val: str) str in region out {
+  region sec(label: "mcp.secret_file", limit: 64 * KiB, zero_on_exit: true) {
+    dir := secret_temp_dir()
+    path := strings.format("{}/tmp-secret-{}-{}.txt", dir, unix_ms(), generate_random_hex(8))
+    if !write_private_text(path, strings.format("{}\n", secret_val)) { return "" }
+    in out { return #clone(path) }
   }
-  return path
 }
 
 fn url_encode_query_val(raw: str) str in region {
@@ -591,7 +591,7 @@ fn cmd_mcp_server() i32 in region {
       }
     }
     if !has_line { break }
-    region {
+    region req_mem(label: "mcp.request", limit: 16 * MiB) {
       trimmed := strings.trim(line)
       if trimmed.len == 0 { continue }
 

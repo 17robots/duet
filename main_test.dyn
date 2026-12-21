@@ -1,4 +1,5 @@
 use test_bin "core/encoding/binary"
+use "core/hash"
 use "heap/strings"
 use "heap/encoding/json"
 use "std/sync"
@@ -2499,7 +2500,9 @@ fn test_pr7_audit_blocker_regressions() {
     defer close_engine(eng)
     ws_tmp := strings.format("/tmp/duet-ws-prio-{}", unix_ms())
     _ = fs.make_directory_all(ws_tmp) catch {}
-    defer { _ = fs.remove(ws_tmp) catch {} }
+    defer {
+      _ = fs.remove(ws_tmp) catch {}
+    }
     sync_p := SyncStatePayload{
       workspaces_json: "[]",
       workspace_dirs_json: strings.format(`{{"prio":{}}}`, marshal_json_str(ws_tmp, `""`)),
@@ -2829,7 +2832,9 @@ fn test_v0_1_15_audit_remediation() {
     // Unregistered runs.cwd must NOT poison is_allowed_workspace_dir
     poison_dir := strings.format("/tmp/duet-poison-{}", unix_ms())
     _ = fs.make_directory_all(poison_dir) catch {}
-    defer { _ = fs.remove(poison_dir) catch {} }
+    defer {
+      _ = fs.remove(poison_dir) catch {}
+    }
     now := unix_ms()
     seed_steps: [2]StepRecord = [
       StepRecord{
@@ -3010,7 +3015,9 @@ fn test_perf_memory_optimizations() {
     // 3. JSONL transcript stat cache skips unchanged files and detects modifications
     tmp_jsonl := strings.format("/tmp/duet-test-jsonl-{}.jsonl", time.monotonic_ns())
     _ = fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n") catch {}
-    defer { _ = fs.remove(tmp_jsonl) catch {} }
+    defer {
+      _ = fs.remove(tmp_jsonl) catch {}
+    }
     jsonl_stat_clear_all()
     m1 := fs.metadata(tmp_jsonl) catch fs.Metadata{}
     jsonl_stat_store("claude:test-sess", tmp_jsonl, m1.size, m1.modified_seconds, m1.modified_nanoseconds)
@@ -3310,7 +3317,9 @@ fn test_native_files_inspect_all_formats() {
   region {
     tmp_root := strings.format("/tmp/duet_native_inspect_{}", unix_ms())
     _ = fs.make_directory_all(tmp_root) catch {}
-    defer { _ = fs.remove_tree_in(tmp_root) catch {} }
+    defer {
+      _ = fs.remove_tree_in(tmp_root) catch {}
+    }
     canon_root := canonical_path(tmp_root)
 
     // 1. SQLite DB (strictly read-only + pagination + NULL/UTF-8/table switching)

@@ -647,9 +647,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
 }
 
 fn resolve_worktree_repo_dir(run: *const RunRecord) str {
-  if run.cwd.len > 0 && run.cwd != run.worktree_path && fs.exists(run.cwd) {
-    return run.cwd
-  }
+  if run.cwd.len > 0 && run.cwd != run.worktree_path && fs.exists(run.cwd) { return run.cwd }
   if run.worktree_path.len > 0 {
     marker := "/.duet/"
     pos := strings.find(run.worktree_path, marker) catch 0

@@ -38,7 +38,7 @@ struct TerminalSlot {
   // Monotonic byte counter + lazily allocated circular ring buffer (0 bytes when slot unused).
   ring: []u8,
   total_written: u64,
-  mem: region,
+  mem: region = region(label: "terminal.slot", limit: 128 * KiB),
 }
 
 struct TermReaderArgs {
@@ -289,9 +289,7 @@ fn is_safe_ssh_target(t: str) bool {
 fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo!io.IoErr in region out {
   req_cwd_trim := strings.trim(req.cwd)
   checked_cwd := resolve_terminal_cwd(req.cwd)
-  if req_cwd_trim.len > 0 && !is_allowed_workspace_dir(eng, checked_cwd) {
-    fail .PermissionDenied
-  }
+  if req_cwd_trim.len > 0 && !is_allowed_workspace_dir(eng, checked_cwd) { fail .PermissionDenied }
   sync.lock(&eng.term_lock)
   // Auto-reclaim exited terminal slots older than 60s (so abandoned exited shells never exhaust MaxTerminals).
   now_term := unix_ms()

@@ -26,9 +26,7 @@ fn constant_time_eq(a: str, b: str) bool {
 
 fn is_safe_http_url(url: str) bool {
   if url.len < 8 || url.len > 2048 { return false }
-  if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") {
-    return false
-  }
+  if !strings.starts_with(url, "http://") && !strings.starts_with(url, "https://") { return false }
   for i in 0..url.len {
     ch := url[i]
     if ch <= 0x20 || ch == 0x7f { return false }
@@ -77,9 +75,7 @@ fn pair_claim_rate_limited(peer_ip: str) bool {
     if now - g_pair_rl.global_window_start_ms > 60_000 {
       g_pair_rl.global_window_start_ms = 0
       g_pair_rl.global_fail_count = 0
-    } else if g_pair_rl.global_fail_count >= MaxPairRateLimitGlobalPerMin {
-      return true
-    }
+    } else if g_pair_rl.global_fail_count >= MaxPairRateLimitGlobalPerMin { return true }
   }
   for i in 0..MaxPairRateLimitBuckets {
     b := &g_pair_rl.buckets[i]
@@ -181,9 +177,7 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
     }
     txt_buf: [64]u8
     txt := socket.ip_text(txt_buf[..], ip)
-    if txt.len > 0 {
-      return PeerInfo{ is_loopback: false, ip: #clone(txt) }
-    }
+    if txt.len > 0 { return PeerInfo{ is_loopback: false, ip: #clone(txt) } }
     return PeerInfo{ is_loopback: false, ip: "ipv6" }
   }
   return PeerInfo{ is_loopback: false, ip: "unknown" }
@@ -529,12 +523,13 @@ struct ExpoPushMessage {
 fn push_worker_entry(slot: *PushWorkerSlot) {
   eng := slot.eng
   defer {
+    slot.payload = JsonCache{}
     sync.lock(&eng.worker_lock)
     slot.done = true
     slot.active = false
     sync.unlock(&eng.worker_lock)
   }
-  region {
+  region work(label: "connect.push_worker", limit: 256 * KiB) {
     curl := process.find_executable("curl") catch ""
     if curl.len == 0 { return }
     payload := #clone(slot.payload.json)
@@ -543,7 +538,9 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
     if rand_tag.len == 0 { return }
     body_tmp := strings.format(".duet/tmp/push-{}-{}.json", next_unique_seq(), rand_tag)
     if !write_private_text(body_tmp, payload) { return }
-    defer { _ = fs.remove(body_tmp) catch {} }
+    defer {
+      _ = fs.remove(body_tmp) catch {}
+    }
     argv: [15]str = [
       curl,
       "-sS",
@@ -567,7 +564,7 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
 
 fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
   if !has_active_push_tokens_db(eng) { return }
-  region {
+  region push_req(label: "connect.push_build", limit: 128 * KiB) {
     tokens := list_active_push_tokens_db(eng)
     if tokens.len == 0 { return }
 
@@ -629,10 +626,11 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     slot.tmem.thread = nil
     sync.unlock(&eng.worker_lock)
 
-    #clear(&slot.payload.mem)
-    in slot.payload.mem {
-      slot.payload.json = #clone(encoded)
+    payload := JsonCache{ mem: region(label: "connect.push_payload", limit: 64 * KiB) }
+    in payload.mem {
+      payload.json = #clone(encoded)
     }
+    slot.payload = #take(&payload)
     #clear(&slot.tmem.mem)
     spawn_ok := true
     in slot.tmem.mem {
@@ -642,11 +640,11 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
       }
     }
     if !spawn_ok {
+      slot.payload = JsonCache{}
       sync.lock(&eng.worker_lock)
       slot.active = false
       slot.starting = false
       slot.needs_join = false
-      slot.payload.json = ""
       sync.unlock(&eng.worker_lock)
       return
     }
@@ -770,7 +768,9 @@ fn pair_remote_duet_host(
   if !write_private_text(body_tmp, claim_body) {
     return PairRemoteHostResponse{ ok: false, error: "Failed writing private pairing request" }
   }
-  defer { _ = fs.remove(body_tmp) catch {} }
+  defer {
+    _ = fs.remove(body_tmp) catch {}
+  }
 
   endpoint := strings.format("{}/api/connect/claim", url)
   argv: [15]str = [

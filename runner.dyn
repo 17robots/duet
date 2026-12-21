@@ -252,7 +252,7 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
     sync.unlock(&eng.worker_lock)
   }
 
-  region {
+  region step_work(label: "runner.step_worker", limit: 64 * MiB) {
     run_id := #clone(strings.from_bytes(slot.run_id[..slot.run_id_len]))
     step_id := #clone(strings.from_bytes(slot.step_id[..slot.step_id_len]))
     cwd := #clone(strings.from_bytes(slot.cwd[..slot.cwd_len]))
@@ -460,7 +460,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
 
     launched_any := false
     should_wait := false
-    region {
+    region coord_tick(label: "runner.coord_tick", limit: 16 * MiB) {
       run := get_run(eng, run_id) catch { return }
       if run.status == "cancelled" {
         steps_cancel := get_run_steps(eng, run_id)
@@ -583,9 +583,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               }
             }
           } else {
-            if is_run_cancelled(eng, run_id) {
-              break
-            }
+            if is_run_cancelled(eng, run_id) { break }
             // Optional post-edit lifecycle hook (e.g., formatter/linter) once per completed step wave
             settings := load_app_settings_fast(eng)
             hook_cmd := strings.trim(settings.post_edit_hook)
@@ -598,9 +596,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
                 emit_event(eng, run_id, "", "info", strings.format("⚠ Post-edit hook exited {} ({})", hres.exit_code, hook_cmd))
               }
             }
-            if is_run_cancelled(eng, run_id) {
-              break
-            }
+            if is_run_cancelled(eng, run_id) { break }
 
             // Loop Until Green: automatically run verify command and feed exact failures back until green (up to verify_loop_max)
             if run.verify_loop_max > 0 && run.workflow_name != "import" {
@@ -662,9 +658,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               }
             }
 
-            if is_run_cancelled(eng, run_id) {
-              break
-            }
+            if is_run_cancelled(eng, run_id) { break }
             update_run_status(eng, run_id, "completed", "", true)
             emit_event(eng, run_id, "", "run_completed", "Run completed")
             need_notify := has_enabled_webhooks_db(eng) ||
@@ -1119,7 +1113,9 @@ fn cleanup_stale_secret_files(now_ms: i64) in region {
       if ts == 0 || now_ms - ts > max_age_ms {
         pbuf: [512]u8
         full := fmt.format_to(pbuf[..], "{}/{}", sec_dir, name) catch ""
-        if full.len > 0 { fs.remove(full) catch {} }
+        if full.len > 0 {
+          fs.remove(full) catch {}
+        }
       }
     }
   }
@@ -1133,7 +1129,9 @@ fn cleanup_stale_secret_files(now_ms: i64) in region {
     if ts > 0 && now_ms - ts > max_age_ms {
       pbuf: [512]u8
       full := fmt.format_to(pbuf[..], "/tmp/{}", name) catch ""
-      if full.len > 0 { fs.remove(full) catch {} }
+      if full.len > 0 {
+        fs.remove(full) catch {}
+      }
     }
   }
 }
@@ -1591,7 +1589,9 @@ fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
     if ts > 0 && now_ms - ts > max_age_ms {
       pbuf: [512]u8
       full := fmt.format_to(pbuf[..], ".duet/uploads/{}", name) catch ""
-      if full.len > 0 { fs.remove(full) catch {} }
+      if full.len > 0 {
+        fs.remove(full) catch {}
+      }
     }
   }
   // Also sweep orphaned thumbnail files in .duet/uploads/.thumbs/*.webp whose source upload no longer exists
@@ -1608,7 +1608,9 @@ fn cleanup_stale_cu_screenshots(now_ms: i64) in region {
         if orig_path.len > 0 && !fs.exists(orig_path) {
           tbuf: [512]u8
           tfull := fmt.format_to(tbuf[..], ".duet/uploads/.thumbs/{}", tname) catch ""
-          if tfull.len > 0 { fs.remove(tfull) catch {} }
+          if tfull.len > 0 {
+            fs.remove(tfull) catch {}
+          }
         }
       }
     }
@@ -1667,7 +1669,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   cfg_watch := ConfigWatchState{}
   last_tg_update_id: i64 = 0
   now0 := unix_ms()
-  region {
+  region boot_clean(label: "runner.scheduler_boot", limit: 4 * MiB) {
     cleanup_stale_secret_files(now0)
     cleanup_stale_cu_screenshots(now0)
     reap_idle_shared_browser(now0)
@@ -1712,7 +1714,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
 
     should_shrink := false
     had_activity := woke_early
-    region {
+    region sched_tick(label: "runner.scheduler_tick", limit: 16 * MiB) {
       now := unix_ms()
 
       // Flush any buffered streaming thoughts whose coalesce window elapsed.
@@ -1857,7 +1859,7 @@ fn cancel_run(eng: *Engine, run_id: str) {
 }
 
 fn resume_run_if_stopped(eng: *Engine, run_id: str) {
-  region {
+  region resume_work(label: "runner.resume", limit: 1 * MiB) {
     run := get_run(eng, run_id) catch { return }
     _ = set_run_archived(eng, run_id, false)
     // Spawn a coordinator whenever no local coordinator is active for this run (even if

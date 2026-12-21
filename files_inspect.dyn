@@ -275,9 +275,7 @@ fn fi_decode_xml_entities_into(b: *strings.Builder, src: []const u8) in region {
 fn fi_decode_xml_entities(src: []const u8) str in region {
   if src.len == 0 { return "" }
   // Fast path: no '&' means zero entity decoding needed
-  if (fi_bytes.find_byte(src, '&') catch src.len) == src.len {
-    return strings.from_bytes(src)
-  }
+  if (fi_bytes.find_byte(src, '&') catch src.len) == src.len { return strings.from_bytes(src) }
   b := strings.make_builder(src.len)
   fi_decode_xml_entities_into(&b, src)
   return strings.text(&b)
@@ -575,9 +573,7 @@ fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
   sprep := sqlite.prepare_str(db, sel_sql) catch {
     return fi_err_json("failed to query table")
   }
-  if sprep.empty {
-    return fi_err_json("empty sqlite query")
-  }
+  if sprep.empty { return fi_err_json("empty sqlite query") }
   sstmt := sprep.statement
   defer sqlite.finalize(&sstmt)
   _ = sqlite.bind_i64(&sstmt, 1, offset) catch {
@@ -784,21 +780,15 @@ fn fi_inspect_notebook(full: str) str in region {
   info := fs.metadata(full) catch {
     return fi_err_json("file not found")
   }
-  if !fs.is_file(info) {
-    return fi_err_json("file not found")
-  }
-  if info.size > FiMaxNotebookBytes {
-    return fi_err_json("notebook exceeds 8 MB inspect limit")
-  }
+  if !fs.is_file(info) { return fi_err_json("file not found") }
+  if info.size > FiMaxNotebookBytes { return fi_err_json("notebook exceeds 8 MB inspect limit") }
   raw := fs.read_all(full, FiMaxNotebookBytes) catch {
     return fi_err_json("failed to read notebook")
   }
   root := json.parse_bytes(raw) catch {
     return fi_err_json("invalid notebook JSON")
   }
-  if json.kind(root) != .Object {
-    return fi_err_json("invalid notebook root object")
-  }
+  if json.kind(root) != .Object { return fi_err_json("invalid notebook root object") }
 
   w := json.region_writer(4096)
   json.object_begin(&w)
@@ -886,12 +876,8 @@ fn fi_inspect_zip_archive(full: str, entry_req: str) str in region {
   }
   if entry_req.len > 0 {
     ent: fi_zip.Entry
-    if !fi_zip_find_entry(raw, entry_req, &ent) {
-      return fi_err_json("archive entry not found")
-    }
-    if ent.directory {
-      return fi_err_json("archive entry is a directory")
-    }
+    if !fi_zip_find_entry(raw, entry_req, &ent) { return fi_err_json("archive entry not found") }
+    if ent.directory { return fi_err_json("archive entry is a directory") }
     data := fi_zip_extract_bounded(ent, FiMaxArchiveEntryRawBytes) catch err {
       if err == .Capacity { return fi_err_json("archive entry exceeds size budget") }
       return fi_err_json("failed to extract archive entry")
@@ -1015,20 +1001,14 @@ fn fi_is_safe_tar_entry(entry: str) bool {
 
 fn fi_inspect_tar_archive(full: str, entry_req: str) str in region {
   tar_exe := process.find_executable("tar") catch ""
-  if tar_exe.len == 0 {
-    return fi_err_json("tar command not available")
-  }
+  if tar_exe.len == 0 { return fi_err_json("tar command not available") }
   if entry_req.len > 0 {
-    if !fi_is_safe_tar_entry(entry_req) {
-      return fi_err_json("invalid archive entry name")
-    }
+    if !fi_is_safe_tar_entry(entry_req) { return fi_err_json("invalid archive entry name") }
     argv: [5]str = [tar_exe, "-xOf", full, "--", entry_req]
     cap := run_lab_cmd_timeout(tar_exe, argv[..], ".", FiMaxArchiveEntryOutBytes, 10) catch {
       return fi_err_json("failed to extract tar entry")
     }
-    if cap.timed_out {
-      return fi_err_json("archive entry extraction timed out")
-    }
+    if cap.timed_out { return fi_err_json("archive entry extraction timed out") }
     if cap.exit.code != 0 && !cap.limit_reached && cap.output.len == 0 {
       return fi_err_json("archive entry not found")
     }
@@ -1047,9 +1027,7 @@ fn fi_inspect_tar_archive(full: str, entry_req: str) str in region {
   cap := run_lab_cmd_timeout(tar_exe, argv[..], ".", 1024 * KiB, 10) catch {
     return fi_err_json("failed to list tar archive")
   }
-  if cap.timed_out {
-    return fi_err_json("archive inspection timed out")
-  }
+  if cap.timed_out { return fi_err_json("archive inspection timed out") }
   if cap.exit.code != 0 && !cap.limit_reached {
     err_txt := truncate_utf8_bytes(gpi_err_or_out(cap.output, cap.errors), 240)
     if err_txt.len == 0 { err_txt = "failed to read tar archive" }
@@ -1255,9 +1233,7 @@ fn fi_inspect_pptx(full: str) str in region {
         json.object_end(&w)
       }
     }
-    if slide_err.len > 0 {
-      return fi_err_json(slide_err)
-    }
+    if slide_err.len > 0 { return fi_err_json(slide_err) }
   }
 
   json.array_end(&w)
@@ -1493,9 +1469,7 @@ fn fi_inspect_xlsx(full: str, req_table: str) str in region {
     if fi_zip_find_entry(raw, sel_xml, &sh_ent) {
       rem := if total_bytes < FiMaxTotalXmlBytes { FiMaxTotalXmlBytes - total_bytes } else { 0 }
       lim := if rem < FiMaxXmlEntryBytes { rem } else { FiMaxXmlEntryBytes }
-      if sh_ent.uncompressed_size > lim {
-        return fi_err_json("xlsx worksheet exceeds size limit")
-      }
+      if sh_ent.uncompressed_size > lim { return fi_err_json("xlsx worksheet exceeds size limit") }
       sh_bytes := fi_zip_extract_bounded(sh_ent, lim) catch {
         return fi_err_json("failed to extract xlsx worksheet")
       }
@@ -1796,9 +1770,7 @@ fn inspect_file_json(full: str, kind: str, entry: str, table: str, offset: i64) 
   info := fs.metadata(full) catch {
     return fi_err_json("file not found")
   }
-  if !fs.is_file(info) {
-    return fi_err_json("file not found")
-  }
+  if !fs.is_file(info) { return fi_err_json("file not found") }
 
   low_full := strings.ascii_lower(full)
   is_tar := fi_is_tar_path(low_full)
@@ -1813,21 +1785,11 @@ fn inspect_file_json(full: str, kind: str, entry: str, table: str, offset: i64) 
     }
     return fi_inspect_tar_archive(full, entry)
   }
-  if ext == ".docx" || ext == ".odt" {
-    return fi_inspect_document_xml(full, ext == ".docx")
-  }
-  if ext == ".pptx" {
-    return fi_inspect_pptx(full)
-  }
-  if ext == ".xlsx" {
-    return fi_inspect_xlsx(full, table)
-  }
-  if kind == "epub" || ext == ".epub" {
-    return fi_inspect_epub(full)
-  }
-  if kind == "notebook" || ext == ".ipynb" {
-    return fi_inspect_notebook(full)
-  }
+  if ext == ".docx" || ext == ".odt" { return fi_inspect_document_xml(full, ext == ".docx") }
+  if ext == ".pptx" { return fi_inspect_pptx(full) }
+  if ext == ".xlsx" { return fi_inspect_xlsx(full, table) }
+  if kind == "epub" || ext == ".epub" { return fi_inspect_epub(full) }
+  if kind == "notebook" || ext == ".ipynb" { return fi_inspect_notebook(full) }
   if kind == "csv" || kind == "spreadsheet" || ext == ".csv" || ext == ".tsv" {
     delim: u8 = if ext == ".tsv" { '\t' } else { ',' }
     return fi_inspect_csv_tsv(full, delim)

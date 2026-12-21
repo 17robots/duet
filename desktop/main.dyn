@@ -48,7 +48,7 @@ fn usage() i32 {
 }
 
 fn main() i32 {
-  region {
+  region app(label: "duet_desktop.app") {
     empty_args: []str
     raw_args := process.arguments() catch empty_args
     args: []str
@@ -68,7 +68,7 @@ fn main() i32 {
         if !is_http_or_https_url(url) { return usage() }
         if is_insecure_remote_url(url) {
           allow_insecure := false
-          region scratch {
+          region scratch(label: "duet_desktop.env", limit: 16 * 1024) {
             allow_insecure = strings.trim(process.environment_or("DUET_ALLOW_INSECURE_REMOTE", "")) == "1"
           }
           if !allow_insecure {
@@ -101,9 +101,7 @@ fn main() i32 {
 
     // Raise an already-running desktop window BEFORE probing or spawning a local server,
     // unless an explicit --url, --dir, or non-default --port was passed.
-    if !explicit_target && platform_try_raise_existing() {
-      return 0
-    }
+    if !explicit_target && platform_try_raise_existing() { return 0 }
 
     server: LocalServer
     problem: str = ""
@@ -194,9 +192,7 @@ fn is_insecure_remote_url(url: str) bool {
     }
   }
   auth := rest[..auth_end]
-  if auth.len == 0 || strings.contains(auth, "@") || strings.contains(auth, "\\") {
-    return true
-  }
+  if auth.len == 0 || strings.contains(auth, "@") || strings.contains(auth, "\\") { return true }
   host := auth
   if auth[0] == '[' {
     close_idx := strings.find_byte(auth, ']') catch { return true }
@@ -268,9 +264,7 @@ fn is_duet_home(dir: str) bool {
 }
 
 fn resolve_duet_home(exe_dir: str, override_dir: str) str in region {
-  if override_dir.len > 0 && is_duet_home(override_dir) {
-    return trimmed_slashes(override_dir)
-  }
+  if override_dir.len > 0 && is_duet_home(override_dir) { return trimmed_slashes(override_dir) }
   env_home := process.environment_or("DUET_HOME", "")
   if env_home.len > 0 && is_duet_home(env_home) { return trimmed_slashes(env_home) }
   // If launched from build/duet-desktop or <prefix>/bin/duet-desktop (e.g. mise / tarball),
@@ -518,9 +512,7 @@ fn is_duet_server_listening(port: u16) bool {
       body := resp[sep + 4..]
       has_ok := strings.contains(body, `"ok":true`) || strings.contains(body, `"ok": true`)
       has_svc := strings.contains(body, `"service":"duet"`) || strings.contains(body, `"service": "duet"`)
-      if has_ok && has_svc {
-        return true
-      }
+      if has_ok && has_svc { return true }
     }
   }
   return false

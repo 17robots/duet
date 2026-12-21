@@ -53,13 +53,16 @@ struct TurnAcc {
   t3_run_id: str,
 }
 
+const MaxScanProjects: usize = 256
+const MaxScanThreads: usize = 768
+const MaxScanMcps: usize = 128
+
 struct ScanBag {
-  projects: []ImportProjectItem,
-  proj_count: usize,
-  threads: []ImportThreadItem,
-  thread_count: usize,
-  mcps: []ImportMcpItem,
-  mcp_count: usize,
+  projects: [..]ImportProjectItem,
+  proj_seen: map[str]bool,
+  threads: [..]ImportThreadItem,
+  mcps: [..]ImportMcpItem,
+  mcp_seen: map[str]bool,
 }
 
 // ============================================================
@@ -290,8 +293,12 @@ fn copy_local_image_to_uploads(src_path: str, dest_fname: str) str in region {
   rel_path := strings.format(".duet/uploads/{}", dest_fname)
   if fs.exists(rel_path) { return dest_fname }
   if !fs.exists(src_path) { return "" }
-  _ = fs.make_directory_mode(".duet", 0o700) catch { _ = fs.make_directory_all(".duet") catch {} }
-  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch { _ = fs.make_directory_all(".duet/uploads") catch {} }
+  _ = fs.make_directory_mode(".duet", 0o700) catch {
+    _ = fs.make_directory_all(".duet") catch {}
+  }
+  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch {
+    _ = fs.make_directory_all(".duet/uploads") catch {}
+  }
   region {
     raw := fs.read_all(src_path, 16 * MiB) catch { return "" }
     if raw.len == 0 || !write_private_bytes(rel_path, raw) { return "" }
@@ -683,19 +690,28 @@ fn turn_acc_add(
   if track_finished { acc.finished_at = ts }
 }
 
-// Stable imported turn step_id keyed by turn timestamp so sliding-window queries on
-// long (>240 message) threads never renumber existing turns or remount images/HTML cards.
-fn imported_turn_step_id(turns: []const ImportedTurn, idx: usize) str in region {
-  t := turns[idx]
-  if t.started_at > 0 {
-    dup: usize = 0
-    for j in 0..idx {
-      if turns[j].started_at == t.started_at { dup += 1 }
+// Stable imported turn step_ids keyed by turn timestamp in O(N) using a map
+// so sliding-window queries on long (>240 message) threads never renumber existing turns.
+fn build_turn_step_ids(turns: []const ImportedTurn) []str in region {
+  out: [..]str
+  #reserve(&out, turns.len)
+  ts_counts: map[i64]usize
+  #reserve(&ts_counts, turns.len)
+  for t, i in turns {
+    if t.started_at > 0 {
+      cnt_ptr := #upsert(&ts_counts, t.started_at, 0)
+      dup := cnt_ptr.*
+      cnt_ptr.* += 1
+      if dup == 0 {
+        #push(&out, strings.format("step-t{}", t.started_at))
+      } else {
+        #push(&out, strings.format("step-t{}-{}", t.started_at, dup))
+      }
+    } else {
+      #push(&out, strings.format("step-{}", i + 1))
     }
-    if dup == 0 { return strings.format("step-t{}", t.started_at) }
-    return strings.format("step-t{}-{}", t.started_at, dup)
   }
-  return strings.format("step-{}", idx + 1)
+  return out[..]
 }
 
 fn build_steps_from_turns(
@@ -736,6 +752,7 @@ fn build_steps_from_turns(
     }
     return steps
   }
+  turn_step_ids := build_turn_step_ids(turns)
   for t, i in turns {
     st_ts := if t.started_at != 0 { t.started_at } else { default_start_ts }
     fn_ts := t.finished_at
@@ -763,7 +780,7 @@ fn build_steps_from_turns(
     }
     steps[i] = StepRecord{
       run_id: run_id,
-      step_id: imported_turn_step_id(turns, i),
+      step_id: turn_step_ids[i],
       title: if i > 0 { "Reply" } else { first_title },
       kind: "agent",
       provider: first_nonempty(t.provider, default_prov),
@@ -809,43 +826,42 @@ fn source_summary(
     label: label,
     detected: true,
     location: location,
-    project_count: bag.proj_count - p_start,
-    thread_count: bag.thread_count - t_start,
-    mcp_count: bag.mcp_count - m_start,
+    project_count: bag.projects.len - p_start,
+    thread_count: bag.threads.len - t_start,
+    mcp_count: bag.mcps.len - m_start,
     detail: detail,
   }
 }
 
 fn push_import_project(bag: *ScanBag, source: str, raw_name: str, raw_path: str) in region {
-  if bag.proj_count >= bag.projects.len { return }
+  if bag.projects.len >= MaxScanProjects { return }
   clean := trim_trailing_slash(strings.trim(raw_path))
   if clean.len == 0 || clean == "." || clean == "/" { return }
-  for i in 0..bag.proj_count {
-    if bag.projects[i].source == source && bag.projects[i].path == clean { return }
-  }
+  dedup_key := strings.format("{}\n{}", source, clean)
+  if dedup_key in bag.proj_seen { return }
+  bag.proj_seen[dedup_key] = true
   name := first_nonempty(strings.trim(raw_name), path_basename(clean))
   exists := fs.exists(clean)
   vcs := if exists { detect_dir_vcs(clean) } else { "" }
-  bag.projects[bag.proj_count] = ImportProjectItem{
+  #push(&bag.projects, ImportProjectItem{
     source: source,
     name: #clone(name),
     path: #clone(clean),
     vcs: vcs,
     exists: exists,
-  }
-  bag.proj_count += 1
+  })
 }
 
-fn push_import_thread(bag: *ScanBag, item: ImportThreadItem) {
-  if bag.thread_count >= bag.threads.len { return }
-  bag.threads[bag.thread_count] = item
-  bag.thread_count += 1
+fn push_import_thread(bag: *ScanBag, item: ImportThreadItem) in region {
+  if bag.threads.len >= MaxScanThreads { return }
+  #push(&bag.threads, item)
 }
 
 fn push_import_mcp(
   eng: *Engine,
-  out: []ImportMcpItem,
-  count: *usize,
+  out: *[..]ImportMcpItem,
+  seen: *map[str]bool,
+  max_items: usize,
   source: str,
   name: str,
   command: str,
@@ -853,11 +869,11 @@ fn push_import_mcp(
   endpoint: str,
   scope: str,
 ) in region {
-  if count.* >= out.len || name.len == 0 || (command.len == 0 && endpoint.len == 0) { return }
-  for i in 0..count.* {
-    if out[i].source == source && out[i].name == name { return }
-  }
-  out[count.*] = ImportMcpItem{
+  if out.len >= max_items || name.len == 0 || (command.len == 0 && endpoint.len == 0) { return }
+  dedup_key := strings.format("{}\n{}", source, name)
+  if dedup_key in seen.* { return }
+  seen.*[dedup_key] = true
+  #push(out, ImportMcpItem{
     source: source,
     name: #clone(name),
     command: #clone(command),
@@ -865,8 +881,7 @@ fn push_import_mcp(
     endpoint: #clone(endpoint),
     scope: #clone(first_nonempty(scope, "global")),
     already_imported: has_mcp_connection_name_db(eng, name),
-  }
-  count.* += 1
+  })
 }
 
 fn extract_mcp_servers_from_object(
@@ -874,12 +889,13 @@ fn extract_mcp_servers_from_object(
   mcp_obj: *const json.Value,
   source: str,
   scope: str,
-  out: []ImportMcpItem,
-  count: *usize,
+  out: *[..]ImportMcpItem,
+  seen: *map[str]bool,
+  max_items: usize,
 ) in region out_reg {
   if !json.is_object(mcp_obj) { return }
   cur := mcp_obj.first
-  for cur != nil && count.* < out.len {
+  for cur != nil && out.len < max_items {
     if json.is_object(cur) && cur.key.len > 0 {
       region scratch {
         cmd := json_str(cur, "command")
@@ -902,7 +918,7 @@ fn extract_mcp_servers_from_object(
         }
         endpoint := first_nonempty(first_nonempty(json_str(cur, "url"), json_str(cur, "endpoint")), json_str(cur, "serverUrl"))
         in out_reg {
-          push_import_mcp(eng, out, count, source, cur.key, cmd, args_str, endpoint, scope)
+          push_import_mcp(eng, out, seen, max_items, source, cur.key, cmd, args_str, endpoint, scope)
         }
       }
     }
@@ -914,22 +930,23 @@ fn extract_mcp_servers_from_json_file(
   eng: *Engine,
   path: str,
   source: str,
-  out: []ImportMcpItem,
-  count: *usize,
+  out: *[..]ImportMcpItem,
+  seen: *map[str]bool,
+  max_items: usize,
 ) in region {
   if !fs.exists(path) { return }
   raw := read_text_capped(path, 2 * MiB) catch { return }
   root := json.parse(raw) catch { return }
   if !json.is_object(root) { return }
-  extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), source, "global", out, count)
-  extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), source, "global", out, count)
+  extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), source, "global", out, seen, max_items)
+  extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), source, "global", out, seen, max_items)
   // Claude Code also stores per-project mcpServers under projects.<path>.mcpServers
   projs := json.object_get(root, "projects")
   if json.is_object(projs) {
     pcur := projs.first
     for pcur != nil {
       if json.is_object(pcur) && pcur.key.len > 0 {
-        extract_mcp_servers_from_object(eng, json.object_get(pcur, "mcpServers"), source, path_basename(pcur.key), out, count)
+        extract_mcp_servers_from_object(eng, json.object_get(pcur, "mcpServers"), source, path_basename(pcur.key), out, seen, max_items)
       }
       pcur = pcur.next
     }
@@ -1061,12 +1078,12 @@ fn scan_t3_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
   db_path := t3_db_path()
   home := home_dir()
   if db_path.len == 0 { return source_not_detected("t3code", "T3 Code", "~/.t3/userdata") }
-  p_start := bag.proj_count
-  t_start := bag.thread_count
-  m_start := bag.mcp_count
+  p_start := bag.projects.len
+  t_start := bag.threads.len
+  m_start := bag.mcps.len
 
   if home.len > 0 {
-    extract_mcp_servers_from_json_file(eng, strings.format("{}/.t3/userdata/settings.json", home), "t3code", bag.mcps, &bag.mcp_count)
+    extract_mcp_servers_from_json_file(eng, strings.format("{}/.t3/userdata/settings.json", home), "t3code", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
   }
 
   db := open_external_sqlite_ro(db_path) catch {
@@ -1133,7 +1150,7 @@ fn scan_t3_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
   }
   defer sq_finish(&stmt)
 
-  for (sqlite.next(&stmt) catch false) && bag.thread_count < bag.threads.len {
+  for (sqlite.next(&stmt) catch false) && bag.threads.len < MaxScanThreads {
     region scratch {
       msg_cnt := sqlite.integer(&stmt, 9)
       if msg_cnt <= 0 { continue }
@@ -1319,7 +1336,9 @@ fn load_t3_thread_turns_with_db(
         // T3 Code provider-native subagents write both a prompt message and a step:0:user
         // transcript message with identical text; skip consecutive duplicate user prompts.
         if strings.len(&acc.user) > 0 && strings.len(&acc.asst) == 0 && att_markers.len == 0 && txt == strings.text(&acc.user) {
-          if msg_run_id.len > 0 { in out { acc.t3_run_id = #clone(msg_run_id) } }
+          if msg_run_id.len > 0 {
+            in out { acc.t3_run_id = #clone(msg_run_id) }
+          }
           acc.finished_at = max_i64(acc.finished_at, ts)
           continue
         }
@@ -1470,6 +1489,7 @@ fn load_t3_activities_with_db(
   defer sq_finish(&stmt)
 
   home := home_dir()
+  turn_step_ids := build_turn_step_ids(turns)
   out := #alloc([]EventRecord, 600)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
@@ -1490,7 +1510,7 @@ fn load_t3_activities_with_db(
       matched_idx := match_t3_turn_index(turns, item_rid, ts, true, false)
       if matched_idx < 0 { continue }
 
-      step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
+      step_id := turn_step_ids[#cast(usize, matched_idx)]
       kind: str = "tool"
       ev_text: str = ""
       if item_type == "reasoning" {
@@ -1626,6 +1646,7 @@ fn load_t3_prompts_with_db(
   }
   defer sq_finish(&stmt)
 
+  turn_step_ids := build_turn_step_ids(turns)
   out := #alloc([]RunPromptRecord, 32)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < out.len {
@@ -1651,7 +1672,7 @@ fn load_t3_prompts_with_db(
       matched_idx := match_t3_turn_index(turns, item_rid, created_ms, false, is_pending)
       if matched_idx < 0 { continue }
 
-      step_id := imported_turn_step_id(turns, #cast(usize, matched_idx))
+      step_id := turn_step_ids[#cast(usize, matched_idx)]
       pid := strings.format("t3prm_{}", fnv1a64_hex(item_id))
       status: str = "answered"
       if is_pending {
@@ -1765,11 +1786,15 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
       if !json.is_object(root) { continue }
       if sid.len == 0 {
         s := json_str(root, "sessionId")
-        if s.len > 0 { in out { sid = #clone(s) } }
+        if s.len > 0 {
+          in out { sid = #clone(s) }
+        }
       }
       if cwd.len == 0 {
         cpath := json_str(root, "cwd")
-        if cpath.len > 0 { in out { cwd = #clone(cpath) } }
+        if cpath.len > 0 {
+          in out { cwd = #clone(cpath) }
+        }
       }
       ts_str := json_str(root, "timestamp")
       if ts_str.len > 0 { last_ts = max_i64(last_ts, parse_iso_ms(ts_str)) }
@@ -1782,12 +1807,16 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
           msg_cnt += 1
           if title.len == 0 {
             cand := normalize_text_snippet(clean, 72)
-            if cand.len > 0 && !strings.starts_with(cand, "<") { in out { title = #clone(cand) } }
+            if cand.len > 0 && !strings.starts_with(cand, "<") {
+              in out { title = #clone(cand) }
+            }
           }
         }
       } else if typ == "assistant" {
         m := json_str(msg, "model")
-        if m.len > 0 && m != "<synthetic>" { in out { model = #clone(m) } }
+        if m.len > 0 && m != "<synthetic>" {
+          in out { model = #clone(m) }
+        }
         if strings.trim(extract_content_text(json.object_get(msg, "content"), false)).len > 0 { msg_cnt += 1 }
       }
     }
@@ -1817,12 +1846,12 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
     return source_not_detected("claude", "Claude Code", "~/.claude")
   }
 
-  p_start := bag.proj_count
-  t_start := bag.thread_count
-  m_start := bag.mcp_count
+  p_start := bag.projects.len
+  t_start := bag.threads.len
+  m_start := bag.mcps.len
 
   if fs.exists(claude_json) {
-    extract_mcp_servers_from_json_file(eng, claude_json, "claude", bag.mcps, &bag.mcp_count)
+    extract_mcp_servers_from_json_file(eng, claude_json, "claude", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
     raw: str = read_text_capped(claude_json, 2 * MiB) catch ""
     if raw.len > 0 {
       root := json.parse(raw) catch nil
@@ -1836,7 +1865,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
       }
     }
   }
-  extract_mcp_servers_from_json_file(eng, strings.format("{}/settings.json", claude_dir), "claude", bag.mcps, &bag.mcp_count)
+  extract_mcp_servers_from_json_file(eng, strings.format("{}/settings.json", claude_dir), "claude", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
 
   // Sessions under ~/.claude/projects/<encoded-dir>/*.jsonl
   projects_dir := strings.format("{}/projects", claude_dir)
@@ -1854,7 +1883,9 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
           region scratch {
             meta := inspect_claude_jsonl_meta(strings.format("{}/{}", sub, f.name))
             if !meta.valid { continue }
-            if meta.cwd.len > 0 { in out { push_import_project(bag, "claude", "", meta.cwd) } }
+            if meta.cwd.len > 0 {
+              in out { push_import_project(bag, "claude", "", meta.cwd) }
+            }
             keep_idx: isize = -1
             if col_cnt < collected.len {
               keep_idx = #cast(isize, col_cnt)
@@ -1901,7 +1932,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
 
   limit: usize = if col_cnt > 50 { 50 } else { col_cnt }
   for i in 0..limit {
-    if bag.thread_count >= bag.threads.len { break }
+    if bag.threads.len >= MaxScanThreads { break }
     m := collected[i]
     ext_ref := strings.format("claude:{}", m.session_id)
     push_import_thread(bag, ImportThreadItem{
@@ -1968,7 +1999,9 @@ fn load_claude_thread_turns(
       if !json.is_object(root) { continue }
       if cwd == "." {
         cpath := json_str(root, "cwd")
-        if cpath.len > 0 { in out { cwd = #clone(cpath) } }
+        if cpath.len > 0 {
+          in out { cwd = #clone(cpath) }
+        }
       }
       ts := parse_iso_ms(json_str(root, "timestamp"))
       typ := json_str(root, "type")
@@ -1978,12 +2011,16 @@ fn load_claude_thread_turns(
         if txt.len == 0 || is_system_wrapper_only(txt) { continue }
         if title.len == 0 {
           cand := normalize_text_snippet(txt, 72)
-          if cand.len > 0 { in out { title = #clone(cand) } }
+          if cand.len > 0 {
+            in out { title = #clone(cand) }
+          }
         }
         in out { turn_acc_add(&acc, true, txt, "claude", model, ts, true) }
       } else if typ == "assistant" {
         m := json_str(msg, "model")
-        if m.len > 0 && m != "<synthetic>" { in out { model = #clone(m) } }
+        if m.len > 0 && m != "<synthetic>" {
+          in out { model = #clone(m) }
+        }
         txt := strings.trim(extract_content_text(json.object_get(msg, "content"), false))
         if txt.len == 0 { continue }
         in out { turn_acc_add(&acc, false, txt, "claude", model, ts, true) }
@@ -2071,7 +2108,7 @@ fn parse_codex_config_toml(eng: *Engine, toml_path: str, bag: *ScanBag) in regio
 
     if line[0] == '[' && line[line.len - 1] == ']' {
       if cur_name.len > 0 {
-        push_import_mcp(eng, bag.mcps, &bag.mcp_count, "codex", cur_name, cur_cmd, cur_args, cur_url, "global")
+        push_import_mcp(eng, &bag.mcps, &bag.mcp_seen, MaxScanMcps, "codex", cur_name, cur_cmd, cur_args, cur_url, "global")
         cur_name = ""
         cur_cmd = ""
         cur_args = ""
@@ -2102,7 +2139,7 @@ fn parse_codex_config_toml(eng: *Engine, toml_path: str, bag: *ScanBag) in regio
     }
   }
   if cur_name.len > 0 {
-    push_import_mcp(eng, bag.mcps, &bag.mcp_count, "codex", cur_name, cur_cmd, cur_args, cur_url, "global")
+    push_import_mcp(eng, &bag.mcps, &bag.mcp_seen, MaxScanMcps, "codex", cur_name, cur_cmd, cur_args, cur_url, "global")
   }
 }
 
@@ -2112,9 +2149,9 @@ fn scan_codex(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
   codex_dir := strings.format("{}/.codex", home)
   if !fs.exists(codex_dir) { return source_not_detected("codex", "Codex", "~/.codex") }
 
-  p_start := bag.proj_count
-  t_start := bag.thread_count
-  m_start := bag.mcp_count
+  p_start := bag.projects.len
+  t_start := bag.threads.len
+  m_start := bag.mcps.len
 
   parse_codex_config_toml(eng, strings.format("{}/config.toml", codex_dir), bag)
 
@@ -2136,14 +2173,16 @@ fn scan_codex(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
         &stmt,
       ) {
         defer sq_finish(&stmt)
-        for (sqlite.next(&stmt) catch false) && bag.thread_count < bag.threads.len {
+        for (sqlite.next(&stmt) catch false) && bag.threads.len < MaxScanThreads {
           region scratch {
             tid := sq_text(&stmt, 0)
             cwd := sq_text(&stmt, 2)
             rollout := sq_text(&stmt, 3)
             upd := sqlite.integer(&stmt, 4)
             if upd > 0 && upd < 100000000000 { upd = upd * 1000 }
-            if cwd.len > 0 { in out { push_import_project(bag, "codex", "", cwd) } }
+            if cwd.len > 0 {
+              in out { push_import_project(bag, "codex", "", cwd) }
+            }
             title := first_nonempty(normalize_text_snippet(sq_text(&stmt, 1), 72), "Codex Thread")
             ext_ref := strings.format("codex:{}", tid)
             already := has_imported_external_ref_db(eng, ext_ref, tid)
@@ -2237,10 +2276,14 @@ fn load_codex_thread_turns(
             etyp := json_str(payload, "type")
             if etyp == "agent_message" {
               amsg := strings.trim(json_str(payload, "message"))
-              if amsg.len > 0 { in out { push_sep(&acc.asst, "\n\n", amsg) } }
+              if amsg.len > 0 {
+                in out { push_sep(&acc.asst, "\n\n", amsg) }
+              }
             } else if etyp == "task_complete" {
               last_msg := strings.trim(json_str(payload, "last_agent_message"))
-              if last_msg.len > 0 && strings.len(&acc.asst) == 0 { in out { strings.push(&acc.asst, last_msg) } }
+              if last_msg.len > 0 && strings.len(&acc.asst) == 0 {
+                in out { strings.push(&acc.asst, last_msg) }
+              }
             }
           }
         }
@@ -2320,9 +2363,9 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
     return source_not_detected("opencode", "OpenCode", "~/.local/share/opencode")
   }
 
-  p_start := bag.proj_count
-  t_start := bag.thread_count
-  m_start := bag.mcp_count
+  p_start := bag.projects.len
+  t_start := bag.threads.len
+  m_start := bag.mcps.len
 
   cfg_path := if fs.exists(cfg_json) { cfg_json } else { cfg_jsonc }
   if fs.exists(cfg_path) {
@@ -2330,8 +2373,8 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
     if raw.len > 0 {
       root := json.parse(strip_jsonc_line_comments(raw)) catch nil
       if root != nil {
-        extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), "opencode", "global", bag.mcps, &bag.mcp_count)
-        extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), "opencode", "global", bag.mcps, &bag.mcp_count)
+        extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), "opencode", "global", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
+        extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), "opencode", "global", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
       }
     }
   }
@@ -2358,7 +2401,7 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
         &s_stmt,
       ) {
         defer sq_finish(&s_stmt)
-        for (sqlite.next(&s_stmt) catch false) && bag.thread_count < bag.threads.len {
+        for (sqlite.next(&s_stmt) catch false) && bag.threads.len < MaxScanThreads {
           region scratch {
             msg_cnt := sqlite.integer(&s_stmt, 5)
             if msg_cnt <= 0 { continue }
@@ -2471,20 +2514,21 @@ fn scan_cursor_mcps(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region {
   if home.len == 0 { return source_not_detected("cursor", "Cursor", "") }
   mcp_path := strings.format("{}/.cursor/mcp.json", home)
   if !fs.exists(mcp_path) { return source_not_detected("cursor", "Cursor", "~/.cursor/mcp.json") }
-  p_start := bag.proj_count
-  t_start := bag.thread_count
-  m_start := bag.mcp_count
-  extract_mcp_servers_from_json_file(eng, mcp_path, "cursor", bag.mcps, &bag.mcp_count)
+  p_start := bag.projects.len
+  t_start := bag.threads.len
+  m_start := bag.mcps.len
+  extract_mcp_servers_from_json_file(eng, mcp_path, "cursor", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
   return source_summary("cursor", "Cursor", mcp_path, bag, p_start, t_start, m_start, "MCP servers from ~/.cursor/mcp.json")
 }
 
 fn scan_external_apps(eng: *Engine) ImportScanResponse in region {
   sources := #alloc([]ImportSourceSummary, 5)
-  bag := ScanBag{
-    projects: #alloc([]ImportProjectItem, 256),
-    threads: #alloc([]ImportThreadItem, 768),
-    mcps: #alloc([]ImportMcpItem, 128),
-  }
+  bag: ScanBag
+  #reserve(&bag.projects, 32)
+  #reserve(&bag.proj_seen, 32)
+  #reserve(&bag.threads, 128)
+  #reserve(&bag.mcps, 32)
+  #reserve(&bag.mcp_seen, 32)
   sources[0] = scan_t3_code(eng, &bag)
   sources[1] = scan_claude_code(eng, &bag)
   sources[2] = scan_codex(eng, &bag)
@@ -2497,9 +2541,9 @@ fn scan_external_apps(eng: *Engine) ImportScanResponse in region {
 
   return ImportScanResponse{
     sources: sources[..src_len],
-    projects: bag.projects[..bag.proj_count],
-    threads: bag.threads[..bag.thread_count],
-    mcps: bag.mcps[..bag.mcp_count],
+    projects: bag.projects[..],
+    threads: bag.threads[..],
+    mcps: bag.mcps[..],
     shared_skills_count: skills.len,
   }
 }
@@ -2552,7 +2596,9 @@ fn create_imported_run_from_turns(
   }
   run_status := if last_step.status == "running" { "running" } else { "completed" }
   run_finished := if run_status == "running" { 0 } else { updated_ts }
-  settled_ts := if meta.settled { if meta.settled_at != 0 { meta.settled_at } else { updated_ts } } else { 0 }
+  settled_ts := if meta.settled {
+    if meta.settled_at != 0 { meta.settled_at } else { updated_ts }
+  } else { 0 }
   settle_note := if meta.settled { strings.format("Settled in {}", source_label) } else { "" }
 
   run := RunRecord{
@@ -2621,7 +2667,9 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
 
   t3_db: sqlite.Database = nil
   t3_db_tried := false
-  defer { if t3_db != nil { sqlite.close(t3_db) } }
+  defer {
+    if t3_db != nil { sqlite.close(t3_db) }
+  }
 
   for sel in req.threads {
     region {
@@ -2802,13 +2850,13 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
       mcp_node := json.object_get(parsed_json, "mcpServers")
       if !json.is_object(mcp_node) { mcp_node = json.object_get(parsed_json, "mcp") }
       if json.is_object(mcp_node) {
-        buf := #alloc([]ImportMcpItem, 64)
-        cnt: usize = 0
-        extract_mcp_servers_from_object(eng, mcp_node, "file", "global", buf, &cnt)
+        buf: [..]ImportMcpItem
+        seen: map[str]bool
+        extract_mcp_servers_from_object(eng, mcp_node, "file", "global", &buf, &seen, 64)
+        _ = seen.len
         imported: usize = 0
         skipped: usize = 0
-        for i in 0..cnt {
-          m := buf[i]
+        for m in buf {
           // Never auto-enable imported stdio MCP commands without explicit user review
           rc := import_mcp_connection(eng, m.name, m.command, m.args, m.endpoint, m.scope, false)
           if rc > 0 { imported += 1 } else if rc == 0 { skipped += 1 }
@@ -3533,17 +3581,23 @@ fn parse_antigravity_subagent_transcript(
 
       if typ == "SYSTEM_MESSAGE" && out_prompt.*.len == 0 {
         c := strip_antigravity_subagent_prompt(json_str(obj, "content"))
-        if c.len > 0 { in out { out_prompt.* = #clone(c) } }
+        if c.len > 0 {
+          in out { out_prompt.* = #clone(c) }
+        }
         continue
       }
       if typ != "PLANNER_RESPONSE" { continue }
 
       m := json_str(obj, "model")
-      if m.len > 0 && out_model.*.len == 0 { in out { out_model.* = #clone(m) } }
+      if m.len > 0 && out_model.*.len == 0 {
+        in out { out_model.* = #clone(m) }
+      }
       th := strings.trim(json_str(obj, "thinking"))
       if th.len > 0 {
         sn := normalize_text_snippet(th, 220)
-        if sn.len > 0 { in out { push_ring_event(evs, &ev_cnt, run_id, step_id, "thought", sn, ts) } }
+        if sn.len > 0 {
+          in out { push_ring_event(evs, &ev_cnt, run_id, step_id, "thought", sn, ts) }
+        }
       }
       tcs := json.object_get(obj, "tool_calls")
       if json.is_array(tcs) {
@@ -3568,7 +3622,9 @@ fn parse_antigravity_subagent_transcript(
         }
       }
       c := strings.trim(json_str(obj, "content"))
-      if c.len > 0 { in out { out_output.* = #clone(c) } }
+      if c.len > 0 {
+        in out { out_output.* = #clone(c) }
+      }
     }
   }
   return evs[..ev_cnt]
@@ -3625,7 +3681,9 @@ fn upsert_antigravity_subagent_meta(
   activities := parse_antigravity_subagent_transcript(meta.conv_id, target_id, "step-1", &c_prompt, &c_output, &c_model, &c_start_ms)
 
   now := unix_ms()
-  if c_start_ms == 0 { c_start_ms = if meta.updated_ms != 0 { meta.updated_ms } else { now } }
+  if c_start_ms == 0 {
+    c_start_ms = if meta.updated_ms != 0 { meta.updated_ms } else { now }
+  }
   upd_ts := if meta.updated_ms != 0 { meta.updated_ms } else { now }
   done_ts := if status == "running" { 0 } else { upd_ts }
   c_prompt = first_nonempty(c_prompt, role_title)
@@ -3781,7 +3839,9 @@ fn sync_imported_run_internal(
       if db_path.len > 0 { local_db = open_external_sqlite_ro(db_path) catch nil }
       use_db = local_db
     }
-    defer { if local_db != nil { sqlite.close(local_db) } }
+    defer {
+      if local_db != nil { sqlite.close(local_db) }
+    }
     if use_db == nil { return make_sync_res(false, false, run_id, source_label, 0, "T3 Code database unavailable") }
 
     src_running := false
@@ -4032,7 +4092,9 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
 
   t3_db: sqlite.Database = nil
   t3_db_tried := false
-  defer { if t3_db != nil { sqlite.close(t3_db) } }
+  defer {
+    if t3_db != nil { sqlite.close(t3_db) }
+  }
 
   synced: usize = 0
   checked: usize = 0

@@ -172,8 +172,8 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     defer cfg_mutate_gate_leave(app.eng)
     _ = fs.make_directory_mode(".duet", 0o700) catch {
       _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
-  }
+        _ = fs.make_directory_all(".duet") catch {}
+      }
     }
     now := time.monotonic_ns()
     tmp_path := strings.format(".duet/config-validate-{}.dcf", now)
@@ -247,8 +247,8 @@ fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMuta
   source := serialize_duet_config(next_cfg)
   _ = fs.make_directory_mode(".duet", 0o700) catch {
     _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
-  }
+      _ = fs.make_directory_all(".duet") catch {}
+    }
   }
   now := time.monotonic_ns()
   tmp_path := strings.format(".duet/config-mut-{}.dcf", now)
@@ -313,14 +313,10 @@ fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
     "/dev", "/boot", "/bin", "/sbin", "/lib", "/lib64",
   ]
   for b in blocked {
-    if canon == b || strings.starts_with(canon, strings.format("{}/", b)) {
-      return false
-    }
+    if canon == b || strings.starts_with(canon, strings.format("{}/", b)) { return false }
   }
   home := trim_trailing_slash(strings.trim(process.environment_or("HOME", "")))
-  if home.len > 0 && is_path_within(home, canon) {
-    return true
-  }
+  if home.len > 0 && is_path_within(home, canon) { return true }
   return is_allowed_workspace_dir(eng, canon)
 }
 
@@ -735,9 +731,7 @@ fn parse_niri_duet_window_id(raw_json: str) u64 in region {
   empty: []NiriWindowInfo
   wins := json.unmarshal_bytes<[]NiriWindowInfo>(trimmed) catch empty
   for w in wins {
-    if w.app_id == "duet" && w.id > 0 {
-      return w.id
-    }
+    if w.app_id == "duet" && w.id > 0 { return w.id }
   }
   return 0
 }
@@ -2734,8 +2728,8 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
       return
     }
     _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
-  }
+      _ = fs.make_directory_all(".duet") catch {}
+    }
     audit_gate_enter()
     defer audit_gate_leave()
     prev := read_text_capped(".duet/approval-audit.jsonl", 256 * KiB) catch ""
@@ -2832,7 +2826,9 @@ fn generate_upload_thumbnail(src_path: str, thumb_path: str, max_px: i64) bool i
     abs_thumb = strings.format("{}/{}", cwd, thumb_path)
   }
   abs_tmp := strings.format("{}.{}.tmp.webp", abs_thumb, generate_random_hex(8))
-  defer { _ = fs.remove(abs_tmp) catch {} }
+  defer {
+    _ = fs.remove(abs_tmp) catch {}
+  }
   size_arg := strings.format("{}x{}", max_px, max_px)
   // Prefer vipsthumbnail (~8ms, ~5 MB RAM, crisp WebP output), fall back to ffmpeg.
   // Write to a unique temp sibling and atomically rename into place so concurrent readers never see half-written files.
@@ -3576,7 +3572,7 @@ fn api_terminals_read(response: *http.Response, request: *const http.Request, ap
 }
 
 fn api_terminals_stream(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
+  region stream(label: "http.term_stream", limit: 256 * KiB) {
     id := try http.param(request, "id")
 
     cursor: u64 = 0
@@ -3630,7 +3626,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     waited_once := false
 
     for {
-      region {
+      region tick(label: "http.term_tick", limit: 128 * KiB) {
         sync.lock(&app.eng.term_lock)
         idx := find_terminal_slot_locked(app.eng, id)
         if idx < 0 {
@@ -3695,7 +3691,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
 }
 
 fn api_stream(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
+  region stream(label: "http.sse_stream", limit: 256 * KiB) {
     // Support Last-Event-ID header or ?after=<id> query parameter for seamless reconnect.
     cursor: i64 = 0
     had_client_cursor := false
@@ -3771,7 +3767,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
 
     waited_once := false
     for {
-      region {
+      region tick(label: "http.sse_tick", limit: 8 * MiB) {
         // Snapshot last_event_id BEFORE unlocked get_events_after so concurrent emissions
         // between get_events_after and locking eng.lock are NEVER skipped.
         sync.lock(&app.eng.lock)
@@ -3781,7 +3777,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         events := get_events_after(app.eng, cursor, 100)
         if events.len > 0 {
           for ev in events {
-            region scratch {
+            region scratch(label: "http.sse_event", limit: 4 * MiB) {
               id_buf: [32]u8
               id_text := #cast(str, fmt.i64_decimal_to(id_buf[..], ev.id))
               encoded := json.marshal<EventRecord>(ev) catch {
@@ -3811,7 +3807,10 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
               }
               target_buf := frame_buf
               if encoded.len + 512 > frame_buf.len {
-                target_buf = #alloc([]u8, encoded.len + 512)
+                target_buf = #try_alloc([]u8, encoded.len + 512) catch {
+                  cursor = ev.id
+                  continue
+                }
               }
               frame := http.sse_event(target_buf, "duet", id_text, encoded) catch {
                 cursor = ev.id
@@ -3876,7 +3875,7 @@ fn parse_note_request(body: str) NoteRequest in region {
 }
 
 fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
-  region {
+  region server_app(label: "duet.server") {
     has_assets := eng.web_dir.len > 0 && fs.exists(strings.format("{}/index.html", eng.web_dir))
 
     app := #alloc(ServerApp)
@@ -3884,292 +3883,297 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     app.has_assets = has_assets
     app.port = port
     app.bind_all = true
-    ui_tok := generate_random_hex(32)
-    app.ui_session_len = copy_fixed(app.ui_session_token[..], ui_tok)
+    tok_buf: [512]u8
+    region tok_sec(tok_buf[..], label: "server.ui_session_init", zero_on_exit: true) {
+      ui_tok := generate_random_hex(32)
+      app.ui_session_len = copy_fixed(app.ui_session_token[..], ui_tok)
+    }
     app.conn_lock = sync.mutex()
     init_pair_rate_limiter()
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 
-  routes: [248]http.Route<ServerApp> = [
-    http.get<ServerApp>("/api/health", api_health),
-    http.get<ServerApp>("/api/bootstrap", api_bootstrap),
-    http.get<ServerApp>("/api/usage", api_usage_summary),
-    http.post<ServerApp>("/api/runs/:id/tasks", api_run_tasks_update),
-    http.post<ServerApp>("/api/runs/:id/loop", api_run_loop),
-    http.post<ServerApp>("/api/diff/audit", api_diff_audit),
-    http.post<ServerApp>("/api/runs/:id/rewind-branch", api_run_rewind_branch),
-    http.get<ServerApp>("/api/issues", api_issues_list),
-    http.post<ServerApp>("/api/bridge/test", api_bridge_test),
-    http.post<ServerApp>("/api/race/scorecard", api_race_scorecard),
-    http.post<ServerApp>("/api/race/adopt", api_race_adopt),
-    http.get<ServerApp>("/api/vcs/conflicts", api_vcs_conflicts),
-    http.post<ServerApp>("/api/vcs/merge-worktree", api_vcs_merge_worktree),
-    http.post<ServerApp>("/api/webhooks/trigger", api_webhook_trigger),
-    http.get<ServerApp>("/api/knowledge", api_knowledge_get),
-    http.put<ServerApp>("/api/knowledge", api_knowledge_save),
-    http.get<ServerApp>("/api/analytics", api_analytics),
-    http.post<ServerApp>("/api/html/preview", api_html_preview),
-    http.get<ServerApp>("/api/browser/status", api_browser_status),
-    http.post<ServerApp>("/api/browser/command", api_browser_command),
-    http.get<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_get),
-    http.post<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_set),
-    http.get<ServerApp>("/api/prs/:number/checks", api_prs_checks),
-    http.post<ServerApp>("/api/prs/:number/rerun", api_prs_rerun),
-    http.post<ServerApp>("/api/runs/:id/html-render", api_run_html_render),
-    http.get<ServerApp>("/api/runs/:id/prompts", api_run_prompts_list),
-    http.post<ServerApp>("/api/runs/:id/prompts", api_run_prompts_create),
-    http.get<ServerApp>("/api/runs/:id/prompts/:pid", api_run_prompt_get),
-    http.post<ServerApp>("/api/runs/:id/prompts/:pid/answer", api_run_prompt_answer),
-    http.post<ServerApp>("/api/runs/:id/prompts/:pid/dismiss", api_run_prompt_dismiss),
-    http.get<ServerApp>("/api/connect/status", api_connect_status),
-    http.post<ServerApp>("/api/connect/pair", api_connect_pair),
-    http.post<ServerApp>("/api/connect/claim", api_connect_claim),
-    http.delete<ServerApp>("/api/connect/devices/:id", api_connect_device_revoke),
-    http.post<ServerApp>("/api/connect/public-url", api_connect_public_url),
-    http.post<ServerApp>("/api/connect/push-token", api_connect_push_token),
-    http.post<ServerApp>("/api/connect/tailscale-serve", api_connect_tailscale_serve),
-    http.get<ServerApp>("/api/connect/remotes", api_connect_remotes_list),
-    http.post<ServerApp>("/api/connect/remotes/pair", api_connect_remotes_pair),
-    http.delete<ServerApp>("/api/connect/remotes/:id", api_connect_remotes_delete),
-    http.post<ServerApp>("/api/connect/remotes/:id/launch", api_connect_remotes_launch),
-    http.get<ServerApp>("/api/connect/remotes/:id/session", api_connect_remote_session),
-    http.get<ServerApp>("/api/connect/relay", api_connect_relay_get),
-    http.post<ServerApp>("/api/connect/relay", api_connect_relay_save),
-    http.get<ServerApp>("/api/sync/state", api_sync_state_get),
-    http.put<ServerApp>("/api/sync/state", api_sync_state_save),
-    http.get<ServerApp>("/api/queued", api_queued_list),
-    http.put<ServerApp>("/api/runs/:id/queue", api_run_queue_save),
-    http.post<ServerApp>("/api/runs/:id/queue/claim", api_run_queue_claim),
-    http.get<ServerApp>("/api/import/scan", api_import_scan),
-    http.post<ServerApp>("/api/import/apply", api_import_apply),
-    http.post<ServerApp>("/api/import/file", api_import_file),
-    http.post<ServerApp>("/api/import/sync", api_import_sync_all),
-    http.get<ServerApp>("/api/computer/status", api_computer_status),
-    http.post<ServerApp>("/api/computer/screenshot", api_computer_screenshot),
-    http.post<ServerApp>("/api/computer/action", api_computer_action),
-    http.post<ServerApp>("/api/computer/safety", api_computer_safety),
-    http.get<ServerApp>("/api/providers", api_providers),
-    http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
-    http.delete<ServerApp>("/api/providers/:id", api_provider_delete),
-    http.post<ServerApp>("/api/providers/:id/default", api_provider_set_default),
-    http.get<ServerApp>("/api/discovery", api_discovery_get),
-    http.post<ServerApp>("/api/discovery/check-updates", api_discovery_check_updates),
-    http.post<ServerApp>("/api/discovery/update", api_discovery_update),
-    http.get<ServerApp>("/api/config", api_config_get),
-    http.post<ServerApp>("/api/config", api_config_save),
-    http.post<ServerApp>("/api/config/open", api_config_open),
-    http.get<ServerApp>("/api/settings", api_settings_get),
-    http.put<ServerApp>("/api/settings", api_settings_save),
-    http.get<ServerApp>("/api/permissions/audit", api_permissions_audit_get),
-    http.post<ServerApp>("/api/permissions/audit", api_permissions_audit_post),
-    http.post<ServerApp>("/api/permissions/revoke", api_permissions_revoke),
-    http.get<ServerApp>("/api/connections", api_connections_list),
-    http.post<ServerApp>("/api/connections", api_connections_upsert),
-    http.post<ServerApp>("/api/connections/:id/toggle", api_connections_toggle),
-    http.post<ServerApp>("/api/connections/:id/test", api_connections_test),
-    http.delete<ServerApp>("/api/connections/:id", api_connections_delete),
-    http.get<ServerApp>("/api/jj/status", api_jj_status),
-    http.post<ServerApp>("/api/jj/action", api_jj_action),
-    http.get<ServerApp>("/api/vcs/ship-status", api_vcs_ship_status),
-    http.post<ServerApp>("/api/vcs/commit", api_vcs_commit),
-    http.post<ServerApp>("/api/vcs/pr-create", api_vcs_pr_create),
-    http.get<ServerApp>("/api/workflows", api_workflows),
-    http.post<ServerApp>("/api/workflows", api_workflows_save),
-    http.delete<ServerApp>("/api/workflows/:name", api_workflows_delete),
-    http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
-    http.get<ServerApp>("/api/lab/languages", api_lab_languages),
-    http.post<ServerApp>("/api/lab/run", api_lab_run),
-    http.get<ServerApp>("/api/files/tree", api_files_tree),
-    http.get<ServerApp>("/api/files/read", api_files_read),
-    http.post<ServerApp>("/api/files/write", api_files_write),
-    http.get<ServerApp>("/api/files/search", api_files_search),
-    http.get<ServerApp>("/api/projects/discover", api_projects_discover),
-    http.post<ServerApp>("/api/projects/create", api_projects_create),
-    http.get<ServerApp>("/api/projects/context", api_projects_context),
-    http.post<ServerApp>("/api/projects/verify", api_projects_verify),
-    http.get<ServerApp>("/api/skills", api_skills_list),
-    http.get<ServerApp>("/api/skills/read", api_skills_read),
-    http.get<ServerApp>("/api/commands", api_commands_list),
-    http.get<ServerApp>("/api/commands/read", api_commands_read),
-    http.get<ServerApp>("/api/git/overview", api_git_overview),
-    http.get<ServerApp>("/api/git/diff", api_git_file_diff),
-    http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
-    http.post<ServerApp>("/api/git/file-action", api_git_file_action),
-    http.get<ServerApp>("/api/git/branches", api_git_branches),
-    http.post<ServerApp>("/api/git/branch", api_git_branch_action),
-    http.post<ServerApp>("/api/git/stash", api_git_stash_action),
-    http.post<ServerApp>("/api/git/hunk-action", api_git_hunk_action),
-    http.post<ServerApp>("/api/git/commit-message", api_git_commit_message),
-    http.get<ServerApp>("/api/projects/config", api_projects_config),
-    http.get<ServerApp>("/api/budget/status", api_budget_status),
-    http.post<ServerApp>("/api/notify", api_desktop_notify),
-    http.post<ServerApp>("/api/open-dir", api_open_dir),
-    http.post<ServerApp>("/api/open-url", api_open_url),
-    http.get<ServerApp>("/api/memory", api_memory_get),
-    http.put<ServerApp>("/api/memory", api_memory_upsert),
-    http.get<ServerApp>("/api/workspaces", api_workspaces_list),
-    http.post<ServerApp>("/api/ui/open-pane", api_ui_open_pane),
-    http.post<ServerApp>("/api/ui/theme-bg", api_ui_theme_bg),
-    http.get<ServerApp>("/api/prs", api_prs_list),
-    http.get<ServerApp>("/api/prs/inspect", api_prs_inspect),
-    http.post<ServerApp>("/api/prs/merge", api_prs_merge),
-    http.post<ServerApp>("/api/prs/ready", api_prs_ready),
-    http.post<ServerApp>("/api/prs/rerun", api_prs_rerun_target),
-    http.get<ServerApp>("/api/prs/:number", api_prs_detail),
-    http.post<ServerApp>("/api/uploads", api_upload_create),
-    http.get<ServerApp>("/api/uploads/:name", api_upload_serve),
-    http.post<ServerApp>("/api/uploads/:name/open", api_upload_open),
-    http.post<ServerApp>("/api/voice/transcribe", api_voice_transcribe),
-    http.get<ServerApp>("/api/schedules", api_schedules_list),
-    http.post<ServerApp>("/api/schedules", api_schedules_create),
-    http.post<ServerApp>("/api/schedules/:id/toggle", api_schedules_toggle),
-    http.delete<ServerApp>("/api/schedules/:id", api_schedules_delete),
-    http.get<ServerApp>("/api/runs", api_runs_list),
-    http.post<ServerApp>("/api/runs", api_runs_create),
-    http.get<ServerApp>("/api/runs/search", api_runs_search),
-    http.post<ServerApp>("/api/runs/settle-all", api_runs_settle_all),
-    http.get<ServerApp>("/api/runs/:id", api_run_detail),
-    http.delete<ServerApp>("/api/runs/:id", api_run_delete),
-    http.get<ServerApp>("/api/runs/:id/settle-info", api_run_settle_info),
-    http.post<ServerApp>("/api/runs/:id/settle", api_run_settle),
-    http.post<ServerApp>("/api/runs/:id/meta", api_run_meta),
-    http.post<ServerApp>("/api/runs/:id/fork", api_run_fork),
-    http.post<ServerApp>("/api/runs/:id/compact", api_run_compact),
-    http.get<ServerApp>("/api/runs/:id/export", api_run_export),
-    http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
-    http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
-    http.post<ServerApp>("/api/runs/:id/promote", api_run_promote),
-    http.post<ServerApp>("/api/runs/:id/launch-thread", api_run_launch_thread),
-    http.get<ServerApp>("/api/runs/:id/board", api_run_board_list),
-    http.post<ServerApp>("/api/runs/:id/board", api_run_board_post),
-    http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
-    http.post<ServerApp>("/api/runs/:id/sync", api_run_sync),
-    http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
-    http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
-    http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),
-    http.post<ServerApp>("/api/runs/:id/workspace", api_run_workspace),
-    http.post<ServerApp>("/api/runs/:id/cancel", api_run_cancel),
-    http.post<ServerApp>("/api/runs/:id/steer", api_run_steer),
-    http.post<ServerApp>("/api/runs/:id/steps/:step/approve", api_step_approve),
-    http.post<ServerApp>("/api/runs/:id/steps/:step/reject", api_step_reject),
-    http.post<ServerApp>("/api/runs/:id/steps/:step/retry", api_step_retry),
-    http.get<ServerApp>("/api/stream", api_stream),
-    http.get<ServerApp>("/api/terminals", api_terminals_list),
-    http.post<ServerApp>("/api/terminals", api_terminals_create),
-    http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
-    http.get<ServerApp>("/api/terminals/:id/read", api_terminals_read),
-    http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
-    http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
-    http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),
-    http.delete<ServerApp>("/api/terminals/:id", api_terminals_delete),
-    // Secrets Vault (0600 + 1Password), Diagnostics, Maintenance, Editors, PortScanner, SSH, Guest, About
-    http.get<ServerApp>("/api/secrets", api_secrets_list),
-    http.put<ServerApp>("/api/secrets", api_secrets_upsert),
-    http.delete<ServerApp>("/api/secrets/:key", api_secrets_delete),
-    http.post<ServerApp>("/api/secrets/test", api_secrets_test),
-    http.get<ServerApp>("/api/diagnostics/resources", api_diagnostics_resources),
-    http.post<ServerApp>("/api/diagnostics/kill", api_diagnostics_kill),
-    http.get<ServerApp>("/api/maintenance/storage", api_maintenance_storage),
-    http.post<ServerApp>("/api/maintenance/vacuum", api_maintenance_vacuum),
-    http.post<ServerApp>("/api/maintenance/cleanup", api_maintenance_cleanup),
-    http.get<ServerApp>("/api/editors", api_editors_list),
-    http.post<ServerApp>("/api/editors/open", api_editors_open),
-    http.get<ServerApp>("/api/ports", api_ports_scan),
-    http.get<ServerApp>("/api/ssh-hosts", api_ssh_hosts_list),
-    http.get<ServerApp>("/api/guest/shares", api_guest_shares_list),
-    http.post<ServerApp>("/api/guest/shares", api_guest_share_create),
-    http.delete<ServerApp>("/api/guest/shares/:token", api_guest_share_revoke),
-    http.get<ServerApp>("/api/guest/state", api_guest_state),
-    http.post<ServerApp>("/api/guest/message", api_guest_message_post),
-    http.get<ServerApp>("/api/guest/:token/state", api_guest_state),
-    http.post<ServerApp>("/api/guest/:token/message", api_guest_message_post),
-    http.post<ServerApp>("/api/guest/messages/:mid/approve", api_guest_message_decide),
-    http.post<ServerApp>("/api/guest/messages/:mid/deny", api_guest_message_decide),
-    http.get<ServerApp>("/api/about", api_about_get),
-    http.post<ServerApp>("/api/cli/install-path", api_cli_install_path),
-    // Git Sync, Clone, Commits, Full PR Reviews, Stacks, Guides, Issues, Rich File Previewers, Devices
-    http.get<ServerApp>("/api/git/sync-status", api_git_sync_status),
-    http.post<ServerApp>("/api/git/push", api_git_sync_action),
-    http.post<ServerApp>("/api/git/pull", api_git_sync_action),
-    http.post<ServerApp>("/api/git/fetch", api_git_sync_action),
-    http.post<ServerApp>("/api/git/rebase", api_git_sync_action),
-    http.post<ServerApp>("/api/git/clone", api_git_clone),
-    http.get<ServerApp>("/api/git/commits", api_git_commits),
-    http.get<ServerApp>("/api/git/commit-diff", api_git_commit_diff),
-    http.post<ServerApp>("/api/git/checkout-pr", api_git_checkout_pr),
-    http.get<ServerApp>("/api/prs/:number/full", api_prs_full),
-    http.post<ServerApp>("/api/prs/:number/comment", api_prs_review_action),
-    http.post<ServerApp>("/api/prs/:number/review", api_prs_review_action),
-    http.post<ServerApp>("/api/prs/:number/reply", api_prs_review_action),
-    http.post<ServerApp>("/api/prs/:number/resolve", api_prs_review_action),
-    http.post<ServerApp>("/api/prs/:number/react", api_prs_review_action),
-    http.post<ServerApp>("/api/prs/:number/mutate", api_prs_mutate),
-    http.post<ServerApp>("/api/prs/link", api_prs_link),
-    http.post<ServerApp>("/api/prs/:number/guide", api_prs_guide_save),
-    http.get<ServerApp>("/api/issues/detail", api_issues_detail),
-    http.post<ServerApp>("/api/issues/mutate", api_issues_mutate),
-    http.get<ServerApp>("/api/files/tree-dir", api_files_tree_dir),
-    http.post<ServerApp>("/api/files/ops", api_files_ops),
-    http.get<ServerApp>("/api/files/raw", api_files_raw),
-    http.get<ServerApp>("/api/files/inspect", api_files_inspect),
-    http.get<ServerApp>("/api/devices", api_devices_list),
-    http.post<ServerApp>("/api/devices/action", api_devices_action),
-    // Triage, Snooze, Archive Vault, Bulk Actions, Groups, Saved Views, Project Meta, Usage Dashboard, Providers, Schedules, Workflow Queue
-    http.post<ServerApp>("/api/runs/:id/snooze", api_run_snooze),
-    http.post<ServerApp>("/api/runs/:id/wake", api_run_wake),
-    http.post<ServerApp>("/api/runs/:id/vault-archive", api_run_vault_archive),
-    http.post<ServerApp>("/api/runs/:id/vault-unarchive", api_run_vault_archive),
-    http.get<ServerApp>("/api/vault/archived", api_vault_archived_list),
-    http.post<ServerApp>("/api/runs/bulk", api_runs_bulk),
-    http.post<ServerApp>("/api/runs/:id/regenerate-title", api_run_regenerate_title),
-    http.post<ServerApp>("/api/runs/:id/suggest-prompt", api_run_suggest_prompt),
-    http.post<ServerApp>("/api/runs/:id/plans/save-file", api_run_plans_save_file),
-    http.get<ServerApp>("/api/thread-groups", api_thread_groups_list),
-    http.post<ServerApp>("/api/thread-groups", api_thread_groups_upsert),
-    http.delete<ServerApp>("/api/thread-groups/:id", api_thread_groups_delete),
-    http.get<ServerApp>("/api/saved-views", api_saved_views_list),
-    http.post<ServerApp>("/api/saved-views", api_saved_views_upsert),
-    http.delete<ServerApp>("/api/saved-views/:id", api_saved_views_delete),
-    http.get<ServerApp>("/api/projects/meta", api_project_meta_list),
-    http.put<ServerApp>("/api/projects/meta", api_project_meta_upsert),
-    http.get<ServerApp>("/api/usage/dashboard", api_usage_dashboard),
-    http.put<ServerApp>("/api/usage/pricing", api_usage_pricing_save),
-    http.get<ServerApp>("/api/provider-instances", api_provider_instances_list),
-    http.post<ServerApp>("/api/provider-instances", api_provider_instances_upsert),
-    http.delete<ServerApp>("/api/provider-instances/:id", api_provider_instances_delete),
-    http.get<ServerApp>("/api/mcp/discovered", api_mcp_discovered),
-    http.put<ServerApp>("/api/schedules/:id", api_schedules_update),
-    http.get<ServerApp>("/api/schedules/:id/deliveries", api_schedules_deliveries),
-    http.get<ServerApp>("/api/workflows/questions", api_workflow_questions_list),
-    http.post<ServerApp>("/api/workflows/questions/:id/answer", api_workflow_question_answer),
-  ]
-  app.router = http.router<ServerApp>(routes[..], app)
-  app.router.fallback = serve_static_fallback
-  start_scheduler_loop(eng)
-  start_relay_tunnel(eng, port)
+    routes: [248]http.Route<ServerApp> = [
+      http.get<ServerApp>("/api/health", api_health),
+      http.get<ServerApp>("/api/bootstrap", api_bootstrap),
+      http.get<ServerApp>("/api/usage", api_usage_summary),
+      http.post<ServerApp>("/api/runs/:id/tasks", api_run_tasks_update),
+      http.post<ServerApp>("/api/runs/:id/loop", api_run_loop),
+      http.post<ServerApp>("/api/diff/audit", api_diff_audit),
+      http.post<ServerApp>("/api/runs/:id/rewind-branch", api_run_rewind_branch),
+      http.get<ServerApp>("/api/issues", api_issues_list),
+      http.post<ServerApp>("/api/bridge/test", api_bridge_test),
+      http.post<ServerApp>("/api/race/scorecard", api_race_scorecard),
+      http.post<ServerApp>("/api/race/adopt", api_race_adopt),
+      http.get<ServerApp>("/api/vcs/conflicts", api_vcs_conflicts),
+      http.post<ServerApp>("/api/vcs/merge-worktree", api_vcs_merge_worktree),
+      http.post<ServerApp>("/api/webhooks/trigger", api_webhook_trigger),
+      http.get<ServerApp>("/api/knowledge", api_knowledge_get),
+      http.put<ServerApp>("/api/knowledge", api_knowledge_save),
+      http.get<ServerApp>("/api/analytics", api_analytics),
+      http.post<ServerApp>("/api/html/preview", api_html_preview),
+      http.get<ServerApp>("/api/browser/status", api_browser_status),
+      http.post<ServerApp>("/api/browser/command", api_browser_command),
+      http.get<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_get),
+      http.post<ServerApp>("/api/prs/:number/viewed", api_prs_viewed_set),
+      http.get<ServerApp>("/api/prs/:number/checks", api_prs_checks),
+      http.post<ServerApp>("/api/prs/:number/rerun", api_prs_rerun),
+      http.post<ServerApp>("/api/runs/:id/html-render", api_run_html_render),
+      http.get<ServerApp>("/api/runs/:id/prompts", api_run_prompts_list),
+      http.post<ServerApp>("/api/runs/:id/prompts", api_run_prompts_create),
+      http.get<ServerApp>("/api/runs/:id/prompts/:pid", api_run_prompt_get),
+      http.post<ServerApp>("/api/runs/:id/prompts/:pid/answer", api_run_prompt_answer),
+      http.post<ServerApp>("/api/runs/:id/prompts/:pid/dismiss", api_run_prompt_dismiss),
+      http.get<ServerApp>("/api/connect/status", api_connect_status),
+      http.post<ServerApp>("/api/connect/pair", api_connect_pair),
+      http.post<ServerApp>("/api/connect/claim", api_connect_claim),
+      http.delete<ServerApp>("/api/connect/devices/:id", api_connect_device_revoke),
+      http.post<ServerApp>("/api/connect/public-url", api_connect_public_url),
+      http.post<ServerApp>("/api/connect/push-token", api_connect_push_token),
+      http.post<ServerApp>("/api/connect/tailscale-serve", api_connect_tailscale_serve),
+      http.get<ServerApp>("/api/connect/remotes", api_connect_remotes_list),
+      http.post<ServerApp>("/api/connect/remotes/pair", api_connect_remotes_pair),
+      http.delete<ServerApp>("/api/connect/remotes/:id", api_connect_remotes_delete),
+      http.post<ServerApp>("/api/connect/remotes/:id/launch", api_connect_remotes_launch),
+      http.get<ServerApp>("/api/connect/remotes/:id/session", api_connect_remote_session),
+      http.get<ServerApp>("/api/connect/relay", api_connect_relay_get),
+      http.post<ServerApp>("/api/connect/relay", api_connect_relay_save),
+      http.get<ServerApp>("/api/sync/state", api_sync_state_get),
+      http.put<ServerApp>("/api/sync/state", api_sync_state_save),
+      http.get<ServerApp>("/api/queued", api_queued_list),
+      http.put<ServerApp>("/api/runs/:id/queue", api_run_queue_save),
+      http.post<ServerApp>("/api/runs/:id/queue/claim", api_run_queue_claim),
+      http.get<ServerApp>("/api/import/scan", api_import_scan),
+      http.post<ServerApp>("/api/import/apply", api_import_apply),
+      http.post<ServerApp>("/api/import/file", api_import_file),
+      http.post<ServerApp>("/api/import/sync", api_import_sync_all),
+      http.get<ServerApp>("/api/computer/status", api_computer_status),
+      http.post<ServerApp>("/api/computer/screenshot", api_computer_screenshot),
+      http.post<ServerApp>("/api/computer/action", api_computer_action),
+      http.post<ServerApp>("/api/computer/safety", api_computer_safety),
+      http.get<ServerApp>("/api/providers", api_providers),
+      http.post<ServerApp>("/api/providers/upsert", api_provider_upsert),
+      http.delete<ServerApp>("/api/providers/:id", api_provider_delete),
+      http.post<ServerApp>("/api/providers/:id/default", api_provider_set_default),
+      http.get<ServerApp>("/api/discovery", api_discovery_get),
+      http.post<ServerApp>("/api/discovery/check-updates", api_discovery_check_updates),
+      http.post<ServerApp>("/api/discovery/update", api_discovery_update),
+      http.get<ServerApp>("/api/config", api_config_get),
+      http.post<ServerApp>("/api/config", api_config_save),
+      http.post<ServerApp>("/api/config/open", api_config_open),
+      http.get<ServerApp>("/api/settings", api_settings_get),
+      http.put<ServerApp>("/api/settings", api_settings_save),
+      http.get<ServerApp>("/api/permissions/audit", api_permissions_audit_get),
+      http.post<ServerApp>("/api/permissions/audit", api_permissions_audit_post),
+      http.post<ServerApp>("/api/permissions/revoke", api_permissions_revoke),
+      http.get<ServerApp>("/api/connections", api_connections_list),
+      http.post<ServerApp>("/api/connections", api_connections_upsert),
+      http.post<ServerApp>("/api/connections/:id/toggle", api_connections_toggle),
+      http.post<ServerApp>("/api/connections/:id/test", api_connections_test),
+      http.delete<ServerApp>("/api/connections/:id", api_connections_delete),
+      http.get<ServerApp>("/api/jj/status", api_jj_status),
+      http.post<ServerApp>("/api/jj/action", api_jj_action),
+      http.get<ServerApp>("/api/vcs/ship-status", api_vcs_ship_status),
+      http.post<ServerApp>("/api/vcs/commit", api_vcs_commit),
+      http.post<ServerApp>("/api/vcs/pr-create", api_vcs_pr_create),
+      http.get<ServerApp>("/api/workflows", api_workflows),
+      http.post<ServerApp>("/api/workflows", api_workflows_save),
+      http.delete<ServerApp>("/api/workflows/:name", api_workflows_delete),
+      http.post<ServerApp>("/api/workflows/validate", api_workflows_validate),
+      http.get<ServerApp>("/api/lab/languages", api_lab_languages),
+      http.post<ServerApp>("/api/lab/run", api_lab_run),
+      http.get<ServerApp>("/api/files/tree", api_files_tree),
+      http.get<ServerApp>("/api/files/read", api_files_read),
+      http.post<ServerApp>("/api/files/write", api_files_write),
+      http.get<ServerApp>("/api/files/search", api_files_search),
+      http.get<ServerApp>("/api/projects/discover", api_projects_discover),
+      http.post<ServerApp>("/api/projects/create", api_projects_create),
+      http.get<ServerApp>("/api/projects/context", api_projects_context),
+      http.post<ServerApp>("/api/projects/verify", api_projects_verify),
+      http.get<ServerApp>("/api/skills", api_skills_list),
+      http.get<ServerApp>("/api/skills/read", api_skills_read),
+      http.get<ServerApp>("/api/commands", api_commands_list),
+      http.get<ServerApp>("/api/commands/read", api_commands_read),
+      http.get<ServerApp>("/api/git/overview", api_git_overview),
+      http.get<ServerApp>("/api/git/diff", api_git_file_diff),
+      http.get<ServerApp>("/api/git/diffstat", api_git_diffstat),
+      http.post<ServerApp>("/api/git/file-action", api_git_file_action),
+      http.get<ServerApp>("/api/git/branches", api_git_branches),
+      http.post<ServerApp>("/api/git/branch", api_git_branch_action),
+      http.post<ServerApp>("/api/git/stash", api_git_stash_action),
+      http.post<ServerApp>("/api/git/hunk-action", api_git_hunk_action),
+      http.post<ServerApp>("/api/git/commit-message", api_git_commit_message),
+      http.get<ServerApp>("/api/projects/config", api_projects_config),
+      http.get<ServerApp>("/api/budget/status", api_budget_status),
+      http.post<ServerApp>("/api/notify", api_desktop_notify),
+      http.post<ServerApp>("/api/open-dir", api_open_dir),
+      http.post<ServerApp>("/api/open-url", api_open_url),
+      http.get<ServerApp>("/api/memory", api_memory_get),
+      http.put<ServerApp>("/api/memory", api_memory_upsert),
+      http.get<ServerApp>("/api/workspaces", api_workspaces_list),
+      http.post<ServerApp>("/api/ui/open-pane", api_ui_open_pane),
+      http.post<ServerApp>("/api/ui/theme-bg", api_ui_theme_bg),
+      http.get<ServerApp>("/api/prs", api_prs_list),
+      http.get<ServerApp>("/api/prs/inspect", api_prs_inspect),
+      http.post<ServerApp>("/api/prs/merge", api_prs_merge),
+      http.post<ServerApp>("/api/prs/ready", api_prs_ready),
+      http.post<ServerApp>("/api/prs/rerun", api_prs_rerun_target),
+      http.get<ServerApp>("/api/prs/:number", api_prs_detail),
+      http.post<ServerApp>("/api/uploads", api_upload_create),
+      http.get<ServerApp>("/api/uploads/:name", api_upload_serve),
+      http.post<ServerApp>("/api/uploads/:name/open", api_upload_open),
+      http.post<ServerApp>("/api/voice/transcribe", api_voice_transcribe),
+      http.get<ServerApp>("/api/schedules", api_schedules_list),
+      http.post<ServerApp>("/api/schedules", api_schedules_create),
+      http.post<ServerApp>("/api/schedules/:id/toggle", api_schedules_toggle),
+      http.delete<ServerApp>("/api/schedules/:id", api_schedules_delete),
+      http.get<ServerApp>("/api/runs", api_runs_list),
+      http.post<ServerApp>("/api/runs", api_runs_create),
+      http.get<ServerApp>("/api/runs/search", api_runs_search),
+      http.post<ServerApp>("/api/runs/settle-all", api_runs_settle_all),
+      http.get<ServerApp>("/api/runs/:id", api_run_detail),
+      http.delete<ServerApp>("/api/runs/:id", api_run_delete),
+      http.get<ServerApp>("/api/runs/:id/settle-info", api_run_settle_info),
+      http.post<ServerApp>("/api/runs/:id/settle", api_run_settle),
+      http.post<ServerApp>("/api/runs/:id/meta", api_run_meta),
+      http.post<ServerApp>("/api/runs/:id/fork", api_run_fork),
+      http.post<ServerApp>("/api/runs/:id/compact", api_run_compact),
+      http.get<ServerApp>("/api/runs/:id/export", api_run_export),
+      http.post<ServerApp>("/api/runs/:id/handoff", api_run_handoff),
+      http.post<ServerApp>("/api/runs/:id/delegate", api_run_delegate),
+      http.post<ServerApp>("/api/runs/:id/promote", api_run_promote),
+      http.post<ServerApp>("/api/runs/:id/launch-thread", api_run_launch_thread),
+      http.get<ServerApp>("/api/runs/:id/board", api_run_board_list),
+      http.post<ServerApp>("/api/runs/:id/board", api_run_board_post),
+      http.post<ServerApp>("/api/runs/:id/resume", api_run_resume),
+      http.post<ServerApp>("/api/runs/:id/sync", api_run_sync),
+      http.post<ServerApp>("/api/runs/:id/rewind", api_run_rewind),
+      http.post<ServerApp>("/api/runs/:id/archive", api_run_archive),
+      http.post<ServerApp>("/api/runs/:id/unarchive", api_run_unarchive),
+      http.post<ServerApp>("/api/runs/:id/workspace", api_run_workspace),
+      http.post<ServerApp>("/api/runs/:id/cancel", api_run_cancel),
+      http.post<ServerApp>("/api/runs/:id/steer", api_run_steer),
+      http.post<ServerApp>("/api/runs/:id/steps/:step/approve", api_step_approve),
+      http.post<ServerApp>("/api/runs/:id/steps/:step/reject", api_step_reject),
+      http.post<ServerApp>("/api/runs/:id/steps/:step/retry", api_step_retry),
+      http.get<ServerApp>("/api/stream", api_stream),
+      http.get<ServerApp>("/api/terminals", api_terminals_list),
+      http.post<ServerApp>("/api/terminals", api_terminals_create),
+      http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
+      http.get<ServerApp>("/api/terminals/:id/read", api_terminals_read),
+      http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
+      http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
+      http.post<ServerApp>("/api/terminals/:id/resize", api_terminals_resize),
+      http.delete<ServerApp>("/api/terminals/:id", api_terminals_delete),
+      // Secrets Vault (0600 + 1Password), Diagnostics, Maintenance, Editors, PortScanner, SSH, Guest, About
+      http.get<ServerApp>("/api/secrets", api_secrets_list),
+      http.put<ServerApp>("/api/secrets", api_secrets_upsert),
+      http.delete<ServerApp>("/api/secrets/:key", api_secrets_delete),
+      http.post<ServerApp>("/api/secrets/test", api_secrets_test),
+      http.get<ServerApp>("/api/diagnostics/resources", api_diagnostics_resources),
+      http.post<ServerApp>("/api/diagnostics/kill", api_diagnostics_kill),
+      http.get<ServerApp>("/api/maintenance/storage", api_maintenance_storage),
+      http.post<ServerApp>("/api/maintenance/vacuum", api_maintenance_vacuum),
+      http.post<ServerApp>("/api/maintenance/cleanup", api_maintenance_cleanup),
+      http.get<ServerApp>("/api/editors", api_editors_list),
+      http.post<ServerApp>("/api/editors/open", api_editors_open),
+      http.get<ServerApp>("/api/ports", api_ports_scan),
+      http.get<ServerApp>("/api/ssh-hosts", api_ssh_hosts_list),
+      http.get<ServerApp>("/api/guest/shares", api_guest_shares_list),
+      http.post<ServerApp>("/api/guest/shares", api_guest_share_create),
+      http.delete<ServerApp>("/api/guest/shares/:token", api_guest_share_revoke),
+      http.get<ServerApp>("/api/guest/state", api_guest_state),
+      http.post<ServerApp>("/api/guest/message", api_guest_message_post),
+      http.get<ServerApp>("/api/guest/:token/state", api_guest_state),
+      http.post<ServerApp>("/api/guest/:token/message", api_guest_message_post),
+      http.post<ServerApp>("/api/guest/messages/:mid/approve", api_guest_message_decide),
+      http.post<ServerApp>("/api/guest/messages/:mid/deny", api_guest_message_decide),
+      http.get<ServerApp>("/api/about", api_about_get),
+      http.post<ServerApp>("/api/cli/install-path", api_cli_install_path),
+      // Git Sync, Clone, Commits, Full PR Reviews, Stacks, Guides, Issues, Rich File Previewers, Devices
+      http.get<ServerApp>("/api/git/sync-status", api_git_sync_status),
+      http.post<ServerApp>("/api/git/push", api_git_sync_action),
+      http.post<ServerApp>("/api/git/pull", api_git_sync_action),
+      http.post<ServerApp>("/api/git/fetch", api_git_sync_action),
+      http.post<ServerApp>("/api/git/rebase", api_git_sync_action),
+      http.post<ServerApp>("/api/git/clone", api_git_clone),
+      http.get<ServerApp>("/api/git/commits", api_git_commits),
+      http.get<ServerApp>("/api/git/commit-diff", api_git_commit_diff),
+      http.post<ServerApp>("/api/git/checkout-pr", api_git_checkout_pr),
+      http.get<ServerApp>("/api/prs/:number/full", api_prs_full),
+      http.post<ServerApp>("/api/prs/:number/comment", api_prs_review_action),
+      http.post<ServerApp>("/api/prs/:number/review", api_prs_review_action),
+      http.post<ServerApp>("/api/prs/:number/reply", api_prs_review_action),
+      http.post<ServerApp>("/api/prs/:number/resolve", api_prs_review_action),
+      http.post<ServerApp>("/api/prs/:number/react", api_prs_review_action),
+      http.post<ServerApp>("/api/prs/:number/mutate", api_prs_mutate),
+      http.post<ServerApp>("/api/prs/link", api_prs_link),
+      http.post<ServerApp>("/api/prs/:number/guide", api_prs_guide_save),
+      http.get<ServerApp>("/api/issues/detail", api_issues_detail),
+      http.post<ServerApp>("/api/issues/mutate", api_issues_mutate),
+      http.get<ServerApp>("/api/files/tree-dir", api_files_tree_dir),
+      http.post<ServerApp>("/api/files/ops", api_files_ops),
+      http.get<ServerApp>("/api/files/raw", api_files_raw),
+      http.get<ServerApp>("/api/files/inspect", api_files_inspect),
+      http.get<ServerApp>("/api/devices", api_devices_list),
+      http.post<ServerApp>("/api/devices/action", api_devices_action),
+      // Triage, Snooze, Archive Vault, Bulk Actions, Groups, Saved Views, Project Meta, Usage Dashboard, Providers, Schedules, Workflow Queue
+      http.post<ServerApp>("/api/runs/:id/snooze", api_run_snooze),
+      http.post<ServerApp>("/api/runs/:id/wake", api_run_wake),
+      http.post<ServerApp>("/api/runs/:id/vault-archive", api_run_vault_archive),
+      http.post<ServerApp>("/api/runs/:id/vault-unarchive", api_run_vault_archive),
+      http.get<ServerApp>("/api/vault/archived", api_vault_archived_list),
+      http.post<ServerApp>("/api/runs/bulk", api_runs_bulk),
+      http.post<ServerApp>("/api/runs/:id/regenerate-title", api_run_regenerate_title),
+      http.post<ServerApp>("/api/runs/:id/suggest-prompt", api_run_suggest_prompt),
+      http.post<ServerApp>("/api/runs/:id/plans/save-file", api_run_plans_save_file),
+      http.get<ServerApp>("/api/thread-groups", api_thread_groups_list),
+      http.post<ServerApp>("/api/thread-groups", api_thread_groups_upsert),
+      http.delete<ServerApp>("/api/thread-groups/:id", api_thread_groups_delete),
+      http.get<ServerApp>("/api/saved-views", api_saved_views_list),
+      http.post<ServerApp>("/api/saved-views", api_saved_views_upsert),
+      http.delete<ServerApp>("/api/saved-views/:id", api_saved_views_delete),
+      http.get<ServerApp>("/api/projects/meta", api_project_meta_list),
+      http.put<ServerApp>("/api/projects/meta", api_project_meta_upsert),
+      http.get<ServerApp>("/api/usage/dashboard", api_usage_dashboard),
+      http.put<ServerApp>("/api/usage/pricing", api_usage_pricing_save),
+      http.get<ServerApp>("/api/provider-instances", api_provider_instances_list),
+      http.post<ServerApp>("/api/provider-instances", api_provider_instances_upsert),
+      http.delete<ServerApp>("/api/provider-instances/:id", api_provider_instances_delete),
+      http.get<ServerApp>("/api/mcp/discovered", api_mcp_discovered),
+      http.put<ServerApp>("/api/schedules/:id", api_schedules_update),
+      http.get<ServerApp>("/api/schedules/:id/deliveries", api_schedules_deliveries),
+      http.get<ServerApp>("/api/workflows/questions", api_workflow_questions_list),
+      http.post<ServerApp>("/api/workflows/questions/:id/answer", api_workflow_question_answer),
+    ]
+    app.router = http.router<ServerApp>(routes[..], app)
+    app.router.fallback = serve_static_fallback
+    start_scheduler_loop(eng)
+    start_relay_tunnel(eng, port)
 
-  // Bind on all interfaces (0.0.0.0) so Tailscale & LAN paired devices can connect;
-  // non-loopback /api/* requests strictly require a paired device Bearer token.
-  address := socket.ipv4(0, 0, 0, 0, port)
-  listener := try net.listen_tcp_ipv4(&address, 64)
-  defer net.listener_close(&listener)
+    // Bind on all interfaces (0.0.0.0) so Tailscale & LAN paired devices can connect;
+    // non-loopback /api/* requests strictly require a paired device Bearer token.
+    address := socket.ipv4(0, 0, 0, 0, port)
+    listener := try net.listen_tcp_ipv4(&address, 64)
+    defer net.listener_close(&listener)
 
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
-  }
-  self_pid := strings.trim(fs.read_link("/proc/self") catch "")
-  if self_pid.len > 0 {
-    _ = fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
-  }
-  defer { _ = fs.remove(".duet/serve.pid") catch {} }
+    _ = fs.make_directory_mode(".duet", 0o700) catch {
+      _ = fs.make_directory_all(".duet") catch {}
+    }
+    self_pid := strings.trim(fs.read_link("/proc/self") catch "")
+    if self_pid.len > 0 {
+      _ = fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
+    }
+    defer {
+      _ = fs.remove(".duet/serve.pid") catch {}
+    }
 
-  console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
-  if has_assets {
-    console.println("serving Solid 2.0 UI on-demand from {}", eng.web_dir)
-  } else {
-    console.println("UI bundle not found in {}; run `deck run build-web` or `cd web && bun run dev`", eng.web_dir)
-  }
+    console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
+    if has_assets {
+      console.println("serving Solid 2.0 UI on-demand from {}", eng.web_dir)
+    } else {
+      console.println("UI bundle not found in {}; run `deck run build-web` or `cd web && bun run dev`", eng.web_dir)
+    }
 
     for {
       conn := net.listener_accept(&listener) catch { continue }

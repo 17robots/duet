@@ -49,9 +49,7 @@ fn cu_discover_binary(name: str) str in region {
     }
   }
   sync.unlock(&g_cu_bin_cache.lock)
-  if found_hit {
-    return #clone(strings.from_bytes(path_copy[..copy_len]))
-  }
+  if found_hit { return #clone(strings.from_bytes(path_copy[..copy_len])) }
 
   resolved := discover_binary(name)
   if resolved.len <= 256 {

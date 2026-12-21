@@ -47,9 +47,7 @@ fn find_run_id_by_external_ref_db(eng: *Engine, ext_ref: str) str in region {
   }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, ext_ref) catch false {
-    return sq_text(&stmt, 0)
-  }
+  if sqlite.first(&stmt, ext_ref) catch false { return sq_text(&stmt, 0) }
   return ""
 }
 
@@ -119,42 +117,22 @@ fn ensure_subagent_parent_db(eng: *Engine, child_id: str, parent_id: str) {
 fn get_imported_activity_events_db(eng: *Engine, run_id: str) []EventRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(
-    eng.db,
-    `SELECT COUNT(*) FROM events
-     WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')`,
-  ) catch {
-    empty: []EventRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt, run_id) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []EventRecord
-    return empty
-  }
-  rows := #alloc([]EventRecord, total)
+  rows: [..]EventRecord
   prep := sq_prepare(
     eng.db,
     `SELECT id, run_id, step_id, kind, text, ts
      FROM events
      WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')
      ORDER BY id ASC`,
-  ) catch { return rows[..0] }
+  ) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, run_id) catch { return rows[..0] }
+  sqlite.query(&stmt, run_id) catch { return rows[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_event_row(&stmt)
-    idx += 1
+  for sqlite.next(&stmt) catch false {
+    #push(&rows, read_event_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn clip_utf8_preview(text: str, max_bytes: usize) str in region {
@@ -361,22 +339,9 @@ fn replace_imported_steps_db(
     sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch err { fail err }
 
     // 1. Incremental step diff: keep unchanged historical step-% rows untouched in SQLite.
-    old_steps_total: usize = 0
+    old_steps_list: [..]StepRecord
+    old_step_idx: map[str]usize
     {
-      prep_oc := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'step-%'") catch err {
-        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-        fail err
-      }
-      stmt_oc := prep_oc.statement
-      if sqlite.first(&stmt_oc, run_id) catch false {
-        old_steps_total = #cast(usize, sqlite.integer(&stmt_oc, 0))
-      }
-      sqlite.finalize(&stmt_oc)
-    }
-    old_steps_buf: []StepRecord
-    old_steps_cnt: usize = 0
-    if old_steps_total > 0 {
-      old_steps_buf = #alloc([]StepRecord, old_steps_total)
       prep_os := sq_prepare(
         eng.db,
         `SELECT step_id, title, kind, provider, model, prompt, status, output, error, started_at, finished_at, seq
@@ -392,8 +357,8 @@ fn replace_imported_steps_db(
       sqlite.query(&stmt_os, run_id) catch { q_ok = false }
       if q_ok {
         empty_needs: []str
-        for (sqlite.next(&stmt_os) catch false) && old_steps_cnt < old_steps_buf.len {
-          old_steps_buf[old_steps_cnt] = StepRecord{
+        for sqlite.next(&stmt_os) catch false {
+          rec := StepRecord{
             run_id: run_id,
             step_id: sq_text(&stmt_os, 0),
             title: sq_text(&stmt_os, 1),
@@ -409,24 +374,24 @@ fn replace_imported_steps_db(
             finished_at: sqlite.integer(&stmt_os, 10),
             seq: sqlite.integer(&stmt_os, 11),
           }
-          old_steps_cnt += 1
+          old_step_idx[rec.step_id] = old_steps_list.len
+          #push(&old_steps_list, rec)
         }
         sqlite.done(&stmt_os)
       }
       sqlite.finalize(&stmt_os)
     }
-    old_steps := old_steps_buf[..old_steps_cnt]
+    old_steps := old_steps_list[..]
+
+    new_step_ids: map[str]bool
+    #reserve(&new_step_ids, steps.len)
+    for ns in steps {
+      new_step_ids[ns.step_id] = true
+    }
 
     // Delete any removed step-% rows
     for os in old_steps {
-      still_present := false
-      for ns in steps {
-        if os.step_id == ns.step_id {
-          still_present = true
-          break
-        }
-      }
-      if !still_present {
+      if !(os.step_id in new_step_ids) {
         prep_ds := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2") catch err {
           sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
           fail err
@@ -467,15 +432,13 @@ fn replace_imported_steps_db(
 
     ins_ok := true
     for step in steps {
-      found_idx: isize = -1
-      for os, oi in old_steps {
-        if os.step_id == step.step_id {
-          found_idx = #cast(isize, oi)
-          break
-        }
+      found_old := true
+      oi := old_step_idx[step.step_id] catch {
+        found_old = false
+        break 0
       }
-      if found_idx >= 0 {
-        os := old_steps[#cast(usize, found_idx)]
+      if found_old {
+        os := old_steps[oi]
         if os.title == step.title &&
           os.kind == step.kind &&
           os.provider == step.provider &&
@@ -543,26 +506,8 @@ fn replace_imported_steps_db(
     }
 
     // 2. Read existing activity events and align with sliding-window diff.
-    old_ev_total: usize = 0
+    old_evs_list: [..]EventRecord
     {
-      prep_oec := sq_prepare(
-        eng.db,
-        `SELECT COUNT(*) FROM events
-         WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')`,
-      ) catch err {
-        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-        fail err
-      }
-      stmt_oec := prep_oec.statement
-      if sqlite.first(&stmt_oec, run_id) catch false {
-        old_ev_total = #cast(usize, sqlite.integer(&stmt_oec, 0))
-      }
-      sqlite.finalize(&stmt_oec)
-    }
-    old_evs_buf: []EventRecord
-    old_ev_cnt: usize = 0
-    if old_ev_total > 0 {
-      old_evs_buf = #alloc([]EventRecord, old_ev_total)
       prep_oe := sq_prepare(
         eng.db,
         `SELECT id, step_id, kind, text, ts
@@ -577,25 +522,24 @@ fn replace_imported_steps_db(
       q_ok := true
       sqlite.query(&stmt_oe, run_id) catch { q_ok = false }
       if q_ok {
-        for (sqlite.next(&stmt_oe) catch false) && old_ev_cnt < old_evs_buf.len {
+        for sqlite.next(&stmt_oe) catch false {
           k_raw := sqlite.bytes(&stmt_oe, 2)
           k_static := intern_event_kind(#cast(str, k_raw))
           k_str := if k_static.len > 0 { k_static } else { #clone(#cast(str, k_raw)) }
-          old_evs_buf[old_ev_cnt] = EventRecord{
+          #push(&old_evs_list, EventRecord{
             id: sqlite.integer(&stmt_oe, 0),
             run_id: run_id,
             step_id: sq_text(&stmt_oe, 1),
             kind: k_str,
             text: sq_text(&stmt_oe, 3),
             ts: sqlite.integer(&stmt_oe, 4),
-          }
-          old_ev_cnt += 1
+          })
         }
         sqlite.done(&stmt_oe)
       }
       sqlite.finalize(&stmt_oe)
     }
-    old_evs := old_evs_buf[..old_ev_cnt]
+    old_evs := old_evs_list[..]
 
     // Sliding-window alignment: handles both normal tail append (best_shift = 0)
     // AND 600-item sliding-window shifts (best_shift = 1..K) where older items roll off the front.

@@ -169,7 +169,7 @@ fn claim_pairing_code_db(
   peer_ip: str,
 ) bool {
   now := unix_ms()
-  region {
+  region sec(label: "auth.claim_pairing", limit: 64 * KiB, zero_on_exit: true) {
     stored_tok := hash_device_token(token)
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
@@ -212,7 +212,7 @@ fn claim_pairing_code_db(
 fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
   if token.len < 16 { return false }
   now := unix_ms()
-  region {
+  region sec(label: "auth.verify_token", limit: 64 * KiB, zero_on_exit: true) {
     hashed := hash_device_token(token)
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
@@ -277,20 +277,18 @@ fn list_paired_devices_db(eng: *Engine) []PairedDeviceRecord in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]PairedDeviceRecord, 64)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = PairedDeviceRecord{
+  rows: [..]PairedDeviceRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < 64 {
+    #push(&rows, PairedDeviceRecord{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       platform: sq_text(&stmt, 2),
       last_ip: sq_text(&stmt, 3),
       created_at: sqlite.integer(&stmt, 4),
       last_seen_at: sqlite.integer(&stmt, 5),
-    }
-    cnt += 1
+    })
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn revoke_paired_device_db(eng: *Engine, id: str) bool {
@@ -412,7 +410,7 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
 
 fn save_device_push_token_db(eng: *Engine, bearer_token: str, push_token: str) bool {
   if bearer_token.len < 16 || push_token.len == 0 { return false }
-  region {
+  region sec(label: "auth.save_push_token", limit: 64 * KiB, zero_on_exit: true) {
     hashed := hash_device_token(bearer_token)
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
@@ -456,16 +454,14 @@ fn list_active_push_tokens_db(eng: *Engine) []str in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]str, 32)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+  rows: [..]str
+  for (sqlite.next(&stmt) catch false) && rows.len < 32 {
     tok := sq_text(&stmt, 0)
     if tok.len > 0 {
-      buf[cnt] = tok
-      cnt += 1
+      #push(&rows, tok)
     }
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn upsert_linked_host_db(eng: *Engine, id: str, name: str, url: str, token: str) bool {
@@ -500,18 +496,16 @@ fn list_linked_hosts_db(eng: *Engine) []LinkedRemoteHost in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]LinkedRemoteHost, 32)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = LinkedRemoteHost{
+  rows: [..]LinkedRemoteHost
+  for (sqlite.next(&stmt) catch false) && rows.len < 32 {
+    #push(&rows, LinkedRemoteHost{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       url: sq_text(&stmt, 2),
       created_at: sqlite.integer(&stmt, 3),
-    }
-    cnt += 1
+    })
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn get_linked_host_token_db(eng: *Engine, id: str, out_url: *str) str in region {
@@ -539,26 +533,9 @@ fn delete_linked_host_db(eng: *Engine, id: str) bool {
   return true
 }
 
-fn qbuf_append(buf: *[]u8, len: *usize, s: str) in region {
-  if s.len == 0 { return }
-  need := len.* + s.len
-  if need > buf.*.len {
-    new_cap := if buf.*.len > 0 { buf.*.len * 2 } else { 256 }
-    for new_cap < need { new_cap *= 2 }
-    next := #alloc([]u8, new_cap)
-    if len.* > 0 {
-      _ = slice.copy<u8>(next[..len.*], buf.*[..len.*])
-    }
-    buf.* = next
-  }
-  _ = slice.copy<u8>(buf.*[len.*..need], #cast([]const u8, s))
-  len.* = need
-}
-
 fn read_run_queued_items_json_locked(eng: *Engine, run_id: str) str in region {
-  buf := #alloc([]u8, 256)
-  pos: usize = 0
-  qbuf_append(&buf, &pos, "[")
+  b := strings.make_builder(256)
+  strings.push_byte(&b, '[')
   prep := sq_prepare(
     eng.db,
     "SELECT item_json FROM run_queued_messages WHERE run_id = ?1 ORDER BY position ASC, rowid ASC",
@@ -573,12 +550,12 @@ fn read_run_queued_items_json_locked(eng: *Engine, run_id: str) str in region {
   for sqlite.next(&stmt) catch false {
     raw := strings.trim(sq_text(&stmt, 0))
     if raw.len == 0 { continue }
-    if !first { qbuf_append(&buf, &pos, ",") }
+    if !first { strings.push_byte(&b, ',') }
     first = false
-    qbuf_append(&buf, &pos, raw)
+    strings.push(&b, raw)
   }
-  qbuf_append(&buf, &pos, "]")
-  return #cast(str, buf[..pos])
+  strings.push_byte(&b, ']')
+  return strings.text(&b)
 }
 
 fn get_all_queued_messages_json_db(eng: *Engine) str in region {
@@ -595,9 +572,8 @@ fn get_all_queued_messages_json_db(eng: *Engine) str in region {
   sqlite.query(&stmt) catch { return "{}" }
   defer sqlite.done(&stmt)
 
-  buf := #alloc([]u8, 512)
-  pos: usize = 0
-  qbuf_append(&buf, &pos, "{")
+  b := strings.make_builder(512)
+  strings.push_byte(&b, '{')
   cur_run := ""
   first_run := true
   first_item := true
@@ -607,26 +583,26 @@ fn get_all_queued_messages_json_db(eng: *Engine) str in region {
     if rid.len == 0 || raw.len == 0 { continue }
     if rid != cur_run {
       if !first_run {
-        qbuf_append(&buf, &pos, "],")
+        strings.push(&b, "],")
       }
       first_run = false
       cur_run = rid
       first_item = true
       quoted_rid := json.marshal<str>(rid) catch `""`
-      qbuf_append(&buf, &pos, quoted_rid)
-      qbuf_append(&buf, &pos, ":[")
+      strings.push(&b, quoted_rid)
+      strings.push(&b, ":[")
     }
     if !first_item {
-      qbuf_append(&buf, &pos, ",")
+      strings.push_byte(&b, ',')
     }
     first_item = false
-    qbuf_append(&buf, &pos, raw)
+    strings.push(&b, raw)
   }
   if !first_run {
-    qbuf_append(&buf, &pos, "]")
+    strings.push_byte(&b, ']')
   }
-  qbuf_append(&buf, &pos, "}")
-  return #cast(str, buf[..pos])
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
 }
 
 fn save_run_queued_messages_db(eng: *Engine, run_id: str, items: []const RunQueueSaveItem) str in region {

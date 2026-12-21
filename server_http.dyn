@@ -76,9 +76,7 @@ fn q_param_is_zero(params: str) bool {
           has_zero = true
         } else if ch >= '1' && ch <= '9' {
           has_nonzero = true
-        } else if ch != '.' {
-          break
-        }
+        } else if ch != '.' { break }
       }
       if has_zero && !has_nonzero { return true }
     }
@@ -98,9 +96,7 @@ fn accept_encoding_allows(header_lower: str, encoding: str) bool {
       semi := strings.find_byte(item, ';') catch item.len
       tok := strings.trim(item[..semi])
       if tok == encoding {
-        if semi < item.len && q_param_is_zero(item[semi + 1..]) {
-          return false
-        }
+        if semi < item.len && q_param_is_zero(item[semi + 1..]) { return false }
         return true
       }
     }
@@ -174,7 +170,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     )
     return
   }
-  region {
+  region static_req(label: "http.static", limit: 10 * MiB) {
     rel := strings.strip_prefix(request.path, "/")
     if rel.len == 0 { rel = "index.html" }
     if !is_safe_rel_path(rel) {
@@ -434,9 +430,7 @@ fn is_allowed_cors_origin(origin: str, host_hdr: str, app: *ServerApp, is_remote
 
 fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
   st := #cast(*CorsWriterState, data)
-  if st.injected || st.origin.len == 0 {
-    return try st.inner.write(st.inner.data, buf)
-  }
+  if st.injected || st.origin.len == 0 { return try st.inner.write(st.inner.data, buf) }
   // Withhold up to 3 trailing bytes of "\r\n\r\n" across split writes so CORS headers
   // are ALWAYS injected before the terminating blank line, never into the response body.
   pat := "\r\n\r\n"
@@ -488,17 +482,13 @@ fn flush_cors_state(st: *CorsWriterState, orig_output: io.Writer) {
 }
 
 fn is_public_cors_remote_route(path: str) bool {
-  if path == "/api/health" || path == "/api/connect/claim" {
-    return true
-  }
+  if path == "/api/health" || path == "/api/connect/claim" { return true }
   return strings.starts_with(path, "/api/guest/") &&
     (strings.ends_with(path, "/state") || strings.ends_with(path, "/message"))
 }
 
 fn is_public_api_route(path: str) bool {
-  if path == "/api/webhooks/trigger" {
-    return true
-  }
+  if path == "/api/webhooks/trigger" { return true }
   return is_public_cors_remote_route(path)
 }
 
@@ -600,7 +590,8 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   // Reject DNS-rebinding Host headers on direct loopback connections
   if !is_remote {
     host_ok := false
-    region {
+    host_buf: [2048]u8
+    region host_chk(host_buf[..], label: "http.host_check") {
       host_ok = is_allowed_local_host(host_hdr)
     }
     if !host_ok {
@@ -611,7 +602,7 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
 
   // Strict CORS preflight: allow only trusted local/configured/same-host origins (no wildcard '*')
   if request.method == "OPTIONS" {
-    region {
+    region preflight(label: "http.cors_preflight", limit: 64 * KiB) {
       preflight_ok := false
       if is_valid_origin_header(origin) {
         if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
@@ -649,7 +640,7 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   cors_allowed := false
   pending_remote_cors := false
   if origin.len > 0 {
-    region {
+    region cors_chk(label: "http.cors_check", limit: 64 * KiB) {
       if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
         cors_allowed = true
       } else if is_valid_origin_header(origin) && is_remote {
@@ -706,9 +697,14 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
         try send_api_error(response, 403, "This action can only be run directly from localhost")
         return
       }
-      qbuf: [256]u8
-      tok := extract_request_device_token(request, qbuf[..])
-      if !verify_device_token_db(app.eng, tok, ctx.peer.ip) {
+      auth_ok := false
+      auth_buf: [2048]u8
+      region auth_sec(auth_buf[..], label: "http.auth", zero_on_exit: true) {
+        qbuf := #alloc([]u8, 256)
+        tok := extract_request_device_token(request, qbuf)
+        auth_ok = verify_device_token_db(app.eng, tok, ctx.peer.ip)
+      }
+      if !auth_ok {
         try send_api_error(response, 401, "Device authentication required — pair this device in duet Connect")
         return
       }
@@ -922,30 +918,32 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     }
 
     // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
-    // allocate an on-demand arena that is released immediately after this single request.
+    // allocate a bounded T3 arena that is released immediately after this single request.
     big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
-    region {
-      buf_mem: region
+    region req_big(label: "http.large_req", limit: 28 * MiB) {
       big_buf: []u8
-      in buf_mem {
-        big_buf = #alloc([]u8, big_cap)
-      }
+      chunk_buf: [..]u8
       big_used := used
-      if big_used > big_cap {
+      if big_used > max_req_bytes {
         err_resp := http.Response{ output: output, closing: true }
         send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
         return
       }
-      if big_used > 0 {
-        _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
-      }
-      used = 0
 
       if !head_res.chunked {
-        // Content-Length is known: read exact remaining bytes in O(N) and frame ONCE.
+        // Content-Length is known: fallibly allocate exact buffer and read remaining bytes in O(N).
+        big_buf = #try_alloc([]u8, needed) catch {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
+          return
+        }
+        if big_used > 0 {
+          _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
+        }
+        used = 0
         for big_used < needed {
           if ended {
             err_resp := http.Response{ output: output, closing: true }
@@ -962,46 +960,44 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
           }
         }
       } else {
-        // Chunked body: advance incremental chunk boundary cursor in O(N) total before framing ONCE.
+        // Chunked body: grow dynamically via built-in [..]u8 (zero-copy 64 MiB virtual lane above 16 KiB).
+        #reserve(&chunk_buf, big_cap)
+        for i in 0..big_used {
+          #push(&chunk_buf, base_storage[i])
+        }
+        used = 0
         chunk_pos := head_res.consumed
         in_trailers := false
+        rd_tmp: [8192]u8
         for {
-          scan_rc := advance_chunked_scan(big_buf, big_used, &chunk_pos, &in_trailers)
+          scan_rc := advance_chunked_scan(chunk_buf[..], chunk_buf.len, &chunk_pos, &in_trailers)
           if scan_rc != 0 { break }
           if ended {
             err_resp := http.Response{ output: output, closing: true }
             send_api_error(&err_resp, 413, "incomplete request body") catch {}
             return
           }
-          if big_used >= big_cap {
-            if big_cap >= max_req_bytes {
-              err_resp := http.Response{ output: output, closing: true }
-              send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
-              return
-            }
-            next_cap := big_cap * 2
-            if next_cap > max_req_bytes { next_cap = max_req_bytes }
-            next_mem: region
-            next_buf: []u8
-            in next_mem {
-              next_buf = #alloc([]u8, next_cap)
-            }
-            _ = slice.copy<u8>(next_buf[..big_used], big_buf[..big_used])
-            old_mem := #take(&buf_mem)
-            buf_mem = #take(&next_mem)
-            big_buf = next_buf
-            big_cap = next_cap
-            #clear(&old_mem)
+          if chunk_buf.len >= max_req_bytes {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+            return
           }
-          n := io.read(input, big_buf[big_used..]) catch {
+          avail := max_req_bytes - chunk_buf.len
+          want := if avail < rd_tmp.len { avail } else { rd_tmp.len }
+          n := io.read(input, rd_tmp[..want]) catch {
             return
           }
           if n == 0 {
             ended = true
           } else {
-            big_used += n
+            #reserve(&chunk_buf, chunk_buf.len + n)
+            for i in 0..n {
+              #push(&chunk_buf, rd_tmp[i])
+            }
           }
         }
+        big_buf = chunk_buf[..]
+        big_used = chunk_buf.len
       }
 
       framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
@@ -1056,7 +1052,7 @@ fn conn_worker_entry(slot: *ConnSlot) {
   // Enforce per-socket read/write timeouts (15s initial header read, 30s send) to defend against Slowloris & stalled clients
   socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
   socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
-  region {
+  region conn_mem(label: "http.conn", limit: 256 * KiB) {
     peer := inspect_peer_socket(conn.descriptor)
     ctx := ConnContext{
       app: app,

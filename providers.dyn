@@ -1080,9 +1080,7 @@ fn record_stream_line_kind(
     seen_json_lines.* += 1
     return
   }
-  if t[0] == '{' {
-    return
-  }
+  if t[0] == '{' { return }
   if strings.len(non_json_notes) < 4096 {
     if strings.len(non_json_notes) > 0 { strings.push(non_json_notes, "\n") }
     strings.push(non_json_notes, t)
@@ -1099,9 +1097,7 @@ fn resolve_streaming_final_output(
 ) str {
   out_trim := strings.trim(parsed_out)
   if out_trim.len > 0 { return out_trim }
-  if parser == .Plain || seen_json_lines == 0 {
-    return strings.trim(raw_all)
-  }
+  if parser == .Plain || seen_json_lines == 0 { return strings.trim(raw_all) }
   // Structured stream-JSON providers must never dump raw NDJSON events into chat output.
   if cancelled { return "" }
   return strings.trim(non_json_notes)
@@ -1255,9 +1251,7 @@ fn run_streaming_process_with_perm(
       process.terminate_tree(child) catch {}
       break
     }
-    if ready_ev == 0 {
-      continue
-    }
+    if ready_ev == 0 { continue }
     n := process.read_pipe(pipe.input, buf[..]) catch { break }
     if n == 0 { break }
     chunk := strings.from_bytes(buf[..n])
@@ -1326,9 +1320,7 @@ fn run_streaming_process_with_perm(
     seen_json_lines,
     cancelled,
   )
-  if cancelled {
-    return StepOutputResult{ ok: false, output: final_out, error: "Cancelled" }
-  }
+  if cancelled { return StepOutputResult{ ok: false, output: final_out, error: "Cancelled" } }
   // If we already received a valid terminal result event and had to terminate a hung CLI teardown,
   // honor the agent's terminal result instead of failing the turn with SIGTERM.
   if (finished_via_terminal_result || result_seen_at > 0) && exit.signal != 0 {

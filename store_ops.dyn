@@ -322,9 +322,7 @@ fn estimate_active_context_tokens(run: *const RunRecord, steps: []const StepReco
     return est_from_text
   }
   // Legacy rows without context_tokens: only fall back to input_tokens if no compact boundary exists.
-  if last_c < 0 && run.input_tokens > est_from_text {
-    return run.input_tokens
-  }
+  if last_c < 0 && run.input_tokens > est_from_text { return run.input_tokens }
   return est_from_text
 }
 
@@ -339,14 +337,10 @@ fn should_auto_compact_run(
   now_ms: i64,
 ) str in region {
   settings := load_app_settings_fast(eng)
-  if !settings.auto_compact_enabled && !settings.auto_compact_idle {
-    return ""
-  }
+  if !settings.auto_compact_enabled && !settings.auto_compact_idle { return "" }
   // Never compact brand-new or already-freshly-compacted threads (< 3 completed turns since last compact).
   turns_since := count_completed_turns_since_compact(steps)
-  if turns_since < 3 {
-    return ""
-  }
+  if turns_since < 3 { return "" }
   used_tok := estimate_active_context_tokens(run, steps)
   eff_win := effective_context_window(provider, model)
   if eff_win <= 0 { eff_win = 200000 }
@@ -806,8 +800,7 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   sqlite.finalize(&s_tot)
 
   // By workspace
-  ws_buf := #alloc([]UsageBucket, 32)
-  ws_cnt: usize = 0
+  ws_rows: [..]UsageBucket
   p_ws := sq_prepare(
     eng.db,
     `SELECT workspace, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_micros), 0)
@@ -816,28 +809,26 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
      ORDER BY COALESCE(SUM(cost_micros), 0) DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, COUNT(*) DESC
      LIMIT 32`,
   ) catch {
-    res.by_workspace = ws_buf[..0]
+    res.by_workspace = ws_rows[..]
     return res
   }
   s_ws := p_ws.statement
   sqlite.query(&s_ws) catch {}
-  for (sqlite.next(&s_ws) catch false) && ws_cnt < 32 {
-    ws_buf[ws_cnt] = UsageBucket{
+  for (sqlite.next(&s_ws) catch false) && ws_rows.len < 32 {
+    #push(&ws_rows, UsageBucket{
       key: sq_text(&s_ws, 0),
       runs: sqlite.integer(&s_ws, 1),
       input_tokens: sqlite.integer(&s_ws, 2),
       output_tokens: sqlite.integer(&s_ws, 3),
       cost_micros: sqlite.integer(&s_ws, 4),
-    }
-    ws_cnt += 1
+    })
   }
   sqlite.done(&s_ws)
   sqlite.finalize(&s_ws)
-  res.by_workspace = ws_buf[..ws_cnt]
+  res.by_workspace = ws_rows[..]
 
   // By provider (using first step's provider per run)
-  prov_buf := #alloc([]UsageBucket, 32)
-  prov_cnt: usize = 0
+  prov_rows: [..]UsageBucket
   p_pr := sq_prepare(
     eng.db,
     `SELECT COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown') AS prov,
@@ -850,24 +841,23 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
      ORDER BY COALESCE(SUM(r.cost_micros), 0) DESC, (COALESCE(SUM(r.input_tokens), 0) + COALESCE(SUM(r.output_tokens), 0)) DESC, COUNT(*) DESC
      LIMIT 32`,
   ) catch {
-    res.by_provider = prov_buf[..0]
+    res.by_provider = prov_rows[..]
     return res
   }
   s_pr := p_pr.statement
   sqlite.query(&s_pr) catch {}
-  for (sqlite.next(&s_pr) catch false) && prov_cnt < 32 {
-    prov_buf[prov_cnt] = UsageBucket{
+  for (sqlite.next(&s_pr) catch false) && prov_rows.len < 32 {
+    #push(&prov_rows, UsageBucket{
       key: sq_text(&s_pr, 0),
       runs: sqlite.integer(&s_pr, 1),
       input_tokens: sqlite.integer(&s_pr, 2),
       output_tokens: sqlite.integer(&s_pr, 3),
       cost_micros: sqlite.integer(&s_pr, 4),
-    }
-    prov_cnt += 1
+    })
   }
   sqlite.done(&s_pr)
   sqlite.finalize(&s_pr)
-  res.by_provider = prov_buf[..prov_cnt]
+  res.by_provider = prov_rows[..]
 
   return res
 }

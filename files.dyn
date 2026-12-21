@@ -153,9 +153,7 @@ fn canonical_parent_path(path: str) str in region {
 }
 
 fn has_forbidden_duet_segment(canon: str) bool {
-  if !strings.contains(canon, "/.duet/") && !strings.ends_with(canon, "/.duet") {
-    return false
-  }
+  if !strings.contains(canon, "/.duet/") && !strings.ends_with(canon, "/.duet") { return false }
   idx := strings.find(canon, "/.duet") catch { return true }
   rest := canon[idx..]
   // Only allow isolated worktree/JJ workspace subdirectories under `/.duet/worktrees/<id>(/...)`
@@ -192,9 +190,7 @@ fn is_forbidden_system_dir(canon: str) bool in region {
   {
     return true
   }
-  if has_forbidden_duet_segment(canon) {
-    return true
-  }
+  if has_forbidden_duet_segment(canon) { return true }
   home := strings.trim(process.environment_or("HOME", ""))
   if home.len > 0 {
     h := trim_trailing_slash(home)
@@ -294,9 +290,7 @@ fn is_allowed_workspace_dir_cached(dir: str) bool in region {
   canon_cand := canonical_path(cand)
   if canon_cand.len == 0 || is_forbidden_system_dir(canon_cand) { return false }
   cwd_canon := canonical_path(".")
-  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) {
-    return true
-  }
+  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) { return true }
   sync.lock(&g_ws_cache.lock)
   for i in 0..g_ws_cache.count {
     wc := strings.from_bytes(g_ws_cache.roots[i][..g_ws_cache.lens[i]])
@@ -329,9 +323,7 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
 
   // 1. Server CWD (and subdirectories, excluding .duet except worktrees handled above)
   cwd_canon := canonical_path(".")
-  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) {
-    return true
-  }
+  if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) { return true }
 
   // Fast-path: check cached canonical workspace roots (refreshed every 3s)
   now := unix_ms()
@@ -812,9 +804,7 @@ fn pr_cache_canon_dir(raw_dir: str) str in region {
 
 fn normalize_pr_list_state(raw: str) str {
   s := strings.trim(raw)
-  if s == "open" || s == "closed" || s == "merged" || s == "all" {
-    return s
-  }
+  if s == "open" || s == "closed" || s == "merged" || s == "all" { return s }
   return "open"
 }
 
@@ -1154,9 +1144,7 @@ fn is_obfuscated_ip_host(host: str) bool {
     pos += dot + 1
   }
   if all_num_or_hex && parts > 0 {
-    if has_obfuscated_octet || parts < 4 {
-      return true
-    }
+    if has_obfuscated_octet || parts < 4 { return true }
   }
   return false
 }
@@ -1175,8 +1163,7 @@ fn is_ipv6_mapped_or_special_host(host: str) bool {
   last_colon: usize = 0
   for i in 0..host.len {
     c := host[i]
-    if c == ':' { last_colon = i }
-    else if c != '0' { only_zero_colon = false }
+    if c == ':' { last_colon = i } else if c != '0' { only_zero_colon = false }
   }
   if only_zero_colon { return true }
   if last_colon + 1 < host.len {
@@ -1303,9 +1290,7 @@ fn spawn_detached_no_zombie(exe: str, argv: []str) !io.IoErr {
 fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  if !is_safe_pr_target(number) {
-    return PrDetailResponse{ error: "Invalid PR number or URL" }
-  }
+  if !is_safe_pr_target(number) { return PrDetailResponse{ error: "Invalid PR number or URL" } }
   gh_b := process.find_executable("gh") catch ""
   if gh_b.len == 0 { return PrDetailResponse{ error: "`gh` CLI not found on PATH" } }
   view_argv6: [6]str = [
@@ -1588,9 +1573,7 @@ fn ensure_duet_git_exclude(git_b: str, repo_root: str) in region {
   fs.make_directory_all(info_dir) catch { return }
   excl_path := strings.format("{}/exclude", info_dir)
   existing := read_text_capped(excl_path, 256 * KiB) catch ""
-  if strings.contains(existing, ".duet/") || strings.contains(existing, "\n.duet\n") {
-    return
-  }
+  if strings.contains(existing, ".duet/") || strings.contains(existing, "\n.duet\n") { return }
   next_body := existing
   if next_body.len > 0 && next_body[next_body.len - 1] != '\n' {
     next_body = strings.format("{}\n", next_body)
@@ -1865,7 +1848,7 @@ fn is_allowed_upload_magic(name: str, data: []const u8) bool in region {
   // WebP / WAV: RIFF....WEBP or RIFF....WAVE
   if data.len >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
     ((data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') ||
-     (data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E')) {
+      (data[8] == 'W' && data[9] == 'A' && data[10] == 'V' && data[11] == 'E')) {
     return true
   }
   // BMP: BM
@@ -2731,9 +2714,7 @@ fn list_failed_workflow_run_ids_via_gh(
     argv_buf[n] = "databaseId,headSha"
     n += 1
     cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch { break CmdCaptured{} }
-    if cap.exit.code == 0 {
-      return collect_failed_workflow_run_ids_from_json(cap.output, head_sha)
-    }
+    if cap.exit.code == 0 { return collect_failed_workflow_run_ids_from_json(cap.output, head_sha) }
   }
   argv_buf: [13]str
   n: usize = 0

@@ -56,7 +56,7 @@ struct ActiveChild {
 
 struct ThreadMem {
   thread: *posix.Thread,
-  mem: region,
+  mem: region = region(label: "engine.thread_handle"),
 }
 
 struct ActiveCoordinator {
@@ -117,7 +117,7 @@ struct ConfigBox {
   text_bytes: usize,
   prov_cnt: usize,
   args_cnt: usize,
-  mem: region,
+  mem: region = region(label: "engine.config"),
 }
 
 struct JsonCache {
@@ -129,7 +129,7 @@ struct EventRingHalfBox {
   items: [EventRingHalf]EventRecord,
   buf: []u8,
   buf_pos: usize,
-  mem: region,
+  mem: region = region(label: "engine.event_ring"),
 }
 
 nocopy struct Engine {
@@ -1598,7 +1598,9 @@ fn write_flushed_thoughts_db_locked(eng: *Engine, items: []const FlushedThought)
     eng.db,
     "INSERT OR REPLACE INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, 'thought', ?4, ?5)",
   ) catch {
-    if use_tx { sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {} }
+    if use_tx {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    }
     return
   }
   stmt := prep.statement
@@ -1628,9 +1630,7 @@ fn flush_pending_thoughts_with_db(eng: *Engine, run_id: str, max_age_ms: i64, no
       if run_id.len > 0 && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) != run_id {
         continue
       }
-      if max_age_ms > 0 && now_ms - slot.first_ts < max_age_ms {
-        continue
-      }
+      if max_age_ms > 0 && now_ms - slot.first_ts < max_age_ms { continue }
       need := slot.run_id_len + slot.step_id_len + slot.text_len
       if tb.pos + need > tb.buf.len { break }
       flushed[fc] = thought_slot_extract_into(slot, &tb)
@@ -2297,9 +2297,7 @@ fn is_run_vault_archived(eng: *Engine, run_id: str) bool {
   prep := sq_prepare(eng.db, "SELECT COALESCE(vault_archived_at, 0) FROM runs WHERE id = ?1") catch { return false }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, run_id) catch false {
-    return sqlite.integer(&stmt, 0) > 0
-  }
+  if sqlite.first(&stmt, run_id) catch false { return sqlite.integer(&stmt, 0) > 0 }
   return false
 }
 
@@ -2571,13 +2569,9 @@ fn set_run_verify_loop_db(eng: *Engine, run_id: str, max_iters: i64, cmd: str) b
 
 fn resolve_workspace_cwd(eng: *Engine, workspace: str, requested_cwd: str) str in region {
   req_cwd := strings.trim(requested_cwd)
-  if req_cwd.len > 0 && req_cwd != "." {
-    return req_cwd
-  }
+  if req_cwd.len > 0 && req_cwd != "." { return req_cwd }
   ws := strings.trim(workspace)
-  if ws.len == 0 || ws == "home" {
-    return "."
-  }
+  if ws.len == 0 || ws == "home" { return "." }
   // 1. Primary source of truth: sync_state.workspace_dirs_json
   sync_st := get_sync_state_db(eng)
   dirs_raw := strings.trim(sync_st.workspace_dirs_json)
@@ -2587,9 +2581,7 @@ fn resolve_workspace_cwd(eng: *Engine, workspace: str, requested_cwd: str) str i
       node := json.object_get(root, ws)
       if node != nil && node.kind == .String {
         mapped := strings.trim(node.text)
-        if mapped.len > 0 && mapped != "." {
-          return mapped
-        }
+        if mapped.len > 0 && mapped != "." { return mapped }
       }
     }
   }
@@ -2606,9 +2598,7 @@ fn resolve_workspace_cwd(eng: *Engine, workspace: str, requested_cwd: str) str i
   defer sqlite.finalize(&stmt)
   if sqlite.first(&stmt, ws) catch false {
     found := strings.trim(sq_text(&stmt, 0))
-    if found.len > 0 && found != "." {
-      return found
-    }
+    if found.len > 0 && found != "." { return found }
   }
   return "."
 }
@@ -2811,23 +2801,7 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
   }
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  total: usize = 0
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM runs") catch {
-    empty: []RunRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  if sqlite.first(&stmt_cnt) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []RunRecord
-    return empty
-  }
-  max_take := #cast(usize, limit)
-  if total > max_take { total = max_take }
-  rows := #alloc([]RunRecord, total)
+  rows: [..]RunRecord
   prep := sq_prepare(
     eng.db,
     `SELECT id, workspace, workflow_name, title, SUBSTR(prompt, 1, 160), status, cwd, session_id, archived,
@@ -2840,17 +2814,16 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
             COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
-  ) catch { return rows[..0] }
+  ) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, limit) catch { return rows[..0] }
+  sqlite.query(&stmt, limit) catch { return rows[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_run_row(&stmt)
-    idx += 1
+  max_take := #cast(usize, limit)
+  for (sqlite.next(&stmt) catch false) && rows.len < max_take {
+    #push(&rows, read_run_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn runs_list_etag(eng: *Engine, limit: i64) str in region {
@@ -2867,21 +2840,7 @@ fn runs_list_etag(eng: *Engine, limit: i64) str in region {
 fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1") catch {
-    empty: []RunRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt, parent_id) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []RunRecord
-    return empty
-  }
-  rows := #alloc([]RunRecord, total)
+  rows: [..]RunRecord
   prep := sq_prepare(
     eng.db,
     `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
@@ -2894,40 +2853,21 @@ fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
             COALESCE(vault_archived_at, 0), COALESCE(auto_settle_disabled, 0),
             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
-  ) catch { return rows[..0] }
+  ) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, parent_id) catch { return rows[..0] }
+  sqlite.query(&stmt, parent_id) catch { return rows[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_run_row(&stmt)
-    idx += 1
+  for sqlite.next(&stmt) catch false {
+    #push(&rows, read_run_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
-    empty: []StepRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt, run_id) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []StepRecord
-    return empty
-  }
-  if tail_limit > 0 && #cast(usize, tail_limit) < total {
-    total = #cast(usize, tail_limit)
-  }
-  rows := #alloc([]StepRecord, total)
+  rows: [..]StepRecord
   sql := if tail_limit > 0 {
     `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
             command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
@@ -2950,21 +2890,19 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
      WHERE run_id = ?1
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`
   }
-  prep := sq_prepare(eng.db, sql) catch { return rows[..0] }
+  prep := sq_prepare(eng.db, sql) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if tail_limit > 0 {
-    sqlite.query(&stmt, run_id, tail_limit) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id, tail_limit) catch { return rows[..] }
   } else {
-    sqlite.query(&stmt, run_id) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id) catch { return rows[..] }
   }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_step_row(&stmt)
-    idx += 1
+  for sqlite.next(&stmt) catch false {
+    #push(&rows, read_step_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
@@ -2979,9 +2917,7 @@ fn count_run_steps(eng: *Engine, run_id: str) i64 {
   }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, run_id) catch false {
-    return sqlite.integer(&stmt, 0)
-  }
+  if sqlite.first(&stmt, run_id) catch false { return sqlite.integer(&stmt, 0) }
   return 0
 }
 
@@ -2999,7 +2935,7 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   flush_pending_thoughts_with_db(eng, run_id, 0, unix_ms())
   max_take := #cast(usize, limit)
   if max_take > 4096 { max_take = 4096 }
-  rows := #alloc([]EventRecord, max_take)
+  rows: [..]EventRecord
   sql := if after_id == 0 {
     `SELECT id, run_id, step_id, kind, text, ts FROM (
        SELECT id, run_id, step_id, kind, text, ts
@@ -3011,21 +2947,19 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   } else {
     "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
   }
-  prep := sq_prepare(eng.db, sql) catch { return rows[..0] }
+  prep := sq_prepare(eng.db, sql) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if after_id == 0 {
-    sqlite.query(&stmt, run_id, #cast(i64, max_take)) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id, #cast(i64, max_take)) catch { return rows[..] }
   } else {
-    sqlite.query(&stmt, run_id, after_id, #cast(i64, max_take)) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id, after_id, #cast(i64, max_take)) catch { return rows[..] }
   }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_event_row(&stmt)
-    idx += 1
+  for (sqlite.next(&stmt) catch false) && rows.len < max_take {
+    #push(&rows, read_event_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn ring_read_after_into_locked(
@@ -3143,9 +3077,7 @@ fn ring_read_after_attempt(
     return empty
   }
   if total > rows.len || tb.need > tbuf.len {
-    if allow_partial {
-      return rows[..complete]
-    }
+    if allow_partial { return rows[..complete] }
     empty: []EventRecord
     return empty
   }
@@ -3225,9 +3157,7 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
   if ring_min > 0 && after_id + 1 >= ring_min {
     need_sqlite := false
     ring_rows := ring_read_after_checked(eng, after_id, limit, true, &need_sqlite)
-    if !need_sqlite {
-      return ring_rows
-    }
+    if !need_sqlite { return ring_rows }
   }
 
   sqlite.checkout(&eng.db_gate)
@@ -3250,19 +3180,15 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
   cap: usize = #cast(usize, limit)
   avail := #cast(usize, last_id - after_id)
   if avail < cap { cap = avail }
-  rows := #alloc([]EventRecord, cap)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_event_row(&stmt)
-    idx += 1
+  rows: [..]EventRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < cap {
+    #push(&rows, read_event_row(&stmt))
   }
   sqlite.done(&stmt)
   sqlite.finalize(&stmt)
   sqlite.checkin(&eng.db_gate)
-  if idx == 0 {
-    return ring_read_after(eng, after_id, limit)
-  }
-  return rows[..idx]
+  if rows.len == 0 { return ring_read_after(eng, after_id, limit) }
+  return rows[..]
 }
 
 fn is_run_cancelled(eng: *Engine, run_id: str) bool {
@@ -3281,34 +3207,19 @@ fn is_run_cancelled(eng: *Engine, run_id: str) bool {
 fn list_schedules(eng: *Engine) []ScheduleRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM schedules") catch {
-    empty: []ScheduleRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []ScheduleRecord
-    return empty
-  }
-  rows := #alloc([]ScheduleRecord, total)
+  rows: [..]ScheduleRecord
   prep := sq_prepare(
     eng.db,
     `SELECT id, name, workspace, workflow, provider, model, prompt, cwd,
             interval_mins, enabled, last_run_at, next_run_at, created_at, COALESCE(schedule_type, 'interval')
      FROM schedules ORDER BY created_at DESC`,
-  ) catch { return rows[..0] }
+  ) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt) catch { return rows[..0] }
+  sqlite.query(&stmt) catch { return rows[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = ScheduleRecord{
+  for sqlite.next(&stmt) catch false {
+    #push(&rows, ScheduleRecord{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       workspace: sq_text(&stmt, 2),
@@ -3323,10 +3234,9 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
       next_run_at: sqlite.integer(&stmt, 11),
       created_at: sqlite.integer(&stmt, 12),
       schedule_type: sq_text(&stmt, 13),
-    }
-    idx += 1
+    })
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleRecord!io.IoErr in region {
@@ -3493,37 +3403,21 @@ fn has_enabled_webhooks_db(eng: *Engine) bool {
 fn list_connections(eng: *Engine) []ConnectionRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*) FROM connections") catch {
-    empty: []ConnectionRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []ConnectionRecord
-    return empty
-  }
-  rows := #alloc([]ConnectionRecord, total)
+  rows: [..]ConnectionRecord
   prep := sq_prepare(
     eng.db,
     `SELECT id, kind, name, enabled, endpoint, command, args, model, api_key_env,
             target, scope, status, detail, created_at, updated_at
      FROM connections ORDER BY created_at DESC`,
-  ) catch { return rows[..0] }
+  ) catch { return rows[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt) catch { return rows[..0] }
+  sqlite.query(&stmt) catch { return rows[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_connection_row(&stmt)
-    idx += 1
+  for sqlite.next(&stmt) catch false {
+    #push(&rows, read_connection_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn get_connection(eng: *Engine, id: str) ConnectionRecord!io.IoErr in region {
@@ -3665,9 +3559,7 @@ fn get_setting_raw(eng: *Engine, key: str, fallback: str) str in region {
   prep := sq_prepare(eng.db, "SELECT value FROM app_settings WHERE key = ?1") catch { return fallback }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, key) catch false {
-    return sq_text(&stmt, 0)
-  }
+  if sqlite.first(&stmt, key) catch false { return sq_text(&stmt, 0) }
   return fallback
 }
 
@@ -3734,9 +3626,7 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
     parsed := json.unmarshal<AppSettings>(cached_json) catch {
       break AppSettings{}
     }
-    if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 {
-      return parsed
-    }
+    if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 { return parsed }
   }
   out := default_app_settings()
   sqlite.checkout(&eng.db_gate)
@@ -3911,11 +3801,15 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
 
-  if s.vcs_preferred.len > 0 { sqlite.run(&stmt, "vcs_preferred", s.vcs_preferred, now) catch {} }
+  if s.vcs_preferred.len > 0 {
+    sqlite.run(&stmt, "vcs_preferred", s.vcs_preferred, now) catch {}
+  }
   sqlite.run(&stmt, "vcs_base_ref", s.vcs_base_ref, now) catch {}
   sqlite.run(&stmt, "vcs_auto_cleanup", bool_str(s.vcs_auto_cleanup), now) catch {}
   sqlite.run(&stmt, "default_effort", s.default_effort, now) catch {}
-  if s.default_mode.len > 0 { sqlite.run(&stmt, "default_mode", s.default_mode, now) catch {} }
+  if s.default_mode.len > 0 {
+    sqlite.run(&stmt, "default_mode", s.default_mode, now) catch {}
+  }
   sqlite.run(&stmt, "auto_minimize_sides", bool_str(s.auto_minimize_sides), now) catch {}
   sqlite.run(&stmt, "notify_enabled", bool_str(s.notify_enabled), now) catch {}
   sqlite.run(&stmt, "sound_enabled", bool_str(s.sound_enabled), now) catch {}
@@ -3942,7 +3836,9 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "discord_channel_id", s.discord_channel_id, now) catch {}
   sqlite.run(&stmt, "webhook_trigger_secret", "", now) catch {}
   sqlite.run(&stmt, "webhook_trigger_label", wh_label, now) catch {}
-  if perm_policy.len > 0 { sqlite.run(&stmt, "permission_policy", perm_policy, now) catch {} }
+  if perm_policy.len > 0 {
+    sqlite.run(&stmt, "permission_policy", perm_policy, now) catch {}
+  }
   sqlite.run(&stmt, "dangerous_cmd_guard", bool_str(s.dangerous_cmd_guard), now) catch {}
   sqlite.run(&stmt, "provider_permissions_json", prov_perms, now) catch {}
   sqlite.run(&stmt, "daily_budget_usd", daily_b, now) catch {}
@@ -4012,38 +3908,19 @@ fn clear_run_rate_limit(eng: *Engine, run_id: str, new_provider: str, new_model:
 fn list_due_rate_limited_runs(eng: *Engine, now_ms: i64) []str in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(
-    eng.db,
-    "SELECT COUNT(*) FROM runs WHERE status = 'rate_limited' AND resume_at > 0 AND resume_at <= ?1",
-  ) catch {
-    empty: []str
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt, now_ms) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []str
-    return empty
-  }
-  out := #alloc([]str, total)
+  out: [..]str
   prep := sq_prepare(
     eng.db,
     "SELECT id FROM runs WHERE status = 'rate_limited' AND resume_at > 0 AND resume_at <= ?1",
-  ) catch { return out[..0] }
+  ) catch { return out[..] }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, now_ms) catch { return out[..0] }
+  sqlite.query(&stmt, now_ms) catch { return out[..] }
   defer sqlite.done(&stmt)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < out.len {
-    out[idx] = sq_text(&stmt, 0)
-    idx += 1
+  for sqlite.next(&stmt) catch false {
+    #push(&out, sq_text(&stmt, 0))
   }
-  return out[..idx]
+  return out[..]
 }
 
 struct DueSnoozeRun {
@@ -4055,58 +3932,39 @@ struct DueSnoozeRun {
 fn wake_due_snoozed_runs(eng: *Engine, now_ms: i64) []DueSnoozeRun in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep_cnt := sq_prepare(
-    eng.db,
-    "SELECT COUNT(*) FROM runs WHERE archived = 0 AND snoozed_until > 0 AND snoozed_until <= ?1",
-  ) catch {
-    empty: []DueSnoozeRun
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  if sqlite.first(&stmt_cnt, now_ms) catch false {
-    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
-  }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []DueSnoozeRun
-    return empty
-  }
-  out := #alloc([]DueSnoozeRun, total)
+  out: [..]DueSnoozeRun
   prep := sq_prepare(
     eng.db,
     "SELECT id, status, COALESCE(limit_auto_resume, 0) FROM runs WHERE archived = 0 AND snoozed_until > 0 AND snoozed_until <= ?1",
-  ) catch { return out[..0] }
+  ) catch { return out[..] }
   stmt := prep.statement
   sqlite.query(&stmt, now_ms) catch {
     sqlite.finalize(&stmt)
-    return out[..0]
+    return out[..]
   }
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < out.len {
-    out[idx] = DueSnoozeRun{
+  for sqlite.next(&stmt) catch false {
+    #push(&out, DueSnoozeRun{
       id: sq_text(&stmt, 0),
       status: sq_text(&stmt, 1),
       auto_resume: sqlite.integer(&stmt, 2) != 0,
-    }
-    idx += 1
+    })
   }
   sqlite.done(&stmt)
   sqlite.finalize(&stmt)
 
-  if idx > 0 {
+  if out.len > 0 {
     prep_upd := sq_prepare(
       eng.db,
       "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, limit_auto_resume = 0, updated_at = ?1 WHERE id = ?2",
     ) catch { return out[..0] }
     stmt_upd := prep_upd.statement
-    for item in out[..idx] {
+    for item in out {
       sqlite.run(&stmt_upd, now_ms, item.id) catch {}
       sqlite.reset(&stmt_upd) catch {}
     }
     sqlite.finalize(&stmt_upd)
   }
-  return out[..idx]
+  return out[..]
 }
 
 fn add_run_usage(eng: *Engine, run_id: str, in_tok: i64, out_tok: i64, cost_micros: i64) {
@@ -4224,13 +4082,12 @@ fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]RunPromptRecord, 64)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+  rows: [..]RunPromptRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < 64 {
     is_sec := sqlite.integer(&stmt, 8) != 0
     st := sq_text(&stmt, 6)
     resp := if is_sec && st == "answered" { `{"redacted":true}` } else { sq_text(&stmt, 7) }
-    buf[cnt] = RunPromptRecord{
+    #push(&rows, RunPromptRecord{
       id: sq_text(&stmt, 0),
       run_id: sq_text(&stmt, 1),
       step_id: sq_text(&stmt, 2),
@@ -4242,10 +4099,9 @@ fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {
       is_secret: is_sec,
       created_at: sqlite.integer(&stmt, 9),
       answered_at: sqlite.integer(&stmt, 10),
-    }
-    cnt += 1
+    })
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn answer_run_prompt_db(
@@ -4315,8 +4171,8 @@ fn sync_imported_prompts_db(
   prompts: []RunPromptRecord,
 ) bool in region {
   if run_id.len == 0 { return false }
-  existing_buf := #alloc([]RunPromptRecord, 64)
-  ex_cnt: usize = 0
+  existing: [..]RunPromptRecord
+  ex_by_id: map[str]usize
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   prep_ex := sq_prepare(
@@ -4331,8 +4187,8 @@ fn sync_imported_prompts_db(
   q_ok := true
   sqlite.query(&stmt_ex, run_id) catch { q_ok = false }
   if q_ok {
-    for (sqlite.next(&stmt_ex) catch false) && ex_cnt < existing_buf.len {
-      existing_buf[ex_cnt] = RunPromptRecord{
+    for (sqlite.next(&stmt_ex) catch false) && existing.len < 64 {
+      rec := RunPromptRecord{
         id: sq_text(&stmt_ex, 0),
         run_id: sq_text(&stmt_ex, 1),
         step_id: sq_text(&stmt_ex, 2),
@@ -4345,34 +4201,32 @@ fn sync_imported_prompts_db(
         created_at: sqlite.integer(&stmt_ex, 9),
         answered_at: sqlite.integer(&stmt_ex, 10),
       }
-      ex_cnt += 1
+      ex_by_id[rec.id] = existing.len
+      #push(&existing, rec)
     }
     sqlite.done(&stmt_ex)
   }
   sqlite.finalize(&stmt_ex)
-  existing := existing_buf[..ex_cnt]
 
   if existing.len == 0 && prompts.len == 0 { return false }
 
   same := existing.len == prompts.len
   if same {
     for p in prompts {
-      matched := false
-      for ex in existing {
-        if ex.id == p.id {
-          if ex.step_id == p.step_id &&
-            ex.title == p.title &&
-            ex.description == p.description &&
-            ex.spec_json == p.spec_json &&
-            ex.status == p.status &&
-            ex.response_json == p.response_json &&
-            ex.is_secret == p.is_secret {
-            matched = true
-          }
-          break
-        }
+      ex_idx := ex_by_id[p.id] catch {
+        same = false
+        break 0
       }
-      if !matched {
+      if !same { break }
+      ex := existing[ex_idx]
+      if !(ex.step_id == p.step_id &&
+          ex.title == p.title &&
+          ex.description == p.description &&
+          ex.spec_json == p.spec_json &&
+          ex.status == p.status &&
+          ex.response_json == p.response_json &&
+          ex.is_secret == p.is_secret)
+      {
         same = false
         break
       }
@@ -4380,18 +4234,17 @@ fn sync_imported_prompts_db(
   }
   if same { return false }
 
+  prompt_ids: map[str]bool
+  #reserve(&prompt_ids, prompts.len)
+  for p in prompts {
+    prompt_ids[p.id] = true
+  }
+
   tx_buf: [64]u8
   sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
   for ex in existing {
-    keep := false
-    for p in prompts {
-      if ex.id == p.id {
-        keep = true
-        break
-      }
-    }
-    if !keep {
+    if !(ex.id in prompt_ids) {
       prep_del := sq_prepare(eng.db, "DELETE FROM run_prompts WHERE id = ?1 AND run_id = ?2") catch {
         sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
         return false
@@ -4469,13 +4322,11 @@ fn list_pr_viewed_files_db(eng: *Engine, repo_dir: str, pr_number: str) []str in
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]str, 512)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = sq_text(&stmt, 0)
-    cnt += 1
+  rows: [..]str
+  for (sqlite.next(&stmt) catch false) && rows.len < 512 {
+    #push(&rows, sq_text(&stmt, 0))
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path: str, viewed: bool) {
@@ -4534,10 +4385,9 @@ fn list_board_notes_db(eng: *Engine, run_id: str) []BoardNoteRecord in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]BoardNoteRecord, 128)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = BoardNoteRecord{
+  rows: [..]BoardNoteRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < 128 {
+    #push(&rows, BoardNoteRecord{
       id: sqlite.integer(&stmt, 0),
       run_id: sq_text(&stmt, 1),
       author: sq_text(&stmt, 2),
@@ -4545,10 +4395,9 @@ fn list_board_notes_db(eng: *Engine, run_id: str) []BoardNoteRecord in region {
       content: sq_text(&stmt, 4),
       files: sq_text(&stmt, 5),
       created_at: sqlite.integer(&stmt, 6),
-    }
-    cnt += 1
+    })
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn add_board_note_db(
@@ -4689,19 +4538,17 @@ fn list_workspace_summaries_db(eng: *Engine) []WorkspaceSummaryItem in region {
     return empty
   }
   defer sqlite.done(&stmt)
-  buf := #alloc([]WorkspaceSummaryItem, 64)
-  cnt: usize = 0
-  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
-    buf[cnt] = WorkspaceSummaryItem{
+  rows: [..]WorkspaceSummaryItem
+  for (sqlite.next(&stmt) catch false) && rows.len < 64 {
+    #push(&rows, WorkspaceSummaryItem{
       workspace: sq_text(&stmt, 0),
       cwd: sq_text(&stmt, 1),
       active_runs: #cast(u64, sqlite.integer(&stmt, 2)),
       running_runs: #cast(u64, sqlite.integer(&stmt, 3)),
       settled_runs: #cast(u64, sqlite.integer(&stmt, 4)),
-    }
-    cnt += 1
+    })
   }
-  return buf[..cnt]
+  return rows[..]
 }
 
 fn promote_run_to_project_db(
@@ -4767,19 +4614,16 @@ fn list_active_worktree_runs_db(eng: *Engine, workspace: str) []RunRecord in reg
     return empty
   }
   defer sqlite.done(&stmt)
-  rows := #alloc([]RunRecord, 32)
-  idx: usize = 0
-  for (sqlite.next(&stmt) catch false) && idx < rows.len {
-    rows[idx] = read_run_row(&stmt)
-    idx += 1
+  rows: [..]RunRecord
+  for (sqlite.next(&stmt) catch false) && rows.len < 32 {
+    #push(&rows, read_run_row(&stmt))
   }
-  return rows[..idx]
+  return rows[..]
 }
 
 fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
   usage := get_usage_summary_db(eng)
-  pbuf := #alloc([]ProviderMetricItem, 32)
-  pcnt: usize = 0
+  pbuf: [..]ProviderMetricItem
   total_runs: u64 = 0
 
   sqlite.checkout(&eng.db_gate)
@@ -4805,16 +4649,16 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
       total_cost_micros: usage.cost_micros,
       total_input_tokens: usage.input_tokens,
       total_output_tokens: usage.output_tokens,
-      by_provider: pbuf[..0],
+      by_provider: pbuf[..],
       by_workspace: usage.by_workspace,
     }
   }
   stmt := prep.statement
   sqlite.query(&stmt) catch {}
-  for (sqlite.next(&stmt) catch false) && pcnt < pbuf.len {
+  for (sqlite.next(&stmt) catch false) && pbuf.len < 32 {
     tot := #cast(u64, sqlite.integer(&stmt, 1))
     total_runs += tot
-    pbuf[pcnt] = ProviderMetricItem{
+    #push(&pbuf, ProviderMetricItem{
       provider: sq_text(&stmt, 0),
       total_runs: tot,
       completed_runs: #cast(u64, sqlite.integer(&stmt, 2)),
@@ -4823,8 +4667,7 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
       input_tokens: sqlite.integer(&stmt, 5),
       output_tokens: sqlite.integer(&stmt, 6),
       cost_micros: sqlite.integer(&stmt, 7),
-    }
-    pcnt += 1
+    })
   }
   sqlite.done(&stmt)
   sqlite.finalize(&stmt)
@@ -4835,7 +4678,7 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
     total_cost_micros: usage.cost_micros,
     total_input_tokens: usage.input_tokens,
     total_output_tokens: usage.output_tokens,
-    by_provider: pbuf[..pcnt],
+    by_provider: pbuf[..],
     by_workspace: usage.by_workspace,
   }
 }
