@@ -24,20 +24,36 @@ import type {
   StepRecord,
   ThreadGroupRecord,
 } from "./types";
-import { pressStyle, SheetModal } from "./ui";
+import { fmtTokens, fmtUsd, pressStyle, SheetHeader, SheetModal, StatusDot } from "./ui";
 
-function fmtTokens(n?: number): string {
-  const v = n ?? 0;
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
-  return String(v);
+function useExtrasStyles() {
+  const { theme } = useTheme();
+  const s = useMemo(() => makeStyles(theme), [theme]);
+  return { theme, s };
 }
 
-function fmtUsd(micros?: number): string {
-  const usd = (micros ?? 0) / 1_000_000;
-  if (usd <= 0) return "$0.00";
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
+function ModalChip({
+  label,
+  active = false,
+  disabled = false,
+  onPress,
+  s,
+}: {
+  label: string;
+  active?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+  s: ReturnType<typeof makeStyles>;
+}) {
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [[s.chip, active && s.chipOn], pressStyle(pressed)]}
+    >
+      <Text style={[s.chipTxt, active && s.chipTxtOn]}>{label}</Text>
+    </Pressable>
+  );
 }
 
 // ============================================================
@@ -57,8 +73,7 @@ export function SettleSheetModal({
   onClose: () => void;
   onSettled: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [info, setInfo] = useState<SettleInfoResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
@@ -135,12 +150,7 @@ export function SettleSheetModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "85%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Settle Thread</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Settle Thread" onClose={onClose} />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         {loading ? (
           <ActivityIndicator color={theme.accent} style={{ marginVertical: 20 }} />
@@ -234,8 +244,7 @@ export function DelegateSubagentModal({
   onClose: () => void;
   onDelegated: (childRunId: string) => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [role, setRole] = useState("Researcher");
   const [prompt, setPrompt] = useState("");
   const [provider, setProvider] = useState(defaultProvider);
@@ -284,24 +293,13 @@ export function DelegateSubagentModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "88%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Delegate Subagent</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Close</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Delegate Subagent" onClose={onClose} closeLabel="Close" />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         <View style={s.field}>
           <Text style={s.label}>Role</Text>
           <View style={s.chipWrap}>
             {["Researcher", "Implementer", "Reviewer", "Tester"].map((r) => (
-              <Pressable
-                key={r}
-                onPress={() => setRole(r)}
-                style={({ pressed }) => [[s.chip, role === r && s.chipOn], pressStyle(pressed)]}
-              >
-                <Text style={[s.chipTxt, role === r && s.chipTxtOn]}>{r}</Text>
-              </Pressable>
+              <ModalChip key={r} label={r} active={role === r} onPress={() => setRole(r)} s={s} />
             ))}
           </View>
           <TextInput
@@ -329,13 +327,13 @@ export function DelegateSubagentModal({
           <Text style={s.label}>Provider</Text>
           <View style={s.chipWrap}>
             {providers.map((p) => (
-              <Pressable
+              <ModalChip
                 key={p.id}
+                label={p.label || p.id}
+                active={provider === p.id}
                 onPress={() => setProvider(p.id)}
-                style={({ pressed }) => [[s.chip, provider === p.id && s.chipOn], pressStyle(pressed)]}
-              >
-                <Text style={[s.chipTxt, provider === p.id && s.chipTxtOn]}>{p.label || p.id}</Text>
-              </Pressable>
+                s={s}
+              />
             ))}
           </View>
         </View>
@@ -356,13 +354,13 @@ export function DelegateSubagentModal({
           <Text style={s.label}>Reasoning Effort</Text>
           <View style={s.chipWrap}>
             {["", "low", "medium", "high", "max"].map((ef) => (
-              <Pressable
+              <ModalChip
                 key={ef || "default"}
+                label={ef || "default"}
+                active={effort === ef}
                 onPress={() => setEffort(ef)}
-                style={({ pressed }) => [[s.chip, effort === ef && s.chipOn], pressStyle(pressed)]}
-              >
-                <Text style={[s.chipTxt, effort === ef && s.chipTxtOn]}>{ef || "default"}</Text>
-              </Pressable>
+                s={s}
+              />
             ))}
           </View>
         </View>
@@ -408,8 +406,7 @@ export function BlackboardMemoryModal({
   dir: string;
   onClose: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [tab, setTab] = useState<"board" | "memory" | "docs">("board");
   const [notes, setNotes] = useState<BoardNoteRecord[]>([]);
   const [topic, setTopic] = useState("note");
@@ -516,38 +513,27 @@ export function BlackboardMemoryModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "90%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Blackboard & Knowledge</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Blackboard & Knowledge" onClose={onClose} />
 
       <View style={s.tabBar}>
-        {runId ? (
+        {(
+          [
+            ...(runId ? [{ id: "board" as const, label: `Board (${notes.length})` }] : []),
+            { id: "memory" as const, label: "Memory" },
+            {
+              id: "docs" as const,
+              label: `Docs & Skills (${(knowledge?.docs?.length ?? 0) + (knowledge?.skills?.length ?? 0)})`,
+            },
+          ]
+        ).map((t) => (
           <Pressable
-            onPress={() => setTab("board")}
-            style={({ pressed }) => [[s.tabBtn, tab === "board" && s.tabBtnOn], pressStyle(pressed)]}
+            key={t.id}
+            onPress={() => setTab(t.id)}
+            style={({ pressed }) => [[s.tabBtn, tab === t.id && s.tabBtnOn], pressStyle(pressed)]}
           >
-            <Text style={[s.tabTxt, tab === "board" && s.tabTxtOn]}>
-              Board ({notes.length})
-            </Text>
+            <Text style={[s.tabTxt, tab === t.id && s.tabTxtOn]}>{t.label}</Text>
           </Pressable>
-        ) : null}
-        <Pressable
-          onPress={() => setTab("memory")}
-          style={({ pressed }) => [[s.tabBtn, tab === "memory" && s.tabBtnOn], pressStyle(pressed)]}
-        >
-          <Text style={[s.tabTxt, tab === "memory" && s.tabTxtOn]}>Memory</Text>
-        </Pressable>
-        <Pressable
-          onPress={() => setTab("docs")}
-          style={({ pressed }) => [[s.tabBtn, tab === "docs" && s.tabBtnOn], pressStyle(pressed)]}
-        >
-          <Text style={[s.tabTxt, tab === "docs" && s.tabTxtOn]}>
-            Docs & Skills ({(knowledge?.docs?.length ?? 0) + (knowledge?.skills?.length ?? 0)})
-          </Text>
-        </Pressable>
+        ))}
       </View>
 
       {statusMsg ? (
@@ -565,13 +551,7 @@ export function BlackboardMemoryModal({
               <Text style={s.cardLabel}>Post a shared note for agents</Text>
               <View style={[s.chipWrap, { marginBottom: 6 }]}>
                 {["note", "decision", "warning", "finding"].map((t) => (
-                  <Pressable
-                    key={t}
-                    onPress={() => setTopic(t)}
-                    style={({ pressed }) => [[s.chip, topic === t && s.chipOn], pressStyle(pressed)]}
-                  >
-                    <Text style={[s.chipTxt, topic === t && s.chipTxtOn]}>{t}</Text>
-                  </Pressable>
+                  <ModalChip key={t} label={t} active={topic === t} onPress={() => setTopic(t)} s={s} />
                 ))}
               </View>
               <TextInput
@@ -636,18 +616,16 @@ export function BlackboardMemoryModal({
                 <Text style={s.label}>Project Rules Docs (AGENTS.md / CLAUDE.md)</Text>
                 <View style={s.chipWrap}>
                   {knowledge.docs.map((d, i) => (
-                    <Pressable
+                    <ModalChip
                       key={d.id || d.path}
+                      label={`${d.label}${d.exists ? "" : " (new)"}`}
+                      active={selectedDocIdx === i}
                       onPress={() => {
                         setSelectedDocIdx(i);
                         setDocContent(d.content || "");
                       }}
-                      style={({ pressed }) => [[s.chip, selectedDocIdx === i && s.chipOn], pressStyle(pressed)]}
-                    >
-                      <Text style={[s.chipTxt, selectedDocIdx === i && s.chipTxtOn]}>
-                        {d.label} {d.exists ? "" : "(new)"}
-                      </Text>
-                    </Pressable>
+                      s={s}
+                    />
                   ))}
                 </View>
                 <TextInput
@@ -706,8 +684,7 @@ export function ContextUsageModal({
   onClose: () => void;
   onCompacted: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [focus, setFocus] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -733,12 +710,7 @@ export function ContextUsageModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "78%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Context & Thread Usage</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Context & Thread Usage" onClose={onClose} />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         {run ? (
           <>
@@ -761,22 +733,17 @@ export function ContextUsageModal({
                 />
               </View>
               <View style={s.statsGrid}>
-                <View style={s.statCell}>
-                  <Text style={s.subLabel}>Est. Cost</Text>
-                  <Text style={s.statVal}>{fmtUsd(run.cost_micros)}</Text>
-                </View>
-                <View style={s.statCell}>
-                  <Text style={s.subLabel}>Input</Text>
-                  <Text style={s.statVal}>{fmtTokens(run.input_tokens)}</Text>
-                </View>
-                <View style={s.statCell}>
-                  <Text style={s.subLabel}>Output</Text>
-                  <Text style={s.statVal}>{fmtTokens(run.output_tokens)}</Text>
-                </View>
-                <View style={s.statCell}>
-                  <Text style={s.subLabel}>Cache Read</Text>
-                  <Text style={s.statVal}>{fmtTokens(run.cache_read_tokens)}</Text>
-                </View>
+                {[
+                  ["Est. Cost", fmtUsd((run.cost_micros ?? 0) / 1_000_000)],
+                  ["Input", fmtTokens(run.input_tokens)],
+                  ["Output", fmtTokens(run.output_tokens)],
+                  ["Cache Read", fmtTokens(run.cache_read_tokens)],
+                ].map(([lbl, val]) => (
+                  <View key={lbl} style={s.statCell}>
+                    <Text style={s.subLabel}>{lbl}</Text>
+                    <Text style={s.statVal}>{val}</Text>
+                  </View>
+                ))}
               </View>
             </View>
 
@@ -830,8 +797,7 @@ export function EditBranchModal({
   onClose: () => void;
   onBranched: (newRunId: string) => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [prompt, setPrompt] = useState(initialPrompt);
   const [rewindCode, setRewindCode] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -875,12 +841,7 @@ export function EditBranchModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "82%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Edit & Branch Turn</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Cancel</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Edit & Branch Turn" onClose={onClose} closeLabel="Cancel" />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         <View style={s.field}>
           <Text style={s.label}>Edited Prompt</Text>
@@ -934,8 +895,7 @@ export function RenameThreadModal({
   onClose: () => void;
   onRenamed: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -964,12 +924,7 @@ export function RenameThreadModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} keepKeyboard sheetStyle={{ maxHeight: "55%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Rename Thread</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Cancel</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Rename Thread" onClose={onClose} closeLabel="Cancel" />
       <View style={s.body}>
         <TextInput
           style={s.input}
@@ -1006,8 +961,7 @@ export function HandoffRemoteModal({
   run: RunRecord | null;
   onClose: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [remotes, setRemotes] = useState<ConnectionRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState("");
@@ -1044,12 +998,7 @@ export function HandoffRemoteModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "75%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Hand Off to Remote</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Hand Off to Remote" onClose={onClose} />
       <ScrollView style={s.body}>
         {loading ? (
           <ActivityIndicator color={theme.accent} style={{ marginVertical: 18 }} />
@@ -1103,8 +1052,7 @@ export function TurnOutlineModal({
   onRewindStep: (step: StepRecord) => void;
   onClose: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [onlyBookmarked, setOnlyBookmarked] = useState(false);
 
   const visibleSteps = useMemo(
@@ -1114,20 +1062,19 @@ export function TurnOutlineModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "82%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Turns & Bookmarks ({steps.length})</Text>
-        <View style={{ flexDirection: "row", gap: 8 }}>
-          <Pressable
+      <SheetHeader
+        title={`Turns & Bookmarks (${steps.length})`}
+        onClose={onClose}
+        closeLabel="Close"
+        rightExtra={
+          <ModalChip
+            label="★ Starred"
+            active={onlyBookmarked}
             onPress={() => setOnlyBookmarked((v) => !v)}
-            style={({ pressed }) => [[s.chip, onlyBookmarked && s.chipOn], pressStyle(pressed)]}
-          >
-            <Text style={[s.chipTxt, onlyBookmarked && s.chipTxtOn]}>★ Starred</Text>
-          </Pressable>
-          <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-            <Text style={s.closeTxt}>Close</Text>
-          </Pressable>
-        </View>
-      </View>
+            s={s}
+          />
+        }
+      />
       <ScrollView style={s.body}>
         {visibleSteps.length === 0 ? (
           <Text style={s.emptyTxt}>
@@ -1200,8 +1147,7 @@ export function SnoozeOptionsModal({
   onClose: () => void;
   onSnoozed: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [limitAutoResume, setLimitAutoResume] = useState(false);
   const [customMins, setCustomMins] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1251,12 +1197,7 @@ export function SnoozeOptionsModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "75%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>Snooze Thread</Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Cancel</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title="Snooze Thread" onClose={onClose} closeLabel="Cancel" />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         <View style={s.switchRow}>
           <View style={{ flex: 1 }}>
@@ -1268,35 +1209,22 @@ export function SnoozeOptionsModal({
 
         <View style={s.chipWrap}>
           {[
-            { label: "15 min", mins: 15 },
-            { label: "30 min", mins: 30 },
-            { label: "1 hour", mins: 60 },
-            { label: "2 hours", mins: 120 },
-            { label: "4 hours", mins: 240 },
+            { label: "15 min", opts: { duration_mins: 15 } },
+            { label: "30 min", opts: { duration_mins: 30 } },
+            { label: "1 hour", opts: { duration_mins: 60 } },
+            { label: "2 hours", opts: { duration_mins: 120 } },
+            { label: "4 hours", opts: { duration_mins: 240 } },
+            { label: "Tomorrow 9 AM", opts: { until_ms: tomorrow9amMs() } },
+            { label: "Next Monday 9 AM", opts: { until_ms: nextMonday9amMs() } },
           ].map((p) => (
-            <Pressable
+            <ModalChip
               key={p.label}
+              label={p.label}
               disabled={busy}
-              onPress={() => void applySnooze({ duration_mins: p.mins })}
-              style={({ pressed }) => [s.chip, pressStyle(pressed)]}
-            >
-              <Text style={s.chipTxt}>{p.label}</Text>
-            </Pressable>
+              onPress={() => void applySnooze(p.opts)}
+              s={s}
+            />
           ))}
-          <Pressable
-            disabled={busy}
-            onPress={() => void applySnooze({ until_ms: tomorrow9amMs() })}
-            style={({ pressed }) => [s.chip, pressStyle(pressed)]}
-          >
-            <Text style={s.chipTxt}>Tomorrow 9 AM</Text>
-          </Pressable>
-          <Pressable
-            disabled={busy}
-            onPress={() => void applySnooze({ until_ms: nextMonday9amMs() })}
-            style={({ pressed }) => [s.chip, pressStyle(pressed)]}
-          >
-            <Text style={s.chipTxt}>Next Monday 9 AM</Text>
-          </Pressable>
         </View>
 
         <View style={[s.field, { marginTop: 14 }]}>
@@ -1346,8 +1274,7 @@ export function ThreadGroupManagerModal({
   onClose: () => void;
   onChanged: () => void;
 }) {
-  const { theme } = useTheme();
-  const s = useMemo(() => makeStyles(theme), [theme]);
+  const { theme, s } = useExtrasStyles();
   const [name, setName] = useState("");
   const [icon, setIcon] = useState("📁");
   const [color, setColor] = useState("#6366f1");
@@ -1410,14 +1337,7 @@ export function ThreadGroupManagerModal({
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "84%" }}>
-      <View style={s.head}>
-        <Text style={s.title}>
-          {assignRun ? "Assign Thread Group" : "Thread Groups"}
-        </Text>
-        <Pressable onPress={onClose} style={({ pressed }) => [s.closeBtn, pressStyle(pressed)]}>
-          <Text style={s.closeTxt}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader title={assignRun ? "Assign Thread Group" : "Thread Groups"} onClose={onClose} />
       <ScrollView style={s.body} keyboardShouldPersistTaps="handled">
         {assignRun && assignRun.thread_group_id ? (
           <Pressable
@@ -1442,7 +1362,7 @@ export function ThreadGroupManagerModal({
                     if (assignRun) void assignToGroup(g.id);
                   }}
                 >
-                  <View style={{ width: 10, height: 10, borderRadius: 5, backgroundColor: g.color || theme.accent }} />
+                  <StatusDot color={g.color || theme.accent} size={10} />
                   <Text style={s.cardLabel}>
                     {g.icon || "📁"} {g.name} {active ? "✓" : ""}
                   </Text>
@@ -1513,23 +1433,6 @@ export function ThreadGroupManagerModal({
 
 function makeStyles(c: ThemePalette) {
   return StyleSheet.create({
-    head: {
-      flexDirection: "row",
-      alignItems: "center",
-      justifyContent: "space-between",
-      paddingHorizontal: 16,
-      paddingBottom: 10,
-      borderBottomWidth: 1,
-      borderBottomColor: c.border,
-    },
-    title: { color: c.text, fontSize: 16, fontWeight: "700" },
-    closeBtn: {
-      paddingHorizontal: 10,
-      paddingVertical: 5,
-      borderRadius: 8,
-      backgroundColor: c.bgElevated,
-    },
-    closeTxt: { color: c.textSoft, fontSize: 13, fontWeight: "600" },
     body: { paddingHorizontal: 16, paddingVertical: 12 },
     tabBar: {
       flexDirection: "row",

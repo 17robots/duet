@@ -12,8 +12,9 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useMobileActions } from "./MobileContexts";
 import { MONO_FONT, useTheme } from "./theme";
-import { pressStyle, PulseDot } from "./ui";
+import { ChipPill, pressStyle, PulseDot, StatusDot } from "./ui";
 import {
   classifyMobileRunState,
   importSourceLabel,
@@ -50,13 +51,11 @@ interface OverviewScreenProps {
   onRefresh: () => void;
   onSelectRun: (run: RunRecord) => void;
   onSelectPane?: (pane: WorkspacePaneItem) => void;
-  onClosePane?: (pane: WorkspacePaneItem) => void;
   onSettleRun?: (run: RunRecord) => void;
   onSnoozeRun?: (run: RunRecord) => void;
   onSweepWorkspace?: (ws: string) => void;
   onNewInWorkspace: (ws: string) => void;
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
-  onMoveRunToWorkspace: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onClose: () => void;
   onPinchOutProgress?: (progress: number) => void;
   onPinchOutEnd?: (commit: boolean, velocity: number) => void;
@@ -373,18 +372,18 @@ export const OverviewScreen = memo(
     onRefresh,
     onSelectRun,
     onSelectPane,
-    onClosePane,
     onSettleRun,
     onSnoozeRun,
     onSweepWorkspace,
     onNewInWorkspace,
     onOpenToolForWorkspace,
-    onMoveRunToWorkspace,
     onClose,
     onPinchOutProgress,
     onPinchOutEnd,
   }: OverviewScreenProps) {
   const { theme } = useTheme();
+  const { closeWorkspacePane: onClosePane, moveRunToWorkspace: onMoveRunToWorkspace } =
+    useMobileActions();
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState<MobileStateFilter>("all");
   const [kindFilter, setKindFilter] = useState<"all" | MobileTileKind>("all");
@@ -927,24 +926,15 @@ export const OverviewScreen = memo(
             const cnt = stateCounts[st];
             if (st !== "all" && st !== "active" && st !== "waiting" && cnt === 0 && !on) return null;
             return (
-              <Pressable
+              <ChipPill
                 key={st}
-                style={[
-                  styles.filterChip,
-                  {
-                    borderColor: on ? theme.accent : theme.border,
-                    backgroundColor: on ? theme.accentBg : theme.bgCard,
-                  },
-                ]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  setStateFilter(on && st !== "all" ? "all" : st);
-                }}
-              >
-                <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textMuted }]}>
-                  {st === "all" ? `All ${cnt}` : cnt > 0 ? `${st} ${cnt}` : st}
-                </Text>
-              </Pressable>
+                label={st === "all" ? `All ${cnt}` : cnt > 0 ? `${st} ${cnt}` : st}
+                active={on}
+                size="sm"
+                haptic
+                style={!on ? { backgroundColor: theme.bgCard } : undefined}
+                onPress={() => setStateFilter(on && st !== "all" ? "all" : st)}
+              />
             );
           })}
           {(["chat", "side", "term", "files", "diff", "web", "lab", "scr", "dev"] as const).map((k) => {
@@ -952,24 +942,16 @@ export const OverviewScreen = memo(
             const cnt = kindCounts[k];
             if (cnt === 0 && !on) return null;
             return (
-              <Pressable
+              <ChipPill
                 key={k}
-                style={[
-                  styles.filterChip,
-                  {
-                    borderColor: on ? theme.accent : theme.border,
-                    backgroundColor: on ? theme.accentBg : theme.bgCard,
-                  },
-                ]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  setKindFilter(on ? "all" : k);
-                }}
-              >
-                <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textSoft, fontFamily: MONO_FONT }]}>
-                  {k} {cnt}
-                </Text>
-              </Pressable>
+                label={`${k} ${cnt}`}
+                active={on}
+                size="sm"
+                haptic
+                style={!on ? { backgroundColor: theme.bgCard } : undefined}
+                textStyle={{ fontFamily: MONO_FONT, color: on ? theme.accent : theme.textSoft }}
+                onPress={() => setKindFilter(on ? "all" : k)}
+              />
             );
           })}
         </ScrollView>
@@ -1044,74 +1026,58 @@ export const OverviewScreen = memo(
                     <View style={[styles.dropPill, { backgroundColor: theme.accent }]}>
                       <Text style={[styles.dropPillTxt, { color: theme.accentText }]}>Drop here</Text>
                     </View>
-                  ) : warnCnt > 0 ? (
-                    <View style={[styles.livePill, { backgroundColor: theme.warnBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.warn} size={6} active={isVisible} />
-                      <Text style={[styles.livePillTxt, { color: theme.warn }]}>
-                        {approvalCnt} input
-                      </Text>
-                    </View>
-                  ) : failedCnt > 0 ? (
-                    <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.err} size={6} active={false} />
-                      <Text style={[styles.livePillTxt, { color: theme.err }]}>
-                        {failedCnt} failed
-                      </Text>
-                    </View>
-                  ) : runningCnt > 0 ? (
-                    <View style={[styles.livePill, { backgroundColor: theme.accentBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.accent} size={6} active={isVisible} />
-                      <Text style={[styles.livePillTxt, { color: theme.accent }]}>
-                        {runningCnt} working
-                      </Text>
-                    </View>
-                  ) : null}
+                  ) : (() => {
+                    const pill =
+                      warnCnt > 0
+                        ? { bg: theme.warnBg, color: theme.warn, active: isVisible, label: `${approvalCnt} input` }
+                        : failedCnt > 0
+                          ? { bg: theme.errBg, color: theme.err, active: false, label: `${failedCnt} failed` }
+                          : runningCnt > 0
+                            ? { bg: theme.accentBg, color: theme.accent, active: isVisible, label: `${runningCnt} working` }
+                            : null;
+                    return pill ? (
+                      <View style={[styles.livePill, { backgroundColor: pill.bg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
+                        <PulseDot color={pill.color} size={6} active={pill.active} />
+                        <Text style={[styles.livePillTxt, { color: pill.color }]}>{pill.label}</Text>
+                      </View>
+                    ) : null;
+                  })()}
                 </View>
                 {!dragging && (
                   <View style={styles.wsQuickTools}>
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.wsToolChip,
-                        { borderColor: theme.border, backgroundColor: theme.bgCard },
-                        pressStyle(pressed, 0.94),
-                      ]}
-                      onPress={() => {
-                        void Haptics.selectionAsync();
-                        onOpenToolForWorkspace(ws, "terminal");
-                      }}
-                    >
-                      <Text style={[styles.wsToolTxt, { color: theme.textSoft, fontFamily: MONO_FONT }]}>&gt;_</Text>
-                    </Pressable>
-                    {!isHome && (
-                      <>
-                        <Pressable
-                          style={({ pressed }) => [
-                            styles.wsToolChip,
-                            { borderColor: theme.border, backgroundColor: theme.bgCard },
-                            pressStyle(pressed, 0.94),
+                    {(
+                      [
+                        { tool: "terminal" as const, label: ">_", mono: true },
+                        ...(!isHome
+                          ? [
+                              { tool: "diff" as const, label: "Diff", mono: false },
+                              { tool: "files" as const, label: "Files", mono: false },
+                            ]
+                          : []),
+                      ]
+                    ).map((q) => (
+                      <Pressable
+                        key={q.tool}
+                        style={({ pressed }) => [
+                          styles.wsToolChip,
+                          { borderColor: theme.border, backgroundColor: theme.bgCard },
+                          pressStyle(pressed, 0.94),
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onOpenToolForWorkspace(ws, q.tool);
+                        }}
+                      >
+                        <Text
+                          style={[
+                            styles.wsToolTxt,
+                            { color: theme.textSoft, fontFamily: q.mono ? MONO_FONT : undefined },
                           ]}
-                          onPress={() => {
-                            void Haptics.selectionAsync();
-                            onOpenToolForWorkspace(ws, "diff");
-                          }}
                         >
-                          <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Diff</Text>
-                        </Pressable>
-                        <Pressable
-                          style={({ pressed }) => [
-                            styles.wsToolChip,
-                            { borderColor: theme.border, backgroundColor: theme.bgCard },
-                            pressStyle(pressed, 0.94),
-                          ]}
-                          onPress={() => {
-                            void Haptics.selectionAsync();
-                            onOpenToolForWorkspace(ws, "files");
-                          }}
-                        >
-                          <Text style={[styles.wsToolTxt, { color: theme.textSoft }]}>Files</Text>
-                        </Pressable>
-                      </>
-                    )}
+                          {q.label}
+                        </Text>
+                      </Pressable>
+                    ))}
                     {onSweepWorkspace && finishedCount > 0 && (
                       <Pressable
                         style={({ pressed }) => [
@@ -1192,9 +1158,7 @@ export const OverviewScreen = memo(
                         <Text style={[styles.tileTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
-                        {isUnread && (
-                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent }} />
-                        )}
+                        {isUnread && <StatusDot color={theme.accent} size={6} />}
                         {st ? (
                           <Text style={[styles.tileState, { color: stColor }]}>{st}</Text>
                         ) : null}
@@ -1343,13 +1307,11 @@ export const OverviewScreen = memo(
       prev.onRefresh === next.onRefresh &&
       prev.onSelectRun === next.onSelectRun &&
       prev.onSelectPane === next.onSelectPane &&
-      prev.onClosePane === next.onClosePane &&
       prev.onSettleRun === next.onSettleRun &&
       prev.onSnoozeRun === next.onSnoozeRun &&
       prev.onSweepWorkspace === next.onSweepWorkspace &&
       prev.onNewInWorkspace === next.onNewInWorkspace &&
       prev.onOpenToolForWorkspace === next.onOpenToolForWorkspace &&
-      prev.onMoveRunToWorkspace === next.onMoveRunToWorkspace &&
       prev.onClose === next.onClose &&
       prev.onPinchOutProgress === next.onPinchOutProgress &&
       prev.onPinchOutEnd === next.onPinchOutEnd
@@ -1397,16 +1359,6 @@ const styles = StyleSheet.create({
   filterChipsRow: {
     gap: 6,
     paddingRight: 10,
-  },
-  filterChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 99,
-    borderWidth: 1,
-  },
-  filterChipTxt: {
-    fontSize: 11.5,
-    fontWeight: "600",
   },
   compactGrid: {
     flexDirection: "row",
@@ -1501,7 +1453,6 @@ const styles = StyleSheet.create({
     borderStyle: "dashed",
   },
   miniCardTop: { flexDirection: "row", alignItems: "center", gap: 6 },
-  dot: { width: 7, height: 7, borderRadius: 4, flexShrink: 0 },
   miniTitle: { fontSize: 12.5, fontWeight: "600", flex: 1 },
   dragGripBtn: {
     paddingHorizontal: 4,

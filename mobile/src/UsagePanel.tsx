@@ -4,19 +4,7 @@ import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, 
 import { duetApi } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
 import type { AnalyticsResponse, BudgetStatusResponse, PairedHost, UsageDashboardResponse } from "./types";
-
-function fmtUsd(v: number): string {
-  if (!Number.isFinite(v)) return "$0.00";
-  if (v < 0.01 && v > 0) return `$${v.toFixed(4)}`;
-  return `$${v.toFixed(2)}`;
-}
-
-function fmtTokens(n: number): string {
-  if (!n || n <= 0) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
-}
+import { fmtTokens, fmtUsd } from "./ui";
 
 function fmtReset(ms: number): string {
   if (!ms || ms <= Date.now()) return "soon";

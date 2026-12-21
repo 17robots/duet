@@ -12,7 +12,7 @@ import {
 import { duetApi } from "./api";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { PairedHost, RunRecord, RunSearchHit } from "./types";
-import { deferModal, SheetModal } from "./ui";
+import { deferModal, SectionLabel, SheetModal } from "./ui";
 
 export interface PaletteActionItem {
   id: string;
@@ -154,7 +154,7 @@ export function CommandPaletteModal({
 
         {recentRuns.length > 0 && (
           <>
-            <Text style={s.sec}>RECENT THREADS</Text>
+            <SectionLabel style={s.sec}>RECENT THREADS</SectionLabel>
             {recentRuns.map((run) => (
               <Pressable
                 key={`rec-${run.id}`}
@@ -179,7 +179,7 @@ export function CommandPaletteModal({
 
         {matchingActions.length > 0 && (
           <>
-            <Text style={s.sec}>ACTIONS &amp; TOOLS</Text>
+            <SectionLabel style={s.sec}>ACTIONS &amp; TOOLS</SectionLabel>
             {matchingActions.slice(0, q ? 12 : 8).map((a) => (
               <Pressable
                 key={a.id}
@@ -203,7 +203,7 @@ export function CommandPaletteModal({
 
         {matchingWorkspaces.length > 0 && (
           <>
-            <Text style={s.sec}>WORKSPACES</Text>
+            <SectionLabel style={s.sec}>WORKSPACES</SectionLabel>
             <View style={s.wsWrap}>
               {matchingWorkspaces.map((ws) => (
                 <Pressable
@@ -224,7 +224,7 @@ export function CommandPaletteModal({
 
         {matchingRuns.length > 0 && (
           <>
-            <Text style={s.sec}>THREADS ({matchingRuns.length})</Text>
+            <SectionLabel style={s.sec}>THREADS ({matchingRuns.length})</SectionLabel>
             {matchingRuns.map(({ run, snippet }) => (
               <Pressable
                 key={run.id}
@@ -284,14 +284,7 @@ function makeStyles(c: ThemePalette) {
     },
     closeTxt: { color: c.textMuted, fontSize: 12, fontWeight: "600", fontFamily: MONO_FONT },
     body: { paddingHorizontal: 14, paddingVertical: 10 },
-    sec: {
-      color: c.textMuted,
-      fontSize: 10.5,
-      fontWeight: "700",
-      letterSpacing: 0.7,
-      marginTop: 10,
-      marginBottom: 6,
-    },
+    sec: { fontSize: 10.5, letterSpacing: 0.7, marginTop: 10, marginBottom: 6 },
     row: {
       paddingVertical: 9,
       paddingHorizontal: 10,

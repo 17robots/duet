@@ -1,6 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { Portal } from "@solidjs/web";
+import { type JSX, Portal } from "@solidjs/web";
 import { api } from "./api";
+import {
+  ConnGroup,
+  SegmentedGroup,
+  SettingsConfirmButton,
+  ToggleSwitch,
+} from "./SettingsPrimitives";
 import {
   IconCheck,
   IconChevronDown,
@@ -21,26 +27,6 @@ import type {
   ProviderStatus,
   VcsToolsStatus,
 } from "./types";
-
-function ToggleSwitch(props: {
-  checked: boolean;
-  label: string;
-  size?: "sm" | "md";
-  onChange: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={props.checked ? "true" : "false"}
-      aria-label={props.label}
-      class={`toggle-switch ${props.checked ? "on" : ""} ${props.size === "sm" ? "sm" : ""}`}
-      onClick={() => props.onChange()}
-    >
-      <span class="toggle-thumb" />
-    </button>
-  );
-}
 
 export interface SettingsConnectionsTabProps {
   providers: ProviderStatus[];
@@ -811,6 +797,154 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     }
   };
 
+  type IntegField = {
+    key: keyof AppSettings;
+    label: string;
+    placeholder: string;
+    type?: "text" | "password";
+  };
+
+  const renderIntegField = (f: IntegField) => (
+    <label class="ws-preset-field">
+      <span>{f.label}</span>
+      <input
+        class="ws-slim-input"
+        type={f.type || "text"}
+        placeholder={f.placeholder}
+        value={String(integDraft()[f.key] ?? "")}
+        onInput={(e) => {
+          const val = e.currentTarget.value;
+          setIntegDraft((prev) => ({ ...prev, [f.key]: val }));
+        }}
+      />
+    </label>
+  );
+
+  const IntegrationRow = (cfg: {
+    id: string;
+    glyph: string;
+    glyphClass: string;
+    name: string;
+    pill: string;
+    extraPill?: string;
+    isOn: boolean;
+    meta: string;
+    metaTitle?: string;
+    editLabel: string;
+    editAccent?: boolean;
+    extraActions?: JSX.Element;
+    secondaryAction?: { show: boolean; label: string; onClick: () => void };
+    clearAction?: {
+      show: boolean;
+      title: string;
+      confirmLabel?: string;
+      patch: Partial<AppSettings>;
+      note: string;
+    };
+    fields: IntegField[];
+    fieldsLayout?: "conn-form-row2" | "conn-form-row3" | "prov-edit-grid";
+    extraField?: IntegField;
+    footnote: JSX.Element;
+    buildPatch: () => Partial<AppSettings>;
+    saveAndAction?: { label: string; busyLabel: string; onClick: (patch: Partial<AppSettings>) => void };
+  }) => {
+    const isEditing = () => editingIntegId() === cfg.id;
+    const isBusy = () => integBusyId() === cfg.id;
+    const note = () => integNote()[cfg.id];
+    return (
+      <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
+        <div class="conn-row">
+          <span class={cfg.isOn ? "t-dot ok" : "t-dot"} />
+          <span class={`integ-glyph ${cfg.glyphClass}`}>{cfg.glyph}</span>
+          <strong class="conn-name">{cfg.name}</strong>
+          <span class="conn-pill">{cfg.pill}</span>
+          <Show when={cfg.extraPill}>
+            <span class="conn-pill mono">{cfg.extraPill}</span>
+          </Show>
+          <span class="conn-meta" title={cfg.metaTitle}>
+            {cfg.meta}
+          </span>
+          <div class="conn-actions">
+            {cfg.extraActions}
+            <button
+              type="button"
+              class={`conn-act-btn ${isEditing() ? "active" : cfg.editAccent ? "accent" : ""}`}
+              onClick={() => openIntegrationDrawer(cfg.id)}
+            >
+              {isEditing() ? "Done" : cfg.editLabel}
+            </button>
+            <Show when={cfg.secondaryAction?.show}>
+              <button
+                type="button"
+                class="conn-act-btn quiet"
+                disabled={isBusy()}
+                onClick={() => cfg.secondaryAction?.onClick()}
+              >
+                {isBusy() ? "…" : cfg.secondaryAction?.label}
+              </button>
+            </Show>
+            <Show when={cfg.clearAction?.show}>
+              <SettingsConfirmButton
+                confirming={confirmWipeIntegId() === cfg.id}
+                disabled={isBusy()}
+                triggerTitle={cfg.clearAction?.title}
+                confirmLabel={cfg.clearAction?.confirmLabel || "Confirm?"}
+                onRequestConfirm={() => setConfirmWipeIntegId(cfg.id)}
+                onConfirm={() => {
+                  const clr = cfg.clearAction!;
+                  void saveIntegrationPatch(cfg.id, clr.patch, clr.note);
+                }}
+                onCancel={() => setConfirmWipeIntegId("")}
+              />
+            </Show>
+          </div>
+        </div>
+        <Show when={note()}>
+          {(n) => <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>}
+        </Show>
+        <Show when={isEditing()}>
+          <form
+            class="prov-edit-drawer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveIntegrationPatch(cfg.id, cfg.buildPatch());
+            }}
+          >
+            <div class={cfg.fieldsLayout || "conn-form-row2"}>
+              <For each={cfg.fields}>{(f) => renderIntegField(f)}</For>
+            </div>
+            <Show when={cfg.extraField}>{(ef) => renderIntegField(ef())}</Show>
+            <div class="prov-edit-foot">
+              <span class="conn-sec-note">{cfg.footnote}</span>
+              <button type="button" class="mini-btn" onClick={() => closeIntegrationDrawer()}>
+                Cancel
+              </button>
+              <Show when={cfg.saveAndAction}>
+                {(act) => (
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={isBusy()}
+                    onClick={() => act().onClick(cfg.buildPatch())}
+                  >
+                    {isBusy() ? act().busyLabel : act().label}
+                  </button>
+                )}
+              </Show>
+              <button
+                type="submit"
+                class="primary-btn"
+                style="height:26px;padding:0 11px;font-size:11.5px;"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </Show>
+      </div>
+    );
+  };
+
   return (
     <>
       <Show when={props.headerSlot}>
@@ -915,31 +1049,20 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     >
       {/* Compact single-row filter bar with counts & quiet transport indicators */}
       <div class="conn-filter-bar">
-        <div class="segmented-group">
-          {(
-            [
-              { id: "all", label: "All", count: 0 },
-              { id: "provider", label: "Providers", count: connCounts().provider },
-              { id: "mcp", label: "MCP", count: connCounts().mcp },
-              { id: "remote", label: "Remote", count: connCounts().remote },
-              { id: "webhook", label: "Webhooks", count: connCounts().webhook },
-              { id: "issues", label: "Issues", count: connCounts().issues },
-              { id: "bridges", label: "Bridges", count: connCounts().bridges },
-              { id: "detected", label: "CLIs", count: connCounts().detected },
-            ] as const
-          ).map((pill) => (
-            <button
-              type="button"
-              class={`seg-btn ${connFilter() === pill.id ? "active" : ""}`}
-              onClick={() => setConnFilter(pill.id)}
-            >
-              <span>{pill.label}</span>
-              <Show when={pill.count > 0}>
-                <span class="seg-count">{pill.count}</span>
-              </Show>
-            </button>
-          ))}
-        </div>
+        <SegmentedGroup
+          value={connFilter()}
+          options={[
+            { id: "all" as const, label: "All", count: 0 },
+            { id: "provider" as const, label: "Providers", count: connCounts().provider },
+            { id: "mcp" as const, label: "MCP", count: connCounts().mcp },
+            { id: "remote" as const, label: "Remote", count: connCounts().remote },
+            { id: "webhook" as const, label: "Webhooks", count: connCounts().webhook },
+            { id: "issues" as const, label: "Issues", count: connCounts().issues },
+            { id: "bridges" as const, label: "Bridges", count: connCounts().bridges },
+            { id: "detected" as const, label: "CLIs", count: connCounts().detected },
+          ]}
+          onChange={(id) => setConnFilter(id)}
+        />
         <span class="spacer" />
         <div class="conn-net-flags">
           <Show when={props.onOpenImport}>
@@ -980,24 +1103,16 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
           }}
         >
           <div class="conn-add-head">
-            <div class="segmented-group">
-              {(
-                [
-                  { id: "provider", label: "Provider" },
-                  { id: "mcp", label: "MCP" },
-                  { id: "remote", label: "Remote" },
-                  { id: "webhook", label: "Webhook" },
-                ] as const
-              ).map((k) => (
-                <button
-                  type="button"
-                  class={`seg-btn ${cKind() === k.id ? "active" : ""}`}
-                  onClick={() => setCKind(k.id)}
-                >
-                  {k.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedGroup
+              value={cKind()}
+              options={[
+                { id: "provider" as const, label: "Provider" },
+                { id: "mcp" as const, label: "MCP" },
+                { id: "remote" as const, label: "Remote" },
+                { id: "webhook" as const, label: "Webhook" },
+              ]}
+              onChange={(id) => setCKind(id)}
+            />
             <div class="conn-presets">
               <Show when={cKind() === "provider"}>
                 <button
@@ -1250,20 +1365,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
       {/* Configured Connections (Slim Single-Row Hairline List) */}
       <Show when={filteredConnections().length > 0}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("configured") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("configured")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Configured</span>
-            </span>
-            <span class="conn-group-meta">{filteredConnections().length}</span>
-          </button>
-          <Show when={!isSectionCollapsed("configured")}>
-          <div class="conn-list-card">
+        <ConnGroup
+          title="Configured"
+          meta={filteredConnections().length}
+          collapsed={isSectionCollapsed("configured")}
+          onToggle={() => toggleConnSection("configured")}
+        >
             <For each={filteredConnections()} keyed={(c) => c.id}>
               {(conn) => {
                 const summary = () => {
@@ -1350,51 +1457,29 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                               )
                           }
                         />
-                        <Show
-                          when={confirmDeleteConnId() === conn().id}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title={`Delete ${conn().name}`}
-                              onClick={() => setConfirmDeleteConnId(conn().id)}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            onClick={() => {
-                              const id = conn().id;
-                              const kind = conn().kind;
-                              setConfirmDeleteConnId("");
-                              void api
-                                .connectionDelete(id)
-                                .then(async () => {
-                                  await loadConnections();
-                                  if (kind === "provider") await refreshProvidersList();
-                                })
-                                .catch((err) =>
-                                  notifyUser(
-                                    err instanceof Error ? err.message : "Failed deleting connection",
-                                    false,
-                                  ),
-                                );
-                            }}
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmDeleteConnId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
+                        <SettingsConfirmButton
+                          confirming={confirmDeleteConnId() === conn().id}
+                          triggerTitle={`Delete ${conn().name}`}
+                          onRequestConfirm={() => setConfirmDeleteConnId(conn().id)}
+                          onConfirm={() => {
+                            const id = conn().id;
+                            const kind = conn().kind;
+                            setConfirmDeleteConnId("");
+                            void api
+                              .connectionDelete(id)
+                              .then(async () => {
+                                await loadConnections();
+                                if (kind === "provider") await refreshProvidersList();
+                              })
+                              .catch((err) =>
+                                notifyUser(
+                                  err instanceof Error ? err.message : "Failed deleting connection",
+                                  false,
+                                ),
+                              );
+                          }}
+                          onCancel={() => setConfirmDeleteConnId("")}
+                        />
                       </div>
                     </div>
                     <Show when={conn().detail}>
@@ -1406,9 +1491,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 );
               }}
             </For>
-          </div>
-          </Show>
-        </div>
+        </ConnGroup>
       </Show>
 
       {/* Category-specific Slim Empty State */}
@@ -1446,22 +1529,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
       {/* Providers (duet.dcf) — Editable, Reauth-ready, Slim Hairline List */}
       <Show when={(connFilter() === "all" || connFilter() === "provider") && builtinProviders().length > 0}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("providers") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("providers")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Providers</span>
-            </span>
-            <span class="conn-group-meta">
-              duet.dcf · {builtinProviders().filter((p) => !hiddenProviderSet().has(p.id)).length}/{builtinProviders().length} in picker
-            </span>
-          </button>
-          <Show when={!isSectionCollapsed("providers")}>
-          <div class="conn-list-card">
+        <ConnGroup
+          title="Providers"
+          meta={`duet.dcf · ${builtinProviders().filter((p) => !hiddenProviderSet().has(p.id)).length}/${builtinProviders().length} in picker`}
+          collapsed={isSectionCollapsed("providers")}
+          onToggle={() => toggleConnSection("providers")}
+        >
             <For each={builtinProviders()} keyed={(p) => p.id}>
               {(p) => {
                 const isDef = () => p().id === props.defaultProvider;
@@ -1544,41 +1617,17 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           onChange={() => toggleProviderInPicker(p().id)}
                         />
                         <Show when={builtinProviders().length > 1}>
-                          <Show
-                            when={confirmDeleteProvId() === `builtin:${p().id}`}
-                            fallback={
-                              <button
-                                type="button"
-                                class="conn-del-btn"
-                                title={`Remove ${p().label}`}
-                                disabled={saving()}
-                                onClick={() => setConfirmDeleteProvId(`builtin:${p().id}`)}
-                              >
-                                ×
-                              </button>
-                            }
-                          >
-                            <button
-                              type="button"
-                              class="conn-act-btn"
-                              style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                              disabled={saving()}
-                              onClick={() => {
-                                setConfirmDeleteProvId("");
-                                void deleteBuiltinProvider(p().id, p().label);
-                              }}
-                            >
-                              Confirm?
-                            </button>
-                            <button
-                              type="button"
-                              class="conn-act-btn"
-                              disabled={saving()}
-                              onClick={() => setConfirmDeleteProvId("")}
-                            >
-                              Cancel
-                            </button>
-                          </Show>
+                          <SettingsConfirmButton
+                            confirming={confirmDeleteProvId() === `builtin:${p().id}`}
+                            disabled={saving()}
+                            triggerTitle={`Remove ${p().label}`}
+                            onRequestConfirm={() => setConfirmDeleteProvId(`builtin:${p().id}`)}
+                            onConfirm={() => {
+                              setConfirmDeleteProvId("");
+                              void deleteBuiltinProvider(p().id, p().label);
+                            }}
+                            onCancel={() => setConfirmDeleteProvId("")}
+                          />
                         </Show>
                       </div>
                     </div>
@@ -1694,9 +1743,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 );
               }}
             </For>
-          </div>
-          </Show>
-        </div>
+        </ConnGroup>
       </Show>
 
       {/* Multi-Instance Providers (Isolated shadow_home / CODEX_HOME profiles) */}
@@ -1932,41 +1979,17 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           >
                             Edit
                           </button>
-                          <Show
-                            when={confirmDeleteProvId() === `inst:${inst().id}`}
-                            fallback={
-                              <button
-                                type="button"
-                                class="conn-del-btn"
-                                title={`Remove ${inst().display_name}`}
-                                disabled={saving()}
-                                onClick={() => setConfirmDeleteProvId(`inst:${inst().id}`)}
-                              >
-                                ×
-                              </button>
-                            }
-                          >
-                            <button
-                              type="button"
-                              class="conn-act-btn"
-                              style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                              disabled={saving()}
-                              onClick={() => {
-                                setConfirmDeleteProvId("");
-                                void deleteProviderInstance(inst().id, inst().display_name);
-                              }}
-                            >
-                              Confirm?
-                            </button>
-                            <button
-                              type="button"
-                              class="conn-act-btn"
-                              disabled={saving()}
-                              onClick={() => setConfirmDeleteProvId("")}
-                            >
-                              Cancel
-                            </button>
-                          </Show>
+                          <SettingsConfirmButton
+                            confirming={confirmDeleteProvId() === `inst:${inst().id}`}
+                            disabled={saving()}
+                            triggerTitle={`Remove ${inst().display_name}`}
+                            onRequestConfirm={() => setConfirmDeleteProvId(`inst:${inst().id}`)}
+                            onConfirm={() => {
+                              setConfirmDeleteProvId("");
+                              void deleteProviderInstance(inst().id, inst().display_name);
+                            }}
+                            onCancel={() => setConfirmDeleteProvId("")}
+                          />
                         </div>
                       </div>
                     </div>
@@ -1980,22 +2003,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
       {/* Found in your agents — 1-click MCP Server Adoption */}
       <Show when={(connFilter() === "all" || connFilter() === "mcp") && discoveredMcps().length > 0}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("discoveredMcps") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("discoveredMcps")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Found in your agents</span>
-            </span>
-            <span class="conn-group-meta">
-              {discoveredMcps().length} discovered MCP{discoveredMcps().length === 1 ? "" : "s"}
-            </span>
-          </button>
-          <Show when={!isSectionCollapsed("discoveredMcps")}>
-            <div class="conn-list-card">
+        <ConnGroup
+          title="Found in your agents"
+          meta={`${discoveredMcps().length} discovered MCP${discoveredMcps().length === 1 ? "" : "s"}`}
+          collapsed={isSectionCollapsed("discoveredMcps")}
+          onToggle={() => toggleConnSection("discoveredMcps")}
+        >
               <For each={discoveredMcps()}>
                 {(srv) => {
                   const key = `${srv.source}:${srv.name}`;
@@ -2043,29 +2056,17 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                   );
                 }}
               </For>
-            </div>
-          </Show>
-        </div>
+        </ConnGroup>
       </Show>
 
       {/* Auto-Discovered Agents & System CLIs — Ultra-Slim Grouped Rows */}
       <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("detectedAgents") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("detectedAgents")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Detected Agents</span>
-            </span>
-            <span class="conn-group-meta">
-              {detectedAgents().length} ready
-            </span>
-          </button>
-          <Show when={!isSectionCollapsed("detectedAgents")}>
-          <div class="conn-list-card">
+        <ConnGroup
+          title="Detected Agents"
+          meta={`${detectedAgents().length} ready`}
+          collapsed={isSectionCollapsed("detectedAgents")}
+          onToggle={() => toggleConnSection("detectedAgents")}
+        >
             <For each={detectedAgents()} keyed={(t) => t.id}>
               {(dt) => {
                 const authCls = () => {
@@ -2150,86 +2151,40 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 </span>
               </div>
             </Show>
-          </div>
-          </Show>
-        </div>
+        </ConnGroup>
 
-        {/* Languages & Toolchains — Go, Rust, Cargo, Zig, Node, Bun, Python, Dyn, DCF, Deck, etc. */}
-        <Show when={detectedLanguages().length > 0}>
-          <div class="conn-group">
-            <button
-              type="button"
-              class={`conn-group-head conn-group-toggle ${isSectionCollapsed("languages") ? "collapsed" : ""}`}
-              onClick={() => toggleConnSection("languages")}
-            >
-              <span class="conn-group-title">
-                <IconChevronDown size={11} class="conn-group-chev" />
-                <span>Languages &amp; Toolchains</span>
-              </span>
-              <span class="conn-group-meta">
-                {isSectionCollapsed("languages")
-                  ? `${detectedLanguages().map((t) => t.binary || t.name).slice(0, 5).join(" · ")} · ${detectedLanguages().length} ready`
-                  : `${detectedLanguages().length} ready`}
-              </span>
-            </button>
-            <Show when={!isSectionCollapsed("languages")}>
-              <div class="conn-list-card">
-                <For each={detectedLanguages()} keyed={(t) => t.id}>
-                  {(dt) => (
-                    <div
-                      class="conn-row"
-                      title={[dt().auth_detail, dt().path].filter(Boolean).join(" · ")}
-                    >
-                      <span class="t-dot ok" />
-                      <strong class="conn-name">{dt().name}</strong>
-                      <Show when={dt().version}>
-                        <span class="conn-ver">v{dt().version}</span>
-                      </Show>
-                      <span class="conn-meta mono">{dt().path || dt().auth_detail}</span>
-                      <div class="conn-actions">
-                        <Show when={dt().update_available}>
-                          <button
-                            type="button"
-                            class="conn-act-btn accent"
-                            disabled={updatingToolId() === dt().id}
-                            onClick={() => void updateDiscoveredTool(dt().id)}
-                          >
-                            {updatingToolId() === dt().id
-                              ? "Updating…"
-                              : `↑ v${dt().latest_version}`}
-                          </button>
-                        </Show>
-                        <span class="conn-badge muted">Local</span>
-                      </div>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </Show>
-          </div>
-        </Show>
-
-        {/* System & Dev CLIs — collapsible with the same uniform header */}
-        <Show when={detectedSystemClis().length > 0}>
-          <div class="conn-group">
-            <button
-              type="button"
-              class={`conn-group-head conn-group-toggle ${isSectionCollapsed("systemClis") ? "collapsed" : ""}`}
-              onClick={() => toggleConnSection("systemClis")}
-            >
-              <span class="conn-group-title">
-                <IconChevronDown size={11} class="conn-group-chev" />
-                <span>System &amp; Dev CLIs</span>
-              </span>
-              <span class="conn-group-meta">
-                {isSectionCollapsed("systemClis")
-                  ? `${detectedSystemClis().map((t) => t.binary || t.name).slice(0, 4).join(" · ")} · ${detectedSystemClis().length} ready`
-                  : `${detectedSystemClis().length} ready`}
-              </span>
-            </button>
-            <Show when={!isSectionCollapsed("systemClis")}>
-              <div class="conn-list-card">
-                <For each={detectedSystemClis()} keyed={(t) => t.id}>
+        {/* Languages & Toolchains + System & Dev CLIs */}
+        <For
+          each={[
+            {
+              key: "languages",
+              title: "Languages & Toolchains",
+              list: detectedLanguages,
+              previewCount: 5,
+              showAuthStatus: false,
+            },
+            {
+              key: "systemClis",
+              title: "System & Dev CLIs",
+              list: detectedSystemClis,
+              previewCount: 4,
+              showAuthStatus: true,
+            },
+          ]}
+        >
+          {(grp) => (
+            <Show when={grp.list().length > 0}>
+              <ConnGroup
+                title={grp.title}
+                meta={
+                  isSectionCollapsed(grp.key)
+                    ? `${grp.list().map((t) => t.binary || t.name).slice(0, grp.previewCount).join(" · ")} · ${grp.list().length} ready`
+                    : `${grp.list().length} ready`
+                }
+                collapsed={isSectionCollapsed(grp.key)}
+                onToggle={() => toggleConnSection(grp.key)}
+              >
+                <For each={grp.list()} keyed={(t) => t.id}>
                   {(dt) => (
                     <div
                       class="conn-row"
@@ -2255,1185 +2210,423 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           </button>
                         </Show>
                         <span
-                          class={`conn-badge ${dt().auth_status === "logged_in" ? "ok" : "muted"}`}
+                          class={`conn-badge ${grp.showAuthStatus && dt().auth_status === "logged_in" ? "ok" : "muted"}`}
                         >
-                          {dt().auth_status === "logged_in" ? "Logged in" : "Local"}
+                          {grp.showAuthStatus && dt().auth_status === "logged_in" ? "Logged in" : "Local"}
                         </span>
                       </div>
                     </div>
                   )}
                 </For>
-              </div>
+              </ConnGroup>
             </Show>
-          </div>
-        </Show>
+          )}
+        </For>
       </Show>
 
       {/* Issue Trackers — Slim Hairline List (matching Providers) */}
       <Show when={connFilter() === "all" || connFilter() === "issues"}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("issues") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("issues")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Issue Trackers</span>
-            </span>
-            <span class="conn-group-meta">Home Inbox · {connCounts().issues}/4 connected</span>
-          </button>
-          <Show when={!isSectionCollapsed("issues")}>
-          <div class="conn-list-card">
-            {/* GitHub */}
-            {(() => {
-              const s = () => appSettings();
-              const hasApi = () => Boolean(s().github_token?.trim() || s().github_repos?.trim());
-              const isOn = () => Boolean(tools().gh_available || hasApi());
-              const isEditing = () => editingIntegId() === "github";
-              const note = () => integNote().github;
-              const repoCount = () =>
-                (s().github_repos || "")
-                  .split(/[,\n]/)
-                  .map((x) => x.trim())
-                  .filter(Boolean).length;
-              const meta = () => {
-                if (repoCount() > 0) {
-                  return `${repoCount()} API repo(s)${tools().gh_available ? " + local gh CLI" : ""}`;
-                }
-                if (tools().gh_available) return "Local git repos via gh CLI";
-                return "Not connected";
-              };
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-github">GH</span>
-                    <strong class="conn-name">GitHub</strong>
-                    <span class="conn-pill">gh CLI + API</span>
-                    <span class="conn-meta" title={meta()}>
-                      {meta()}
-                    </span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : ""}`}
-                        onClick={() => openIntegrationDrawer("github")}
-                      >
-                        {isEditing() ? "Done" : hasApi() ? "Edit" : "Configure"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "github"}
-                          onClick={() => void syncIssueTracker("github")}
-                        >
-                          {integBusyId() === "github" ? "…" : "Sync"}
-                        </button>
-                      </Show>
-                      <Show when={hasApi()}>
-                        <Show
-                          when={confirmWipeIntegId() === "github"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Clear GitHub API credentials"
-                              onClick={() => setConfirmWipeIntegId("github")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "github"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "github",
-                                { github_token: "", github_repos: "" },
-                                "Cleared API config",
-                              )
-                            }
-                          >
-                            Confirm clear?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("github", {
-                          github_token: integDraft().github_token || "",
-                          github_repos: integDraft().github_repos || "",
-                        });
-                      }}
-                    >
-                      <div class="conn-form-row2">
-                        <label class="ws-preset-field">
-                          <span>Personal Access Token (optional)</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="ghp_… (for private repos or without gh CLI)"
-                            value={integDraft().github_token || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                github_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Repositories (comma-separated)</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="owner/repo1, owner/repo2"
-                            value={integDraft().github_repos || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                github_repos: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Local workspace git repos with <code>gh</code> CLI are detected automatically.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "github"}
-                          onClick={() =>
-                            void syncIssueTracker("github", {
-                              github_token: integDraft().github_token || "",
-                              github_repos: integDraft().github_repos || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "github" ? "Syncing…" : "Save & Sync"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
+        <ConnGroup
+          title="Issue Trackers"
+          meta={`Home Inbox · ${connCounts().issues}/4 connected`}
+          collapsed={isSectionCollapsed("issues")}
+          onToggle={() => toggleConnSection("issues")}
+        >
+          {/* GitHub */}
+          {(() => {
+            const s = () => appSettings();
+            const hasApi = () => Boolean(s().github_token?.trim() || s().github_repos?.trim());
+            const isOn = () => Boolean(tools().gh_available || hasApi());
+            const repoCount = () =>
+              (s().github_repos || "")
+                .split(/[,\n]/)
+                .map((x) => x.trim())
+                .filter(Boolean).length;
+            const meta = () => {
+              if (repoCount() > 0) {
+                return `${repoCount()} API repo(s)${tools().gh_available ? " + local gh CLI" : ""}`;
+              }
+              return tools().gh_available ? "Local git repos via gh CLI" : "Not connected";
+            };
+            const buildPatch = () => ({
+              github_token: integDraft().github_token || "",
+              github_repos: integDraft().github_repos || "",
+            });
+            return (
+              <IntegrationRow
+                id="github"
+                glyph="GH"
+                glyphClass="src-github"
+                name="GitHub"
+                pill="gh CLI + API"
+                isOn={isOn()}
+                meta={meta()}
+                metaTitle={meta()}
+                editLabel={hasApi() ? "Edit" : "Configure"}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Sync",
+                  onClick: () => void syncIssueTracker("github"),
+                }}
+                clearAction={{
+                  show: hasApi(),
+                  title: "Clear GitHub API credentials",
+                  confirmLabel: "Confirm clear?",
+                  patch: { github_token: "", github_repos: "" },
+                  note: "Cleared API config",
+                }}
+                fields={[
+                  { key: "github_token", label: "Personal Access Token (optional)", type: "password", placeholder: "ghp_… (for private repos or without gh CLI)" },
+                  { key: "github_repos", label: "Repositories (comma-separated)", placeholder: "owner/repo1, owner/repo2" },
+                ]}
+                footnote={<>Local workspace git repos with <code>gh</code> CLI are detected automatically.</>}
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Sync",
+                  busyLabel: "Syncing…",
+                  onClick: (patch) => void syncIssueTracker("github", patch),
+                }}
+              />
+            );
+          })()}
 
-            {/* Linear */}
-            {(() => {
-              const s = () => appSettings();
-              const isOn = () => Boolean(s().linear_api_key?.trim());
-              const isEditing = () => editingIntegId() === "linear";
-              const note = () => integNote().linear;
-              const meta = () =>
-                isOn()
-                  ? s().linear_team_key?.trim()
-                    ? `Team ${s().linear_team_key!.trim()} · Connected`
-                    : "All teams · Connected"
-                  : "Not connected";
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-linear">LIN</span>
-                    <strong class="conn-name">Linear</strong>
-                    <span class="conn-pill">graphql</span>
-                    <Show when={s().linear_team_key?.trim()}>
-                      <span class="conn-pill mono">{s().linear_team_key!.trim()}</span>
-                    </Show>
-                    <span class="conn-meta">{meta()}</span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                        onClick={() => openIntegrationDrawer("linear")}
-                      >
-                        {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "linear"}
-                          onClick={() => void syncIssueTracker("linear")}
-                        >
-                          {integBusyId() === "linear" ? "…" : "Sync"}
-                        </button>
-                        <Show
-                          when={confirmWipeIntegId() === "linear"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Disconnect Linear"
-                              onClick={() => setConfirmWipeIntegId("linear")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "linear"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "linear",
-                                { linear_api_key: "", linear_team_key: "" },
-                                "Disconnected",
-                              )
-                            }
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("linear", {
-                          linear_api_key: integDraft().linear_api_key || "",
-                          linear_team_key: integDraft().linear_team_key || "",
-                        });
-                      }}
-                    >
-                      <div class="conn-form-row2">
-                        <label class="ws-preset-field">
-                          <span>Personal API Key</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="lin_api_…"
-                            value={integDraft().linear_api_key || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                linear_api_key: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Team Key (optional)</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="e.g. ENG"
-                            value={integDraft().linear_team_key || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                linear_team_key: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Create a Personal API Key in Linear Settings → Account → API.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "linear"}
-                          onClick={() =>
-                            void syncIssueTracker("linear", {
-                              linear_api_key: integDraft().linear_api_key || "",
-                              linear_team_key: integDraft().linear_team_key || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "linear" ? "Syncing…" : "Save & Sync"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
+          {/* Linear */}
+          {(() => {
+            const s = () => appSettings();
+            const isOn = () => Boolean(s().linear_api_key?.trim());
+            const meta = () =>
+              isOn()
+                ? s().linear_team_key?.trim()
+                  ? `Team ${s().linear_team_key!.trim()} · Connected`
+                  : "All teams · Connected"
+                : "Not connected";
+            const buildPatch = () => ({
+              linear_api_key: integDraft().linear_api_key || "",
+              linear_team_key: integDraft().linear_team_key || "",
+            });
+            return (
+              <IntegrationRow
+                id="linear"
+                glyph="LIN"
+                glyphClass="src-linear"
+                name="Linear"
+                pill="graphql"
+                extraPill={s().linear_team_key?.trim() || undefined}
+                isOn={isOn()}
+                meta={meta()}
+                editLabel={isOn() ? "Edit" : "Connect"}
+                editAccent={!isOn()}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Sync",
+                  onClick: () => void syncIssueTracker("linear"),
+                }}
+                clearAction={{
+                  show: isOn(),
+                  title: "Disconnect Linear",
+                  patch: { linear_api_key: "", linear_team_key: "" },
+                  note: "Disconnected",
+                }}
+                fields={[
+                  { key: "linear_api_key", label: "Personal API Key", type: "password", placeholder: "lin_api_…" },
+                  { key: "linear_team_key", label: "Team Key (optional)", placeholder: "e.g. ENG" },
+                ]}
+                footnote="Create a Personal API Key in Linear Settings → Account → API."
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Sync",
+                  busyLabel: "Syncing…",
+                  onClick: (patch) => void syncIssueTracker("linear", patch),
+                }}
+              />
+            );
+          })()}
 
-            {/* GitLab */}
-            {(() => {
-              const s = () => appSettings();
-              const isOn = () => Boolean(s().gitlab_token?.trim());
-              const isEditing = () => editingIntegId() === "gitlab";
-              const note = () => integNote().gitlab;
-              const host = () =>
-                (s().gitlab_url || "https://gitlab.com").replace(/^https?:\/\//, "");
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-gitlab">GL</span>
-                    <strong class="conn-name">GitLab</strong>
-                    <span class="conn-pill">rest v4</span>
-                    <span class="conn-meta">
-                      {isOn() ? `${host()} · Connected` : "Not connected"}
-                    </span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                        onClick={() => openIntegrationDrawer("gitlab")}
-                      >
-                        {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "gitlab"}
-                          onClick={() => void syncIssueTracker("gitlab")}
-                        >
-                          {integBusyId() === "gitlab" ? "…" : "Sync"}
-                        </button>
-                        <Show
-                          when={confirmWipeIntegId() === "gitlab"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Disconnect GitLab"
-                              onClick={() => setConfirmWipeIntegId("gitlab")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "gitlab"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "gitlab",
-                                { gitlab_token: "" },
-                                "Disconnected",
-                              )
-                            }
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("gitlab", {
-                          gitlab_url: integDraft().gitlab_url || "https://gitlab.com",
-                          gitlab_token: integDraft().gitlab_token || "",
-                        });
-                      }}
-                    >
-                      <div class="conn-form-row2">
-                        <label class="ws-preset-field">
-                          <span>Instance URL</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="https://gitlab.com"
-                            value={integDraft().gitlab_url || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                gitlab_url: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Personal Access Token</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="glpat-… (read_api scope)"
-                            value={integDraft().gitlab_token || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                gitlab_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Supports gitlab.com or self-hosted instances with <code>read_api</code> scope.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "gitlab"}
-                          onClick={() =>
-                            void syncIssueTracker("gitlab", {
-                              gitlab_url: integDraft().gitlab_url || "https://gitlab.com",
-                              gitlab_token: integDraft().gitlab_token || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "gitlab" ? "Syncing…" : "Save & Sync"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
+          {/* GitLab */}
+          {(() => {
+            const s = () => appSettings();
+            const isOn = () => Boolean(s().gitlab_token?.trim());
+            const host = () => (s().gitlab_url || "https://gitlab.com").replace(/^https?:\/\//, "");
+            const buildPatch = () => ({
+              gitlab_url: integDraft().gitlab_url || "https://gitlab.com",
+              gitlab_token: integDraft().gitlab_token || "",
+            });
+            return (
+              <IntegrationRow
+                id="gitlab"
+                glyph="GL"
+                glyphClass="src-gitlab"
+                name="GitLab"
+                pill="rest v4"
+                isOn={isOn()}
+                meta={isOn() ? `${host()} · Connected` : "Not connected"}
+                editLabel={isOn() ? "Edit" : "Connect"}
+                editAccent={!isOn()}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Sync",
+                  onClick: () => void syncIssueTracker("gitlab"),
+                }}
+                clearAction={{
+                  show: isOn(),
+                  title: "Disconnect GitLab",
+                  patch: { gitlab_token: "" },
+                  note: "Disconnected",
+                }}
+                fields={[
+                  { key: "gitlab_url", label: "Instance URL", placeholder: "https://gitlab.com" },
+                  { key: "gitlab_token", label: "Personal Access Token", type: "password", placeholder: "glpat-… (read_api scope)" },
+                ]}
+                footnote={<>Supports gitlab.com or self-hosted instances with <code>read_api</code> scope.</>}
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Sync",
+                  busyLabel: "Syncing…",
+                  onClick: (patch) => void syncIssueTracker("gitlab", patch),
+                }}
+              />
+            );
+          })()}
 
-            {/* Jira */}
-            {(() => {
-              const s = () => appSettings();
-              const isOn = () => Boolean(s().jira_url?.trim() && s().jira_token?.trim());
-              const isEditing = () => editingIntegId() === "jira";
-              const note = () => integNote().jira;
-              const host = () => (s().jira_url || "").replace(/^https?:\/\//, "");
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-jira">JR</span>
-                    <strong class="conn-name">Jira</strong>
-                    <span class="conn-pill">atlassian</span>
-                    <span class="conn-meta">
-                      {isOn() ? `${host()} · Connected` : "Not connected"}
-                    </span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                        onClick={() => openIntegrationDrawer("jira")}
-                      >
-                        {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "jira"}
-                          onClick={() => void syncIssueTracker("jira")}
-                        >
-                          {integBusyId() === "jira" ? "…" : "Sync"}
-                        </button>
-                        <Show
-                          when={confirmWipeIntegId() === "jira"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Disconnect Jira"
-                              onClick={() => setConfirmWipeIntegId("jira")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "jira"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "jira",
-                                { jira_url: "", jira_email: "", jira_token: "" },
-                                "Disconnected",
-                              )
-                            }
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("jira", {
-                          jira_url: integDraft().jira_url || "",
-                          jira_email: integDraft().jira_email || "",
-                          jira_token: integDraft().jira_token || "",
-                        });
-                      }}
-                    >
-                      <div class="conn-form-row3">
-                        <label class="ws-preset-field">
-                          <span>Site URL</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="https://org.atlassian.net"
-                            value={integDraft().jira_url || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                jira_url: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Account Email</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="you@company.com"
-                            value={integDraft().jira_email || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                jira_email: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>API Token</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="Atlassian API token"
-                            value={integDraft().jira_token || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                jira_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Generate an API token at id.atlassian.com/manage-profile/security/api-tokens.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "jira"}
-                          onClick={() =>
-                            void syncIssueTracker("jira", {
-                              jira_url: integDraft().jira_url || "",
-                              jira_email: integDraft().jira_email || "",
-                              jira_token: integDraft().jira_token || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "jira" ? "Syncing…" : "Save & Sync"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
-          </div>
-          </Show>
-        </div>
+          {/* Jira */}
+          {(() => {
+            const s = () => appSettings();
+            const isOn = () => Boolean(s().jira_url?.trim() && s().jira_token?.trim());
+            const host = () => (s().jira_url || "").replace(/^https?:\/\//, "");
+            const buildPatch = () => ({
+              jira_url: integDraft().jira_url || "",
+              jira_email: integDraft().jira_email || "",
+              jira_token: integDraft().jira_token || "",
+            });
+            return (
+              <IntegrationRow
+                id="jira"
+                glyph="JR"
+                glyphClass="src-jira"
+                name="Jira"
+                pill="atlassian"
+                isOn={isOn()}
+                meta={isOn() ? `${host()} · Connected` : "Not connected"}
+                editLabel={isOn() ? "Edit" : "Connect"}
+                editAccent={!isOn()}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Sync",
+                  onClick: () => void syncIssueTracker("jira"),
+                }}
+                clearAction={{
+                  show: isOn(),
+                  title: "Disconnect Jira",
+                  patch: { jira_url: "", jira_email: "", jira_token: "" },
+                  note: "Disconnected",
+                }}
+                fieldsLayout="conn-form-row3"
+                fields={[
+                  { key: "jira_url", label: "Site URL", placeholder: "https://org.atlassian.net" },
+                  { key: "jira_email", label: "Account Email", placeholder: "you@company.com" },
+                  { key: "jira_token", label: "API Token", type: "password", placeholder: "Atlassian API token" },
+                ]}
+                footnote="Generate an API token at id.atlassian.com/manage-profile/security/api-tokens."
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Sync",
+                  busyLabel: "Syncing…",
+                  onClick: (patch) => void syncIssueTracker("jira", patch),
+                }}
+              />
+            );
+          })()}
+        </ConnGroup>
       </Show>
 
       {/* Messaging Bridges — Slim Hairline List (matching Providers) */}
       <Show when={connFilter() === "all" || connFilter() === "bridges"}>
-        <div class="conn-group">
-          <button
-            type="button"
-            class={`conn-group-head conn-group-toggle ${isSectionCollapsed("bridges") ? "collapsed" : ""}`}
-            onClick={() => toggleConnSection("bridges")}
-          >
-            <span class="conn-group-title">
-              <IconChevronDown size={11} class="conn-group-chev" />
-              <span>Messaging Bridges</span>
-            </span>
-            <span class="conn-group-meta">Home Conductor · {connCounts().bridges}/3 connected</span>
-          </button>
-          <Show when={!isSectionCollapsed("bridges")}>
-          <div class="conn-list-card">
-            {/* Telegram */}
-            {(() => {
-              const s = () => appSettings();
-              const isOn = () => Boolean(s().telegram_bot_token?.trim());
-              const isEditing = () => editingIntegId() === "telegram";
-              const note = () => integNote().telegram;
-              const meta = () =>
-                isOn()
-                  ? s().telegram_chat_id?.trim()
-                    ? `Chat ${s().telegram_chat_id!.trim()} · 2-way polling`
-                    : "Auto-locks chat ID on first message"
+        <ConnGroup
+          title="Messaging Bridges"
+          meta={`Home Conductor · ${connCounts().bridges}/3 connected`}
+          collapsed={isSectionCollapsed("bridges")}
+          onToggle={() => toggleConnSection("bridges")}
+        >
+          {/* Telegram */}
+          {(() => {
+            const s = () => appSettings();
+            const isOn = () => Boolean(s().telegram_bot_token?.trim());
+            const meta = () =>
+              isOn()
+                ? s().telegram_chat_id?.trim()
+                  ? `Chat ${s().telegram_chat_id!.trim()} · 2-way polling`
+                  : "Auto-locks chat ID on first message"
+                : "Not connected";
+            const buildPatch = () => ({
+              telegram_bot_token: integDraft().telegram_bot_token || "",
+              telegram_chat_id: integDraft().telegram_chat_id || "",
+            });
+            return (
+              <IntegrationRow
+                id="telegram"
+                glyph="TG"
+                glyphClass="src-telegram"
+                name="Telegram"
+                pill="2-way bot"
+                isOn={isOn()}
+                meta={meta()}
+                editLabel={isOn() ? "Edit" : "Connect"}
+                editAccent={!isOn()}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Test",
+                  onClick: () => void testMessagingBridge("telegram"),
+                }}
+                clearAction={{
+                  show: isOn(),
+                  title: "Disconnect Telegram",
+                  patch: { telegram_bot_token: "", telegram_chat_id: "" },
+                  note: "Disconnected",
+                }}
+                fields={[
+                  { key: "telegram_bot_token", label: "Bot Token", type: "password", placeholder: "123456:ABC… (from @BotFather)" },
+                  { key: "telegram_chat_id", label: "Allowed Chat ID (optional)", placeholder: "Auto-learns on first message if blank" },
+                ]}
+                footnote="Messages to your bot steer your persistent Home Conductor and reply back here."
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Test",
+                  busyLabel: "Testing…",
+                  onClick: (patch) => void testMessagingBridge("telegram", patch),
+                }}
+              />
+            );
+          })()}
+
+          {/* Discord (2-Way Bot + Outbound Webhook) */}
+          {(() => {
+            const s = () => appSettings();
+            const botOn = () => Boolean(s().discord_bot_token?.trim() && s().discord_channel_id?.trim());
+            const whOn = () => Boolean(s().discord_webhook_url?.trim());
+            const isOn = () => botOn() || whOn();
+            const meta = () =>
+              botOn()
+                ? `Channel ${s().discord_channel_id} · 2-way Home Conductor`
+                : whOn()
+                  ? "Mirrors Home Conductor replies"
                   : "Not connected";
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-telegram">TG</span>
-                    <strong class="conn-name">Telegram</strong>
-                    <span class="conn-pill">2-way bot</span>
-                    <span class="conn-meta">{meta()}</span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                        onClick={() => openIntegrationDrawer("telegram")}
-                      >
-                        {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "telegram"}
-                          onClick={() => void testMessagingBridge("telegram")}
-                        >
-                          {integBusyId() === "telegram" ? "…" : "Test"}
-                        </button>
-                        <Show
-                          when={confirmWipeIntegId() === "telegram"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Disconnect Telegram"
-                              onClick={() => setConfirmWipeIntegId("telegram")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "telegram"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "telegram",
-                                { telegram_bot_token: "", telegram_chat_id: "" },
-                                "Disconnected",
-                              )
-                            }
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("telegram", {
-                          telegram_bot_token: integDraft().telegram_bot_token || "",
-                          telegram_chat_id: integDraft().telegram_chat_id || "",
-                        });
+            const buildPatch = () => ({
+              discord_bot_token: integDraft().discord_bot_token || "",
+              discord_channel_id: integDraft().discord_channel_id || "",
+              discord_webhook_url: integDraft().discord_webhook_url || "",
+            });
+            return (
+              <IntegrationRow
+                id="discord"
+                glyph="DC"
+                glyphClass="src-discord"
+                name="Discord"
+                pill={botOn() ? "2-way bot" : "webhook"}
+                isOn={isOn()}
+                meta={meta()}
+                editLabel={isOn() ? "Edit" : "Connect"}
+                editAccent={!isOn()}
+                secondaryAction={{
+                  show: isOn(),
+                  label: "Test",
+                  onClick: () => void testMessagingBridge("discord"),
+                }}
+                clearAction={{
+                  show: isOn(),
+                  title: "Disconnect Discord",
+                  patch: { discord_webhook_url: "", discord_bot_token: "", discord_channel_id: "" },
+                  note: "Disconnected",
+                }}
+                fieldsLayout="prov-edit-grid"
+                fields={[
+                  { key: "discord_bot_token", label: "2-Way Bot Token", type: "password", placeholder: "Bot token (Message Content Intent enabled)" },
+                  { key: "discord_channel_id", label: "Channel ID", placeholder: "e.g. 123456789012345678" },
+                ]}
+                extraField={{
+                  key: "discord_webhook_url",
+                  label: "Outbound Webhook URL (optional)",
+                  type: "password",
+                  placeholder: "https://discord.com/api/webhooks/…",
+                }}
+                footnote="With Bot Token + Channel ID, messages in that channel wake the Home Conductor and stream replies back."
+                buildPatch={buildPatch}
+                saveAndAction={{
+                  label: "Save & Test",
+                  busyLabel: "Testing…",
+                  onClick: (patch) => void testMessagingBridge("discord", patch),
+                }}
+              />
+            );
+          })()}
+
+          {/* Inbound Autonomous Webhook Triggers */}
+          {(() => {
+            const s = () => appSettings();
+            const triggerUrl = () => {
+              const origin =
+                typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
+              return `${origin}/api/webhooks/trigger`;
+            };
+            const secretHeaderLine = () => {
+              const sec = (s().webhook_trigger_secret || "").trim();
+              return sec ? `X-Duet-Secret: ${sec}` : "";
+            };
+            return (
+              <IntegrationRow
+                id="webhook-trigger"
+                glyph="WH"
+                glyphClass="src-webhook"
+                name="Inbound Triggers"
+                pill={s().webhook_trigger_secret?.trim() ? "secured" : "open"}
+                isOn={true}
+                meta={`POST /api/webhooks/trigger · label: ${s().webhook_trigger_label || "duet"}`}
+                editLabel="Configure"
+                extraActions={
+                  <>
+                    <button
+                      type="button"
+                      class="conn-act-btn quiet"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(triggerUrl());
+                        setIntegStatus("webhook-trigger", true, "Copied trigger URL ✓");
                       }}
                     >
-                      <div class="conn-form-row2">
-                        <label class="ws-preset-field">
-                          <span>Bot Token</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="123456:ABC… (from @BotFather)"
-                            value={integDraft().telegram_bot_token || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                telegram_bot_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Allowed Chat ID (optional)</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="Auto-learns on first message if blank"
-                            value={integDraft().telegram_chat_id || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                telegram_chat_id: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Messages to your bot steer your persistent Home Conductor and reply back here.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "telegram"}
-                          onClick={() =>
-                            void testMessagingBridge("telegram", {
-                              telegram_bot_token: integDraft().telegram_bot_token || "",
-                              telegram_chat_id: integDraft().telegram_chat_id || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "telegram" ? "Testing…" : "Save & Test"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
-
-            {/* Discord (2-Way Bot + Outbound Webhook) */}
-            {(() => {
-              const s = () => appSettings();
-              const botOn = () =>
-                Boolean(s().discord_bot_token?.trim() && s().discord_channel_id?.trim());
-              const whOn = () => Boolean(s().discord_webhook_url?.trim());
-              const isOn = () => botOn() || whOn();
-              const isEditing = () => editingIntegId() === "discord";
-              const note = () => integNote().discord;
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class={isOn() ? "t-dot ok" : "t-dot"} />
-                    <span class="integ-glyph src-discord">DC</span>
-                    <strong class="conn-name">Discord</strong>
-                    <span class="conn-pill">{botOn() ? "2-way bot" : "webhook"}</span>
-                    <span class="conn-meta">
-                      {botOn()
-                        ? `Channel ${s().discord_channel_id} · 2-way Home Conductor`
-                        : whOn()
-                          ? "Mirrors Home Conductor replies"
-                          : "Not connected"}
-                    </span>
-                    <div class="conn-actions">
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : isOn() ? "" : "accent"}`}
-                        onClick={() => openIntegrationDrawer("discord")}
-                      >
-                        {isEditing() ? "Done" : isOn() ? "Edit" : "Connect"}
-                      </button>
-                      <Show when={isOn()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          disabled={integBusyId() === "discord"}
-                          onClick={() => void testMessagingBridge("discord")}
-                        >
-                          {integBusyId() === "discord" ? "…" : "Test"}
-                        </button>
-                        <Show
-                          when={confirmWipeIntegId() === "discord"}
-                          fallback={
-                            <button
-                              type="button"
-                              class="conn-del-btn"
-                              title="Disconnect Discord"
-                              onClick={() => setConfirmWipeIntegId("discord")}
-                            >
-                              ×
-                            </button>
-                          }
-                        >
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                            disabled={integBusyId() === "discord"}
-                            onClick={() =>
-                              void saveIntegrationPatch(
-                                "discord",
-                                {
-                                  discord_webhook_url: "",
-                                  discord_bot_token: "",
-                                  discord_channel_id: "",
-                                },
-                                "Disconnected",
-                              )
-                            }
-                          >
-                            Confirm?
-                          </button>
-                          <button
-                            type="button"
-                            class="conn-act-btn"
-                            onClick={() => setConfirmWipeIntegId("")}
-                          >
-                            Cancel
-                          </button>
-                        </Show>
-                      </Show>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("discord", {
-                          discord_bot_token: integDraft().discord_bot_token || "",
-                          discord_channel_id: integDraft().discord_channel_id || "",
-                          discord_webhook_url: integDraft().discord_webhook_url || "",
-                        });
-                      }}
-                    >
-                      <div class="prov-edit-grid">
-                        <label class="ws-preset-field">
-                          <span>2-Way Bot Token</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="Bot token (Message Content Intent enabled)"
-                            value={integDraft().discord_bot_token || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                discord_bot_token: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Channel ID</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="e.g. 123456789012345678"
-                            value={integDraft().discord_channel_id || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                discord_channel_id: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <label class="ws-preset-field">
-                        <span>Outbound Webhook URL (optional)</span>
-                        <input
-                          class="ws-slim-input"
-                          type="password"
-                          placeholder="https://discord.com/api/webhooks/…"
-                          value={integDraft().discord_webhook_url || ""}
-                          onInput={(e) =>
-                            setIntegDraft((prev) => ({
-                              ...prev,
-                              discord_webhook_url: e.currentTarget.value,
-                            }))
-                          }
-                        />
-                      </label>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          With Bot Token + Channel ID, messages in that channel wake the Home Conductor and stream replies back.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          disabled={integBusyId() === "discord"}
-                          onClick={() =>
-                            void testMessagingBridge("discord", {
-                              discord_bot_token: integDraft().discord_bot_token || "",
-                              discord_channel_id: integDraft().discord_channel_id || "",
-                              discord_webhook_url: integDraft().discord_webhook_url || "",
-                            })
-                          }
-                        >
-                          {integBusyId() === "discord" ? "Testing…" : "Save & Test"}
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
-
-            {/* Inbound Autonomous Webhook Triggers */}
-            {(() => {
-              const s = () => appSettings();
-              const isEditing = () => editingIntegId() === "webhook-trigger";
-              const note = () => integNote()["webhook-trigger"];
-              const triggerUrl = () => {
-                const origin =
-                  typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
-                return `${origin}/api/webhooks/trigger`;
-              };
-              const secretHeaderLine = () => {
-                const sec = (s().webhook_trigger_secret || "").trim();
-                return sec ? `X-Duet-Secret: ${sec}` : "";
-              };
-              return (
-                <div class={`conn-row-wrap ${isEditing() ? "expanded" : ""}`}>
-                  <div class="conn-row">
-                    <span class="t-dot ok" />
-                    <span class="integ-glyph src-webhook">WH</span>
-                    <strong class="conn-name">Inbound Triggers</strong>
-                    <span class="conn-pill">
-                      {s().webhook_trigger_secret?.trim() ? "secured" : "open"}
-                    </span>
-                    <span class="conn-meta">
-                      POST /api/webhooks/trigger · label: {s().webhook_trigger_label || "duet"}
-                    </span>
-                    <div class="conn-actions">
+                      Copy URL
+                    </button>
+                    <Show when={secretHeaderLine()}>
                       <button
                         type="button"
                         class="conn-act-btn quiet"
+                        title="Copy X-Duet-Secret header"
                         onClick={() => {
-                          void navigator.clipboard?.writeText(triggerUrl());
-                          setIntegStatus("webhook-trigger", true, "Copied trigger URL ✓");
+                          void navigator.clipboard?.writeText(secretHeaderLine());
+                          setIntegStatus("webhook-trigger", true, "Copied X-Duet-Secret header ✓");
                         }}
                       >
-                        Copy URL
+                        Copy Header
                       </button>
-                      <Show when={secretHeaderLine()}>
-                        <button
-                          type="button"
-                          class="conn-act-btn quiet"
-                          title="Copy X-Duet-Secret header"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(secretHeaderLine());
-                            setIntegStatus("webhook-trigger", true, "Copied X-Duet-Secret header ✓");
-                          }}
-                        >
-                          Copy Header
-                        </button>
-                      </Show>
-                      <button
-                        type="button"
-                        class={`conn-act-btn ${isEditing() ? "active" : ""}`}
-                        onClick={() => openIntegrationDrawer("webhook-trigger")}
-                      >
-                        {isEditing() ? "Done" : "Configure"}
-                      </button>
-                    </div>
-                  </div>
-                  <Show when={note()}>
-                    {(n) => (
-                      <div class={`conn-sub-note ${n().ok ? "" : "err"}`}>{n().text}</div>
-                    )}
-                  </Show>
-                  <Show when={isEditing()}>
-                    <form
-                      class="prov-edit-drawer"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void saveIntegrationPatch("webhook-trigger", {
-                          webhook_trigger_label: integDraft().webhook_trigger_label || "duet",
-                          webhook_trigger_secret: integDraft().webhook_trigger_secret || "",
-                        });
-                      }}
-                    >
-                      <div class="prov-edit-grid">
-                        <label class="ws-preset-field">
-                          <span>GitHub / Linear Trigger Label</span>
-                          <input
-                            class="ws-slim-input"
-                            type="text"
-                            placeholder="duet"
-                            value={integDraft().webhook_trigger_label || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                webhook_trigger_label: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                        <label class="ws-preset-field">
-                          <span>Shared Secret (pass via X-Duet-Secret header)</span>
-                          <input
-                            class="ws-slim-input"
-                            type="password"
-                            placeholder="Optional shared secret"
-                            value={integDraft().webhook_trigger_secret || ""}
-                            onInput={(e) =>
-                              setIntegDraft((prev) => ({
-                                ...prev,
-                                webhook_trigger_secret: e.currentTarget.value,
-                              }))
-                            }
-                          />
-                        </label>
-                      </div>
-                      <div class="prov-edit-foot">
-                        <span class="conn-sec-note">
-                          Accepts GitHub issue webhooks, Linear issue webhooks, or generic{" "}
-                          <code>{"{\"prompt\": \"…\"}"}</code> JSON and wakes the Home Conductor with Verify Loop.
-                        </span>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => closeIntegrationDrawer()}
-                        >
-                          Cancel
-                        </button>
-                        <button type="submit" class="primary-btn" style="height:26px;padding:0 11px;font-size:11.5px;">
-                          Save
-                        </button>
-                      </div>
-                    </form>
-                  </Show>
-                </div>
-              );
-            })()}
-          </div>
-          </Show>
-        </div>
+                    </Show>
+                  </>
+                }
+                fieldsLayout="prov-edit-grid"
+                fields={[
+                  { key: "webhook_trigger_label", label: "GitHub / Linear Trigger Label", placeholder: "duet" },
+                  { key: "webhook_trigger_secret", label: "Shared Secret (pass via X-Duet-Secret header)", type: "password", placeholder: "Optional shared secret" },
+                ]}
+                footnote={
+                  <>
+                    Accepts GitHub issue webhooks, Linear issue webhooks, or generic{" "}
+                    <code>{"{\"prompt\": \"…\"}"}</code> JSON and wakes the Home Conductor with Verify Loop.
+                  </>
+                }
+                buildPatch={() => ({
+                  webhook_trigger_label: integDraft().webhook_trigger_label || "duet",
+                  webhook_trigger_secret: integDraft().webhook_trigger_secret || "",
+                })}
+              />
+            );
+          })()}
+        </ConnGroup>
       </Show>
     </div>
     </>

@@ -153,6 +153,30 @@ fn test_import_parsers() {
       "fallback",
     )
     testing.expect(res_sid == "sess-abc-123", "T3 resume cursor should prefer resume field")
+
+    // Consolidated turn / content / wrapper / TOML / T3-turn-match helper coverage
+    jmsgs := json.parse(`[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"text","text":"world"}]},{"role":"human","text":"Followup"},{"role":"model","text":"Done"}]`) catch nil
+    testing.expect(jmsgs != nil, "sample JSON messages should parse")
+    jturns := parse_json_messages_array(jmsgs, "claude")
+    testing.expect(jturns.len == 2, "JSON messages parser should group into 2 turns")
+    testing.expect(jturns[0].user_text == "Hi" && jturns[0].assistant_text == "Hello\n\nworld", "turn 0 JSON messages mismatch")
+    testing.expect(jturns[1].user_text == "Followup" && jturns[1].assistant_text == "Done", "turn 1 JSON messages mismatch")
+
+    codex_arr := json.parse(`[{"type":"input_text","text":"in"},{"type":"output_text","text":"out"}]`) catch nil
+    testing.expect(extract_content_text(codex_arr, false) == "", "Claude content extraction should ignore input_text/output_text")
+    testing.expect(extract_content_text(codex_arr, true) == "in\n\nout", "Codex content extraction should include input_text/output_text")
+
+    testing.expect(strip_t3_context_images("![ctx](t3-context://abc)\nHello world") == "Hello world", "t3-context image placeholder should be stripped")
+    testing.expect(strip_leading_wrapper_blocks("<system-reminder>x</system-reminder>\nActual prompt") == "Actual prompt", "leading wrapper block should be stripped")
+    testing.expect(parse_toml_args_array(`["--stdio", "--port", "8080"]`) == "--stdio --port 8080", "TOML args array should join cleanly")
+
+    sample_turns: [2]ImportedTurn = [
+      ImportedTurn{ started_at: 1000, t3_run_id: "r1" },
+      ImportedTurn{ started_at: 2000, t3_run_id: "r2" },
+    ]
+    testing.expect(match_t3_turn_index(sample_turns[..], "r2", 0, true, false) == 1, "should match T3 turn by run_id")
+    testing.expect(match_t3_turn_index(sample_turns[..], "", 1500, false, false) == 0, "should match T3 prompt by timestamp")
+    testing.expect(match_t3_turn_index(sample_turns[..], "", 500, false, true) == 1, "pending prompt fallback should select latest turn")
   }
 }
 

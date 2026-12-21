@@ -7,9 +7,15 @@ import {
   fetchPrInspectCached,
   getCachedPr,
   openInExternalBrowser,
-  parsePrUrl,
   prCacheKey,
 } from "./PrCard";
+import {
+  PrConfirmAction,
+  PrFilterPillGroup,
+  extractNamedStrings,
+  prInboxChecksTone,
+  prRefFromSummary,
+} from "./PrShared";
 import type { PrSummary, SavedViewRecord } from "./types";
 import { safeHttpUrl } from "./urlSafety";
 
@@ -41,20 +47,6 @@ interface PrSavedFilters {
   state: StateFilter;
   checks: ChecksFilter;
   project: string;
-}
-
-function makePrRef(pr: PrSummary): PrReference {
-  const parsed = pr.url ? parsePrUrl(pr.url) : null;
-  if (parsed) {
-    return { ...parsed, titleHint: pr.title, draftHint: pr.is_draft };
-  }
-  return {
-    url: pr.url || "",
-    repo: "",
-    number: String(pr.number),
-    titleHint: pr.title,
-    draftHint: pr.is_draft,
-  };
 }
 
 export function PullRequestsModal(props: PullRequestsModalProps) {
@@ -91,13 +83,8 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   let dialogRef: HTMLDivElement | undefined;
   let loadSeq = 0;
 
-  const extractPrLabels = (pr: PrSummary): string[] => {
-    const raw = (pr as PrSummary & { labels?: Array<string | { name?: string }> }).labels;
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((l) => (typeof l === "string" ? l : l?.name || ""))
-      .filter(Boolean);
-  };
+  const extractPrLabels = (pr: PrSummary): string[] =>
+    extractNamedStrings((pr as PrSummary & { labels?: unknown }).labels, "name");
 
   const loadSavedViews = async () => {
     try {
@@ -148,7 +135,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
             return;
           }
           for (const pr of res.prs || []) {
-            const ref = makePrRef(pr);
+            const ref = prRefFromSummary(pr);
             nextRows.push({
               rowKey: `${dir}::${pr.number}`,
               workspace: ws,
@@ -174,13 +161,8 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     void hydratePrBatch(nextRows.slice(0, 18), seq, 4);
   };
 
-  const rowChecksTone = (item: InboxPrRow): "failing" | "running" | "passing" | "none" => {
-    const info = getCachedPr(prCacheKey(item.ref));
-    if (!info || !info.checks || info.checks.length === 0) return "none";
-    if (info.checks_fail > 0) return "failing";
-    if (info.checks_pending > 0) return "running";
-    return "passing";
-  };
+  const rowChecksTone = (item: InboxPrRow) =>
+    prInboxChecksTone(getCachedPr(prCacheKey(item.ref)));
 
   const filteredRows = createMemo(() => {
     const rawQ = query().trim().toLowerCase();
@@ -552,46 +534,27 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
             </div>
 
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11px;">
-              {/* State filter */}
-              <div style="display:inline-flex;align-items:center;gap:3px;">
-                <span style="color:var(--text-dim);margin-right:2px;">State:</span>
-                {(
-                  [
-                    { id: "all", label: "All" },
-                    { id: "open", label: "Open" },
-                    { id: "draft", label: "Draft" },
-                  ] as const
-                ).map((s) => (
-                  <button
-                    type="button"
-                    class={`mini-btn ${stateFilter() === s.id ? "active-pill" : ""}`}
-                    onClick={() => setStateFilter(s.id)}
-                  >
-                    {s.label}
-                  </button>
-                ))}
-              </div>
-
-              {/* Checks filter */}
-              <div style="display:inline-flex;align-items:center;gap:3px;">
-                <span style="color:var(--text-dim);margin-right:2px;">Checks:</span>
-                {(
-                  [
-                    { id: "all", label: "All" },
-                    { id: "failing", label: "✕ Failing" },
-                    { id: "running", label: "⋯ Running" },
-                    { id: "passing", label: "✓ Passing" },
-                  ] as const
-                ).map((c) => (
-                  <button
-                    type="button"
-                    class={`mini-btn ${checksFilter() === c.id ? "active-pill" : ""}`}
-                    onClick={() => setChecksFilter(c.id)}
-                  >
-                    {c.label}
-                  </button>
-                ))}
-              </div>
+              <PrFilterPillGroup
+                label="State:"
+                value={stateFilter()}
+                options={[
+                  { id: "all", label: "All" },
+                  { id: "open", label: "Open" },
+                  { id: "draft", label: "Draft" },
+                ]}
+                onChange={setStateFilter}
+              />
+              <PrFilterPillGroup
+                label="Checks:"
+                value={checksFilter()}
+                options={[
+                  { id: "all", label: "All" },
+                  { id: "failing", label: "✕ Failing" },
+                  { id: "running", label: "⋯ Running" },
+                  { id: "passing", label: "✓ Passing" },
+                ]}
+                onChange={setChecksFilter}
+              />
 
               {/* Project filter */}
               <Show when={projectNames().length > 1}>
@@ -628,40 +591,19 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               >
                 Clear
               </button>
-              <Show
-                when={confirmBulkClose()}
-                fallback={
-                  <button
-                    type="button"
-                    class="primary-btn"
-                    style="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
-                    disabled={bulkBusy()}
-                    onClick={() => setConfirmBulkClose(true)}
-                  >
-                    {bulkBusy() ? "Closing…" : `Bulk Close (${selectedKeys().size})`}
-                  </button>
-                }
-              >
-                <span style="display:inline-flex;align-items:center;gap:4px;">
-                  <button
-                    type="button"
-                    class="primary-btn"
-                    style="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
-                    disabled={bulkBusy()}
-                    onClick={() => void handleBulkCloseSelected()}
-                  >
-                    {bulkBusy() ? "Closing…" : `Confirm Close ${selectedKeys().size} PRs?`}
-                  </button>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    disabled={bulkBusy()}
-                    onClick={() => setConfirmBulkClose(false)}
-                  >
-                    Cancel
-                  </button>
-                </span>
-              </Show>
+              <PrConfirmAction
+                confirming={confirmBulkClose()}
+                disabled={bulkBusy()}
+                triggerLabel={bulkBusy() ? "Closing…" : `Bulk Close (${selectedKeys().size})`}
+                triggerClass="primary-btn"
+                triggerStyle="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
+                confirmLabel={bulkBusy() ? "Closing…" : `Confirm Close ${selectedKeys().size} PRs?`}
+                confirmClass="primary-btn"
+                confirmStyle="background:#e11d48;border-color:#e11d48;height:26px;padding:0 10px;font-size:11.5px;"
+                onRequest={() => setConfirmBulkClose(true)}
+                onConfirm={() => void handleBulkCloseSelected()}
+                onCancel={() => setConfirmBulkClose(false)}
+              />
             </div>
           </Show>
 

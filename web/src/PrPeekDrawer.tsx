@@ -15,6 +15,19 @@ import {
   prStateLabel,
 } from "./PrCard";
 import type { PrCheckItem, PrFullResponse, PrReviewThread } from "./types";
+import {
+  PrConfirmAction,
+  PrDiffCodeLines,
+  PrDiffStat,
+  PrMetadataTagEditor,
+  extractNamedStrings,
+  isLowPriorityFile,
+  prCheckBucketGlyph,
+  runPrGuardedAction,
+  sortPrChecks,
+  splitDiffByFile,
+  togglePrFileViewedOptimistic,
+} from "./PrShared";
 import { safeHttpUrl } from "./urlSafety";
 
 export interface PrPeekDrawerProps {
@@ -57,39 +70,6 @@ function emojiForReaction(key: string): string {
   return REACTION_GLYPHS.find((r) => r.key === key)?.emoji || key;
 }
 
-function splitDiffChunksSimple(raw: string): Array<{ file: string; diff: string; add: number; del: number }> {
-  if (!raw.trim()) return [];
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const out: Array<{ file: string; diff: string; add: number; del: number }> = [];
-  let file = "";
-  let buf: string[] = [];
-  let add = 0;
-  let del = 0;
-  const flush = () => {
-    if (buf.length > 0) {
-      out.push({ file: file || "diff", diff: buf.join("\n"), add, del });
-      buf = [];
-      add = 0;
-      del = 0;
-    }
-  };
-  for (const ln of lines) {
-    if (ln.startsWith("diff --git ")) {
-      flush();
-      const m = ln.match(/b\/(.+)$/);
-      file = m ? m[1] : ln;
-      buf.push(ln);
-    } else {
-      if (ln.startsWith("+++ b/")) file = ln.slice(6).trim();
-      else if (ln.startsWith("+") && !ln.startsWith("+++")) add++;
-      else if (ln.startsWith("-") && !ln.startsWith("---")) del++;
-      buf.push(ln);
-    }
-  }
-  flush();
-  return out;
-}
-
 function parseGuideJson(raw: string | undefined): PrGuideStop[] {
   if (!raw || !raw.trim()) return [];
   try {
@@ -108,19 +88,6 @@ function parseGuideJson(raw: string | undefined): PrGuideStop[] {
   } catch {
     return [];
   }
-}
-
-function isLowPriorityFile(path: string): boolean {
-  const p = path.toLowerCase();
-  return (
-    p.endsWith(".lock") ||
-    p.includes(".test.") ||
-    p.includes(".spec.") ||
-    p.includes("_test.") ||
-    p.includes("/tests/") ||
-    p.endsWith(".md") ||
-    p.endsWith(".json")
-  );
 }
 
 export function PrPeekDrawer(props: PrPeekDrawerProps) {
@@ -263,11 +230,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
   const checksSummary = createMemo(() => prChecksSummary(info()));
 
-  const sortedChecks = createMemo<PrCheckItem[]>(() => {
-    const list = info()?.checks ?? [];
-    const rank = (b: string) => (b === "fail" ? 0 : b === "pending" ? 1 : b === "pass" ? 2 : 3);
-    return [...list].sort((a, b) => rank(a.bucket) - rank(b.bucket) || a.name.localeCompare(b.name));
-  });
+  const sortedChecks = createMemo<PrCheckItem[]>(() => sortPrChecks(info()?.checks ?? []));
 
   const reviewThreads = createMemo<PrReviewThread[]>(() => fullData()?.review_threads ?? []);
   const unresolvedThreadCount = createMemo(() => reviewThreads().filter((t) => !t.is_resolved).length);
@@ -285,28 +248,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     }));
   });
 
-  const prLabels = createMemo<string[]>(() => {
-    const raw = fullData()?.pr?.labels;
-    if (!Array.isArray(raw)) return [];
-    return raw.map((l: any) => String(l?.name || l || "")).filter(Boolean);
-  });
-
-  const prReviewers = createMemo<string[]>(() => {
-    const raw = fullData()?.pr?.reviewRequests;
-    if (!Array.isArray(raw)) return [];
-    return raw.map((r: any) => String(r?.login || r?.name || r || "")).filter(Boolean);
-  });
-
-  const prAssignees = createMemo<string[]>(() => {
-    const raw = fullData()?.pr?.assignees;
-    if (!Array.isArray(raw)) return [];
-    return raw.map((a: any) => String(a?.login || a || "")).filter(Boolean);
-  });
+  const prLabels = createMemo<string[]>(() => extractNamedStrings(fullData()?.pr?.labels, "name"));
+  const prReviewers = createMemo<string[]>(() => extractNamedStrings(fullData()?.pr?.reviewRequests, "login", "name"));
+  const prAssignees = createMemo<string[]>(() => extractNamedStrings(fullData()?.pr?.assignees, "login"));
 
   const stackLayers = createMemo(() => fullData()?.stack ?? []);
   const currentStackLayer = createMemo(() => stackLayers().find((s) => s.current) || null);
 
-  const diffChunks = createMemo(() => splitDiffChunksSimple(info()?.diff || ""));
+  const diffChunks = createMemo(() => splitDiffByFile(info()?.diff || ""));
 
   const guideReadCount = createMemo(() => guideStops().filter((s) => s.read).length);
   const currentStop = createMemo(() => {
@@ -390,34 +339,31 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     }
   };
 
-  const handleRerunFailed = async () => {
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+  const runGuarded = (fn: () => Promise<boolean>, fallbackErr: string) =>
+    runPrGuardedAction(actionBusy, setActionBusy, setActionFeedback, fn, fallbackErr);
+
+  const handleRerunFailed = () =>
+    runGuarded(async () => {
       const res = await api.prRerunByTarget({
         url: info()?.url || props.pr.url,
         number: props.pr.number,
         dir: props.dir,
       });
-      if (res.ok) {
-        setActionFeedback({ ok: true, text: res.message || "Re-triggered failed checks." });
-        props.onNotify?.(res.message || "Re-triggered failed CI checks");
-        clearRerunRefreshTimer();
-        rerunRefreshTimer = window.setTimeout(() => {
-          rerunRefreshTimer = null;
-          void loadInfo(true);
-        }, 1800);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "Could not rerun failed checks." });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Rerun failed" });
-    } finally {
-      setActionBusy(false);
-    }
-  };
+      setActionFeedback({ ok: true, text: res.message || "Re-triggered failed checks." });
+      props.onNotify?.(res.message || "Re-triggered failed CI checks");
+      clearRerunRefreshTimer();
+      rerunRefreshTimer = window.setTimeout(() => {
+        rerunRefreshTimer = null;
+        void loadInfo(true);
+      }, 1800);
+      return true;
+    }, "Rerun failed");
 
-  const runPrMutation = async (
+  const runPrMutation = (
     action: string,
     opts?: {
       value?: string;
@@ -427,11 +373,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       delete_branch?: boolean;
       okMsg?: string;
     },
-  ): Promise<boolean> => {
-    if (actionBusy()) return false;
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+  ): Promise<boolean> =>
+    runGuarded(async () => {
       const res = await api.prMutate(props.pr.number, {
         dir: props.dir,
         action,
@@ -441,23 +384,16 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         strip_agent_credits: opts?.strip_agent_credits ?? false,
         delete_branch: opts?.delete_branch ?? false,
       });
-      if (res.ok) {
-        const msg = opts?.okMsg || res.output || `PR ${action} succeeded`;
-        setActionFeedback({ ok: true, text: msg });
-        props.onNotify?.(msg);
-        await loadInfo(true, { resetSha: action === "update_branch" || action === "rebase_stack" });
-        return true;
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || `PR ${action} failed` });
         return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : `PR ${action} failed` });
-      return false;
-    } finally {
-      setActionBusy(false);
-    }
-  };
+      const msg = opts?.okMsg || res.output || `PR ${action} succeeded`;
+      setActionFeedback({ ok: true, text: msg });
+      props.onNotify?.(msg);
+      await loadInfo(true, { resetSha: action === "update_branch" || action === "rebase_stack" });
+      return true;
+    }, `PR ${action} failed`);
 
   const handleMerge = async () => {
     if (!confirmMerge()) {
@@ -474,9 +410,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       });
       return;
     }
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+    await runGuarded(async () => {
       const res = await api.prMerge({
         url: info()?.url || props.pr.url,
         number: props.pr.number,
@@ -484,18 +418,15 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         method: mergeMethod(),
         delete_branch: deleteBranch(),
       });
-      if (res.ok) {
-        setActionFeedback({ ok: true, text: res.message || "Pull request merged!" });
-        props.onNotify?.(`Merged PR #${props.pr.number}`);
-        await loadInfo(true);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "Merge failed." });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Merge failed" });
-    } finally {
-      setActionBusy(false);
-    }
+      setActionFeedback({ ok: true, text: res.message || "Pull request merged!" });
+      props.onNotify?.(`Merged PR #${props.pr.number}`);
+      await loadInfo(true);
+      return true;
+    }, "Merge failed");
   };
 
   const handleSubmitReview = async () => {
@@ -504,75 +435,58 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       setActionFeedback({ ok: false, text: "Please provide a summary when requesting changes." });
       return;
     }
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+    await runGuarded(async () => {
       const res = await api.prReviewAction(props.pr.number, "review", {
         dir: props.dir,
         event: reviewEvent(),
         body,
       });
-      if (res.ok) {
-        setReviewBody("");
-        setActionFeedback({ ok: true, text: `Submitted ${reviewEvent().toLowerCase().replace("_", " ")} review.` });
-        props.onNotify?.(`Review submitted on PR #${props.pr.number}`);
-        await loadInfo(true);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "Failed to submit review." });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Failed to submit review" });
-    } finally {
-      setActionBusy(false);
-    }
+      setReviewBody("");
+      setActionFeedback({ ok: true, text: `Submitted ${reviewEvent().toLowerCase().replace("_", " ")} review.` });
+      props.onNotify?.(`Review submitted on PR #${props.pr.number}`);
+      await loadInfo(true);
+      return true;
+    }, "Failed to submit review");
   };
 
   const handleReplyThread = async (threadId: string) => {
     const body = replyText().trim();
-    if (!body || actionBusy()) return;
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+    if (!body) return;
+    await runGuarded(async () => {
       const res = await api.prReviewAction(props.pr.number, "reply", {
         dir: props.dir,
         thread_id: threadId,
         body,
       });
-      if (res.ok) {
-        setReplyText("");
-        setReplyOpenId(null);
-        await loadFullPr(false);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "Reply failed" });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Reply failed" });
-    } finally {
-      setActionBusy(false);
-    }
+      setReplyText("");
+      setReplyOpenId(null);
+      await loadFullPr(false);
+      return true;
+    }, "Reply failed");
   };
 
-  const handleToggleResolveThread = async (thread: PrReviewThread) => {
-    if (actionBusy()) return;
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+  const handleToggleResolveThread = (thread: PrReviewThread) =>
+    runGuarded(async () => {
       const res = await api.prReviewAction(props.pr.number, "resolve", {
         dir: props.dir,
         thread_id: thread.id,
         resolved: !thread.is_resolved,
       });
-      if (res.ok) {
-        await loadFullPr(false);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "Failed to update thread state" });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Failed to update thread state" });
-    } finally {
-      setActionBusy(false);
-    }
-  };
+      await loadFullPr(false);
+      return true;
+    }, "Failed to update thread state");
 
   const handleReactComment = async (commentId: string, reaction: string) => {
     if (!commentId || actionBusy()) return;
@@ -583,36 +497,26 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         comment_id: commentId,
         reaction,
       });
-      if (res.ok) {
-        await loadFullPr(false);
-      } else {
-        setActionFeedback({ ok: false, text: res.error || "Reaction failed" });
-      }
+      if (res.ok) await loadFullPr(false);
+      else setActionFeedback({ ok: false, text: res.error || "Reaction failed" });
     } catch (e) {
       setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Reaction failed" });
     }
   };
 
-  const handleCheckoutPr = async () => {
-    if (actionBusy()) return;
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+  const handleCheckoutPr = () =>
+    runGuarded(async () => {
       const res = await api.gitCheckoutPr(props.dir, props.pr.number, checkoutUseWorktree());
-      if (res.ok) {
-        const msg = `Checked out PR #${props.pr.number} (${res.branch || ""}) at ${res.path || props.dir}`;
-        setActionFeedback({ ok: true, text: msg });
-        props.onNotify?.(msg);
-        props.onCheckoutPr?.(props.pr.number, res.path || props.dir, res.branch || `pr-${props.pr.number}`);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: res.error || "PR checkout failed" });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "PR checkout failed" });
-    } finally {
-      setActionBusy(false);
-    }
-  };
+      const msg = `Checked out PR #${props.pr.number} (${res.branch || ""}) at ${res.path || props.dir}`;
+      setActionFeedback({ ok: true, text: msg });
+      props.onNotify?.(msg);
+      props.onCheckoutPr?.(props.pr.number, res.path || props.dir, res.branch || `pr-${props.pr.number}`);
+      return true;
+    }, "PR checkout failed");
 
   const handleLinkToThread = async (runIdOverride?: string) => {
     const runId = (runIdOverride || props.activeRunId || manualLinkRunId()).trim();
@@ -620,9 +524,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       setLinkPromptOpen(true);
       return;
     }
-    setActionBusy(true);
-    setActionFeedback(null);
-    try {
+    await runGuarded(async () => {
       const res = await api.prLinkThread(
         runId,
         props.pr.number,
@@ -630,36 +532,20 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         props.dir,
         info()?.title || props.pr.titleHint || `PR #${props.pr.number}`,
       );
-      if (res.ok) {
-        setLinkPromptOpen(false);
-        setManualLinkRunId("");
-        setActionFeedback({ ok: true, text: `Linked PR #${props.pr.number} to thread ${runId}` });
-        await loadFullPr(false);
-      } else {
+      if (!res.ok) {
         setActionFeedback({ ok: false, text: "Failed to link PR to thread" });
+        return false;
       }
-    } catch (e) {
-      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : "Link failed" });
-    } finally {
-      setActionBusy(false);
-    }
+      setLinkPromptOpen(false);
+      setManualLinkRunId("");
+      setActionFeedback({ ok: true, text: `Linked PR #${props.pr.number} to thread ${runId}` });
+      await loadFullPr(false);
+      return true;
+    }, "Link failed");
   };
 
-  const toggleViewedFile = async (filePath: string) => {
-    const next = !viewedFilesSet().has(filePath);
-    setViewedFilesSet((prev) => {
-      const s = new Set(prev);
-      if (next) s.add(filePath);
-      else s.delete(filePath);
-      return s;
-    });
-    try {
-      const res = await api.prViewedSet(props.pr.number, props.dir, filePath, next);
-      setViewedFilesSet(new Set(res.files));
-    } catch {
-      // Keep optimistic state
-    }
-  };
+  const toggleViewedFile = (filePath: string) =>
+    togglePrFileViewedOptimistic(props.pr.number, props.dir, filePath, viewedFilesSet, setViewedFilesSet);
 
   const saveGuideStops = async (stops: PrGuideStop[]): Promise<boolean> => {
     setGuideStops(stops);
@@ -685,8 +571,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       chunks.length > 0
         ? chunks.map((c) => ({
             file: c.file,
-            add: c.add,
-            del: c.del,
+            add: c.additions,
+            del: c.deletions,
             excerpt: c.diff.split("\n").slice(0, 28).join("\n"),
           }))
         : prFiles.map((f) => ({
@@ -898,50 +784,27 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
             >
               Rebase stack
             </button>
-            <Show
-              when={confirmMergeStack()}
-              fallback={
-                <button
-                  type="button"
-                  class="primary-btn"
-                  style="height:22px;padding:0 8px;font-size:11px;"
-                  disabled={actionBusy()}
-                  title="Enable auto-merge across the stack in layer order"
-                  onClick={() => setConfirmMergeStack(true)}
-                >
-                  Merge stack
-                </button>
-              }
-            >
-              <span style="display:inline-flex;align-items:center;gap:4px;">
-                <button
-                  type="button"
-                  class="primary-btn"
-                  style="height:22px;padding:0 8px;font-size:11px;background:var(--err);border-color:var(--err);"
-                  disabled={actionBusy()}
-                  onClick={() => {
-                    setConfirmMergeStack(false);
-                    void runPrMutation("merge_stack", {
-                      value: stackLayers()
-                        .map((s) => s.number)
-                        .join(","),
-                      method: mergeMethod(),
-                      okMsg: "Queued auto-merge for PR stack",
-                    });
-                  }}
-                >
-                  Confirm merge {stackLayers().length} PRs?
-                </button>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  disabled={actionBusy()}
-                  onClick={() => setConfirmMergeStack(false)}
-                >
-                  Cancel
-                </button>
-              </span>
-            </Show>
+            <PrConfirmAction
+              confirming={confirmMergeStack()}
+              disabled={actionBusy()}
+              triggerLabel="Merge stack"
+              triggerClass="primary-btn"
+              triggerStyle="height:22px;padding:0 8px;font-size:11px;"
+              triggerTitle="Enable auto-merge across the stack in layer order"
+              confirmLabel={`Confirm merge ${stackLayers().length} PRs?`}
+              confirmClass="primary-btn"
+              confirmStyle="height:22px;padding:0 8px;font-size:11px;background:var(--err);border-color:var(--err);"
+              onRequest={() => setConfirmMergeStack(true)}
+              onConfirm={() => {
+                setConfirmMergeStack(false);
+                void runPrMutation("merge_stack", {
+                  value: stackLayers().map((s) => s.number).join(","),
+                  method: mergeMethod(),
+                  okMsg: "Queued auto-merge for PR stack",
+                });
+              }}
+              onCancel={() => setConfirmMergeStack(false)}
+            />
           </div>
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
             <For each={stackLayers()}>
@@ -1099,71 +962,60 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
       {/* Segmented Tabs */}
       <div class="pr-peek-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab() === "checks" ? "true" : "false"}
-          class={`pr-peek-tab ${tab() === "checks" ? "active" : ""}`}
-          onClick={() => setTab("checks")}
+        <For
+          each={
+            [
+              {
+                id: "checks",
+                label: "Checks",
+                badge: () => {
+                  const inf = info();
+                  if (!inf?.checks?.length) return null;
+                  return {
+                    tone: checksSummary().tone,
+                    text:
+                      inf.checks_fail > 0
+                        ? `${inf.checks_fail} ✕`
+                        : inf.checks_pending > 0
+                          ? `${inf.checks_pending} ⋯`
+                          : `${inf.checks_pass}/${inf.checks.length}`,
+                  };
+                },
+              },
+              {
+                id: "review",
+                label: "Review",
+                badge: () => (unresolvedThreadCount() > 0 ? { tone: "pending", text: String(unresolvedThreadCount()) } : null),
+              },
+              { id: "overview", label: "Overview" },
+              {
+                id: "diff",
+                label: "Files",
+                badge: () => ((info()?.changed_files ?? 0) > 0 ? { tone: "none", text: String(info()!.changed_files) } : null),
+              },
+              {
+                id: "guide",
+                label: "Guide",
+                badge: () => (guideStops().length > 0 ? { tone: "pass", text: `${guideReadCount()}/${guideStops().length}` } : null),
+              },
+            ] as Array<{ id: PeekTab; label: string; badge?: () => { tone: string; text: string } | null }>
+          }
         >
-          <span>Checks</span>
-          <Show when={(info()?.checks?.length ?? 0) > 0}>
-            <span class={`pr-peek-tab-badge tone-${checksSummary().tone}`}>
-              {info()!.checks_fail > 0
-                ? `${info()!.checks_fail} ✕`
-                : info()!.checks_pending > 0
-                  ? `${info()!.checks_pending} ⋯`
-                  : `${info()!.checks_pass}/${info()!.checks.length}`}
-            </span>
-          </Show>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab() === "review" ? "true" : "false"}
-          class={`pr-peek-tab ${tab() === "review" ? "active" : ""}`}
-          onClick={() => setTab("review")}
-        >
-          <span>Review</span>
-          <Show when={unresolvedThreadCount() > 0}>
-            <span class="pr-peek-tab-badge tone-pending">{unresolvedThreadCount()}</span>
-          </Show>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab() === "overview" ? "true" : "false"}
-          class={`pr-peek-tab ${tab() === "overview" ? "active" : ""}`}
-          onClick={() => setTab("overview")}
-        >
-          Overview
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab() === "diff" ? "true" : "false"}
-          class={`pr-peek-tab ${tab() === "diff" ? "active" : ""}`}
-          onClick={() => setTab("diff")}
-        >
-          <span>Files</span>
-          <Show when={(info()?.changed_files ?? 0) > 0}>
-            <span class="pr-peek-tab-badge tone-none">{info()!.changed_files}</span>
-          </Show>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab() === "guide" ? "true" : "false"}
-          class={`pr-peek-tab ${tab() === "guide" ? "active" : ""}`}
-          onClick={() => setTab("guide")}
-        >
-          <span>Guide</span>
-          <Show when={guideStops().length > 0}>
-            <span class="pr-peek-tab-badge tone-pass">
-              {guideReadCount()}/{guideStops().length}
-            </span>
-          </Show>
-        </button>
+          {(t) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab() === t.id ? "true" : "false"}
+              class={`pr-peek-tab ${tab() === t.id ? "active" : ""}`}
+              onClick={() => setTab(t.id)}
+            >
+              <span>{t.label}</span>
+              <Show when={t.badge?.()}>
+                {(b) => <span class={`pr-peek-tab-badge tone-${b().tone}`}>{b().text}</span>}
+              </Show>
+            </button>
+          )}
+        </For>
       </div>
 
       {/* Error / Action Feedback */}
@@ -1207,19 +1059,10 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
               <div class="pr-checks-list">
                 <For each={sortedChecks()}>
-                  {(chk) => {
-                    const glyph = () =>
-                      chk.bucket === "pass"
-                        ? "✓"
-                        : chk.bucket === "fail"
-                          ? "✕"
-                          : chk.bucket === "skipping"
-                            ? "○"
-                            : "⋯";
-                    return (
+                  {(chk) => (
                       <div class={`pr-check-row tone-${chk.bucket}`}>
                         <span class={`pr-check-glyph tone-${chk.bucket}`} aria-hidden="true">
-                          {glyph()}
+                          {prCheckBucketGlyph(chk.bucket)}
                         </span>
                         <div class="pr-check-info">
                           <div class="pr-check-name">{chk.name}</div>
@@ -1243,8 +1086,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                           )}
                         </Show>
                       </div>
-                    );
-                  }}
+                  )}
                 </For>
               </div>
 
@@ -1333,30 +1175,22 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   type="button"
                   class="mini-btn"
                   disabled={actionBusy() || !reviewBody().trim()}
-                  onClick={async () => {
-                    setActionBusy(true);
-                    setActionFeedback(null);
-                    try {
+                  onClick={() =>
+                    void runGuarded(async () => {
                       const res = await api.prReviewAction(props.pr.number, "comment", {
                         dir: props.dir,
                         body: reviewBody().trim(),
                       });
-                      if (res.ok) {
-                        setReviewBody("");
-                        setActionFeedback({ ok: true, text: "Posted PR comment." });
-                        await loadFullPr(false);
-                      } else {
+                      if (!res.ok) {
                         setActionFeedback({ ok: false, text: res.error || "Comment failed" });
+                        return false;
                       }
-                    } catch (e) {
-                      setActionFeedback({
-                        ok: false,
-                        text: e instanceof Error ? e.message : "Comment failed",
-                      });
-                    } finally {
-                      setActionBusy(false);
-                    }
-                  }}
+                      setReviewBody("");
+                      setActionFeedback({ ok: true, text: "Posted PR comment." });
+                      await loadFullPr(false);
+                      return true;
+                    }, "Comment failed")
+                  }
                 >
                   Post comment only
                 </button>
@@ -1600,129 +1434,51 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
             {/* Inline Labels, Reviewers, Assignees Editors */}
             <div class="pr-peek-merge-box" style="display:flex;flex-direction:column;gap:8px;">
               <div class="pr-peek-merge-title">Metadata</div>
-
-              {/* Labels */}
-              <div style="display:flex;flex-direction:column;gap:4px;">
-                <span style="font-size:11px;color:var(--text-dim);">Labels</span>
-                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                  <For each={prLabels()}>
-                    {(lbl) => (
-                      <span class="tp-tag" style="display:inline-flex;align-items:center;gap:4px;">
-                        <span>{lbl}</span>
-                        <button
-                          type="button"
-                          style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;"
-                          title={`Remove label ${lbl}`}
-                          onClick={() => void runPrMutation("remove_label", { value: lbl })}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    )}
-                  </For>
-                  <form
-                    style="display:inline-flex;gap:4px;"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const v = newLabelInput().trim();
-                      if (!v) return;
-                      void runPrMutation("add_label", { value: v }).then((ok) => {
-                        if (ok) setNewLabelInput("");
-                      });
-                    }}
-                  >
-                    <input
-                      class="settings-path-input slim"
-                      style="width:110px;height:22px;font-size:11px;"
-                      placeholder="+ label…"
-                      value={newLabelInput()}
-                      onInput={(e) => setNewLabelInput(e.currentTarget.value)}
-                    />
-                  </form>
-                </div>
-              </div>
-
-              {/* Reviewers */}
-              <div style="display:flex;flex-direction:column;gap:4px;">
-                <span style="font-size:11px;color:var(--text-dim);">Reviewers</span>
-                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                  <For each={prReviewers()}>
-                    {(rev) => (
-                      <span class="tp-tag" style="display:inline-flex;align-items:center;gap:4px;">
-                        <span>@{rev}</span>
-                        <button
-                          type="button"
-                          style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;"
-                          title={`Remove reviewer ${rev}`}
-                          onClick={() => void runPrMutation("remove_reviewer", { value: rev })}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    )}
-                  </For>
-                  <form
-                    style="display:inline-flex;gap:4px;"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const v = newReviewerInput().trim().replace(/^@/, "");
-                      if (!v) return;
-                      void runPrMutation("add_reviewer", { value: v }).then((ok) => {
-                        if (ok) setNewReviewerInput("");
-                      });
-                    }}
-                  >
-                    <input
-                      class="settings-path-input slim"
-                      style="width:120px;height:22px;font-size:11px;"
-                      placeholder="+ @reviewer…"
-                      value={newReviewerInput()}
-                      onInput={(e) => setNewReviewerInput(e.currentTarget.value)}
-                    />
-                  </form>
-                </div>
-              </div>
-
-              {/* Assignees */}
-              <div style="display:flex;flex-direction:column;gap:4px;">
-                <span style="font-size:11px;color:var(--text-dim);">Assignees</span>
-                <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
-                  <For each={prAssignees()}>
-                    {(asg) => (
-                      <span class="tp-tag" style="display:inline-flex;align-items:center;gap:4px;">
-                        <span>@{asg}</span>
-                        <button
-                          type="button"
-                          style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;"
-                          title={`Remove assignee ${asg}`}
-                          onClick={() => void runPrMutation("remove_assignee", { value: asg })}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    )}
-                  </For>
-                  <form
-                    style="display:inline-flex;gap:4px;"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const v = newAssigneeInput().trim().replace(/^@/, "");
-                      if (!v) return;
-                      void runPrMutation("add_assignee", { value: v }).then((ok) => {
-                        if (ok) setNewAssigneeInput("");
-                      });
-                    }}
-                  >
-                    <input
-                      class="settings-path-input slim"
-                      style="width:120px;height:22px;font-size:11px;"
-                      placeholder="+ @assignee…"
-                      value={newAssigneeInput()}
-                      onInput={(e) => setNewAssigneeInput(e.currentTarget.value)}
-                    />
-                  </form>
-                </div>
-              </div>
+              <PrMetadataTagEditor
+                label="Labels"
+                items={prLabels()}
+                removeVerb="label"
+                placeholder="+ label…"
+                inputWidth="110px"
+                value={newLabelInput()}
+                onInput={setNewLabelInput}
+                onAdd={(v) =>
+                  void runPrMutation("add_label", { value: v }).then((ok) => {
+                    if (ok) setNewLabelInput("");
+                  })
+                }
+                onRemove={(lbl) => void runPrMutation("remove_label", { value: lbl })}
+              />
+              <PrMetadataTagEditor
+                label="Reviewers"
+                items={prReviewers()}
+                prefix="@"
+                removeVerb="reviewer"
+                placeholder="+ @reviewer…"
+                value={newReviewerInput()}
+                onInput={setNewReviewerInput}
+                onAdd={(v) =>
+                  void runPrMutation("add_reviewer", { value: v }).then((ok) => {
+                    if (ok) setNewReviewerInput("");
+                  })
+                }
+                onRemove={(rev) => void runPrMutation("remove_reviewer", { value: rev })}
+              />
+              <PrMetadataTagEditor
+                label="Assignees"
+                items={prAssignees()}
+                prefix="@"
+                removeVerb="assignee"
+                placeholder="+ @assignee…"
+                value={newAssigneeInput()}
+                onInput={setNewAssigneeInput}
+                onAdd={(v) =>
+                  void runPrMutation("add_assignee", { value: v }).then((ok) => {
+                    if (ok) setNewAssigneeInput("");
+                  })
+                }
+                onRemove={(asg) => void runPrMutation("remove_assignee", { value: asg })}
+              />
             </div>
 
             {/* Pull Request Lifecycle & Merge Controls */}
@@ -1777,42 +1533,18 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   </button>
                 </Show>
                 <Show when={kind() === "open" || kind() === "draft"}>
-                  <Show
-                    when={confirmClosePr()}
-                    fallback={
-                      <button
-                        type="button"
-                        class="mini-btn danger-text"
-                        disabled={actionBusy()}
-                        onClick={() => setConfirmClosePr(true)}
-                      >
-                        Close PR
-                      </button>
-                    }
-                  >
-                    <span style="display:inline-flex;align-items:center;gap:4px;">
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                        disabled={actionBusy()}
-                        onClick={() => {
-                          setConfirmClosePr(false);
-                          void runPrMutation("close", { okMsg: `Closed PR #${props.pr.number}` });
-                        }}
-                      >
-                        Confirm Close PR?
-                      </button>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        disabled={actionBusy()}
-                        onClick={() => setConfirmClosePr(false)}
-                      >
-                        Cancel
-                      </button>
-                    </span>
-                  </Show>
+                  <PrConfirmAction
+                    confirming={confirmClosePr()}
+                    disabled={actionBusy()}
+                    triggerLabel="Close PR"
+                    confirmLabel="Confirm Close PR?"
+                    onRequest={() => setConfirmClosePr(true)}
+                    onConfirm={() => {
+                      setConfirmClosePr(false);
+                      void runPrMutation("close", { okMsg: `Closed PR #${props.pr.number}` });
+                    }}
+                    onCancel={() => setConfirmClosePr(false)}
+                  />
                 </Show>
                 <Show when={kind() === "closed"}>
                   <button
@@ -1924,10 +1656,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                             <span class="pr-file-name" style="font-family:var(--mono);font-size:11.5px;">
                               {chunk().file}
                             </span>
-                            <span style="font-family:var(--mono);font-size:10.5px;">
-                              <span style="color:#86efac;">+{chunk().add}</span>{" "}
-                              <span style="color:#fda4af;">-{chunk().del}</span>
-                            </span>
+                            <PrDiffStat additions={chunk().additions} deletions={chunk().deletions} />
                             <Show when={isStale()}>
                               <span
                                 class="conn-badge warn"
@@ -1947,25 +1676,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                             </label>
                           </div>
                           <Show when={!isViewed() || isStale()}>
-                            <div class="pr-peek-diff-code">
-                              <For each={lines()}>
-                                {(line) => {
-                                  const cls =
-                                    line.startsWith("diff --git") ||
-                                    line.startsWith("+++") ||
-                                    line.startsWith("---")
-                                      ? "file"
-                                      : line.startsWith("@@")
-                                        ? "hunk"
-                                        : line.startsWith("+")
-                                          ? "add"
-                                          : line.startsWith("-")
-                                            ? "del"
-                                            : "ctx";
-                                  return <div class={`pr-diff-line ${cls}`}>{line || " "}</div>;
-                                }}
-                              </For>
-                            </div>
+                            <PrDiffCodeLines lines={lines()} />
                           </Show>
                         </div>
                       );
@@ -2064,25 +1775,10 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       </div>
 
                       <Show when={stop().excerpt}>
-                        <div class="pr-peek-diff-code" style="max-height:240px;overflow:auto;">
-                          <For each={stop().excerpt.split("\n")}>
-                            {(line) => {
-                              const cls =
-                                line.startsWith("diff --git") ||
-                                line.startsWith("+++") ||
-                                line.startsWith("---")
-                                  ? "file"
-                                  : line.startsWith("@@")
-                                    ? "hunk"
-                                    : line.startsWith("+")
-                                      ? "add"
-                                      : line.startsWith("-")
-                                        ? "del"
-                                        : "ctx";
-                              return <div class={`pr-diff-line ${cls}`}>{line || " "}</div>;
-                            }}
-                          </For>
-                        </div>
+                        <PrDiffCodeLines
+                          lines={stop().excerpt.split("\n")}
+                          style="max-height:240px;overflow:auto;"
+                        />
                       </Show>
 
                       <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap;">

@@ -43,15 +43,22 @@ import {
   pickReachableUrl,
   savePairedHosts,
 } from "./hosts";
+import {
+  MobileActionsContext,
+  type DrawerBulkAction,
+  type MobileActionsContextValue,
+  type StartNewThreadPayload,
+  type StartRacePayload,
+} from "./MobileContexts";
 import { notifyLocalEvent, registerPushForHost, subscribeNotificationTap } from "./notifications";
-import { NavigationDrawer, type DrawerBulkAction } from "./NavigationDrawer";
+import { NavigationDrawer } from "./NavigationDrawer";
 import { OverviewScreen } from "./OverviewScreen";
 import { PreviewScreen } from "./PreviewScreen";
 import { clearPrInspectCache } from "./prUtils";
 import { TerminalScreen } from "./TerminalScreen";
 import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
-import { pressStyle, PulseDot } from "./ui";
+import { pressStyle, PulseDot, StatusDot } from "./ui";
 import {
   cleanSnippet,
   computeRunStatusTone,
@@ -374,6 +381,8 @@ function DuetMobileInner() {
   const selectedWsFilterRef = useRef<string | null>(null);
   selectedWsFilterRef.current = selectedWsFilter;
   const [draftWorkspace, setDraftWorkspace] = useState("home");
+  const draftWorkspaceRef = useRef(draftWorkspace);
+  draftWorkspaceRef.current = draftWorkspace;
   const [parkedRunIds, setParkedRunIds] = useState<Record<string, boolean>>({});
   const parkedRunIdsRef = useRef<Record<string, boolean>>({});
   parkedRunIdsRef.current = parkedRunIds;
@@ -1699,7 +1708,7 @@ function DuetMobileInner() {
 
   // Initial unified sync + push registration + decoupled background issues load when host changes
   useEffect(() => {
-    if (!activeHost) {
+    if (!activeHost || !mobileActions) {
       setConnected(false);
       return;
     }
@@ -1800,7 +1809,7 @@ function DuetMobileInner() {
 
   // Live SSE stream subscription (pure event transport; suspended when backgrounded)
   useEffect(() => {
-    if (!activeHost) {
+    if (!activeHost || !mobileActions) {
       setConnected(false);
       return;
     }
@@ -2553,7 +2562,7 @@ function DuetMobileInner() {
       if (!activeHost) return;
       const fromWs = run.workspace || "home";
       if (!targetWs || targetWs === fromWs) return;
-      const nextCwd = targetWs === "home" ? "." : workspaceDirs[targetWs] || "";
+      const nextCwd = targetWs === "home" ? "." : workspaceDirsRef.current[targetWs] || "";
       const cwdChanged = Boolean(nextCwd && nextCwd !== run.cwd);
       const now = Date.now();
       lastLocalMutationAtRef.current[run.id] = now;
@@ -2602,7 +2611,7 @@ function DuetMobileInner() {
         void syncHost(activeHost, { full: false, force: true, openRun: openRunIdRef.current === run.id });
       }
     },
-    [activeHost, workspaceDirs, showBriefHud, loadRunDetail, syncHost],
+    [activeHost, showBriefHud, loadRunDetail, syncHost],
   );
 
   const openWorkspacePane = useCallback(
@@ -2617,7 +2626,7 @@ function DuetMobileInner() {
         forceNew?: boolean;
       },
     ) => {
-      const targetWs = opts?.ws || activeStripWsRef.current || draftWorkspace || "home";
+      const targetWs = opts?.ws || activeStripWsRef.current || draftWorkspaceRef.current || "home";
       setDraftWorkspace(targetWs);
       const existing = workspacePanesByWsRef.current[targetWs] ?? [];
       let chosen = !opts?.forceNew
@@ -2658,7 +2667,7 @@ function DuetMobileInner() {
       setActivePaneId(chosen.id);
       setActiveTool(paneKindToToolId(kind));
     },
-    [draftWorkspace],
+    [],
   );
 
   const closeWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
@@ -2773,42 +2782,7 @@ function DuetMobileInner() {
     await syncHost(host, { full: false, force: true, openRun: true });
   }, [syncHost]);
 
-  const handleHydrateRun = useCallback(
-    (id: string) => {
-      if (!detailsMapRef.current[id]) void loadRunDetail(id);
-    },
-    [loadRunDetail],
-  );
-
-  const handleLoadFullHistory = useCallback(
-    (id: string) => loadRunDetail(id, { full: true }),
-    [loadRunDetail],
-  );
-
-  const handleOpenOverviewZero = useCallback(() => openOverviewAnimated(0), [openOverviewAnimated]);
-  const handleNewChatDefault = useCallback(() => startBlankChat(), [startBlankChat]);
-  const handleOpenToolsSheet = useCallback(() => setToolsOpen(true), []);
-  const handleOpenDiffTool = useCallback(() => setToolClearingJump("diff"), [setToolClearingJump]);
-  const handleOpenUsageControls = useCallback(() => openControlsOn("usage"), [openControlsOn]);
-  const handleClearDraftParent = useCallback(() => setDraftParentRun(null), []);
-  const handleOpenGuestShare = useCallback(
-    (runId: string, title: string) => setGuestShareRun({ id: runId, title }),
-    [],
-  );
-
-  const startNewThread = async (payload: {
-    workspace: string;
-    workflow?: string;
-    prompt: string;
-    provider: string;
-    model?: string;
-    effort?: string;
-    useWorktree?: boolean;
-    mode: "default" | "plan" | "auto" | "conductor";
-    verifyLoopMax: number;
-    parentRunId?: string;
-    threadKind?: string;
-  }) => {
+  const startNewThread = async (payload: StartNewThreadPayload) => {
     if (!activeHost) return;
     const ws = payload.workspace || "home";
     const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
@@ -2848,14 +2822,7 @@ function DuetMobileInner() {
     closeDrawer();
   };
 
-  const startRace = async (payload: {
-    workspace: string;
-    prompt: string;
-    providers: string[];
-    useWorktree: boolean;
-    autoVerify: boolean;
-    mode: "default" | "plan" | "auto" | "conductor";
-  }) => {
+  const startRace = async (payload: StartRacePayload) => {
     if (!activeHost || payload.providers.length < 2) return;
     const ws = payload.workspace || "home";
     const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
@@ -2970,26 +2937,6 @@ function DuetMobileInner() {
   const handleAdoptRaceWinnerRef = useRef(handleAdoptRaceWinner);
   handleAdoptRaceWinnerRef.current = handleAdoptRaceWinner;
 
-  const handleStartNewThreadCb = useCallback(
-    (payload: Parameters<typeof startNewThread>[0]) => startNewThreadRef.current(payload),
-    [],
-  );
-  const handleStartRaceCb = useCallback(
-    (payload: Parameters<typeof startRace>[0]) => startRaceRef.current(payload),
-    [],
-  );
-  const handleVerifyRaceCb = useCallback((gid: string) => {
-    void handleVerifyRaceRef.current(gid);
-  }, []);
-  const handleAdoptRaceWinnerCb = useCallback((gid: string, wid: string) => {
-    void handleAdoptRaceWinnerRef.current(gid, wid);
-  }, []);
-  const handleSelectColumnCb = useCallback(
-    (r: RunRecord) => {
-      void openThread(r);
-    },
-    [openThread],
-  );
   const handleStartSideChatCb = useCallback(
     (parentRun: RunRecord, turnContext?: string) => {
       const parentTitle = (
@@ -3131,14 +3078,9 @@ function DuetMobileInner() {
     [runsByWs, activeStripWs],
   );
 
-  // Stable NavigationDrawer & OverviewScreen callbacks (must be above early returns; read refs to avoid stale closures)
-  const handleDrawerOpenConnect = useCallback(() => {
-    setConnectOpen(true);
-  }, []);
-
-  const handleDrawerStartBlankChat = useCallback(() => {
-    startBlankChat();
-  }, [startBlankChat]);
+  // Stable sheet & OverviewScreen callbacks (must be above early returns; read refs to avoid stale closures)
+  const handleCloseToolsSheet = useCallback(() => setToolsOpen(false), []);
+  const handleCloseTriageSheet = useCallback(() => setTriageRun(null), []);
 
   const handleDrawerRefresh = useCallback(() => {
     const host = activeHostRef.current;
@@ -3466,22 +3408,94 @@ function DuetMobileInner() {
     return null;
   }, [openRunId, raceGroups, raceScorecards, raceVerifying, raceAdoptingId]);
 
-  const handleClearDraftParentWithCtx = useCallback(() => {
-    setDraftSideContext(null);
-    handleClearDraftParent();
-  }, [handleClearDraftParent]);
-
-  const handleOpenSettingsControls = useCallback(() => {
-    openControlsOn("controls");
-  }, [openControlsOn]);
-
-  const handleOpenCommandPalette = useCallback(() => {
-    setPaletteOpen(true);
-  }, []);
-
-  const handleConsumedDraftAppend = useCallback(() => {
-    setDraftAppendText("");
-  }, []);
+  const mobileActions = useMemo<MobileActionsContextValue | null>(
+    () =>
+      activeHost
+        ? {
+            host: activeHost,
+            openDrawer,
+            closeDrawer,
+            startDrawerDrag,
+            updateDrawerDrag,
+            finishDrawerDrag,
+            updateStageDragX,
+            snapStageBackX,
+            openConnect: () => setConnectOpen(true),
+            openPalette: () => setPaletteOpen(true),
+            openOverview: () => openOverviewAnimated(0),
+            openControls: openControlsOn,
+            openSettings: () => openControlsOn("controls"),
+            openToolsSheet: () => setToolsOpen(true),
+            openDiffTool: () => setToolClearingJump("diff"),
+            openUsageControls: () => openControlsOn("usage"),
+            selectTool: setToolClearingJump,
+            runInLab: openCodeInLab,
+            openFile: openFileFromThread,
+            startBlankChat: () => startBlankChat(),
+            changeDraftWorkspace: setDraftWorkspace,
+            clearDraftParent: () => {
+              setDraftSideContext(null);
+              setDraftParentRun(null);
+            },
+            consumedDraftAppend: () => setDraftAppendText(""),
+            selectWsFilter: setSelectedWsFilter,
+            refreshDrawer: handleDrawerRefresh,
+            refreshThread: handleRefreshThread,
+            syncAfterMutation: () => {
+              const host = activeHostRef.current;
+              if (host) return syncHost(host, { full: false, force: true, openRun: false });
+            },
+            hydrateRun: (id: string) => {
+              if (!detailsMapRef.current[id]) void loadRunDetail(id);
+            },
+            loadFullHistory: (id: string) => loadRunDetail(id, { full: true }),
+            selectWorkspacePane,
+            closeWorkspacePane,
+            openThread,
+            openRunById,
+            selectColumn: (r: RunRecord) => {
+              void openThread(r);
+            },
+            glideColumn,
+            glideWorkspace,
+            openTriageRun: setTriageRun,
+            openGuestShare: (runId: string, title: string) => setGuestShareRun({ id: runId, title }),
+            startNewThread: (payload: StartNewThreadPayload) => startNewThreadRef.current(payload),
+            startSideChat: handleStartSideChatCb,
+            startRace: (payload: StartRacePayload) => startRaceRef.current(payload),
+            verifyRace: (gid: string) => {
+              void handleVerifyRaceRef.current(gid);
+            },
+            adoptRaceWinner: (gid: string, wid: string) => {
+              void handleAdoptRaceWinnerRef.current(gid, wid);
+            },
+            toggleParkRun: handleToggleParkRun,
+            toggleUnread: handleToggleUnread,
+            snoozeRun: handleSnoozeRun,
+            wakeRun: handleWakeRun,
+            vaultArchiveRun: handleVaultArchiveRun,
+            vaultUnarchiveRun: handleVaultUnarchiveRun,
+            regenerateTitle: handleRegenerateTitle,
+            bulkTriageRuns: handleBulkTriageRuns,
+            moveRunToWorkspace,
+            startIssueConductor: handleDrawerStartIssueConductor,
+            optimisticSteer: handleOptimisticSteer,
+            rollbackOptimisticSteer: handleRollbackOptimisticSteer,
+            showHud: showBriefHud,
+          }
+        : null,
+    [
+      activeHost, openDrawer, closeDrawer, startDrawerDrag, updateDrawerDrag, finishDrawerDrag,
+      updateStageDragX, snapStageBackX, openOverviewAnimated, openControlsOn, setToolClearingJump,
+      openCodeInLab, openFileFromThread, startBlankChat, handleDrawerRefresh, handleRefreshThread,
+      syncHost, loadRunDetail, selectWorkspacePane, closeWorkspacePane, openThread, openRunById,
+      glideColumn, glideWorkspace, handleStartSideChatCb, handleToggleParkRun, handleToggleUnread,
+      handleSnoozeRun, handleWakeRun, handleVaultArchiveRun, handleVaultUnarchiveRun,
+      handleRegenerateTitle, handleBulkTriageRuns, moveRunToWorkspace,
+      handleDrawerStartIssueConductor, handleOptimisticSteer, handleRollbackOptimisticSteer,
+      showBriefHud,
+    ],
+  );
 
   if (booting) {
     return (
@@ -3493,7 +3507,7 @@ function DuetMobileInner() {
     );
   }
 
-  if (!activeHost) {
+  if (!activeHost || !mobileActions) {
     return (
       <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
         <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
@@ -3529,6 +3543,7 @@ function DuetMobileInner() {
   };
 
   return (
+    <MobileActionsContext.Provider value={mobileActions}>
     <SafeAreaView
       style={[styles.safe, { backgroundColor: theme.bg }]}
       edges={activeTool ? ["top", "bottom"] : ["top"]}
@@ -3652,7 +3667,7 @@ function DuetMobileInner() {
               style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
               onPress={() => {
                 void Haptics.selectionAsync();
-                handleOpenOverviewZero();
+                openOverviewAnimated(0);
               }}
             >
               <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>⊞</Text>
@@ -3787,7 +3802,6 @@ function DuetMobileInner() {
         >
         <ThreadScreen
           key={activeHost.id}
-          host={activeHost}
           connected={connected}
           detail={activeDetail}
           allRuns={runs}
@@ -3800,60 +3814,17 @@ function DuetMobileInner() {
           activeWorkspace={activeStripWs}
           wsColumns={wsColumns}
           activeWsPanes={activeWsPanes}
-          onSelectPane={selectWorkspacePane}
           draftWorkspace={draftWorkspace}
           issues={issues}
           activeRace={activeRace}
-          onChangeDraftWorkspace={setDraftWorkspace}
-          onSelectColumn={handleSelectColumnCb}
-          onGlideColumn={glideColumn}
-          onGlideWorkspace={glideWorkspace}
-          onDragStageX={updateStageDragX}
-          onSnapStageBackX={snapStageBackX}
-          onDragDrawerStart={startDrawerDrag}
-          onDragDrawerProgress={updateDrawerDrag}
-          onDragDrawerEnd={finishDrawerDrag}
           drawerWidth={drawerWidth}
           scrollLocked={wsDeckOpen}
           hydratingThread={Boolean(openRunId && !activeDetail)}
           drawerBadgeCount={drawerBadge.count}
           drawerBadgeTone={drawerBadge.tone}
-          onStartNewThread={handleStartNewThreadCb}
-          onStartSideChat={handleStartSideChatCb}
-          onParkRun={handleToggleParkRun}
           isParked={Boolean(openRunId && parkedRunIds[openRunId])}
-          onClearDraftParent={handleClearDraftParentWithCtx}
-          onStartRace={handleStartRaceCb}
-          onVerifyRace={handleVerifyRaceCb}
-          onAdoptRaceWinner={handleAdoptRaceWinnerCb}
-          onOpenDrawer={openDrawer}
-          onOpenOverview={handleOpenOverviewZero}
-          onNewChat={handleNewChatDefault}
-          onOpenTools={handleOpenToolsSheet}
-          onOpenTool={setToolClearingJump}
-          onRunInLab={openCodeInLab}
-          onOpenSettings={handleOpenSettingsControls}
-          onOpenRunById={openRunById}
-          onOpenCommandPalette={handleOpenCommandPalette}
           draftAppendText={draftAppendText}
-          onConsumedDraftAppend={handleConsumedDraftAppend}
-          onOpenDiff={handleOpenDiffTool}
-          onOpenUsage={handleOpenUsageControls}
-          onSnoozeRun={handleSnoozeRun}
-          onWakeRun={handleWakeRun}
-          onVaultArchiveRun={handleVaultArchiveRun}
-          onRegenerateTitle={handleRegenerateTitle}
-          onToggleUnread={handleToggleUnread}
           isUnread={Boolean(openRunId && unreadRunIds[openRunId])}
-          onOpenGuestShare={handleOpenGuestShare}
-          onBack={handleNewChatDefault}
-          onOptimisticSteer={handleOptimisticSteer}
-          onRollbackOptimisticSteer={handleRollbackOptimisticSteer}
-          onRefresh={handleRefreshThread}
-          onHydrateRun={handleHydrateRun}
-          onLoadFullHistory={handleLoadFullHistory}
-          onMoveRunToWorkspace={moveRunToWorkspace}
-          onOpenFile={openFileFromThread}
         />
         </Animated.View>
       )}
@@ -3922,13 +3893,11 @@ function DuetMobileInner() {
               onRefresh={handleOverviewRefresh}
               onSelectRun={handleOverviewSelectRun}
               onSelectPane={handleOverviewSelectPane}
-              onClosePane={closeWorkspacePane}
               onSettleRun={handleOverviewSettleRun}
               onSnoozeRun={handleOverviewSnoozeRun}
               onSweepWorkspace={handleOverviewSweepWorkspace}
               onNewInWorkspace={handleOverviewNewInWorkspace}
               onOpenToolForWorkspace={handleOverviewOpenTool}
-              onMoveRunToWorkspace={moveRunToWorkspace}
               onClose={handleOverviewClose}
               onPinchOutProgress={handleOverviewPinchOutProgress}
               onPinchOutEnd={handleOverviewPinchOutEnd}
@@ -4157,7 +4126,7 @@ function DuetMobileInner() {
               },
             ]}
           >
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent }} />
+            <StatusDot color={theme.accent} size={6} />
             <Text style={[styles.wsHudTxt, { color: theme.text }]}>
               {wsHud || wsHudLabelRef.current}
             </Text>
@@ -4171,7 +4140,6 @@ function DuetMobileInner() {
         drawerOpen={drawerOpen}
         drawerAnim={drawerAnim}
         drawerWidth={drawerWidth}
-        activeHost={activeHost}
         connected={connected}
         runs={runs}
         openRunId={openRunId}
@@ -4186,36 +4154,14 @@ function DuetMobileInner() {
         defaultProvider={defaultProvider}
         nowTick={nowTick}
         refreshing={refreshing}
-        onClose={closeDrawer}
-        onOpen={openDrawer}
-        onOpenConnect={handleDrawerOpenConnect}
-        onOpenPalette={handleOpenCommandPalette}
-        onStartBlankChat={handleDrawerStartBlankChat}
-        onSelectWsFilter={setSelectedWsFilter}
-        onRefresh={handleDrawerRefresh}
-        onSelectWorkspacePane={selectWorkspacePane}
-        onCloseWorkspacePane={closeWorkspacePane}
-        onOpenThread={openThread}
-        onOpenTriageRun={setTriageRun}
-        onVaultUnarchiveRun={handleVaultUnarchiveRun}
-        onBulkTriageRuns={handleBulkTriageRuns}
-        onSelectTool={setToolClearingJump}
-        onMoveRunToWorkspace={moveRunToWorkspace}
-        onStartIssueConductor={handleDrawerStartIssueConductor}
       />
 
       {/* Expandable Workspace Tools Sheet (Tap ⊞, Swipe-down to dismiss) */}
       <WorkspaceToolsSheet
         visible={toolsOpen}
-        hostName={activeHost.name}
         activeWsForTools={activeWsForTools}
         connected={connected}
-        onClose={() => setToolsOpen(false)}
-        onSelectTool={setToolClearingJump}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenOverview={() => openOverviewAnimated(0)}
-        onOpenControls={openControlsOn}
-        onOpenConnect={() => setConnectOpen(true)}
+        onClose={handleCloseToolsSheet}
       />
 
       {/* Permissions, Schedules & Quick Broadcast Modal */}
@@ -4255,21 +4201,9 @@ function DuetMobileInner() {
       {/* Quick Thread Triage Action Sheet (Swipe-down to dismiss) */}
       <ThreadTriageSheet
         run={triageRun}
-        host={activeHost}
         isParked={Boolean(triageRun && parkedRunIds[triageRun.id])}
         isUnread={Boolean(triageRun && unreadRunIds[triageRun.id])}
-        onClose={() => setTriageRun(null)}
-        onCloseDrawer={closeDrawer}
-        onWakeRun={handleWakeRun}
-        onSnoozeRun={handleSnoozeRun}
-        onStartSideChat={handleStartSideChatCb}
-        onToggleParkRun={handleToggleParkRun}
-        onRegenerateTitle={handleRegenerateTitle}
-        onToggleUnread={handleToggleUnread}
-        onOpenGuestShare={setGuestShareRun}
-        onVaultArchiveRun={handleVaultArchiveRun}
-        onSyncAfterMutation={() => syncHost(activeHost, { full: false, force: true, openRun: false })}
-        onShowHud={showBriefHud}
+        onClose={handleCloseTriageSheet}
       />
 
       {/* Guest Thread Share Modal */}
@@ -4324,6 +4258,7 @@ function DuetMobileInner() {
         </SafeAreaView>
       </Modal>
     </SafeAreaView>
+    </MobileActionsContext.Provider>
   );
 }
 
@@ -4437,16 +4372,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   backChatTxt: { fontSize: 12, fontWeight: "600" },
-  toolSwitchRow: { gap: 4, alignItems: "center" },
-  toolSwitchPill: {
-    height: 28,
-    paddingHorizontal: 9,
-    borderRadius: 7,
-    borderWidth: 0,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  toolSwitchTxt: { fontSize: 11.8, fontWeight: "500" },
   wsHudWrap: {
     position: "absolute",
     left: 0,

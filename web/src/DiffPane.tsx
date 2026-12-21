@@ -11,6 +11,18 @@ import {
   IconWrapText,
 } from "./icons";
 import { RichText } from "./markdown";
+import {
+  AutoCollapsedDiffNotice,
+  type DiffFileChunk,
+  DiffInlineCommentForm,
+  PrCheckPill,
+  PrDiffStat,
+  computeLocBreakdown,
+  isAutoCollapsedChunk,
+  splitDiffByFile,
+  togglePrFileViewedOptimistic,
+  windowDiffRows,
+} from "./PrShared";
 import { safeHttpUrl } from "./urlSafety";
 import type {
   ColumnWidthPreset,
@@ -263,44 +275,6 @@ function classifyDiffLine(line: string): string {
   if (line.startsWith("+")) return "dl-add";
   if (line.startsWith("-")) return "dl-del";
   return "dl-ctx";
-}
-
-const GENERATED_EXTS = [
-  ".lock",
-  ".min.js",
-  ".min.css",
-  ".map",
-  ".svg",
-  ".pb.go",
-  "package-lock.json",
-  "bun.lock",
-  "yarn.lock",
-  "Cargo.lock",
-];
-
-function isGeneratedFile(filePath: string): boolean {
-  const fp = filePath || "";
-  if (GENERATED_EXTS.some((e) => fp.endsWith(e))) return true;
-  return fp.includes("/dist/") || fp.includes("/generated/") || fp.startsWith("dist/");
-}
-
-function isTestFile(filePath: string): boolean {
-  const fp = (filePath || "").toLowerCase();
-  const base = fp.split("/").pop() || "";
-  if (
-    fp.includes("/__tests__/") ||
-    fp.includes("/tests/") ||
-    fp.startsWith("tests/") ||
-    fp.includes("/test/") ||
-    fp.startsWith("test/")
-  ) {
-    return true;
-  }
-  return (
-    /\.(test|spec)\.[a-z0-9]+$/.test(base) ||
-    /_test\.[a-z0-9]+$/.test(base) ||
-    /^test_/.test(base)
-  );
 }
 
 function joinWorkspacePath(dir: string, rel: string): string {
@@ -596,57 +570,31 @@ function UnifiedDiffView(props: {
 
   const splitRows = createMemo(() => (props.mode === "split" ? buildSplitRows(props.diff) : []));
 
-  const windowedUnified = createMemo(() => {
-    const all = parsedLines();
-    if (props.wrapLines) {
-      const cap = wrapRenderLimit();
-      return {
-        items: all.length > cap ? all.slice(0, cap) : all,
-        topPad: 0,
-        bottomPad: 0,
-        truncatedCount: Math.max(0, all.length - cap),
-      };
-    }
-    if (all.length <= DIFF_WINDOW_THRESHOLD) {
-      return { items: all, topPad: 0, bottomPad: 0, truncatedCount: 0 };
-    }
-    const top = Math.max(0, scrollTop());
-    const vh = Math.max(400, viewportH());
-    const startIdx = Math.max(0, Math.floor(top / DIFF_ROW_PX) - DIFF_WINDOW_OVERSCAN);
-    const endIdx = Math.min(all.length, Math.ceil((top + vh) / DIFF_ROW_PX) + DIFF_WINDOW_OVERSCAN);
-    return {
-      items: all.slice(startIdx, endIdx),
-      topPad: startIdx * DIFF_ROW_PX,
-      bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
-      truncatedCount: 0,
-    };
-  });
+  const windowedUnified = createMemo(() =>
+    windowDiffRows(
+      parsedLines(),
+      Boolean(props.wrapLines),
+      wrapRenderLimit(),
+      scrollTop(),
+      viewportH(),
+      DIFF_ROW_PX,
+      DIFF_WINDOW_THRESHOLD,
+      DIFF_WINDOW_OVERSCAN,
+    ),
+  );
 
-  const windowedSplit = createMemo(() => {
-    const all = splitRows();
-    if (props.wrapLines) {
-      const cap = wrapRenderLimit();
-      return {
-        items: all.length > cap ? all.slice(0, cap) : all,
-        topPad: 0,
-        bottomPad: 0,
-        truncatedCount: Math.max(0, all.length - cap),
-      };
-    }
-    if (all.length <= DIFF_WINDOW_THRESHOLD) {
-      return { items: all, topPad: 0, bottomPad: 0, truncatedCount: 0 };
-    }
-    const top = Math.max(0, scrollTop());
-    const vh = Math.max(400, viewportH());
-    const startIdx = Math.max(0, Math.floor(top / DIFF_ROW_PX) - DIFF_WINDOW_OVERSCAN);
-    const endIdx = Math.min(all.length, Math.ceil((top + vh) / DIFF_ROW_PX) + DIFF_WINDOW_OVERSCAN);
-    return {
-      items: all.slice(startIdx, endIdx),
-      topPad: startIdx * DIFF_ROW_PX,
-      bottomPad: Math.max(0, (all.length - endIdx) * DIFF_ROW_PX),
-      truncatedCount: 0,
-    };
-  });
+  const windowedSplit = createMemo(() =>
+    windowDiffRows(
+      splitRows(),
+      Boolean(props.wrapLines),
+      wrapRenderLimit(),
+      scrollTop(),
+      viewportH(),
+      DIFF_ROW_PX,
+      DIFF_WINDOW_THRESHOLD,
+      DIFF_WINDOW_OVERSCAN,
+    ),
+  );
 
   const selectedRangeBounds = createMemo(() => {
     const s = rangeStartIdx();
@@ -730,6 +678,62 @@ function UnifiedDiffView(props: {
       ? "white-space:pre-wrap;word-break:break-word;min-width:0;flex:1;"
       : "white-space:pre;flex:1;";
 
+  const renderCodeSpan = (html: string, text: string) => (
+    <Show
+      when={html}
+      fallback={<span class="diff-line-text" style={lineWrapStyle()}>{text}</span>}
+    >
+      <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={html} />
+    </Show>
+  );
+
+  const renderLineNumSpan = (
+    row: ParsedUnifiedRow,
+    cls: string,
+    num: number,
+    ariaPrefix: string,
+    style: string,
+  ) => (
+    <span
+      class={cls}
+      role={canComment() ? "button" : undefined}
+      tabindex={canComment() ? 0 : undefined}
+      aria-label={canComment() && num ? `${ariaPrefix} ${num}` : undefined}
+      title={canComment() ? "Click or Shift+click for range comment" : undefined}
+      style={style}
+      onClick={(e) => {
+        if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
+      }}
+      onKeyDown={(e) => {
+        if (canComment() && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          handleUnifiedLineSelect(row, e.shiftKey);
+        }
+      }}
+    >
+      {num || ""}
+    </span>
+  );
+
+  const renderWindowFooter = (bottomPad: number, truncatedCount: number) => (
+    <>
+      <Show when={bottomPad > 0}>
+        <div style={{ height: `${bottomPad}px` }} aria-hidden="true" />
+      </Show>
+      <Show when={truncatedCount > 0}>
+        <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;">
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setWrapRenderLimit((n) => n + 400)}
+          >
+            Show 400 more lines ({truncatedCount} remaining)
+          </button>
+        </div>
+      </Show>
+    </>
+  );
+
   return (
     <Show
       when={props.diff.trim().length > 0}
@@ -786,55 +790,22 @@ function UnifiedDiffView(props: {
                         </button>
                       </Show>
                       <Show when={row.commentable}>
-                        <span
-                          class="diff-ln diff-ln-old"
-                          role={canComment() ? "button" : undefined}
-                          tabindex={canComment() ? 0 : undefined}
-                          aria-label={canComment() && row.oldNum ? `Comment on old line ${row.oldNum}` : undefined}
-                          title={canComment() ? "Click or Shift+click for range comment" : undefined}
-                          style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:6px;color:var(--text-dim);opacity:0.62;user-select:none;cursor:pointer;font-size:10.5px;"
-                          onClick={(e) => {
-                            if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
-                          }}
-                          onKeyDown={(e) => {
-                            if (canComment() && (e.key === "Enter" || e.key === " ")) {
-                              e.preventDefault();
-                              handleUnifiedLineSelect(row, e.shiftKey);
-                            }
-                          }}
-                        >
-                          {row.oldNum || ""}
-                        </span>
-                        <span
-                          class="diff-ln diff-ln-new"
-                          role={canComment() ? "button" : undefined}
-                          tabindex={canComment() ? 0 : undefined}
-                          aria-label={canComment() && row.newNum ? `Comment on line ${row.newNum}` : undefined}
-                          title={canComment() ? "Click or Shift+click for range comment" : undefined}
-                          style="display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:8px;margin-right:6px;border-right:1px solid var(--border);color:var(--text-dim);opacity:0.72;user-select:none;cursor:pointer;font-size:10.5px;"
-                          onClick={(e) => {
-                            if (canComment()) handleUnifiedLineSelect(row, e.shiftKey);
-                          }}
-                          onKeyDown={(e) => {
-                            if (canComment() && (e.key === "Enter" || e.key === " ")) {
-                              e.preventDefault();
-                              handleUnifiedLineSelect(row, e.shiftKey);
-                            }
-                          }}
-                        >
-                          {row.newNum || ""}
-                        </span>
+                        {renderLineNumSpan(
+                          row,
+                          "diff-ln diff-ln-old",
+                          row.oldNum,
+                          "Comment on old line",
+                          "display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:6px;color:var(--text-dim);opacity:0.62;user-select:none;cursor:pointer;font-size:10.5px;",
+                        )}
+                        {renderLineNumSpan(
+                          row,
+                          "diff-ln diff-ln-new",
+                          row.newNum,
+                          "Comment on line",
+                          "display:inline-block;width:36px;flex-shrink:0;text-align:right;padding-right:8px;margin-right:6px;border-right:1px solid var(--border);color:var(--text-dim);opacity:0.72;user-select:none;cursor:pointer;font-size:10.5px;",
+                        )}
                       </Show>
-                      <Show
-                        when={html()}
-                        fallback={
-                          <span class="diff-line-text" style={lineWrapStyle()}>
-                            {row.text || " "}
-                          </span>
-                        }
-                      >
-                        <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={html()} />
-                      </Show>
+                      {renderCodeSpan(html(), row.text || " ")}
                       <Show when={row.cls === "dl-hunk" && props.onHunkAction}>
                         <span class="diff-hunk-acts">
                           <button
@@ -932,52 +903,23 @@ function UnifiedDiffView(props: {
                       {(() => {
                         const ctx = () => buildRangeContext(row);
                         return (
-                          <form
-                            class="diff-inline-comment"
-                            onSubmit={(e) => {
-                              e.preventDefault();
+                          <DiffInlineCommentForm
+                            value={commentText()}
+                            placeholder={`Review note on ${ctx().loc || "line"}… (Shift+click another line for range)`}
+                            rangeBadge={ctx().count > 1 ? `${ctx().loc} (${ctx().count}L)` : undefined}
+                            showQueue={Boolean(props.onQueueComment)}
+                            showSendNow={Boolean(props.onCommentLine)}
+                            onInput={setCommentText}
+                            onCancel={clearCommentState}
+                            onQueue={() => {
                               const c = ctx();
                               submitComment(c.loc, c.snippet, false);
                             }}
-                          >
-                            <Show when={ctx().count > 1}>
-                              <span class="tp-tag" title="Multi-line range selected (Shift+click)">
-                                {ctx().loc} ({ctx().count}L)
-                              </span>
-                            </Show>
-                            <input
-                              class="settings-path-input slim"
-                              type="text"
-                              autofocus
-                              placeholder={`Review note on ${ctx().loc || "line"}… (Shift+click another line for range)`}
-                              value={commentText()}
-                              onInput={(e) => setCommentText(e.currentTarget.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") clearCommentState();
-                              }}
-                            />
-                            <button type="button" class="mini-btn" onClick={clearCommentState}>
-                              Cancel
-                            </button>
-                            <Show when={props.onQueueComment}>
-                              <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
-                                + Queue
-                              </button>
-                            </Show>
-                            <Show when={props.onCommentLine}>
-                              <button
-                                type="button"
-                                class={props.onQueueComment ? "mini-btn" : "primary-btn"}
-                                disabled={!commentText().trim()}
-                                onClick={() => {
-                                  const c = ctx();
-                                  submitComment(c.loc, c.snippet, true);
-                                }}
-                              >
-                                Send now
-                              </button>
-                            </Show>
-                          </form>
+                            onSendNow={() => {
+                              const c = ctx();
+                              submitComment(c.loc, c.snippet, true);
+                            }}
+                          />
                         );
                       })()}
                     </Show>
@@ -985,20 +927,7 @@ function UnifiedDiffView(props: {
                 );
               }}
             </For>
-            <Show when={windowedUnified().bottomPad > 0}>
-              <div style={{ height: `${windowedUnified().bottomPad}px` }} aria-hidden="true" />
-            </Show>
-            <Show when={windowedUnified().truncatedCount > 0}>
-              <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;">
-                <button
-                  type="button"
-                  class="mini-btn"
-                  onClick={() => setWrapRenderLimit((n) => n + 400)}
-                >
-                  Show 400 more lines ({windowedUnified().truncatedCount} remaining)
-                </button>
-              </div>
-            </Show>
+            {renderWindowFooter(windowedUnified().bottomPad, windowedUnified().truncatedCount)}
           </div>
         }
       >
@@ -1047,12 +976,7 @@ function UnifiedDiffView(props: {
                     >
                       <div class={`diff-split-cell ${row.left?.cls || "dl-empty"}`}>
                         <span class="diff-ln">{row.left?.num ? row.left.num : ""}</span>
-                        <Show
-                          when={leftHtml()}
-                          fallback={<span class="diff-line-text" style={lineWrapStyle()}>{row.left?.text ?? ""}</span>}
-                        >
-                          <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={leftHtml()} />
-                        </Show>
+                        {renderCodeSpan(leftHtml(), row.left?.text ?? "")}
                       </div>
                       <div
                         class={`diff-split-cell right ${row.right?.cls || "dl-empty"} ${canComment() ? "commentable" : ""}`}
@@ -1075,138 +999,40 @@ function UnifiedDiffView(props: {
                           </button>
                         </Show>
                         <span class="diff-ln">{row.right?.num ? row.right.num : ""}</span>
-                        <Show
-                          when={rightHtml()}
-                          fallback={<span class="diff-line-text" style={lineWrapStyle()}>{row.right?.text ?? ""}</span>}
-                        >
-                          <span class="diff-line-text hljs" style={lineWrapStyle()} innerHTML={rightHtml()} />
-                        </Show>
+                        {renderCodeSpan(rightHtml(), row.right?.text ?? "")}
                       </div>
                     </div>
                     <Show when={isActiveKey(key)}>
-                      <form
-                        class="diff-inline-comment"
-                        onSubmit={(e) => {
-                          e.preventDefault();
+                      <DiffInlineCommentForm
+                        value={commentText()}
+                        placeholder={`Review note${filePath() ? ` on ${filePath()}` : ""}…`}
+                        showQueue={Boolean(props.onQueueComment)}
+                        showSendNow={Boolean(props.onCommentLine)}
+                        onInput={setCommentText}
+                        onCancel={() => setActiveKey(null)}
+                        onQueue={() => {
                           const ln = row.right?.num || row.left?.num;
-                          const loc = ln ? `${filePath()}:L${ln}` : filePath();
-                          submitComment(loc, commentLineText(), false);
+                          submitComment(ln ? `${filePath()}:L${ln}` : filePath(), commentLineText(), false);
                         }}
-                      >
-                        <input
-                          class="settings-path-input slim"
-                          type="text"
-                          autofocus
-                          placeholder={`Review note${filePath() ? ` on ${filePath()}` : ""}…`}
-                          value={commentText()}
-                          onInput={(e) => setCommentText(e.currentTarget.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") setActiveKey(null);
-                          }}
-                        />
-                        <button type="button" class="mini-btn" onClick={() => setActiveKey(null)}>
-                          Cancel
-                        </button>
-                        <Show when={props.onQueueComment}>
-                          <button type="submit" class="primary-btn" disabled={!commentText().trim()}>
-                            + Queue
-                          </button>
-                        </Show>
-                        <Show when={props.onCommentLine}>
-                          <button
-                            type="button"
-                            class={props.onQueueComment ? "mini-btn" : "primary-btn"}
-                            disabled={!commentText().trim()}
-                            onClick={() => {
-                              const ln = row.right?.num || row.left?.num;
-                              const loc = ln ? `${filePath()}:L${ln}` : filePath();
-                              submitComment(loc, commentLineText(), true);
-                            }}
-                          >
-                            Send now
-                          </button>
-                        </Show>
-                      </form>
+                        onSendNow={() => {
+                          const ln = row.right?.num || row.left?.num;
+                          submitComment(ln ? `${filePath()}:L${ln}` : filePath(), commentLineText(), true);
+                        }}
+                      />
                     </Show>
                   </Show>
                 </>
               );
             }}
           </For>
-          <Show when={windowedSplit().bottomPad > 0}>
-            <div style={{ height: `${windowedSplit().bottomPad}px` }} aria-hidden="true" />
-          </Show>
-          <Show when={windowedSplit().truncatedCount > 0}>
-            <div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px;">
-              <button
-                type="button"
-                class="mini-btn"
-                onClick={() => setWrapRenderLimit((n) => n + 400)}
-              >
-                Show 400 more lines ({windowedSplit().truncatedCount} remaining)
-              </button>
-            </div>
-          </Show>
+          {renderWindowFooter(windowedSplit().bottomPad, windowedSplit().truncatedCount)}
         </div>
       </Show>
     </Show>
   );
 }
 
-interface DiffFileChunk {
-  file: string;
-  diff: string;
-  lineCount: number;
-  additions: number;
-  deletions: number;
-  isTest: boolean;
-  isGenerated: boolean;
-}
-
-const HUGE_DIFF_LINE_LIMIT = 500;
 let diffPaneUidCounter = 0;
-
-function splitDiffByFile(rawDiff: string): DiffFileChunk[] {
-  if (!rawDiff.trim()) return [];
-  const lines = rawDiff.replace(/\r\n/g, "\n").split("\n");
-  const out: DiffFileChunk[] = [];
-  let curFile = "";
-  let buf: string[] = [];
-  let adds = 0;
-  let dels = 0;
-  const flush = () => {
-    if (buf.length > 0) {
-      const f = curFile || "diff";
-      out.push({
-        file: f,
-        diff: buf.join("\n"),
-        lineCount: buf.length,
-        additions: adds,
-        deletions: dels,
-        isTest: isTestFile(f),
-        isGenerated: isGeneratedFile(f),
-      });
-      buf = [];
-      adds = 0;
-      dels = 0;
-    }
-  };
-  for (const ln of lines) {
-    if (ln.startsWith("diff --git ")) {
-      flush();
-      const m = ln.match(/b\/(.+)$/);
-      curFile = m ? m[1] : ln;
-      buf.push(ln);
-    } else {
-      if (ln.startsWith("+++ b/")) curFile = ln.slice(6).trim();
-      else if (ln.startsWith("+") && !ln.startsWith("+++")) adds++;
-      else if (ln.startsWith("-") && !ln.startsWith("---")) dels++;
-      buf.push(ln);
-    }
-  }
-  flush();
-  return out;
-}
 
 interface FileTreeGroup {
   dir: string;
@@ -1685,22 +1511,7 @@ export function DiffPane(props: DiffPaneProps) {
   );
   const fileTreeGroups = createMemo(() => groupChunksByDir(visibleDiffChunks()));
 
-  const locBreakdown = createMemo(() => {
-    let codeAdd = 0;
-    let codeDel = 0;
-    let genAdd = 0;
-    let genDel = 0;
-    for (const c of allDiffChunks()) {
-      if (c.isGenerated) {
-        genAdd += c.additions;
-        genDel += c.deletions;
-      } else {
-        codeAdd += c.additions;
-        codeDel += c.deletions;
-      }
-    }
-    return { codeAdd, codeDel, genAdd, genDel };
-  });
+  const locBreakdown = createMemo(() => computeLocBreakdown(allDiffChunks()));
 
   const filteredLocalBranches = createMemo(() => {
     const q = branchSearch().trim().toLowerCase();
@@ -1768,37 +1579,20 @@ export function DiffPane(props: DiffPaneProps) {
     void api.editorsOpen(joinWorkspacePath(props.dir, file), "auto", 0, 0).catch(() => {});
   };
 
-  const isAutoCollapsedChunk = (c: DiffFileChunk) =>
-    c.isGenerated || c.lineCount > HUGE_DIFF_LINE_LIMIT;
-
   const isChunkCollapsed = (c: DiffFileChunk) =>
     collapsedFiles().has(c.file) || (isAutoCollapsedChunk(c) && !expandedFiles().has(c.file));
 
   const toggleCollapseFile = (c: DiffFileChunk) => {
-    const currentlyCollapsed = isChunkCollapsed(c);
-    if (currentlyCollapsed) {
-      setCollapsedFiles((prev) => {
+    const expand = isChunkCollapsed(c);
+    const updateSet = (setter: typeof setCollapsedFiles, add: boolean) =>
+      setter((prev) => {
         const next = new Set(prev);
-        next.delete(c.file);
+        if (add) next.add(c.file);
+        else next.delete(c.file);
         return next;
       });
-      setExpandedFiles((prev) => {
-        const next = new Set(prev);
-        next.add(c.file);
-        return next;
-      });
-    } else {
-      setCollapsedFiles((prev) => {
-        const next = new Set(prev);
-        next.add(c.file);
-        return next;
-      });
-      setExpandedFiles((prev) => {
-        const next = new Set(prev);
-        next.delete(c.file);
-        return next;
-      });
-    }
+    updateSet(setCollapsedFiles, !expand);
+    updateSet(setExpandedFiles, expand);
   };
 
   const collapseAllFiles = () => {
@@ -1973,19 +1767,8 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
-  const togglePrFileViewed = async (prNum: string, filePath: string) => {
-    const nextViewed = !prViewed().has(filePath);
-    const optimistic = new Set(prViewed());
-    if (nextViewed) optimistic.add(filePath);
-    else optimistic.delete(filePath);
-    setPrViewed(optimistic);
-    try {
-      const res = await api.prViewedSet(prNum, props.dir, filePath, nextViewed);
-      setPrViewed(new Set(res.files));
-    } catch {
-      // keep optimistic
-    }
-  };
+  const togglePrFileViewed = (prNum: string, filePath: string) =>
+    togglePrFileViewedOptimistic(prNum, props.dir, filePath, prViewed, setPrViewed);
 
   const handleRerunFailedCi = async (prNum: string) => {
     if (rerunningCi()) return;
@@ -3519,10 +3302,7 @@ export function DiffPane(props: DiffPaneProps) {
                               >
                                 {chunk().file}
                               </span>
-                              <span style="font-family:var(--mono);font-size:10.5px;display:inline-flex;gap:4px;">
-                                <span style="color:#86efac;">+{chunk().additions}</span>
-                                <span style="color:#fda4af;">-{chunk().deletions}</span>
-                              </span>
+                              <PrDiffStat additions={chunk().additions} deletions={chunk().deletions} />
                               <Show when={chunk().isTest}>
                                 <span class="tp-tag">test</span>
                               </Show>
@@ -3577,67 +3357,24 @@ export function DiffPane(props: DiffPaneProps) {
 
                             {/* Inline File-Level Comment Form */}
                             <Show when={fileCommentOpen() === chunk().file}>
-                              <form
-                                class="diff-inline-comment"
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  submitFileComment(chunk().file, false);
-                                }}
-                              >
-                                <input
-                                  class="settings-path-input slim"
-                                  type="text"
-                                  autofocus
-                                  placeholder={`File-level review note for ${chunk().file}…`}
-                                  value={fileCommentNote()}
-                                  onInput={(e) => setFileCommentNote(e.currentTarget.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Escape") setFileCommentOpen(null);
-                                  }}
-                                />
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  onClick={() => setFileCommentOpen(null)}
-                                >
-                                  Cancel
-                                </button>
-                                <button
-                                  type="submit"
-                                  class="primary-btn"
-                                  disabled={!fileCommentNote().trim()}
-                                >
-                                  + Queue
-                                </button>
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  disabled={!fileCommentNote().trim()}
-                                  onClick={() => submitFileComment(chunk().file, true)}
-                                >
-                                  Send now
-                                </button>
-                              </form>
+                              <DiffInlineCommentForm
+                                value={fileCommentNote()}
+                                placeholder={`File-level review note for ${chunk().file}…`}
+                                onInput={setFileCommentNote}
+                                onCancel={() => setFileCommentOpen(null)}
+                                onQueue={() => submitFileComment(chunk().file, false)}
+                                onSendNow={() => submitFileComment(chunk().file, true)}
+                              />
                             </Show>
 
                             <Show
                               when={!isCollapsed()}
                               fallback={
                                 <Show when={isAutoCollapsedChunk(chunk()) && !collapsedFiles().has(chunk().file)}>
-                                  <div style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--text-muted);background:var(--surface-2);">
-                                    <span>
-                                      {chunk().isGenerated
-                                        ? `Generated file hidden by default (${chunk().lineCount} lines)`
-                                        : `Large diff hidden by default (${chunk().lineCount} lines)`}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      class="mini-btn"
-                                      onClick={() => toggleCollapseFile(chunk())}
-                                    >
-                                      Expand diff ({chunk().lineCount} lines)
-                                    </button>
-                                  </div>
+                                  <AutoCollapsedDiffNotice
+                                    chunk={chunk()}
+                                    onExpand={() => toggleCollapseFile(chunk())}
+                                  />
                                 </Show>
                               }
                             >
@@ -3756,46 +3493,7 @@ export function DiffPane(props: DiffPaneProps) {
                       <Show when={(prChecks()?.checks.length ?? 0) > 0}>
                         <div class="pr-checks-pills">
                           <For each={prChecks()!.checks} keyed={(c) => c.name}>
-                            {(chk) => {
-                              const cls = () =>
-                                chk().bucket === "pass"
-                                  ? "ok"
-                                  : chk().bucket === "fail"
-                                    ? "err"
-                                    : "warn";
-                              const safeLink = () => safeHttpUrl(chk().link);
-                              return (
-                                <Show
-                                  when={safeLink()}
-                                  fallback={
-                                    <span
-                                      class={`pr-check-pill ${cls()}`}
-                                      title={`${chk().name}: ${chk().state}`}
-                                    >
-                                      <span>
-                                        {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
-                                      </span>
-                                      <span>{chk().name}</span>
-                                    </span>
-                                  }
-                                >
-                                  {(url) => (
-                                    <a
-                                      class={`pr-check-pill ${cls()}`}
-                                      href={url()}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title={`${chk().name}: ${chk().state}`}
-                                    >
-                                      <span>
-                                        {cls() === "ok" ? "✓" : cls() === "err" ? "✕" : "•"}
-                                      </span>
-                                      <span>{chk().name}</span>
-                                    </a>
-                                  )}
-                                </Show>
-                              );
-                            }}
+                            {(chk) => <PrCheckPill check={chk()} />}
                           </For>
                         </div>
                       </Show>
@@ -3868,10 +3566,7 @@ export function DiffPane(props: DiffPaneProps) {
                                   >
                                     <div class="pr-file-head">
                                       <span class="pr-file-name">{chunk().file}</span>
-                                      <span style="font-family:var(--mono);font-size:10.5px;display:inline-flex;gap:4px;">
-                                        <span style="color:#86efac;">+{chunk().additions}</span>
-                                        <span style="color:#fda4af;">-{chunk().deletions}</span>
-                                      </span>
+                                      <PrDiffStat additions={chunk().additions} deletions={chunk().deletions} />
                                       <span class="spacer" />
                                       <button
                                         type="button"
@@ -3902,26 +3597,16 @@ export function DiffPane(props: DiffPaneProps) {
                                       <Show
                                         when={!isAutoCollapsed()}
                                         fallback={
-                                          <div style="padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:var(--text-muted);background:var(--surface-2);">
-                                            <span>
-                                              {chunk().isGenerated
-                                                ? `Generated file hidden by default (${chunk().lineCount} lines)`
-                                                : `Large diff hidden by default (${chunk().lineCount} lines)`}
-                                            </span>
-                                            <button
-                                              type="button"
-                                              class="mini-btn"
-                                              onClick={() =>
-                                                setExpandedPrFiles((prev) => {
-                                                  const next = new Set(prev);
-                                                  next.add(chunk().file);
-                                                  return next;
-                                                })
-                                              }
-                                            >
-                                              Expand diff ({chunk().lineCount} lines)
-                                            </button>
-                                          </div>
+                                          <AutoCollapsedDiffNotice
+                                            chunk={chunk()}
+                                            onExpand={() =>
+                                              setExpandedPrFiles((prev) => {
+                                                const next = new Set(prev);
+                                                next.add(chunk().file);
+                                                return next;
+                                              })
+                                            }
+                                          />
                                         }
                                       >
                                         <UnifiedDiffView

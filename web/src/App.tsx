@@ -73,6 +73,7 @@ import {
   saveAndApplyAppearance,
 } from "./themes";
 import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMeta } from "./ThreadColumn";
+import { AppContext, type AppContextValue } from "./AppContext";
 import { DraftPane } from "./DraftPane";
 import { AppModalsDock, isSafeFloatingPreviewUrl } from "./AppModalsDock";
 import { attachGlobalShortcutsAndLifecycle } from "./useGlobalShortcuts";
@@ -7809,72 +7810,8 @@ function AppMain() {
                               colId={col().id}
                               colWidth={col().width}
                               ws={ws()}
-                              isHome={isHomeWorkspace(ws())}
-                              workspaceDir={workspaceDirOf(ws())}
-                              otherWorkspaces={workspaces().filter((w) => w !== ws())}
                               isFocusedPane={isFocusedPane()}
                               isZen={isZen()}
-                              overviewMode={overviewMode()}
-                              projMenuOpen={draftProjMenuId() === rid()}
-                              editingCwd={editingCwdDraft() === rid()}
-                              attachPulse={draftAttachPulse()[rid()] ?? 0}
-                              voiceInterim={draftVoiceInterim()[rid()] ?? ""}
-                              pickerProviders={pickerProviders()}
-                              validWorkflows={validWorkflows()}
-                              soundEnabled={soundEnabled()}
-                              toggleCollapseChord={keybinds().toggleCollapse}
-                              toggleVoiceChord={keybinds().toggleVoice}
-                              onStartDrag={(e) =>
-                                startDesktopPointerDrag(e, {
-                                  kind: "strip-col",
-                                  colId: col().id,
-                                  fromWs: ws(),
-                                  label: "New chat",
-                                  immediate: true,
-                                })
-                              }
-                              onJumpToParent={(parentRunId) => {
-                                const parent = runsById().get(parentRunId);
-                                if (parent) jumpToRun(parent);
-                              }}
-                              onToggleProjMenu={() =>
-                                setDraftProjMenuId((cur) => (cur === rid() ? null : rid()))
-                              }
-                              onCloseProjMenu={() => setDraftProjMenuId(null)}
-                              onOpenFiles={(dir) => spawnFilesColumn(ws(), dir)}
-                              onRetargetWorkspace={(targetWs) =>
-                                retargetDraftWorkspace(rid(), col().id, ws(), targetWs)
-                              }
-                              onMinimizeSideChat={() => minimizeSideChat(rid(), ws())}
-                              onMinimizeToDock={() => minimizeThreadToDock(rid(), ws())}
-                              onToggleCollapse={() => toggleCollapseColumn(col().id, ws())}
-                              onToggleZen={() => setZenFocusMode((v) => !v)}
-                              onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                              onClosePane={() => closePane(col().id, rid(), ws())}
-                              onLaunch={() => void launchDraftInPlace(col().id, rid(), ws())}
-                              onPreviewImage={(url, name) => setLightboxImage({ url, name })}
-                              onUpdateDraft={(updater) =>
-                                setDrafts((p) =>
-                                  p[rid()] ? { ...p, [rid()]: updater(p[rid()]) } : p,
-                                )
-                              }
-                              onRememberWsModelPref={(patch) => rememberWsModelPref(ws(), patch)}
-                              onBuiltinCommand={(cmd, arg) =>
-                                executeSlashCommand(cmd, arg, draft().sideOf?.parentRunId, ws())
-                              }
-                              onTriggerAttach={() =>
-                                setDraftAttachPulse((prev) => ({
-                                  ...prev,
-                                  [rid()]: (prev[rid()] ?? 0) + 1,
-                                }))
-                              }
-                              onVoiceInterimChange={(interim) =>
-                                setDraftVoiceInterim((prev) => ({ ...prev, [rid()]: interim }))
-                              }
-                              onVoiceError={(msg) => showToast(msg)}
-                              onSetEditingCwd={(editing) =>
-                                setEditingCwdDraft(editing ? rid() : "")
-                              }
                             />
                           )}
                         </Show>
@@ -8654,7 +8591,113 @@ function AppMain() {
     else if (chosen === "diff") spawnDiffColumn(ws);
   };
 
+  const appCtx: AppContextValue = {
+    workspaces, visibleWorkspaces, workspaceDirs, setWorkspaceDirs, activeWorkspace,
+    runs, setRuns, runsById, workflows, setWorkflows, validWorkflows,
+    providers, setProviders, pickerProviders, defaultProvider, setDefaultProvider,
+    defaultModeSetting, defaultEffortSetting, keybinds, appearance, notifyEnabled, soundEnabled,
+    activeWsOpenRunIds, activeRemoteId: () => activeRemote()?.id ?? null,
+    focusedCol, focusedColId, recentRunIds, recentSelectedIdx, setRecentSelectedIdx,
+    liveStatusById, zenFocusMode, setZenFocusMode, overviewMode, setOverviewMode,
+    setDrafts, draftProjMenuId, setDraftProjMenuId, editingCwdDraft, setEditingCwdDraft,
+    draftAttachPulse, setDraftAttachPulse, draftVoiceInterim, setDraftVoiceInterim,
+    quickLaunchOpen, setQuickLaunchOpen, quickLaunchWs, quickLaunchPrompt, setQuickLaunchPrompt,
+    quickLaunchTags, setQuickLaunchTags, quickLaunchProvider, setQuickLaunchProvider,
+    quickLaunchModel, setQuickLaunchModel, quickLaunchMode, setQuickLaunchMode,
+    quickLaunchEffort, setQuickLaunchEffort, quickLaunchWorktree, setQuickLaunchWorktree,
+    quickLaunchBackground, setQuickLaunchBackground, quickLaunchSending,
+    quickCompareMode, setQuickCompareMode, quickCompareKeys, setQuickCompareKeys,
+    quickRaceWorktree, setQuickRaceWorktree, quickRaceAutoVerify, setQuickRaceAutoVerify, comparePresets,
+    modalOpen, setModalOpen, modalMode, setModalMode, quickSnoozeTarget, setQuickSnoozeTarget,
+    shortcutsOpen, setShortcutsOpen, projectCreatorOpen, setProjectCreatorOpen,
+    projectCreatorTab, setProjectCreatorTab, importModalOpen, setImportModalOpen,
+    importModalSource, importModalCategory, openThreadOpen, setOpenThreadOpen,
+    openThreadQuery, openThreadTab, connectModalOpen, setConnectModalOpen,
+    settingsOpen, setSettingsOpen, settingsTab, setSettingsTab,
+    broadcastOpen, setBroadcastOpen, lightboxImage, setLightboxImage,
+    usageDashOpen, setUsageDashOpen, prInboxOpen, setPrInboxOpen,
+    issuesOpen, setIssuesOpen, themeEditorOpen, setThemeEditorOpen,
+    guestShareTarget, setGuestShareTarget, welcomeOpen, setWelcomeOpen,
+    recentOverlayOpen, setRecentOverlayOpen, deviceHubOpen, setDeviceHubOpen,
+    floatingPreviewUrl, setFloatingPreviewUrl,
+    reconnectVisible: () => initialBootDone() && (!connected() || activeMachineOfflineSteerCount() > 0),
+    reconnectQueuedCount: activeMachineOfflineSteerCount,
+    retryReconnect: () => {
+      if (!connected()) setStreamEpoch((n) => n + 1);
+      else {
+        offlineRetryAttempts = 0;
+        clearOfflineRetryTimer();
+        void flushOfflineSteerQueue();
+      }
+    },
+    ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
+    workspaceDirOf, rememberWsModelPref, executeSlashCommand,
+    selectQuickLaunchWs, toggleComparePreset, submitQuickLaunch,
+    jumpToRun, jumpToNextFlowThread, goHome, goToWorkspace,
+    switchWorkspacePalette: (ws) => {
+      ensureWorkspaceRegistered(ws);
+      setActiveWorkspace(ws);
+      setOverviewMode(false);
+      setZenFocusMode(false);
+    },
+    toggleCollapseColumn, minimizeThreadToDock, minimizeSideChat, openQuickLaunch, reopenLastClosed,
+    jumpToNextAttention, approveFocusedGate, navigateHistory, toggleMuteRun,
+    resetColumnWidth: (colId, ws) => setColumnCustomWidth(colId, undefined, ws),
+    closeOtherColumnsInWorkspace, cycleColumnWidth, closePane,
+    spawnDraftColumn: (wf, ws, prefill, cwdOverride) =>
+      spawnDraftColumn(wf ?? "quick", ws, prefill, undefined, cwdOverride),
+    spawnSideChatForRun, spawnTerminalColumn, spawnFilesColumn, spawnDiffColumn,
+    spawnPreviewColumn, spawnImageColumn, retargetDraftWorkspace, launchDraftInPlace,
+    startDesktopPointerDrag, toggleVtabsPinned,
+    toggleActiveFilter: () => {
+      const next = toggleActiveScopeFn?.();
+      if (next) showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
+    },
+    toggleThreadInfoForRun, settleAllAction, snoozeFocusedThread,
+    refreshRunsAndUsage, refreshBudgetStatus, refreshLinkedRemotes, switchActiveMachine,
+    openProjectCreator: (tab) => {
+      if (tab === "clone") {
+        setProjectCreatorTab("clone");
+        setProjectCreatorOpen(true);
+      } else {
+        openProjectCreator(tab);
+      }
+    },
+    openImportModal, handleImportProjects, handleThreadsImported, openRunByExternalRef,
+    handleImportAndOpen, triggerOpenThread, openRunStackedBelow, updateAppearance,
+    toggleNotify: (enabled) => {
+      setNotifyEnabled(enabled);
+      localStorage.setItem("duet.notify", enabled ? "1" : "0");
+      if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
+        void Notification.requestPermission();
+      }
+    },
+    createAndSwitchWorkspace, removeWorkspace, moveWorkspaceOrder,
+    updateKeybind, resetKeybinds, launchWorkspacePreset, applyWidthToOpenChats, applyWidthToOpenTools,
+    applySettingsChanged: (s) => {
+      setDefaultEffortSetting(s.default_effort || "");
+      setDefaultModeSetting(s.default_mode || "default");
+      setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+      setSoundEnabled(s.sound_enabled !== false);
+      setHiddenProviders(parseHiddenProviders(s.hidden_providers));
+      if (s.workspace_presets_json) {
+        try {
+          const p = JSON.parse(s.workspace_presets_json);
+          if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
+        } catch {}
+      }
+      void api
+        .connectionsList()
+        .then((res) =>
+          setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
+        )
+        .catch(() => {});
+    },
+    getBroadcastTargets, dispatchBroadcast, showToast, showError,
+  };
+
   return (
+    <AppContext value={appCtx}>
     <div
       class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
     >
@@ -9558,289 +9601,8 @@ function AppMain() {
         </div>
       </main>
 
-      <AppModalsDock
-        workspaces={workspaces()}
-        visibleWorkspaces={visibleWorkspaces()}
-        workspaceDirs={workspaceDirs()}
-        activeWorkspace={activeWorkspace()}
-        runs={runs()}
-        runsById={runsById()}
-        workflows={workflows()}
-        providers={providers()}
-        pickerProviders={pickerProviders()}
-        defaultProvider={defaultProvider()}
-        defaultModeSetting={defaultModeSetting()}
-        defaultEffortSetting={defaultEffortSetting()}
-        keybinds={keybinds()}
-        appearance={appearance()}
-        notifyEnabled={notifyEnabled()}
-        activeWsOpenRunIds={activeWsOpenRunIds()}
-        activeRemoteId={activeRemote()?.id ?? null}
-        focusedCol={focusedCol()}
-        focusedColId={focusedColId()}
-        recentRunIds={recentRunIds()}
-        recentSelectedIdx={recentSelectedIdx()}
-        liveStatusById={liveStatusById()}
-        zenFocusMode={zenFocusMode()}
-        quickLaunchOpen={quickLaunchOpen()}
-        quickLaunchWs={quickLaunchWs()}
-        quickLaunchDir={workspaceDirOf(quickLaunchWs()) || "."}
-        quickLaunchPrompt={quickLaunchPrompt()}
-        quickLaunchTags={quickLaunchTags()}
-        quickLaunchProvider={quickLaunchProvider()}
-        quickLaunchModel={quickLaunchModel()}
-        quickLaunchMode={quickLaunchMode()}
-        quickLaunchEffort={quickLaunchEffort()}
-        quickLaunchWorktree={quickLaunchWorktree()}
-        quickLaunchBackground={quickLaunchBackground()}
-        quickLaunchSending={quickLaunchSending()}
-        quickCompareMode={quickCompareMode()}
-        quickCompareKeys={quickCompareKeys()}
-        quickRaceWorktree={quickRaceWorktree()}
-        quickRaceAutoVerify={quickRaceAutoVerify()}
-        comparePresets={comparePresets()}
-        onCloseQuickLaunch={() => setQuickLaunchOpen(false)}
-        onSelectQuickLaunchWs={(ws) => selectQuickLaunchWs(ws)}
-        onSetQuickCompareMode={(next) => setQuickCompareMode(next)}
-        onSetQuickCompareKeys={(keys) => setQuickCompareKeys(keys)}
-        onToggleComparePreset={(key) => toggleComparePreset(key)}
-        onToggleRaceWorktree={() => setQuickRaceWorktree((v) => !v)}
-        onToggleRaceAutoVerify={() => setQuickRaceAutoVerify((v) => !v)}
-        onQuickLaunchPromptChange={(val) => setQuickLaunchPrompt(val)}
-        onQuickLaunchTagsChange={(nextTags) => setQuickLaunchTags(nextTags)}
-        onQuickLaunchProviderModelChange={(prov, mod) => {
-          setQuickLaunchProvider(prov);
-          setQuickLaunchModel(mod);
-        }}
-        onQuickLaunchEffortModeChange={(m, ef) => {
-          setQuickLaunchMode(m);
-          setQuickLaunchEffort(ef);
-        }}
-        onToggleQuickLaunchWorktree={() =>
-          setQuickLaunchWorktree((v) => {
-            const next = !v;
-            rememberWsModelPref(quickLaunchWs(), { defaultWorktree: next });
-            return next;
-          })
-        }
-        onToggleQuickLaunchBackground={() => setQuickLaunchBackground((v) => !v)}
-        onSubmitQuickLaunch={(keepOpen) => void submitQuickLaunch(keepOpen)}
-        modalOpen={modalOpen()}
-        modalMode={modalMode()}
-        onCloseModal={() => setModalOpen(false)}
-        onOpenLab={() => {
-          setModalMode("lab");
-          setModalOpen(true);
-        }}
-        quickSnoozeTarget={quickSnoozeTarget()}
-        onCloseSnooze={() => setQuickSnoozeTarget(null)}
-        onMarkRunSnoozed={(rid, untilMs) =>
-          setRuns((prev) =>
-            prev.map((r) =>
-              r.id === rid ? { ...r, snoozed_until: untilMs, woke_from_snooze: false } : r,
-            ),
-          )
-        }
-        onJumpToNextFlowThread={(rid) => jumpToNextFlowThread(rid)}
-        shortcutsOpen={shortcutsOpen()}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onCloseShortcuts={() => setShortcutsOpen(false)}
-        projectCreatorOpen={projectCreatorOpen()}
-        projectCreatorTab={projectCreatorTab()}
-        onOpenProjectCreator={(tab) => {
-          if (tab === "clone") {
-            setProjectCreatorTab("clone");
-            setProjectCreatorOpen(true);
-          } else {
-            openProjectCreator(tab);
-          }
-        }}
-        onCloseProjectCreator={() => setProjectCreatorOpen(false)}
-        importModalOpen={importModalOpen()}
-        importModalSource={importModalSource()}
-        importModalCategory={importModalCategory()}
-        onOpenImportModal={(cat) => openImportModal(cat)}
-        onCloseImportModal={() => setImportModalOpen(false)}
-        onImportProjects={(projs) => handleImportProjects(projs)}
-        onThreadsImported={(runsInfo, openInStrip) => handleThreadsImported(runsInfo, openInStrip)}
-        onOpenByExternalRef={(extRef) => openRunByExternalRef(extRef)}
-        onImportAndOpen={(info) => handleImportAndOpen(info)}
-        openThreadOpen={openThreadOpen()}
-        openThreadQuery={openThreadQuery()}
-        openThreadTab={openThreadTab()}
-        onTriggerOpenThread={(q, tab) => triggerOpenThread(q, tab)}
-        onCloseOpenThread={() => setOpenThreadOpen(false)}
-        onStackRun={(run) => openRunStackedBelow(run)}
-        connectModalOpen={connectModalOpen()}
-        onOpenConnect={() => setConnectModalOpen(true)}
-        onCloseConnect={() => setConnectModalOpen(false)}
-        onSwitchRemote={(hostId) => void switchActiveMachine(hostId)}
-        onRemotesChanged={() => refreshLinkedRemotes()}
-        settingsOpen={settingsOpen()}
-        settingsTab={settingsTab()}
-        onOpenSettings={(tab) => {
-          setSettingsTab(tab);
-          setSettingsOpen(true);
-        }}
-        onCloseSettings={() => {
-          setSettingsOpen(false);
-          refreshBudgetStatus();
-        }}
-        onUpdateAppearance={(patch) => updateAppearance(patch)}
-        onToggleNotify={(enabled) => {
-          setNotifyEnabled(enabled);
-          localStorage.setItem("duet.notify", enabled ? "1" : "0");
-          if (enabled && typeof Notification !== "undefined" && Notification.permission === "default") {
-            void Notification.requestPermission();
-          }
-        }}
-        onSetWorkspaceDir={(ws, dir) => setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))}
-        onCreateWorkspace={(name, dir) => createAndSwitchWorkspace(name, dir)}
-        onRemoveWorkspace={(ws) => removeWorkspace(ws)}
-        onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
-        onUpdateKeybind={(action, chord) => updateKeybind(action, chord)}
-        onResetKeybinds={() => resetKeybinds()}
-        onConfigReloaded={(defProv, provs) => {
-          setDefaultProvider(defProv);
-          setProviders(provs);
-        }}
-        onWorkflowsChanged={() => {
-          void api
-            .workflows()
-            .then((wfs) => setWorkflows(wfs))
-            .catch(() => {});
-        }}
-        onLaunchWorkspacePreset={(ws, preset) => launchWorkspacePreset(ws, preset)}
-        onApplyWidthToOpenChats={(w) => applyWidthToOpenChats(w)}
-        onApplyWidthToOpenTools={(w) => applyWidthToOpenTools(w)}
-        onSettingsChanged={(s) => {
-          setDefaultEffortSetting(s.default_effort || "");
-          setDefaultModeSetting(s.default_mode || "default");
-          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
-          setSoundEnabled(s.sound_enabled !== false);
-          setHiddenProviders(parseHiddenProviders(s.hidden_providers));
-          if (s.workspace_presets_json) {
-            try {
-              const p = JSON.parse(s.workspace_presets_json);
-              if (p && typeof p === "object") setWorkspacePresets(p as Record<string, WorkspacePreset>);
-            } catch {}
-          }
-          void api
-            .connectionsList()
-            .then((res) =>
-              setRemoteConnections(res.connections.filter((c) => c.kind === "remote" && c.enabled)),
-            )
-            .catch(() => {});
-        }}
-        broadcastOpen={broadcastOpen()}
-        broadcastTargets={getBroadcastTargets()}
-        onOpenBroadcast={() => setBroadcastOpen(true)}
-        onCloseBroadcast={() => setBroadcastOpen(false)}
-        onDispatchBroadcast={(targets, body) => dispatchBroadcast(targets, body)}
-        lightboxImage={lightboxImage()}
-        onSetLightboxImage={(img) => setLightboxImage(img)}
-        onSpawnImageColumn={(url, name) => spawnImageColumn(url, name)}
-        usageDashOpen={usageDashOpen()}
-        onOpenUsageDashboard={() => setUsageDashOpen(true)}
-        onCloseUsageDashboard={() => setUsageDashOpen(false)}
-        prInboxOpen={prInboxOpen()}
-        onOpenPrInbox={() => setPrInboxOpen(true)}
-        onClosePrInbox={() => setPrInboxOpen(false)}
-        issuesOpen={issuesOpen()}
-        issuesDir={workspaceDirOf(activeWorkspace())}
-        onOpenIssues={() => setIssuesOpen(true)}
-        onCloseIssues={() => setIssuesOpen(false)}
-        themeEditorOpen={themeEditorOpen()}
-        onOpenThemeEditor={() => setThemeEditorOpen(true)}
-        onCloseThemeEditor={() => setThemeEditorOpen(false)}
-        guestShareTarget={guestShareTarget()}
-        onSetGuestShareTarget={(target) => setGuestShareTarget(target)}
-        welcomeOpen={welcomeOpen()}
-        onOpenWelcome={() => setWelcomeOpen(true)}
-        onCloseWelcome={() => setWelcomeOpen(false)}
-        recentOverlayOpen={recentOverlayOpen()}
-        onOpenRecentSwitcher={() => {
-          setRecentSelectedIdx(0);
-          setRecentOverlayOpen(true);
-        }}
-        onCloseRecentOverlay={() => setRecentOverlayOpen(false)}
-        deviceHubOpen={deviceHubOpen()}
-        onOpenDevices={() => setDeviceHubOpen(true)}
-        onCloseDevices={() => setDeviceHubOpen(false)}
-        floatingPreviewUrl={floatingPreviewUrl()}
-        onCloseFloatingPreview={() => setFloatingPreviewUrl(null)}
-        reconnectVisible={initialBootDone() && (!connected() || activeMachineOfflineSteerCount() > 0)}
-        reconnectQueuedCount={activeMachineOfflineSteerCount()}
-        onReconnectRetryNow={() => {
-          if (!connected()) {
-            setStreamEpoch((n) => n + 1);
-          } else {
-            offlineRetryAttempts = 0;
-            clearOfflineRetryTimer();
-            void flushOfflineSteerQueue();
-          }
-        }}
-        ctxMenu={ctxMenu()}
-        onCloseCtxMenu={() => setCtxMenu(null)}
-        pointerDrag={pointerDrag()}
-        toastState={toastState()}
-        onDismissToast={() => setToastState(null)}
-        workspaceDirOf={(ws) => workspaceDirOf(ws)}
-        onExecuteSlashCommand={(cmd, arg, parentRunId, ws) =>
-          executeSlashCommand(cmd, arg, parentRunId, ws)
-        }
-        onJumpToRun={(r) => jumpToRun(r)}
-        onGoHome={() => goHome()}
-        onGoToWorkspace={(ws) => goToWorkspace(ws)}
-        onSwitchWorkspacePalette={(ws) => {
-          ensureWorkspaceRegistered(ws);
-          setActiveWorkspace(ws);
-          setOverviewMode(false);
-          setZenFocusMode(false);
-        }}
-        onToggleCollapseColumn={(colId) => toggleCollapseColumn(colId)}
-        onMinimizeThreadToDock={(pid) => minimizeThreadToDock(pid)}
-        onOpenQuickLaunch={(ws) => openQuickLaunch(ws)}
-        onReopenLastClosed={() => reopenLastClosed()}
-        onJumpAttention={() => jumpToNextAttention()}
-        onApproveFocused={(andNext) => void approveFocusedGate(andNext)}
-        onNavigateHistory={(delta) => navigateHistory(delta)}
-        onToggleMuteRun={(runId) => toggleMuteRun(runId)}
-        onResetColumnWidth={(colId, ws) => setColumnCustomWidth(colId, undefined, ws)}
-        onCloseOtherColumnsInWorkspace={(colId, ws) => closeOtherColumnsInWorkspace(colId, ws)}
-        onSpawnDraft={(wf, ws, prefill, cwdOverride) =>
-          spawnDraftColumn(wf ?? "quick", ws, prefill, undefined, cwdOverride)
-        }
-        onSpawnDraftFromPalette={(wf, prefill) => {
-          setZenFocusMode(false);
-          spawnDraftColumn(wf ?? "quick", activeWorkspace(), prefill ?? "");
-        }}
-        onSpawnSideChat={() => spawnSideChatForRun()}
-        onSpawnTerminal={(ws, dir, sshTarget, initCmd) =>
-          void spawnTerminalColumn(ws, dir, sshTarget, initCmd)
-        }
-        onSpawnFiles={() => spawnFilesColumn()}
-        onSpawnDiff={(ws, dir) => spawnDiffColumn(ws, dir)}
-        onSpawnPreview={() => spawnPreviewColumn()}
-        onToggleOverview={() => {
-          setZenFocusMode(false);
-          setOverviewMode((v) => !v);
-        }}
-        onToggleRail={() => toggleVtabsPinned()}
-        onToggleActiveFilter={() => {
-          const next = toggleActiveScopeFn?.();
-          if (next) {
-            showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
-          }
-        }}
-        onToggleThreadInfo={() => toggleThreadInfoForRun()}
-        onCycleColumnWidth={(colId) => cycleColumnWidth(colId)}
-        onSettleAll={(ws) => void settleAllAction(ws)}
-        onSnoozeFocused={() => snoozeFocusedThread()}
-        onRefreshRunsAndUsage={() => refreshRunsAndUsage()}
-        onShowToast={(msg, opts) => showToast(msg, opts)}
-        onShowError={(msg) => showError(msg)}
-      />
+      <AppModalsDock />
     </div>
+    </AppContext>
   );
 }

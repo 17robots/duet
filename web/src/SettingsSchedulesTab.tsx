@@ -2,6 +2,7 @@ import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import { formatTimePref } from "./i18n";
 import { IconPlay, IconRefresh } from "./icons";
+import { SegmentedGroup, SettingsConfirmButton } from "./SettingsPrimitives";
 import type { ProviderStatus, ScheduleRecord, WorkflowFileInfo } from "./types";
 
 type ScheduleTypeMode = "interval" | "time" | "once" | "webhook";
@@ -492,24 +493,16 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
             <span style="font-size:11.5px;font-weight:500;color:var(--text-soft);">
               Schedule Type
             </span>
-            <div class="segmented-group">
-              {(
-                [
-                  { id: "interval", label: "Every interval" },
-                  { id: "time", label: "At a time" },
-                  { id: "once", label: "Once" },
-                  { id: "webhook", label: "On webhook" },
-                ] as Array<{ id: ScheduleTypeMode; label: string }>
-              ).map((opt) => (
-                <button
-                  type="button"
-                  class={`seg-btn ${schType() === opt.id ? "active" : ""}`}
-                  onClick={() => setSchType(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedGroup
+              value={schType()}
+              options={[
+                { id: "interval" as ScheduleTypeMode, label: "Every interval" },
+                { id: "time" as ScheduleTypeMode, label: "At a time" },
+                { id: "once" as ScheduleTypeMode, label: "Once" },
+                { id: "webhook" as ScheduleTypeMode, label: "On webhook" },
+              ]}
+              onChange={(id) => setSchType(id)}
+            />
           </div>
 
           <Show when={schType() === "interval"}>
@@ -633,45 +626,29 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
           </label>
           <div style="display:flex;flex-direction:column;gap:4px;">
             <span style="font-size:11px;color:var(--text-muted);">Workspace Mode</span>
-            <div class="segmented-group">
-              {(
-                [
-                  { id: "checkout", label: "Checkout" },
-                  { id: "worktree", label: "New worktree" },
-                ] as Array<{ id: ScheduleWorkspaceMode; label: string }>
-              ).map((opt) => (
-                <button
-                  type="button"
-                  class={`seg-btn ${schWorkspaceMode() === opt.id ? "active" : ""}`}
-                  onClick={() => setSchWorkspaceMode(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedGroup
+              value={schWorkspaceMode()}
+              options={[
+                { id: "checkout" as ScheduleWorkspaceMode, label: "Checkout" },
+                { id: "worktree" as ScheduleWorkspaceMode, label: "New worktree" },
+              ]}
+              onChange={(id) => setSchWorkspaceMode(id)}
+            />
           </div>
         </div>
 
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span style="font-size:11px;color:var(--text-muted);">Thread Destination</span>
-            <div class="segmented-group">
-              {(
-                [
-                  { id: "new", label: "New thread" },
-                  { id: "continue", label: "Continue thread" },
-                  { id: "fresh", label: "Fresh session" },
-                ] as Array<{ id: ScheduleThreadMode; label: string }>
-              ).map((opt) => (
-                <button
-                  type="button"
-                  class={`seg-btn ${schThreadMode() === opt.id ? "active" : ""}`}
-                  onClick={() => setSchThreadMode(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedGroup
+              value={schThreadMode()}
+              options={[
+                { id: "new" as ScheduleThreadMode, label: "New thread" },
+                { id: "continue" as ScheduleThreadMode, label: "Continue thread" },
+                { id: "fresh" as ScheduleThreadMode, label: "Fresh session" },
+              ]}
+              onChange={(id) => setSchThreadMode(id)}
+            />
           </div>
           <Show when={schThreadMode() === "continue"}>
             <input
@@ -839,53 +816,35 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                   >
                     {sch().enabled ? "Pause" : "Resume"}
                   </button>
-                  <Show
-                    when={confirmDeleteSchId() === sch().id}
-                    fallback={
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => setConfirmDeleteSchId(sch().id)}
-                      >
-                        Delete
-                      </button>
-                    }
-                  >
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                      onClick={() => {
-                        const delId = sch().id;
-                        setConfirmDeleteSchId("");
-                        void api
-                          .scheduleDelete(delId)
-                          .then(() => {
-                            const nextCache = { ...schExtendedCache() };
-                            delete nextCache[delId];
-                            setSchExtendedCache(nextCache);
-                            saveScheduleMetaCache(nextCache);
-                            if (editingSchId() === delId) resetScheduleForm();
-                            void loadSchedules();
-                          })
-                          .catch((err) =>
-                            props.onNotify(
-                              err instanceof Error ? err.message : "Failed deleting schedule",
-                              false,
-                            ),
-                          );
-                      }}
-                    >
-                      Confirm delete?
-                    </button>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      onClick={() => setConfirmDeleteSchId("")}
-                    >
-                      Cancel
-                    </button>
-                  </Show>
+                  <SettingsConfirmButton
+                    confirming={confirmDeleteSchId() === sch().id}
+                    triggerClass="mini-btn"
+                    triggerLabel="Delete"
+                    confirmClass="mini-btn"
+                    confirmLabel="Confirm delete?"
+                    onRequestConfirm={() => setConfirmDeleteSchId(sch().id)}
+                    onConfirm={() => {
+                      const delId = sch().id;
+                      setConfirmDeleteSchId("");
+                      void api
+                        .scheduleDelete(delId)
+                        .then(() => {
+                          const nextCache = { ...schExtendedCache() };
+                          delete nextCache[delId];
+                          setSchExtendedCache(nextCache);
+                          saveScheduleMetaCache(nextCache);
+                          if (editingSchId() === delId) resetScheduleForm();
+                          void loadSchedules();
+                        })
+                        .catch((err) =>
+                          props.onNotify(
+                            err instanceof Error ? err.message : "Failed deleting schedule",
+                            false,
+                          ),
+                        );
+                    }}
+                    onCancel={() => setConfirmDeleteSchId("")}
+                  />
                 </div>
                 <div class="settings-prov-detail">{sch().prompt}</div>
 

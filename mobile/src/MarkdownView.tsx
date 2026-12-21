@@ -16,6 +16,15 @@ export function isHorizontalSwipeLocked(): boolean {
   return Date.now() < swipeLockUntil;
 }
 
+/** Shared gesture props for nested horizontal ScrollViews to suppress parent column swipe. */
+export const HORIZONTAL_SWIPE_LOCK_PROPS = {
+  onTouchStart: () => lockHorizontalSwipe(true),
+  onTouchEnd: () => lockHorizontalSwipe(false),
+  onTouchCancel: () => lockHorizontalSwipe(false),
+  onScrollBeginDrag: () => lockHorizontalSwipe(true),
+  onScrollEndDrag: () => lockHorizontalSwipe(false),
+} as const;
+
 type ListItem = { depth: number; marker: string; text: string };
 
 type Block =

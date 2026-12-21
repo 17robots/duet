@@ -1,4 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { api } from "./api";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { attachModalFocusTrap } from "./modalFocus";
@@ -6,6 +7,16 @@ import { PermissionsPanel } from "./PermissionsPanel";
 import { RedactedText } from "./RedactedText";
 import { SettingsConnectionsTab } from "./SettingsConnectionsTab";
 import { SettingsKeybindsTab } from "./SettingsKeybindsTab";
+import {
+  SegmentedGroup,
+  SettingsConfirmButton,
+  SettingsOptRow,
+  SettingsSectionCard,
+  SettingsSegmentedRow,
+  SettingsSelectRow,
+  SettingsTextRow,
+  SettingsToggleRow,
+} from "./SettingsPrimitives";
 import { SettingsSchedulesTab } from "./SettingsSchedulesTab";
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
 import { playDoneChime } from "./sound";
@@ -175,23 +186,31 @@ function parseQuestionChoices(raw: string): Array<{ value: string; label: string
   ];
 }
 
-function ToggleSwitch(props: {
-  checked: boolean;
-  label: string;
-  size?: "sm" | "md";
-  onChange: () => void;
+function VcsToolRow(props: {
+  available: boolean;
+  name: string;
+  missingLabel?: string;
+  version: string;
+  fallbackText: string;
+  badgeText: string;
+  badgeClass?: string;
 }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={props.checked ? "true" : "false"}
-      aria-label={props.label}
-      class={`toggle-switch ${props.checked ? "on" : ""} ${props.size === "sm" ? "sm" : ""}`}
-      onClick={() => props.onChange()}
-    >
-      <span class="toggle-thumb" />
-    </button>
+    <div class="settings-opt-row">
+      <div style="min-width:0;">
+        <div style="display:flex; align-items:center; gap:7px;">
+          <span class={props.available ? "t-dot ok" : "t-dot"} />
+          <strong>{props.name}</strong>
+          <span class="tp-tag">
+            {props.available ? "Detected" : props.missingLabel || "Not found"}
+          </span>
+        </div>
+        <div class="settings-prov-detail vcs-ver-line">
+          {props.version || props.fallbackText}
+        </div>
+      </div>
+      <span class={props.badgeClass || "tp-tag"}>{props.badgeText}</span>
+    </div>
   );
 }
 
@@ -1020,167 +1039,81 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              <Show
-                when={
-                  isTabVisibleInNav("general") ||
-                  isTabVisibleInNav("appearance") ||
-                  isTabVisibleInNav("projects") ||
-                  isTabVisibleInNav("workflows") ||
-                  isTabVisibleInNav("prompts") ||
-                  isTabVisibleInNav("keys")
+              <For
+                each={
+                  [
+                    {
+                      group: "Workspace",
+                      items: [
+                        { id: "general", label: "General", icon: () => <IconSettings size={13} /> },
+                        { id: "appearance", label: "Layout & Theme", icon: () => <IconSparkles size={13} /> },
+                        { id: "projects", label: "Workspaces", icon: () => <IconFolder size={13} /> },
+                        {
+                          id: "workflows",
+                          label: "Workflows",
+                          icon: () => <IconSparkles size={13} />,
+                          count: () => pendingWorkflowQuestions().length,
+                          countStyle: "background:var(--warn-soft);color:var(--warn);",
+                        },
+                        { id: "prompts", label: "Prompts & Stats", icon: () => <IconFlask size={13} /> },
+                        { id: "keys", label: "Keybinds", icon: () => <IconKeyboard size={13} /> },
+                      ],
+                    },
+                    {
+                      group: "Integrations",
+                      items: [
+                        { id: "vcs", label: "VCS", icon: () => <IconBranch size={13} /> },
+                        { id: "connections", label: "Connections", icon: () => <IconGlobe size={13} />, count: connectionsCount },
+                        { id: "schedules", label: "Schedules", icon: () => <IconSliders size={13} />, count: schedulesCount },
+                        { id: "secrets", label: "Secrets", icon: () => <IconLock size={13} />, count: () => secretsData()?.secrets.length ?? 0 },
+                      ],
+                    },
+                    {
+                      group: "System",
+                      items: [
+                        { id: "archive", label: "Archive Vault", icon: () => <IconFolder size={13} /> },
+                        { id: "diagnostics", label: "Diagnostics", icon: () => <IconInfo size={13} /> },
+                      ],
+                    },
+                  ] as Array<{
+                    group: string;
+                    items: Array<{
+                      id: SettingsTabId;
+                      label: string;
+                      icon: () => JSX.Element;
+                      count?: () => number;
+                      countStyle?: string;
+                    }>;
+                  }>
                 }
               >
-                <div class="settings-nav-group">Workspace</div>
-              </Show>
-              <Show when={isTabVisibleInNav("general")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "general" ? "active" : ""}`}
-                  onClick={() => setTab("general")}
-                >
-                  <IconSettings size={13} />
-                  <span>General</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("appearance")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "appearance" ? "active" : ""}`}
-                  onClick={() => setTab("appearance")}
-                >
-                  <IconSparkles size={13} />
-                  <span>Layout &amp; Theme</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("projects")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "projects" ? "active" : ""}`}
-                  onClick={() => setTab("projects")}
-                >
-                  <IconFolder size={13} />
-                  <span>Workspaces</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("workflows")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "workflows" ? "active" : ""}`}
-                  onClick={() => setTab("workflows")}
-                >
-                  <IconSparkles size={13} />
-                  <span>Workflows</span>
-                  <Show when={pendingWorkflowQuestions().length > 0}>
-                    <span class="nav-count" style="background:var(--warn-soft);color:var(--warn);">
-                      {pendingWorkflowQuestions().length}
-                    </span>
-                  </Show>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("prompts")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "prompts" ? "active" : ""}`}
-                  onClick={() => setTab("prompts")}
-                >
-                  <IconFlask size={13} />
-                  <span>Prompts &amp; Stats</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("keys")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "keys" ? "active" : ""}`}
-                  onClick={() => setTab("keys")}
-                >
-                  <IconKeyboard size={13} />
-                  <span>Keybinds</span>
-                </button>
-              </Show>
-
-              <Show
-                when={
-                  isTabVisibleInNav("vcs") ||
-                  isTabVisibleInNav("connections") ||
-                  isTabVisibleInNav("schedules") ||
-                  isTabVisibleInNav("secrets")
-                }
-              >
-                <div class="settings-nav-group">Integrations</div>
-              </Show>
-              <Show when={isTabVisibleInNav("vcs")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "vcs" ? "active" : ""}`}
-                  onClick={() => setTab("vcs")}
-                >
-                  <IconBranch size={13} />
-                  <span>VCS</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("connections")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "connections" ? "active" : ""}`}
-                  onClick={() => setTab("connections")}
-                >
-                  <IconGlobe size={13} />
-                  <span>Connections</span>
-                  <Show when={connectionsCount() > 0}>
-                    <span class="nav-count">{connectionsCount()}</span>
-                  </Show>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("schedules")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "schedules" ? "active" : ""}`}
-                  onClick={() => setTab("schedules")}
-                >
-                  <IconSliders size={13} />
-                  <span>Schedules</span>
-                  <Show when={schedulesCount() > 0}>
-                    <span class="nav-count">{schedulesCount()}</span>
-                  </Show>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("secrets")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "secrets" ? "active" : ""}`}
-                  onClick={() => setTab("secrets")}
-                >
-                  <IconLock size={13} />
-                  <span>Secrets</span>
-                  <Show when={(secretsData()?.secrets.length ?? 0) > 0}>
-                    <span class="nav-count">{secretsData()!.secrets.length}</span>
-                  </Show>
-                </button>
-              </Show>
-
-              <Show when={isTabVisibleInNav("archive") || isTabVisibleInNav("diagnostics")}>
-                <div class="settings-nav-group">System</div>
-              </Show>
-              <Show when={isTabVisibleInNav("archive")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "archive" ? "active" : ""}`}
-                  onClick={() => setTab("archive")}
-                >
-                  <IconFolder size={13} />
-                  <span>Archive Vault</span>
-                </button>
-              </Show>
-              <Show when={isTabVisibleInNav("diagnostics")}>
-                <button
-                  type="button"
-                  class={`settings-nav-btn ${tab() === "diagnostics" ? "active" : ""}`}
-                  onClick={() => setTab("diagnostics")}
-                >
-                  <IconInfo size={13} />
-                  <span>Diagnostics</span>
-                </button>
-              </Show>
+                {(sec) => (
+                  <>
+                    <Show when={sec.items.some((it) => isTabVisibleInNav(it.id))}>
+                      <div class="settings-nav-group">{sec.group}</div>
+                    </Show>
+                    <For each={sec.items}>
+                      {(it) => (
+                        <Show when={isTabVisibleInNav(it.id)}>
+                          <button
+                            type="button"
+                            class={`settings-nav-btn ${tab() === it.id ? "active" : ""}`}
+                            onClick={() => setTab(it.id)}
+                          >
+                            {it.icon()}
+                            <span>{it.label}</span>
+                            <Show when={it.count && it.count() > 0}>
+                              <span class="nav-count" style={it.countStyle}>
+                                {it.count!()}
+                              </span>
+                            </Show>
+                          </button>
+                        </Show>
+                      )}
+                    </For>
+                  </>
+                )}
+              </For>
 
               <div class="spacer" />
               <div class="settings-nav-divider" />
@@ -1309,309 +1242,161 @@ export function SettingsModal(props: SettingsModalProps) {
               {/* Tab 1: General */}
               <Show when={tab() === "general"}>
                 <div class="settings-scroll">
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Provider</strong>
-                        <div class="settings-prov-detail">
-                          Used automatically for new threads and scheduled runs.
-                        </div>
-                      </div>
-                      <select
-                        class="settings-select"
-                        value={props.defaultProvider}
-                        onChange={(e) => void setDefaultProviderInConfig(e.currentTarget.value)}
-                      >
-                        <For each={props.providers}>
-                          {(p) => <option value={p.id}>{p.label}</option>}
-                        </For>
-                      </select>
-                    </div>
+                  <SettingsSectionCard>
+                    <SettingsSelectRow
+                      title="Default Provider"
+                      description="Used automatically for new threads and scheduled runs."
+                      value={props.defaultProvider}
+                      options={props.providers.map((p) => ({ value: p.id, label: p.label }))}
+                      onChange={(val) => void setDefaultProviderInConfig(val)}
+                    />
+                    <SettingsSegmentedRow
+                      title="Default Interaction Mode"
+                      description="Plan runs read-only; Auto skips confirmation prompts."
+                      value={appSettings().default_mode}
+                      options={[
+                        { id: "default", label: "Default" },
+                        { id: "plan", label: "Plan" },
+                        { id: "auto", label: "Auto" },
+                      ]}
+                      onChange={(m) => void persistAppSettings({ default_mode: m })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Default Reasoning Effort"
+                      description={
+                        <>Mapped to Claude <code>--effort</code> and Codex reasoning config.</>
+                      }
+                      value={appSettings().default_effort}
+                      options={[
+                        { id: "", label: "Auto" },
+                        { id: "low", label: "Low" },
+                        { id: "medium", label: "Med" },
+                        { id: "high", label: "High" },
+                      ]}
+                      onChange={(ef) => void persistAppSettings({ default_effort: ef })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Notifications & Chimes"
+                      description="Choose desktop alerts, whisper-quiet completion chimes, both, or silent mode."
+                      value={effectiveNotificationMode()}
+                      options={[
+                        { id: "off", label: "Off" },
+                        { id: "notifications", label: "Notifications" },
+                        { id: "sound", label: "Sound" },
+                        { id: "both", label: "Both" },
+                      ]}
+                      onChange={(id) => applyNotificationMode(id)}
+                    />
+                    <SettingsToggleRow
+                      title="In-app Notifications"
+                      description="Show subtle in-app toast alerts for background run completions and approvals."
+                      checked={props.appearance.inAppNotifications !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          inAppNotifications: props.appearance.inAppNotifications === false,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Auto-park Side Chats after Fold"
+                      description="Automatically tuck a Side Chat into Navigator's Parked bucket once folded back."
+                      ariaLabel="Auto-minimize Side Chats after Fold"
+                      checked={appSettings().auto_minimize_sides}
+                      onChange={() =>
+                        void persistAppSettings({
+                          auto_minimize_sides: !appSettings().auto_minimize_sides,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Interaction Mode</strong>
-                        <div class="settings-prov-detail">
-                          Plan runs read-only; Auto skips confirmation prompts.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(["default", "plan", "auto"] as const).map((m) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${appSettings().default_mode === m ? "active" : ""}`}
-                            onClick={() => void persistAppSettings({ default_mode: m })}
-                          >
-                            {m === "default" ? "Default" : m === "plan" ? "Plan" : "Auto"}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                  <SettingsSectionCard label="Chat & Composer">
+                    <SettingsSegmentedRow
+                      title="Send Shortcut"
+                      description="Choose whether pressing Enter sends immediately or requires Mod+Enter."
+                      value={props.appearance.sendShortcut ?? "enter"}
+                      options={[
+                        { id: "enter", label: "Enter" },
+                        { id: "mod-enter", label: "⌘/Ctrl+Enter" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ sendShortcut: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Follow-up Mode"
+                      description="Queue follow-ups until the active turn ends, or steer the running agent immediately."
+                      value={props.appearance.followUpMode ?? "steer"}
+                      options={[
+                        { id: "queue", label: "Queue" },
+                        { id: "steer", label: "Steer" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ followUpMode: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Tool Calls in Chat"
+                      description="Show every tool card, collapse successful reads/checks, or use minimal Zen transcript mode."
+                      value={props.appearance.toolVisibility ?? "all"}
+                      options={[
+                        { id: "all", label: "Show all" },
+                        { id: "hide_ok", label: "Hide successful" },
+                        { id: "zen", label: "Zen" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ toolVisibility: id })}
+                    />
+                    <SettingsToggleRow
+                      title="Open Threads at Last Message"
+                      description="Jump directly to the newest turn when focusing an existing conversation."
+                      checked={props.appearance.openAtLastMessage !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          openAtLastMessage: props.appearance.openAtLastMessage === false,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Render LaTeX Math"
+                      description={
+                        <>Typeset inline <code>$...$</code> and display <code>$$...$$</code> equations with KaTeX.</>
+                      }
+                      checked={props.appearance.renderMath !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          renderMath: props.appearance.renderMath === false,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Suggest Next Prompt"
+                      description="Show a ghost follow-up prompt chip in the composer after an agent finishes a turn."
+                      checked={props.appearance.suggestNextPrompt !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          suggestNextPrompt: props.appearance.suggestNextPrompt === false,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Reasoning Effort</strong>
-                        <div class="settings-prov-detail">
-                          Mapped to Claude <code>--effort</code> and Codex reasoning config.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {[
-                          { id: "", label: "Auto" },
-                          { id: "low", label: "Low" },
-                          { id: "medium", label: "Med" },
-                          { id: "high", label: "High" },
-                        ].map((ef) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${appSettings().default_effort === ef.id ? "active" : ""}`}
-                            onClick={() => void persistAppSettings({ default_effort: ef.id })}
-                          >
-                            {ef.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                  <SettingsSectionCard label="Confirmations & Guardrails">
+                    <SettingsToggleRow
+                      title="Confirm Closing Terminals"
+                      description="Warn before closing an active PTY terminal pane."
+                      checked={props.appearance.confirmCloseTerminal !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          confirmCloseTerminal: props.appearance.confirmCloseTerminal === false,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Notifications &amp; Chimes</strong>
-                        <div class="settings-prov-detail">
-                          Choose desktop alerts, whisper-quiet completion chimes, both, or silent mode.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "off", label: "Off" },
-                            { id: "notifications", label: "Notifications" },
-                            { id: "sound", label: "Sound" },
-                            { id: "both", label: "Both" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${effectiveNotificationMode() === opt.id ? "active" : ""}`}
-                            onClick={() => applyNotificationMode(opt.id)}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>In-app Notifications</strong>
-                        <div class="settings-prov-detail">
-                          Show subtle in-app toast alerts for background run completions and approvals.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.inAppNotifications !== false}
-                        label="In-app Notifications"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            inAppNotifications: props.appearance.inAppNotifications === false,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-park Side Chats after Fold</strong>
-                        <div class="settings-prov-detail">
-                          Automatically tuck a Side Chat into Navigator&apos;s Parked bucket once folded back.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={appSettings().auto_minimize_sides}
-                        label="Auto-minimize Side Chats after Fold"
-                        onChange={() =>
-                          void persistAppSettings({
-                            auto_minimize_sides: !appSettings().auto_minimize_sides,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Chat &amp; Composer</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Send Shortcut</strong>
-                        <div class="settings-prov-detail">
-                          Choose whether pressing Enter sends immediately or requires Mod+Enter.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "enter", label: "Enter" },
-                            { id: "mod-enter", label: "⌘/Ctrl+Enter" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.sendShortcut ?? "enter") === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ sendShortcut: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Follow-up Mode</strong>
-                        <div class="settings-prov-detail">
-                          Queue follow-ups until the active turn ends, or steer the running agent immediately.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "queue", label: "Queue" },
-                            { id: "steer", label: "Steer" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.followUpMode ?? "steer") === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ followUpMode: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Tool Calls in Chat</strong>
-                        <div class="settings-prov-detail">
-                          Show every tool card, collapse successful reads/checks, or use minimal Zen transcript mode.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "all", label: "Show all" },
-                            { id: "hide_ok", label: "Hide successful" },
-                            { id: "zen", label: "Zen" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.toolVisibility ?? "all") === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ toolVisibility: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Open Threads at Last Message</strong>
-                        <div class="settings-prov-detail">
-                          Jump directly to the newest turn when focusing an existing conversation.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.openAtLastMessage !== false}
-                        label="Open Threads at Last Message"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            openAtLastMessage: props.appearance.openAtLastMessage === false,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Render LaTeX Math</strong>
-                        <div class="settings-prov-detail">
-                          Typeset inline <code>$...$</code> and display <code>$$...$$</code> equations with KaTeX.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.renderMath !== false}
-                        label="Render LaTeX Math"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            renderMath: props.appearance.renderMath === false,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Suggest Next Prompt</strong>
-                        <div class="settings-prov-detail">
-                          Show a ghost follow-up prompt chip in the composer after an agent finishes a turn.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.suggestNextPrompt !== false}
-                        label="Suggest Next Prompt"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            suggestNextPrompt: props.appearance.suggestNextPrompt === false,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Confirmations &amp; Guardrails</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Confirm Closing Terminals</strong>
-                        <div class="settings-prov-detail">
-                          Warn before closing an active PTY terminal pane.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.confirmCloseTerminal !== false}
-                        label="Confirm Closing Terminals"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            confirmCloseTerminal: props.appearance.confirmCloseTerminal === false,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Auto-Settle Policies</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Days of Inactivity</strong>
-                        <div class="settings-prov-detail">
-                          Automatically settle idle threads after N days (0 disables auto-settle).
-                        </div>
-                      </div>
-                      <div style="display:flex;align-items:center;gap:6px;">
-                        <div class="segmented-group">
-                          {[0, 3, 7, 14, 30].map((d) => (
-                            <button
-                              type="button"
-                              class={`seg-btn ${(props.appearance.autoSettleDays ?? 0) === d ? "active" : ""}`}
-                              onClick={() => props.onUpdateAppearance({ autoSettleDays: d })}
-                            >
-                              {d === 0 ? "Off" : `${d}d`}
-                            </button>
-                          ))}
-                        </div>
+                  <SettingsSectionCard label="Auto-Settle Policies">
+                    <SettingsSegmentedRow
+                      title="Days of Inactivity"
+                      description="Automatically settle idle threads after N days (0 disables auto-settle)."
+                      value={props.appearance.autoSettleDays ?? 0}
+                      options={[0, 3, 7, 14, 30].map((d) => ({ id: d, label: d === 0 ? "Off" : `${d}d` }))}
+                      onChange={(d) => props.onUpdateAppearance({ autoSettleDays: d })}
+                      trailing={
                         <input
                           type="number"
                           class="settings-path-input tiny"
@@ -1624,161 +1409,92 @@ export function SettingsModal(props: SettingsModalProps) {
                             props.onUpdateAppearance({ autoSettleDays: val });
                           }}
                         />
-                      </div>
-                    </div>
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Keep Threads with a PR"
+                      description="Exclude threads linked to an open Pull Request from inactivity auto-settle."
+                      checked={props.appearance.autoSettleKeepPrs !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          autoSettleKeepPrs: props.appearance.autoSettleKeepPrs === false,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Auto-Settle on Merge"
+                      description="Automatically settle a thread when its linked PR or worktree is merged."
+                      checked={Boolean(props.appearance.autoSettleOnMerge)}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          autoSettleOnMerge: !props.appearance.autoSettleOnMerge,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Strip AI Agent Credits on Merge"
+                      description={
+                        <>Remove <code>Co-Authored-By</code> AI agent trailers when squashing or merging PRs.</>
+                      }
+                      checked={Boolean(props.appearance.stripAgentCreditsOnMerge)}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          stripAgentCreditsOnMerge: !props.appearance.stripAgentCreditsOnMerge,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Keep Threads with a PR</strong>
-                        <div class="settings-prov-detail">
-                          Exclude threads linked to an open Pull Request from inactivity auto-settle.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.autoSettleKeepPrs !== false}
-                        label="Keep Threads with a PR"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            autoSettleKeepPrs: props.appearance.autoSettleKeepPrs === false,
-                          })
-                        }
-                      />
-                    </div>
+                  <SettingsSectionCard label="Localization & Accessibility">
+                    <SettingsSelectRow
+                      title="Language"
+                      description="Interface language across settings, usage telemetry, diagnostics, and dialogs."
+                      ariaLabel="Interface language"
+                      value={props.appearance.locale || currentLocale()}
+                      options={SUPPORTED_LOCALES.map((loc) => ({
+                        value: loc.code,
+                        label: `${loc.nativeLabel} (${loc.label})`,
+                      }))}
+                      onChange={(code) => {
+                        setLocale(code);
+                        props.onUpdateAppearance({ locale: code });
+                      }}
+                    />
+                    <SettingsSegmentedRow
+                      title="Time Format"
+                      description="Clock formatting for timestamps in threads, archives, and diagnostics."
+                      value={(props.appearance.timeFormat || currentTimeFormat()) as TimeFormatPref}
+                      options={[
+                        { id: "locale" as TimeFormatPref, label: "Locale" },
+                        { id: "12h" as TimeFormatPref, label: "12h" },
+                        { id: "24h" as TimeFormatPref, label: "24h" },
+                      ]}
+                      onChange={(id) => {
+                        setTimeFormat(id);
+                        props.onUpdateAppearance({ timeFormat: id });
+                      }}
+                    />
+                    <SettingsSegmentedRow
+                      title="Screen Reader Announcements"
+                      description="Control ARIA live-region verbosity for turn completions and status updates."
+                      value={(props.appearance.screenReaderMode || currentScreenReaderMode()) as ScreenReaderMode}
+                      options={[
+                        { id: "off" as ScreenReaderMode, label: "Off" },
+                        { id: "basic" as ScreenReaderMode, label: "Basic" },
+                        { id: "all" as ScreenReaderMode, label: "All" },
+                      ]}
+                      onChange={(id) => {
+                        setScreenReaderMode(id);
+                        props.onUpdateAppearance({ screenReaderMode: id });
+                      }}
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-Settle on Merge</strong>
-                        <div class="settings-prov-detail">
-                          Automatically settle a thread when its linked PR or worktree is merged.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={Boolean(props.appearance.autoSettleOnMerge)}
-                        label="Auto-Settle on Merge"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            autoSettleOnMerge: !props.appearance.autoSettleOnMerge,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Strip AI Agent Credits on Merge</strong>
-                        <div class="settings-prov-detail">
-                          Remove <code>Co-Authored-By</code> AI agent trailers when squashing or merging PRs.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={Boolean(props.appearance.stripAgentCreditsOnMerge)}
-                        label="Strip AI Agent Credits on Merge"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            stripAgentCreditsOnMerge: !props.appearance.stripAgentCreditsOnMerge,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Localization &amp; Accessibility</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Language</strong>
-                        <div class="settings-prov-detail">
-                          Interface language across settings, usage telemetry, diagnostics, and dialogs.
-                        </div>
-                      </div>
-                      <select
-                        class="settings-select"
-                        aria-label="Interface language"
-                        value={props.appearance.locale || currentLocale()}
-                        onChange={(e) => {
-                          const code = e.currentTarget.value;
-                          setLocale(code);
-                          props.onUpdateAppearance({ locale: code });
-                        }}
-                      >
-                        <For each={SUPPORTED_LOCALES}>
-                          {(loc) => (
-                            <option value={loc.code}>
-                              {loc.nativeLabel} ({loc.label})
-                            </option>
-                          )}
-                        </For>
-                      </select>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Time Format</strong>
-                        <div class="settings-prov-detail">
-                          Clock formatting for timestamps in threads, archives, and diagnostics.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "locale", label: "Locale" },
-                            { id: "12h", label: "12h" },
-                            { id: "24h", label: "24h" },
-                          ] as Array<{ id: TimeFormatPref; label: string }>
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.timeFormat || currentTimeFormat()) === opt.id ? "active" : ""}`}
-                            onClick={() => {
-                              setTimeFormat(opt.id);
-                              props.onUpdateAppearance({ timeFormat: opt.id });
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Screen Reader Announcements</strong>
-                        <div class="settings-prov-detail">
-                          Control ARIA live-region verbosity for turn completions and status updates.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "off", label: "Off" },
-                            { id: "basic", label: "Basic" },
-                            { id: "all", label: "All" },
-                          ] as Array<{ id: ScreenReaderMode; label: string }>
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.screenReaderMode || currentScreenReaderMode()) === opt.id ? "active" : ""}`}
-                            onClick={() => {
-                              setScreenReaderMode(opt.id);
-                              props.onUpdateAppearance({ screenReaderMode: opt.id });
-                            }}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Onboarding &amp; Telemetry</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Usage &amp; Quotas Dashboard</strong>
-                        <div class="settings-prov-detail">
-                          Inspect multi-provider spend, cache savings, custom model pricing, and even-pace quota windows.
-                        </div>
-                      </div>
+                  <SettingsSectionCard label="Onboarding & Telemetry">
+                    <SettingsOptRow
+                      title="Usage & Quotas Dashboard"
+                      description="Inspect multi-provider spend, cache savings, custom model pricing, and even-pace quota windows."
+                    >
                       <button
                         type="button"
                         class="mini-btn"
@@ -1794,15 +1510,11 @@ export function SettingsModal(props: SettingsModalProps) {
                       >
                         Open Usage &amp; Quotas Dashboard
                       </button>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>First-Run Welcome Wizard</strong>
-                        <div class="settings-prov-detail">
-                          Re-run agent CLI discovery, project onboarding, and import preferences at any time.
-                        </div>
-                      </div>
+                    </SettingsOptRow>
+                    <SettingsOptRow
+                      title="First-Run Welcome Wizard"
+                      description="Re-run agent CLI discovery, project onboarding, and import preferences at any time."
+                    >
                       <button
                         type="button"
                         class="mini-btn"
@@ -1817,8 +1529,8 @@ export function SettingsModal(props: SettingsModalProps) {
                       >
                         Replay Welcome Wizard
                       </button>
-                    </div>
-                  </div>
+                    </SettingsOptRow>
+                  </SettingsSectionCard>
 
                   <PermissionsPanel
                     settings={appSettings()}
@@ -1826,8 +1538,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     onUpdate={(patch) => void persistAppSettings(patch)}
                   />
 
-                  <div class="menu-section-label">Global System Instructions</div>
-                  <div class="settings-section-card sys-prompt-card">
+                  <SettingsSectionCard label="Global System Instructions" class="sys-prompt-card">
                     <div class="settings-prov-detail" style="margin-bottom:8px;">
                       Appended to every agent run alongside duet&apos;s lightweight host context (interaction mode,
                       project verify command, file links) and repo <code>AGENTS.md</code> / <code>CLAUDE.md</code>{" "}
@@ -1889,19 +1600,16 @@ export function SettingsModal(props: SettingsModalProps) {
                         {savingPrompt() ? "Saving…" : "Save"}
                       </button>
                     </div>
-                  </div>
+                  </SettingsSectionCard>
 
-                  <div class="menu-section-label" style="margin-top: 14px;">
-                    Lifecycle Hooks
-                  </div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row" style="flex-direction:column; align-items:stretch; gap:8px;">
-                      <div>
-                        <strong>Post-Edit Hook Command</strong>
-                        <div class="settings-prov-detail">
-                          Optional shell command run automatically in the project directory after an agent turn completes (e.g. <code>prettier --write .</code> or <code>deck run check</code>). Leave empty to disable.
-                        </div>
-                      </div>
+                  <SettingsSectionCard label="Lifecycle Hooks" labelStyle="margin-top: 14px;">
+                    <SettingsOptRow
+                      title="Post-Edit Hook Command"
+                      description={
+                        <>Optional shell command run automatically in the project directory after an agent turn completes (e.g. <code>prettier --write .</code> or <code>deck run check</code>). Leave empty to disable.</>
+                      }
+                      style="flex-direction:column; align-items:stretch; gap:8px;"
+                    >
                       <div style="display:flex; gap:8px; align-items:center;">
                         <input
                           type="text"
@@ -1926,103 +1634,62 @@ export function SettingsModal(props: SettingsModalProps) {
                           Save
                         </button>
                       </div>
-                    </div>
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-Audit Conductor Diffs</strong>
-                        <div class="settings-prov-detail">
-                          Suggest a cross-model AI diff audit badge when a Conductor finishes edits.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        class={`toggle-pill ${appSettings().auto_audit_conductor ? "on" : ""}`}
-                        onClick={() =>
-                          void persistAppSettings({
-                            auto_audit_conductor: !appSettings().auto_audit_conductor,
-                          })
-                        }
-                      >
-                        {appSettings().auto_audit_conductor ? "On" : "Off"}
-                      </button>
-                    </div>
-                  </div>
+                    </SettingsOptRow>
+                    <SettingsToggleRow
+                      title="Auto-Audit Conductor Diffs"
+                      description="Suggest a cross-model AI diff audit badge when a Conductor finishes edits."
+                      variant="pill"
+                      checked={Boolean(appSettings().auto_audit_conductor)}
+                      onChange={() =>
+                        void persistAppSettings({
+                          auto_audit_conductor: !appSettings().auto_audit_conductor,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                  <div class="menu-section-label">Context &amp; Auto-Compaction</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-Compact at Context Threshold</strong>
-                        <div class="settings-prov-detail">
-                          Non-destructively summarize prior turns before sending once context fills (keeps full history visible).
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        class={`toggle-pill ${appSettings().auto_compact_enabled !== false ? "on" : ""}`}
-                        onClick={() =>
-                          void persistAppSettings({
-                            auto_compact_enabled: appSettings().auto_compact_enabled === false,
-                          })
-                        }
-                      >
-                        {appSettings().auto_compact_enabled !== false ? "On" : "Off"}
-                      </button>
-                    </div>
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Compaction Threshold</strong>
-                        <div class="settings-prov-detail">
-                          Effective window trigger (200k Claude/Codex · 512k Antigravity/Gemini · 400k Claude 1M).
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {[70, 75, 80, 85, 90].map((pct) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(appSettings().auto_compact_pct ?? 80) === pct ? "active" : ""}`}
-                            onClick={() => void persistAppSettings({ auto_compact_pct: pct })}
-                          >
-                            {pct}%
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Compact Stale Threads (Cache TTL)</strong>
-                        <div class="settings-prov-detail">
-                          T3-style idle compaction: compact threads over 100k tokens after &gt;1 hour idle before sending.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        class={`toggle-pill ${appSettings().auto_compact_idle ? "on" : ""}`}
-                        onClick={() =>
-                          void persistAppSettings({
-                            auto_compact_idle: !appSettings().auto_compact_idle,
-                          })
-                        }
-                      >
-                        {appSettings().auto_compact_idle ? "On" : "Off"}
-                      </button>
-                    </div>
-                  </div>
+                  <SettingsSectionCard label="Context & Auto-Compaction">
+                    <SettingsToggleRow
+                      title="Auto-Compact at Context Threshold"
+                      description="Non-destructively summarize prior turns before sending once context fills (keeps full history visible)."
+                      variant="pill"
+                      checked={appSettings().auto_compact_enabled !== false}
+                      onChange={() =>
+                        void persistAppSettings({
+                          auto_compact_enabled: appSettings().auto_compact_enabled === false,
+                        })
+                      }
+                    />
+                    <SettingsSegmentedRow
+                      title="Compaction Threshold"
+                      description="Effective window trigger (200k Claude/Codex · 512k Antigravity/Gemini · 400k Claude 1M)."
+                      value={appSettings().auto_compact_pct ?? 80}
+                      options={[70, 75, 80, 85, 90].map((pct) => ({ id: pct, label: `${pct}%` }))}
+                      onChange={(pct) => void persistAppSettings({ auto_compact_pct: pct })}
+                    />
+                    <SettingsToggleRow
+                      title="Compact Stale Threads (Cache TTL)"
+                      description="T3-style idle compaction: compact threads over 100k tokens after >1 hour idle before sending."
+                      variant="pill"
+                      checked={Boolean(appSettings().auto_compact_idle)}
+                      onChange={() =>
+                        void persistAppSettings({
+                          auto_compact_idle: !appSettings().auto_compact_idle,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
                 </div>
               </Show>
 
               {/* Tab 1.5: Layout & Theme */}
               <Show when={tab() === "appearance"}>
                 <div class="settings-scroll">
-                  <div class="menu-section-label">Theme Studio &amp; Modes</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Visual Theme Studio &amp; Typography</strong>
-                        <div class="settings-prov-detail">
-                          Customize surface variables, UI/composer/code/terminal fonts, contrast, glass opacity, VS Code JSON import, and custom CSS.
-                        </div>
-                      </div>
+                  <SettingsSectionCard label="Theme Studio & Modes">
+                    <SettingsOptRow
+                      title="Visual Theme Studio & Typography"
+                      description="Customize surface variables, UI/composer/code/terminal fonts, contrast, glass opacity, VS Code JSON import, and custom CSS."
+                    >
                       <button
                         type="button"
                         class="primary-btn"
@@ -2038,59 +1705,37 @@ export function SettingsModal(props: SettingsModalProps) {
                       >
                         <IconSparkles size={12} /> Open Visual Theme Studio &amp; Typography…
                       </button>
-                    </div>
+                    </SettingsOptRow>
+                    <SettingsSegmentedRow
+                      title="Appearance Mode"
+                      description="Follow OS color scheme automatically or lock to dark or light mode."
+                      value={
+                        (props.appearance.appearanceMode ??
+                          (props.appearance.theme === "paper" ? "light" : "dark")) as AppearanceMode
+                      }
+                      options={[
+                        { id: "system" as AppearanceMode, label: "System" },
+                        { id: "dark" as AppearanceMode, label: "Dark" },
+                        { id: "light" as AppearanceMode, label: "Light" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ appearanceMode: id })}
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Appearance Mode</strong>
-                        <div class="settings-prov-detail">
-                          Follow OS color scheme automatically or lock to dark or light mode.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "system", label: "System" },
-                            { id: "dark", label: "Dark" },
-                            { id: "light", label: "Light" },
-                          ] as Array<{ id: AppearanceMode; label: string }>
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.appearanceMode ?? (props.appearance.theme === "paper" ? "light" : "dark")) === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ appearanceMode: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="menu-section-label">Column Layout</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Chat Width</strong>
-                        <div class="settings-prov-detail">
-                          Initial width for new chats, forks, and restored threads (<code>default-column-width</code>).
-                        </div>
-                      </div>
-                      <div style="display:flex; align-items:center; gap:6px;">
-                        <div class="segmented-group">
-                          {ALL_WIDTH_PRESETS.map((w) => (
-                            <button
-                              type="button"
-                              class={`seg-btn ${props.appearance.defaultChatWidth === w.id ? "active" : ""}`}
-                              title={`${w.label} (${w.pct})`}
-                              onClick={() =>
-                                props.onUpdateAppearance({ defaultChatWidth: w.id })
-                              }
-                            >
-                              {w.label}
-                            </button>
-                          ))}
-                        </div>
+                  <SettingsSectionCard label="Column Layout">
+                    <SettingsSegmentedRow
+                      title="Default Chat Width"
+                      description={
+                        <>Initial width for new chats, forks, and restored threads (<code>default-column-width</code>).</>
+                      }
+                      value={props.appearance.defaultChatWidth}
+                      options={ALL_WIDTH_PRESETS.map((w) => ({
+                        id: w.id,
+                        label: w.label,
+                        title: `${w.label} (${w.pct})`,
+                      }))}
+                      onChange={(id) => props.onUpdateAppearance({ defaultChatWidth: id })}
+                      trailing={
                         <Show when={props.onApplyWidthToOpenChats}>
                           <button
                             type="button"
@@ -2103,55 +1748,32 @@ export function SettingsModal(props: SettingsModalProps) {
                             Apply
                           </button>
                         </Show>
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Full-Screen Reading Width</strong>
-                        <div class="settings-prov-detail">
-                          Centered prose column width when a chat is at <code>100%</code> width.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            ["t3", "768px"],
-                            ["balanced", "860px"],
-                            ["wide", "Wide"],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.readingWidth === id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ readingWidth: id })}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Tool Width</strong>
-                        <div class="settings-prov-detail">
-                          Initial width for Terminals, Files, Diff/PR, Preview, and Computer Use panes.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {ALL_WIDTH_PRESETS.map((w) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.defaultToolWidth === w.id ? "active" : ""}`}
-                            title={`${w.label} (${w.pct})`}
-                            onClick={() =>
-                              props.onUpdateAppearance({ defaultToolWidth: w.id })
-                            }
-                          >
-                            {w.label}
-                          </button>
-                        ))}
+                      }
+                    />
+                    <SettingsSegmentedRow
+                      title="Full-Screen Reading Width"
+                      description={
+                        <>Centered prose column width when a chat is at <code>100%</code> width.</>
+                      }
+                      value={props.appearance.readingWidth}
+                      options={[
+                        { id: "t3" as const, label: "768px" },
+                        { id: "balanced" as const, label: "860px" },
+                        { id: "wide" as const, label: "Wide" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ readingWidth: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Default Tool Width"
+                      description="Initial width for Terminals, Files, Diff/PR, Preview, and Computer Use panes."
+                      value={props.appearance.defaultToolWidth}
+                      options={ALL_WIDTH_PRESETS.map((w) => ({
+                        id: w.id,
+                        label: w.label,
+                        title: `${w.label} (${w.pct})`,
+                      }))}
+                      onChange={(id) => props.onUpdateAppearance({ defaultToolWidth: id })}
+                      extra={
                         <Show when={props.onApplyWidthToOpenTools}>
                           <button
                             type="button"
@@ -2164,16 +1786,14 @@ export function SettingsModal(props: SettingsModalProps) {
                             Apply
                           </button>
                         </Show>
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Toggleable Column Presets</strong>
-                        <div class="settings-prov-detail">
-                          Widths cycled when pressing <code>Alt+R</code> or clicking a column width badge (<code>preset-column-widths</code>).
-                        </div>
-                      </div>
+                      }
+                    />
+                    <SettingsOptRow
+                      title="Toggleable Column Presets"
+                      description={
+                        <>Widths cycled when pressing <code>Alt+R</code> or clicking a column width badge (<code>preset-column-widths</code>).</>
+                      }
+                    >
                       <div class="preset-width-pills">
                         {ALL_WIDTH_PRESETS.map((w) => {
                           const enabled = () => props.appearance.presetWidths.includes(w.id);
@@ -2202,89 +1822,44 @@ export function SettingsModal(props: SettingsModalProps) {
                           );
                         })}
                       </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Center Focused Column</strong>
-                        <div class="settings-prov-detail">
-                          How the workspace strip glides horizontally when focusing columns (<code>center-focused-column</code>).
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "always", label: "Always" },
-                            { id: "on-overflow", label: "Overflow" },
-                            { id: "never", label: "Never" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.centerFocused === opt.id ? "active" : ""}`}
-                            onClick={() =>
-                              props.onUpdateAppearance({ centerFocused: opt.id })
-                            }
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Column Gaps</strong>
-                        <div class="settings-prov-detail">
-                          Spacing between tiled columns on the horizontal strip.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "none", label: "None" },
-                            { id: "compact", label: "Compact" },
-                            { id: "default", label: "Default" },
-                          ] as const
-                        ).map((g) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.columnGaps === g.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ columnGaps: g.id })}
-                          >
-                            {g.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-park Finished Threads</strong>
-                        <div class="settings-prov-detail">
-                          Automatically tuck idle, unpinned completed threads off strips into Parked so workspace rows stay tidy.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: 0, label: "Off" },
-                            { id: 6, label: "6h" },
-                            { id: 24, label: "24h" },
-                            { id: 72, label: "3d" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.autoParkHours === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ autoParkHours: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
+                    </SettingsOptRow>
+                    <SettingsSegmentedRow
+                      title="Center Focused Column"
+                      description={
+                        <>How the workspace strip glides horizontally when focusing columns (<code>center-focused-column</code>).</>
+                      }
+                      value={props.appearance.centerFocused}
+                      options={[
+                        { id: "always" as const, label: "Always" },
+                        { id: "on-overflow" as const, label: "Overflow" },
+                        { id: "never" as const, label: "Never" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ centerFocused: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Column Gaps"
+                      description="Spacing between tiled columns on the horizontal strip."
+                      value={props.appearance.columnGaps}
+                      options={[
+                        { id: "none" as const, label: "None" },
+                        { id: "compact" as const, label: "Compact" },
+                        { id: "default" as const, label: "Default" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ columnGaps: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Auto-park Finished Threads"
+                      description="Automatically tuck idle, unpinned completed threads off strips into Parked so workspace rows stay tidy."
+                      value={props.appearance.autoParkHours}
+                      options={[
+                        { id: 0 as const, label: "Off" },
+                        { id: 6 as const, label: "6h" },
+                        { id: 24 as const, label: "24h" },
+                        { id: 72 as const, label: "3d" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ autoParkHours: id })}
+                    />
+                  </SettingsSectionCard>
 
                   <div class="menu-section-label">Color Theme</div>
                   <div class="theme-grid">
@@ -2357,14 +1932,11 @@ export function SettingsModal(props: SettingsModalProps) {
                     </For>
                   </div>
 
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Accent Color</strong>
-                        <div class="settings-prov-detail">
-                          Override the highlight color used for focused columns, links, and active pills.
-                        </div>
-                      </div>
+                  <SettingsSectionCard>
+                    <SettingsOptRow
+                      title="Accent Color"
+                      description="Override the highlight color used for focused columns, links, and active pills."
+                    >
                       <div class="accent-row">
                         <For each={ACCENTS} keyed={(a) => a.id}>
                           {(acc) => (
@@ -2380,59 +1952,29 @@ export function SettingsModal(props: SettingsModalProps) {
                           )}
                         </For>
                       </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Animations &amp; Motion</strong>
-                        <div class="settings-prov-detail">
-                          Smooth column glides, glass popover springs, and thinking shimmer.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        <button
-                          type="button"
-                          class={`seg-btn ${props.appearance.motion === "smooth" ? "active" : ""}`}
-                          onClick={() => props.onUpdateAppearance({ motion: "smooth" })}
-                        >
-                          Smooth
-                        </button>
-                        <button
-                          type="button"
-                          class={`seg-btn ${props.appearance.motion === "reduced" ? "active" : ""}`}
-                          onClick={() => props.onUpdateAppearance({ motion: "reduced" })}
-                        >
-                          Reduced
-                        </button>
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Interface Scale</strong>
-                        <div class="settings-prov-detail">
-                          Adjust text density across threads, diffs, and thought windows.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "compact", label: "Compact" },
-                            { id: "default", label: "Default" },
-                            { id: "comfortable", label: "Comfortable" },
-                          ] as const
-                        ).map((sc) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${props.appearance.fontScale === sc.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ fontScale: sc.id })}
-                          >
-                            {sc.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
+                    </SettingsOptRow>
+                    <SettingsSegmentedRow
+                      title="Animations & Motion"
+                      description="Smooth column glides, glass popover springs, and thinking shimmer."
+                      value={props.appearance.motion}
+                      options={[
+                        { id: "smooth" as const, label: "Smooth" },
+                        { id: "reduced" as const, label: "Reduced" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ motion: id })}
+                    />
+                    <SettingsSegmentedRow
+                      title="Interface Scale"
+                      description="Adjust text density across threads, diffs, and thought windows."
+                      value={props.appearance.fontScale}
+                      options={[
+                        { id: "compact" as const, label: "Compact" },
+                        { id: "default" as const, label: "Default" },
+                        { id: "comfortable" as const, label: "Comfortable" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ fontScale: id })}
+                    />
+                  </SettingsSectionCard>
                 </div>
               </Show>
 
@@ -2682,126 +2224,72 @@ export function SettingsModal(props: SettingsModalProps) {
               {/* Tab 3: VCS (with Jujutsu & Git subsections) */}
               <Show when={tab() === "vcs"}>
                 <div class="settings-scroll">
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Preferred Backend</strong>
-                        <div class="settings-prov-detail">
-                          Auto detects <code>.jj/</code> first and falls back to Git in Git-only repositories.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {[
-                          { id: "auto", label: "Auto" },
-                          { id: "jj", label: "jj" },
-                          { id: "git", label: "Git" },
-                        ].map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${appSettings().vcs_preferred === opt.id ? "active" : ""}`}
-                            onClick={() => void persistAppSettings({ vcs_preferred: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
+                  <SettingsSectionCard>
+                    <SettingsSegmentedRow
+                      title="Preferred Backend"
+                      description={
+                        <>Auto detects <code>.jj/</code> first and falls back to Git in Git-only repositories.</>
+                      }
+                      value={appSettings().vcs_preferred}
+                      options={[
+                        { id: "auto", label: "Auto" },
+                        { id: "jj", label: "jj" },
+                        { id: "git", label: "Git" },
+                      ]}
+                      onChange={(id) => void persistAppSettings({ vcs_preferred: id })}
+                    />
+                    <SettingsToggleRow
+                      title="Auto-cleanup Isolated Workspaces"
+                      description={
+                        <>Clean up temporary isolated checkouts under <code>.duet/</code> when archiving threads.</>
+                      }
+                      checked={appSettings().vcs_auto_cleanup}
+                      onChange={() =>
+                        void persistAppSettings({
+                          vcs_auto_cleanup: !appSettings().vcs_auto_cleanup,
+                        })
+                      }
+                    />
+                  </SettingsSectionCard>
 
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Auto-cleanup Isolated Workspaces</strong>
-                        <div class="settings-prov-detail">
-                          Clean up temporary isolated checkouts under <code>.duet/</code> when archiving threads.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={appSettings().vcs_auto_cleanup}
-                        label="Auto-cleanup Isolated Workspaces"
-                        onChange={() =>
-                          void persistAppSettings({
-                            vcs_auto_cleanup: !appSettings().vcs_auto_cleanup,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
+                  <SettingsSectionCard label="Jujutsu (jj)">
+                    <VcsToolRow
+                      available={tools().jj_available}
+                      name="jj CLI"
+                      version={tools().jj_version}
+                      fallbackText="Install jj for native workspaces & op-restore rewind."
+                      badgeText="jj workspace · op restore"
+                      badgeClass="status-pill st-ok"
+                    />
+                    <SettingsTextRow
+                      title="Default Base Revision"
+                      description={
+                        <>Optional revset passed to <code>jj workspace add -r</code> (e.g. <code>trunk()</code>). Leave blank to branch from <code>@</code>.</>
+                      }
+                      placeholder="trunk()"
+                      value={appSettings().vcs_base_ref}
+                      onInput={(val) => setAppSettings((s) => ({ ...s, vcs_base_ref: val }))}
+                      onBlur={() => void persistAppSettings({ vcs_base_ref: appSettings().vcs_base_ref })}
+                    />
+                  </SettingsSectionCard>
 
-                  {/* Subsection: Jujutsu (jj) */}
-                  <div class="menu-section-label">Jujutsu (jj)</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div style="min-width:0;">
-                        <div style="display:flex; align-items:center; gap:7px;">
-                          <span class={tools().jj_available ? "t-dot ok" : "t-dot"} />
-                          <strong>jj CLI</strong>
-                          <span class="tp-tag">
-                            {tools().jj_available ? "Detected" : "Not found"}
-                          </span>
-                        </div>
-                        <div class="settings-prov-detail vcs-ver-line">
-                          {tools().jj_version || "Install jj for native workspaces & op-restore rewind."}
-                        </div>
-                      </div>
-                      <span class="status-pill st-ok">jj workspace · op restore</span>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Default Base Revision</strong>
-                        <div class="settings-prov-detail">
-                          Optional revset passed to <code>jj workspace add -r</code> (e.g. <code>trunk()</code>). Leave blank to branch from <code>@</code>.
-                        </div>
-                      </div>
-                      <input
-                        class="settings-path-input small"
-                        type="text"
-                        placeholder="trunk()"
-                        value={appSettings().vcs_base_ref}
-                        onInput={(e) =>
-                          setAppSettings((s) => ({ ...s, vcs_base_ref: e.currentTarget.value }))
-                        }
-                        onBlur={() =>
-                          void persistAppSettings({ vcs_base_ref: appSettings().vcs_base_ref })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  {/* Subsection: Git */}
-                  <div class="menu-section-label">Git</div>
-                  <div class="settings-section-card">
-                    <div class="settings-opt-row">
-                      <div style="min-width:0;">
-                        <div style="display:flex; align-items:center; gap:7px;">
-                          <span class={tools().git_available ? "t-dot ok" : "t-dot"} />
-                          <strong>Git CLI</strong>
-                          <span class="tp-tag">
-                            {tools().git_available ? "Detected" : "Not found"}
-                          </span>
-                        </div>
-                        <div class="settings-prov-detail vcs-ver-line">
-                          {tools().git_version || "git not detected on PATH."}
-                        </div>
-                      </div>
-                      <span class="tp-tag">git worktree · git checkout</span>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div style="min-width:0;">
-                        <div style="display:flex; align-items:center; gap:7px;">
-                          <span class={tools().gh_available ? "t-dot ok" : "t-dot"} />
-                          <strong>GitHub CLI (gh)</strong>
-                          <span class="tp-tag">
-                            {tools().gh_available ? "Detected" : "Optional"}
-                          </span>
-                        </div>
-                        <div class="settings-prov-detail vcs-ver-line">
-                          {tools().gh_version || "Install gh to browse & review Pull Requests in Alt+D."}
-                        </div>
-                      </div>
-                      <span class="tp-tag">Pull Requests</span>
-                    </div>
-                  </div>
+                  <SettingsSectionCard label="Git">
+                    <VcsToolRow
+                      available={tools().git_available}
+                      name="Git CLI"
+                      version={tools().git_version}
+                      fallbackText="git not detected on PATH."
+                      badgeText="git worktree · git checkout"
+                    />
+                    <VcsToolRow
+                      available={tools().gh_available}
+                      name="GitHub CLI (gh)"
+                      missingLabel="Optional"
+                      version={tools().gh_version}
+                      fallbackText="Install gh to browse & review Pull Requests in Alt+D."
+                      badgeText="Pull Requests"
+                    />
+                  </SettingsSectionCard>
                 </div>
               </Show>
 
@@ -3377,22 +2865,14 @@ export function SettingsModal(props: SettingsModalProps) {
                   >
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
                       <strong style="font-size:12.5px;">Add or Rotate Secret</strong>
-                      <div class="segmented-group">
-                        <button
-                          type="button"
-                          class={`seg-btn ${secretSource() === "stored" ? "active" : ""}`}
-                          onClick={() => setSecretSource("stored")}
-                        >
-                          Stored (0600)
-                        </button>
-                        <button
-                          type="button"
-                          class={`seg-btn ${secretSource() === "one_password" ? "active" : ""}`}
-                          onClick={() => setSecretSource("one_password")}
-                        >
-                          1Password (op://)
-                        </button>
-                      </div>
+                      <SegmentedGroup
+                        value={secretSource()}
+                        options={[
+                          { id: "stored" as const, label: "Stored (0600)" },
+                          { id: "one_password" as const, label: "1Password (op://)" },
+                        ]}
+                        onChange={(id) => setSecretSource(id)}
+                      />
                     </div>
 
                     <div class="conn-form-row2">
@@ -3520,38 +3000,14 @@ export function SettingsModal(props: SettingsModalProps) {
                                       >
                                         Rotate
                                       </button>
-                                      <Show
-                                        when={confirmDeleteSecretKey() === sec().key}
-                                        fallback={
-                                          <button
-                                            type="button"
-                                            class="conn-del-btn"
-                                            title={`Delete ${sec().key}`}
-                                            disabled={secretBusy()}
-                                            onClick={() => setConfirmDeleteSecretKey(sec().key)}
-                                          >
-                                            ×
-                                          </button>
-                                        }
-                                      >
-                                        <button
-                                          type="button"
-                                          class="conn-act-btn"
-                                          style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                                          disabled={secretBusy()}
-                                          onClick={() => void deleteSecretEntry(sec().key)}
-                                        >
-                                          Confirm?
-                                        </button>
-                                        <button
-                                          type="button"
-                                          class="conn-act-btn"
-                                          disabled={secretBusy()}
-                                          onClick={() => setConfirmDeleteSecretKey("")}
-                                        >
-                                          Cancel
-                                        </button>
-                                      </Show>
+                                      <SettingsConfirmButton
+                                        confirming={confirmDeleteSecretKey() === sec().key}
+                                        disabled={secretBusy()}
+                                        triggerTitle={`Delete ${sec().key}`}
+                                        onRequestConfirm={() => setConfirmDeleteSecretKey(sec().key)}
+                                        onConfirm={() => void deleteSecretEntry(sec().key)}
+                                        onCancel={() => setConfirmDeleteSecretKey("")}
+                                      />
                                     </div>
                                   </div>
                                   <Show when={testRes()}>
@@ -3652,37 +3108,18 @@ export function SettingsModal(props: SettingsModalProps) {
                                   >
                                     {isBusy() ? "Working…" : "Unarchive"}
                                   </button>
-                                  <Show
-                                    when={confirmingDel()}
-                                    fallback={
-                                      <button
-                                        type="button"
-                                        class="mini-btn"
-                                        style="color:var(--err);border-color:rgba(251,113,133,0.35);"
-                                        disabled={isBusy()}
-                                        onClick={() => setArchiveConfirmDeleteId(run().id)}
-                                      >
-                                        Delete
-                                      </button>
-                                    }
-                                  >
-                                    <button
-                                      type="button"
-                                      class="mini-btn"
-                                      style="background:var(--err);color:#fff;border-color:transparent;font-weight:600;"
-                                      disabled={isBusy()}
-                                      onClick={() => void handlePermanentDeleteRun(run().id)}
-                                    >
-                                      Confirm Delete
-                                    </button>
-                                    <button
-                                      type="button"
-                                      class="mini-btn"
-                                      onClick={() => setArchiveConfirmDeleteId("")}
-                                    >
-                                      Cancel
-                                    </button>
-                                  </Show>
+                                  <SettingsConfirmButton
+                                    confirming={confirmingDel()}
+                                    disabled={isBusy()}
+                                    triggerClass="mini-btn"
+                                    triggerStyle="color:var(--err);border-color:rgba(251,113,133,0.35);"
+                                    triggerLabel="Delete"
+                                    confirmClass="mini-btn"
+                                    confirmLabel="Confirm Delete"
+                                    onRequestConfirm={() => setArchiveConfirmDeleteId(run().id)}
+                                    onConfirm={() => void handlePermanentDeleteRun(run().id)}
+                                    onCancel={() => setArchiveConfirmDeleteId("")}
+                                  />
                                 </div>
                                 <Show when={run().prompt}>
                                   <div class="settings-prov-detail">{run().prompt}</div>
