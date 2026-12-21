@@ -2112,10 +2112,10 @@ export function ThreadPane(props: ThreadPaneProps) {
       };
       window.addEventListener("mousedown", onDown);
       window.addEventListener("keydown", onKey);
-      onCleanup(() => {
+      return () => {
         window.removeEventListener("mousedown", onDown);
         window.removeEventListener("keydown", onKey);
-      });
+      };
     },
   );
   const [outlineBookmarkedOnly, setOutlineBookmarkedOnly] = createSignal(false);

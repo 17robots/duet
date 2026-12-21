@@ -4,7 +4,6 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  onCleanup,
 } from "solid-js";
 import {
   IconCheck,
@@ -311,10 +310,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       };
       window.addEventListener("pointerdown", onPtrDown, true);
       window.addEventListener("keydown", onKey, true);
-      onCleanup(() => {
+      return () => {
         window.removeEventListener("pointerdown", onPtrDown, true);
         window.removeEventListener("keydown", onKey, true);
-      });
+      };
     },
   );
 
@@ -372,7 +371,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         }
       };
       window.addEventListener("keydown", onScopeKey);
-      onCleanup(() => window.removeEventListener("keydown", onScopeKey));
+      return () => window.removeEventListener("keydown", onScopeKey);
     },
   );
 
@@ -1237,7 +1236,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       };
 
       window.addEventListener("keydown", onKeyDown, true);
-      onCleanup(() => window.removeEventListener("keydown", onKeyDown, true));
+      return () => window.removeEventListener("keydown", onKeyDown, true);
     },
   );
 
