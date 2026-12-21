@@ -153,8 +153,6 @@ export interface AppearancePrefs {
   autoSettleKeepPrs?: boolean;
   autoSettleOnMerge?: boolean;
   stripAgentCreditsOnMerge?: boolean;
-  sidebarMode?: "inbox" | "projects";
-  sidebarTokens?: string[];
 }
 
 export type UiPrefs = AppearancePrefs;
@@ -508,12 +506,6 @@ export function loadAppearance(): AppearancePrefs {
       }
       if (typeof parsed.stripAgentCreditsOnMerge === "boolean") {
         out.stripAgentCreditsOnMerge = parsed.stripAgentCreditsOnMerge;
-      }
-      if (parsed.sidebarMode === "inbox" || parsed.sidebarMode === "projects") {
-        out.sidebarMode = parsed.sidebarMode;
-      }
-      if (Array.isArray(parsed.sidebarTokens)) {
-        out.sidebarTokens = parsed.sidebarTokens.filter((s): s is string => typeof s === "string");
       }
 
       return out;

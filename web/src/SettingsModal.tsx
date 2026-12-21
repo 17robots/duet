@@ -148,7 +148,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "gen-prompt", tab: "general", label: "Global System Instructions", sub: "General", keywords: "system prompt instructions post-edit hook compact context" },
   { id: "gen-welcome", tab: "general", label: "Welcome Wizard & Usage Dashboard", sub: "General", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
   { id: "app-studio", tab: "appearance", label: "Visual Theme Studio & Typography", sub: "Layout & Theme", keywords: "theme studio custom css fonts typography contrast glass opacity" },
-  { id: "app-mode", tab: "appearance", label: "Appearance Mode & Sidebar Mode", sub: "Layout & Theme", keywords: "system dark light appearance sidebar inbox projects" },
+  { id: "app-mode", tab: "appearance", label: "Appearance Mode", sub: "Layout & Theme", keywords: "system dark light appearance" },
   { id: "app-layout", tab: "appearance", label: "Column Widths & Color Themes", sub: "Layout & Theme", keywords: "column width presets reading width accent motion scale auto-park" },
   { id: "proj-ws", tab: "projects", label: "Workspaces & Project Roots", sub: "Workspaces", keywords: "workspace project folder path dev cmd preview url import" },
   { id: "wf-editor", tab: "workflows", label: "Workflow Editor & Pipelines", sub: "Workflows", keywords: "workflow dcf pipeline steps approval gate" },
@@ -2071,7 +2071,7 @@ export function SettingsModal(props: SettingsModalProps) {
     },
     appearance: {
       title: "Layout & Theme",
-      sub: "Visual Theme Studio, appearance mode, sidebar mode, column widths, themes, and motion.",
+      sub: "Visual Theme Studio, appearance mode, column widths, themes, and motion.",
     },
     projects: {
       title: "Workspaces & Projects",
@@ -3462,31 +3462,6 @@ export function SettingsModal(props: SettingsModalProps) {
                             type="button"
                             class={`seg-btn ${(props.appearance.appearanceMode ?? (props.appearance.theme === "paper" ? "light" : "dark")) === opt.id ? "active" : ""}`}
                             onClick={() => props.onUpdateAppearance({ appearanceMode: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Sidebar Mode</strong>
-                        <div class="settings-prov-detail">
-                          Organize the left threads sidebar as a unified triage Inbox or grouped by Projects.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "inbox", label: "Inbox" },
-                            { id: "projects", label: "Projects" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.sidebarMode ?? "projects") === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ sidebarMode: opt.id })}
                           >
                             {opt.label}
                           </button>

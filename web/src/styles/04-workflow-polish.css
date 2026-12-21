@@ -458,148 +458,6 @@
   border-bottom: 1px solid rgba(125, 211, 252, 0.18);
 }
 
-/* Bottom-Left T3-Style Floating Working / Settled Drawer */
-.settled-dock-anchor {
-  position: fixed;
-  left: 34px;
-  bottom: 14px;
-  z-index: 42;
-}
-
-.settled-dock-pill {
-  height: 27px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-elevated);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
-  color: var(--text-soft);
-  font-size: 11.5px;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
-
-.settled-dock-pill:hover,
-.settled-dock-pill.open {
-  border-color: rgba(255, 255, 255, 0.18);
-  color: var(--text);
-}
-
-.settled-dock-grp {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.settled-dock-grp strong {
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text);
-}
-
-.settled-dock-grp.muted {
-  color: var(--text-muted);
-}
-
-.settled-dock-sep {
-  width: 1px;
-  height: 12px;
-  background: rgba(255, 255, 255, 0.1);
-}
-
-.settled-drawer {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 8px);
-  width: 340px;
-  max-height: 410px;
-  padding: 10px;
-  gap: 8px;
-  display: flex;
-  flex-direction: column;
-}
-
-.settled-drawer-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.settled-list {
-  flex: 1;
-  min-height: 0;
-  max-height: 290px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.settled-row {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  transition: background var(--dur-fast) var(--ease);
-}
-
-.settled-row:hover {
-  background: rgba(255, 255, 255, 0.055);
-}
-
-.settled-row-hit {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  background: transparent;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  text-align: left;
-  color: inherit;
-  cursor: pointer;
-}
-
-.settled-row-copy {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.settled-row-title {
-  font-size: 12px;
-  font-weight: 520;
-  color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.settled-row-sub {
-  font-family: var(--mono);
-  font-size: 10px;
-  color: var(--text-dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.settled-row-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
 /* Usage & Spend Analytics Popover (anchored directly on thread composer) */
 .usage-pill.clickable {
   border: 1px solid rgba(255, 255, 255, 0.06);
@@ -1043,16 +901,6 @@
 [data-theme="paper"] .ws-slim-preset-drawer {
   background: rgba(15, 23, 42, 0.025);
   border-top-color: rgba(15, 23, 42, 0.08);
-}
-
-[data-theme="paper"] .settled-dock-pill {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(15, 23, 42, 0.12);
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.1);
-}
-
-[data-theme="paper"] .settled-row:hover {
-  background: rgba(15, 23, 42, 0.045);
 }
 
 [data-theme="paper"] .ship-drawer,
@@ -2327,11 +2175,6 @@
   background: rgba(15, 23, 42, 0.03);
 }
 
-[data-theme="paper"] .vtabs-top-pill.has-urgent {
-  background: rgba(217, 119, 6, 0.09);
-  border-color: rgba(217, 119, 6, 0.28);
-}
-
 .ql-head {
   display: flex;
   align-items: center;
@@ -2390,7 +2233,6 @@
 }
 
 /* Light Paper Theme Overrides */
-[data-theme="paper"] .ws-rail-peek,
 [data-theme="paper"] .home-lp-card,
 [data-theme="paper"] .strip-spine,
 [data-theme="paper"] .ql-modal {
@@ -2408,21 +2250,9 @@
   border-color: rgba(2, 132, 199, 0.35);
 }
 
-[data-theme="paper"] .ws-peek-row:hover,
 [data-theme="paper"] .home-lp-thread:hover,
 [data-theme="paper"] .home-lp-ws-chip:hover {
   background: rgba(15, 23, 42, 0.05);
-}
-
-[data-theme="paper"] .ws-rail-sep,
-[data-theme="paper"] .ws-peek-divider {
-  background: rgba(15, 23, 42, 0.1);
-}
-
-[data-theme="paper"] .min-dock-pill {
-  background: rgba(255, 255, 255, 0.96);
-  border-color: rgba(2, 132, 199, 0.35);
-  color: #0f172a;
 }
 
 /* Company / Provider Brand Icons */

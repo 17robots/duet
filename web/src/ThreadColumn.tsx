@@ -3444,8 +3444,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               <button
                 type="button"
                 class="icon-btn tp-hover-only"
-                title="Minimize side chat to dock"
-                aria-label="Minimize side chat to dock"
+                title="Minimize side chat (reopen from Navigator or Thread Info)"
+                aria-label="Minimize side chat"
                 onClick={(e) => {
                   e.stopPropagation();
                   props.onMinimizeSideChat?.();

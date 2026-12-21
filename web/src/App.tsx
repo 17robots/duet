@@ -438,8 +438,6 @@ function AppMain() {
   const [removedWorkspaces, setRemovedWorkspaces] = createSignal<string[]>(
     savedLayout?.removedWorkspaces ?? [],
   );
-  const [sideDockOpen, setSideDockOpen] = createSignal(false);
-  const [minimizedDockOpen, setMinimizedDockOpen] = createSignal(false);
   const [stripScrollTick, setStripScrollTick] = createSignal(0);
 
   // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
@@ -547,14 +545,8 @@ function AppMain() {
   );
   const [stripDragColId, setStripDragColId] = createSignal<string | null>(null);
   const [stripDropTargetId, setStripDropTargetId] = createSignal<string | null>(null);
-  const [, setRailDropWs] = createSignal("");
-  const [, setVtabsDragRunId] = createSignal("");
-  const [, setVtabsDropWs] = createSignal("");
-  const [, setVtabsDropRunId] = createSignal("");
-  const [, setVtabsDragWs] = createSignal("");
-  const [, setVtabsDropWsPos] = createSignal<{ ws: string; pos: "before" | "after" } | null>(null);
   const [pointerDrag, setPointerDrag] = createSignal<{
-    kind: "ov-col" | "ov-ws" | "strip-col" | "vtab-run" | "vtabs-ws";
+    kind: "ov-col" | "ov-ws" | "strip-col";
     label: string;
     fromWs: string;
     targetLabel: string;
@@ -1135,6 +1127,7 @@ function AppMain() {
   let altPeekTimer: number | null = null;
   let sidebarJumpFn: ((idx1Based: number) => boolean) | null = null;
   let toggleActiveScopeFn: (() => "all" | "active" | "waiting") | null = null;
+  const [navScopeState, setNavScopeState] = createSignal<"all" | "active" | "waiting">("all");
 
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
@@ -3009,7 +3002,7 @@ function AppMain() {
     if (typeof window === "undefined") return { cols: 90, rows: 30 };
     const preset = appearance().defaultToolWidth;
     const widthFrac = preset === "narrow" ? 0.33 : preset === "wide" ? 0.67 : preset === "full" ? 1.0 : 0.5;
-    const navOffset = vtabsPinned() ? 244 : 0;
+    const navOffset = vtabsPinned() ? 256 : 0;
     const availW = Math.max(320, (window.innerWidth - navOffset) * widthFrac - 24);
     const availH = Math.max(200, window.innerHeight - 96);
     const cols = Math.max(40, Math.min(220, Math.floor(availW / 7.8)));
@@ -3775,7 +3768,6 @@ function AppMain() {
 
   const restoreSideChat = (paneId: string) => {
     setMinimizedSideIds((prev) => prev.filter((id) => id !== paneId));
-    setSideDockOpen(false);
     // Find which workspace this side chat belongs to (or active workspace for drafts)
     const runRec = runsById().get(paneId);
     const ws = runRec?.workspace || activeWorkspace();
@@ -4068,38 +4060,6 @@ function AppMain() {
     focusColumn(newColId, targetWs);
   };
 
-  const allWorkspaceSideChats = createMemo<Array<SideChatSummaryItem & { parentTitle: string }>>(() => {
-    const ws = activeWorkspace();
-    const minSet = new Set(minimizedSideIds());
-    const out: Array<SideChatSummaryItem & { parentTitle: string }> = [];
-    for (const r of runs()) {
-      if (r.archived || (r.workspace || "main") !== ws) continue;
-      const meta = sideMeta()[r.id];
-      if (r.thread_kind !== "side" && !meta) continue;
-      out.push({
-        id: r.id,
-        title: cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
-        parentTitle: meta?.parentTitle || "Thread",
-        status: detailsMap()[r.id]?.run.status ?? r.status,
-        minimized: minSet.has(r.id),
-      });
-    }
-    for (const [did, d] of Object.entries(drafts())) {
-      if (d.sideOf) {
-        out.push({
-          id: did,
-          title: d.prompt.trim().slice(0, 56) || "Side draft",
-          parentTitle: d.sideOf.parentTitle,
-          status: "draft",
-          minimized: minSet.has(did),
-        });
-      }
-    }
-    return out;
-  });
-
-  const minimizedSideChats = createMemo(() => allWorkspaceSideChats().filter((s) => s.minimized));
-
   const toggleCollapseColumn = (colId: string, ws = activeWorkspace()) => {
     let becameCollapsed = false;
     setColumnsByWs((prev) => ({
@@ -4143,7 +4103,6 @@ function AppMain() {
 
   const restoreMinimizedThread = (paneId: string) => {
     setMinimizedThreadIds((prev) => prev.filter((id) => id !== paneId));
-    setMinimizedDockOpen(false);
     const runRec = runsById().get(paneId);
     const ws = runRec?.workspace || activeWorkspace();
     ensureWorkspaceRegistered(ws);
@@ -4168,13 +4127,6 @@ function AppMain() {
       { id: newColId, runIds: [paneId], activePane: 0, width: appearance().defaultChatWidth },
     ]);
     focusColumn(newColId, ws);
-  };
-
-  const restoreAllMinimizedThreads = () => {
-    const ids = [...minimizedThreadIds()];
-    for (const id of ids) {
-      restoreMinimizedThread(id);
-    }
   };
 
   const minimizedThreads = createMemo(() => {
@@ -6735,12 +6687,6 @@ function AppMain() {
             setSettingsOpen(false);
             return;
           }
-          if (minimizedDockOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setMinimizedDockOpen(false);
-            return;
-          }
           if (modalOpen()) {
             e.preventDefault();
             e.stopPropagation();
@@ -7891,7 +7837,6 @@ function AppMain() {
     setDragging(null);
     setDropTargetWs("");
     setDropTargetCol("");
-    setRailDropWs("");
     if (!drag) return;
     if (drag.fromWs === targetWs && beforeColId === drag.colId) return;
 
@@ -8202,14 +8147,12 @@ function AppMain() {
     spec:
       | { kind: "ov-col"; colId: string; fromWs: string; label?: string }
       | { kind: "ov-ws"; fromWs: string; label?: string }
-      | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean }
-      | { kind: "vtab-run"; runId: string; fromWs: string; label: string }
-      | { kind: "vtabs-ws"; fromWs: string; label?: string },
+      | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean },
   ) => {
     if (e.button !== 0) return;
     const startX = e.clientX;
     const startY = e.clientY;
-    const threshold = spec.kind === "ov-ws" || spec.kind === "vtabs-ws" || (spec.kind === "strip-col" && spec.immediate) ? 3 : 6;
+    const threshold = spec.kind === "ov-ws" || (spec.kind === "strip-col" && spec.immediate) ? 3 : 6;
     let activated = false;
     let finished = false;
     let autoScrollRaf: number | null = null;
@@ -8241,12 +8184,6 @@ function AppMain() {
       setDropWsTarget(null);
       setStripDragColId(null);
       setStripDropTargetId(null);
-      setRailDropWs("");
-      setVtabsDragRunId("");
-      setVtabsDropWs("");
-      setVtabsDropRunId("");
-      setVtabsDragWs("");
-      setVtabsDropWsPos(null);
       document.body.classList.remove("is-pointer-dragging");
     };
 
@@ -8286,102 +8223,27 @@ function AppMain() {
         return { wsName: "", pos: "after" as const, targetLabel };
       }
 
-      if (spec.kind === "strip-col") {
-        if (cx <= 140 || findEl(els, "data-vtabs-drop-ws")) {
-          openVtabsHoverPeek();
-        }
-        const railEl = findEl(els, "data-rail-drop-ws");
-        const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
-        if (railWs && railWs !== spec.fromWs) {
-          setRailDropWs(railWs);
-          setVtabsDropWs("");
-          setStripDropTargetId(null);
-          targetLabel = railWs === HOME_WS ? "→ Home" : `→ /${railWs}`;
-          return { railWs, vtabWs: "", stripCol: "", targetLabel };
-        }
-        const vtabEl = findEl(els, "data-vtabs-drop-ws");
-        const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
-        if (vtabWs && vtabWs !== spec.fromWs) {
-          setRailDropWs("");
-          setVtabsDropWs(vtabWs);
-          setStripDropTargetId(null);
-          targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
-          return { railWs: "", vtabWs, stripCol: "", targetLabel };
-        }
-        const colEl = findEl(els, "data-strip-drop-col");
-        const stripCol = colEl?.getAttribute("data-strip-drop-col") || "";
-        const stripWs = colEl?.getAttribute("data-strip-drop-ws") || "";
-        if (stripCol && stripCol !== spec.colId && stripWs === spec.fromWs) {
-          setRailDropWs("");
-          setVtabsDropWs("");
-          setStripDropTargetId(stripCol);
-          targetLabel = "Reorder";
-          return { railWs: "", vtabWs: "", stripCol, targetLabel };
-        }
-        setRailDropWs("");
-        setVtabsDropWs("");
+      // strip-col
+      if (cx <= 140 || findEl(els, "data-vtabs-drop-ws")) {
+        openVtabsHoverPeek();
+      }
+      const vtabEl = findEl(els, "data-vtabs-drop-ws");
+      const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
+      if (vtabWs && vtabWs !== spec.fromWs) {
         setStripDropTargetId(null);
-        return { railWs: "", vtabWs: "", stripCol: "", targetLabel };
+        targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
+        return { vtabWs, stripCol: "", targetLabel };
       }
-
-      if (spec.kind === "vtab-run") {
-        if (cx <= 76 || findEl(els, "data-vtabs-drop-ws")) {
-          openVtabsHoverPeek();
-        }
-        const railEl = findEl(els, "data-rail-drop-ws");
-        const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
-        if (railWs && railWs !== spec.fromWs) {
-          setRailDropWs(railWs);
-          setVtabsDropWs("");
-          setVtabsDropRunId("");
-          targetLabel = railWs === HOME_WS ? "→ Home" : `→ /${railWs}`;
-          return { targetWs: railWs, reorderRunId: "", targetLabel };
-        }
-        const runEl = findEl(els, "data-vtabs-drop-run");
-        const runTarget = runEl?.getAttribute("data-vtabs-drop-run") || "";
-        const runTargetWs = runEl?.getAttribute("data-vtabs-drop-run-ws") || "";
-        if (
-          runTarget &&
-          runTarget !== spec.runId &&
-          runTargetWs === spec.fromWs &&
-          activeWorkspace() === spec.fromWs &&
-          activeWsOpenRunIds().has(spec.runId) &&
-          activeWsOpenRunIds().has(runTarget)
-        ) {
-          setRailDropWs("");
-          setVtabsDropWs("");
-          setVtabsDropRunId(runTarget);
-          targetLabel = "Reorder";
-          return { targetWs: "", reorderRunId: runTarget, targetLabel };
-        }
-        const vtabEl = findEl(els, "data-vtabs-drop-ws");
-        const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
-        if (vtabWs && vtabWs !== spec.fromWs) {
-          setRailDropWs("");
-          setVtabsDropWs(vtabWs);
-          setVtabsDropRunId("");
-          targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
-          return { targetWs: vtabWs, reorderRunId: "", targetLabel };
-        }
-        setRailDropWs("");
-        setVtabsDropWs("");
-        setVtabsDropRunId("");
-        return { targetWs: "", reorderRunId: "", targetLabel };
+      const colEl = findEl(els, "data-strip-drop-col");
+      const stripCol = colEl?.getAttribute("data-strip-drop-col") || "";
+      const stripWs = colEl?.getAttribute("data-strip-drop-ws") || "";
+      if (stripCol && stripCol !== spec.colId && stripWs === spec.fromWs) {
+        setStripDropTargetId(stripCol);
+        targetLabel = "Reorder";
+        return { vtabWs: "", stripCol, targetLabel };
       }
-
-      // vtabs-ws
-      const wsEl = findEl(els, "data-vtabs-drop-ws");
-      const wsName = wsEl?.getAttribute("data-vtabs-drop-ws") || "";
-      if (wsEl && wsName && wsName !== spec.fromWs) {
-        const rect = wsEl.getBoundingClientRect();
-        const pos: "before" | "after" =
-          wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
-        setVtabsDropWsPos({ ws: wsName, pos });
-        targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "Home" : `/${wsName}`}`;
-        return { wsName, pos, targetLabel };
-      }
-      setVtabsDropWsPos(null);
-      return { wsName: "", pos: "after" as const, targetLabel };
+      setStripDropTargetId(null);
+      return { vtabWs: "", stripCol: "", targetLabel };
     };
 
     const tickAutoScroll = () => {
@@ -8419,10 +8281,6 @@ function AppMain() {
           setDraggingWs(spec.fromWs);
         } else if (spec.kind === "strip-col") {
           setStripDragColId(spec.colId);
-        } else if (spec.kind === "vtab-run") {
-          setVtabsDragRunId(spec.runId);
-        } else if (spec.kind === "vtabs-ws") {
-          setVtabsDragWs(spec.fromWs);
         }
         autoScrollRaf = requestAnimationFrame(tickAutoScroll);
       }
@@ -8459,7 +8317,7 @@ function AppMain() {
 
       const finalHit = commit ? evaluateHit(cx, cy) : null;
       clearAllDragIndicators();
-      if (spec.kind === "strip-col" || spec.kind === "vtab-run") {
+      if (spec.kind === "strip-col") {
         setVtabsHoverPeek(false);
       }
       if (!commit || !finalHit) return;
@@ -8475,33 +8333,11 @@ function AppMain() {
           moveWorkspaceTo(spec.fromWs, h.wsName, h.pos);
         }
       } else if (spec.kind === "strip-col") {
-        const h = finalHit as { railWs: string; vtabWs: string; stripCol: string };
-        const destWs = h.railWs || h.vtabWs;
-        if (destWs && destWs !== spec.fromWs) {
-          dropColumnInto(destWs, undefined, { colId: spec.colId, fromWs: spec.fromWs }, false);
+        const h = finalHit as { vtabWs: string; stripCol: string };
+        if (h.vtabWs && h.vtabWs !== spec.fromWs) {
+          dropColumnInto(h.vtabWs, undefined, { colId: spec.colId, fromWs: spec.fromWs }, false);
         } else if (h.stripCol && h.stripCol !== spec.colId) {
           reorderColumnByDrop(spec.colId, h.stripCol, spec.fromWs);
-        }
-      } else if (spec.kind === "vtab-run") {
-        const h = finalHit as { targetWs: string; reorderRunId: string };
-        if (h.reorderRunId && h.reorderRunId !== spec.runId) {
-          const ws = activeWorkspace();
-          setColumnsByWs((prev) => {
-            const list = [...(prev[ws] ?? [])];
-            const fromIdx = list.findIndex((c) => c.runIds.includes(spec.runId));
-            const toIdx = list.findIndex((c) => c.runIds.includes(h.reorderRunId));
-            if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
-            const [moved] = list.splice(fromIdx, 1);
-            list.splice(toIdx, 0, moved);
-            return { ...prev, [ws]: list };
-          });
-        } else if (h.targetWs && h.targetWs !== spec.fromWs) {
-          moveRunToWorkspaceAction(spec.runId, "", spec.fromWs, h.targetWs);
-        }
-      } else if (spec.kind === "vtabs-ws") {
-        const h = finalHit as { wsName: string; pos: "before" | "after" };
-        if (h.wsName && h.wsName !== spec.fromWs) {
-          moveWorkspaceTo(spec.fromWs, h.wsName, h.pos);
         }
       }
     };
@@ -10844,6 +10680,84 @@ function AppMain() {
     }
   };
 
+  const openNavItemContextMenu = (e: MouseEvent, item: NavItem) => {
+    const items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      sep?: boolean;
+      onSelect: () => void;
+    }> = [
+      {
+        label: item.onStrip ? "Focus pane" : "Open thread",
+        onSelect: () => handleSelectNavItem(item),
+      },
+    ];
+    if (item.run) {
+      const r = item.run;
+      items.push(
+        {
+          label: "Settle thread",
+          hint: formatChord(keybinds().settleFocused),
+          sep: true,
+          onSelect: () => {
+            const ws = r.workspace || activeWorkspace();
+            const col = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(r.id));
+            void settleRunAction(r.id, col?.id ?? "", ws, {
+              note: "",
+              cleanupWorktree: Boolean(r.worktree_path),
+              commitMessage: "",
+            }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+          },
+        },
+        {
+          label: "Snooze…",
+          hint: formatChord(keybinds().snoozeFocused),
+          onSelect: () => {
+            const st = liveStatusById()[r.id] || r.status;
+            setQuickSnoozeTarget({
+              runId: r.id,
+              title: r.title || cleanPromptText(r.prompt || "", "Thread"),
+              isRateLimited: st === "rate_limited",
+            });
+          },
+        },
+        {
+          label: "Park to Parked bucket",
+          hint: formatChord(keybinds().minimizeToDock),
+          onSelect: () => minimizeThreadToDock(r.id, item.workspace),
+        },
+        {
+          label: "Fork thread beside",
+          sep: true,
+          onSelect: () => void forkRunAction(r.id, "", item.workspace),
+        },
+        {
+          label: isRunMuted(r.id) ? "Unmute notifications" : "Mute notifications",
+          onSelect: () => toggleMuteRun(r.id),
+        },
+        {
+          label: "Copy thread ID",
+          onSelect: () => {
+            void navigator.clipboard?.writeText(r.id);
+            showToast(`Copied ${r.id}`);
+          },
+        },
+      );
+    }
+    if (item.colId) {
+      const cid = item.colId;
+      items.push({
+        label: "Close pane from strip",
+        hint: formatChord(keybinds().closePane),
+        danger: true,
+        sep: true,
+        onSelect: () => closePane(cid, item.paneId, item.workspace),
+      });
+    }
+    openContextMenu(e, item.title.slice(0, 42), items);
+  };
+
   const handleStripEdgeTouchStart = (e: TouchEvent) => {
     if (e.touches.length !== 1 || overviewMode()) return;
     const t = e.touches[0];
@@ -10889,16 +10803,14 @@ function AppMain() {
 
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${inboxVisible() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""}`}
     >
       {/* Main Workspace Canvas */}
       <main
-        class={`strip-stage rail-hidden ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""}`}
+        class={`strip-stage ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
           if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
-          if (minimizedDockOpen()) setMinimizedDockOpen(false);
-          if (sideDockOpen()) setSideDockOpen(false);
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
@@ -10908,7 +10820,11 @@ function AppMain() {
             <button
               type="button"
               class="nav-float-btn"
-              title="Open Navigator (⌘B · hover left edge · hold Alt/Ctrl)"
+              title={
+                navScopeState() === "all"
+                  ? "Open Navigator (⌘B · hover left edge · hold Alt/Ctrl)"
+                  : `Open Navigator · Filter: ${navScopeState()} threads only (Alt+Shift+A)`
+              }
               aria-label="Open Navigator"
               onClick={() => {
                 if (typeof window !== "undefined" && window.innerWidth < 768) {
@@ -10921,6 +10837,9 @@ function AppMain() {
               <IconMenu size={13} />
               <Show when={urgentAttentionCount() > 0}>
                 <span class="nav-float-badge">{urgentAttentionCount()}</span>
+              </Show>
+              <Show when={navScopeState() !== "all"}>
+                <span class="nav-float-filter-dot" aria-hidden="true" />
               </Show>
             </button>
             <button
@@ -11051,6 +10970,7 @@ function AppMain() {
           onClosePane={(colId, paneId, ws) => closePane(colId, paneId, ws)}
           onSweepWorkspace={(ws) => void settleAllAction(ws)}
           onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
+          onItemContextMenu={(e, item) => openNavItemContextMenu(e, item)}
           onStartOverviewDrag={(e, colId, fromWs, label) =>
             startDesktopPointerDrag(e, { kind: "ov-col", colId, fromWs, label })
           }
@@ -11069,6 +10989,7 @@ function AppMain() {
           onScopeNotify={(scope) => {
             showToast(scope === "active" ? "Showing active threads only (Alt+Shift+A)" : "Showing all threads");
           }}
+          onScopeChange={(scope) => setNavScopeState(scope)}
         />
 
         {/* Right-edge touch pull-to-spawn HUD (mobile web / touchscreens) */}
@@ -11746,208 +11667,6 @@ function AppMain() {
                     );
                   }}
                 </For>
-              </div>
-            </Show>
-            {/* Bottom-Right Floating Dock Cluster: Minimized Threads + Side Chats */}
-            <Show when={!overviewMode() && !zenFocusMode() && (minimizedThreads().length > 0 || allWorkspaceSideChats().length > 0)}>
-              <div class="right-dock-cluster">
-                <Show when={minimizedThreads().length > 0}>
-                  <div class="min-dock-anchor">
-                    <Show when={minimizedDockOpen()}>
-                      <div
-                        class="glass-menu side-dock-popover"
-                        onMouseDown={(e) => e.stopPropagation()}
-                      >
-                        <div class="ws-menu-head">
-                          <span class="menu-section-label">
-                            Minimized Threads ({minimizedThreads().length})
-                          </span>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            onClick={() => restoreAllMinimizedThreads()}
-                          >
-                            Restore all
-                          </button>
-                        </div>
-                        <div class="menu-list">
-                          <For each={minimizedThreads()} keyed={(t) => t.id}>
-                            {(mt) => (
-                              <div class="menu-row side-item-row">
-                                <button
-                                  type="button"
-                                  class="ws-row-hit"
-                                  onClick={() => restoreMinimizedThread(mt().id)}
-                                >
-                                  <span
-                                    class={`ws-row-dot ${
-                                      mt().status === "running"
-                                        ? "running"
-                                        : mt().status === "waiting_approval" || mt().status === "rate_limited"
-                                          ? "warn"
-                                          : mt().status === "completed"
-                                            ? "active"
-                                            : ""
-                                    }`}
-                                  />
-                                  <span class="menu-row-stack">
-                                    <span class="menu-row-label">{mt().title}</span>
-                                    <span class="menu-row-path">
-                                      {mt().workspace === HOME_WS ? "Home" : `/${mt().workspace}`} ·{" "}
-                                      {statusMeta(mt().status).label}
-                                    </span>
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="mini-btn"
-                                  onClick={() => restoreMinimizedThread(mt().id)}
-                                >
-                                  Open
-                                </button>
-                              </div>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                    </Show>
-
-                    <button
-                      type="button"
-                      class={`side-dock-pill min-dock-pill ${minimizedDockOpen() ? "open" : ""}`}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSideDockOpen(false);
-                        setSettledDrawerOpen(false);
-                        const list = minimizedThreads();
-                        if (list.length === 1) {
-                          restoreMinimizedThread(list[0].id);
-                          return;
-                        }
-                        setMinimizedDockOpen((v) => !v);
-                      }}
-                      title={
-                        minimizedThreads().length === 1
-                          ? `Click to restore "${minimizedThreads()[0].title}" (Alt+Shift+M to minimize)`
-                          : "Click to view & restore minimized threads (Alt+Shift+M to minimize)"
-                      }
-                    >
-                      <span
-                        class={
-                          minimizedThreads().some((t) => t.status === "running")
-                            ? "t-dot running"
-                            : minimizedThreads().some(
-                                  (t) => t.status === "waiting_approval" || t.status === "failed",
-                                )
-                              ? "t-dot warn"
-                              : "t-dot ok"
-                        }
-                      />
-                      <span style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                        {minimizedThreads().length === 1
-                          ? `↗ ${minimizedThreads()[0].title}`
-                          : `${minimizedThreads().length} minimized ▴`}
-                      </span>
-                    </button>
-                  </div>
-                </Show>
-
-                <Show when={allWorkspaceSideChats().length > 0}>
-                  <div class="side-dock-anchor">
-                    <Show when={sideDockOpen()}>
-                      <div
-                        class="glass-menu side-dock-popover"
-                        onMouseDown={(e) => e.stopPropagation()}
-                      >
-                        <div class="ws-menu-head">
-                          <span class="menu-section-label">
-                            Side Chats ({allWorkspaceSideChats().length})
-                          </span>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            onClick={() => {
-                              setSideDockOpen(false);
-                              spawnSideChatForRun();
-                            }}
-                          >
-                            + Side
-                          </button>
-                        </div>
-                        <div class="menu-list">
-                          <For each={allWorkspaceSideChats()} keyed={(s) => s.id}>
-                            {(sc) => (
-                              <div class="menu-row side-item-row">
-                                <button
-                                  type="button"
-                                  class="ws-row-hit"
-                                  onClick={() => restoreSideChat(sc().id)}
-                                >
-                                  <span
-                                    class={`ws-row-dot ${
-                                      sc().status === "running"
-                                        ? "running"
-                                        : sc().status === "completed"
-                                          ? "active"
-                                          : ""
-                                    }`}
-                                  />
-                                  <span class="menu-row-stack">
-                                    <span class="menu-row-label">{sc().title}</span>
-                                    <span class="menu-row-path">
-                                      ↳ {sc().parentTitle} · {sc().minimized ? "Minimized" : "Open"}
-                                    </span>
-                                  </span>
-                                </button>
-                                <Show
-                                  when={sc().minimized}
-                                  fallback={
-                                    <button
-                                      type="button"
-                                      class="ws-ord-btn"
-                                      title="Minimize side chat"
-                                      onClick={() => minimizeSideChat(sc().id, activeWorkspace())}
-                                    >
-                                      —
-                                    </button>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    class="mini-btn"
-                                    onClick={() => restoreSideChat(sc().id)}
-                                  >
-                                    Open
-                                  </button>
-                                </Show>
-                              </div>
-                            )}
-                          </For>
-                        </div>
-                      </div>
-                    </Show>
-
-                    <button
-                      type="button"
-                      class={`side-dock-pill ${sideDockOpen() ? "open" : ""}`}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setMinimizedDockOpen(false);
-                        setSideDockOpen((v) => !v);
-                      }}
-                      title="View, restore, or minimize side chats"
-                    >
-                      <IconBranch size={12} />
-                      <span>
-                        {minimizedSideChats().length > 0
-                          ? `${minimizedSideChats().length} side min`
-                          : `${allWorkspaceSideChats().length} side`}
-                      </span>
-                    </button>
-                  </div>
-                </Show>
               </div>
             </Show>
         </div>

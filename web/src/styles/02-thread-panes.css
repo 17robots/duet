@@ -248,8 +248,7 @@ button.tp-tag.active {
 
 .html-render-card,
 .t3-think,
-.tasks-card,
-.vtabs-sidebar {
+.tasks-card {
   contain: layout style;
 }
 
