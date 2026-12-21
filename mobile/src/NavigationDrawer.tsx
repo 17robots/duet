@@ -1,4 +1,5 @@
 import * as Haptics from "expo-haptics";
+import * as SecureStore from "expo-secure-store";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -10,53 +11,184 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
   type GestureResponderEvent,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
-import { TOOL_ITEMS, type ToolId } from "./AppSheets";
+import type { ToolId } from "./AppSheets";
 import { useMobileActions, type DrawerBulkAction } from "./MobileContexts";
 import {
+  buildDrawerWorkspaceShelves,
   cleanSnippet,
   computeBucketCounts,
-  computeDrawerScopeCounts,
   computeNextWaitingRun,
   computeRunStatusTone,
-  filterDrawerRuns,
-  formatAgo,
+  filterBucketRuns,
+  formatShortWakeTime,
   isRunSettled,
+  paneKindToBadge,
+  runDisplayTitle,
   runStatusToneColor,
+  type DrawerSubFilter,
+  type DrawerWorkspaceShelf,
+  type MobileTileKind,
 } from "./runFilters";
 import { MONO_FONT, useTheme, type ThemePalette } from "./theme";
 import {
   classifyMobileRunState,
-  importSourceLabel,
   type IssueSummary,
+  type MobileRunState,
   type RunRecord,
-  type RunSearchHit,
   type WorkspacePaneItem,
 } from "./types";
-import { ChipPill, confirmStartIssueConductor, pressStyle, PulseDot, StatusDot } from "./ui";
+import { pressStyle, PulseDot, StatusDot } from "./ui";
 
 export type { DrawerBulkAction };
 
+type NavFooterBucket = "active" | "settled" | "snoozed" | "parked" | "vault";
+
+const NAV_SCOPE_KEY = "duet.ui.navScopeFilter";
+const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
+
 const EMPTY_RUNS: RunRecord[] = [];
-const EMPTY_BUCKET_COUNTS = { working: 0, parked: 0, snoozed: 0, settled: 0 };
-const EMPTY_SCOPE_COUNTS = { activeScopeCount: 0, waitingScopeCount: 0 };
+const EMPTY_BUCKET_COUNTS = {
+  working: 0,
+  parked: 0,
+  snoozed: 0,
+  settled: 0,
+  activeScopeCount: 0,
+  waitingScopeCount: 0,
+};
 const EMPTY_WAITING_TRIAGE: { waiting: RunRecord[]; next: RunRecord | null } = {
   waiting: EMPTY_RUNS,
   next: null,
 };
 
-const drawerKeyExtractor = (r: RunRecord) => r.id;
+type DrawerListRow =
+  | { type: "empty_scope"; id: string }
+  | {
+      type: "ws_header";
+      id: string;
+      shelf: DrawerWorkspaceShelf;
+      isHome: boolean;
+      isActiveWs: boolean;
+      isCollapsed: boolean;
+    }
+  | {
+      type: "pane";
+      id: string;
+      pane: WorkspacePaneItem;
+      ws: string;
+    }
+  | {
+      type: "thread";
+      id: string;
+      run: RunRecord;
+      ws: string;
+    };
+
+const drawerRowKeyExtractor = (row: DrawerListRow) => row.id;
+const bucketRunKeyExtractor = (r: RunRecord) => r.id;
+
+function kindPillColors(
+  kind: MobileTileKind,
+  theme: ThemePalette,
+): { color: string; bg: string; border: string } {
+  switch (kind) {
+    case "side":
+      return {
+        color: "#c084fc",
+        bg: "rgba(192, 132, 252, 0.10)",
+        border: "rgba(192, 132, 252, 0.30)",
+      };
+    case "term":
+      return {
+        color: theme.ok,
+        bg: "rgba(52, 211, 153, 0.10)",
+        border: "rgba(52, 211, 153, 0.30)",
+      };
+    case "diff":
+      return {
+        color: theme.warn,
+        bg: "rgba(251, 191, 36, 0.10)",
+        border: "rgba(251, 191, 36, 0.30)",
+      };
+    case "files":
+      return {
+        color: theme.accent,
+        bg: "rgba(125, 211, 252, 0.10)",
+        border: "rgba(125, 211, 252, 0.30)",
+      };
+    case "web":
+      return {
+        color: "#60a5fa",
+        bg: "rgba(96, 165, 250, 0.10)",
+        border: "rgba(96, 165, 250, 0.30)",
+      };
+    default:
+      return {
+        color: theme.textMuted,
+        bg: theme.bgElevated,
+        border: theme.border,
+      };
+  }
+}
+
+function statePillColor(state: MobileRunState, theme: ThemePalette): string {
+  switch (state) {
+    case "input":
+      return theme.warn;
+    case "working":
+      return "#60a5fa";
+    case "done":
+    case "woke":
+      return theme.ok;
+    case "failed":
+      return theme.err;
+    case "limited":
+      return "#f97316";
+    default:
+      return theme.textMuted;
+  }
+}
+
+function NavKindPill({ kind, theme }: { kind: MobileTileKind; theme: ThemePalette }) {
+  const c = kindPillColors(kind, theme);
+  return (
+    <View style={[styles.kindPill, { backgroundColor: c.bg, borderColor: c.border }]}>
+      <Text style={[styles.kindPillTxt, { color: c.color }]}>{kind}</Text>
+    </View>
+  );
+}
+
+function NavStatePill({
+  state,
+  theme,
+  active,
+}: {
+  state: MobileRunState;
+  theme: ThemePalette;
+  active: boolean;
+}) {
+  if (!state) return null;
+  const color = statePillColor(state, theme);
+  return (
+    <View style={styles.statePill}>
+      {state === "working" && <PulseDot color={color} size={6} active={active} />}
+      <Text style={[styles.statePillTxt, { color }]} numberOfLines={1}>
+        {state}
+      </Text>
+    </View>
+  );
+}
 
 export interface NavigationDrawerProps {
   drawerOpen: boolean;
   drawerAnim: Animated.Value;
   drawerWidth: number;
   connected: boolean;
+  activeWorkspace?: string;
   runs: RunRecord[];
   openRunId: string | null;
   activeTool: ToolId | null;
@@ -76,25 +208,20 @@ interface DrawerThreadRowProps {
   run: RunRecord;
   selected: boolean;
   isUnread: boolean;
-  isBulkChecked: boolean;
-  bulkMode: boolean;
-  isVault: boolean;
-  hitSnippet: string;
   isLifted: boolean;
+  drawerOpen: boolean;
   childSides: RunRecord[];
   childSubs: RunRecord[];
   openRunId: string | null;
   activeTool: ToolId | null;
   childrenExpanded: boolean;
   showAllSubs: boolean;
-  nowMs: number;
   theme: ThemePalette;
   onRowPressIn: (run: RunRecord, title: string, evt: GestureResponderEvent) => void;
   onRowPressOut: () => void;
   onRowPress: (run: RunRecord) => void;
   onToggleChildren: (runId: string, currentlyExpanded: boolean) => void;
   onToggleShowAllSubs: (runId: string, currentlyShowingAll: boolean) => void;
-  onVaultRestore: (runId: string) => void;
   onOpenTriage: (run: RunRecord) => void;
   onOpenChildThread: (run: RunRecord) => void;
 }
@@ -103,43 +230,26 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   run,
   selected,
   isUnread,
-  isBulkChecked,
-  bulkMode,
-  isVault,
-  hitSnippet,
   isLifted,
+  drawerOpen,
   childSides,
   childSubs,
   openRunId,
   activeTool,
   childrenExpanded,
   showAllSubs,
-  nowMs,
   theme,
   onRowPressIn,
   onRowPressOut,
   onRowPress,
   onToggleChildren,
   onToggleShowAllSubs,
-  onVaultRestore,
   onOpenTriage,
   onOpenChildThread,
 }: DrawerThreadRowProps) {
-  const title = (run.title || "").trim() || cleanSnippet(run.prompt) || "Untitled thread";
-  const src = importSourceLabel(run.external_ref, run.workflow_name);
-  const st = classifyMobileRunState(run);
-  const isRunLive = st === "working" || st === "input";
-  const tone = computeRunStatusTone(run);
-  const dotColor =
-    tone === "warn"
-      ? theme.warn
-      : tone === "err"
-        ? theme.err
-        : tone === "accent"
-          ? theme.accent
-          : isUnread
-            ? theme.accent
-            : theme.ok;
+  const title = runDisplayTitle(run);
+  const state = classifyMobileRunState(run);
+  const isSide = run.thread_kind === "side";
   const liveChildSubs = childSubs.filter(
     (c) => c.status === "running" || c.status === "pending",
   ).length;
@@ -147,21 +257,11 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   const visibleChildSubs = showAllSubs ? childSubs : childSubs.slice(0, 6);
 
   return (
-    <View>
+    <View style={styles.wsItemWrap}>
       <Pressable
         style={({ pressed }) => [
-          styles.threadRow,
-          { borderBottomColor: theme.border },
-          selected && {
-            backgroundColor: theme.bgElevated,
-            borderRadius: 10,
-            paddingHorizontal: 8,
-          },
-          isBulkChecked && {
-            backgroundColor: theme.accentBg,
-            borderRadius: 10,
-            paddingHorizontal: 8,
-          },
+          styles.navItem,
+          selected && { backgroundColor: theme.bgElevated },
           isLifted && { opacity: 0.3 },
           !isLifted && pressStyle(pressed, 0.985),
         ]}
@@ -169,149 +269,76 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
         onPressOut={onRowPressOut}
         onPress={() => onRowPress(run)}
       >
-        {bulkMode ? (
-          <View
-            style={{
-              width: 18,
-              height: 18,
-              borderRadius: 5,
-              borderWidth: 1.5,
-              borderColor: isBulkChecked ? theme.accent : theme.borderStrong,
-              backgroundColor: isBulkChecked ? theme.accent : "transparent",
-              alignItems: "center",
-              justifyContent: "center",
-              marginTop: 2,
-            }}
-          >
-            {isBulkChecked ? (
-              <Text style={{ color: theme.accentText, fontSize: 11, fontWeight: "800" }}>✓</Text>
-            ) : null}
-          </View>
-        ) : (
-          <PulseDot color={dotColor} size={8} active={isRunLive} style={{ marginTop: 5 }} />
-        )}
-        <View style={styles.threadBody}>
-          <View style={styles.threadTop}>
-            <Text
-              style={[
-                styles.threadTitle,
-                { color: theme.text, fontWeight: isUnread ? "700" : "500" },
-              ]}
-              numberOfLines={1}
-            >
-              {title}
-            </Text>
-            <Text style={[styles.threadAgo, { color: theme.textDim }]}>
-              {formatAgo(run.updated_at || run.created_at)}
-            </Text>
-          </View>
-          {hitSnippet ? (
-            <Text style={{ fontSize: 11, color: theme.accent }} numberOfLines={1}>
-              {cleanSnippet(hitSnippet)}
-            </Text>
-          ) : null}
-          <View style={styles.threadMeta}>
-            <Text style={[styles.threadWs, { color: theme.textMuted }]}>
-              {run.workspace === "home" ? "Home" : `/${run.workspace}`}
-            </Text>
-            {isUnread ? (
-              <Text style={{ fontSize: 10, fontWeight: "700", color: theme.accent }}>Unread</Text>
-            ) : null}
-            {run.snoozed_until && run.snoozed_until > nowMs ? (
-              <Text style={{ fontSize: 10, fontWeight: "600", color: theme.warn }}>Snoozed</Text>
-            ) : null}
-            {src ? (
-              <View
-                style={[
-                  styles.srcTag,
-                  { borderColor: theme.border, backgroundColor: theme.bgCard },
-                ]}
-              >
-                <Text style={[styles.srcTagTxt, { color: theme.textSoft }]}>{src}</Text>
-              </View>
-            ) : null}
-            {run.status === "running" && (
-              <Text style={[styles.runningTxt, { color: theme.warn }]}>Working…</Text>
-            )}
-            {hasChildren && (
-              <Pressable
-                hitSlop={6}
-                style={[
-                  styles.childPill,
-                  {
-                    borderColor: liveChildSubs > 0 ? theme.accent : theme.border,
-                    backgroundColor: theme.bgCard,
-                  },
-                ]}
-                onPress={(e) => {
-                  e.stopPropagation?.();
-                  void Haptics.selectionAsync();
-                  onToggleChildren(run.id, childrenExpanded);
-                }}
-              >
-                <Text
-                  style={[
-                    styles.childPillTxt,
-                    { color: liveChildSubs > 0 ? theme.accent : theme.textMuted },
-                  ]}
-                >
-                  {[
-                    childSides.length > 0 ? `${childSides.length} side` : "",
-                    childSubs.length > 0
-                      ? liveChildSubs > 0
-                        ? `${liveChildSubs}/${childSubs.length} sub`
-                        : `${childSubs.length} sub`
-                      : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}{" "}
-                  {childrenExpanded ? "▾" : "▸"}
-                </Text>
-              </Pressable>
-            )}
-          </View>
-        </View>
-        {isVault ? (
+        <View
+          style={[
+            styles.navItemRail,
+            { backgroundColor: selected ? theme.accent : theme.borderStrong },
+          ]}
+        />
+        {isSide && <NavKindPill kind="side" theme={theme} />}
+        <Text
+          style={[
+            styles.navItemTitle,
+            {
+              color: selected || isUnread ? theme.text : theme.textSoft,
+              fontWeight: isUnread ? "600" : selected ? "500" : "400",
+            },
+          ]}
+          numberOfLines={1}
+        >
+          {title}
+        </Text>
+        <NavStatePill state={state} theme={theme} active={drawerOpen} />
+        {hasChildren && (
           <Pressable
+            hitSlop={6}
             style={[
               styles.childPill,
               {
-                borderColor: theme.accent,
-                backgroundColor: theme.accentBg,
-                alignSelf: "center",
-                paddingVertical: 4,
-                paddingHorizontal: 8,
+                borderColor: liveChildSubs > 0 ? theme.accent : theme.border,
+                backgroundColor: theme.bgCard,
               },
             ]}
-            onPress={() => onVaultRestore(run.id)}
-          >
-            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.accent }}>Restore</Text>
-          </Pressable>
-        ) : !bulkMode ? (
-          <Pressable
-            hitSlop={8}
-            style={styles.drawerDragGrip}
             onPress={(e) => {
               e.stopPropagation?.();
               void Haptics.selectionAsync();
-              onOpenTriage(run);
+              onToggleChildren(run.id, childrenExpanded);
             }}
           >
-            <Text style={[styles.drawerDragGripTxt, { color: theme.textMuted }]}>⋯</Text>
+            <Text
+              style={[
+                styles.childPillTxt,
+                { color: liveChildSubs > 0 ? theme.accent : theme.textMuted },
+              ]}
+            >
+              {childSides.length + childSubs.length} {childrenExpanded ? "▾" : "▸"}
+            </Text>
           </Pressable>
-        ) : null}
+        )}
+        <Pressable
+          hitSlop={8}
+          style={styles.navItemMore}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            void Haptics.selectionAsync();
+            onOpenTriage(run);
+          }}
+        >
+          <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
+        </Pressable>
       </Pressable>
+
       {hasChildren && childrenExpanded && (
         <View style={[styles.childTree, { borderLeftColor: theme.border }]}>
           {[
             ...childSides.map((c) => ({
               run: c,
-              kind: "Side",
+              kind: "side" as const,
               label: (c.title || "").trim() || cleanSnippet(c.prompt) || "Side chat",
             })),
             ...visibleChildSubs.map((c) => ({
               run: c,
-              kind: "Sub",
+              kind: "sub" as const,
               label:
                 (c.role || "").trim() ||
                 (c.title || "").trim() ||
@@ -327,7 +354,7 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
               ]}
               onPress={() => onOpenChildThread(child)}
             >
-              <StatusDot color={runStatusToneColor(computeRunStatusTone(child), theme)} size={6} />
+              <StatusDot color={runStatusToneColor(computeRunStatusTone(child), theme)} size={5.5} />
               <Text style={[styles.childKind, { color: theme.textDim }]}>{kind}</Text>
               <Text style={[styles.childTitle, { color: theme.textSoft }]} numberOfLines={1}>
                 {label}
@@ -355,17 +382,15 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
   drawerAnim,
   drawerWidth,
   connected,
+  activeWorkspace = "home",
   runs,
   openRunId,
   activeTool,
   workspaces,
-  selectedWsFilter,
   parkedRunIds,
   unreadRunIds,
   workspacePanesByWs,
   activePaneId,
-  issues,
-  defaultProvider,
   nowTick,
   refreshing,
 }: NavigationDrawerProps) {
@@ -376,37 +401,80 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     closeDrawer: onClose,
     openConnect: onOpenConnect,
     openPalette: onOpenPalette,
+    openOverview: onOpenOverview,
+    openToolsSheet: onOpenToolsSheet,
+    openSettings: onOpenSettings,
     startBlankChat: onStartBlankChat,
-    selectWsFilter: onSelectWsFilter,
+    selectWorkspace: onSelectWorkspace,
+    sweepWorkspace: onSweepWorkspace,
+    reopenRun: onReopenRun,
+    wakeRun: onWakeRun,
+    toggleParkRun: onToggleParkRun,
     refreshDrawer: onRefresh,
     selectWorkspacePane: onSelectWorkspacePane,
     closeWorkspacePane: onCloseWorkspacePane,
     openThread: onOpenThread,
     openTriageRun: onOpenTriageRun,
     vaultUnarchiveRun: onVaultUnarchiveRun,
-    bulkTriageRuns: onBulkTriageRuns,
-    selectTool: onSelectTool,
-    startIssueConductor: onStartIssueConductor,
   } = actions;
 
-  // Drawer-local filter, search, bucket, vault, bulk, and expansion state
-  const [threadBucket, setThreadBucket] = useState<
-    "active" | "parked" | "snoozed" | "settled" | "vault"
-  >("active");
-  const [drawerSubFilter, setDrawerSubFilter] = useState<"all" | "active" | "waiting">("all");
-  const [drawerSort, setDrawerSort] = useState<"updated" | "created">("updated");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [ftsHits, setFtsHits] = useState<Record<string, RunSearchHit>>({});
+  // Desktop-parity drawer state: footer bucket, persisted scope filter, persisted collapsed workspaces
+  const [footerBucket, setFooterBucket] = useState<NavFooterBucket>("active");
+  const [navScope, setNavScope] = useState<DrawerSubFilter>("all");
+  const [collapsedWs, setCollapsedWs] = useState<Record<string, boolean>>({});
   const [vaultRuns, setVaultRuns] = useState<RunRecord[]>([]);
   const [vaultLoading, setVaultLoading] = useState(false);
-  const [bulkMode, setBulkMode] = useState(false);
-  const [bulkSelected, setBulkSelected] = useState<Record<string, boolean>>({});
-  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
-  const [issuesExpanded, setIssuesExpanded] = useState(false);
   const [expandedChildrenByParent, setExpandedChildrenByParent] = useState<
     Record<string, boolean>
   >({});
   const [showAllSubsByParent, setShowAllSubsByParent] = useState<Record<string, boolean>>({});
+
+  // Hydrate persisted scope & collapsed workspaces once
+  useEffect(() => {
+    let alive = true;
+    void SecureStore.getItemAsync(NAV_SCOPE_KEY)
+      .then((val) => {
+        if (!alive) return;
+        if (val === "active" || val === "waiting" || val === "all") {
+          setNavScope(val);
+        }
+      })
+      .catch(() => {});
+    void SecureStore.getItemAsync(COLLAPSED_WS_KEY)
+      .then((raw) => {
+        if (!alive || !raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const map: Record<string, boolean> = {};
+          for (const ws of parsed) {
+            if (typeof ws === "string") map[ws] = true;
+          }
+          setCollapsedWs(map);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const updateNavScope = useCallback((next: DrawerSubFilter) => {
+    setNavScope(next);
+    void SecureStore.setItemAsync(NAV_SCOPE_KEY, next).catch(() => {});
+  }, []);
+
+  const toggleWsCollapsed = useCallback((ws: string) => {
+    void Haptics.selectionAsync();
+    setCollapsedWs((prev) => {
+      const next = { ...prev };
+      if (next[ws]) delete next[ws];
+      else next[ws] = true;
+      void SecureStore.setItemAsync(COLLAPSED_WS_KEY, JSON.stringify(Object.keys(next))).catch(
+        () => {},
+      );
+      return next;
+    });
+  }, []);
 
   // Drag-to-workspace state & refs
   const [drawerDrag, setDrawerDrag] = useState<{
@@ -429,26 +497,22 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
   >({});
   const drawerDragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
 
-  // Keep latest values in refs for PanResponder & stable row handlers
   const drawerWidthRef = useRef(drawerWidth);
   drawerWidthRef.current = drawerWidth;
   const workspacesRef = useRef(workspaces);
   workspacesRef.current = workspaces;
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
-  const bulkModeRef = useRef(bulkMode);
-  bulkModeRef.current = bulkMode;
-  const threadBucketRef = useRef(threadBucket);
-  threadBucketRef.current = threadBucket;
+  const footerBucketRef = useRef(footerBucket);
+  footerBucketRef.current = footerBucket;
 
   const vaultSeqRef = useRef(0);
-  const ftsSeqRef = useRef(0);
 
   const loadVaultArchived = useCallback(async () => {
     const seq = ++vaultSeqRef.current;
     setVaultLoading(true);
     try {
-      const res = await duetApi.vaultArchivedList(activeHost, searchQuery.trim());
+      const res = await duetApi.vaultArchivedList(activeHost, "");
       if (seq !== vaultSeqRef.current) return;
       setVaultRuns(res.runs ?? []);
     } catch {
@@ -457,42 +521,12 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     } finally {
       if (seq === vaultSeqRef.current) setVaultLoading(false);
     }
-  }, [activeHost, searchQuery]);
+  }, [activeHost]);
 
   useEffect(() => {
-    if (!drawerOpen || threadBucket !== "vault") return;
-    const delay = searchQuery.trim().length > 0 ? 240 : 0;
-    const timer = setTimeout(() => {
-      void loadVaultArchived();
-    }, delay);
-    return () => clearTimeout(timer);
-  }, [drawerOpen, threadBucket, searchQuery, loadVaultArchived]);
-
-  // Debounced FTS5 full-text search across thread messages & tool outputs
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const q = searchQuery.trim();
-    if (q.length < 2) {
-      ftsSeqRef.current += 1;
-      setFtsHits({});
-      return;
-    }
-    const seq = ++ftsSeqRef.current;
-    const timer = setTimeout(() => {
-      void duetApi
-        .searchRuns(activeHost, q)
-        .then((hits) => {
-          if (seq !== ftsSeqRef.current) return;
-          const map: Record<string, RunSearchHit> = {};
-          for (const h of hits ?? []) {
-            if (h?.run?.id) map[h.run.id] = h;
-          }
-          setFtsHits(map);
-        })
-        .catch(() => {});
-    }, 240);
-    return () => clearTimeout(timer);
-  }, [activeHost, drawerOpen, searchQuery]);
+    if (!drawerOpen || footerBucket !== "vault") return;
+    void loadVaultArchived();
+  }, [drawerOpen, footerBucket, loadVaultArchived]);
 
   const clearDrawerPendingHold = useCallback(() => {
     if (drawerPendingTimerRef.current) {
@@ -609,7 +643,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [clearDrawerPendingHold, measureDrawerDropTargets, drawerDragPos],
   );
 
-  // Swipe left on drawer to dismiss smoothly, OR track a lifted thread row onto workspace drop targets
   const drawerPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponderCapture: () => Boolean(drawerDragRef.current),
@@ -679,7 +712,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     () =>
       drawerAnim.interpolate({
         inputRange: [0, 1],
-        outputRange: [0, 0.56],
+        outputRange: [0, 0.52],
       }),
     [drawerAnim],
   );
@@ -705,38 +738,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     return { sides, subs };
   }, [drawerOpen, runs]);
 
-  const filteredRuns = useMemo(() => {
-    if (!drawerOpen) return EMPTY_RUNS;
-    const ftsMap: Record<string, boolean> = {};
-    for (const k of Object.keys(ftsHits)) ftsMap[k] = true;
-    return filterDrawerRuns({
-      runs,
-      vaultRuns,
-      threadBucket,
-      selectedWsFilter,
-      drawerSubFilter,
-      drawerSort,
-      parkedRunIds,
-      unreadRunIds,
-      searchQuery,
-      ftsHits: ftsMap,
-      now: nowMs,
-    });
-  }, [
-    drawerOpen,
-    runs,
-    vaultRuns,
-    threadBucket,
-    selectedWsFilter,
-    drawerSubFilter,
-    drawerSort,
-    parkedRunIds,
-    unreadRunIds,
-    searchQuery,
-    ftsHits,
-    nowMs,
-  ]);
-
   const activeCounts = useMemo(
     () =>
       drawerOpen
@@ -745,22 +746,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [drawerOpen, runs, parkedRunIds, unreadRunIds, nowMs],
   );
 
-  const drawerScopeCounts = useMemo(
-    () =>
-      drawerOpen
-        ? computeDrawerScopeCounts({
-            runs,
-            threadBucket,
-            selectedWsFilter,
-            parkedRunIds,
-            unreadRunIds,
-            now: nowMs,
-          })
-        : EMPTY_SCOPE_COUNTS,
-    [drawerOpen, runs, threadBucket, selectedWsFilter, parkedRunIds, unreadRunIds, nowMs],
-  );
-
-  const drawerWaitingTriage = useMemo(
+  const waitingTriage = useMemo(
     () =>
       drawerOpen
         ? computeNextWaitingRun(runs, openRunId, unreadRunIds, parkedRunIds, nowMs)
@@ -768,24 +754,79 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [drawerOpen, runs, openRunId, unreadRunIds, parkedRunIds, nowMs],
   );
 
-  const handleBulkAction = useCallback(
-    async (action: DrawerBulkAction) => {
-      const ids = Object.keys(bulkSelected).filter((k) => bulkSelected[k]);
-      if (ids.length === 0) return;
-      if (action === "delete" && !confirmBulkDelete) {
-        setConfirmBulkDelete(true);
-        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-        return;
-      }
-      setConfirmBulkDelete(false);
-      const ok = await onBulkTriageRuns(ids, action);
-      if (ok) {
-        setBulkSelected({});
-        setBulkMode(false);
-      }
-    },
-    [bulkSelected, confirmBulkDelete, onBulkTriageRuns],
+  const shelfModel = useMemo(
+    () =>
+      drawerOpen
+        ? buildDrawerWorkspaceShelves({
+            workspaces,
+            runs,
+            workspacePanesByWs,
+            parkedRunIds,
+            unreadRunIds,
+            scope: navScope,
+            now: nowMs,
+          })
+        : {
+            shelves: [] as DrawerWorkspaceShelf[],
+            activeThreadCount: 0,
+            waitingThreadCount: 0,
+            runningThreadCount: 0,
+            totalVisibleItems: 0,
+          },
+    [drawerOpen, workspaces, runs, workspacePanesByWs, parkedRunIds, unreadRunIds, navScope, nowMs],
   );
+
+  const shelfRows = useMemo<DrawerListRow[]>(() => {
+    if (!drawerOpen || footerBucket !== "active") return [];
+    const out: DrawerListRow[] = [];
+    if (navScope !== "all" && shelfModel.totalVisibleItems === 0) {
+      out.push({ type: "empty_scope", id: "empty_scope" });
+      return out;
+    }
+    for (const shelf of shelfModel.shelves) {
+      const isHome = shelf.ws === "home";
+      const isActiveWs = shelf.ws === activeWorkspace;
+      const isCollapsed = navScope === "all" && Boolean(collapsedWs[shelf.ws]);
+      out.push({
+        type: "ws_header",
+        id: `ws::${shelf.ws}`,
+        shelf,
+        isHome,
+        isActiveWs,
+        isCollapsed,
+      });
+      if (!isCollapsed) {
+        for (const pane of shelf.panes) {
+          out.push({
+            type: "pane",
+            id: `pane::${shelf.ws}::${pane.id}`,
+            pane,
+            ws: shelf.ws,
+          });
+        }
+        for (const run of shelf.runs) {
+          out.push({
+            type: "thread",
+            id: `run::${run.id}`,
+            run,
+            ws: shelf.ws,
+          });
+        }
+      }
+    }
+    return out;
+  }, [drawerOpen, footerBucket, navScope, shelfModel, activeWorkspace, collapsedWs]);
+
+  const bucketListRuns = useMemo(() => {
+    if (!drawerOpen || footerBucket === "active") return EMPTY_RUNS;
+    if (footerBucket === "vault") return vaultRuns;
+    return filterBucketRuns({
+      runs,
+      bucket: footerBucket,
+      parkedRunIds,
+      now: nowMs,
+    });
+  }, [drawerOpen, footerBucket, vaultRuns, runs, parkedRunIds, nowMs]);
 
   const handleVaultRestore = useCallback(
     (runId: string) => {
@@ -798,12 +839,10 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [onVaultUnarchiveRun],
   );
 
-  // Stable row handlers so memoized DrawerThreadRow instances don't churn
   const handleRowPressIn = useCallback(
     (run: RunRecord, title: string, evt: GestureResponderEvent) => {
       if (
-        bulkModeRef.current ||
-        threadBucketRef.current === "vault" ||
+        footerBucketRef.current !== "active" ||
         workspacesRef.current.length < 2 ||
         drawerDragRef.current
       ) {
@@ -828,12 +867,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
 
   const handleRowPress = useCallback((run: RunRecord) => {
     if (drawerSuppressPressRef.current || drawerDragRef.current) return;
-    if (bulkModeRef.current) {
-      void Haptics.selectionAsync();
-      setBulkSelected((prev) => ({ ...prev, [run.id]: !prev[run.id] }));
-      return;
-    }
-    if (threadBucketRef.current === "vault") return;
     void actionsRef.current.openThread(run);
   }, []);
 
@@ -855,12 +888,164 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     void actionsRef.current.openThread(run);
   }, []);
 
-  const hasSearchQuery = searchQuery.trim().length >= 2;
-  const isVaultBucket = threadBucket === "vault";
   const liftedRunId = drawerDrag?.run.id ?? null;
 
-  const renderThreadItem = useCallback(
-    ({ item: run }: { item: RunRecord }) => {
+  const renderShelfRow = useCallback(
+    ({ item }: { item: DrawerListRow }) => {
+      if (item.type === "empty_scope") {
+        return (
+          <View style={styles.scopeEmpty}>
+            <Text style={[styles.scopeEmptyTxt, { color: theme.textMuted }]}>
+              {navScope === "waiting"
+                ? "Nothing waiting on you right now."
+                : "All quiet — no active threads right now."}
+            </Text>
+            <Pressable
+              hitSlop={8}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                updateNavScope("all");
+              }}
+            >
+              <Text style={[styles.scopeEmptyLink, { color: theme.accent }]}>Show all</Text>
+            </Pressable>
+          </View>
+        );
+      }
+
+      if (item.type === "ws_header") {
+        const { shelf, isHome, isActiveWs, isCollapsed } = item;
+        return (
+          <View style={styles.wsRow}>
+            <Pressable
+              hitSlop={8}
+              style={styles.wsToggleBtn}
+              onPress={() => toggleWsCollapsed(shelf.ws)}
+              accessibilityLabel={isCollapsed ? `Expand ${shelf.ws}` : `Collapse ${shelf.ws}`}
+            >
+              <Text style={[styles.wsCaret, { color: theme.textDim }]}>
+                {isCollapsed ? "▸" : "▾"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              style={({ pressed }) => [styles.wsHit, pressStyle(pressed, 0.96)]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onSelectWorkspace(shelf.ws);
+              }}
+            >
+              {isHome && (
+                <Text style={[styles.wsHomeGlyph, { color: isActiveWs ? theme.text : theme.textMuted }]}>
+                  ⌂
+                </Text>
+              )}
+              <Text
+                style={[
+                  styles.wsName,
+                  {
+                    color: isActiveWs ? theme.text : theme.textMuted,
+                    fontWeight: isActiveWs ? "600" : "500",
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {isHome ? "Home" : shelf.ws}
+              </Text>
+              {isCollapsed && shelf.totalItems > 0 && (
+                <Text style={[styles.wsCnt, { color: theme.textDim }]}>{shelf.totalItems}</Text>
+              )}
+              {isCollapsed && shelf.hasUrgent && (
+                <View style={[styles.wsDot, { backgroundColor: theme.warn }]} />
+              )}
+              {isCollapsed && !shelf.hasUrgent && shelf.hasWorking && (
+                <View style={[styles.wsDot, { backgroundColor: theme.accent }]} />
+              )}
+            </Pressable>
+
+            {shelf.hasDone && (
+              <Pressable
+                hitSlop={6}
+                style={({ pressed }) => [styles.wsActBtn, pressStyle(pressed, 0.9)]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onSweepWorkspace(shelf.ws);
+                }}
+                accessibilityLabel={`Settle finished threads in ${shelf.ws}`}
+              >
+                <Text style={[styles.wsSweepTxt, { color: theme.ok }]}>✓</Text>
+              </Pressable>
+            )}
+
+            <Pressable
+              hitSlop={6}
+              style={({ pressed }) => [styles.wsActBtn, pressStyle(pressed, 0.9)]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onStartBlankChat(shelf.ws);
+              }}
+              accessibilityLabel={`New chat in ${shelf.ws}`}
+            >
+              <Text style={[styles.wsAddTxt, { color: theme.textMuted }]}>+</Text>
+            </Pressable>
+          </View>
+        );
+      }
+
+      if (item.type === "pane") {
+        const { pane } = item;
+        const focused = activePaneId === pane.id;
+        const badge = paneKindToBadge(pane.kind);
+        return (
+          <View style={styles.wsItemWrap}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.navItem,
+                focused && { backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.985),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onClose();
+                onSelectWorkspacePane(pane);
+              }}
+            >
+              <View
+                style={[
+                  styles.navItemRail,
+                  { backgroundColor: focused ? theme.accent : theme.borderStrong },
+                ]}
+              />
+              <NavKindPill kind={badge} theme={theme} />
+              <Text
+                style={[
+                  styles.navItemTitle,
+                  {
+                    color: focused ? theme.text : theme.textSoft,
+                    fontWeight: focused ? "500" : "400",
+                  },
+                ]}
+                numberOfLines={1}
+              >
+                {pane.title}
+              </Text>
+              <Pressable
+                hitSlop={8}
+                style={styles.navItemMore}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  onCloseWorkspacePane(pane);
+                }}
+              >
+                <Text style={[styles.paneCloseTxt, { color: theme.textDim }]}>×</Text>
+              </Pressable>
+            </Pressable>
+          </View>
+        );
+      }
+
+      const run = item.run;
       const childSides = childrenByParent.sides.get(run.id) ?? EMPTY_RUNS;
       const childSubs = childrenByParent.subs.get(run.id) ?? EMPTY_RUNS;
       const liveChildSubs = childSubs.filter(
@@ -870,214 +1055,141 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
         childSides.some((c) => c.id === openRunId) || childSubs.some((c) => c.id === openRunId);
       const childrenExpanded =
         expandedChildrenByParent[run.id] ?? (liveChildSubs > 0 || isChildSelected);
+
       return (
         <DrawerThreadRow
           run={run}
           selected={openRunId === run.id && !activeTool}
           isUnread={Boolean(unreadRunIds[run.id])}
-          isBulkChecked={Boolean(bulkSelected[run.id])}
-          bulkMode={bulkMode}
-          isVault={isVaultBucket}
-          hitSnippet={hasSearchQuery ? ftsHits[run.id]?.snippet || "" : ""}
           isLifted={liftedRunId === run.id}
+          drawerOpen={drawerOpen}
           childSides={childSides}
           childSubs={childSubs}
           openRunId={openRunId}
           activeTool={activeTool}
           childrenExpanded={childrenExpanded}
           showAllSubs={Boolean(showAllSubsByParent[run.id])}
-          nowMs={nowMs}
           theme={theme}
           onRowPressIn={handleRowPressIn}
           onRowPressOut={handleRowPressOut}
           onRowPress={handleRowPress}
           onToggleChildren={handleToggleChildren}
           onToggleShowAllSubs={handleToggleShowAllSubs}
-          onVaultRestore={handleVaultRestore}
           onOpenTriage={onOpenTriageRun}
           onOpenChildThread={handleOpenChildThread}
         />
       );
     },
     [
+      navScope,
+      theme,
+      updateNavScope,
+      toggleWsCollapsed,
+      onSelectWorkspace,
+      onSweepWorkspace,
+      onStartBlankChat,
+      activePaneId,
+      onClose,
+      onSelectWorkspacePane,
+      onCloseWorkspacePane,
       childrenByParent,
       openRunId,
       activeTool,
       unreadRunIds,
-      bulkSelected,
-      bulkMode,
-      isVaultBucket,
-      hasSearchQuery,
-      ftsHits,
       liftedRunId,
+      drawerOpen,
       expandedChildrenByParent,
       showAllSubsByParent,
-      nowMs,
-      theme,
       handleRowPressIn,
       handleRowPressOut,
       handleRowPress,
       handleToggleChildren,
       handleToggleShowAllSubs,
-      handleVaultRestore,
       onOpenTriageRun,
       handleOpenChildThread,
     ],
   );
 
-  const listHeader = useMemo(() => {
-    const drawerPanes =
-      threadBucket === "active" && drawerSubFilter === "all"
-        ? selectedWsFilter
-          ? workspacePanesByWs[selectedWsFilter] ?? []
-          : Object.values(workspacePanesByWs).flat()
-        : [];
-    if (drawerPanes.length === 0 && issues.length === 0) return undefined;
-    return (
-      <>
-        {drawerPanes.length > 0 && (
-          <View
-            style={[
-              styles.issuesBox,
-              { backgroundColor: theme.bgCard, borderColor: theme.border, marginBottom: 8 },
-            ]}
-          >
-            <View style={styles.issuesHead}>
-              <Text style={[styles.issuesTitle, { color: theme.text }]}>
-                Open Panes ({drawerPanes.length})
-              </Text>
-            </View>
-            {drawerPanes.map((pane) => {
-              const focused = activePaneId === pane.id;
-              return (
-                <Pressable
-                  key={pane.id}
-                  style={[
-                    styles.issueRow,
-                    { borderTopColor: theme.border, alignItems: "center" },
-                    focused && { backgroundColor: theme.accentBg },
-                  ]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    onClose();
-                    onSelectWorkspacePane(pane);
-                  }}
-                >
-                  <View style={[styles.issueBadge, { backgroundColor: theme.bgElevated }]}>
-                    <Text style={[styles.issueBadgeTxt, { color: theme.ok }]}>
-                      {pane.kind.toUpperCase()}
-                    </Text>
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
-                      {pane.title}
-                    </Text>
-                  </View>
-                  <Pressable
-                    hitSlop={8}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      onCloseWorkspacePane(pane);
-                    }}
-                  >
-                    <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>
-                      ×
-                    </Text>
-                  </Pressable>
-                </Pressable>
-              );
-            })}
+  const renderBucketItem = useCallback(
+    ({ item: r }: { item: RunRecord }) => {
+      const wsLabel = !r.workspace || r.workspace === "home" ? "Home" : `/${r.workspace}`;
+      const wakeSuffix =
+        footerBucket === "snoozed" && r.snoozed_until
+          ? ` · wakes ${formatShortWakeTime(r.snoozed_until)}`
+          : "";
+      return (
+        <Pressable
+          style={({ pressed }) => [styles.bucketRow, pressStyle(pressed, 0.98)]}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            if (footerBucket === "parked") {
+              onToggleParkRun(r.id);
+            } else if (footerBucket === "snoozed") {
+              void onWakeRun(r.id);
+            } else if (footerBucket === "settled") {
+              void onReopenRun(r);
+            } else if (footerBucket === "vault") {
+              handleVaultRestore(r.id);
+            }
+          }}
+        >
+          <View style={styles.bucketHit}>
+            <Text style={[styles.bucketName, { color: theme.textSoft }]} numberOfLines={1}>
+              {runDisplayTitle(r)}
+            </Text>
+            <Text style={[styles.bucketMeta, { color: theme.textDim }]} numberOfLines={1}>
+              {wsLabel}
+              {wakeSuffix}
+            </Text>
           </View>
-        )}
-        {issues.length > 0 ? (
-          <View
-            style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border }]}
-          >
+          {footerBucket === "vault" ? (
             <Pressable
-              style={styles.issuesHead}
-              onPress={() => setIssuesExpanded((v) => !v)}
+              style={[
+                styles.vaultRestoreBtn,
+                { borderColor: theme.accent, backgroundColor: theme.accentBg },
+              ]}
+              onPress={() => handleVaultRestore(r.id)}
             >
-              <Text style={[styles.issuesTitle, { color: theme.text }]}>
-                Open Issues ({issues.length})
-              </Text>
-              <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>
-                {issuesExpanded ? "Hide ▾" : "Show ›"}
-              </Text>
+              <Text style={[styles.vaultRestoreTxt, { color: theme.accent }]}>Restore</Text>
             </Pressable>
-            {issuesExpanded &&
-              issues.slice(0, 6).map((iss) => {
-                const src = (iss.source || "github").toLowerCase();
-                const badge =
-                  src === "linear"
-                    ? "LIN"
-                    : src === "gitlab"
-                      ? "GL"
-                      : src === "jira"
-                        ? "JIRA"
-                        : "GH";
-                const refKey = iss.key || `#${iss.number}`;
-                return (
-                  <View
-                    key={`${src}-${refKey}-${iss.title}`}
-                    style={[styles.issueRow, { borderTopColor: theme.border }]}
-                  >
-                    <View style={[styles.issueBadge, { backgroundColor: theme.accentBg }]}>
-                      <Text style={[styles.issueBadgeTxt, { color: theme.accent }]}>{badge}</Text>
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
-                        {refKey} {iss.title}
-                      </Text>
-                    </View>
-                    <Pressable
-                      style={[styles.issueActBtn, { backgroundColor: theme.accent }]}
-                      onPress={() =>
-                        confirmStartIssueConductor(iss, (prompt) =>
-                          onStartIssueConductor(iss.workspace || "home", prompt, defaultProvider),
-                        )
-                      }
-                    >
-                      <Text style={[styles.issueActTxt, { color: theme.accentText }]}>Run</Text>
-                    </Pressable>
-                  </View>
-                );
-              })}
-          </View>
-        ) : null}
-      </>
-    );
-  }, [
-    threadBucket,
-    drawerSubFilter,
-    selectedWsFilter,
-    workspacePanesByWs,
-    activePaneId,
-    issues,
-    issuesExpanded,
-    theme,
-    defaultProvider,
-    onClose,
-    onSelectWorkspacePane,
-    onCloseWorkspacePane,
-    onStartIssueConductor,
-  ]);
-
-  const listEmpty = useMemo(
-    () => (
-      <View style={styles.emptyState}>
-        {vaultLoading && threadBucket === "vault" ? (
-          <ActivityIndicator color={theme.accent} />
-        ) : (
-          <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-            No {threadBucket} threads here.
-          </Text>
-        )}
-      </View>
-    ),
-    [vaultLoading, threadBucket, theme.accent, theme.textMuted],
+          ) : (
+            <Pressable
+              hitSlop={8}
+              style={styles.navItemMore}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                void Haptics.selectionAsync();
+                onOpenTriageRun(r);
+              }}
+            >
+              <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
+            </Pressable>
+          )}
+        </Pressable>
+      );
+    },
+    [
+      footerBucket,
+      theme,
+      onToggleParkRun,
+      onWakeRun,
+      onReopenRun,
+      handleVaultRestore,
+      onOpenTriageRun,
+    ],
   );
 
   if (!drawerOpen) return null;
+
+  const waitingCount = waitingTriage.waiting.length;
+  const bucketTitle =
+    footerBucket === "settled"
+      ? "Settled"
+      : footerBucket === "snoozed"
+        ? "Snoozed"
+        : footerBucket === "parked"
+          ? "Parked"
+          : "Vault";
 
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
@@ -1093,7 +1205,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           {
             width: drawerWidth,
             backgroundColor: theme.bg,
-            borderRightColor: theme.borderStrong,
+            borderRightColor: theme.border,
             transform: [{ translateX: drawerTranslateX }],
           },
         ]}
@@ -1109,204 +1221,195 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           }}
         >
           <SafeAreaView style={styles.safe} edges={["top", "bottom"]}>
-            {/* Drawer Header: Machine Switcher + New Chat */}
-            <View style={[styles.drawerHead, { borderBottomColor: theme.border }]}>
-              <Pressable
-                style={[
-                  styles.hostPill,
-                  { borderColor: theme.border, backgroundColor: theme.bgCard },
-                ]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onClose();
-                  onOpenConnect();
-                }}
-              >
-                <StatusDot color={connected ? theme.ok : theme.warn} size={6} />
-                <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
-                  {activeHost.name}
-                </Text>
-                <Text style={[styles.hostCaret, { color: theme.textMuted }]}>▾</Text>
-              </Pressable>
-              <Pressable
-                style={[
-                  styles.newBtn,
-                  {
-                    backgroundColor: theme.bgElevated,
-                    borderColor: theme.border,
-                    borderWidth: 1,
-                  },
-                ]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onClose();
-                  onOpenPalette();
-                }}
-              >
-                <Text style={[styles.newBtnTxt, { color: theme.accent }]}>⌘K</Text>
-              </Pressable>
-              <Pressable
-                style={[styles.newBtn, { backgroundColor: theme.accent }]}
-                onPress={onStartBlankChat}
-              >
-                <Text style={[styles.newBtnTxt, { color: theme.accentText }]}>+ Chat</Text>
-              </Pressable>
-            </View>
-
-            {/* FTS5 Search + Select Mode */}
-            <View style={styles.filterBlock}>
-              <View
-                style={{
-                  flex: 1,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  position: "relative",
-                }}
-              >
-                <TextInput
+            {/* === SIDEBAR HEADER (Matching Desktop .nav-head) === */}
+            <View style={[styles.navHead, { borderBottomColor: theme.border }]}>
+              <View style={styles.navBrand}>
+                <View
                   style={[
-                    styles.searchInput,
-                    {
-                      flex: 1,
-                      paddingRight: searchQuery.length > 0 ? 28 : 10,
-                      backgroundColor: theme.bgInput,
-                      borderColor: theme.border,
-                      color: theme.text,
-                    },
+                    styles.brandGlyph,
+                    { backgroundColor: theme.accentBg, borderColor: theme.borderStrong },
                   ]}
-                  placeholder="Search threads & messages…"
-                  placeholderTextColor={theme.textDim}
-                  value={searchQuery}
-                  onChangeText={setSearchQuery}
-                />
-                {searchQuery.length > 0 && (
-                  <Pressable
-                    hitSlop={8}
-                    style={{ position: "absolute", right: 8, padding: 2 }}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      setSearchQuery("");
-                    }}
-                  >
-                    <Text style={{ color: theme.textMuted, fontSize: 16 }}>×</Text>
-                  </Pressable>
-                )}
-              </View>
-              {threadBucket !== "vault" && (
+                >
+                  <Text style={[styles.brandGlyphTxt, { color: theme.accent }]}>d</Text>
+                </View>
+                <Text style={[styles.brandName, { color: theme.text }]}>duet</Text>
+                {!connected && <StatusDot color={theme.err} size={6} />}
                 <Pressable
-                  style={[
-                    styles.bucketBtn,
-                    {
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: bulkMode ? theme.accent : theme.border,
-                      backgroundColor: bulkMode ? theme.accentBg : theme.bgCard,
-                    },
+                  style={({ pressed }) => [
+                    styles.machinePill,
+                    { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                    pressStyle(pressed, 0.95),
                   ]}
                   onPress={() => {
                     void Haptics.selectionAsync();
-                    setBulkMode((v) => !v);
-                    setBulkSelected({});
-                    setConfirmBulkDelete(false);
+                    onClose();
+                    onOpenConnect();
                   }}
                 >
-                  <Text
-                    style={[
-                      styles.bucketTxt,
-                      { color: bulkMode ? theme.accent : theme.textMuted },
-                    ]}
-                  >
-                    {bulkMode ? "Done" : "Select"}
+                  <StatusDot color={connected ? theme.ok : theme.warn} size={5.5} />
+                  <Text style={[styles.machinePillTxt, { color: theme.textSoft }]} numberOfLines={1}>
+                    {activeHost.name}
                   </Text>
                 </Pressable>
-              )}
+              </View>
+
+              <View style={styles.navHeadActions}>
+                <Pressable
+                  style={({ pressed }) => [styles.navIconBtn, pressStyle(pressed, 0.9)]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                    onOpenPalette();
+                  }}
+                  accessibilityLabel="Command Palette"
+                >
+                  <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>⌕</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.navIconBtn, pressStyle(pressed, 0.9)]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                    onOpenOverview();
+                  }}
+                  accessibilityLabel="Open Spatial Overview"
+                >
+                  <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>⊞</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.navIconBtn, pressStyle(pressed, 0.9)]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                  }}
+                  accessibilityLabel="Hide Navigator"
+                >
+                  <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>◧</Text>
+                </Pressable>
+              </View>
             </View>
 
-            {/* Global Waiting Triage Banner (matching Desktop Navigator) */}
-            {drawerWaitingTriage.waiting.length > 0 && drawerWaitingTriage.next && (
-              <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
+            {/* === HONEST TRIAGE PILL + CALM SCOPE BAR (Matching Desktop .nav-triage-wrap) === */}
+            <View style={styles.navTriageWrap}>
+              {waitingCount > 0 && waitingTriage.next ? (
                 <Pressable
                   style={({ pressed }) => [
-                    {
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.warn,
-                      backgroundColor: theme.warnBg,
-                    },
+                    styles.triageBtn,
+                    { borderColor: theme.warn, backgroundColor: theme.warnBg },
                     pressStyle(pressed, 0.97),
                   ]}
                   onPress={() => {
-                    if (drawerWaitingTriage.next) void onOpenThread(drawerWaitingTriage.next);
+                    void Haptics.selectionAsync();
+                    if (waitingTriage.next) void onOpenThread(waitingTriage.next);
                   }}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <PulseDot color={theme.warn} size={7} active={drawerOpen} />
-                    <Text style={{ color: theme.warn, fontSize: 12, fontWeight: "700" }}>
-                      {drawerWaitingTriage.waiting.length} waiting
-                    </Text>
-                  </View>
-                  <Text style={{ color: theme.warn, fontSize: 11, fontWeight: "600" }}>Jump →</Text>
+                  <PulseDot color={theme.warn} size={6} active={drawerOpen} />
+                  <Text style={[styles.triageBtnTxt, { color: theme.warn }]}>
+                    {waitingCount} waiting
+                  </Text>
+                  <View style={{ flex: 1 }} />
+                  <Text style={[styles.triageArrow, { color: theme.warn }]}>→</Text>
                 </Pressable>
-              </View>
-            )}
+              ) : (
+                <View style={[styles.triageClear, { borderColor: theme.border }]}>
+                  <Text style={[styles.triageClearIco, { color: theme.ok }]}>✓</Text>
+                  <Text style={[styles.triageClearTxt, { color: theme.textMuted }]}>All clear</Text>
+                  {shelfModel.runningThreadCount > 0 && (
+                    <Text style={[styles.triageWorkingTxt, { color: theme.textDim }]}>
+                      · {shelfModel.runningThreadCount} working
+                    </Text>
+                  )}
+                </View>
+              )}
 
-            {/* Bucket Tabs: Active / Parked / Snoozed / Settled / Vault */}
-            <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
-              <View
-                style={[
-                  styles.bucketSeg,
-                  { backgroundColor: theme.bgCard, borderColor: theme.border },
-                ]}
-              >
-                {(
-                  [
-                    { id: "active", label: `Active ${activeCounts.working}` },
-                    {
-                      id: "parked",
-                      label: `Park${activeCounts.parked ? ` ${activeCounts.parked}` : ""}`,
-                    },
-                    {
-                      id: "snoozed",
-                      label: `Snooze${activeCounts.snoozed ? ` ${activeCounts.snoozed}` : ""}`,
-                    },
-                    { id: "settled", label: `✓ ${activeCounts.settled}` },
-                    { id: "vault", label: "Vault" },
-                  ] as const
-                ).map((b) => {
-                  const on = threadBucket === b.id;
-                  return (
-                    <Pressable
-                      key={b.id}
+              {footerBucket === "active" && (
+                <View
+                  style={[
+                    styles.scopeBar,
+                    { backgroundColor: theme.bgCard, borderColor: theme.border },
+                  ]}
+                >
+                  <Pressable
+                    style={[
+                      styles.scopeBtn,
+                      navScope === "all" && { backgroundColor: theme.bgElevated },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      updateNavScope("all");
+                    }}
+                  >
+                    <Text
                       style={[
-                        styles.bucketBtn,
-                        { flex: 1, alignItems: "center" },
-                        on && { backgroundColor: theme.bgElevated },
+                        styles.scopeBtnTxt,
+                        { color: navScope === "all" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      All
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={[
+                      styles.scopeBtn,
+                      navScope === "active" && { backgroundColor: theme.bgElevated },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      updateNavScope(navScope === "active" ? "all" : "active");
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.scopeBtnTxt,
+                        { color: navScope === "active" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      Active
+                    </Text>
+                    {shelfModel.activeThreadCount > 0 && (
+                      <View style={[styles.scopeCnt, { backgroundColor: theme.bg }]}>
+                        <Text style={[styles.scopeCntTxt, { color: theme.textSoft }]}>
+                          {shelfModel.activeThreadCount}
+                        </Text>
+                      </View>
+                    )}
+                  </Pressable>
+
+                  {(shelfModel.waitingThreadCount > 0 || navScope === "waiting") && (
+                    <Pressable
+                      style={[
+                        styles.scopeBtn,
+                        navScope === "waiting" && { backgroundColor: theme.bgElevated },
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        setThreadBucket(b.id);
-                        setBulkSelected({});
+                        updateNavScope(navScope === "waiting" ? "all" : "waiting");
                       }}
                     >
                       <Text
-                        style={[styles.bucketTxt, { color: on ? theme.text : theme.textMuted }]}
-                        numberOfLines={1}
+                        style={[
+                          styles.scopeBtnTxt,
+                          { color: navScope === "waiting" ? theme.warn : theme.textMuted },
+                        ]}
                       >
-                        {b.label}
+                        Waiting
                       </Text>
+                      {shelfModel.waitingThreadCount > 0 && (
+                        <View style={[styles.scopeCnt, { backgroundColor: theme.warnBg }]}>
+                          <Text style={[styles.scopeCntTxt, { color: theme.warn }]}>
+                            {shelfModel.waitingThreadCount}
+                          </Text>
+                        </View>
+                      )}
                     </Pressable>
-                  );
-                })}
-              </View>
+                  )}
+                </View>
+              )}
             </View>
 
-            {/* Workspace Chips (expands into full wrap drop-target grid while dragging a session) */}
-            {drawerDrag ? (
+            {/* === DRAG-TO-WORKSPACE DROP TARGETS (only shown while dragging a thread) === */}
+            {drawerDrag && (
               <View
                 style={[
                   styles.drawerDropZone,
@@ -1354,200 +1457,230 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                             { color: isHover ? theme.accentText : theme.text },
                           ]}
                         >
-                          {ws === "home" ? "Home" : `/${ws}`}
+                          {ws === "home" ? "Home" : ws}
                         </Text>
                       </View>
                     );
                   })}
                 </View>
               </View>
+            )}
+
+            {/* === BODY: WORKSPACE SHELVES OR QUIET FOOTER BUCKET VIEW === */}
+            {footerBucket === "active" ? (
+              <FlatList
+                data={shelfRows}
+                keyExtractor={drawerRowKeyExtractor}
+                scrollEnabled={!drawerDrag}
+                contentContainerStyle={styles.wsScrollContent}
+                initialNumToRender={24}
+                maxToRenderPerBatch={16}
+                windowSize={7}
+                removeClippedSubviews
+                refreshControl={
+                  <RefreshControl
+                    refreshing={refreshing}
+                    onRefresh={onRefresh}
+                    tintColor={theme.accent}
+                    colors={[theme.accent]}
+                  />
+                }
+                renderItem={renderShelfRow}
+              />
             ) : (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={{ flexGrow: 0 }}
-                contentContainerStyle={styles.wsStrip}
-              >
-                <ChipPill
-                  label="All"
-                  active={!selectedWsFilter}
-                  tone="neutral"
-                  haptic
-                  style={styles.wsChipPad}
-                  textStyle={styles.wsChipTxt}
-                  onPress={() => onSelectWsFilter(null)}
-                />
-                {workspaces.map((ws) => {
-                  const active = selectedWsFilter === ws;
-                  return (
-                    <ChipPill
-                      key={ws}
-                      label={ws === "home" ? "Home" : `/${ws}`}
-                      active={active}
-                      tone="neutral"
-                      haptic
-                      style={styles.wsChipPad}
-                      textStyle={styles.wsChipTxt}
-                      onPress={() => onSelectWsFilter(active ? null : ws)}
-                    />
-                  );
-                })}
-              </ScrollView>
-            )}
-
-            {/* Scope filters (All / Active / Waiting — matching Desktop Navigator) & Sort */}
-            {!drawerDrag && threadBucket !== "vault" && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={{ flexGrow: 0 }}
-                contentContainerStyle={[styles.wsStrip, { paddingTop: 0, paddingBottom: 6 }]}
-              >
-                {(
-                  [
-                    { id: "all", label: "All" },
-                    {
-                      id: "active",
-                      label:
-                        drawerScopeCounts.activeScopeCount > 0
-                          ? `Active ${drawerScopeCounts.activeScopeCount}`
-                          : "Active",
-                    },
-                    {
-                      id: "waiting",
-                      label:
-                        drawerScopeCounts.waitingScopeCount > 0
-                          ? `Waiting ${drawerScopeCounts.waitingScopeCount}`
-                          : "Waiting",
-                    },
-                  ] as const
-                ).map((sf) => {
-                  const active = drawerSubFilter === sf.id;
-                  return (
-                    <ChipPill
-                      key={sf.id}
-                      label={sf.label}
-                      active={active}
-                      size="sm"
-                      haptic
-                      onPress={() => setDrawerSubFilter(active && sf.id !== "all" ? "all" : sf.id)}
-                    />
-                  );
-                })}
-                <ChipPill
-                  label={`⇅ ${drawerSort === "updated" ? "Updated" : "Created"}`}
-                  size="sm"
-                  haptic
-                  onPress={() => setDrawerSort((s) => (s === "updated" ? "created" : "updated"))}
-                />
-              </ScrollView>
-            )}
-
-            {/* Open Issues + Virtualized Thread List */}
-            <FlatList
-              data={filteredRuns}
-              keyExtractor={drawerKeyExtractor}
-              scrollEnabled={!drawerDrag}
-              contentContainerStyle={styles.listContent}
-              initialNumToRender={16}
-              maxToRenderPerBatch={14}
-              windowSize={7}
-              removeClippedSubviews
-              refreshControl={
-                <RefreshControl
-                  refreshing={refreshing}
-                  onRefresh={onRefresh}
-                  tintColor={theme.accent}
-                  colors={[theme.accent]}
-                />
-              }
-              ListHeaderComponent={listHeader}
-              ListEmptyComponent={listEmpty}
-              renderItem={renderThreadItem}
-            />
-
-            {/* Bulk Triage Bar (when Select Mode is active) */}
-            {bulkMode && Object.values(bulkSelected).some(Boolean) ? (
-              <View
-                style={[
-                  styles.drawerFoot,
-                  { borderTopColor: theme.border, flexWrap: "wrap", gap: 6 },
-                ]}
-              >
-                {(
-                  [
-                    {
-                      action: threadBucket === "settled" ? "reopen" : "settle",
-                      label: threadBucket === "settled" ? "Reopen" : "Settle",
-                      color: theme.text,
-                    },
-                    {
-                      action: threadBucket === "snoozed" ? "wake" : "snooze",
-                      label: threadBucket === "snoozed" ? "Wake" : "Snooze 1h",
-                      color: theme.warn,
-                    },
-                    { action: "vault_archive", label: "Vault", color: theme.textSoft },
-                    {
-                      action: "delete",
-                      label: confirmBulkDelete ? "Confirm Del" : "Delete",
-                      color: confirmBulkDelete ? "#fff" : theme.err,
-                      borderColor: theme.err,
-                      bg: confirmBulkDelete ? theme.err : "transparent",
-                    },
-                  ] as Array<{
-                    action: DrawerBulkAction;
-                    label: string;
-                    color: string;
-                    borderColor?: string;
-                    bg?: string;
-                  }>
-                ).map((btn) => (
+              <View style={styles.bucketView}>
+                <View style={[styles.bucketHead, { borderBottomColor: theme.border }]}>
                   <Pressable
-                    key={btn.action}
+                    hitSlop={8}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setFooterBucket("active");
+                    }}
+                  >
+                    <Text style={[styles.bucketBackTxt, { color: theme.accent }]}>← Workspaces</Text>
+                  </Pressable>
+
+                  <View style={styles.bucketHeadRight}>
+                    {(footerBucket === "settled" || footerBucket === "vault") && (
+                      <Pressable
+                        hitSlop={6}
+                        style={[
+                          styles.vaultSwitchBtn,
+                          {
+                            borderColor: footerBucket === "vault" ? theme.accent : theme.border,
+                            backgroundColor:
+                              footerBucket === "vault" ? theme.accentBg : "transparent",
+                          },
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setFooterBucket(footerBucket === "vault" ? "settled" : "vault");
+                        }}
+                      >
+                        <Text
+                          style={[
+                            styles.vaultSwitchTxt,
+                            { color: footerBucket === "vault" ? theme.accent : theme.textMuted },
+                          ]}
+                        >
+                          Vault
+                        </Text>
+                      </Pressable>
+                    )}
+                    <Text style={[styles.bucketTitleTxt, { color: theme.textMuted }]}>
+                      {bucketTitle}
+                    </Text>
+                  </View>
+                </View>
+
+                <FlatList
+                  data={bucketListRuns}
+                  keyExtractor={bucketRunKeyExtractor}
+                  contentContainerStyle={styles.bucketListContent}
+                  initialNumToRender={20}
+                  refreshControl={
+                    <RefreshControl
+                      refreshing={refreshing}
+                      onRefresh={footerBucket === "vault" ? () => void loadVaultArchived() : onRefresh}
+                      tintColor={theme.accent}
+                      colors={[theme.accent]}
+                    />
+                  }
+                  ListEmptyComponent={
+                    <View style={styles.bucketEmpty}>
+                      {vaultLoading && footerBucket === "vault" ? (
+                        <ActivityIndicator color={theme.accent} />
+                      ) : (
+                        <Text style={[styles.bucketEmptyTxt, { color: theme.textDim }]}>
+                          Nothing here right now.
+                        </Text>
+                      )}
+                    </View>
+                  }
+                  renderItem={renderBucketItem}
+                />
+              </View>
+            )}
+
+            {/* === QUIET FOOTER (Matching Desktop .nav-foot) === */}
+            <View style={[styles.navFoot, { borderTopColor: theme.border }]}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flex: 1, minWidth: 0 }}
+                contentContainerStyle={styles.navFootLeft}
+              >
+                <Pressable
+                  style={[
+                    styles.navFootBtn,
+                    (footerBucket === "settled" || footerBucket === "vault") && {
+                      backgroundColor: theme.bgElevated,
+                    },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setFooterBucket((b) =>
+                      b === "settled" || b === "vault" ? "active" : "settled",
+                    );
+                  }}
+                >
+                  <Text
                     style={[
-                      styles.drawerToolBtn,
+                      styles.navFootBtnTxt,
                       {
-                        borderColor: btn.borderColor ?? theme.border,
-                        backgroundColor: btn.bg ?? theme.bgCard,
+                        color:
+                          footerBucket === "settled" || footerBucket === "vault"
+                            ? theme.text
+                            : theme.textMuted,
                       },
                     ]}
-                    onPress={() => void handleBulkAction(btn.action)}
                   >
-                    <Text style={[styles.drawerToolTxt, { color: btn.color }]}>{btn.label}</Text>
-                  </Pressable>
-                ))}
-              </View>
-            ) : (
-              /* Drawer Footer: Quick Workspace Tools (horizontally scrollable for all 7 tools) */
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                style={{
-                  flexGrow: 0,
-                  borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopColor: theme.border,
-                }}
-                contentContainerStyle={[styles.drawerFoot, { borderTopWidth: 0 }]}
-              >
-                {TOOL_ITEMS.map((t) => (
+                    Settled
+                  </Text>
+                  {activeCounts.settled > 0 && (
+                    <Text style={[styles.navFootCnt, { color: theme.textDim }]}>
+                      {activeCounts.settled}
+                    </Text>
+                  )}
+                </Pressable>
+
+                {(activeCounts.snoozed > 0 || footerBucket === "snoozed") && (
                   <Pressable
-                    key={t.id}
                     style={[
-                      styles.drawerToolBtn,
-                      { minWidth: 64, borderColor: theme.border, backgroundColor: theme.bgCard },
+                      styles.navFootBtn,
+                      footerBucket === "snoozed" && { backgroundColor: theme.bgElevated },
                     ]}
                     onPress={() => {
                       void Haptics.selectionAsync();
-                      onClose();
-                      onSelectTool(t.id);
+                      setFooterBucket((b) => (b === "snoozed" ? "active" : "snoozed"));
                     }}
                   >
-                    <Text style={[styles.drawerToolTxt, { color: theme.textSoft }]}>{t.short}</Text>
+                    <Text
+                      style={[
+                        styles.navFootBtnTxt,
+                        { color: footerBucket === "snoozed" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      Snoozed
+                    </Text>
+                    <Text style={[styles.navFootCnt, { color: theme.textDim }]}>
+                      {activeCounts.snoozed}
+                    </Text>
                   </Pressable>
-                ))}
+                )}
+
+                {(activeCounts.parked > 0 || footerBucket === "parked") && (
+                  <Pressable
+                    style={[
+                      styles.navFootBtn,
+                      footerBucket === "parked" && { backgroundColor: theme.bgElevated },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setFooterBucket((b) => (b === "parked" ? "active" : "parked"));
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.navFootBtnTxt,
+                        { color: footerBucket === "parked" ? theme.text : theme.textMuted },
+                      ]}
+                    >
+                      Parked
+                    </Text>
+                    <Text style={[styles.navFootCnt, { color: theme.textDim }]}>
+                      {activeCounts.parked}
+                    </Text>
+                  </Pressable>
+                )}
               </ScrollView>
-            )}
+
+              <View style={styles.navFootRight}>
+                <Pressable
+                  style={({ pressed }) => [styles.navFootBtn, pressStyle(pressed, 0.94)]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                    onOpenToolsSheet();
+                  }}
+                >
+                  <Text style={[styles.navFootBtnTxt, { color: theme.textMuted }]}>Tools ⌄</Text>
+                </Pressable>
+                <Pressable
+                  style={({ pressed }) => [styles.navFootIconBtn, pressStyle(pressed, 0.9)]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClose();
+                    onOpenSettings();
+                  }}
+                  accessibilityLabel="Settings"
+                >
+                  <Text style={[styles.navFootIconTxt, { color: theme.textMuted }]}>⚙</Text>
+                </Pressable>
+              </View>
+            </View>
           </SafeAreaView>
+
           {drawerDrag && (
             <Animated.View
               pointerEvents="none"
@@ -1599,152 +1732,514 @@ const styles = StyleSheet.create({
     left: 0,
     borderRightWidth: StyleSheet.hairlineWidth,
   },
-  drawerHead: {
+
+  /* === HEADER === */
+  navHead: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+    height: 44,
     paddingHorizontal: 10,
-    paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  hostPill: {
+  navBrand: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    height: 28,
-    paddingHorizontal: 8,
-    borderRadius: 7,
-    borderWidth: 0,
     flex: 1,
+    minWidth: 0,
   },
-  hostName: { fontSize: 12, fontWeight: "500", flexShrink: 1 },
-  hostCaret: { fontSize: 10 },
-  newBtn: {
-    height: 28,
-    paddingHorizontal: 10,
-    borderRadius: 7,
+  brandGlyph: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
   },
-  newBtnTxt: { fontSize: 12, fontWeight: "700" },
-  filterBlock: {
+  brandGlyphTxt: {
+    fontSize: 11.5,
+    fontWeight: "800",
+    fontFamily: MONO_FONT,
+  },
+  brandName: {
+    fontSize: 13.5,
+    fontWeight: "600",
+    letterSpacing: -0.2,
+  },
+  machinePill: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingTop: 10,
-    paddingBottom: 6,
+    gap: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 2.5,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 108,
+    minWidth: 0,
   },
-  searchInput: {
-    flex: 1,
-    height: 34,
-    borderRadius: 9,
-    borderWidth: 1,
+  machinePillTxt: {
+    fontSize: 10.5,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  navHeadActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
+  },
+  navIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navIconTxt: {
+    fontSize: 15,
+    fontWeight: "500",
+  },
+
+  /* === TRIAGE & SCOPE === */
+  navTriageWrap: {
+    gap: 7,
     paddingHorizontal: 10,
-    fontSize: 12.5,
+    paddingTop: 9,
+    paddingBottom: 7,
   },
-  bucketSeg: { flexDirection: "row", borderRadius: 8, borderWidth: 1, padding: 2 },
-  bucketBtn: { paddingHorizontal: 7, paddingVertical: 5, borderRadius: 6 },
-  bucketTxt: { fontSize: 11, fontWeight: "600" },
-  wsStrip: { paddingHorizontal: 12, paddingBottom: 8, gap: 6 },
-  wsChipPad: { paddingHorizontal: 10, paddingVertical: 5 },
-  wsChipTxt: { fontSize: 11.5, fontWeight: "500" },
-  listContent: { paddingHorizontal: 12, paddingBottom: 16 },
-  threadRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 8,
-    paddingVertical: 8,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  threadBody: { flex: 1, minWidth: 0, gap: 2 },
-  threadTop: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-  },
-  threadTitle: { fontSize: 13, fontWeight: "500", flex: 1 },
-  threadAgo: { fontSize: 10.5, fontFamily: MONO_FONT },
-  threadMeta: { flexDirection: "row", alignItems: "center", gap: 5 },
-  threadWs: { fontSize: 10.5, fontFamily: MONO_FONT },
-  srcTag: { paddingHorizontal: 4, paddingVertical: 0, borderRadius: 4, borderWidth: 0 },
-  srcTagTxt: { fontSize: 10, fontWeight: "500" },
-  runningTxt: { fontSize: 11, fontWeight: "500" },
-  emptyState: { alignItems: "center", paddingVertical: 32 },
-  emptyTxt: { fontSize: 12.5 },
-  issuesBox: {
-    borderRadius: 11,
-    borderWidth: 1,
-    marginBottom: 8,
-    overflow: "hidden",
-  },
-  issuesHead: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-  },
-  issuesTitle: { fontSize: 12, fontWeight: "600" },
-  issueRow: {
+  triageBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  issueBadge: { paddingHorizontal: 5, paddingVertical: 2, borderRadius: 4 },
-  issueBadgeTxt: { fontSize: 9.5, fontWeight: "700" },
-  issueTitle: { fontSize: 12, fontWeight: "500" },
-  issueActBtn: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7 },
-  issueActTxt: { fontSize: 11, fontWeight: "700" },
-  drawerFoot: {
-    flexDirection: "row",
-    gap: 6,
-    padding: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  drawerToolBtn: {
-    flex: 1,
     height: 32,
+    paddingHorizontal: 10,
     borderRadius: 8,
     borderWidth: 1,
+  },
+  triageBtnTxt: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  triageArrow: {
+    fontSize: 12,
+    fontFamily: MONO_FONT,
+    opacity: 0.9,
+  },
+  triageClear: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  triageClearIco: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  triageClearTxt: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  triageWorkingTxt: {
+    fontSize: 11.5,
+  },
+  scopeBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    padding: 2,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  scopeBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    height: 26,
+    paddingHorizontal: 6,
+    borderRadius: 6,
+  },
+  scopeBtnTxt: {
+    fontSize: 11.5,
+    fontWeight: "500",
+  },
+  scopeCnt: {
+    minWidth: 16,
+    height: 16,
+    paddingHorizontal: 4,
+    borderRadius: 99,
     alignItems: "center",
     justifyContent: "center",
   },
-  drawerToolTxt: { fontSize: 11, fontWeight: "600" },
+  scopeCntTxt: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
+  },
+  scopeEmpty: {
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 32,
+    paddingHorizontal: 16,
+  },
+  scopeEmptyTxt: {
+    fontSize: 12.5,
+    textAlign: "center",
+  },
+  scopeEmptyLink: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+
+  /* === WORKSPACE SHELVES === */
+  wsScrollContent: {
+    paddingHorizontal: 8,
+    paddingTop: 2,
+    paddingBottom: 16,
+  },
+  wsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    height: 32,
+    paddingHorizontal: 4,
+    marginTop: 6,
+    borderRadius: 6,
+  },
+  wsToggleBtn: {
+    width: 22,
+    height: 26,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wsCaret: {
+    fontSize: 11,
+  },
+  wsHit: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 28,
+    paddingHorizontal: 2,
+  },
+  wsHomeGlyph: {
+    fontSize: 13,
+  },
+  wsName: {
+    fontSize: 12.5,
+    flexShrink: 1,
+  },
+  wsCnt: {
+    fontSize: 10.5,
+    fontFamily: MONO_FONT,
+  },
+  wsDot: {
+    width: 5.5,
+    height: 5.5,
+    borderRadius: 99,
+  },
+  wsActBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  wsSweepTxt: {
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
+  wsAddTxt: {
+    fontSize: 16,
+    fontWeight: "500",
+    lineHeight: 18,
+  },
+
+  /* === SHELF ITEMS === */
+  wsItemWrap: {
+    paddingLeft: 10,
+    marginTop: 1,
+  },
+  navItem: {
+    position: "relative",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    height: 36,
+    paddingLeft: 10,
+    paddingRight: 4,
+    borderRadius: 6,
+  },
+  navItemRail: {
+    position: "absolute",
+    left: 2,
+    top: 8,
+    bottom: 8,
+    width: 2,
+    borderRadius: 2,
+  },
+  navItemTitle: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 12.5,
+  },
+  kindPill: {
+    height: 17,
+    paddingHorizontal: 5,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  kindPillTxt: {
+    fontSize: 9.5,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
+  },
+  statePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+  statePillTxt: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  navItemMore: {
+    width: 24,
+    height: 28,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navItemMoreTxt: {
+    fontSize: 13,
+    fontWeight: "700",
+    letterSpacing: -1,
+  },
+  paneCloseTxt: {
+    fontSize: 15,
+    fontWeight: "500",
+  },
+
+  /* === CHILD TREE (Side chats & Subagents) === */
+  childPill: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  childPillTxt: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
+  },
+  childTree: {
+    marginLeft: 12,
+    paddingLeft: 9,
+    borderLeftWidth: 1,
+    paddingBottom: 4,
+    gap: 1,
+  },
+  childRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  childKind: {
+    fontSize: 9.5,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
+  },
+  childTitle: {
+    flex: 1,
+    fontSize: 12,
+  },
+  childMoreBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+  childMoreTxt: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+
+  /* === FOOTER BUCKET VIEW === */
+  bucketView: {
+    flex: 1,
+    minHeight: 0,
+  },
+  bucketHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  bucketBackTxt: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  bucketHeadRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  bucketTitleTxt: {
+    fontSize: 11,
+    fontWeight: "600",
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  vaultSwitchBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  vaultSwitchTxt: {
+    fontSize: 10.5,
+    fontWeight: "600",
+  },
+  bucketListContent: {
+    padding: 8,
+    gap: 2,
+  },
+  bucketEmpty: {
+    alignItems: "center",
+    paddingVertical: 28,
+    paddingHorizontal: 12,
+  },
+  bucketEmptyTxt: {
+    fontSize: 12,
+  },
+  bucketRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderRadius: 6,
+  },
+  bucketHit: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1.5,
+  },
+  bucketName: {
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  bucketMeta: {
+    fontSize: 11,
+  },
+  vaultRestoreBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  vaultRestoreTxt: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+
+  /* === QUIET FOOTER === */
+  navFoot: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  navFootLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 1,
+  },
+  navFootRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
+  },
+  navFootBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 28,
+    paddingHorizontal: 7,
+    borderRadius: 6,
+  },
+  navFootBtnTxt: {
+    fontSize: 11.5,
+    fontWeight: "500",
+  },
+  navFootCnt: {
+    fontSize: 10.5,
+    fontFamily: MONO_FONT,
+  },
+  navFootIconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navFootIconTxt: {
+    fontSize: 14,
+  },
+
+  /* === DRAG-TO-WORKSPACE === */
   drawerDropZone: {
-    marginHorizontal: 12,
-    marginBottom: 8,
+    marginHorizontal: 10,
+    marginBottom: 6,
     padding: 9,
-    borderRadius: 11,
+    borderRadius: 10,
     borderWidth: 1,
     gap: 7,
   },
-  drawerDropTitle: { fontSize: 11, fontWeight: "700" },
-  drawerDropGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  drawerDropTitle: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  drawerDropGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
   drawerDropChip: {
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 9,
+    borderRadius: 8,
     borderWidth: 1,
   },
-  drawerDropChipTxt: { fontSize: 12, fontWeight: "600", fontFamily: MONO_FONT },
-  drawerDragGrip: {
-    alignSelf: "center",
-    paddingHorizontal: 5,
-    paddingVertical: 6,
+  drawerDropChipTxt: {
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
   },
-  drawerDragGripTxt: { fontSize: 13, fontWeight: "700", letterSpacing: -1 },
   drawerGhost: {
     position: "absolute",
     top: 0,
     left: 0,
     width: 210,
-    borderRadius: 11,
+    borderRadius: 10,
     borderWidth: 1.5,
     paddingHorizontal: 11,
     paddingVertical: 8,
@@ -1756,32 +2251,13 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 6 },
     elevation: 10,
   },
-  drawerGhostTitle: { fontSize: 12.5, fontWeight: "700" },
-  drawerGhostSub: { fontSize: 11, fontWeight: "600", fontFamily: MONO_FONT },
-  childPill: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+  drawerGhostTitle: {
+    fontSize: 12.5,
+    fontWeight: "700",
   },
-  childPillTxt: { fontSize: 10.5, fontWeight: "600" },
-  childTree: {
-    marginLeft: 14,
-    paddingLeft: 10,
-    borderLeftWidth: 1,
-    paddingBottom: 6,
-    gap: 2,
+  drawerGhostSub: {
+    fontSize: 11,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
   },
-  childRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  childKind: { fontSize: 10, fontWeight: "700", textTransform: "uppercase" },
-  childTitle: { flex: 1, fontSize: 12.5 },
-  childMoreBtn: { paddingHorizontal: 8, paddingVertical: 4 },
-  childMoreTxt: { fontSize: 11.5, fontWeight: "600" },
 });

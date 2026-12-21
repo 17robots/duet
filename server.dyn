@@ -106,6 +106,7 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
       workflows: list_workflows_cached(app.eng),
       runs: runs_snap,
       sync_state: get_sync_state_db(app.eng),
+      queued_messages_json: get_all_queued_messages_json_db(app.eng),
       runs_etag: runs_etag_snap,
       last_event_id: head_event_id,
       boot_id: srv_boot_id,
@@ -2419,6 +2420,102 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
   }
 }
 
+fn api_queued_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    q_json := get_all_queued_messages_json_db(app.eng)
+    try send_json_value<QueuedMessagesResponse>(
+      response,
+      200,
+      QueuedMessagesResponse{ ok: true, queued_messages_json: q_json },
+    )
+  }
+}
+
+fn api_run_queue_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    run_id := strings.trim(try http.param(request, "id"))
+    if run_id.len == 0 {
+      try send_api_error(response, 400, "run id is required")
+      return
+    }
+    req := json.unmarshal_bytes<RunQueueSaveRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid queue JSON")
+      return
+    }
+    if req.items.len > 64 {
+      try send_api_error(response, 400, "too many queued messages (max 64)")
+      return
+    }
+    total_bytes: usize = 0
+    for it in req.items {
+      if strings.trim(it.id).len == 0 {
+        try send_api_error(response, 400, "queued message id is required")
+        return
+      }
+      if it.item_json.len > 65536 {
+        try send_api_error(response, 400, "queued message payload too large")
+        return
+      }
+      total_bytes += it.item_json.len
+      if total_bytes > 262144 {
+        try send_api_error(response, 400, "queued messages payload exceeds 256 KiB limit")
+        return
+      }
+      valid_obj := false
+      region scratch {
+        parsed := json.parse(it.item_json) catch nil
+        if parsed != nil && json.is_object(parsed) {
+          valid_obj = true
+        }
+      }
+      if !valid_obj {
+        try send_api_error(response, 400, "queued message item_json must be a JSON object")
+        return
+      }
+    }
+    saved := save_run_queued_messages_db(app.eng, run_id, req.items)
+    emit_event(app.eng, run_id, "", "queued_updated", saved)
+    try send_json_value<RunQueueResponse>(
+      response,
+      200,
+      RunQueueResponse{ ok: true, run_id: run_id, items_json: saved },
+    )
+  }
+}
+
+fn api_run_queue_claim(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    run_id := strings.trim(try http.param(request, "id"))
+    if run_id.len == 0 {
+      try send_api_error(response, 400, "run id is required")
+      return
+    }
+    req := json.unmarshal_bytes<RunQueueClaimRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid claim JSON")
+      return
+    }
+    msg_id := strings.trim(req.id)
+    if msg_id.len == 0 {
+      try send_api_error(response, 400, "queued message id is required")
+      return
+    }
+    res := claim_run_queued_message_db(app.eng, run_id, msg_id)
+    if res.claimed {
+      emit_event(app.eng, run_id, "", "queued_updated", res.items_json)
+    }
+    try send_json_value<RunQueueClaimResponse>(
+      response,
+      200,
+      RunQueueClaimResponse{
+        ok: true,
+        run_id: run_id,
+        claimed: res.claimed,
+        items_json: res.items_json,
+      },
+    )
+  }
+}
+
 fn parse_i64_decimal(s: str) i64 {
   v: i64 = 0
   for i in 0..s.len {
@@ -3794,7 +3891,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 
-  routes: [245]http.Route<ServerApp> = [
+  routes: [248]http.Route<ServerApp> = [
     http.get<ServerApp>("/api/health", api_health),
     http.get<ServerApp>("/api/bootstrap", api_bootstrap),
     http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -3841,6 +3938,9 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     http.post<ServerApp>("/api/connect/relay", api_connect_relay_save),
     http.get<ServerApp>("/api/sync/state", api_sync_state_get),
     http.put<ServerApp>("/api/sync/state", api_sync_state_save),
+    http.get<ServerApp>("/api/queued", api_queued_list),
+    http.put<ServerApp>("/api/runs/:id/queue", api_run_queue_save),
+    http.post<ServerApp>("/api/runs/:id/queue/claim", api_run_queue_claim),
     http.get<ServerApp>("/api/import/scan", api_import_scan),
     http.post<ServerApp>("/api/import/apply", api_import_apply),
     http.post<ServerApp>("/api/import/file", api_import_file),

@@ -7,6 +7,8 @@ import {
   formatResolvedFileContext,
   makeQueuedItem,
   parsePersistedComposerState,
+  parseQueuedByRunJson,
+  parseQueuedListJson,
   removeContextToken,
   reorderQueuedItem,
   serializePersistedComposerState,
@@ -150,5 +152,33 @@ describe("mobile composerState", () => {
     const capped = formatResolvedFileContext("src/big.ts", bigContent);
     expect(capped).toContain("... [truncated to 12KB]");
     expect(capped.length).toBeLessThan(FILE_MENTION_MAX_BYTES + 120);
+  });
+
+  test("parseQueuedByRunJson & parseQueuedListJson interoperate with desktop-queued tags and attachments", () => {
+    const desktopMap = JSON.stringify({
+      "run-sync": [
+        {
+          id: "q-desk-1",
+          text: "Review this image",
+          tags: [
+            { kind: "image", key: "img:1", name: "ui.png", path: "/tmp/ui.png", url: "/api/uploads/ui.png" },
+            { kind: "paste", key: "paste:1", label: "Pasted", lines: 2, content: "line1\nline2" },
+          ],
+          provider: "claude",
+        },
+      ],
+    });
+    const parsedMap = parseQueuedByRunJson(desktopMap);
+    expect(parsedMap["run-sync"]).toHaveLength(1);
+    const item = parsedMap["run-sync"][0];
+    expect(item.id).toBe("q-desk-1");
+    expect(item.attachments).toEqual([{ name: "ui.png", url: "/api/uploads/ui.png", path: "/tmp/ui.png" }]);
+    expect(item.tags).toHaveLength(2);
+
+    const parsedList = parseQueuedListJson(
+      JSON.stringify([{ id: "q-2", text: "Second synced item" }]),
+      "run-sync",
+    );
+    expect(parsedList.map((x) => x.id)).toEqual(["q-2"]);
   });
 });

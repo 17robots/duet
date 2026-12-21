@@ -791,6 +791,23 @@ fn init_engine_with_opts(
   )
   try sq_execute(
     db,
+    `CREATE TABLE IF NOT EXISTS run_queued_messages (
+      run_id TEXT NOT NULL,
+      msg_id TEXT NOT NULL,
+      position INTEGER NOT NULL DEFAULT 0,
+      item_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (run_id, msg_id)
+    );`,
+    schema_buf[..],
+  )
+  try sq_execute(
+    db,
+    "CREATE INDEX IF NOT EXISTS idx_run_queued_pos ON run_queued_messages(run_id, position);",
+    schema_buf[..],
+  )
+  try sq_execute(
+    db,
     `CREATE TABLE IF NOT EXISTS run_prompts (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL,
@@ -1044,6 +1061,11 @@ fn init_engine_with_opts(
     sq_execute(
       db,
       "DELETE FROM events WHERE kind = 'run_synced';",
+      schema_buf[..],
+    ) catch {}
+    sq_execute(
+      db,
+      "DELETE FROM events WHERE kind = 'queued_updated';",
       schema_buf[..],
     ) catch {}
     sq_execute(
@@ -1435,6 +1457,7 @@ fn intern_event_kind(kind: str) str {
     "run_vault_archived" => return "run_vault_archived"
     "run_vault_unarchived" => return "run_vault_unarchived"
     "sync_state" => return "sync_state"
+    "queued_updated" => return "queued_updated"
     "step_started" => return "step_started"
     "step_completed" => return "step_completed"
     "step_failed" => return "step_failed"
@@ -1872,6 +1895,13 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
     if p_del.statement.handle != nil {
       s_del := p_del.statement
       sqlite.run(&s_del) catch {}
+      sqlite.finalize(&s_del)
+    }
+  } else if kind == "queued_updated" {
+    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch { break sqlite.Prepared{} }
+    if p_del.statement.handle != nil {
+      s_del := p_del.statement
+      sqlite.run(&s_del, run_id) catch {}
       sqlite.finalize(&s_del)
     }
   }
@@ -2630,11 +2660,12 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
   sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
   // Delete `runs` BEFORE `run_steps` so trg_steps_fts_del skips O(N) per-step FTS rebuilds.
-  del_sqls: [10]str = [
+  del_sqls: [11]str = [
     "DELETE FROM runs WHERE id = ?1",
     "DELETE FROM events WHERE run_id = ?1",
     "DELETE FROM run_steps WHERE run_id = ?1",
     "DELETE FROM run_prompts WHERE run_id = ?1",
+    "DELETE FROM run_queued_messages WHERE run_id = ?1",
     "DELETE FROM board_notes WHERE run_id = ?1",
     "DELETE FROM thread_pr_links WHERE run_id = ?1",
     "DELETE FROM thread_issue_links WHERE run_id = ?1",
@@ -2973,7 +3004,7 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
     `SELECT id, run_id, step_id, kind, text, ts FROM (
        SELECT id, run_id, step_id, kind, text, ts
        FROM events
-       WHERE run_id = ?1 AND kind NOT IN ('chunk', 'run_synced')
+       WHERE run_id = ?1 AND kind NOT IN ('chunk', 'run_synced', 'queued_updated')
        ORDER BY id DESC
        LIMIT ?2
      ) ORDER BY id ASC`

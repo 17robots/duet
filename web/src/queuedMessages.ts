@@ -4,10 +4,17 @@ export const QUEUED_STORAGE_KEY = "duet.queuedByRun.v1";
 export const MAX_PERSISTED_TAG_CHARS = 24_000;
 export const PROMPT_TAG_CLIP_BYTES = 12_000;
 
+export interface QueuedAttachment {
+  name: string;
+  url: string;
+  path?: string;
+}
+
 export interface QueuedMessage {
   id: string;
   text: string;
   tags?: ContextTag[];
+  attachments?: QueuedAttachment[];
   provider?: string;
   model?: string;
   effort?: string;
@@ -101,6 +108,66 @@ export function sanitizePersistedTags(
   return out;
 }
 
+function sanitizeQueuedAttachments(raw: unknown): QueuedAttachment[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: QueuedAttachment[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const url = typeof obj.url === "string" ? obj.url.trim() : "";
+    if (!url) continue;
+    const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : "image";
+    const path = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
+    out.push(path ? { name, url, path } : { name, url });
+  }
+  return out;
+}
+
+function parseQueuedEntries(list: readonly unknown[], runId: string): QueuedMessage[] {
+  const items: QueuedMessage[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (typeof entry === "string") {
+      if (entry.trim()) {
+        items.push({ id: `q-mig-${runId}-${i}`, text: entry });
+      }
+      continue;
+    }
+    if (entry && typeof entry === "object") {
+      const obj = entry as Record<string, unknown>;
+      const text = typeof obj.text === "string" ? obj.text : "";
+      const tags = Array.isArray(obj.tags) ? sanitizePersistedTags(obj.tags as ContextTag[]) : [];
+      const attachments = sanitizeQueuedAttachments(obj.attachments);
+      if (!text.trim() && tags.length === 0 && attachments.length === 0) continue;
+      items.push({
+        id:
+          typeof obj.id === "string" && obj.id
+            ? obj.id
+            : `q-mig-${runId}-${i}`,
+        text,
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(typeof obj.provider === "string" && obj.provider ? { provider: obj.provider } : {}),
+        ...(typeof obj.model === "string" && obj.model ? { model: obj.model } : {}),
+        ...(typeof obj.effort === "string" && obj.effort ? { effort: obj.effort } : {}),
+        ...(typeof obj.mode === "string" && obj.mode ? { mode: obj.mode } : {}),
+      });
+    }
+  }
+  return items;
+}
+
+export function parseQueuedListRaw(raw: string | null | undefined, runId: string): QueuedMessage[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parseQueuedEntries(parsed, runId);
+  } catch {
+    return [];
+  }
+}
+
 export function parseQueuedByRunRaw(raw: string | null): QueuedByRunMap {
   if (!raw || !raw.trim()) return {};
   try {
@@ -109,34 +176,7 @@ export function parseQueuedByRunRaw(raw: string | null): QueuedByRunMap {
     const out: QueuedByRunMap = {};
     for (const [runId, list] of Object.entries(parsed as Record<string, unknown>)) {
       if (!runId || !Array.isArray(list)) continue;
-      const items: QueuedMessage[] = [];
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i];
-        if (typeof entry === "string") {
-          if (entry.trim()) {
-            items.push({ id: `q-mig-${runId}-${i}`, text: entry });
-          }
-          continue;
-        }
-        if (entry && typeof entry === "object") {
-          const obj = entry as Record<string, unknown>;
-          const text = typeof obj.text === "string" ? obj.text : "";
-          const tags = Array.isArray(obj.tags) ? sanitizePersistedTags(obj.tags as ContextTag[]) : [];
-          if (!text.trim() && tags.length === 0) continue;
-          items.push({
-            id:
-              typeof obj.id === "string" && obj.id
-                ? obj.id
-                : `q-mig-${runId}-${i}`,
-            text,
-            ...(tags.length > 0 ? { tags } : {}),
-            ...(typeof obj.provider === "string" && obj.provider ? { provider: obj.provider } : {}),
-            ...(typeof obj.model === "string" && obj.model ? { model: obj.model } : {}),
-            ...(typeof obj.effort === "string" && obj.effort ? { effort: obj.effort } : {}),
-            ...(typeof obj.mode === "string" && obj.mode ? { mode: obj.mode } : {}),
-          });
-        }
-      }
+      const items = parseQueuedEntries(list, runId);
       if (items.length > 0) {
         out[runId] = items;
       }
@@ -166,12 +206,19 @@ export function saveQueuedByRun(map: QueuedByRunMap, storageKey = QUEUED_STORAGE
       const cleaned = list
         .map((item) => {
           const tags = sanitizePersistedTags(item.tags);
+          const attachments = sanitizeQueuedAttachments(item.attachments);
           return {
             ...item,
             ...(tags.length > 0 ? { tags } : { tags: undefined }),
+            ...(attachments.length > 0 ? { attachments } : { attachments: undefined }),
           };
         })
-        .filter((item) => item.text.trim().length > 0 || (item.tags?.length ?? 0) > 0);
+        .filter(
+          (item) =>
+            item.text.trim().length > 0 ||
+            (item.tags?.length ?? 0) > 0 ||
+            (item.attachments?.length ?? 0) > 0,
+        );
       if (cleaned.length > 0) {
         compact[runId] = cleaned;
         hasAny = true;
@@ -205,14 +252,32 @@ export function reorderQueuedList<T>(list: readonly T[], fromIdx: number, toIdx:
 
 export async function expandQueuedMessagePrompt(msg: QueuedMessage, cwd: string): Promise<string> {
   const tags = msg.tags ?? [];
-  if (tags.length === 0) return msg.text;
-  const { buildTaggedPrompt } = await import("./MentionMenu");
-  return buildTaggedPrompt(msg.text, tags, cwd || ".");
+  const attachments = msg.attachments ?? [];
+  let base = msg.text;
+  if (tags.length > 0) {
+    const { buildTaggedPrompt } = await import("./MentionMenu");
+    base = await buildTaggedPrompt(base, tags, cwd || ".");
+  }
+  if (attachments.length > 0) {
+    const existingUrls = new Set(
+      tags
+        .filter((t): t is Extract<ContextTag, { kind: "image" | "attachment" }> => t.kind === "image" || t.kind === "attachment")
+        .map((t) => t.url),
+    );
+    const extraLines = attachments
+      .filter((a) => !existingUrls.has(a.url))
+      .map((a) => `[Attached image "${a.name}" saved at: ${a.path || a.url}]`);
+    if (extraLines.length > 0) {
+      base = base.trim() ? `${extraLines.join("\n")}\n\n${base}` : extraLines.join("\n");
+    }
+  }
+  return base;
 }
 
 export function queuedMessagePreview(msg: QueuedMessage): string {
   const txt = msg.text.trim();
   const tagCount = msg.tags?.length ?? 0;
+  const attCount = msg.attachments?.length ?? 0;
   if (txt) return txt;
   if (tagCount === 1 && msg.tags) {
     const t = msg.tags[0];
@@ -220,6 +285,8 @@ export function queuedMessagePreview(msg: QueuedMessage): string {
     return t.name;
   }
   if (tagCount > 0) return `${tagCount} attachments`;
+  if (attCount === 1 && msg.attachments) return msg.attachments[0].name;
+  if (attCount > 0) return `${attCount} attachments`;
   return "";
 }
 

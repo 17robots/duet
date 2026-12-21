@@ -1,5 +1,6 @@
 import React, { createContext, useContext } from "react";
 import type { ControlsTab } from "./ControlsModal";
+import type { QueuedFollowUpItem } from "./composerState";
 import type { PairedHost, RunRecord, WorkspacePaneItem } from "./types";
 
 export type ToolId = "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices";
@@ -61,7 +62,10 @@ export interface MobileActionsContextValue {
   selectTool: (tool: ToolId) => void;
   runInLab: (lang: string, code: string) => void;
   openFile: (path: string, line?: number) => void;
-  startBlankChat: () => void;
+  startBlankChat: (ws?: string) => void;
+  selectWorkspace: (ws: string) => void;
+  sweepWorkspace: (ws: string) => void;
+  reopenRun: (run: RunRecord) => void | Promise<void>;
   changeDraftWorkspace: (ws: string) => void;
   clearDraftParent: () => void;
   consumedDraftAppend: () => void;
@@ -97,6 +101,12 @@ export interface MobileActionsContextValue {
   startIssueConductor: (workspace: string, prompt: string, provider: string) => void;
   optimisticSteer: (runId: string, prompt: string, provider?: string) => string;
   rollbackOptimisticSteer: (runId: string, tempId: string) => void;
+  updateRunQueue: (
+    runId: string,
+    updater: QueuedFollowUpItem[] | ((prev: QueuedFollowUpItem[]) => QueuedFollowUpItem[]),
+  ) => void;
+  hydrateLocalQueuedFallback: (localMap: Record<string, QueuedFollowUpItem[]>) => void;
+  claimRunQueue: (runId: string, msgId: string) => Promise<boolean>;
   showHud: (msg: string, ms?: number) => void;
 }
 

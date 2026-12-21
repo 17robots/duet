@@ -1912,10 +1912,10 @@ button.conn-badge.clickable:hover {
 
 @keyframes t3TextSweep {
   0% {
-    background-position: 120% 0;
+    background-position: 100% 0;
   }
   100% {
-    background-position: -120% 0;
+    background-position: -50% 0;
   }
 }
 
@@ -1987,18 +1987,18 @@ button.conn-badge.clickable:hover {
   background-image: linear-gradient(
     90deg,
     color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 0%,
-    color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 34%,
+    color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 38%,
     var(--fg, var(--text)) 50%,
-    color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 66%,
+    color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 62%,
     color-mix(in srgb, var(--muted, var(--text-muted)) 86%, var(--bg)) 100%
   );
-  background-size: 240% 100%;
-  background-position: 120% 0;
+  background-size: 300% 100%;
+  background-position: 100% 0;
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
   color: transparent;
-  animation: t3TextSweep 1.75s linear infinite;
+  animation: t3TextSweep 3.6s linear infinite;
 }
 
 .shimmer-text-soft {
@@ -2007,18 +2007,18 @@ button.conn-badge.clickable:hover {
   background-image: linear-gradient(
     90deg,
     color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 0%,
-    color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 34%,
+    color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 38%,
     color-mix(in srgb, var(--text-soft) 92%, var(--fg, var(--text))) 50%,
-    color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 66%,
+    color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 62%,
     color-mix(in srgb, var(--text-dim) 86%, var(--bg)) 100%
   );
-  background-size: 240% 100%;
-  background-position: 120% 0;
+  background-size: 300% 100%;
+  background-position: 100% 0;
   -webkit-background-clip: text;
   background-clip: text;
   -webkit-text-fill-color: transparent;
   color: transparent;
-  animation: t3TextSweep 2.1s linear infinite;
+  animation: t3TextSweep 4.4s linear infinite;
 }
 
 .wave-dots {
@@ -2035,16 +2035,16 @@ button.conn-badge.clickable:hover {
   height: 3.5px;
   border-radius: 999px;
   background: var(--accent);
-  animation: waveDot 0.95s ease-in-out infinite;
+  animation: waveDot 1.5s ease-in-out infinite;
   will-change: transform, opacity;
 }
 
 .wave-dots span:nth-child(2) {
-  animation-delay: 0.12s;
+  animation-delay: 0.2s;
 }
 
 .wave-dots span:nth-child(3) {
-  animation-delay: 0.24s;
+  animation-delay: 0.4s;
 }
 
 [data-motion="reduced"] *,

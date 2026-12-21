@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildDrawerWorkspaceShelves,
   computeBucketCounts,
   computeDrawerScopeCounts,
   computeNextWaitingRun,
   computeOverviewRows,
   computeOverviewStateCounts,
   computeRunStatusTone,
+  filterBucketRuns,
   filterDrawerRuns,
   formatAgo,
   isRunSettled,
@@ -288,5 +290,75 @@ describe("mobile runFilters", () => {
     expect(formatAgo(now - 5_000, now)).toBe("now");
     expect(formatAgo(now - 5 * 60_000, now)).toBe("5m");
     expect(formatAgo(now - 2 * 3_600_000, now)).toBe("2h");
+  });
+
+  test("buildDrawerWorkspaceShelves matches desktop workspace grouping, scope filtering, and shelf badges", () => {
+    const now = 50_000;
+    const runs: RunRecord[] = [
+      mkRun({ id: "h-done", workspace: "home", status: "completed", updated_at: 40_000 }),
+      mkRun({ id: "d-run", workspace: "duet", status: "running", updated_at: 45_000 }),
+      mkRun({ id: "d-wait", workspace: "duet", status: "waiting_input", updated_at: 44_000 }),
+      mkRun({ id: "d-side", workspace: "duet", status: "running", thread_kind: "side", parent_run_id: "d-run", updated_at: 46_000 }),
+      mkRun({ id: "d-sub", workspace: "duet", status: "running", thread_kind: "subagent", parent_run_id: "d-run", updated_at: 46_000 }),
+      mkRun({ id: "d-settled", workspace: "duet", status: "completed", settled_at: 42_000 }),
+      mkRun({ id: "d-snoozed", workspace: "duet", status: "completed", snoozed_until: now + 60_000 }),
+      mkRun({ id: "d-parked", workspace: "duet", status: "completed", updated_at: 41_000 }),
+    ];
+    const panes: Record<string, WorkspacePaneItem[]> = {
+      duet: [{ id: "diff-1", kind: "diff", workspace: "duet", title: "Git Diff" }],
+    };
+    const parked = { "d-parked": true };
+
+    const allModel = buildDrawerWorkspaceShelves({
+      workspaces: ["home", "duet", "empty-ws"],
+      runs,
+      workspacePanesByWs: panes,
+      parkedRunIds: parked,
+      unreadRunIds: {},
+      scope: "all",
+      now,
+    });
+    expect(allModel.shelves.map((s) => s.ws)).toEqual(["home", "duet", "empty-ws"]);
+    expect(allModel.activeThreadCount).toBe(2);
+    expect(allModel.waitingThreadCount).toBe(1);
+    expect(allModel.runningThreadCount).toBe(1);
+    const homeShelf = allModel.shelves[0];
+    expect(homeShelf.hasDone).toBe(true);
+    expect(homeShelf.hasUrgent).toBe(false);
+    const duetShelf = allModel.shelves[1];
+    expect(duetShelf.runs.map((r) => r.id)).toEqual(["d-run", "d-wait"]);
+    expect(duetShelf.panes.map((p) => p.id)).toEqual(["diff-1"]);
+    expect(duetShelf.hasUrgent).toBe(true);
+    expect(duetShelf.hasWorking).toBe(true);
+
+    // Waiting scope hides empty workspaces and excludes tool panes
+    const waitingModel = buildDrawerWorkspaceShelves({
+      workspaces: ["home", "duet", "empty-ws"],
+      runs,
+      workspacePanesByWs: panes,
+      parkedRunIds: parked,
+      unreadRunIds: {},
+      scope: "waiting",
+      now,
+    });
+    expect(waitingModel.shelves.map((s) => s.ws)).toEqual(["duet"]);
+    expect(waitingModel.shelves[0].runs.map((r) => r.id)).toEqual(["d-wait"]);
+    expect(waitingModel.shelves[0].panes).toEqual([]);
+  });
+
+  test("filterBucketRuns sorts settled, snoozed, and parked runs like desktop footer buckets", () => {
+    const now = 50_000;
+    const runs: RunRecord[] = [
+      mkRun({ id: "s1", settled_at: 10_000, updated_at: 10_000 }),
+      mkRun({ id: "s2", settled_at: 30_000, updated_at: 20_000 }),
+      mkRun({ id: "z1", snoozed_until: now + 120_000 }),
+      mkRun({ id: "z2", snoozed_until: now + 30_000 }),
+      mkRun({ id: "p1", updated_at: 15_000 }),
+      mkRun({ id: "p2", updated_at: 25_000 }),
+    ];
+    const parked = { p1: true, p2: true };
+    expect(filterBucketRuns({ runs, bucket: "settled", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["s2", "s1"]);
+    expect(filterBucketRuns({ runs, bucket: "snoozed", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["z2", "z1"]);
+    expect(filterBucketRuns({ runs, bucket: "parked", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["p2", "p1"]);
   });
 });

@@ -3,7 +3,9 @@ import type { ContextTag } from "./MentionMenu";
 import {
   QUEUED_STORAGE_KEY,
   createQueuedMessage,
+  expandQueuedMessagePrompt,
   parseQueuedByRunRaw,
+  parseQueuedListRaw,
   parseThreadDraft,
   queuedMessagePreview,
   queuedStorageKeyFor,
@@ -129,5 +131,30 @@ describe("queuedMessages", () => {
       url: `data:image/png;base64,${"A".repeat(30_000)}`,
     };
     expect(sanitizePersistedTags([hostedImg, inlineHuge])).toEqual([hostedImg]);
+  });
+
+  test("parseQueuedListRaw & expandQueuedMessagePrompt preserve mobile-synced attachments cross-device", async () => {
+    const mobilePayload = JSON.stringify([
+      {
+        id: "q-mob-1",
+        text: "Check this screenshot",
+        attachments: [{ name: "shot.png", url: "/api/uploads/shot.png", path: "/tmp/shot.png" }],
+        provider: "claude",
+      },
+      {
+        id: "q-mob-2",
+        text: "",
+        attachments: [{ name: "only.png", url: "/api/uploads/only.png" }],
+      },
+    ]);
+    const list = parseQueuedListRaw(mobilePayload, "run-x");
+    expect(list).toHaveLength(2);
+    expect(list[0].attachments).toEqual([
+      { name: "shot.png", url: "/api/uploads/shot.png", path: "/tmp/shot.png" },
+    ]);
+    expect(queuedMessagePreview(list[1])).toBe("only.png");
+
+    const expanded = await expandQueuedMessagePrompt(list[0], ".");
+    expect(expanded).toBe('[Attached image "shot.png" saved at: /tmp/shot.png]\n\nCheck this screenshot');
   });
 });

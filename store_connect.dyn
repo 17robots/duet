@@ -538,3 +538,184 @@ fn delete_linked_host_db(eng: *Engine, id: str) bool {
   sqlite.run(&stmt, id) catch { return false }
   return true
 }
+
+fn qbuf_append(buf: *[]u8, len: *usize, s: str) in region {
+  if s.len == 0 { return }
+  need := len.* + s.len
+  if need > buf.*.len {
+    new_cap := if buf.*.len > 0 { buf.*.len * 2 } else { 256 }
+    for new_cap < need { new_cap *= 2 }
+    next := #alloc([]u8, new_cap)
+    if len.* > 0 {
+      _ = slice.copy<u8>(next[..len.*], buf.*[..len.*])
+    }
+    buf.* = next
+  }
+  _ = slice.copy<u8>(buf.*[len.*..need], #cast([]const u8, s))
+  len.* = need
+}
+
+fn read_run_queued_items_json_locked(eng: *Engine, run_id: str) str in region {
+  buf := #alloc([]u8, 256)
+  pos: usize = 0
+  qbuf_append(&buf, &pos, "[")
+  prep := sq_prepare(
+    eng.db,
+    "SELECT item_json FROM run_queued_messages WHERE run_id = ?1 ORDER BY position ASC, rowid ASC",
+  ) catch {
+    return "[]"
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return "[]" }
+  defer sqlite.done(&stmt)
+  first := true
+  for sqlite.next(&stmt) catch false {
+    raw := strings.trim(sq_text(&stmt, 0))
+    if raw.len == 0 { continue }
+    if !first { qbuf_append(&buf, &pos, ",") }
+    first = false
+    qbuf_append(&buf, &pos, raw)
+  }
+  qbuf_append(&buf, &pos, "]")
+  return #cast(str, buf[..pos])
+}
+
+fn get_all_queued_messages_json_db(eng: *Engine) str in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT run_id, item_json FROM run_queued_messages ORDER BY run_id ASC, position ASC, rowid ASC",
+  ) catch {
+    return "{}"
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch { return "{}" }
+  defer sqlite.done(&stmt)
+
+  buf := #alloc([]u8, 512)
+  pos: usize = 0
+  qbuf_append(&buf, &pos, "{")
+  cur_run := ""
+  first_run := true
+  first_item := true
+  for sqlite.next(&stmt) catch false {
+    rid := sq_text(&stmt, 0)
+    raw := strings.trim(sq_text(&stmt, 1))
+    if rid.len == 0 || raw.len == 0 { continue }
+    if rid != cur_run {
+      if !first_run {
+        qbuf_append(&buf, &pos, "],")
+      }
+      first_run = false
+      cur_run = rid
+      first_item = true
+      quoted_rid := json.marshal<str>(rid) catch `""`
+      qbuf_append(&buf, &pos, quoted_rid)
+      qbuf_append(&buf, &pos, ":[")
+    }
+    if !first_item {
+      qbuf_append(&buf, &pos, ",")
+    }
+    first_item = false
+    qbuf_append(&buf, &pos, raw)
+  }
+  if !first_run {
+    qbuf_append(&buf, &pos, "]")
+  }
+  qbuf_append(&buf, &pos, "}")
+  return #cast(str, buf[..pos])
+}
+
+fn save_run_queued_messages_db(eng: *Engine, run_id: str, items: []const RunQueueSaveItem) str in region {
+  if run_id.len == 0 { return "[]" }
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+
+  tx_buf: [256]u8
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return "[]" }
+
+  p_del := sq_prepare(eng.db, "DELETE FROM run_queued_messages WHERE run_id = ?1") catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    return "[]"
+  }
+  s_del := p_del.statement
+  sqlite.run(&s_del, run_id) catch {}
+  sqlite.finalize(&s_del)
+
+  if items.len > 0 {
+    p_ins := sq_prepare(
+      eng.db,
+      `INSERT OR REPLACE INTO run_queued_messages(run_id, msg_id, position, item_json, updated_at)
+       VALUES(?1, ?2, ?3, ?4, ?5)`,
+    ) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return "[]"
+    }
+    s_ins := p_ins.statement
+    defer sqlite.finalize(&s_ins)
+    pos_idx: i64 = 0
+    for it in items {
+      mid := strings.trim(it.id)
+      raw := strings.trim(it.item_json)
+      if mid.len == 0 || raw.len == 0 { continue }
+      sqlite.run(&s_ins, run_id, mid, pos_idx, raw, now) catch {}
+      pos_idx += 1
+    }
+  }
+
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+  }
+  return read_run_queued_items_json_locked(eng, run_id)
+}
+
+fn claim_run_queued_message_db(eng: *Engine, run_id: str, msg_id: str) RunQueueClaimResult in region {
+  if run_id.len == 0 || msg_id.len == 0 {
+    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+  }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+
+  tx_buf: [256]u8
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {
+    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+  }
+
+  found := false
+  p_chk := sq_prepare(
+    eng.db,
+    "SELECT 1 FROM run_queued_messages WHERE run_id = ?1 AND msg_id = ?2 LIMIT 1",
+  ) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+  }
+  s_chk := p_chk.statement
+  if sqlite.first(&s_chk, run_id, msg_id) catch false {
+    found = true
+  }
+  sqlite.finalize(&s_chk)
+
+  if found {
+    p_del := sq_prepare(
+      eng.db,
+      "DELETE FROM run_queued_messages WHERE run_id = ?1 AND msg_id = ?2",
+    ) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+    }
+    s_del := p_del.statement
+    sqlite.run(&s_del, run_id, msg_id) catch {}
+    sqlite.finalize(&s_del)
+  }
+
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+  }
+
+  remaining := read_run_queued_items_json_locked(eng, run_id)
+  return RunQueueClaimResult{ claimed: found, items_json: remaining }
+}

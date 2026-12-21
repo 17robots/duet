@@ -54,151 +54,6 @@ export function contrastOnFill(hex: string): string {
   return lum > 0.58 ? "#0b0d12" : "#ffffff";
 }
 
-/** Smooth native-driver breathing dot for live running / waiting-approval states. */
-export const PulseDot = memo(function PulseDot({
-  color,
-  size = 8,
-  active = true,
-  style,
-}: {
-  color: string;
-  size?: number;
-  active?: boolean;
-  style?: StyleProp<ViewStyle>;
-}) {
-  const pulse = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    if (!active) {
-      pulse.stopAnimation();
-      pulse.setValue(0);
-      return;
-    }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {
-          toValue: 1,
-          duration: 1100,
-          easing: Easing.out(Easing.quad),
-          useNativeDriver: true,
-        }),
-        Animated.timing(pulse, {
-          toValue: 0,
-          duration: 600,
-          easing: Easing.in(Easing.quad),
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [active, pulse]);
-
-  const haloScale = pulse.interpolate({
-    inputRange: [0, 1],
-    outputRange: [1, 2.3],
-  });
-  const haloOpacity = pulse.interpolate({
-    inputRange: [0, 0.55, 1],
-    outputRange: [0.55, 0.22, 0],
-  });
-
-  return (
-    <View
-      style={[
-        {
-          width: size,
-          height: size,
-          alignItems: "center",
-          justifyContent: "center",
-        },
-        style,
-      ]}
-    >
-      {active && (
-        <Animated.View
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            width: size,
-            height: size,
-            borderRadius: size / 2,
-            backgroundColor: color,
-            opacity: haloOpacity,
-            transform: [{ scale: haloScale }],
-          }}
-        />
-      )}
-      <View
-        style={{
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          backgroundColor: color,
-        }}
-      />
-    </View>
-  );
-});
-
-/** Slim gliding shimmer bar shown while an agent turn is actively thinking/streaming. */
-export const ThinkingBar = memo(function ThinkingBar({
-  color,
-  trackColor,
-}: {
-  color: string;
-  trackColor: string;
-}) {
-  const slide = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(slide, {
-          toValue: 1,
-          duration: 1150,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(slide, {
-          toValue: 0,
-          duration: 1150,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [slide]);
-
-  const { width: winWidth } = useWindowDimensions();
-  const barW = Math.min(180, winWidth * 0.44);
-  const travel = Math.max(80, winWidth - barW - 32);
-
-  return (
-    <View style={[styles.thinkTrack, { backgroundColor: trackColor }]}>
-      <Animated.View
-        style={[
-          styles.thinkThumb,
-          {
-            width: barW,
-            backgroundColor: color,
-            transform: [
-              {
-                translateX: slide.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [0, travel],
-                }),
-              },
-            ],
-          },
-        ]}
-      />
-    </View>
-  );
-});
-
 /** Shared hook that pauses decorative animations when app is backgrounded or Reduce Motion is enabled. */
 let cachedReduceMotion = false;
 function useAnimationMotionAllowed(active: boolean): boolean {
@@ -232,7 +87,160 @@ function useAnimationMotionAllowed(active: boolean): boolean {
   return active && appActive && !reduceMotion;
 }
 
-/** Lightweight native-driver text shimmer (0.42 <-> 1.0 over 1.4s cycle) for active thinking/working verbs & live peeks. */
+/** Smooth native-driver breathing dot for live running / waiting-approval states. */
+export const PulseDot = memo(function PulseDot({
+  color,
+  size = 8,
+  active = true,
+  style,
+}: {
+  color: string;
+  size?: number;
+  active?: boolean;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const shouldAnimate = useAnimationMotionAllowed(active);
+  const pulse = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (!shouldAnimate) {
+      pulse.stopAnimation();
+      pulse.setValue(0);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {
+          toValue: 1,
+          duration: 1600,
+          easing: Easing.out(Easing.quad),
+          useNativeDriver: true,
+        }),
+        Animated.timing(pulse, {
+          toValue: 0,
+          duration: 900,
+          easing: Easing.in(Easing.quad),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [shouldAnimate, pulse]);
+
+  const haloScale = pulse.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 2.3],
+  });
+  const haloOpacity = pulse.interpolate({
+    inputRange: [0, 0.55, 1],
+    outputRange: [0.55, 0.22, 0],
+  });
+
+  return (
+    <View
+      style={[
+        {
+          width: size,
+          height: size,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        style,
+      ]}
+    >
+      {shouldAnimate && (
+        <Animated.View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            width: size,
+            height: size,
+            borderRadius: size / 2,
+            backgroundColor: color,
+            opacity: haloOpacity,
+            transform: [{ scale: haloScale }],
+          }}
+        />
+      )}
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          backgroundColor: color,
+        }}
+      />
+    </View>
+  );
+});
+
+/** Slim gliding shimmer bar shown while an agent turn is actively thinking/streaming. */
+export const ThinkingBar = memo(function ThinkingBar({
+  color,
+  trackColor,
+}: {
+  color: string;
+  trackColor: string;
+}) {
+  const shouldAnimate = useAnimationMotionAllowed(true);
+  const slide = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (!shouldAnimate) {
+      slide.stopAnimation();
+      slide.setValue(0.5);
+      return;
+    }
+    slide.setValue(0);
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(slide, {
+          toValue: 1,
+          duration: 2400,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(slide, {
+          toValue: 0,
+          duration: 2400,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [shouldAnimate, slide]);
+
+  const { width: winWidth } = useWindowDimensions();
+  const barW = Math.min(180, winWidth * 0.44);
+  const travel = Math.max(80, winWidth - barW - 32);
+
+  return (
+    <View style={[styles.thinkTrack, { backgroundColor: trackColor }]}>
+      <Animated.View
+        style={[
+          styles.thinkThumb,
+          {
+            width: barW,
+            backgroundColor: color,
+            transform: [
+              {
+                translateX: slide.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0, travel],
+                }),
+              },
+            ],
+          },
+        ]}
+      />
+    </View>
+  );
+});
+
+/** Lightweight native-driver text shimmer (0.42 <-> 1.0 over 3.0s cycle) for active thinking/working verbs & live peeks. */
 export const ShimmerText = memo(function ShimmerText({
   children,
   active = true,
@@ -258,13 +266,13 @@ export const ShimmerText = memo(function ShimmerText({
       Animated.sequence([
         Animated.timing(sheen, {
           toValue: 1,
-          duration: 700,
+          duration: 1500,
           easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
         Animated.timing(sheen, {
           toValue: 0.42,
-          duration: 700,
+          duration: 1500,
           easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
@@ -284,20 +292,26 @@ export const ShimmerText = memo(function ShimmerText({
 /** Subtle pulsing skeleton placeholders while an uncached thread hydrates. */
 export const SkeletonThread = memo(function SkeletonThread() {
   const { theme } = useTheme();
+  const shouldAnimate = useAnimationMotionAllowed(true);
   const shimmer = useRef(new Animated.Value(0.42)).current;
 
   useEffect(() => {
+    if (!shouldAnimate) {
+      shimmer.stopAnimation();
+      shimmer.setValue(0.65);
+      return;
+    }
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(shimmer, {
           toValue: 0.88,
-          duration: 750,
+          duration: 1200,
           easing: Easing.inOut(Easing.quad),
           useNativeDriver: true,
         }),
         Animated.timing(shimmer, {
           toValue: 0.42,
-          duration: 750,
+          duration: 1200,
           easing: Easing.inOut(Easing.quad),
           useNativeDriver: true,
         }),
@@ -305,7 +319,7 @@ export const SkeletonThread = memo(function SkeletonThread() {
     );
     loop.start();
     return () => loop.stop();
-  }, [shimmer]);
+  }, [shouldAnimate, shimmer]);
 
   return (
     <Animated.View style={[styles.skelWrap, { opacity: shimmer }]}>

@@ -52,6 +52,7 @@ import {
   parsePrUrl,
   prCacheKey,
 } from "./prUtils";
+import type { QueuedFollowUpItem } from "./composerState";
 import {
   ThreadInfoModal,
   type MobileThreadInfoPrItem,
@@ -124,7 +125,11 @@ interface ThreadScreenProps {
   isParked?: boolean;
   draftAppendText?: string;
   isUnread?: boolean;
+  queuedMsgs?: QueuedFollowUpItem[];
+  queuedMsgsByRun?: Record<string, QueuedFollowUpItem[]>;
 }
+
+const EMPTY_QUEUED_MSGS: QueuedFollowUpItem[] = [];
 
 export const ThreadScreen = memo(function ThreadScreen({
   connected,
@@ -150,6 +155,8 @@ export const ThreadScreen = memo(function ThreadScreen({
   isParked = false,
   draftAppendText,
   isUnread = false,
+  queuedMsgs = EMPTY_QUEUED_MSGS,
+  queuedMsgsByRun,
 }: ThreadScreenProps) {
   const { theme } = useTheme();
   const actions = useMobileActions();
@@ -2999,6 +3006,8 @@ export const ThreadScreen = memo(function ThreadScreen({
         keyboardVisible={keyboardVisible}
         bottomInset={insets.bottom}
         draftAppendText={draftAppendText}
+        queuedMsgs={queuedMsgs}
+        queuedMsgsByRun={queuedMsgsByRun}
       />
 
       {/* HTML Preview Modal, Overflow Actions Sheet & Image Lightbox */}

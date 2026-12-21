@@ -437,3 +437,181 @@ export function reconcileHostTerminalPanes(
 
   return { next: changed ? next : prev, changed, prunedPaneIds };
 }
+
+export interface DrawerWorkspaceShelf {
+  ws: string;
+  runs: RunRecord[];
+  panes: WorkspacePaneItem[];
+  totalItems: number;
+  hasUrgent: boolean;
+  hasWorking: boolean;
+  hasDone: boolean;
+}
+
+export interface DrawerWorkspaceModel {
+  shelves: DrawerWorkspaceShelf[];
+  activeThreadCount: number;
+  waitingThreadCount: number;
+  runningThreadCount: number;
+  totalVisibleItems: number;
+}
+
+/**
+ * Group active runs & open workspace panes into desktop-parity collapsible workspace shelves,
+ * applying the All / Active / Waiting scope filter and computing exact triage & shelf badges.
+ */
+export function buildDrawerWorkspaceShelves(opts: {
+  workspaces: string[];
+  runs: RunRecord[];
+  workspacePanesByWs: Record<string, WorkspacePaneItem[]>;
+  parkedRunIds: Record<string, boolean>;
+  unreadRunIds: Record<string, boolean>;
+  scope: DrawerSubFilter;
+  now?: number;
+}): DrawerWorkspaceModel {
+  const now = opts.now ?? Date.now();
+  const activeRunsByWs = new Map<string, RunRecord[]>();
+  const activeVisibleIds = new Set<string>();
+  const rawActiveRuns: RunRecord[] = [];
+
+  let activeThreadCount = 0;
+  let waitingThreadCount = 0;
+  let runningThreadCount = 0;
+
+  for (const r of opts.runs) {
+    if (!isRunInDrawerBucket(r, "active", opts.parkedRunIds, now)) continue;
+    rawActiveRuns.push(r);
+    activeVisibleIds.add(r.id);
+  }
+
+  for (const r of rawActiveRuns) {
+    // Nested side chats live under their active parent row rather than duplicating top-level rows.
+    if (r.thread_kind === "side" && r.parent_run_id && activeVisibleIds.has(r.parent_run_id)) {
+      continue;
+    }
+    const unread = Boolean(opts.unreadRunIds[r.id]);
+    const st = classifyMobileRunState(r);
+    if (isMobileRunActive(r, unread)) activeThreadCount += 1;
+    if (isMobileRunWaiting(r, unread)) waitingThreadCount += 1;
+    if (st === "working") runningThreadCount += 1;
+
+    if (opts.scope === "active" && !isMobileRunActive(r, unread)) continue;
+    if (opts.scope === "waiting" && !isMobileRunWaiting(r, unread)) continue;
+
+    const ws = r.workspace || "home";
+    const bucket = activeRunsByWs.get(ws);
+    if (bucket) bucket.push(r);
+    else activeRunsByWs.set(ws, [r]);
+  }
+
+  // Order workspaces identically to the desktop sidebar; append any extra workspace that owns items.
+  const orderedWs: string[] = [];
+  const seenWs = new Set<string>();
+  for (const ws of opts.workspaces) {
+    if (!seenWs.has(ws)) {
+      seenWs.add(ws);
+      orderedWs.push(ws);
+    }
+  }
+  for (const ws of activeRunsByWs.keys()) {
+    if (!seenWs.has(ws)) {
+      seenWs.add(ws);
+      orderedWs.push(ws);
+    }
+  }
+  for (const ws of Object.keys(opts.workspacePanesByWs)) {
+    if ((opts.workspacePanesByWs[ws]?.length ?? 0) > 0 && !seenWs.has(ws)) {
+      seenWs.add(ws);
+      orderedWs.push(ws);
+    }
+  }
+
+  const shelves: DrawerWorkspaceShelf[] = [];
+  let totalVisibleItems = 0;
+
+  for (const ws of orderedWs) {
+    const wsRuns = (activeRunsByWs.get(ws) ?? []).sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+    });
+    // Match Desktop: tool panes appear under "All" scope; "Active" & "Waiting" focus strictly on threads.
+    const wsPanes = opts.scope === "all" ? opts.workspacePanesByWs[ws] ?? [] : [];
+    const totalItems = wsRuns.length + wsPanes.length;
+    if (opts.scope !== "all" && totalItems === 0) continue;
+
+    let hasUrgent = false;
+    let hasWorking = false;
+    let hasDone = false;
+    for (const r of wsRuns) {
+      const st = classifyMobileRunState(r);
+      if (st === "input" || st === "woke" || st === "failed" || st === "limited") {
+        hasUrgent = true;
+      } else if (st === "working") {
+        hasWorking = true;
+      } else if (st === "done") {
+        hasDone = true;
+      }
+    }
+
+    totalVisibleItems += totalItems;
+    shelves.push({
+      ws,
+      runs: wsRuns,
+      panes: wsPanes,
+      totalItems,
+      hasUrgent,
+      hasWorking,
+      hasDone,
+    });
+  }
+
+  return {
+    shelves,
+    activeThreadCount,
+    waitingThreadCount,
+    runningThreadCount,
+    totalVisibleItems,
+  };
+}
+
+/**
+ * Compute sorted runs for the quiet footer buckets (Settled / Snoozed / Parked),
+ * matching Desktop WorkspaceNavigator's exact sort order and cap.
+ */
+export function filterBucketRuns(opts: {
+  runs: RunRecord[];
+  bucket: "settled" | "snoozed" | "parked";
+  parkedRunIds: Record<string, boolean>;
+  now?: number;
+}): RunRecord[] {
+  const now = opts.now ?? Date.now();
+  if (opts.bucket === "settled") {
+    return opts.runs
+      .filter((r) => isRunInDrawerBucket(r, "settled", opts.parkedRunIds, now))
+      .sort((a, b) => (b.settled_at || b.updated_at || 0) - (a.settled_at || a.updated_at || 0))
+      .slice(0, 60);
+  }
+  if (opts.bucket === "snoozed") {
+    return opts.runs
+      .filter((r) => isRunInDrawerBucket(r, "snoozed", opts.parkedRunIds, now))
+      .sort((a, b) => (a.snoozed_until || 0) - (b.snoozed_until || 0));
+  }
+  return opts.runs
+    .filter((r) => isRunInDrawerBucket(r, "parked", opts.parkedRunIds, now))
+    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+}
+
+export function formatShortWakeTime(ts: number): string {
+  if (!ts || ts <= 0) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (sameDay) return `Today ${hh}:${mm}`;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[d.getMonth()] ?? ""} ${d.getDate()} ${hh}:${mm}`;
+}

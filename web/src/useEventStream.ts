@@ -122,6 +122,8 @@ export interface EventStreamDeps {
   refreshRunsAndUsage: (force?: boolean) => Promise<void> | void;
   refreshBudgetStatus: () => void;
   applyRemoteSyncState: (rawJson: string, isInitialBoot?: boolean) => unknown;
+  applyRemoteQueuedForRun: (runId: string, rawItemsJson: string) => void;
+  applyRemoteQueuedMap: (rawMapJson: string) => void;
   ensureRunDetail: (runId: string, force?: boolean) => Promise<void> | void;
   patchRunDetailFine: (rid: string, next: RunDetailResponse, bumpStatusMeta: boolean) => void;
   bumpDetailSeq: (runId: string) => number;
@@ -191,6 +193,15 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         })
         .catch(() => {});
     }
+    void api
+      .queuedList()
+      .then((res) => {
+        if (seq !== deps.getMachineSwitchSeq()) return;
+        if (typeof res?.queued_messages_json === "string") {
+          deps.applyRemoteQueuedMap(res.queued_messages_json);
+        }
+      })
+      .catch(() => {});
     const hyd = deps.hydratedRunIds();
     for (const id of hyd) {
       void deps.ensureRunDetail(id, true);
@@ -729,6 +740,10 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       }
       if (ev.kind === "sync_state") {
         deps.applyRemoteSyncState(ev.text);
+        return;
+      }
+      if (ev.kind === "queued_updated" && ev.run_id) {
+        deps.applyRemoteQueuedForRun(ev.run_id, ev.text);
         return;
       }
       if (ev.kind === "run_deleted" && ev.run_id) {

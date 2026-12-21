@@ -167,7 +167,11 @@ export interface ThreadComposerProps {
   keyboardVisible: boolean;
   bottomInset: number;
   draftAppendText?: string;
+  queuedMsgs?: QueuedFollowUpItem[];
+  queuedMsgsByRun?: Record<string, QueuedFollowUpItem[]>;
 }
+
+const EMPTY_QUEUED_LIST: QueuedFollowUpItem[] = [];
 
 export const ThreadComposer = memo(
   forwardRef<ThreadComposerHandle, ThreadComposerProps>(function ThreadComposer(
@@ -198,6 +202,8 @@ export const ThreadComposer = memo(
       keyboardVisible,
       bottomInset,
       draftAppendText,
+      queuedMsgs: syncedQueuedMsgs = EMPTY_QUEUED_LIST,
+      queuedMsgsByRun: syncedQueuedByRun,
     },
     ref,
   ) {
@@ -213,6 +219,9 @@ export const ThreadComposer = memo(
       selectTool: onOpenTool,
       optimisticSteer: onOptimisticSteer,
       rollbackOptimisticSteer: onRollbackOptimisticSteer,
+      updateRunQueue: onUpdateRunQueue,
+      hydrateLocalQueuedFallback: onHydrateLocalQueuedFallback,
+      claimRunQueue: onClaimRunQueue,
       refreshThread: onRefresh,
     } = useMobileActions();
     const {
@@ -259,7 +268,6 @@ export const ThreadComposer = memo(
     const [wsFilesCache, setWsFilesCache] = useState<FileTreeEntry[]>([]);
     const [wsSkillsCache, setWsSkillsCache] = useState<SkillInfo[]>([]);
     const [wsCommandsCache, setWsCommandsCache] = useState<CommandInfo[]>([]);
-    const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, QueuedFollowUpItem[]>>({});
     const [suggestedPrompt, setSuggestedPrompt] = useState("");
 
     const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
@@ -270,7 +278,9 @@ export const ThreadComposer = memo(
     const draftsByRunRef = useRef<Record<string, string>>({});
     const attachmentsByRunRef = useRef<Record<string, ParsedAttachment[]>>({});
     const queuedMsgsByRunRef = useRef<Record<string, QueuedFollowUpItem[]>>({});
-    queuedMsgsByRunRef.current = queuedMsgsByRun;
+    if (syncedQueuedByRun) {
+      queuedMsgsByRunRef.current = syncedQueuedByRun;
+    }
     const followUpModeRef = useRef<FollowUpMode>(followUpMode);
     followUpModeRef.current = followUpMode;
     const userToggledFollowUpRef = useRef(false);
@@ -321,29 +331,22 @@ export const ThreadComposer = memo(
       }, 400);
     }, []);
 
-    const queuedMsgs = runId ? queuedMsgsByRun[runId] ?? [] : [];
+    const queuedMsgs = runId ? syncedQueuedMsgs : EMPTY_QUEUED_LIST;
     const setQueuedMsgs = useCallback(
       (updater: QueuedFollowUpItem[] | ((prev: QueuedFollowUpItem[]) => QueuedFollowUpItem[])) => {
         if (!runId) return;
-        setQueuedMsgsByRun((prev) => {
-          const cur = prev[runId] ?? [];
-          const next = typeof updater === "function" ? updater(cur) : updater;
-          let updated: Record<string, QueuedFollowUpItem[]>;
-          if (next.length === 0) {
-            if (!(runId in prev)) return prev;
-            const copy = { ...prev };
-            delete copy[runId];
-            updated = copy;
-          } else {
-            updated = { ...prev, [runId]: next };
-          }
-          queuedMsgsByRunRef.current = updated;
-          scheduleComposerPersist();
-          return updated;
-        });
+        onUpdateRunQueue(runId, updater);
+        scheduleComposerPersist();
       },
-      [runId, scheduleComposerPersist],
+      [runId, onUpdateRunQueue, scheduleComposerPersist],
     );
+
+    // Mirror synced cross-device queue updates to local offline cache
+    useEffect(() => {
+      if (!syncedQueuedByRun) return;
+      queuedMsgsByRunRef.current = syncedQueuedByRun;
+      scheduleComposerPersist();
+    }, [syncedQueuedByRun, scheduleComposerPersist]);
 
     const updateReply = useCallback((next: string) => {
       prevReplyRef.current = next;
@@ -439,11 +442,7 @@ export const ThreadComposer = memo(
         }
 
         if (Object.keys(loaded.queuedMsgsByRun).length > 0) {
-          setQueuedMsgsByRun((prev) => {
-            const merged = { ...loaded.queuedMsgsByRun, ...prev };
-            queuedMsgsByRunRef.current = merged;
-            return merged;
-          });
+          onHydrateLocalQueuedFallback(loaded.queuedMsgsByRun);
         }
         if (!userToggledFollowUpRef.current) {
           followUpModeRef.current = loaded.followUpMode;
@@ -656,6 +655,7 @@ export const ThreadComposer = memo(
       async (item: {
         text: string;
         attachments?: ParsedAttachment[];
+        tags?: unknown[];
         provider?: string;
         model?: string;
         effort?: string;
@@ -665,7 +665,18 @@ export const ThreadComposer = memo(
         setSending(true);
         onSetActionErr("");
         const attLines = formatAttachmentLines(item.attachments ?? []);
-        const optimisticBody = attLines ? `${attLines}\n\n${item.text}`.trim() : item.text;
+        const pasteLines: string[] = [];
+        if (Array.isArray(item.tags)) {
+          for (const rawTag of item.tags) {
+            if (!rawTag || typeof rawTag !== "object") continue;
+            const t = rawTag as Record<string, unknown>;
+            if (t.kind === "paste" && typeof t.content === "string" && t.content.trim()) {
+              pasteLines.push(`<pasted_snippet>\n${t.content}\n</pasted_snippet>`);
+            }
+          }
+        }
+        const prefix = [attLines, ...pasteLines].filter(Boolean).join("\n\n");
+        const optimisticBody = prefix ? `${prefix}\n\n${item.text}`.trim() : item.text;
         const effectiveProvider = item.provider || selectedProvider || defaultProvider;
         const tempId = onOptimisticSteer
           ? onOptimisticSteer(runId, optimisticBody, effectiveProvider)
@@ -674,7 +685,7 @@ export const ThreadComposer = memo(
         try {
           const ctxDir = runWorktreePath || runCwd || ".";
           const resolvedText = await resolveContextMentions(item.text, ctxDir);
-          const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
+          const full = prefix ? `${prefix}\n\n${resolvedText}`.trim() : resolvedText;
           await duetApi.steerRun(host, runId, {
             note: full,
             provider: item.provider || selectedProvider || undefined,
@@ -742,19 +753,20 @@ export const ThreadComposer = memo(
       const nextMsg = queuedMsgs[0];
       if (!nextMsg) return;
       queueDispatchInFlightRef.current = true;
-      void dispatchSteer(nextMsg)
-        .then((ok) => {
-          if (ok) {
-            setQueuedMsgs((prev) => prev.filter((item) => item.id !== nextMsg.id));
-          } else {
-            // Pause auto-retry for this run so a failed queued message stays intact without looping
+      void onClaimRunQueue(runId, nextMsg.id)
+        .then(async (claimed) => {
+          if (!claimed) return;
+          const ok = await dispatchSteer(nextMsg);
+          if (!ok) {
+            // Re-enqueue at the front and pause auto-retry so a failed message stays intact across devices
+            setQueuedMsgs((prev) => [nextMsg, ...prev.filter((item) => item.id !== nextMsg.id)]);
             queuePausedRunRef.current = runId;
           }
         })
         .finally(() => {
           queueDispatchInFlightRef.current = false;
         });
-    }, [isBusy, queuedMsgs, sending, runId, setQueuedMsgs, dispatchSteer]);
+    }, [isBusy, queuedMsgs, sending, runId, onClaimRunQueue, setQueuedMsgs, dispatchSteer]);
 
     // Built-in slash command execution
     const tryExecuteSlashCommand = useCallback(
@@ -1063,12 +1075,14 @@ export const ThreadComposer = memo(
       queuePausedRunRef.current = "";
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       try {
+        const claimed = await onClaimRunQueue(runId, msg.id);
+        if (!claimed) return;
         try {
           await duetApi.cancelRun(host, runId);
         } catch {}
         const ok = await dispatchSteer(msg);
-        if (ok) {
-          setQueuedMsgs((prev) => prev.filter((item) => item.id !== msg.id));
+        if (!ok) {
+          setQueuedMsgs((prev) => [msg, ...prev.filter((item) => item.id !== msg.id)]);
         }
       } finally {
         queueDispatchInFlightRef.current = false;
