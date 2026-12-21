@@ -3925,3 +3925,76 @@ fn test_v0_1_28_pr_workflows_and_helpers() {
     testing.expect(strings.contains(insp_enc, `"diff_truncated":true`), "PrInspectResponse serializes diff_truncated=true")
   }
 }
+
+fn test_synced_queued_messages() {
+  region {
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed for queued messages test")
+      return
+    }
+    defer close_engine(eng)
+
+    testing.expect(get_all_queued_messages_json_db(eng) == "{}", "empty DB returns {}")
+
+    items_a: [2]RunQueueSaveItem = [
+      RunQueueSaveItem{ id: "q-1", item_json: `{"id":"q-1","text":"first follow-up"}` },
+      RunQueueSaveItem{ id: "q-2", item_json: `{"id":"q-2","text":"second follow-up"}` },
+    ]
+    saved_a := save_run_queued_messages_db(eng, "run-a", items_a[..])
+    testing.expect(
+      saved_a == `[{"id":"q-1","text":"first follow-up"},{"id":"q-2","text":"second follow-up"}]`,
+      "save_run_queued_messages_db preserves order and JSON",
+    )
+
+    items_b: [1]RunQueueSaveItem = [
+      RunQueueSaveItem{ id: "q-9", item_json: `{"id":"q-9","text":"other run"}` },
+    ]
+    _ = save_run_queued_messages_db(eng, "run-b", items_b[..])
+    all_json := get_all_queued_messages_json_db(eng)
+    testing.expect(strings.contains(all_json, `"run-a":[`), "all JSON includes run-a")
+    testing.expect(strings.contains(all_json, `"run-b":[`), "all JSON includes run-b")
+
+    // Atomic claim: first claim succeeds, duplicate claim returns claimed=false
+    c1 := claim_run_queued_message_db(eng, "run-a", "q-1")
+    testing.expect(c1.claimed, "first claim must succeed")
+    testing.expect(c1.items_json == `[{"id":"q-2","text":"second follow-up"}]`, "remaining queue keeps q-2")
+
+    c_dup := claim_run_queued_message_db(eng, "run-a", "q-1")
+    testing.expect(!c_dup.claimed, "duplicate claim must return claimed=false")
+    testing.expect(c_dup.items_json == `[{"id":"q-2","text":"second follow-up"}]`, "duplicate claim preserves remaining")
+
+    // Claiming final item clears run-a cleanly
+    c2 := claim_run_queued_message_db(eng, "run-a", "q-2")
+    testing.expect(c2.claimed && c2.items_json == "[]", "claiming last item leaves empty queue")
+    after_clear := get_all_queued_messages_json_db(eng)
+    testing.expect(!strings.contains(after_clear, `"run-a"`), "empty run-a omitted from all queued map")
+    testing.expect(strings.contains(after_clear, `"run-b"`), "run-b unaffected by run-a claims")
+
+    // Deleting a run cleans up its queued messages too
+    empty_steps: []StepRecord
+    _ = insert_run(
+      eng,
+      RunRecord{
+        id: "run-b",
+        workspace: "main",
+        workflow_name: "quick",
+        title: "Queue cleanup test",
+        prompt: "hi",
+        status: "completed",
+        cwd: ".",
+        thread_kind: "main",
+        created_at: unix_ms(),
+        updated_at: unix_ms(),
+      },
+      empty_steps,
+    ) catch {}
+    testing.expect(delete_run_db(eng, "run-b"), "delete_run_db should succeed")
+    testing.expect(get_all_queued_messages_json_db(eng) == "{}", "deleting run cleans up queued messages")
+  }
+}

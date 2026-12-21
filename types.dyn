@@ -324,6 +324,7 @@ struct BootstrapResponse {
   workflows: []WorkflowFileInfo,
   runs: []RunRecord,
   sync_state: SyncStatePayload,
+  queued_messages_json: str,
   runs_etag: str,
   last_event_id: i64,
   boot_id: i64,
@@ -1296,6 +1297,42 @@ struct SyncStatePayload {
   active_workspace: str,
   read_cursors_json: str,
   updated_at: i64,
+}
+
+struct QueuedMessagesResponse {
+  ok: bool,
+  queued_messages_json: str,
+}
+
+struct RunQueueSaveItem {
+  id: str,
+  item_json: str,
+}
+
+struct RunQueueSaveRequest {
+  items: []RunQueueSaveItem,
+}
+
+struct RunQueueResponse {
+  ok: bool,
+  run_id: str,
+  items_json: str,
+}
+
+struct RunQueueClaimRequest {
+  id: str,
+}
+
+struct RunQueueClaimResult {
+  claimed: bool,
+  items_json: str,
+}
+
+struct RunQueueClaimResponse {
+  ok: bool,
+  run_id: str,
+  claimed: bool,
+  items_json: str,
 }
 
 struct RegisterPushTokenRequest {

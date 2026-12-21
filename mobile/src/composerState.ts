@@ -7,6 +7,8 @@ export interface QueuedFollowUpItem {
   id: string;
   text: string;
   attachments?: ParsedAttachment[];
+  /** Preserved desktop ContextTag[] payloads for lossless cross-device sync. */
+  tags?: unknown[];
   provider?: string;
   model?: string;
   effort?: string;
@@ -73,6 +75,23 @@ function sanitizeAttachment(raw: unknown): ParsedAttachment | null {
   return path ? { name: name || "image", url, path } : { name: name || "image", url };
 }
 
+/** Extract image/file attachments from desktop ContextTag[] entries if mobile attachments aren't already present. */
+function extractTagAttachments(rawTags: unknown): ParsedAttachment[] {
+  if (!Array.isArray(rawTags) || rawTags.length === 0) return [];
+  const out: ParsedAttachment[] = [];
+  for (const t of rawTags) {
+    if (!t || typeof t !== "object") continue;
+    const obj = t as Record<string, unknown>;
+    if (obj.kind !== "image" && obj.kind !== "attachment") continue;
+    const url = typeof obj.url === "string" ? obj.url.trim() : "";
+    if (!url) continue;
+    const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : "image";
+    const path = typeof obj.path === "string" && obj.path.trim() ? obj.path.trim() : undefined;
+    out.push(path ? { name, url, path } : { name, url });
+  }
+  return out;
+}
+
 /** Normalize either a legacy string queue entry or a structured QueuedFollowUpItem. */
 export function normalizeQueuedItem(raw: unknown, fallbackId: string): QueuedFollowUpItem | null {
   if (typeof raw === "string") {
@@ -82,18 +101,61 @@ export function normalizeQueuedItem(raw: unknown, fallbackId: string): QueuedFol
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   const text = typeof obj.text === "string" ? obj.text : "";
-  const attachments = Array.isArray(obj.attachments)
+  const rawTags = Array.isArray(obj.tags) && obj.tags.length > 0 ? obj.tags : undefined;
+  let attachments = Array.isArray(obj.attachments)
     ? obj.attachments.map(sanitizeAttachment).filter((a): a is ParsedAttachment => a !== null)
     : undefined;
-  if (!text.trim() && (!attachments || attachments.length === 0)) return null;
+  if ((!attachments || attachments.length === 0) && rawTags) {
+    const fromTags = extractTagAttachments(rawTags);
+    if (fromTags.length > 0) attachments = fromTags;
+  }
+  if (!text.trim() && (!attachments || attachments.length === 0) && !rawTags) return null;
   const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : fallbackId;
   const item: QueuedFollowUpItem = { id, text };
   if (attachments && attachments.length > 0) item.attachments = attachments;
+  if (rawTags) item.tags = rawTags;
   if (typeof obj.provider === "string" && obj.provider) item.provider = obj.provider;
   if (typeof obj.model === "string" && obj.model) item.model = obj.model;
   if (typeof obj.effort === "string" && obj.effort) item.effort = obj.effort;
   if (typeof obj.mode === "string" && obj.mode) item.mode = obj.mode;
   return item;
+}
+
+export function parseQueuedListJson(
+  raw: string | null | undefined,
+  runId: string,
+): QueuedFollowUpItem[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((entry, idx) => normalizeQueuedItem(entry, `q-sync-${runId}-${idx}`))
+      .filter((it): it is QueuedFollowUpItem => it !== null);
+  } catch {
+    return [];
+  }
+}
+
+export function parseQueuedByRunJson(
+  raw: string | null | undefined,
+): Record<string, QueuedFollowUpItem[]> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, QueuedFollowUpItem[]> = {};
+    for (const [runId, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!runId || !Array.isArray(list)) continue;
+      const items = list
+        .map((entry, idx) => normalizeQueuedItem(entry, `q-sync-${runId}-${idx}`))
+        .filter((it): it is QueuedFollowUpItem => it !== null);
+      if (items.length > 0) out[runId] = items;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 export function createEmptyComposerState(): PersistedComposerState {

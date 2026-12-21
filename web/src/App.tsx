@@ -39,6 +39,8 @@ import {
   createQueuedMessage,
   expandQueuedMessagePrompt,
   loadQueuedByRun,
+  parseQueuedByRunRaw,
+  parseQueuedListRaw,
   queuedStorageKeyFor,
   reorderQueuedList,
   saveQueuedByRun,
@@ -5045,6 +5047,9 @@ function AppMain() {
       setProviders(data.providers);
       setWorkflows(data.workflows);
       setRuns(data.runs);
+      if (typeof data.queued_messages_json === "string") {
+        applyRemoteQueuedMap(data.queued_messages_json);
+      }
       if (data.default_provider) setDefaultProvider(data.default_provider);
       const syncedCols = syncRunsIntoColumns(data.runs);
       void api
@@ -5334,6 +5339,8 @@ function AppMain() {
         refreshRunsAndUsage,
         refreshBudgetStatus,
         applyRemoteSyncState,
+        applyRemoteQueuedForRun: (runId, raw) => applyRemoteQueuedForRun(runId, raw),
+        applyRemoteQueuedMap: (raw) => applyRemoteQueuedMap(raw),
         ensureRunDetail,
         patchRunDetailFine,
         bumpDetailSeq,
@@ -6810,17 +6817,45 @@ function AppMain() {
     }
   };
 
+  const applyRemoteQueuedMap = (rawMapJson: string) => {
+    const nextMap = parseQueuedByRunRaw(rawMapJson);
+    setQueuedByRun((prev) => (JSON.stringify(prev) === JSON.stringify(nextMap) ? prev : nextMap));
+  };
+
+  const applyRemoteQueuedForRun = (runId: string, rawItemsJson: string) => {
+    if (!runId) return;
+    const nextList = parseQueuedListRaw(rawItemsJson, runId);
+    setQueuedByRun((prev) => {
+      const cur = prev[runId] ?? [];
+      if (JSON.stringify(cur) === JSON.stringify(nextList)) return prev;
+      if (nextList.length === 0) {
+        if (!(runId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[runId];
+        return copy;
+      }
+      return { ...prev, [runId]: nextList };
+    });
+  };
+
+  const syncRunQueueToServer = (runId: string, list: QueuedMessage[]) => {
+    if (!runId) return;
+    void api.runQueueSave(runId, list).catch(() => {});
+  };
+
   const enqueueMessage = (
     runId: string,
     input: Omit<QueuedMessage, "id"> & { id?: string },
   ) => {
     const item = createQueuedMessage(input);
-    setQueuedByRun((prev) => ({ ...prev, [runId]: [...(prev[runId] ?? []), item] }));
+    const nextList = [...(queuedByRun()[runId] ?? []), item];
+    setQueuedByRun((prev) => ({ ...prev, [runId]: nextList }));
+    syncRunQueueToServer(runId, nextList);
   };
 
   const removeQueuedMessage = (runId: string, index: number) => {
+    const nextList = (queuedByRun()[runId] ?? []).filter((_, i) => i !== index);
     setQueuedByRun((prev) => {
-      const nextList = (prev[runId] ?? []).filter((_, i) => i !== index);
       if (nextList.length === 0) {
         const next = { ...prev };
         delete next[runId];
@@ -6828,22 +6863,23 @@ function AppMain() {
       }
       return { ...prev, [runId]: nextList };
     });
+    syncRunQueueToServer(runId, nextList);
   };
 
   const reorderQueuedMessage = (runId: string, fromIdx: number, toIdx: number) => {
-    setQueuedByRun((prev) => {
-      const cur = prev[runId] ?? [];
-      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= cur.length || toIdx >= cur.length) {
-        return prev;
-      }
-      return { ...prev, [runId]: reorderQueuedList(cur, fromIdx, toIdx) };
-    });
+    const cur = queuedByRun()[runId] ?? [];
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= cur.length || toIdx >= cur.length) {
+      return;
+    }
+    const nextList = reorderQueuedList(cur, fromIdx, toIdx);
+    setQueuedByRun((prev) => ({ ...prev, [runId]: nextList }));
+    syncRunQueueToServer(runId, nextList);
   };
 
   const dispatchQueuedMessage = async (
     runId: string,
     msg: QueuedMessage,
-    opts?: { cancelActive?: boolean },
+    opts?: { cancelActive?: boolean; alreadyClaimed?: boolean },
   ) => {
     if (drainingQueuedRunIds.has(runId)) return;
     drainingQueuedRunIds.add(runId);
@@ -6860,6 +6896,30 @@ function AppMain() {
     const cwd = detail?.run.worktree_path || detail?.run.cwd || ".";
     const reqMachineId = activeRemote()?.id ?? "local";
     try {
+      if (!opts?.alreadyClaimed) {
+        try {
+          const claim = await api.runQueueClaim(runId, msg.id);
+          applyRemoteQueuedForRun(runId, claim.items_json);
+          if (!claim.claimed) {
+            return;
+          }
+        } catch (claimErr) {
+          const claimMsg = claimErr instanceof Error ? claimErr.message : "";
+          // Only fall back to local pop if talking to an older server lacking /queue/claim (404)
+          if (!/\b404\b|not found/i.test(claimMsg)) {
+            throw claimErr;
+          }
+          setQueuedByRun((prev) => {
+            const rest = (prev[runId] ?? []).filter((item) => item.id !== msg.id);
+            if (rest.length === 0) {
+              const copy = { ...prev };
+              delete copy[runId];
+              return copy;
+            }
+            return { ...prev, [runId]: rest };
+          });
+        }
+      }
       const expandedNote = await expandQueuedMessagePrompt(msg, cwd);
       if (
         opts?.cancelActive &&
@@ -6879,10 +6939,10 @@ function AppMain() {
         ]);
         showToast("Server offline — queued message will auto-send on reconnect");
       } else {
-        setQueuedByRun((prev) => ({
-          ...prev,
-          [runId]: [msg, ...(prev[runId] ?? [])],
-        }));
+        const existing = (queuedByRun()[runId] ?? []).filter((item) => item.id !== msg.id);
+        const restored: QueuedMessage[] = [msg, ...existing];
+        setQueuedByRun((prev) => ({ ...prev, [runId]: restored }));
+        syncRunQueueToServer(runId, restored);
         showError(errMsg);
       }
     } finally {
@@ -6894,15 +6954,8 @@ function AppMain() {
     if (drainingQueuedRunIds.has(runId)) return;
     const list = queuedByRun()[runId];
     if (!list || list.length === 0) return;
-    const [nextMsg, ...rest] = list;
-    setQueuedByRun((prev) => {
-      if (rest.length === 0) {
-        const next = { ...prev };
-        delete next[runId];
-        return next;
-      }
-      return { ...prev, [runId]: rest };
-    });
+    const nextMsg = list[0];
+    if (!nextMsg) return;
     void dispatchQueuedMessage(runId, nextMsg);
   };
 
@@ -6910,7 +6963,6 @@ function AppMain() {
     const list = queuedByRun()[runId] ?? [];
     const msg = list[index];
     if (!msg) return;
-    removeQueuedMessage(runId, index);
     await dispatchQueuedMessage(runId, msg, { cancelActive: true });
   };
 

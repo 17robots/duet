@@ -71,12 +71,15 @@ import type {
   ProviderStatus,
   PrRerunResponse,
   PrViewedFilesResponse,
+  QueuedMessagesResponse,
   RaceAdoptResponse,
   RaceScorecardResponse,
   RepoDuetConfig,
   RunDetailResponse,
   RunExportResponse,
   RunPromptRecord,
+  RunQueueClaimResponse,
+  RunQueueResponse,
   RunRecord,
   RunSearchHit,
   SaveConfigResponse,
@@ -1069,6 +1072,13 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
     syncStateGet: () => get<SyncStatePayload>("/api/sync/state"),
     syncStateSave: (payload: Omit<SyncStatePayload, "updated_at">) =>
       put<SyncStatePayload>("/api/sync/state", { ...payload, updated_at: 0 }),
+    queuedList: () => get<QueuedMessagesResponse>("/api/queued"),
+    runQueueSave: (runId: string, items: ReadonlyArray<{ id: string }>) =>
+      put<RunQueueResponse>(`/api/runs/${enc(runId)}/queue`, {
+        items: items.map((it) => ({ id: it.id, item_json: JSON.stringify(it) })),
+      }),
+    runQueueClaim: (runId: string, id: string) =>
+      post<RunQueueClaimResponse>(`/api/runs/${enc(runId)}/queue/claim`, { id }),
     schedulesList: () => get<ScheduleRecord[]>("/api/schedules"),
     scheduleCreate: (payload: {
       name: string;

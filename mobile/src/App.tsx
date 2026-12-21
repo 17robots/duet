@@ -64,6 +64,11 @@ import {
   computeRunStatusTone,
   reconcileHostTerminalPanes,
 } from "./runFilters";
+import {
+  parseQueuedByRunJson,
+  parseQueuedListJson,
+  type QueuedFollowUpItem,
+} from "./composerState";
 import { applyBatchToDetail, pruneDetailsMap } from "./streamPatch";
 import {
   classifyMobileRunState,
@@ -348,6 +353,10 @@ function DuetMobileInner() {
   };
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, QueuedFollowUpItem[]>>({});
+  const queuedMsgsByRunRef = useRef<Record<string, QueuedFollowUpItem[]>>({});
+  queuedMsgsByRunRef.current = queuedMsgsByRun;
+  const serverQueuedSyncedRef = useRef(false);
   const [providers, setProviders] = useState<ProviderStatus[]>([]);
   const [workflows, setWorkflows] = useState<WorkflowFileInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = useState("claude");
@@ -1091,6 +1100,114 @@ function DuetMobileInner() {
   const hostKeyOf = (host: PairedHost | null | undefined) =>
     host ? `${host.id}:${host.activeUrl}` : "";
 
+  const applyRemoteQueuedMap = useCallback((rawMapJson: string) => {
+    serverQueuedSyncedRef.current = true;
+    const nextMap = parseQueuedByRunJson(rawMapJson);
+    setQueuedMsgsByRun((prev) => {
+      if (JSON.stringify(prev) === JSON.stringify(nextMap)) return prev;
+      queuedMsgsByRunRef.current = nextMap;
+      return nextMap;
+    });
+  }, []);
+
+  const applyRemoteQueuedForRun = useCallback((runId: string, rawItemsJson: string) => {
+    if (!runId) return;
+    serverQueuedSyncedRef.current = true;
+    const nextList = parseQueuedListJson(rawItemsJson, runId);
+    setQueuedMsgsByRun((prev) => {
+      const cur = prev[runId] ?? [];
+      if (JSON.stringify(cur) === JSON.stringify(nextList)) return prev;
+      let updated: Record<string, QueuedFollowUpItem[]>;
+      if (nextList.length === 0) {
+        if (!(runId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[runId];
+        updated = copy;
+      } else {
+        updated = { ...prev, [runId]: nextList };
+      }
+      queuedMsgsByRunRef.current = updated;
+      return updated;
+    });
+  }, []);
+
+  const handleHydrateLocalQueuedFallback = useCallback(
+    (localMap: Record<string, QueuedFollowUpItem[]>) => {
+      if (serverQueuedSyncedRef.current) return;
+      setQueuedMsgsByRun((prev) => {
+        if (serverQueuedSyncedRef.current) return prev;
+        const merged = { ...localMap, ...prev };
+        queuedMsgsByRunRef.current = merged;
+        return merged;
+      });
+    },
+    [],
+  );
+
+  const handleUpdateRunQueue = useCallback(
+    (
+      runId: string,
+      updater: QueuedFollowUpItem[] | ((prev: QueuedFollowUpItem[]) => QueuedFollowUpItem[]),
+    ) => {
+      if (!runId) return;
+      const prev = queuedMsgsByRunRef.current;
+      const cur = prev[runId] ?? [];
+      const nextList = typeof updater === "function" ? updater(cur) : updater;
+      let updated: Record<string, QueuedFollowUpItem[]>;
+      if (nextList.length === 0) {
+        if (runId in prev) {
+          const copy = { ...prev };
+          delete copy[runId];
+          updated = copy;
+        } else {
+          updated = prev;
+        }
+      } else {
+        updated = { ...prev, [runId]: nextList };
+      }
+      queuedMsgsByRunRef.current = updated;
+      setQueuedMsgsByRun(updated);
+      const host = activeHostRef.current;
+      if (host) {
+        void duetApi.runQueueSave(host, runId, nextList).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const handleClaimRunQueue = useCallback(
+    async (runId: string, msgId: string): Promise<boolean> => {
+      const host = activeHostRef.current;
+      if (!host || !runId || !msgId) return false;
+      try {
+        const res = await duetApi.runQueueClaim(host, runId, msgId);
+        applyRemoteQueuedForRun(runId, res.items_json);
+        return Boolean(res.claimed);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        // Graceful fallback for older servers lacking /api/runs/:id/queue/claim (404)
+        if (/\b404\b|not found/i.test(msg)) {
+          setQueuedMsgsByRun((prev) => {
+            const rest = (prev[runId] ?? []).filter((item) => item.id !== msgId);
+            if (rest.length === 0) {
+              if (!(runId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[runId];
+              queuedMsgsByRunRef.current = copy;
+              return copy;
+            }
+            const updated = { ...prev, [runId]: rest };
+            queuedMsgsByRunRef.current = updated;
+            return updated;
+          });
+          return true;
+        }
+        return false;
+      }
+    },
+    [applyRemoteQueuedForRun],
+  );
+
   const applySyncStatePayload = useCallback((sync: Partial<SyncStatePayload> | null | undefined) => {
     if (!sync) return;
     if (typeof sync.version === "number" && sync.version >= 0) {
@@ -1609,6 +1726,9 @@ function DuetMobileInner() {
               })
               .catch(() => {});
           }
+          if (typeof boot.queued_messages_json === "string") {
+            applyRemoteQueuedMap(boot.queued_messages_json);
+          }
 
           if (wantOpenDetail && openRunIdRef.current) {
             await loadRunDetail(openRunIdRef.current);
@@ -1963,11 +2083,22 @@ function DuetMobileInner() {
           } catch {}
           return;
         }
+        if (ev.kind === "queued_updated" && ev.run_id) {
+          applyRemoteQueuedForRun(ev.run_id, ev.text);
+          return;
+        }
         if (ev.kind === "run_deleted" && ev.run_id) {
           const delId = ev.run_id;
           deletedRunIdsRef.current.set(delId, now);
           lastLocalMutationAtRef.current[delId] = now;
           setRuns((prev) => prev.filter((r) => r.id !== delId));
+          setQueuedMsgsByRun((prev) => {
+            if (!(delId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[delId];
+            queuedMsgsByRunRef.current = copy;
+            return copy;
+          });
           setDetailsMap((prev) => {
             if (!prev[delId]) return prev;
             const copy = { ...prev };
@@ -2204,6 +2335,9 @@ function DuetMobileInner() {
     setParkedRunIds({});
     setFileJump(null);
     setRuns([]);
+    setQueuedMsgsByRun({});
+    queuedMsgsByRunRef.current = {};
+    serverQueuedSyncedRef.current = false;
     setIssues([]);
     setDetailsMap({});
     setWorkspaces(["home"]);
@@ -2448,6 +2582,32 @@ function DuetMobileInner() {
       }
     },
     [activeHost, showBriefHud],
+  );
+
+  const handleReopenRun = useCallback(
+    async (run: RunRecord) => {
+      const host = activeHostRef.current;
+      if (!host) return;
+      try {
+        await duetApi.unarchiveRun(host, run.id);
+        const now = Date.now();
+        lastLocalMutationAtRef.current[run.id] = now;
+        const reopened: RunRecord = {
+          ...run,
+          archived: false,
+          settled_at: 0,
+          vault_archived_at: 0,
+          updated_at: now,
+        };
+        setRuns((prev) => prev.map((r) => (r.id === run.id ? reopened : r)));
+        void Haptics.selectionAsync();
+        showBriefHud("Thread reopened", 1600);
+        void openThread(reopened);
+      } catch (e) {
+        showBriefHud(e instanceof Error ? e.message : "Reopen failed", 2000);
+      }
+    },
+    [openThread, showBriefHud],
   );
 
   const handleVaultArchiveRun = useCallback(
@@ -3506,7 +3666,13 @@ function DuetMobileInner() {
             selectTool: setToolClearingJump,
             runInLab: openCodeInLab,
             openFile: openFileFromThread,
-            startBlankChat: () => startBlankChat(),
+            startBlankChat: (ws?: string) => startBlankChat(ws),
+            selectWorkspace: (ws: string) => {
+              selectWorkspaceDirect(ws, 1);
+              closeDrawer();
+            },
+            sweepWorkspace: handleOverviewSweepWorkspace,
+            reopenRun: handleReopenRun,
             changeDraftWorkspace: setDraftWorkspace,
             clearDraftParent: () => {
               setDraftSideContext(null);
@@ -3556,18 +3722,22 @@ function DuetMobileInner() {
             startIssueConductor: handleDrawerStartIssueConductor,
             optimisticSteer: handleOptimisticSteer,
             rollbackOptimisticSteer: handleRollbackOptimisticSteer,
+            updateRunQueue: handleUpdateRunQueue,
+            hydrateLocalQueuedFallback: handleHydrateLocalQueuedFallback,
+            claimRunQueue: handleClaimRunQueue,
             showHud: showBriefHud,
           }
         : null,
     [
       activeHost, openDrawer, closeDrawer, startDrawerDrag, updateDrawerDrag, finishDrawerDrag,
       updateStageDragX, snapStageBackX, openOverviewAnimated, openControlsOn, setToolClearingJump,
-      openCodeInLab, openFileFromThread, startBlankChat, handleDrawerRefresh, handleRefreshThread,
+      openCodeInLab, openFileFromThread, startBlankChat, selectWorkspaceDirect, handleOverviewSweepWorkspace, handleReopenRun, handleDrawerRefresh, handleRefreshThread,
       syncHost, loadRunDetail, selectWorkspacePane, closeWorkspacePane, openThread, openRunById,
       glideColumn, glideWorkspace, handleStartSideChatCb, handleToggleParkRun, handleToggleUnread,
       handleSnoozeRun, handleWakeRun, handleVaultArchiveRun, handleVaultUnarchiveRun,
       handleRegenerateTitle, handleBulkTriageRuns, moveRunToWorkspace,
       handleDrawerStartIssueConductor, handleOptimisticSteer, handleRollbackOptimisticSteer,
+      handleUpdateRunQueue, handleHydrateLocalQueuedFallback, handleClaimRunQueue,
       showBriefHud,
     ],
   );
@@ -3900,6 +4070,8 @@ function DuetMobileInner() {
           isParked={Boolean(openRunId && parkedRunIds[openRunId])}
           draftAppendText={draftAppendText}
           isUnread={Boolean(openRunId && unreadRunIds[openRunId])}
+          queuedMsgs={openRunId ? queuedMsgsByRun[openRunId] : undefined}
+          queuedMsgsByRun={queuedMsgsByRun}
         />
         </Animated.View>
       )}
@@ -4216,6 +4388,7 @@ function DuetMobileInner() {
         drawerAnim={drawerAnim}
         drawerWidth={drawerWidth}
         connected={connected}
+        activeWorkspace={activeStripWs}
         runs={runs}
         openRunId={openRunId}
         activeTool={activeTool}

@@ -267,6 +267,24 @@ export interface SyncStatePayload {
   updated_at: number;
 }
 
+export interface QueuedMessagesResponse {
+  ok: boolean;
+  queued_messages_json: string;
+}
+
+export interface RunQueueResponse {
+  ok: boolean;
+  run_id: string;
+  items_json: string;
+}
+
+export interface RunQueueClaimResponse {
+  ok: boolean;
+  run_id: string;
+  claimed: boolean;
+  items_json: string;
+}
+
 export interface BootstrapResponse {
   default_provider: string;
   port: number;
@@ -274,6 +292,7 @@ export interface BootstrapResponse {
   workflows: WorkflowFileInfo[];
   runs: RunRecord[];
   sync_state?: SyncStatePayload;
+  queued_messages_json?: string;
   runs_etag?: string;
   last_event_id?: number;
   boot_id?: number;
