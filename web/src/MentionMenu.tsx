@@ -1927,6 +1927,7 @@ export function MentionComposer(props: MentionComposerProps) {
                         scheduleTimeout(() => setTrigger(null), 120);
                       }}
                       onKeyDown={(e) => {
+                        if (e.defaultPrevented) return;
                         const list = items();
                         if (trigger() && list.length > 0) {
                           if (e.key === "ArrowDown") {
@@ -2082,6 +2083,7 @@ export function MentionComposer(props: MentionComposerProps) {
           scheduleTimeout(() => setTrigger(null), 120);
         }}
         onKeyDown={(e) => {
+          if (e.defaultPrevented) return;
           const list = items();
           if (trigger() && list.length > 0) {
             if (e.key === "ArrowDown") {

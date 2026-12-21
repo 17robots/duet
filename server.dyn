@@ -3835,7 +3835,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
 
         sync.lock(&app.eng.lock)
         if app.eng.last_event_id <= cursor {
-          wait_dur := 15 * time.Second
+          wait_dur := 10 * time.Second
           if once_mode { wait_dur = 12 * time.Second }
           wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, wait_dur) catch .TimedOut
           sync.unlock(&app.eng.lock)

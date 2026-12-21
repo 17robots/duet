@@ -1387,6 +1387,8 @@ export const ThreadScreen = memo(function ThreadScreen({
   const runIdForRender = run?.id ?? "";
   const runDirForRender = run?.worktree_path || run?.cwd || ".";
   const runPromptForRender = run?.prompt ?? "";
+  const runWorkflowNameForRender = run?.workflow_name ?? "";
+  const hasEarlierStepsForRender = Boolean(detail?.has_earlier_steps);
   const hasNextWaitingCol = Boolean(nextWaitingCol);
 
   // Track initial step_ids per runId so opening/scrolling historical threads never flickers,
@@ -1540,7 +1542,9 @@ export const ThreadScreen = memo(function ThreadScreen({
             step={step}
             prevStepId={prevStepId}
             animateEntrance={shouldAnimateEntrance}
-            fallbackPrompt={absIdx === 0 ? runPromptForRender : ""}
+            fallbackPrompt={!hasEarlierStepsForRender && absIdx === 0 ? runPromptForRender : ""}
+            isFirstStepOfRun={!hasEarlierStepsForRender && absIdx === 0}
+            workflowName={runWorkflowNameForRender}
             acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
             approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
             htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
@@ -1580,6 +1584,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       runIdForRender,
       runDirForRender,
       runPromptForRender,
+      runWorkflowNameForRender,
+      hasEarlierStepsForRender,
       hiddenTurnCount,
       detail?.steps,
       dismissKeyboardIfOpen,
@@ -3118,6 +3124,9 @@ export const ThreadScreen = memo(function ThreadScreen({
       <TurnOutlineModal
         visible={outlineModalOpen}
         steps={detail?.steps ?? []}
+        runPrompt={runPromptForRender}
+        hasEarlierSteps={hasEarlierStepsForRender}
+        workflowName={runWorkflowNameForRender}
         bookmarkedIds={bookmarkedSteps}
         onToggleBookmark={handleToggleBookmark}
         onJumpToStep={jumpToStepById}

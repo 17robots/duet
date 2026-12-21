@@ -143,6 +143,16 @@ describe("@duet/core types & triage", () => {
   test("cleanSnippet, formatAgo, runDisplayTitle, normalizeWorkspaceSlug, wsDigitForIndex", () => {
     const now = 1_700_000_000_000;
     expect(cleanSnippet("<tag>Hello</tag> [Attached image: a.png](/x)   world")).toBe("Hello world");
+    expect(
+      cleanSnippet(
+        '<side_chat parent="Parent thread">\nParent prompt: Old parent prompt\n\nLatest response:\nLong reply\n</side_chat>\n\nStatus update?',
+      ),
+    ).toBe("Status update?");
+    expect(
+      cleanSnippet(
+        '<duet_context>system metadata</duet_context>\n\n[Attached image "img.png" saved at: /tmp/img.png]\nCheck this',
+      ),
+    ).toBe("Check this");
     expect(formatAgo(0, now)).toBe("");
     expect(formatAgo(now - 1_000, now)).toBe("now");
     expect(formatAgo(now - 120_000, now)).toBe("2m");

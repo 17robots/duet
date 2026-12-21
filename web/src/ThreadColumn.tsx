@@ -44,6 +44,7 @@ import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { ProposedPlanCard, extractProposedPlan } from "./ProposedPlanCard";
 import { savePromptSnippet } from "./snippets";
 import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring";
+import { evaluateStreamScroll } from "./streamScroll";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
 import { loadAppearance } from "./themes";
@@ -614,6 +615,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         : stepId.replace(/["\\]/g, "\\$&");
     const scrollElIntoStream = (el: HTMLElement | null) => {
       if (!el || !streamRef) return;
+      unstickForUser(350);
       const cRect = streamRef.getBoundingClientRect();
       const eRect = el.getBoundingClientRect();
       const targetTop = Math.max(0, eRect.top - cRect.top + streamRef.scrollTop - 12);
@@ -791,6 +793,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           const nextTop =
             streamRef.scrollTop + (rect.top - stRect.top) - streamRef.clientHeight * 0.4;
           streamRef.scrollTop = Math.max(0, nextTop);
+          lastObservedScrollTop = streamRef.scrollTop;
         } else {
           el.scrollIntoView({ block: "center" });
         }
@@ -1123,6 +1126,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   let lastStreamSig = -1;
   let programmaticScrollUntil = 0;
   let lastProgrammaticScrollTop = 0;
+  let lastObservedScrollTop = 0;
   let lastObservedScrollHeight = 0;
   let userScrollIntentUntil = 0;
   let touchLastY: number | null = null;
@@ -1146,6 +1150,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   };
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
+    if (performance.now() < userScrollIntentUntil) return;
     // If a followBottom spring glide is scheduled or running, let it smoothly chase
     // the growing scrollHeight instead of snapping abruptly.
     if (pendingGlideRaf !== null || isSpringScrolling(streamRef, "top")) {
@@ -1155,6 +1160,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     programmaticScrollUntil = performance.now() + 200;
     streamRef.scrollTop = streamRef.scrollHeight;
     lastProgrammaticScrollTop = streamRef.scrollTop;
+    lastObservedScrollTop = streamRef.scrollTop;
     lastObservedScrollHeight = streamRef.scrollHeight;
   };
   const schedulePinBottom = () => {
@@ -1164,6 +1170,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       !streamRef ||
       isInactive() ||
       !stickBottom() ||
+      performance.now() < userScrollIntentUntil ||
       isSpringScrolling(streamRef, "top")
     ) {
       return;
@@ -1180,10 +1187,11 @@ export function ThreadPane(props: ThreadPaneProps) {
     const runGlide = () => {
       pendingGlideRaf = null;
       const el = streamRef;
-      if (!el || isInactive()) return;
+      if (!el || isInactive() || !stickBottom() || performance.now() < userScrollIntentUntil) return;
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
       programmaticScrollUntil = performance.now() + 500;
       lastProgrammaticScrollTop = el.scrollTop;
+      lastObservedScrollTop = el.scrollTop;
       lastObservedScrollHeight = el.scrollHeight;
       springScrollTo(el, "top", target, {
         omega,
@@ -1191,11 +1199,13 @@ export function ThreadPane(props: ThreadPaneProps) {
         onFrame: (pos) => {
           programmaticScrollUntil = performance.now() + 260;
           lastProgrammaticScrollTop = pos;
+          lastObservedScrollTop = pos;
           lastObservedScrollHeight = el.scrollHeight;
         },
         onComplete: () => {
           programmaticScrollUntil = performance.now() + 140;
           lastProgrammaticScrollTop = el.scrollTop;
+          lastObservedScrollTop = el.scrollTop;
           lastObservedScrollHeight = el.scrollHeight;
         },
       });
@@ -1216,7 +1226,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     cancelPendingGlide();
     cancelSpringScroll(streamRef, "top");
     cancelPinBottom();
-    userScrollIntentUntil = performance.now() + intentMs;
+    userScrollIntentUntil = Math.max(userScrollIntentUntil, performance.now() + intentMs);
     if (stickBottom()) setStickBottom(false);
   };
   const [activeTurnId, setActiveTurnId] = createSignal("");
@@ -1491,6 +1501,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const smoothScrollToBottom = () => {
+    userScrollIntentUntil = 0;
     glideToBottom(20);
   };
 
@@ -1505,6 +1516,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     programmaticScrollUntil = performance.now() + 260;
     setStickBottom(false);
     streamRef.scrollTop = targetTop;
+    lastObservedScrollTop = streamRef.scrollTop;
     return true;
   };
 
@@ -1541,7 +1553,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       const curStepCount = steps().length;
       const newStepArrived = curStepCount > lastRenderedStepCount;
       lastRenderedStepCount = curStepCount;
-      if (!stickBottom()) {
+      if (!stickBottom() || performance.now() < userScrollIntentUntil) {
         if (changed) setHasUnreadBelow(true);
         return;
       }
@@ -1556,11 +1568,12 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Re-pin to bottom whenever a warm workspace or overview becomes visible again while stickBottom is true.
+  // Re-pin to bottom ONLY when a warm workspace or overview becomes visible again while pinned
+  // (never when stickBottom flips true during manual scrolling, which would yank scrollTop).
   createEffect(
-    () => !isInactive() && stickBottom(),
-    (activeAndPinned) => {
-      if (!activeAndPinned || !streamRef) return;
+    () => !isInactive(),
+    (isActive) => {
+      if (!isActive || !stickBottom() || !streamRef) return;
       schedulePinBottom();
     },
   );
@@ -1672,6 +1685,8 @@ export function ThreadPane(props: ThreadPaneProps) {
         if (streamRef) {
           const diff = streamRef.scrollHeight - prevHeight;
           if (diff > 0) streamRef.scrollTop = prevTop + diff;
+          lastObservedScrollTop = streamRef.scrollTop;
+          lastObservedScrollHeight = streamRef.scrollHeight;
         }
         window.setTimeout(() => {
           autoLoadingHistory = false;
@@ -1723,37 +1738,43 @@ export function ThreadPane(props: ThreadPaneProps) {
     const curTop = streamRef.scrollTop;
     const curHeight = streamRef.scrollHeight;
     const curClientH = streamRef.clientHeight;
-    const heightShrank = lastObservedScrollHeight > 0 && curHeight < lastObservedScrollHeight - 4;
-    if (heightShrank) {
-      // Passive shrink clamped scrollTop downward — never misclassify as user scrolling up.
-      lastProgrammaticScrollTop = Math.min(lastProgrammaticScrollTop, curTop);
-    }
+    const prevTop = lastObservedScrollTop;
+    const prevHeight = lastObservedScrollHeight;
+    lastObservedScrollTop = curTop;
     lastObservedScrollHeight = curHeight;
-    const dist = curHeight - curTop - curClientH;
-    const atBottom = dist < 72;
-    const scrolledUpPastProgrammatic = !atBottom && !heightShrank && curTop < lastProgrammaticScrollTop - 8;
-    const inProgrammatic = now < programmaticScrollUntil && !scrolledUpPastProgrammatic;
+
+    const decision = evaluateStreamScroll({
+      now,
+      scrollTop: curTop,
+      scrollHeight: curHeight,
+      clientHeight: curClientH,
+      prevScrollTop: prevTop,
+      prevScrollHeight: prevHeight,
+      lastProgrammaticScrollTop,
+      programmaticScrollUntil,
+      userScrollIntentUntil,
+      stickBottom: stickBottom(),
+      autoLoadingHistory,
+    });
+    lastProgrammaticScrollTop = decision.nextLastProgrammaticScrollTop;
+
     // Fast-path: ignore scroll events fired by our own pinStreamToBottom() or followBottom spring.
-    if (inProgrammatic && stickBottom() && !selectionPop()) return;
+    if (decision.ignoreProgrammatic && !selectionPop()) return;
     if (selectionPop()) setSelectionPop(null);
 
-    // Only unstick from the bottom when the user genuinely initiated an upward scroll
-    // (wheel, touch drag, scrollbar thumb drag, or PageUp/ArrowUp/Home). Passive layout
-    // shifts — including ActivityWindow shrinking/expanding or TaskProgressCard changing
-    // height during live sync — must NEVER falsely unstick the viewport.
-    const hasUserScrollIntent = now < userScrollIntentUntil || scrolledUpPastProgrammatic;
-
     let pinnedNow = false;
-    if (atBottom) {
-      if (!stickBottom()) setStickBottom(true);
-      setHasUnreadBelow(false);
-    } else if (hasUserScrollIntent && !inProgrammatic && !autoLoadingHistory) {
-      cancelPinBottom();
-      if (stickBottom()) setStickBottom(false);
-    } else if (stickBottom() && !inProgrammatic && !autoLoadingHistory) {
-      // Content grew/shrank or bottom tray changed height while pinned — stay locked to bottom!
+    if (decision.unstickForUser) {
+      unstickForUser(450);
+    } else if (decision.repinToBottom) {
       pinStreamToBottom();
       pinnedNow = true;
+    } else {
+      if (decision.nextStickBottom !== stickBottom()) {
+        setStickBottom(decision.nextStickBottom);
+      }
+      if (decision.clearUnread) {
+        setHasUnreadBelow(false);
+      }
     }
 
     // Seamless auto-load earlier turns when scrolling near top
@@ -1779,7 +1800,14 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (seen.has(idx)) continue;
       seen.add(idx);
       const s = list[idx];
-      const rawPrompt = idx === 0 && !s.prompt?.trim() ? run().prompt || "" : s.prompt || "";
+      const sp = (s.prompt || "").trim();
+      const isTemplate = !sp || sp === "{{input}}" || sp.includes("{{input}}") || sp.includes("{{steps.");
+      const rawPrompt =
+        idx === 0 && !props.detail.has_earlier_steps && isTemplate
+          ? run().prompt || ""
+          : isTemplate
+            ? ""
+            : s.prompt || "";
       const clean = cleanPromptText(rawPrompt, `Turn ${idx + 1}`).replace(/\s+/g, " ").trim();
       picked.push({
         step_id: s.step_id,
@@ -1808,6 +1836,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   const jumpToBottom = () => {
+    userScrollIntentUntil = 0;
     const trimmed = visibleTurnLimit() > 12;
     if (trimmed) {
       setVisibleTurnLimit(10);
@@ -4199,7 +4228,8 @@ export function ThreadPane(props: ThreadPaneProps) {
           onWheel={(e) => {
             if (e.deltaY < 0) {
               unstickForUser(600);
-            } else {
+            } else if (e.deltaY > 0) {
+              userScrollIntentUntil = 0;
               cancelPendingGlide();
               cancelSpringScroll(streamRef, "top");
             }

@@ -10,6 +10,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
+import { cleanSnippet } from "./runFilters";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { PairedHost, RunRecord, RunSearchHit } from "./types";
 import { deferModal, SectionLabel, SheetModal } from "./ui";
@@ -167,7 +168,7 @@ export function CommandPaletteModal({
               >
                 <Text style={s.rowTitle} numberOfLines={1}>
                   {run.thread_kind === "side" ? "↳ " : run.pinned ? "📌 " : ""}
-                  {run.title || (run.prompt || "").slice(0, 50) || "Untitled"}
+                  {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                 </Text>
                 <Text style={s.rowSub} numberOfLines={1}>
                   /{run.workspace || "home"} · {run.status}
@@ -238,7 +239,7 @@ export function CommandPaletteModal({
                 <View style={{ flex: 1 }}>
                   <Text style={s.rowTitle} numberOfLines={1}>
                     {run.pinned ? "📌 " : ""}
-                    {run.title || (run.prompt || "").slice(0, 50) || "Untitled"}
+                    {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                   </Text>
                   <Text style={s.rowSub} numberOfLines={1}>
                     /{run.workspace || "home"} · {run.status}

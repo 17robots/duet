@@ -74,10 +74,23 @@ export function computeRunStatusTone(
   return "dim";
 }
 
+const SNIPPET_WRAPPER_RE =
+  /<(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi;
+
 export function cleanSnippet(raw: string): string {
-  return (raw || "")
+  let cleaned = (raw || "")
+    .replace(SNIPPET_WRAPPER_RE, " ")
+    .replace(/<\/?USER_REQUEST>/gi, " ")
+    .replace(/\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]/g, "")
+    .replace(/\[Attached file "([^"]+)" \([^)]+\) saved at:\s*([^\]]+)\]/g, "")
+    .replace(/!?\[Attached (?:image|file):[^\]]+\]\([^)]+\)/gi, "")
+    .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "");
+  // Strip leading unclosed context wrapper if a prompt snippet was truncated mid-tag
+  if (/^\s*<(?:duet_context|side_chat)\b/i.test(cleaned)) {
+    cleaned = "";
+  }
+  return cleaned
     .replace(/<[^>]+>/g, " ")
-    .replace(/\[Attached (?:image|file):[^\]]+\]\([^)]+\)/gi, "")
     .replace(/\s+/g, " ")
     .trim();
 }

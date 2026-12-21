@@ -2246,7 +2246,7 @@ button.conn-badge.clickable:hover {
   padding: 4px 0 4px 12px;
   border-left: 1.5px solid var(--border-strong);
   max-height: 86px;
-  overflow-y: auto;
+  overflow-y: hidden;
   display: flex;
   flex-direction: column;
   gap: 3px;

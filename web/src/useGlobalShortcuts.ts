@@ -513,18 +513,21 @@ export function attachGlobalShortcutsAndLifecycle(
 
     if (matchAct("openPalette")) {
       e.preventDefault();
+      e.stopPropagation();
       deps.setModalMode("palette");
       deps.setModalOpen((v) => !v);
       return;
     }
     if (matchAct("openThread")) {
       e.preventDefault();
+      e.stopPropagation();
       if (deps.openThreadOpen()) deps.setOpenThreadOpen(false);
       else deps.triggerOpenThread("", "all");
       return;
     }
     if (matchAct("toggleVerticalTabs")) {
       e.preventDefault();
+      e.stopPropagation();
       deps.toggleVtabsPinned();
       return;
     }
@@ -534,6 +537,7 @@ export function attachGlobalShortcutsAndLifecycle(
     if (deps.overviewMode()) {
       if (matchAct("toggleOverview")) {
         e.preventDefault();
+        e.stopPropagation();
         deps.setOverviewMode(false);
       }
       return;
@@ -541,12 +545,14 @@ export function attachGlobalShortcutsAndLifecycle(
 
     if (matchAct("goHome")) {
       e.preventDefault();
+      e.stopPropagation();
       deps.goHome();
       return;
     }
 
     if (matchAct("toggleLiveHome")) {
       e.preventDefault();
+      e.stopPropagation();
       deps.toggleLiveHome();
       return;
     }

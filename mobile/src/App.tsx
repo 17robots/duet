@@ -147,7 +147,8 @@ function DuetMobileInner() {
   const [activeHostId, setActiveHostId] = useState<string | null>(null);
   const activeHostIdRef = useRef<string | null>(activeHostId);
   activeHostIdRef.current = activeHostId;
-  const [connected, setConnected] = useState(false);
+  const [connected, setConnected] = useState(true);
+  const [offlineBannerVisible, setOfflineBannerVisible] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [pendingDeepLink, setPendingDeepLink] = useState<QrPairPayload | null>(null);
   const [isAppActive, setIsAppActive] = useState<boolean>(
@@ -399,6 +400,7 @@ function DuetMobileInner() {
   const readCursorsRef = useRef<Record<string, number>>({});
   const syncStateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasDisconnectedRef = useRef(false);
+  const offlineGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openRunByIdRef = useRef<(runId: string) => void>(() => {});
   const [recentRunIds, setRecentRunIds] = useState<string[]>([]);
   const [draftSideContext, setDraftSideContext] = useState<{ parentTitle: string; context: string } | null>(null);
@@ -1650,6 +1652,52 @@ function DuetMobileInner() {
    * - `full: false` fetches /api/runs with conditional If-None-Match (0-byte 304 leaves state untouched).
    * - Concurrent calls coalesce into at most ONE trailing pass so overlapping requests never race or clobber state.
    */
+  const connectedRef = useRef(true);
+  const clearOfflineGraceTimer = useCallback(() => {
+    if (offlineGraceTimerRef.current) {
+      clearTimeout(offlineGraceTimerRef.current);
+      offlineGraceTimerRef.current = null;
+    }
+  }, []);
+
+  const markConnectionOnline = useCallback(() => {
+    clearOfflineGraceTimer();
+    if (!connectedRef.current && wasDisconnectedRef.current) {
+      wasDisconnectedRef.current = false;
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      showBriefHudRef.current("Reconnected", 1600);
+    }
+    connectedRef.current = true;
+    setConnected(true);
+    setOfflineBannerVisible(false);
+  }, [clearOfflineGraceTimer]);
+
+  const scheduleConnectionOffline = useCallback(
+    (immediate = false) => {
+      if (immediate) {
+        clearOfflineGraceTimer();
+        wasDisconnectedRef.current = true;
+        connectedRef.current = false;
+        setConnected(false);
+        setOfflineBannerVisible(true);
+        return;
+      }
+      if (!connectedRef.current || offlineGraceTimerRef.current) return;
+      // Grace period before flashing the Offline banner so transient Wi-Fi/5G/XHR
+      // reconnects or LAN<->Tailscale failovers recover silently without layout jumps.
+      offlineGraceTimerRef.current = setTimeout(() => {
+        offlineGraceTimerRef.current = null;
+        wasDisconnectedRef.current = true;
+        connectedRef.current = false;
+        setConnected(false);
+        setOfflineBannerVisible(true);
+      }, 4_500);
+    },
+    [clearOfflineGraceTimer],
+  );
+
+  useEffect(() => () => clearOfflineGraceTimer(), [clearOfflineGraceTimer]);
+
   const syncHost = useCallback(
     async (
       host: PairedHost,
@@ -1708,7 +1756,7 @@ function DuetMobileInner() {
           setProviders(boot.providers ?? []);
           if (boot.workflows) setWorkflows(boot.workflows);
           setDefaultProvider(boot.default_provider || "claude");
-          setConnected(true);
+          markConnectionOnline();
           void syncHostTerminalsRef.current(host);
           const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
           applyRunsSnapshot(host, freshRuns, reqStartedAt, wantOpenDetail);
@@ -1739,7 +1787,7 @@ function DuetMobileInner() {
 
           consecutivePollFailuresRef.current = 0;
           lastRunsRefreshAtRef.current = Date.now();
-          setConnected(true);
+          markConnectionOnline();
           if (force) void syncHostTerminalsRef.current(host);
           const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
           if (!res.notModified && res.runs) {
@@ -1775,7 +1823,7 @@ function DuetMobileInner() {
               setHosts(nextHosts);
               persistHosts(nextHosts, host.id);
             } else {
-              setConnected(false);
+              scheduleConnectionOffline(true);
             }
           }
         }
@@ -1802,7 +1850,7 @@ function DuetMobileInner() {
         }
       }
     },
-    [applyRunsSnapshot, applySyncStatePayload, loadRunDetail],
+    [applyRunsSnapshot, applySyncStatePayload, loadRunDetail, markConnectionOnline, scheduleConnectionOffline],
   );
   syncHostRef.current = syncHost;
 
@@ -1824,7 +1872,6 @@ function DuetMobileInner() {
   );
 
   const [streamEpoch, setStreamEpoch] = useState(0);
-  const connectedRef = useRef(false);
   const backgroundedAtRef = useRef(0);
 
   useEffect(() => {
@@ -1834,9 +1881,15 @@ function DuetMobileInner() {
   // Initial unified sync + push registration + decoupled background issues load when host changes
   useEffect(() => {
     if (!activeHost || !mobileActions) {
+      clearOfflineGraceTimer();
+      connectedRef.current = false;
       setConnected(false);
+      setOfflineBannerVisible(false);
       return;
     }
+    clearOfflineGraceTimer();
+    wasDisconnectedRef.current = false;
+    setOfflineBannerVisible(false);
     seenBootIdRef.current = 0;
     seenSyncVersionRef.current = -1;
     lastEventIdRef.current = 0;
@@ -1935,7 +1988,10 @@ function DuetMobileInner() {
   // Live SSE stream subscription (pure event transport; suspended when backgrounded)
   useEffect(() => {
     if (!activeHost || !mobileActions) {
+      clearOfflineGraceTimer();
+      connectedRef.current = false;
       setConnected(false);
+      setOfflineBannerVisible(false);
       return;
     }
     if (!isAppActive) {
@@ -2002,14 +2058,11 @@ function DuetMobileInner() {
     const unsubscribe = subscribeDuetStream(activeHost, {
       initialLastEventId: lastEventIdRef.current,
       onStatus: (ok) => {
-        if (!ok) {
-          wasDisconnectedRef.current = true;
-        } else if (wasDisconnectedRef.current) {
-          wasDisconnectedRef.current = false;
-          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          showBriefHud("Reconnected", 1600);
+        if (ok) {
+          markConnectionOnline();
+        } else {
+          scheduleConnectionOffline(false);
         }
-        setConnected(ok);
       },
       onReady: (info, isReconnect) => {
         const bootChanged =
@@ -2039,8 +2092,8 @@ function DuetMobileInner() {
         }
       },
       onAuthError: () => {
-        setConnected(false);
-        showBriefHud("Auth expired — tap machine to re-pair", 3200);
+        scheduleConnectionOffline(true);
+        showBriefHudRef.current("Auth expired — tap machine to re-pair", 3200);
       },
       onDisconnect: () => {
         // Automatically probe LAN <-> Tailscale failover when network changes
@@ -2172,8 +2225,8 @@ function DuetMobileInner() {
                 if (prev[parsed.id]) return prev;
                 const initStep: StepRecord = {
                   run_id: parsed.id,
-                  step_id: "respond",
-                  title: "Respond",
+                  step_id: "main",
+                  title: "Agent",
                   kind: "agent",
                   provider: defaultProviderRef.current,
                   model: "",
@@ -2325,7 +2378,18 @@ function DuetMobileInner() {
       detailRefreshTimersRef.current = {};
       unsubscribe();
     };
-  }, [activeHost, isAppActive, applySyncStatePayload, scheduleCoalescedSync, scheduleDetailRefresh, syncHost, streamEpoch]);
+  }, [
+    activeHost,
+    isAppActive,
+    applySyncStatePayload,
+    scheduleCoalescedSync,
+    scheduleDetailRefresh,
+    syncHost,
+    streamEpoch,
+    clearOfflineGraceTimer,
+    markConnectionOnline,
+    scheduleConnectionOffline,
+  ]);
 
   const resetHostSessionState = useCallback(() => {
     setOpenRunId(null);
@@ -2350,10 +2414,14 @@ function DuetMobileInner() {
     setTriageRun(null);
     setGuestShareRun(null);
     setDraftParentRun(null);
-    setConnected(false);
+    clearOfflineGraceTimer();
+    wasDisconnectedRef.current = false;
+    connectedRef.current = true;
+    setConnected(true);
+    setOfflineBannerVisible(false);
     duetApi.clearRunsCache();
     clearPrInspectCache();
-  }, []);
+  }, [clearOfflineGraceTimer]);
 
   const handleSelectHost = (host: PairedHost) => {
     activeHostIdRef.current = host.id;
@@ -2875,6 +2943,7 @@ function DuetMobileInner() {
         setDraftParentRun(parentRun);
       } else {
         setDraftParentRun(null);
+        setDraftSideContext(null);
         if (ws) setDraftWorkspace(ws);
         else if (selectedWsFilterRef.current) setDraftWorkspace(selectedWsFilterRef.current);
       }
@@ -3796,7 +3865,7 @@ function DuetMobileInner() {
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
       {/* Slim Offline / Reconnecting Banner (1-tap reconnect when network drops) */}
-      {!connected && activeHost && (
+      {!connected && offlineBannerVisible && activeHost && (
         <Pressable
           style={({ pressed }) => [
             {
