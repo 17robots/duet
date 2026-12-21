@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useRef } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import {
   Animated,
   Easing,
@@ -265,6 +265,11 @@ export function SheetModal({
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
+  const { height: winHeight } = useWindowDimensions();
+  const winHeightRef = useRef(winHeight);
+  winHeightRef.current = winHeight;
+  const overlayRef = useRef<React.ComponentRef<typeof View>>(null);
+  const [androidKbPad, setAndroidKbPad] = useState(0);
   const dragY = useRef(new Animated.Value(0)).current;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -273,8 +278,48 @@ export function SheetModal({
     if (visible) {
       if (!keepKeyboard) Keyboard.dismiss();
       dragY.setValue(0);
+    } else if (Platform.OS === "android") {
+      setAndroidKbPad(0);
     }
   }, [visible, keepKeyboard, dragY]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || !visible) return;
+    const subShow = Keyboard.addListener("keyboardDidShow", (e) => {
+      const kbTop = e.endCoordinates?.screenY ?? 0;
+      const kbH = e.endCoordinates?.height ?? 0;
+      const measureOverlap = () => {
+        if (!overlayRef.current?.measureInWindow) {
+          if (kbH > 0) setAndroidKbPad(Math.round(kbH));
+          return;
+        }
+        overlayRef.current.measureInWindow((_x: number, y: number, _w: number, h: number) => {
+          if (!h) {
+            if (kbH > 0) setAndroidKbPad(Math.round(kbH));
+            return;
+          }
+          const bottomEdge = y + h;
+          let overlap = 0;
+          if (kbTop > 0 && bottomEdge > kbTop + 2) {
+            overlap = bottomEdge - kbTop;
+          } else if (kbTop === 0 && kbH > 0) {
+            const winH = winHeightRef.current;
+            if (h > winH - kbH + 40) overlap = kbH;
+          }
+          setAndroidKbPad(Math.max(0, Math.round(overlap)));
+        });
+      };
+      measureOverlap();
+      requestAnimationFrame(measureOverlap);
+    });
+    const subHide = Keyboard.addListener("keyboardDidHide", () => {
+      setAndroidKbPad(0);
+    });
+    return () => {
+      subShow.remove();
+      subHide.remove();
+    };
+  }, [visible]);
 
   const dismiss = () => {
     Animated.timing(dragY, {
@@ -327,31 +372,39 @@ export function SheetModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <KeyboardAvoidingView
-        style={styles.sheetOverlay}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
-        <Animated.View style={[StyleSheet.absoluteFill, styles.sheetBackdrop, { opacity: backdropOpacity }]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={dismiss} />
-        </Animated.View>
-        <Animated.View
+      <View ref={overlayRef} style={styles.sheetOverlay}>
+        <KeyboardAvoidingView
           style={[
-            styles.sheetCard,
-            {
-              backgroundColor: theme.bgCard,
-              borderColor: theme.borderStrong,
-              paddingBottom: Math.max(24, insets.bottom + 12),
-              transform: [{ translateY: dragY }],
-            },
-            sheetStyle,
+            styles.sheetOverlay,
+            Platform.OS === "android" && androidKbPad > 0 ? { paddingBottom: androidKbPad } : undefined,
           ]}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
-          <View style={styles.grabberZone} {...pan.panHandlers}>
-            <View style={[styles.grabberPill, { backgroundColor: theme.borderStrong }]} />
-          </View>
-          {children}
-        </Animated.View>
-      </KeyboardAvoidingView>
+          <Animated.View style={[StyleSheet.absoluteFill, styles.sheetBackdrop, { opacity: backdropOpacity }]}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={dismiss} />
+          </Animated.View>
+          <Animated.View
+            style={[
+              styles.sheetCard,
+              {
+                backgroundColor: theme.bgCard,
+                borderColor: theme.borderStrong,
+                paddingBottom:
+                  Platform.OS === "android" && androidKbPad > 0
+                    ? 12
+                    : Math.max(24, insets.bottom + 12),
+                transform: [{ translateY: dragY }],
+              },
+              sheetStyle,
+            ]}
+          >
+            <View style={styles.grabberZone} {...pan.panHandlers}>
+              <View style={[styles.grabberPill, { backgroundColor: theme.borderStrong }]} />
+            </View>
+            {children}
+          </Animated.View>
+        </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 }

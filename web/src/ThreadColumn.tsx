@@ -50,7 +50,6 @@ import {
   ProviderStatus,
   RunDetailResponse,
   type RunRecord,
-  type StepRecord,
   type RunPromptRecord,
   SettleInfoResponse,
   UsageSummaryResponse,
@@ -750,16 +749,22 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [findMatches, setFindMatches] = createSignal<string[]>([]);
   let findMatchesTimer: number | undefined;
   createEffect(
-    () => [findOpen(), findQuery().trim(), findCaseSensitive(), run().id, steps()] as const,
-    ([open, rawQ, cs]) => {
+    () => {
+      if (!findOpen()) return null;
+      const rawQ = findQuery().trim();
+      if (!rawQ) return null;
+      return [rawQ, findCaseSensitive(), run().id, steps()] as const;
+    },
+    (val) => {
       if (findMatchesTimer !== undefined) {
         window.clearTimeout(findMatchesTimer);
         findMatchesTimer = undefined;
       }
-      if (!open || !rawQ) {
+      if (!val) {
         if (findMatches().length > 0) setFindMatches([]);
         return;
       }
+      const [rawQ, cs] = val;
       const compute = () => {
         const q = cs ? rawQ : rawQ.toLowerCase();
         const ids: string[] = [];
@@ -1082,10 +1087,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     setPeekFromInfo(closing ? false : fromInfo);
   };
 
-  // Cache extracted PR links per StepRecord identity (structural sharing preserves
-  // unchanged steps across 400ms live sync ticks, avoiding repeated regex scans over 100+ turns).
-  const stepPrCache = new WeakMap<StepRecord, PrReference[]>();
+  // Cache extracted PR links per step_id + output length (plus WeakMap for events) so
+  // completed steps are O(1) and 30fps token streaming skips regex rescans unless newly
+  // appended text contains a PR-like token (github.com/, /pull/, gh pr, or #).
+  let prCacheRunId = "";
+  const stepPrCacheById = new Map<string, { len: number; refs: PrReference[] }>();
   const eventPrCache = new WeakMap<EventRecord, PrReference[]>();
+  let cachedEvLen = -1;
+  let cachedEvFirst: EventRecord | undefined;
+  let cachedEvLast: EventRecord | undefined;
+  let cachedEvPrsByStep = new Map<string, PrReference[]>();
+  let cachedUnpinnedEvPrs: PrReference[] = [];
   let prevPrsResult: {
     byStep: Map<string, PrReference[]>;
     orphans: PrReference[];
@@ -1109,63 +1121,83 @@ export function ThreadPane(props: ThreadPaneProps) {
   // Detect GitHub Pull Requests opened or linked in chat turns / events and pin each
   // unique PR ONCE to the exact turn where it was first generated (never jumping down on later turns).
   const prsByStep = createMemo(() => {
+    const rid = run().id;
+    if (rid !== prCacheRunId) {
+      prCacheRunId = rid;
+      stepPrCacheById.clear();
+      cachedEvLen = -1;
+      cachedEvFirst = undefined;
+      cachedEvLast = undefined;
+      cachedEvPrsByStep = new Map();
+      cachedUnpinnedEvPrs = [];
+      prevPrsResult = null;
+    }
     const byStep = new Map<string, PrReference[]>();
     const orphans: PrReference[] = [];
     const all: PrReference[] = [];
     const ownerStepByKey = new Map<string, string>();
     const list = steps();
-    const stepIds = new Set(list.map((s) => s.step_id));
-    const stepIdxById = new Map<string, number>();
-    for (let i = 0; i < list.length; i++) stepIdxById.set(list[i].step_id, i);
+    const stepIds = new Set<string>();
+    for (let i = 0; i < list.length; i++) stepIds.add(list[i].step_id);
 
-    // Collect PR references from events grouped by step_id (preserving exact generation turn)
-    const evPrsByStep = new Map<string, PrReference[]>();
-    const unpinnedEvPrs: PrReference[] = [];
-    for (const ev of events()) {
-      if ((ev.kind === "pr_opened" || ev.kind === "pr_linked") && ev.text) {
-        let ref: PrReference | null = null;
-        try {
-          const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
-          if (parsed?.url) {
-            const p = parsePrUrl(parsed.url);
-            if (p) {
-              ref = {
-                ...p,
-                titleHint: parsed.title || undefined,
-                draftHint: Boolean(parsed.draft),
-              };
+    // Collect PR references from events grouped by step_id (preserving exact generation turn).
+    // Reuse cached event parse across pure token chunks where events[] did not change.
+    const evs = events();
+    const evFirst = evs.length > 0 ? evs[0] : undefined;
+    const evLast = evs.length > 0 ? evs[evs.length - 1] : undefined;
+    if (evs.length !== cachedEvLen || evFirst !== cachedEvFirst || evLast !== cachedEvLast) {
+      const nextEvPrsByStep = new Map<string, PrReference[]>();
+      const nextUnpinnedEvPrs: PrReference[] = [];
+      for (const ev of evs) {
+        if ((ev.kind === "pr_opened" || ev.kind === "pr_linked") && ev.text) {
+          let ref: PrReference | null = null;
+          try {
+            const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
+            if (parsed?.url) {
+              const p = parsePrUrl(parsed.url);
+              if (p) {
+                ref = {
+                  ...p,
+                  titleHint: parsed.title || undefined,
+                  draftHint: Boolean(parsed.draft),
+                };
+              }
+            }
+          } catch {
+            /* raw URL string */
+          }
+          if (!ref) ref = parsePrUrl(ev.text);
+          if (ref) {
+            if (ev.step_id) {
+              const arr = nextEvPrsByStep.get(ev.step_id) ?? [];
+              arr.push(ref);
+              nextEvPrsByStep.set(ev.step_id, arr);
+            } else {
+              nextUnpinnedEvPrs.push(ref);
             }
           }
-        } catch {
-          /* raw URL string */
-        }
-        if (!ref) ref = parsePrUrl(ev.text);
-        if (ref) {
-          if (ev.step_id && stepIds.has(ev.step_id)) {
-            const arr = evPrsByStep.get(ev.step_id) ?? [];
-            arr.push(ref);
-            evPrsByStep.set(ev.step_id, arr);
-          } else {
-            unpinnedEvPrs.push(ref);
+        } else if (
+          (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") &&
+          ev.text &&
+          ((ev.text.includes("github.com/") && ev.text.includes("/pull/")) ||
+            ev.text.includes("gh pr ")) &&
+          ev.step_id
+        ) {
+          const arr = nextEvPrsByStep.get(ev.step_id) ?? [];
+          let evRefs = eventPrCache.get(ev);
+          if (evRefs === undefined) {
+            evRefs = extractPrReferences(ev.text);
+            eventPrCache.set(ev, evRefs);
           }
+          for (const r of evRefs) arr.push(r);
+          nextEvPrsByStep.set(ev.step_id, arr);
         }
-      } else if (
-        (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") &&
-        ev.text &&
-        ((ev.text.includes("github.com/") && ev.text.includes("/pull/")) ||
-          ev.text.includes("gh pr ")) &&
-        ev.step_id &&
-        stepIds.has(ev.step_id)
-      ) {
-        const arr = evPrsByStep.get(ev.step_id) ?? [];
-        let evRefs = eventPrCache.get(ev);
-        if (evRefs === undefined) {
-          evRefs = extractPrReferences(ev.text);
-          eventPrCache.set(ev, evRefs);
-        }
-        for (const r of evRefs) arr.push(r);
-        evPrsByStep.set(ev.step_id, arr);
       }
+      cachedEvLen = evs.length;
+      cachedEvFirst = evFirst;
+      cachedEvLast = evLast;
+      cachedEvPrsByStep = nextEvPrsByStep;
+      cachedUnpinnedEvPrs = nextUnpinnedEvPrs;
     }
 
     const claimPrForStep = (stepId: string, ref: PrReference) => {
@@ -1197,31 +1229,56 @@ export function ThreadPane(props: ThreadPaneProps) {
     // Walk turns strictly in chronological order so each PR is pinned to its FIRST turn
     for (let i = 0; i < list.length; i++) {
       const st = list[i];
-      const evRefs = evPrsByStep.get(st.step_id);
+      const evRefs = cachedEvPrsByStep.get(st.step_id);
       if (evRefs) {
         for (const r of evRefs) claimPrForStep(st.step_id, r);
       }
-      let outRefs = stepPrCache.get(st);
-      if (outRefs === undefined) {
+      const out = st.output || "";
+      const outLen = out.length;
+      const cached = stepPrCacheById.get(st.step_id);
+      let outRefs: PrReference[];
+      if (cached && cached.len === outLen) {
+        outRefs = cached.refs;
+      } else if (cached && outLen > cached.len) {
+        const delta = out.slice(Math.max(0, cached.len - 80));
+        if (
+          delta.includes("github.com/") ||
+          delta.includes("/pull/") ||
+          delta.includes("gh pr ") ||
+          delta.includes("#")
+        ) {
+          outRefs =
+            (out.includes("github.com/") && out.includes("/pull/")) || out.includes("gh pr ")
+              ? extractPrReferences(out)
+              : cached.refs;
+        } else {
+          outRefs = cached.refs;
+        }
+        cached.len = outLen;
+        cached.refs = outRefs;
+      } else {
         outRefs =
-          st.output &&
-          ((st.output.includes("github.com/") && st.output.includes("/pull/")) ||
-            st.output.includes("gh pr "))
-            ? extractPrReferences(st.output)
+          outLen > 0 &&
+          ((out.includes("github.com/") && out.includes("/pull/")) || out.includes("gh pr "))
+            ? extractPrReferences(out)
             : [];
-        stepPrCache.set(st, outRefs);
+        stepPrCacheById.set(st.step_id, { len: outLen, refs: outRefs });
       }
       for (const r of outRefs) {
         claimPrForStep(st.step_id, r);
       }
     }
 
-    // Any unpinned pr_opened event (e.g. thread with 0 steps or legacy empty step_id)
-    for (const r of unpinnedEvPrs) {
+    // Any event PRs whose step_id wasn't in stepIds (e.g. thread with 0 steps or legacy step_id)
+    for (const [sid, evRefs] of cachedEvPrsByStep) {
+      if (!stepIds.has(sid)) {
+        for (const r of evRefs) claimPrForStep("", r);
+      }
+    }
+    for (const r of cachedUnpinnedEvPrs) {
       claimPrForStep("", r);
     }
 
-    void stepIdxById;
     if (prevPrsResult) {
       let sameAll =
         prevPrsResult.byStep.size === byStep.size &&
@@ -1643,17 +1700,17 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   createEffect(
     () => {
+      if (!speakReplies()) return null;
       const list = steps();
       const last = list[list.length - 1];
       return {
-        speak: speakReplies(),
         stepId: last?.step_id || "",
         status: last?.status || "",
         outLen: last?.output?.length || 0,
       };
     },
     (st) => {
-      if (!st.speak || st.status !== "completed" || !st.stepId || st.stepId === lastSpokenStepId) return;
+      if (!st || st.status !== "completed" || !st.stepId || st.stepId === lastSpokenStepId) return;
       const last = steps()[steps().length - 1];
       if (last?.output?.trim()) {
         lastSpokenStepId = st.stepId;
@@ -2409,45 +2466,51 @@ export function ThreadPane(props: ThreadPaneProps) {
     };
   });
 
-  const contextBudget = createMemo(() => {
-    const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
-    const mod = (composerModel() || steps()[0]?.model || "").toLowerCase();
-    // T3 Code-aligned effective compaction windows (rather than nominal 1M ceilings)
-    const maxCtx =
-      prov.includes("gemini") || prov.includes("antigravity") || mod.includes("gemini")
-        ? 512_000
-        : (prov.includes("claude") || mod.includes("claude")) && mod.includes("1m")
-          ? 400_000
-          : prov.includes("claude") || prov.includes("codex") || mod.includes("claude") || mod.includes("gpt-5") || mod.includes("o3")
-            ? 200_000
-            : 128_000;
-    const r = run();
-    const list = steps();
-    let lastCompactIdx = -1;
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].kind === "compact" || list[i].step_id.startsWith("compact_")) {
-        lastCompactIdx = i;
+  const contextBudget = createMemo(
+    () => {
+      const prov = (composerProvider() || steps()[0]?.provider || "").toLowerCase();
+      const mod = (composerModel() || steps()[0]?.model || "").toLowerCase();
+      // T3 Code-aligned effective compaction windows (rather than nominal 1M ceilings)
+      const maxCtx =
+        prov.includes("gemini") || prov.includes("antigravity") || mod.includes("gemini")
+          ? 512_000
+          : (prov.includes("claude") || mod.includes("claude")) && mod.includes("1m")
+            ? 400_000
+            : prov.includes("claude") || prov.includes("codex") || mod.includes("claude") || mod.includes("gpt-5") || mod.includes("o3")
+              ? 200_000
+              : 128_000;
+      const r = run();
+      const list = steps();
+      let lastCompactIdx = -1;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].kind === "compact" || list[i].step_id.startsWith("compact_")) {
+          lastCompactIdx = i;
+        }
       }
-    }
-    let activeBytes = 0;
-    const startIdx = lastCompactIdx >= 0 ? lastCompactIdx : 0;
-    for (let i = startIdx; i < list.length; i++) {
-      activeBytes += (list[i].prompt?.length ?? 0) + (list[i].output?.length ?? 0);
-    }
-    const textEst = Math.ceil(activeBytes / 4);
-    // Prefer per-turn context_tokens (reset cleanly on /compact); never sum subagent or cumulative lifetime tokens!
-    let used = 0;
-    if ((r.context_tokens ?? 0) > 0) {
-      used = Math.max(r.context_tokens ?? 0, textEst);
-    } else if (lastCompactIdx >= 0) {
-      used = textEst;
-    } else {
-      used = Math.max(r.input_tokens ?? 0, textEst);
-    }
-    const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
-    const level: "ok" | "warn" | "err" = pct >= 85 ? "err" : pct >= 70 ? "warn" : "ok";
-    return { used, maxCtx, pct, level };
-  });
+      let activeBytes = 0;
+      const startIdx = lastCompactIdx >= 0 ? lastCompactIdx : 0;
+      for (let i = startIdx; i < list.length; i++) {
+        activeBytes += (list[i].prompt?.length ?? 0) + (list[i].output?.length ?? 0);
+      }
+      const textEst = Math.ceil(activeBytes / 4);
+      // Prefer per-turn context_tokens (reset cleanly on /compact); never sum subagent or cumulative lifetime tokens!
+      let used = 0;
+      if ((r.context_tokens ?? 0) > 0) {
+        used = Math.max(r.context_tokens ?? 0, textEst);
+      } else if (lastCompactIdx >= 0) {
+        used = textEst;
+      } else {
+        used = Math.max(r.input_tokens ?? 0, textEst);
+      }
+      const pct = used > 0 ? Math.min(100, Math.round((used / maxCtx) * 100)) : 0;
+      const level: "ok" | "warn" | "err" = pct >= 85 ? "err" : pct >= 70 ? "warn" : "ok";
+      return { used, maxCtx, pct, level };
+    },
+    {
+      equals: (a, b) =>
+        a.used === b.used && a.maxCtx === b.maxCtx && a.pct === b.pct && a.level === b.level,
+    },
+  );
 
   const usageLabel = createMemo(() =>
     formatUsageLabel(

@@ -2,12 +2,16 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { IconChevronDown, IconTerminal } from "./icons";
 import type { EventRecord, RunPromptRecord } from "./types";
 import {
+  filterTimelineByVisibility,
+  filterTimelineItems,
   groupConsecutiveToolRuns,
   normalizeTimeline,
+  type ActivityCategoryFilter,
+  type ActivityVisibilityMode,
   type TimelineEntry,
 } from "./activityNormalize";
 
-export type ToolVisibilityMode = "all" | "hide_ok" | "zen";
+export type ToolVisibilityMode = ActivityVisibilityMode;
 
 const TOOL_VISIBILITY_KEY = "duet.toolVisibility.v1";
 const TOOL_VISIBILITY_EVENT = "duet:tool-visibility-change";
@@ -91,7 +95,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const [expanded, setExpanded] = createSignal(Boolean(props.defaultOpen));
   const [userToggled, setUserToggled] = createSignal(false);
   const [taller, setTaller] = createSignal(false);
-  const [filter, setFilter] = createSignal<"all" | "thought" | "command" | "approval">("all");
+  const [filter, setFilter] = createSignal<ActivityCategoryFilter>("all");
   const [expandedRowKeys, setExpandedRowKeys] = createSignal<Record<string, boolean>>({});
   const [expandedGroupKeys, setExpandedGroupKeys] = createSignal<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = createSignal("");
@@ -162,26 +166,15 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const approvalCount = () => counts().approval;
   const failedCount = () => counts().failed;
 
-  const visibilityFilteredItems = createMemo(() => {
-    const mode = toolVis();
-    if (mode === "all") return items();
-    if (mode === "hide_ok") {
-      return items().filter((i) => i.category === "thought" || i.failed);
-    }
-    // zen mode: keep thoughts and failed items only
-    return items().filter((i) => i.category === "thought" || i.failed);
-  });
+  const visibilityFilteredItems = createMemo(() =>
+    filterTimelineByVisibility(items(), toolVis()),
+  );
 
   const peekItems = createMemo(() => visibilityFilteredItems().slice(-4));
 
-  const visibleItems = createMemo(() => {
-    const base = visibilityFilteredItems();
-    const f = filter();
-    if (f === "all") return base;
-    if (f === "thought") return base.filter((i) => i.category === "thought");
-    if (f === "approval") return base.filter((i) => i.category === "approval");
-    return base.filter((i) => i.category === "command" || i.category === "tool");
-  });
+  const visibleItems = createMemo(() =>
+    filterTimelineItems(items(), toolVis(), filter()),
+  );
 
   const displayItems = createMemo(() => groupConsecutiveToolRuns(visibleItems()));
 
@@ -247,7 +240,8 @@ export function ActivityWindow(props: ActivityWindowProps) {
         const el = isOpen ? scrollRef : livePeekRef;
         if (!el) return;
         const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (dist < 100 || props.running) {
+        // In expanded drawer, respect user scrolling up even while running; live peek always tracks latest.
+        if (!isOpen || dist < 100) {
           el.scrollTop = el.scrollHeight;
         }
       });
@@ -271,12 +265,6 @@ export function ActivityWindow(props: ActivityWindowProps) {
     window.setTimeout(() => {
       if (copiedKey() === key) setCopiedKey("");
     }, 1100);
-  };
-
-  const cycleVisibility = () => {
-    const cur = toolVis();
-    const next: ToolVisibilityMode = cur === "all" ? "hide_ok" : cur === "hide_ok" ? "zen" : "all";
-    updateToolVis(next);
   };
 
   return (
@@ -437,7 +425,7 @@ export function ActivityWindow(props: ActivityWindowProps) {
                         : `Filtered by "${toolVis() === "hide_ok" ? "Hide OK" : "Zen"}" mode.`}
                     </span>
                     <Show when={toolVis() !== "all"}>
-                      <button type="button" class="t3-fbtn" onClick={cycleVisibility}>
+                      <button type="button" class="t3-fbtn" onClick={() => updateToolVis("all")}>
                         Show all
                       </button>
                     </Show>

@@ -27,6 +27,7 @@ import {
   filterItemsByScope,
   isItemActiveThread,
   isItemWaitingThread,
+  isRunSettled,
   kindBadgeLabel,
   wsDigitForIndex,
   type NavItemKind,
@@ -48,7 +49,7 @@ export interface NavItem {
   snippet: string;
   state: NavItemState;
   onStrip: boolean;
-  isFocused: boolean;
+  isActivePaneInCol?: boolean;
   unread: boolean;
   pinned: boolean;
   run?: RunRecord;
@@ -222,6 +223,27 @@ function formatShortTime(ts: number): string {
   return `${mon} ${d.getDate()} ${hh}:${mm}`;
 }
 
+function NavStatePill(props: { state: NavItemState }) {
+  return (
+    <Show when={props.state}>
+      <span class={`nav-state-pill st-${props.state}`}>
+        <Show when={props.state === "working"}>
+          <span class="nav-spin-dot" aria-hidden="true" />
+        </Show>
+        <span>{props.state}</span>
+      </span>
+    </Show>
+  );
+}
+
+function NavKindPill(props: { kind: NavItemKind; alwaysShow?: boolean }) {
+  return (
+    <Show when={props.alwaysShow || props.kind !== "chat"}>
+      <span class={`nav-kind-pill k-${props.kind}`}>{kindBadgeLabel(props.kind)}</span>
+    </Show>
+  );
+}
+
 export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [footerBucket, setFooterBucket] = createSignal<NavFooterBucket>("active");
   const [navScope, setNavScope] = createSignal<NavScopeFilter>(loadNavScope());
@@ -357,7 +379,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     // Pre-bucket active non-subagent runs by workspace once: O(R)
     const activeRunsByWs = new Map<string, RunRecord[]>();
     for (const r of props.runs) {
-      if (r.settled_at && r.settled_at > 0) continue;
+      if (isRunSettled(r)) continue;
       if (r.snoozed_until && r.snoozed_until > now) continue;
       if (props.parkedRunIds.has(r.id)) continue;
       if (r.thread_kind === "subagent") continue;
@@ -370,29 +392,21 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       bucket.push(r);
     }
 
-    const focusedLiveRunId =
-      props.activeWorkspace === HOME_WS && props.focusedColId.startsWith("live-")
-        ? props.focusedColId.slice(5)
-        : "";
-
     for (const ws of props.workspaces) {
       const list: NavItem[] = [];
       const seenRunIds = new Set<string>();
       const cols = props.columnsByWs[ws] ?? [];
-      const isActiveWs = ws === props.activeWorkspace;
 
       // 1) Strip columns in exact left-to-right Niri order
       for (const col of cols) {
-        const isFocusedCol = isActiveWs && col.id === props.focusedColId;
+        const activePaneIdx = col.activePane ?? 0;
         for (let pi = 0; pi < col.runIds.length; pi++) {
           const paneId = col.runIds[pi];
-          const isFocusedPane =
-            (isFocusedCol && pi === (col.activePane ?? 0)) ||
-            (focusedLiveRunId.length > 0 && paneId === focusedLiveRunId);
+          const isActivePaneInCol = pi === activePaneIdx;
           if (!isVirtualPaneId(paneId)) {
             const run = rMap.get(paneId);
             if (!run) continue;
-            if (run.settled_at && run.settled_at > 0) continue;
+            if (isRunSettled(run)) continue;
             if (run.snoozed_until && run.snoozed_until > now) continue;
             seenRunIds.add(run.id);
             const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
@@ -409,7 +423,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: hint,
               state: st,
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread,
               pinned: Boolean(run.pinned),
               run,
@@ -430,7 +444,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: cwd || "Interactive terminal",
               state: t && !t.exited ? "working" : "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -448,7 +462,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: f?.initialPath || f?.dir || "Repo files",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -466,7 +480,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: pr ? pr.dir : diff?.dir || "Working tree changes",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -483,7 +497,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: p?.url || "Live preview browser",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -499,7 +513,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: "Computer use studio",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -516,7 +530,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: img?.url || "Image preview",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -532,7 +546,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: "Draft composer",
               state: "",
               onStrip: true,
-              isFocused: isFocusedPane,
+              isActivePaneInCol,
               unread: false,
               pinned: false,
               updatedAt: now,
@@ -563,7 +577,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: hint,
               state: st,
               onStrip: false,
-              isFocused: focusedLiveRunId.length > 0 && run.id === focusedLiveRunId,
               unread,
               pinned: Boolean(run.pinned),
               run,
@@ -582,6 +595,26 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     if (!isNavVisible()) return new Map<string, NavItem[]>();
     return buildItemsByWs();
   });
+
+  // Compute focus state directly against props.focusedColId / activeWorkspace so
+  // switching focus never rebuilds itemsByWs() or every NavItem object.
+  const focusedLiveRunId = createMemo(() =>
+    props.activeWorkspace === HOME_WS && props.focusedColId.startsWith("live-")
+      ? props.focusedColId.slice(5)
+      : "",
+  );
+  const isItemFocused = (item: NavItem): boolean => {
+    if (
+      item.onStrip &&
+      item.workspace === props.activeWorkspace &&
+      item.colId === props.focusedColId &&
+      item.isActivePaneInCol
+    ) {
+      return true;
+    }
+    const liveRid = focusedLiveRunId();
+    return liveRid.length > 0 && item.paneId === liveRid;
+  };
 
   const [renamingWs, setRenamingWs] = createSignal<string | null>(null);
   const [renameWsDraft, setRenameWsDraft] = createSignal("");
@@ -781,7 +814,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setFooterBucket("active");
         setToolsOpen(false);
         setOvJumpRowWs(null);
-        const focused = allItemsFlat().find((x) => x.isFocused);
+        const focused = allItemsFlat().find((x) => isItemFocused(x));
         setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
         const ae = document.activeElement;
         if (ae instanceof HTMLElement && ae !== ovSearchRef) {
@@ -796,11 +829,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     },
   );
 
-  // Keep selected item valid as filters narrow
+  // Keep selected item valid as filters narrow (gated on props.overview so closed Overview never tracks)
   createEffect(
-    () => [props.overview, ovFlatVisible()] as const,
-    ([isOv, flat]) => {
-      if (!isOv) return;
+    () => (props.overview ? ovFlatVisible() : null),
+    (flat) => {
+      if (!flat) return;
       if (flat.length === 0) {
         setOvSelectedKey("");
         return;
@@ -1015,39 +1048,22 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     const now = Date.now();
     if (b === "settled") {
       return props.runs
-        .filter((r) => Boolean(r.settled_at && r.settled_at > 0))
-        .sort((a, b2) => (b2.settled_at || 0) - (a.settled_at || 0))
+        .filter((r) => isRunSettled(r))
+        .sort((a, b2) => (b2.settled_at || b2.updated_at || 0) - (a.settled_at || a.updated_at || 0))
         .slice(0, 60);
     }
     if (b === "snoozed") {
       return props.runs
-        .filter((r) => Boolean(r.snoozed_until && r.snoozed_until > now && !(r.settled_at && r.settled_at > 0)))
+        .filter((r) => Boolean(r.snoozed_until && r.snoozed_until > now && !isRunSettled(r)))
         .sort((a, b2) => (a.snoozed_until || 0) - (b2.snoozed_until || 0));
     }
     return props.runs
-      .filter((r) => props.parkedRunIds.has(r.id) && !(r.settled_at && r.settled_at > 0))
+      .filter((r) => props.parkedRunIds.has(r.id) && !isRunSettled(r))
       .sort((a, b2) => (b2.updated_at || 0) - (a.updated_at || 0));
   });
 
   const digitForWsIdx = (idx: number): number | null =>
     wsDigitForIndex(idx, props.workspaces[0] === HOME_WS);
-
-  const renderStatePill = (state: NavItemState) => (
-    <Show when={state}>
-      <span class={`nav-state-pill st-${state}`}>
-        <Show when={state === "working"}>
-          <span class="nav-spin-dot" aria-hidden="true" />
-        </Show>
-        <span>{state}</span>
-      </span>
-    </Show>
-  );
-
-  const renderKindPill = (kind: NavItemKind, alwaysShow = false) => (
-    <Show when={alwaysShow || kind !== "chat"}>
-      <span class={`nav-kind-pill k-${kind}`}>{kindBadgeLabel(kind)}</span>
-    </Show>
-  );
 
   // Build quick lookup for Ctrl+1..9 index in sidebar
   const ctrlIndexMap = createMemo(() => {
@@ -1560,7 +1576,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                               <div
                                 role="button"
                                 tabindex={0}
-                                class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${item().isFocused ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${isDropCol() ? "is-drop-col" : ""} ${item().state ? `st-${item().state}` : ""}`}
+                                class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${isItemFocused(item()) ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${isDropCol() ? "is-drop-col" : ""} ${item().state ? `st-${item().state}` : ""}`}
                                 data-ov-drop-col={item().colId || undefined}
                                 data-ov-drop-col-ws={item().colId ? row().ws : undefined}
                                 data-nav-drop-col={item().colId || undefined}
@@ -1587,9 +1603,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   <Show when={jumpChar()}>
                                     <span class="nav-tile-jump-kbd">{jumpChar()}</span>
                                   </Show>
-                                  {renderKindPill(item().kind, true)}
+                                  <NavKindPill kind={item().kind} alwaysShow={true} />
                                   <span class="nav-ov-tile-title">{item().title}</span>
-                                  {renderStatePill(item().state)}
+                                  <NavStatePill state={item().state} />
                                   <div class="nav-ov-tile-acts">
                                     <Show when={item().run}>
                                       {(r) => (
@@ -1748,7 +1764,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 {(ws, idx) => {
                   const isHome = () => ws() === HOME_WS;
                   const isActiveWs = () => ws() === props.activeWorkspace;
-                  const items = () => filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope());
+                  const items = createMemo(() =>
+                    filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope()),
+                  );
                   const isCollapsed = () => navScope() === "all" && collapsedWs().has(ws());
                   const digit = () => digitForWsIdx(idx());
                   const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
@@ -1886,7 +1904,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                 <div
                                   role="button"
                                   tabindex={0}
-                                  class={`nav-item ${item().isFocused ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${item().unread ? "is-unread" : ""} ${isDropCol() ? "is-drop-col" : ""}`}
+                                  class={`nav-item ${isItemFocused(item()) ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${item().unread ? "is-unread" : ""} ${isDropCol() ? "is-drop-col" : ""}`}
                                   data-nav-drop-col={item().colId || undefined}
                                   data-nav-drop-col-ws={item().colId ? ws() : undefined}
                                   onPointerDown={(e) => {
@@ -1909,9 +1927,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   <Show when={props.ctrlPeek && ctrlNum()}>
                                     <span class="nav-ctrl-keycap">{ctrlNum()}</span>
                                   </Show>
-                                  {renderKindPill(item().kind, false)}
+                                  <NavKindPill kind={item().kind} alwaysShow={false} />
                                   <span class="nav-item-title">{item().title}</span>
-                                  {renderStatePill(item().state)}
+                                  <NavStatePill state={item().state} />
                                   <div class="nav-item-acts">
                                     <Show when={item().run}>
                                       {(r) => (

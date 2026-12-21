@@ -1,0 +1,1878 @@
+// 100% Native Dyn rich file inspection for /api/files/inspect:
+// SQLite (strictly read-only + immutable fallback), ZIP/JAR/WHL archives (heap/archive/zip),
+// Tarballs (system tar with bounded capture), DOCX/ODT/PPTX/XLSX/EPUB (heap/archive/zip +
+// heap/encoding/xml), Jupyter Notebooks (.ipynb via heap/encoding/json), and RFC-4180 CSV/TSV.
+// Zero python3 subprocesses.
+
+use fi_bytes "core/bytes"
+use "core/io"
+use fi_parse "core/parse"
+use fi_utf8 "core/unicode/utf8"
+use fi_zip "heap/archive/zip"
+use clib "heap/c"
+use "heap/encoding/json"
+use fi_xml "heap/encoding/xml"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "vendor/sqlite"
+
+const FiMaxZipFileBytes: usize = 32 * MiB
+const FiMaxXmlEntryBytes: usize = 2 * MiB
+const FiMaxDocXmlBytes: usize = 4 * MiB
+const FiMaxTotalXmlBytes: usize = 8 * MiB
+const FiMaxArchiveEntryRawBytes: usize = 8 * MiB
+const FiMaxArchiveEntryOutBytes: usize = 200_000
+const FiMaxNotebookBytes: usize = 8_000_000
+const FiMaxCsvReadBytes: usize = 4_000_000
+const FiMaxArchiveEntries: usize = 500
+const FiMaxSpreadsheetRows: usize = 500
+const FiMaxSpreadsheetCols: usize = 100
+const FiMaxCellBytes: usize = 512
+const FiMaxDocParagraphs: usize = 1000
+const FiMaxSlides: usize = 100
+const FiMaxEpubChapters: usize = 80
+const FiMaxEpubChapterBytes: usize = 25_000
+const FiMaxNotebookCells: usize = 200
+const FiMaxNotebookOutputs: usize = 50
+const FiMaxSqliteTables: usize = 500
+const FiMaxSqliteCols: usize = 50
+const FiMaxSqliteRows: usize = 100
+
+const FiSqliteOpenReadonly: i32 = 0x00000001
+const FiSqliteOpenUri: i32 = 0x00000040
+
+extern fn fi_sqlite_open_v2 "sqlite3_open_v2"(name: clib.string, db: *rawptr, flags: i32, vfs: clib.string) i32
+extern fn fi_sqlite_column_name "sqlite3_column_name"(stmt: rawptr, col: i32) clib.string
+extern fn fi_sqlite_busy_timeout "sqlite3_busy_timeout"(db: rawptr, ms: i32) i32
+
+// ============================================================
+// COMMON HELPERS
+// ============================================================
+
+fn fi_err_json(msg: str) str in region {
+  w := json.region_writer(256)
+  json.object_begin(&w)
+  json.field(&w, "ok", false)
+  json.field(&w, "error", msg)
+  json.object_end(&w)
+  return json.finish(&w) catch `{"ok":false,"error":"inspect error"}`
+}
+
+fn fi_basename(path: str) str {
+  p := path
+  for p.len > 1 && p[p.len - 1] == '/' {
+    p = p[..p.len - 1]
+  }
+  slash := strings.find_last_byte(p, '/') catch { return p }
+  return p[slash + 1..]
+}
+
+fn fi_dirname(path: str) str {
+  slash := strings.find_last_byte(path, '/') catch { return "" }
+  return path[..slash]
+}
+
+fn fi_file_ext(low_path: str) str {
+  base := fi_basename(low_path)
+  dot := strings.find_last_byte(base, '.') catch { return "" }
+  if dot == 0 { return "" }
+  return base[dot..]
+}
+
+fn fi_is_tar_path(low_full: str) bool {
+  return strings.ends_with(low_full, ".tar") ||
+    strings.ends_with(low_full, ".tar.gz") ||
+    strings.ends_with(low_full, ".tgz") ||
+    strings.ends_with(low_full, ".tar.xz") ||
+    strings.ends_with(low_full, ".txz") ||
+    strings.ends_with(low_full, ".tar.bz2") ||
+    strings.ends_with(low_full, ".tbz2")
+}
+
+fn fi_safe_utf8_text(raw: []const u8, max_bytes: usize) str in region {
+  s := strings.from_bytes(raw)
+  clean := sanitize_terminal_utf8(s)
+  return truncate_utf8_bytes(clean, max_bytes)
+}
+
+fn fi_read_prefix_bytes(path: str, max_bytes: usize) []u8!io.IoErr in region out {
+  f := try fs.open(path)
+  defer fs.close(&f)
+  buf := #alloc([]u8, max_bytes)
+  used: usize = 0
+  for used < max_bytes {
+    n := try fs.read(&f, buf[used..max_bytes])
+    if n == 0 { break }
+    used += n
+  }
+  return buf[..used]
+}
+
+fn fi_open_zip_file(path: str) []u8!io.IoErr in region {
+  info := try fs.metadata(path)
+  if !fs.is_file(info) { fail .NotFound }
+  if info.size > FiMaxZipFileBytes { fail .Capacity }
+  return try fs.read_all(path, FiMaxZipFileBytes)
+}
+
+fn fi_zip_reader(raw: []const u8) fi_zip.ArchiveReader {
+  return fi_zip.open_checked(raw) catch fi_zip.open(raw)
+}
+
+fn fi_zip_find_entry(raw: []const u8, target: str, out_entry: *fi_zip.Entry) bool {
+  rd := fi_zip_reader(raw)
+  t_bytes := strings.as_bytes(target)
+  for {
+    ent := fi_zip.next(&rd) catch { return false }
+    if rd.ended { return false }
+    if fi_bytes.equal(ent.name, t_bytes) {
+      out_entry.* = ent
+      return true
+    }
+  }
+  return false
+}
+
+fn fi_zip_extract_bounded(ent: fi_zip.Entry, max_bytes: usize) []u8!io.IoErr in region {
+  if ent.uncompressed_size > max_bytes { fail .Capacity }
+  return try fi_zip.extract(ent)
+}
+
+fn fi_hex_digit(n: u8) u8 {
+  if n < 10 { return '0' + n }
+  return 'A' + (n - 10)
+}
+
+fn fi_sqlite_uri_encode(path: str) str in region {
+  b := strings.make_builder(path.len + 16)
+  for i in 0..path.len {
+    ch := path[i]
+    unreserved :=
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if unreserved {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, fi_hex_digit((ch >> 4) & 0x0F))
+      strings.push_byte(&b, fi_hex_digit(ch & 0x0F))
+    }
+  }
+  return strings.text(&b)
+}
+
+fn fi_extract_trailing_num(name: str, prefix: str, suffix: str) i64 {
+  if !strings.starts_with(name, prefix) || !strings.ends_with(name, suffix) { return -1 }
+  if name.len <= prefix.len + suffix.len { return -1 }
+  mid := name[prefix.len..name.len - suffix.len]
+  if mid.len == 0 { return -1 }
+  return fi_parse.value<i64>(mid) catch -1
+}
+
+// ============================================================
+// XML / HTML HELPERS
+// ============================================================
+
+fn fi_xml_local_name(name: []const u8) []const u8 {
+  colon := fi_bytes.find_last_byte(name, ':') catch { return name }
+  return name[colon + 1..]
+}
+
+fn fi_is_ascii_ws(ch: u8) bool {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+fn fi_push_codepoint(b: *strings.Builder, cp: u32) in region {
+  if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return }
+  tmp: [4]u8
+  n := fi_utf8.encode(tmp[..], cp)
+  if n > 0 {
+    strings.push_bytes(b, tmp[..n])
+  }
+}
+
+fn fi_decode_xml_entities_into(b: *strings.Builder, src: []const u8) in region {
+  i: usize = 0
+  for i < src.len {
+    if src[i] == '&' {
+      semi := i + 1
+      limit := i + 16
+      if limit > src.len { limit = src.len }
+      for semi < limit && src[semi] != ';' && src[semi] != '&' {
+        semi += 1
+      }
+      if semi < limit && src[semi] == ';' && semi > i + 1 {
+        ent := src[i + 1..semi]
+        if fi_bytes.equal(ent, "amp") {
+          strings.push_byte(b, '&')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "lt") {
+          strings.push_byte(b, '<')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "gt") {
+          strings.push_byte(b, '>')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "quot") {
+          strings.push_byte(b, '"')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "apos") {
+          strings.push_byte(b, '\'')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "nbsp") {
+          strings.push_byte(b, ' ')
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "mdash") {
+          fi_push_codepoint(b, 0x2014)
+          i = semi + 1
+          continue
+        } else if fi_bytes.equal(ent, "ndash") {
+          fi_push_codepoint(b, 0x2013)
+          i = semi + 1
+          continue
+        } else if ent.len >= 2 && ent[0] == '#' {
+          idx: usize = 1
+          base: u32 = 10
+          if idx < ent.len && (ent[idx] == 'x' || ent[idx] == 'X') {
+            base = 16
+            idx += 1
+          }
+          if idx < ent.len {
+            val: u32 = 0
+            ok := true
+            for idx < ent.len {
+              d := #cast(u32, fi_parse.digit_value(ent[idx]))
+              if d >= base || val > (0x10FFFF - d) / base {
+                ok = false
+                break
+              }
+              val = val * base + d
+              idx += 1
+            }
+            if ok && val > 0 {
+              fi_push_codepoint(b, val)
+              i = semi + 1
+              continue
+            }
+          }
+        }
+      }
+    }
+    strings.push_byte(b, src[i])
+    i += 1
+  }
+}
+
+fn fi_decode_xml_entities(src: []const u8) str in region {
+  if src.len == 0 { return "" }
+  // Fast path: no '&' means zero entity decoding needed
+  if (fi_bytes.find_byte(src, '&') catch src.len) == src.len {
+    return strings.from_bytes(src)
+  }
+  b := strings.make_builder(src.len)
+  fi_decode_xml_entities_into(&b, src)
+  return strings.text(&b)
+}
+
+// Strip XML <!DOCTYPE ...> declarations (including internal subsets) so heap/encoding/xml
+// scanner can parse XML documents that include a DOCTYPE header cleanly.
+fn fi_strip_xml_doctype(src: []const u8) []const u8 in region {
+  s := strings.from_bytes(src)
+  // Skip UTF-8 BOM if present
+  if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+    src = src[3..]
+    s = strings.from_bytes(src)
+  }
+  pos := strings.find(s, "<!DOCTYPE") catch { return src }
+  end := pos + 9
+  depth: usize = 1
+  in_quote: u8 = 0
+  for end < src.len && depth > 0 {
+    ch := src[end]
+    if in_quote != 0 {
+      if ch == in_quote { in_quote = 0 }
+    } else if ch == '"' || ch == '\'' {
+      in_quote = ch
+    } else if ch == '<' {
+      depth += 1
+    } else if ch == '>' {
+      depth -= 1
+    }
+    end += 1
+  }
+  out := #alloc([]u8, pos + (src.len - end))
+  for i in 0..pos { out[i] = src[i] }
+  for i in end..src.len { out[pos + (i - end)] = src[i] }
+  return out
+}
+
+fn fi_xml_attr(ev: fi_xml.Event, target_local: str) str in region {
+  t_bytes := strings.as_bytes(target_local)
+  ascan := fi_xml.attributes(ev)
+  for {
+    attr := fi_xml.next_attribute(&ascan) catch { return "" }
+    if ascan.ended { return "" }
+    if fi_bytes.equal(attr.name, t_bytes) || fi_bytes.equal(fi_xml_local_name(attr.name), t_bytes) {
+      return fi_decode_xml_entities(attr.value)
+    }
+  }
+  return ""
+}
+
+fn fi_ascii_starts_with_ci(src: []const u8, at: usize, needle: str) bool {
+  if at + needle.len > src.len { return false }
+  for i in 0..needle.len {
+    a := src[at + i]
+    b := needle[i]
+    if a >= 'A' && a <= 'Z' { a += 32 }
+    if b >= 'A' && b <= 'Z' { b += 32 }
+    if a != b { return false }
+  }
+  return true
+}
+
+fn fi_ends_with_ci(s: str, suffix: str) bool {
+  if s.len < suffix.len { return false }
+  return fi_ascii_starts_with_ci(strings.as_bytes(s), s.len - suffix.len, suffix)
+}
+
+// Strip HTML/XHTML tags, scripts, styles, comments, decode entities, and collapse whitespace.
+fn fi_strip_html_text(raw: []const u8, max_bytes: usize) str in region out {
+  b := strings.make_builder(if raw.len < max_bytes { raw.len } else { max_bytes })
+  need_space := false
+  i: usize = 0
+  for i < raw.len && strings.len(&b) < max_bytes + 64 {
+    if raw[i] == '<' {
+      // Comment <!-- ... -->
+      if i + 4 <= raw.len && raw[i + 1] == '!' && raw[i + 2] == '-' && raw[i + 3] == '-' {
+        j := i + 4
+        for j + 3 <= raw.len && !(raw[j] == '-' && raw[j + 1] == '-' && raw[j + 2] == '>') {
+          j += 1
+        }
+        i = if j + 3 <= raw.len { j + 3 } else { raw.len }
+        need_space = true
+        continue
+      }
+      // Skip <script ...>...</script> and <style ...>...</style>
+      if fi_ascii_starts_with_ci(raw, i, "<script") {
+        j := i + 7
+        for j < raw.len && !fi_ascii_starts_with_ci(raw, j, "</script>") {
+          j += 1
+        }
+        i = if j + 9 <= raw.len { j + 9 } else { raw.len }
+        need_space = true
+        continue
+      }
+      if fi_ascii_starts_with_ci(raw, i, "<style") {
+        j := i + 6
+        for j < raw.len && !fi_ascii_starts_with_ci(raw, j, "</style>") {
+          j += 1
+        }
+        i = if j + 8 <= raw.len { j + 8 } else { raw.len }
+        need_space = true
+        continue
+      }
+      // Regular tag <...> (respecting quotes)
+      j := i + 1
+      quote: u8 = 0
+      for j < raw.len {
+        ch := raw[j]
+        if quote != 0 {
+          if ch == quote { quote = 0 }
+        } else if ch == '"' || ch == '\'' {
+          quote = ch
+        } else if ch == '>' {
+          j += 1
+          break
+        }
+        j += 1
+      }
+      i = j
+      need_space = true
+      continue
+    }
+    // Collect text chunk until next '<'
+    t_start := i
+    for i < raw.len && raw[i] != '<' {
+      i += 1
+    }
+    region chunk_mem {
+      decoded := fi_decode_xml_entities(raw[t_start..i])
+      for k in 0..decoded.len {
+        ch := decoded[k]
+        if fi_is_ascii_ws(ch) {
+          need_space = true
+        } else {
+          in out {
+            if need_space && strings.len(&b) > 0 {
+              strings.push_byte(&b, ' ')
+            }
+            need_space = false
+            strings.push_byte(&b, ch)
+          }
+          if strings.len(&b) >= max_bytes + 64 { break }
+        }
+      }
+    }
+  }
+  clean := sanitize_terminal_utf8(strings.trim(strings.text(&b)))
+  return truncate_utf8_bytes(clean, max_bytes)
+}
+
+// ============================================================
+// 1. SQLITE INSPECTOR (STRICTLY READ-ONLY + IMMUTABLE FALLBACK)
+// ============================================================
+
+fn fi_sqlite_open_ro(full: str, immutable: bool) sqlite.Database!io.IoErr {
+  region scratch {
+    enc := fi_sqlite_uri_encode(full)
+    uri := if immutable {
+      strings.format("file:{}?mode=ro&immutable=1", enc)
+    } else {
+      strings.format("file:{}?mode=ro", enc)
+    }
+    uri_buf: [8192]u8
+    c_uri := try clib.string_into(uri_buf[..], strings.as_bytes(uri))
+    db: rawptr = nil
+    rc := fi_sqlite_open_v2(c_uri, &db, FiSqliteOpenReadonly | FiSqliteOpenUri, nil)
+    if rc != 0 {
+      if db != nil { sqlite.close(db) }
+      fail .InvalidInput
+    }
+    _ = fi_sqlite_busy_timeout(db, 1000)
+    return db
+  }
+}
+
+fn fi_sqlite_list_tables(db: sqlite.Database, out: []str) usize!io.IoErr in region {
+  prep := try sqlite.prepare_str(db, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+  if prep.empty { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  n: usize = 0
+  for n < out.len {
+    st := try sqlite.step(&stmt)
+    if st != .Row { break }
+    col := sqlite.column(&stmt, 0) catch { continue }
+    if col.kind == .Text {
+      out[n] = #clone(strings.from_bytes(col.bytes))
+      n += 1
+    }
+  }
+  return n
+}
+
+fn fi_sqlite_quote_ident(ident: str) str in region {
+  b := strings.make_builder(ident.len + 4)
+  strings.push_byte(&b, '"')
+  for i in 0..ident.len {
+    if ident[i] == '"' {
+      strings.push_byte(&b, '"')
+    }
+    strings.push_byte(&b, ident[i])
+  }
+  strings.push_byte(&b, '"')
+  return strings.text(&b)
+}
+
+fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
+  offset := if offset_in < 0 { 0 } else { offset_in }
+  tables_buf := #alloc([]str, FiMaxSqliteTables)
+  table_cnt: usize = 0
+
+  db: sqlite.Database = nil
+  opened := false
+  d := fi_sqlite_open_ro(full, false) catch nil
+  if d != nil {
+    cnt := fi_sqlite_list_tables(d, tables_buf) catch {
+      sqlite.close(d)
+      break #max(usize)
+    }
+    if cnt != #max(usize) {
+      db = d
+      table_cnt = cnt
+      opened = true
+    }
+  }
+  if !opened {
+    // Fallback to immutable=1 so WAL databases in read-only directories still open cleanly
+    d2 := fi_sqlite_open_ro(full, true) catch {
+      return fi_err_json("failed to open sqlite database read-only")
+    }
+    cnt2 := fi_sqlite_list_tables(d2, tables_buf) catch {
+      sqlite.close(d2)
+      return fi_err_json("failed to query sqlite_master")
+    }
+    db = d2
+    table_cnt = cnt2
+  }
+  defer sqlite.close(db)
+
+  cur_t := ""
+  if req_table.len > 0 {
+    for i in 0..table_cnt {
+      if tables_buf[i] == req_table {
+        cur_t = tables_buf[i]
+        break
+      }
+    }
+  }
+  if cur_t.len == 0 && table_cnt > 0 {
+    cur_t = tables_buf[0]
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "sqlite")
+  json.key(&w, "tables")
+  json.array_begin(&w)
+  for i in 0..table_cnt {
+    json.text(&w, tables_buf[i])
+  }
+  json.array_end(&w)
+  json.field(&w, "table", cur_t)
+
+  total: i64 = 0
+  if cur_t.len == 0 {
+    json.key(&w, "columns")
+    json.array_begin(&w)
+    json.array_end(&w)
+    json.key(&w, "rows")
+    json.array_begin(&w)
+    json.array_end(&w)
+    json.field(&w, "total", total)
+    json.field(&w, "offset", offset)
+    json.object_end(&w)
+    return json.finish(&w) catch fi_err_json("sqlite marshal failed")
+  }
+
+  quoted_t := fi_sqlite_quote_ident(cur_t)
+
+  // Fast row count
+  cnt_sql := strings.format("SELECT COUNT(*) FROM {}", quoted_t)
+  cprep := sqlite.prepare_str(db, cnt_sql) catch { break sqlite.Prepared{ empty: true } }
+  if !cprep.empty {
+    cstmt := cprep.statement
+    defer sqlite.finalize(&cstmt)
+    if (sqlite.step(&cstmt) catch .Done) == .Row {
+      c0 := sqlite.column(&cstmt, 0) catch { break sqlite.Column{} }
+      if c0.kind == .Integer { total = c0.integer }
+    }
+  }
+
+  // Bounded page query
+  sel_sql := strings.format("SELECT * FROM {} LIMIT 100 OFFSET ?", quoted_t)
+  sprep := sqlite.prepare_str(db, sel_sql) catch {
+    return fi_err_json("failed to query table")
+  }
+  if sprep.empty {
+    return fi_err_json("empty sqlite query")
+  }
+  sstmt := sprep.statement
+  defer sqlite.finalize(&sstmt)
+  _ = sqlite.bind_i64(&sstmt, 1, offset) catch {
+    return fi_err_json("failed to bind offset")
+  }
+
+  col_cnt := sqlite.column_count(&sstmt)
+  if col_cnt > FiMaxSqliteCols { col_cnt = FiMaxSqliteCols }
+
+  json.key(&w, "columns")
+  json.array_begin(&w)
+  for ci in 0..col_cnt {
+    cname_raw := fi_sqlite_column_name(sstmt.handle, #cast(i32, ci))
+    cname := ""
+    if cname_raw != nil {
+      cname = strings.from_bytes(clib.bytes_from_string(cname_raw, 256) catch "")
+    }
+    json.text(&w, sanitize_terminal_utf8(cname))
+  }
+  json.array_end(&w)
+
+  json.key(&w, "rows")
+  json.array_begin(&w)
+  row_cnt: usize = 0
+  for row_cnt < FiMaxSqliteRows {
+    st := sqlite.step(&sstmt) catch { break }
+    if st != .Row { break }
+    json.array_begin(&w)
+    for ci in 0..col_cnt {
+      region cell_mem {
+        col := sqlite.column(&sstmt, ci) catch {
+          json.text(&w, "")
+          continue
+        }
+        if col.kind == .Null {
+          json.text(&w, "NULL")
+        } else if col.kind == .Integer {
+          json.text(&w, strings.format_i64(col.integer))
+        } else if col.kind == .Float {
+          json.text(&w, strings.format_f64_shortest(col.real))
+        } else if col.kind == .Text {
+          json.text(&w, fi_safe_utf8_text(col.bytes, FiMaxCellBytes))
+        } else {
+          json.text(&w, strings.format("<blob {} bytes>", col.bytes.len))
+        }
+      }
+    }
+    json.array_end(&w)
+    row_cnt += 1
+  }
+  json.array_end(&w)
+
+  json.field(&w, "total", total)
+  json.field(&w, "offset", offset)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("sqlite marshal failed")
+}
+
+// ============================================================
+// 2. CSV / TSV INSPECTOR (NATIVE RFC-4180 PARSER)
+// ============================================================
+
+fn fi_inspect_csv_tsv(full: str, delim: u8) str in region {
+  raw := fi_read_prefix_bytes(full, FiMaxCsvReadBytes) catch {
+    return fi_err_json("failed to read csv/tsv file")
+  }
+  // Strip UTF-8 BOM if present
+  data: []const u8 = raw
+  if data.len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+    data = data[3..]
+  }
+
+  base := fi_basename(full)
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "spreadsheet")
+  json.key(&w, "sheets")
+  json.array_begin(&w)
+  json.text(&w, base)
+  json.array_end(&w)
+  json.field(&w, "sheet", base)
+
+  json.key(&w, "rows")
+  json.array_begin(&w)
+
+  pos: usize = 0
+  row_cnt: usize = 0
+  cell_buf := #alloc([]u8, FiMaxCellBytes + 16)
+
+  for pos < data.len && row_cnt < FiMaxSpreadsheetRows {
+    // Skip completely empty bare newlines? No, match Python csv.reader:
+    // empty line produces [] (wait: Python appends [c[:512] for c in r[:100]] even if empty).
+    // Stop cleanly at EOF.
+    json.array_begin(&w)
+    col_cnt: usize = 0
+    for {
+      cell_len: usize = 0
+      quoted := pos < data.len && data[pos] == '"'
+      if quoted {
+        pos += 1
+        for pos < data.len {
+          ch := data[pos]
+          if ch == '"' {
+            if pos + 1 < data.len && data[pos + 1] == '"' {
+              if cell_len < FiMaxCellBytes + 4 {
+                cell_buf[cell_len] = '"'
+                cell_len += 1
+              }
+              pos += 2
+            } else {
+              pos += 1
+              break
+            }
+          } else {
+            if cell_len < FiMaxCellBytes + 4 {
+              cell_buf[cell_len] = ch
+              cell_len += 1
+            }
+            pos += 1
+          }
+        }
+        // Consume any trailing chars until delimiter or line ending
+        for pos < data.len && data[pos] != delim && data[pos] != '\n' && data[pos] != '\r' {
+          if cell_len < FiMaxCellBytes + 4 {
+            cell_buf[cell_len] = data[pos]
+            cell_len += 1
+          }
+          pos += 1
+        }
+      } else {
+        for pos < data.len && data[pos] != delim && data[pos] != '\n' && data[pos] != '\r' {
+          if cell_len < FiMaxCellBytes + 4 {
+            cell_buf[cell_len] = data[pos]
+            cell_len += 1
+          }
+          pos += 1
+        }
+      }
+
+      if col_cnt < FiMaxSpreadsheetCols {
+        region cell_mem {
+          cell_str := fi_safe_utf8_text(cell_buf[..cell_len], FiMaxCellBytes)
+          json.text(&w, cell_str)
+        }
+        col_cnt += 1
+      }
+
+      if pos < data.len && data[pos] == delim {
+        pos += 1
+        continue
+      }
+      if pos < data.len && data[pos] == '\r' {
+        pos += 1
+        if pos < data.len && data[pos] == '\n' { pos += 1 }
+      } else if pos < data.len && data[pos] == '\n' {
+        pos += 1
+      }
+      break
+    }
+    json.array_end(&w)
+    row_cnt += 1
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("csv marshal failed")
+}
+
+// ============================================================
+// 3. JUPYTER NOTEBOOK INSPECTOR (.ipynb via heap/encoding/json)
+// ============================================================
+
+fn fi_json_str_or_lines(v: *const json.Value, max_bytes: usize) str in region {
+  k := json.kind(v)
+  if k == .String {
+    s := json.as<str>(v) catch ""
+    return truncate_utf8_bytes(s, max_bytes)
+  }
+  if k == .Array {
+    cnt := json.count(v)
+    b := strings.make_builder(256)
+    for i in 0..cnt {
+      el := json.at(v, i)
+      if json.kind(el) == .String {
+        part := json.as<str>(el) catch ""
+        if strings.len(&b) + part.len <= max_bytes {
+          strings.push(&b, part)
+        } else if strings.len(&b) < max_bytes {
+          rem := max_bytes - strings.len(&b)
+          strings.push(&b, truncate_utf8_bytes(part, rem))
+          break
+        } else {
+          break
+        }
+      }
+    }
+    return strings.text(&b)
+  }
+  return ""
+}
+
+fn fi_inspect_notebook(full: str) str in region {
+  info := fs.metadata(full) catch {
+    return fi_err_json("file not found")
+  }
+  if !fs.is_file(info) {
+    return fi_err_json("file not found")
+  }
+  if info.size > FiMaxNotebookBytes {
+    return fi_err_json("notebook exceeds 8 MB inspect limit")
+  }
+  raw := fs.read_all(full, FiMaxNotebookBytes) catch {
+    return fi_err_json("failed to read notebook")
+  }
+  root := json.parse_bytes(raw) catch {
+    return fi_err_json("invalid notebook JSON")
+  }
+  if json.kind(root) != .Object {
+    return fi_err_json("invalid notebook root object")
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "notebook")
+  json.key(&w, "cells")
+  json.array_begin(&w)
+
+  cells_v := json.object_get(root, "cells")
+  if json.kind(cells_v) == .Array {
+    n_cells := json.count(cells_v)
+    if n_cells > FiMaxNotebookCells { n_cells = FiMaxNotebookCells }
+    for idx in 0..n_cells {
+      c := json.at(cells_v, idx)
+      if json.kind(c) != .Object { continue }
+      ctype := json.get<str>(c, "cell_type") catch "code"
+      if ctype.len == 0 { ctype = "code" }
+      src := fi_json_str_or_lines(json.object_get(c, "source"), 256 * KiB)
+
+      json.object_begin(&w)
+      json.field(&w, "index", #cast(i64, idx + 1))
+      json.field(&w, "cell_type", ctype)
+      json.field(&w, "source", src)
+      json.key(&w, "outputs")
+      json.array_begin(&w)
+
+      outs_v := json.object_get(c, "outputs")
+      if json.kind(outs_v) == .Array {
+        n_outs := json.count(outs_v)
+        if n_outs > FiMaxNotebookOutputs { n_outs = FiMaxNotebookOutputs }
+        for oi in 0..n_outs {
+          o := json.at(outs_v, oi)
+          if json.kind(o) != .Object { continue }
+          txt_v := json.object_get(o, "text")
+          if json.kind(txt_v) == .String || json.kind(txt_v) == .Array {
+            json.text(&w, fi_json_str_or_lines(txt_v, 64 * KiB))
+            continue
+          }
+          data_v := json.object_get(o, "data")
+          if json.kind(data_v) == .Object {
+            tp_v := json.object_get(data_v, "text/plain")
+            if json.kind(tp_v) == .String || json.kind(tp_v) == .Array {
+              json.text(&w, fi_json_str_or_lines(tp_v, 64 * KiB))
+              continue
+            }
+            img_v := json.object_get(data_v, "image/png")
+            if json.kind(img_v) == .String || json.kind(img_v) == .Array {
+              json.text(&w, "[image/png output]")
+              continue
+            }
+          }
+          otype := json.get<str>(o, "output_type") catch ""
+          ename := json.get<str>(o, "ename") catch ""
+          evalue := json.get<str>(o, "evalue") catch ""
+          if otype == "error" || ename.len > 0 || evalue.len > 0 {
+            if ename.len > 0 && evalue.len > 0 {
+              json.text(&w, truncate_utf8_bytes(strings.format("{}: {}", ename, evalue), 4096))
+            } else if ename.len > 0 {
+              json.text(&w, truncate_utf8_bytes(ename, 4096))
+            } else {
+              json.text(&w, truncate_utf8_bytes(evalue, 4096))
+            }
+          }
+        }
+      }
+
+      json.array_end(&w)
+      json.object_end(&w)
+    }
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("notebook marshal failed")
+}
+
+// ============================================================
+// 4. ARCHIVE INSPECTORS (ZIP/JAR/WHL NATIVE + TAR VIA SYSTEM tar)
+// ============================================================
+
+fn fi_inspect_zip_archive(full: str, entry_req: str) str in region {
+  raw := fi_open_zip_file(full) catch err {
+    if err == .Capacity { return fi_err_json("archive exceeds 32 MB inspect limit") }
+    return fi_err_json("failed to open zip archive")
+  }
+  if entry_req.len > 0 {
+    ent: fi_zip.Entry
+    if !fi_zip_find_entry(raw, entry_req, &ent) {
+      return fi_err_json("archive entry not found")
+    }
+    if ent.directory {
+      return fi_err_json("archive entry is a directory")
+    }
+    data := fi_zip_extract_bounded(ent, FiMaxArchiveEntryRawBytes) catch err {
+      if err == .Capacity { return fi_err_json("archive entry exceeds size budget") }
+      return fi_err_json("failed to extract archive entry")
+    }
+    txt := fi_safe_utf8_text(data, FiMaxArchiveEntryOutBytes)
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.field(&w, "ok", true)
+    json.field(&w, "kind", "archive_entry")
+    json.field(&w, "entry", entry_req)
+    json.field(&w, "text", txt)
+    json.object_end(&w)
+    return json.finish(&w) catch fi_err_json("archive entry marshal failed")
+  }
+
+  rd := fi_zip_reader(raw)
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "archive")
+  json.key(&w, "entries")
+  json.array_begin(&w)
+  cnt: usize = 0
+  for cnt < FiMaxArchiveEntries {
+    ent := fi_zip.next(&rd) catch {
+      if cnt == 0 { return fi_err_json("invalid or unsupported zip archive") }
+      break
+    }
+    if rd.ended { break }
+    json.object_begin(&w)
+    json.field(&w, "name", sanitize_terminal_utf8(strings.from_bytes(ent.name)))
+    json.field(&w, "size", #cast(i64, ent.uncompressed_size))
+    json.field(&w, "is_dir", ent.directory)
+    json.object_end(&w)
+    cnt += 1
+  }
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("archive marshal failed")
+}
+
+struct FiTarListEntry {
+  ok: bool,
+  name: str,
+  size: i64,
+  is_dir: bool,
+}
+
+fn fi_next_ws_tok(line: str, pos: *usize) str {
+  p := pos.*
+  for p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+  start := p
+  for p < line.len && line[p] != ' ' && line[p] != '\t' { p += 1 }
+  pos.* = p
+  return line[start..p]
+}
+
+fn fi_skip_ws(line: str, pos: *usize) {
+  p := pos.*
+  for p < line.len && (line[p] == ' ' || line[p] == '\t') { p += 1 }
+  pos.* = p
+}
+
+// Parse one line of `tar -tvf` output for both GNU tar and BSD/macOS tar:
+//   GNU: `-rw-r--r-- user/group      1234 2026-01-01 12:00 path/to/file`
+//   BSD: `-rw-r--r--  0 user   group    1234 Jan  1 12:00 path/to/file`
+fn fi_parse_tar_tvf_line(raw_line: str) FiTarListEntry {
+  line := raw_line
+  for line.len > 0 && (line[line.len - 1] == '\r' || line[line.len - 1] == '\n') {
+    line = line[..line.len - 1]
+  }
+  if strings.trim(line).len == 0 { return FiTarListEntry{} }
+  pos: usize = 0
+  mode := fi_next_ws_tok(line, &pos)
+  if mode.len == 0 { return FiTarListEntry{} }
+  is_dir := mode[0] == 'd'
+  f1 := fi_next_ws_tok(line, &pos)
+  if f1.len == 0 {
+    return FiTarListEntry{ ok: true, name: mode, size: 0, is_dir: strings.ends_with(mode, "/") }
+  }
+  size_v: i64 = 0
+  if is_digits_only(f1) {
+    // BSD/macOS tar: <mode> <nlinks> <user> <group> <size> <Mon> <DD> <HH:MM|YYYY> <name>
+    _ = fi_next_ws_tok(line, &pos) // user
+    _ = fi_next_ws_tok(line, &pos) // group
+    sz_tok := fi_next_ws_tok(line, &pos)
+    size_v = fi_parse.value<i64>(sz_tok) catch 0
+    _ = fi_next_ws_tok(line, &pos) // Mon
+    _ = fi_next_ws_tok(line, &pos) // DD
+    _ = fi_next_ws_tok(line, &pos) // HH:MM or YYYY
+  } else {
+    // GNU tar: <mode> <owner/group> <size> <YYYY-MM-DD> <HH:MM> <name>
+    sz_tok := fi_next_ws_tok(line, &pos)
+    size_v = fi_parse.value<i64>(sz_tok) catch 0
+    _ = fi_next_ws_tok(line, &pos) // date
+    _ = fi_next_ws_tok(line, &pos) // time
+  }
+  fi_skip_ws(line, &pos)
+  if pos >= line.len { return FiTarListEntry{} }
+  name := line[pos..]
+  // Strip symlink arrow (" -> target") or GNU hardlink (" link to target") from displayed entry name
+  if mode[0] == 'l' {
+    arrow := strings.find(name, " -> ") catch name.len
+    if arrow < name.len { name = name[..arrow] }
+  } else if mode[0] == 'h' {
+    lnk := strings.find(name, " link to ") catch name.len
+    if lnk < name.len { name = name[..lnk] }
+  }
+  if strings.ends_with(name, "/") { is_dir = true }
+  return FiTarListEntry{ ok: true, name: name, size: size_v, is_dir: is_dir }
+}
+
+fn fi_is_safe_tar_entry(entry: str) bool {
+  if entry.len == 0 || entry.len > 4096 || entry[0] == '-' { return false }
+  for i in 0..entry.len {
+    c := entry[i]
+    if c == 0 || c == '\r' || c == '\n' { return false }
+  }
+  return true
+}
+
+fn fi_inspect_tar_archive(full: str, entry_req: str) str in region {
+  tar_exe := process.find_executable("tar") catch ""
+  if tar_exe.len == 0 {
+    return fi_err_json("tar command not available")
+  }
+  if entry_req.len > 0 {
+    if !fi_is_safe_tar_entry(entry_req) {
+      return fi_err_json("invalid archive entry name")
+    }
+    argv: [5]str = [tar_exe, "-xOf", full, "--", entry_req]
+    cap := run_lab_cmd_timeout(tar_exe, argv[..], ".", FiMaxArchiveEntryOutBytes, 10) catch {
+      return fi_err_json("failed to extract tar entry")
+    }
+    if cap.timed_out {
+      return fi_err_json("archive entry extraction timed out")
+    }
+    if cap.exit.code != 0 && !cap.limit_reached && cap.output.len == 0 {
+      return fi_err_json("archive entry not found")
+    }
+    txt := fi_safe_utf8_text(strings.as_bytes(cap.output), FiMaxArchiveEntryOutBytes)
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.field(&w, "ok", true)
+    json.field(&w, "kind", "archive_entry")
+    json.field(&w, "entry", entry_req)
+    json.field(&w, "text", txt)
+    json.object_end(&w)
+    return json.finish(&w) catch fi_err_json("tar entry marshal failed")
+  }
+
+  argv: [3]str = [tar_exe, "-tvf", full]
+  cap := run_lab_cmd_timeout(tar_exe, argv[..], ".", 1024 * KiB, 10) catch {
+    return fi_err_json("failed to list tar archive")
+  }
+  if cap.timed_out {
+    return fi_err_json("archive inspection timed out")
+  }
+  if cap.exit.code != 0 && !cap.limit_reached {
+    err_txt := truncate_utf8_bytes(gpi_err_or_out(cap.output, cap.errors), 240)
+    if err_txt.len == 0 { err_txt = "failed to read tar archive" }
+    return fi_err_json(err_txt)
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "archive")
+  json.key(&w, "entries")
+  json.array_begin(&w)
+
+  pos: usize = 0
+  cnt: usize = 0
+  out_s := cap.output
+  for pos < out_s.len && cnt < FiMaxArchiveEntries {
+    nl := pos
+    for nl < out_s.len && out_s[nl] != '\n' { nl += 1 }
+    ln := out_s[pos..nl]
+    pos = if nl < out_s.len { nl + 1 } else { out_s.len }
+    parsed := fi_parse_tar_tvf_line(ln)
+    if !parsed.ok { continue }
+    json.object_begin(&w)
+    json.field(&w, "name", sanitize_terminal_utf8(parsed.name))
+    json.field(&w, "size", parsed.size)
+    json.field(&w, "is_dir", parsed.is_dir)
+    json.object_end(&w)
+    cnt += 1
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("tar archive marshal failed")
+}
+
+// ============================================================
+// 5. OFFICE DOCUMENT INSPECTOR (.docx / .odt)
+// ============================================================
+
+fn fi_inspect_document_xml(full: str, is_docx: bool) str in region {
+  raw := fi_open_zip_file(full) catch err {
+    if err == .Capacity { return fi_err_json("document exceeds 32 MB inspect limit") }
+    return fi_err_json("failed to open document archive")
+  }
+  xml_name := if is_docx { "word/document.xml" } else { "content.xml" }
+  ent: fi_zip.Entry
+  if !fi_zip_find_entry(raw, xml_name, &ent) {
+    return fi_err_json(strings.format("missing {} in document", xml_name))
+  }
+  xml_bytes := fi_zip_extract_bounded(ent, FiMaxDocXmlBytes) catch err {
+    if err == .Capacity { return fi_err_json("document XML exceeds 4 MB limit") }
+    return fi_err_json("failed to extract document XML")
+  }
+  clean_xml := fi_strip_xml_doctype(xml_bytes)
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "document")
+  json.key(&w, "paragraphs")
+  json.array_begin(&w)
+
+  scan := fi_xml.scanner(clean_xml)
+  p_depth: usize = 0
+  p_cnt: usize = 0
+  pbuf := strings.make_builder(256)
+  for p_cnt < FiMaxDocParagraphs {
+    ev := fi_xml.next(&scan) catch { break }
+    if scan.ended { break }
+    if ev.kind == .Start {
+      loc := fi_xml_local_name(ev.name)
+      if fi_bytes.equal(loc, "p") && !ev.self_closing {
+        if p_depth == 0 { strings.clear(&pbuf) }
+        p_depth += 1
+      } else if p_depth > 0 && fi_bytes.equal(loc, "tab") {
+        strings.push_byte(&pbuf, ' ')
+      } else if p_depth > 0 && fi_bytes.equal(loc, "br") {
+        strings.push_byte(&pbuf, '\n')
+      }
+    } else if ev.kind == .End {
+      loc := fi_xml_local_name(ev.name)
+      if fi_bytes.equal(loc, "p") && p_depth > 0 {
+        p_depth -= 1
+        if p_depth == 0 {
+          txt := sanitize_terminal_utf8(strings.trim(strings.text(&pbuf)))
+          if txt.len > 0 {
+            json.text(&w, txt)
+            p_cnt += 1
+          }
+          strings.clear(&pbuf)
+        }
+      }
+    } else if (ev.kind == .Text || ev.kind == .Cdata) && p_depth > 0 {
+      if ev.kind == .Text {
+        fi_decode_xml_entities_into(&pbuf, ev.text)
+      } else {
+        strings.push_bytes(&pbuf, ev.text)
+      }
+    }
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("document marshal failed")
+}
+
+// ============================================================
+// 6. POWERPOINT INSPECTOR (.pptx)
+// ============================================================
+
+struct FiSlideItem {
+  num: i64,
+  name: str,
+  entry: fi_zip.Entry,
+}
+
+fn fi_inspect_pptx(full: str) str in region {
+  raw := fi_open_zip_file(full) catch err {
+    if err == .Capacity { return fi_err_json("presentation exceeds 32 MB inspect limit") }
+    return fi_err_json("failed to open pptx archive")
+  }
+  items := #alloc([]FiSlideItem, 256)
+  n_items: usize = 0
+  rd := fi_zip_reader(raw)
+  for {
+    ent := fi_zip.next(&rd) catch { break }
+    if rd.ended { break }
+    nm := strings.from_bytes(ent.name)
+    if strings.starts_with(nm, "ppt/slides/slide") && strings.ends_with(nm, ".xml") {
+      if n_items < items.len {
+        items[n_items] = FiSlideItem{
+          num: fi_extract_trailing_num(nm, "ppt/slides/slide", ".xml"),
+          name: nm,
+          entry: ent,
+        }
+        n_items += 1
+      }
+    }
+  }
+  // Sort numerically by slide number (fallback to name)
+  for i in 1..n_items {
+    key := items[i]
+    j := i
+    for j > 0 {
+      prev := items[j - 1]
+      less := if key.num >= 0 && prev.num >= 0 && key.num != prev.num {
+        key.num < prev.num
+      } else {
+        strings.compare(key.name, prev.name) < 0
+      }
+      if !less { break }
+      items[j] = prev
+      j -= 1
+    }
+    items[j] = key
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "slides")
+  json.key(&w, "slides")
+  json.array_begin(&w)
+
+  total_bytes: usize = 0
+  limit_cnt := if n_items < FiMaxSlides { n_items } else { FiMaxSlides }
+  for idx in 0..limit_cnt {
+    if total_bytes >= FiMaxTotalXmlBytes { break }
+    rem := FiMaxTotalXmlBytes - total_bytes
+    lim := if rem < FiMaxXmlEntryBytes { rem } else { FiMaxXmlEntryBytes }
+    ent := items[idx].entry
+    if ent.uncompressed_size > lim {
+      return fi_err_json("pptx entry exceeds uncompressed size budget")
+    }
+    slide_err := ""
+    region slide_mem {
+      empty_sb: []u8
+      xml_bytes := fi_zip_extract_bounded(ent, lim) catch {
+        slide_err = "failed to extract pptx slide"
+        break empty_sb
+      }
+      if slide_err.len == 0 {
+        total_bytes += xml_bytes.len
+        clean_xml := fi_strip_xml_doctype(xml_bytes)
+        scan := fi_xml.scanner(clean_xml)
+        sb := strings.make_builder(256)
+        for {
+          ev := fi_xml.next(&scan) catch { break }
+          if scan.ended { break }
+          if ev.kind == .Text || ev.kind == .Cdata {
+            chunk := if ev.kind == .Text { fi_decode_xml_entities(ev.text) } else { strings.from_bytes(ev.text) }
+            tr := strings.trim(chunk)
+            if tr.len > 0 {
+              if strings.len(&sb) > 0 { strings.push_byte(&sb, '\n') }
+              strings.push(&sb, tr)
+            }
+          }
+        }
+        json.object_begin(&w)
+        json.field(&w, "slide", #cast(i64, idx + 1))
+        json.field(&w, "text", sanitize_terminal_utf8(strings.text(&sb)))
+        json.object_end(&w)
+      }
+    }
+    if slide_err.len > 0 {
+      return fi_err_json(slide_err)
+    }
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("pptx marshal failed")
+}
+
+// ============================================================
+// 7. EXCEL INSPECTOR (.xlsx)
+// ============================================================
+
+struct FiXlsxSheetRef {
+  display_name: str,
+  xml_path: str,
+  rid: str,
+  num: i64,
+}
+
+struct FiXmlRel {
+  id: str,
+  target: str,
+}
+
+fn fi_normalize_xlsx_target(target: str) str in region {
+  t := target
+  if strings.starts_with(t, "/") { t = t[1..] }
+  if strings.starts_with(t, "xl/") { return t }
+  return strings.format("xl/{}", t)
+}
+
+fn fi_inspect_xlsx(full: str, req_table: str) str in region {
+  raw := fi_open_zip_file(full) catch err {
+    if err == .Capacity { return fi_err_json("spreadsheet exceeds 32 MB inspect limit") }
+    return fi_err_json("failed to open xlsx archive")
+  }
+  total_bytes: usize = 0
+
+  // 1. Parse xl/sharedStrings.xml if present
+  shared := #alloc([]str, 4096)
+  shared_cnt: usize = 0
+  ss_ent: fi_zip.Entry
+  if fi_zip_find_entry(raw, "xl/sharedStrings.xml", &ss_ent) {
+    if ss_ent.uncompressed_size > FiMaxXmlEntryBytes {
+      return fi_err_json("xlsx sharedStrings exceeds size limit")
+    }
+    ss_bytes := fi_zip_extract_bounded(ss_ent, FiMaxXmlEntryBytes) catch {
+      return fi_err_json("failed to extract xlsx sharedStrings")
+    }
+    total_bytes += ss_bytes.len
+    clean_ss := fi_strip_xml_doctype(ss_bytes)
+    scan := fi_xml.scanner(clean_ss)
+    in_si := false
+    sibuf := strings.make_builder(64)
+    for {
+      ev := fi_xml.next(&scan) catch { break }
+      if scan.ended { break }
+      if ev.kind == .Start {
+        if fi_bytes.equal(fi_xml_local_name(ev.name), "si") {
+          strings.clear(&sibuf)
+          if ev.self_closing {
+            if shared_cnt == shared.len && shared.len < 65536 {
+              grown := #alloc([]str, shared.len * 2)
+              for k in 0..shared_cnt { grown[k] = shared[k] }
+              shared = grown
+            }
+            if shared_cnt < shared.len {
+              shared[shared_cnt] = ""
+              shared_cnt += 1
+            }
+          } else {
+            in_si = true
+          }
+        }
+      } else if ev.kind == .End {
+        if fi_bytes.equal(fi_xml_local_name(ev.name), "si") && in_si {
+          in_si = false
+          if shared_cnt == shared.len && shared.len < 65536 {
+            grown := #alloc([]str, shared.len * 2)
+            for k in 0..shared_cnt { grown[k] = shared[k] }
+            shared = grown
+          }
+          if shared_cnt < shared.len {
+            shared[shared_cnt] = #clone(strings.text(&sibuf))
+            shared_cnt += 1
+          }
+          strings.clear(&sibuf)
+        }
+      } else if (ev.kind == .Text || ev.kind == .Cdata) && in_si {
+        if ev.kind == .Text {
+          fi_decode_xml_entities_into(&sibuf, ev.text)
+        } else {
+          strings.push_bytes(&sibuf, ev.text)
+        }
+      }
+    }
+  }
+
+  // 2. Discover worksheets via xl/workbook.xml + xl/_rels/workbook.xml.rels (with fallback to xl/worksheets/sheet*.xml)
+  sheets := #alloc([]FiXlsxSheetRef, 128)
+  n_sheets: usize = 0
+
+  // Parse workbook rels if present
+  rels := #alloc([]FiXmlRel, 128)
+  n_rels: usize = 0
+  rels_ent: fi_zip.Entry
+  if fi_zip_find_entry(raw, "xl/_rels/workbook.xml.rels", &rels_ent) && rels_ent.uncompressed_size <= FiMaxXmlEntryBytes {
+    empty_b: []u8
+    rel_bytes := fi_zip_extract_bounded(rels_ent, FiMaxXmlEntryBytes) catch empty_b
+    if rel_bytes.len > 0 {
+      total_bytes += rel_bytes.len
+      rscan := fi_xml.scanner(fi_strip_xml_doctype(rel_bytes))
+      for n_rels < rels.len {
+        ev := fi_xml.next(&rscan) catch { break }
+        if rscan.ended { break }
+        if ev.kind == .Start && fi_bytes.equal(fi_xml_local_name(ev.name), "Relationship") {
+          rid := fi_xml_attr(ev, "Id")
+          tgt := fi_xml_attr(ev, "Target")
+          if rid.len > 0 && tgt.len > 0 {
+            rels[n_rels] = FiXmlRel{ id: rid, target: fi_normalize_xlsx_target(tgt) }
+            n_rels += 1
+          }
+        }
+      }
+    }
+  }
+
+  wb_ent: fi_zip.Entry
+  if fi_zip_find_entry(raw, "xl/workbook.xml", &wb_ent) && wb_ent.uncompressed_size <= FiMaxXmlEntryBytes {
+    empty_wb: []u8
+    wb_bytes := fi_zip_extract_bounded(wb_ent, FiMaxXmlEntryBytes) catch empty_wb
+    if wb_bytes.len > 0 {
+      total_bytes += wb_bytes.len
+      wscan := fi_xml.scanner(fi_strip_xml_doctype(wb_bytes))
+      for n_sheets < sheets.len {
+        ev := fi_xml.next(&wscan) catch { break }
+        if wscan.ended { break }
+        if ev.kind == .Start && fi_bytes.equal(fi_xml_local_name(ev.name), "sheet") {
+          sname := fi_xml_attr(ev, "name")
+          rid := fi_xml_attr(ev, "id")
+          target_path := ""
+          if rid.len > 0 {
+            for ri in 0..n_rels {
+              if rels[ri].id == rid {
+                target_path = rels[ri].target
+                break
+              }
+            }
+          }
+          if target_path.len == 0 {
+            target_path = strings.format("xl/worksheets/sheet{}.xml", n_sheets + 1)
+          }
+          chk_ent: fi_zip.Entry
+          if fi_zip_find_entry(raw, target_path, &chk_ent) {
+            disp := if sname.len > 0 { sname } else { target_path }
+            sheets[n_sheets] = FiXlsxSheetRef{
+              display_name: disp,
+              xml_path: target_path,
+              rid: rid,
+              num: #cast(i64, n_sheets + 1),
+            }
+            n_sheets += 1
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback: scan ZIP directly for xl/worksheets/sheet*.xml sorted numerically
+  if n_sheets == 0 {
+    rd := fi_zip_reader(raw)
+    for {
+      ent := fi_zip.next(&rd) catch { break }
+      if rd.ended { break }
+      nm := strings.from_bytes(ent.name)
+      if strings.starts_with(nm, "xl/worksheets/sheet") && strings.ends_with(nm, ".xml") {
+        if n_sheets < sheets.len {
+          sheets[n_sheets] = FiXlsxSheetRef{
+            display_name: nm,
+            xml_path: nm,
+            num: fi_extract_trailing_num(nm, "xl/worksheets/sheet", ".xml"),
+          }
+          n_sheets += 1
+        }
+      }
+    }
+    for i in 1..n_sheets {
+      key := sheets[i]
+      j := i
+      for j > 0 {
+        prev := sheets[j - 1]
+        less := if key.num >= 0 && prev.num >= 0 && key.num != prev.num {
+          key.num < prev.num
+        } else {
+          strings.compare(key.xml_path, prev.xml_path) < 0
+        }
+        if !less { break }
+        sheets[j] = prev
+        j -= 1
+      }
+      sheets[j] = key
+    }
+  }
+
+  sel_idx: isize = if n_sheets > 0 { 0 } else { -1 }
+  if req_table.len > 0 {
+    for i in 0..n_sheets {
+      if sheets[i].display_name == req_table || sheets[i].xml_path == req_table {
+        sel_idx = #cast(isize, i)
+        break
+      }
+    }
+  }
+
+  sel_display := if sel_idx >= 0 { sheets[#cast(usize, sel_idx)].display_name } else { "" }
+  sel_xml := if sel_idx >= 0 { sheets[#cast(usize, sel_idx)].xml_path } else { "" }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "spreadsheet")
+  json.key(&w, "sheets")
+  json.array_begin(&w)
+  for i in 0..n_sheets {
+    json.text(&w, sanitize_terminal_utf8(sheets[i].display_name))
+  }
+  json.array_end(&w)
+  json.field(&w, "sheet", sanitize_terminal_utf8(sel_display))
+  json.key(&w, "rows")
+  json.array_begin(&w)
+
+  if sel_xml.len > 0 {
+    sh_ent: fi_zip.Entry
+    if fi_zip_find_entry(raw, sel_xml, &sh_ent) {
+      rem := if total_bytes < FiMaxTotalXmlBytes { FiMaxTotalXmlBytes - total_bytes } else { 0 }
+      lim := if rem < FiMaxXmlEntryBytes { rem } else { FiMaxXmlEntryBytes }
+      if sh_ent.uncompressed_size > lim {
+        return fi_err_json("xlsx worksheet exceeds size limit")
+      }
+      sh_bytes := fi_zip_extract_bounded(sh_ent, lim) catch {
+        return fi_err_json("failed to extract xlsx worksheet")
+      }
+      clean_sh := fi_strip_xml_doctype(sh_bytes)
+      scan := fi_xml.scanner(clean_sh)
+
+      in_row := false
+      in_c := false
+      in_v := false
+      in_is := false
+      c_type := ""
+      vbuf := strings.make_builder(64)
+      isbuf := strings.make_builder(64)
+      row_vals := #alloc([]str, FiMaxSpreadsheetCols)
+      row_col_cnt: usize = 0
+      row_cnt: usize = 0
+
+      for row_cnt < FiMaxSpreadsheetRows {
+        ev := fi_xml.next(&scan) catch { break }
+        if scan.ended { break }
+        if ev.kind == .Start {
+          loc := fi_xml_local_name(ev.name)
+          if fi_bytes.equal(loc, "row") && !ev.self_closing {
+            in_row = true
+            row_col_cnt = 0
+          } else if in_row && fi_bytes.equal(loc, "c") {
+            c_type = fi_xml_attr(ev, "t")
+            strings.clear(&vbuf)
+            strings.clear(&isbuf)
+            if ev.self_closing {
+              if row_col_cnt < FiMaxSpreadsheetCols {
+                row_vals[row_col_cnt] = ""
+                row_col_cnt += 1
+              }
+            } else {
+              in_c = true
+              in_v = false
+              in_is = false
+            }
+          } else if in_c && fi_bytes.equal(loc, "v") && !ev.self_closing {
+            in_v = true
+          } else if in_c && fi_bytes.equal(loc, "is") && !ev.self_closing {
+            in_is = true
+          }
+        } else if ev.kind == .End {
+          loc := fi_xml_local_name(ev.name)
+          if fi_bytes.equal(loc, "v") && in_v {
+            in_v = false
+          } else if fi_bytes.equal(loc, "is") && in_is {
+            in_is = false
+          } else if fi_bytes.equal(loc, "c") && in_c {
+            in_c = false
+            in_v = false
+            in_is = false
+            if row_col_cnt < FiMaxSpreadsheetCols {
+              val := ""
+              if c_type == "inlineStr" {
+                val = strings.text(&isbuf)
+              } else {
+                raw_v := strings.text(&vbuf)
+                if c_type == "s" && is_digits_only(raw_v) {
+                  si := fi_parse.value<usize>(raw_v) catch shared_cnt
+                  if si < shared_cnt {
+                    val = shared[si]
+                  } else {
+                    val = raw_v
+                  }
+                } else {
+                  val = raw_v
+                }
+              }
+              row_vals[row_col_cnt] = #clone(truncate_utf8_bytes(sanitize_terminal_utf8(val), FiMaxCellBytes))
+              row_col_cnt += 1
+            }
+          } else if fi_bytes.equal(loc, "row") && in_row {
+            in_row = false
+            if row_col_cnt > 0 {
+              json.array_begin(&w)
+              for ci in 0..row_col_cnt {
+                json.text(&w, row_vals[ci])
+              }
+              json.array_end(&w)
+              row_cnt += 1
+            }
+          }
+        } else if ev.kind == .Text || ev.kind == .Cdata {
+          if in_v {
+            if ev.kind == .Text {
+              fi_decode_xml_entities_into(&vbuf, ev.text)
+            } else {
+              strings.push_bytes(&vbuf, ev.text)
+            }
+          } else if in_is {
+            if ev.kind == .Text {
+              fi_decode_xml_entities_into(&isbuf, ev.text)
+            } else {
+              strings.push_bytes(&isbuf, ev.text)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("xlsx marshal failed")
+}
+
+// ============================================================
+// 8. EPUB INSPECTOR (.epub — container.xml -> OPF spine + XHTML fallback)
+// ============================================================
+
+struct FiEpubManifestItem {
+  id: str,
+  href: str,
+}
+
+fn fi_percent_decode_path(s: str) str in region {
+  if (strings.find_byte(s, '%') catch s.len) == s.len { return s }
+  b := strings.make_builder(s.len)
+  i: usize = 0
+  for i < s.len {
+    if s[i] == '%' && i + 2 < s.len {
+      hi := fi_parse.digit_value(s[i + 1])
+      lo := fi_parse.digit_value(s[i + 2])
+      if hi < 16 && lo < 16 {
+        strings.push_byte(&b, (hi << 4) | lo)
+        i += 3
+        continue
+      }
+    }
+    strings.push_byte(&b, s[i])
+    i += 1
+  }
+  return strings.text(&b)
+}
+
+fn fi_epub_resolve_href(opf_dir: str, href: str) str in region {
+  h := href
+  hash_pos := strings.find_byte(h, '#') catch h.len
+  if hash_pos < h.len { h = h[..hash_pos] }
+  q := strings.find_byte(h, '?') catch h.len
+  if q < h.len { h = h[..q] }
+  h = fi_percent_decode_path(h)
+  if strings.starts_with(h, "/") { h = h[1..] }
+  if opf_dir.len == 0 { return h }
+  return strings.format("{}/{}", opf_dir, h)
+}
+
+fn fi_inspect_epub(full: str) str in region {
+  raw := fi_open_zip_file(full) catch err {
+    if err == .Capacity { return fi_err_json("epub exceeds 32 MB inspect limit") }
+    return fi_err_json("failed to open epub archive")
+  }
+
+  chap_paths := #alloc([]str, FiMaxEpubChapters)
+  n_chaps: usize = 0
+
+  // 1. Try META-INF/container.xml -> OPF manifest + spine
+  cont_ent: fi_zip.Entry
+  if fi_zip_find_entry(raw, "META-INF/container.xml", &cont_ent) && cont_ent.uncompressed_size <= 512 * KiB {
+    empty_cb: []u8
+    cont_bytes := fi_zip_extract_bounded(cont_ent, 512 * KiB) catch empty_cb
+    opf_path := ""
+    if cont_bytes.len > 0 {
+      cscan := fi_xml.scanner(fi_strip_xml_doctype(cont_bytes))
+      for {
+        ev := fi_xml.next(&cscan) catch { break }
+        if cscan.ended { break }
+        if ev.kind == .Start && fi_bytes.equal(fi_xml_local_name(ev.name), "rootfile") {
+          fp := fi_xml_attr(ev, "full-path")
+          if fp.len > 0 {
+            opf_path = fp
+            break
+          }
+        }
+      }
+    }
+    if opf_path.len > 0 {
+      opf_ent: fi_zip.Entry
+      if fi_zip_find_entry(raw, opf_path, &opf_ent) && opf_ent.uncompressed_size <= FiMaxXmlEntryBytes {
+        empty_ob: []u8
+        opf_bytes := fi_zip_extract_bounded(opf_ent, FiMaxXmlEntryBytes) catch empty_ob
+        if opf_bytes.len > 0 {
+          opf_dir := fi_dirname(opf_path)
+          manifest := #alloc([]FiEpubManifestItem, 512)
+          n_man: usize = 0
+          spine_ids := #alloc([]str, FiMaxEpubChapters)
+          n_spine: usize = 0
+          oscan := fi_xml.scanner(fi_strip_xml_doctype(opf_bytes))
+          for {
+            ev := fi_xml.next(&oscan) catch { break }
+            if oscan.ended { break }
+            if ev.kind == .Start {
+              loc := fi_xml_local_name(ev.name)
+              if fi_bytes.equal(loc, "item") && n_man < manifest.len {
+                iid := fi_xml_attr(ev, "id")
+                ihref := fi_xml_attr(ev, "href")
+                if iid.len > 0 && ihref.len > 0 {
+                  manifest[n_man] = FiEpubManifestItem{ id: iid, href: ihref }
+                  n_man += 1
+                }
+              } else if fi_bytes.equal(loc, "itemref") && n_spine < spine_ids.len {
+                idref := fi_xml_attr(ev, "idref")
+                if idref.len > 0 {
+                  spine_ids[n_spine] = idref
+                  n_spine += 1
+                }
+              }
+            }
+          }
+          for si in 0..n_spine {
+            for mi in 0..n_man {
+              if manifest[mi].id == spine_ids[si] {
+                resolved := fi_epub_resolve_href(opf_dir, manifest[mi].href)
+                if resolved.len > 0 && n_chaps < chap_paths.len {
+                  chap_paths[n_chaps] = resolved
+                  n_chaps += 1
+                }
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: sorted .xhtml/.html/.htm entries in the ZIP
+  if n_chaps == 0 {
+    all_html := #alloc([]str, 256)
+    n_html: usize = 0
+    rd := fi_zip_reader(raw)
+    for {
+      ent := fi_zip.next(&rd) catch { break }
+      if rd.ended { break }
+      if ent.directory { continue }
+      nm := strings.from_bytes(ent.name)
+      if fi_ends_with_ci(nm, ".xhtml") || fi_ends_with_ci(nm, ".html") || fi_ends_with_ci(nm, ".htm") {
+        if n_html < all_html.len {
+          all_html[n_html] = nm
+          n_html += 1
+        }
+      }
+    }
+    for i in 1..n_html {
+      key := all_html[i]
+      j := i
+      for j > 0 && strings.compare(key, all_html[j - 1]) < 0 {
+        all_html[j] = all_html[j - 1]
+        j -= 1
+      }
+      all_html[j] = key
+    }
+    n_chaps = if n_html < FiMaxEpubChapters { n_html } else { FiMaxEpubChapters }
+    for i in 0..n_chaps { chap_paths[i] = all_html[i] }
+  }
+
+  w := json.region_writer(4096)
+  json.object_begin(&w)
+  json.field(&w, "ok", true)
+  json.field(&w, "kind", "epub")
+  json.key(&w, "chapters")
+  json.array_begin(&w)
+
+  total_bytes: usize = 0
+  for ci in 0..n_chaps {
+    if total_bytes >= FiMaxTotalXmlBytes { break }
+    rem := FiMaxTotalXmlBytes - total_bytes
+    lim := if rem < FiMaxXmlEntryBytes { rem } else { FiMaxXmlEntryBytes }
+    ent: fi_zip.Entry
+    if !fi_zip_find_entry(raw, chap_paths[ci], &ent) { continue }
+    if ent.directory || ent.uncompressed_size > lim { continue }
+    region ch_mem {
+      ch_bytes := fi_zip_extract_bounded(ent, lim) catch { continue }
+      total_bytes += ch_bytes.len
+      txt := fi_strip_html_text(ch_bytes, FiMaxEpubChapterBytes)
+      if txt.len > 0 {
+        json.object_begin(&w)
+        json.field(&w, "name", sanitize_terminal_utf8(fi_basename(chap_paths[ci])))
+        json.field(&w, "text", txt)
+        json.object_end(&w)
+      }
+    }
+  }
+
+  json.array_end(&w)
+  json.object_end(&w)
+  return json.finish(&w) catch fi_err_json("epub marshal failed")
+}
+
+// ============================================================
+// TOP-LEVEL DISPATCH & HTTP HANDLER
+// ============================================================
+
+fn inspect_file_json(full: str, kind: str, entry: str, table: str, offset: i64) str in region {
+  info := fs.metadata(full) catch {
+    return fi_err_json("file not found")
+  }
+  if !fs.is_file(info) {
+    return fi_err_json("file not found")
+  }
+
+  low_full := strings.ascii_lower(full)
+  is_tar := fi_is_tar_path(low_full)
+  ext := fi_file_ext(low_full)
+
+  if kind == "sqlite" || ext == ".sqlite" || ext == ".sqlite3" || ext == ".db" {
+    return fi_inspect_sqlite(full, table, offset)
+  }
+  if kind == "archive" || ext == ".zip" || ext == ".jar" || ext == ".whl" || ext == ".gz" || is_tar {
+    if ext == ".zip" || ext == ".jar" || ext == ".whl" {
+      return fi_inspect_zip_archive(full, entry)
+    }
+    return fi_inspect_tar_archive(full, entry)
+  }
+  if ext == ".docx" || ext == ".odt" {
+    return fi_inspect_document_xml(full, ext == ".docx")
+  }
+  if ext == ".pptx" {
+    return fi_inspect_pptx(full)
+  }
+  if ext == ".xlsx" {
+    return fi_inspect_xlsx(full, table)
+  }
+  if kind == "epub" || ext == ".epub" {
+    return fi_inspect_epub(full)
+  }
+  if kind == "notebook" || ext == ".ipynb" {
+    return fi_inspect_notebook(full)
+  }
+  if kind == "csv" || kind == "spreadsheet" || ext == ".csv" || ext == ".tsv" {
+    delim: u8 = if ext == ".tsv" { '\t' } else { ',' }
+    return fi_inspect_csv_tsv(full, delim)
+  }
+  return fi_err_json(strings.format("unsupported inspect format {}", ext))
+}
+
+fn inspect_resolve_workspace_path(dir: str, rel: str) str in region {
+  if dir.len == 0 || rel.len == 0 { return "" }
+  if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) { return "" }
+  full_chk := strings.format("{}/{}", dir, rel)
+  canon := canonical_path(full_chk)
+  if !is_path_within(dir, full_chk) || is_sensitive_canon_path(canon) { return "" }
+  return canon
+}
+
+fn api_files_inspect(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir := qparam(request, "dir", ".")
+    rel := qparam(request, "path", "")
+    kind := qparam(request, "kind", "auto") // "archive"|"sqlite"|"office"|"notebook"|"epub"|"csv"
+    entry := qparam(request, "entry", "")
+    table := qparam(request, "table", "")
+    offset_s := qparam(request, "offset", "0")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    if rel.len == 0 {
+      try send_api_error(response, 400, "path required")
+      return
+    }
+    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
+      try send_api_error(response, 400, "invalid or protected path")
+      return
+    }
+    full_chk := strings.format("{}/{}", dir, rel)
+    canon_full := canonical_path(full_chk)
+    if !is_path_within(dir, full_chk) || is_sensitive_canon_path(canon_full) {
+      try send_api_error(response, 403, "path resolves outside workspace or is protected")
+      return
+    }
+    offset := fi_parse.value<i64>(strings.trim(offset_s)) catch 0
+    if offset < 0 { offset = 0 }
+    body := inspect_file_json(canon_full, kind, entry, table, offset)
+    try http.json(response, 200, body)
+  }
+}

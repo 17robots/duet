@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
   computeBucketCounts,
+  computeDrawerScopeCounts,
   computeNextWaitingRun,
   computeOverviewRows,
   computeOverviewStateCounts,
   computeRunStatusTone,
   filterDrawerRuns,
+  formatAgo,
   isRunSettled,
+  reconcileHostTerminalPanes,
 } from "./runFilters";
-import type { RunRecord } from "./types";
+import type { RunRecord, WorkspacePaneItem } from "./types";
 
 function mkRun(overrides: Partial<RunRecord>): RunRecord {
   return {
@@ -122,5 +125,168 @@ describe("mobile runFilters", () => {
     expect(second.next?.id).toBe("w2");
     const wrap = computeNextWaitingRun([r1, r2], "w2", {}, {}, 5000);
     expect(wrap.next?.id).toBe("w1");
+  });
+
+  test("computeDrawerScopeCounts respects selectedWsFilter and active threadBucket", () => {
+    const now = 10_000;
+    const runs = [
+      mkRun({ id: "a-run", workspace: "duet", status: "running" }),
+      mkRun({ id: "a-wait", workspace: "duet", status: "waiting_input" }),
+      mkRun({ id: "b-wait", workspace: "home", status: "waiting_approval" }),
+      mkRun({ id: "b-done", workspace: "home", status: "completed" }),
+      mkRun({ id: "p-fail", workspace: "duet", status: "failed" }),
+      mkRun({ id: "s-woke", workspace: "duet", status: "completed", woke_from_snooze: true, settled_at: 9000, archived: false }),
+      mkRun({ id: "sn-1", workspace: "duet", status: "waiting_input", snoozed_until: now + 60_000 }),
+      mkRun({ id: "sub-1", workspace: "duet", status: "running", thread_kind: "subagent" }),
+    ];
+    const parked = { "p-fail": true };
+    const unread = { "b-done": true };
+
+    // Active bucket, all workspaces: a-run (active), a-wait (active+waiting), b-wait (active+waiting), b-done unread (active+waiting)
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "active",
+        selectedWsFilter: null,
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 4, waitingScopeCount: 3 });
+
+    // Active bucket, filtered to "duet": a-run + a-wait
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "active",
+        selectedWsFilter: "duet",
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 2, waitingScopeCount: 1 });
+
+    // Active bucket, filtered to "home": b-wait + b-done (unread)
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "active",
+        selectedWsFilter: "home",
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 2, waitingScopeCount: 2 });
+
+    // Parked bucket, filtered to "duet": p-fail
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "parked",
+        selectedWsFilter: "duet",
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
+
+    // Settled bucket (archived: false, settled_at > 0)
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "settled",
+        selectedWsFilter: "duet",
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
+
+    // Snoozed bucket
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "snoozed",
+        selectedWsFilter: "duet",
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
+
+    // Vault bucket always 0
+    expect(
+      computeDrawerScopeCounts({
+        runs,
+        threadBucket: "vault",
+        selectedWsFilter: null,
+        parkedRunIds: parked,
+        unreadRunIds: unread,
+        now,
+      }),
+    ).toEqual({ activeScopeCount: 0, waitingScopeCount: 0 });
+  });
+
+  test("computeOverviewRows separates warnCnt, failedCnt, and runningCnt via computeRunStatusTone", () => {
+    const rWarn = mkRun({ id: "r1", workspace: "duet", status: "waiting_input" });
+    const rLimit = mkRun({ id: "r2", workspace: "duet", status: "rate_limited" });
+    const rFail = mkRun({ id: "r3", workspace: "duet", status: "failed" });
+    const rRun = mkRun({ id: "r4", workspace: "duet", status: "running" });
+    const rDone = mkRun({ id: "r5", workspace: "duet", status: "completed" });
+    const runsByWs = new Map<string, RunRecord[]>([["duet", [rWarn, rLimit, rFail, rRun, rDone]]]);
+    const rows = computeOverviewRows({
+      workspaces: ["duet"],
+      runsByWs,
+      query: "",
+      stateFilter: "all",
+      kindFilter: "all",
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].warnCnt).toBe(2);
+    expect(rows[0].failedCnt).toBe(1);
+    expect(rows[0].approvalCnt).toBe(3);
+    expect(rows[0].runningCnt).toBe(1);
+    expect(rows[0].finishedCount).toBe(1);
+  });
+
+  test("reconcileHostTerminalPanes prunes exited auto-discovered terminals while keeping non-terminal tool panes", () => {
+    const prev: Record<string, WorkspacePaneItem[]> = {
+      duet: [
+        { id: "term-t1", kind: "term", workspace: "duet", title: "zsh · duet", terminalId: "t1" },
+        { id: "term-t2", kind: "term", workspace: "duet", title: "bash · duet", terminalId: "t2" },
+        { id: "files-1", kind: "files", workspace: "duet", title: "Files · duet" },
+        { id: "term-local", kind: "term", workspace: "duet", title: "shell · duet" },
+      ],
+      home: [
+        { id: "term-t3", kind: "term", workspace: "home", title: "zsh · Home", terminalId: "t3" },
+      ],
+    };
+    const res = reconcileHostTerminalPanes(
+      prev,
+      [
+        { id: "t2", cwd: "/repo/duet", shell: "/bin/bash" },
+        { id: "t4", cwd: "/repo/duet", shell: "/bin/fish" },
+      ],
+      { duet: "/repo/duet" },
+    );
+    expect(res.changed).toBe(true);
+    expect(res.prunedPaneIds.sort()).toEqual(["term-t1", "term-t3"]);
+    expect(res.next.home).toBeUndefined();
+    expect(res.next.duet.map((p) => p.id)).toEqual(["term-t2", "files-1", "term-local", "term-t4"]);
+
+    // Pruning all exited terminals when alive list is empty still removes auto-discovered terminals
+    const resEmpty = reconcileHostTerminalPanes(res.next, [], { duet: "/repo/duet" });
+    expect(resEmpty.changed).toBe(true);
+    expect(resEmpty.prunedPaneIds.sort()).toEqual(["term-t2", "term-t4"]);
+    expect(resEmpty.next.duet.map((p) => p.id)).toEqual(["files-1", "term-local"]);
+  });
+
+  test("formatAgo handles zero/negative and human durations", () => {
+    const now = 10_000_000;
+    expect(formatAgo(0, now)).toBe("");
+    expect(formatAgo(-5, now)).toBe("");
+    expect(formatAgo(now - 5_000, now)).toBe("now");
+    expect(formatAgo(now - 5 * 60_000, now)).toBe("5m");
+    expect(formatAgo(now - 2 * 3_600_000, now)).toBe("2h");
   });
 });

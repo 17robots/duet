@@ -62,6 +62,7 @@ jobs:
       - name: Check, test, and build Dyn backend & desktop
         run: |
           dyn check .
+          dyn vet .
           dyn check . --target aarch64-macos
           dyn check . --target aarch64-linux
           dyn check desktop
@@ -121,6 +122,7 @@ jobs:
       - name: Check, test, and build duet
         run: |
           dyn check .
+          dyn vet .
           dyn test .
           mkdir -p build
           dyn build . --release --output build/duet

@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  extractDraftCodeBlocks,
+  isMobileToolApprovalPrompt,
+  isOffsetInsideFence,
   normalizeMobileActivityTimeline,
   parseTurnDiffFiles,
+  parseUserTextAndImages,
+  summarizeMobileApproval,
   validateHtmlPreviewUrl,
   validateWorkspaceFilePath,
 } from "./threadUtils";
-import type { EventRecord } from "./types";
+import type { EventRecord, RunPromptRecord } from "./types";
 
 describe("mobile threadUtils", () => {
   test("normalizeMobileActivityTimeline merges streamed thought deltas & groups Read runs", () => {
@@ -62,5 +67,110 @@ describe("mobile threadUtils", () => {
     expect(validateHtmlPreviewUrl("/api/uploads/preview.html")).toBe(true);
     expect(validateHtmlPreviewUrl("//evil.com/x")).toBe(false);
     expect(validateHtmlPreviewUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  test("extractDraftCodeBlocks extracts closed, unclosed, and multiple fenced blocks", () => {
+    expect(extractDraftCodeBlocks("plain text without fences")).toEqual([]);
+    expect(extractDraftCodeBlocks("```ts")).toEqual([]);
+
+    const single = extractDraftCodeBlocks("Look at this:\n```ts\nconst x = 1;\n```\ndone");
+    expect(single).toEqual([{ lang: "ts", code: "const x = 1;", closed: true }]);
+
+    const unclosed = extractDraftCodeBlocks("Fix:\n```python\ndef f():\n  return 42");
+    expect(unclosed).toEqual([{ lang: "python", code: "def f():\n  return 42", closed: false }]);
+
+    const emptyOpenWithNewline = extractDraftCodeBlocks("```js\n");
+    expect(emptyOpenWithNewline).toEqual([{ lang: "js", code: "", closed: false }]);
+
+    const multi = extractDraftCodeBlocks("```bash\nls -la\n```\nand\n```go\nfmt.Println(1)\n");
+    expect(multi.length).toBe(2);
+    expect(multi[0]).toEqual({ lang: "bash", code: "ls -la", closed: true });
+    expect(multi[1]).toEqual({ lang: "go", code: "fmt.Println(1)\n", closed: false });
+  });
+
+  test("isOffsetInsideFence accurately tracks fenced code spans", () => {
+    const sample = "intro\n```ts\nconst a = 1;\n```\noutro\n```\ninside2";
+    const beforeFence = sample.indexOf("intro") + 2;
+    const insideFirst = sample.indexOf("const a");
+    const afterFirst = sample.indexOf("outro") + 2;
+    const insideSecond = sample.indexOf("inside2") + 3;
+
+    expect(isOffsetInsideFence(sample, beforeFence)).toBe(false);
+    expect(isOffsetInsideFence(sample, insideFirst)).toBe(true);
+    expect(isOffsetInsideFence(sample, afterFirst)).toBe(false);
+    expect(isOffsetInsideFence(sample, insideSecond)).toBe(true);
+  });
+
+  test("parseUserTextAndImages extracts image attachments and strips system wrappers", () => {
+    const raw = [
+      "<duet_context>injected workspace metadata</duet_context>",
+      '<SYSTEM_MESSAGE>hidden prompt</SYSTEM_MESSAGE>',
+      '[Attached image "screen.png" saved at: /home/u/.duet/uploads/img_42.png]',
+      "![Attached image: diagram.webp](/api/uploads/diagram.webp)",
+      "<USER_REQUEST>Please check this screenshot</USER_REQUEST>",
+    ].join("\n\n");
+
+    const parsed = parseUserTextAndImages(raw);
+    expect(parsed.text).toBe("Please check this screenshot");
+    expect(parsed.images).toEqual([
+      { name: "diagram.webp", url: "/api/uploads/diagram.webp" },
+      {
+        name: "screen.png",
+        url: "/api/uploads/img_42.png",
+        path: "/home/u/.duet/uploads/img_42.png",
+      },
+    ]);
+
+    const truncated = parseUserTextAndImages("<duet_context>truncated without closing tag");
+    expect(truncated.text).toBe("");
+    expect(truncated.images).toEqual([]);
+  });
+
+  test("isMobileToolApprovalPrompt and summarizeMobileApproval classify approval prompts", () => {
+    const basePrompt: RunPromptRecord = {
+      id: "p1",
+      run_id: "r1",
+      step_id: "s1",
+      title: "Approve bash command",
+      description: "rm -rf build",
+      spec_json: JSON.stringify({
+        questions: [{ id: "decision", options: ["Allow once", "Allow for thread", "Deny"] }],
+      }),
+      response_json: "",
+      status: "resolved",
+      is_secret: false,
+      created_at: 100,
+      answered_at: 120,
+    };
+
+    expect(isMobileToolApprovalPrompt(basePrompt)).toBe(true);
+    expect(
+      isMobileToolApprovalPrompt({
+        ...basePrompt,
+        title: "Clarifying question",
+        spec_json: JSON.stringify({ questions: [{ id: "framework", options: ["React", "Vue"] }] }),
+      }),
+    ).toBe(false);
+
+    expect(summarizeMobileApproval({ ...basePrompt, status: "dismissed" })).toEqual({
+      badge: "Skipped",
+      tone: "muted",
+    });
+    expect(
+      summarizeMobileApproval({
+        ...basePrompt,
+        response_json: JSON.stringify({ answers: { decision: "Allow once" } }),
+      }),
+    ).toEqual({ badge: "Allow once", tone: "ok" });
+    expect(
+      summarizeMobileApproval({
+        ...basePrompt,
+        response_json: JSON.stringify({ answers: { decision: "Deny" } }),
+      }),
+    ).toEqual({ badge: "Deny", tone: "err" });
+    expect(summarizeMobileApproval({ ...basePrompt, response_json: "not-json" })).toEqual({
+      badge: "Resolved",
+      tone: "ok",
+    });
   });
 });

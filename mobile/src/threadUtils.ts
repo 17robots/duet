@@ -1,4 +1,16 @@
-import type { EventRecord } from "./types";
+import type { EventRecord, RunPromptRecord } from "./types";
+
+export interface DraftCodeBlock {
+  lang: string;
+  code: string;
+  closed: boolean;
+}
+
+export interface ParsedAttachment {
+  name: string;
+  url: string;
+  path?: string;
+}
 
 export interface MobileActivityItem {
   key: string;
@@ -275,4 +287,136 @@ export function validateHtmlPreviewUrl(rawUrl: string): boolean {
   if (!s) return false;
   if (s.startsWith("/")) return !s.startsWith("//");
   return /^https?:\/\/[^\s]+$/i.test(s);
+}
+
+/** Extract fenced markdown code blocks (including currently-unclosed ones) from a draft string. */
+export function extractDraftCodeBlocks(raw: string): DraftCodeBlock[] {
+  if (!raw || !raw.includes("```")) return [];
+  const lines = raw.split("\n");
+  const blocks: DraftCodeBlock[] = [];
+  let inFence = false;
+  let curLang = "";
+  let curLines: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const openM = /^\s*```([^\s`]*)\s*$/.exec(line);
+    if (!inFence && openM) {
+      inFence = true;
+      curLang = (openM[1] || "").trim();
+      curLines = [];
+      continue;
+    }
+    if (inFence) {
+      if (/^\s*```\s*$/.test(line)) {
+        blocks.push({ lang: curLang, code: curLines.join("\n"), closed: true });
+        inFence = false;
+        curLang = "";
+        curLines = [];
+      } else {
+        curLines.push(line);
+      }
+    }
+  }
+  if (inFence && (curLines.length > 0 || raw.endsWith("\n"))) {
+    blocks.push({ lang: curLang, code: curLines.join("\n"), closed: false });
+  }
+  return blocks;
+}
+
+/** Return true when character offset `pos` falls inside an open triple-backtick code fence. */
+export function isOffsetInsideFence(text: string, pos: number): boolean {
+  const before = text.slice(0, pos);
+  if (!before.includes("```")) return false;
+  const lines = before.split("\n");
+  let inside = false;
+  for (let i = 0; i < lines.length - 1; i++) {
+    if (/^\s*```/.test(lines[i])) inside = !inside;
+  }
+  return inside;
+}
+
+function uploadUrlFromSavedPath(p: string): string {
+  const m = p.match(/\.duet\/uploads\/([^/\s\]]+)$/);
+  return m ? `/api/uploads/${encodeURIComponent(m[1])}` : "";
+}
+
+const PARSE_USER_CACHE_MAX = 250;
+const parseUserTextCache = new Map<string, { text: string; images: ParsedAttachment[] }>();
+
+/** Strip injected system/context wrappers and extract image attachments from a user prompt. */
+export function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
+  const key = raw || "";
+  const hit = parseUserTextCache.get(key);
+  if (hit) {
+    parseUserTextCache.delete(key);
+    parseUserTextCache.set(key, hit);
+    return hit;
+  }
+  const images: ParsedAttachment[] = [];
+  let cleaned = key
+    .replace(/!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
+      images.push({ name: name.trim(), url: url.trim() });
+      return "";
+    })
+    .replace(/\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]/g, (_m, name: string, savedPath: string) => {
+      const p = savedPath.trim();
+      const url = uploadUrlFromSavedPath(p);
+      if (url) images.push({ name: name.trim(), url, path: p });
+      return "";
+    })
+    .replace(/\[Attached file "([^"]+)" \([^)]+\) saved at:\s*([^\]]+)\]/g, "")
+    .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, "")
+    .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
+    // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
+    .replace(
+      /<(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
+      "",
+    )
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .replace(
+      /<(?:command-message|command-name|command-args)\b[^>]*>([^<]*)<\/(?:command-message|command-name|command-args)>/gi,
+      "$1",
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  // Strip any leading unclosed system preamble if truncated
+  if (cleaned.startsWith("<duet_context>")) {
+    const end = cleaned.indexOf("</duet_context>");
+    cleaned = end >= 0 ? cleaned.slice(end + "</duet_context>".length).trim() : "";
+  }
+  const result = { text: cleaned, images };
+  if (key.length <= 24_000) {
+    parseUserTextCache.set(key, result);
+    if (parseUserTextCache.size > PARSE_USER_CACHE_MAX) {
+      const oldest = parseUserTextCache.keys().next().value;
+      if (oldest !== undefined) parseUserTextCache.delete(oldest);
+    }
+  }
+  return result;
+}
+
+/** Detect whether a prompt record represents a tool approval confirmation. */
+export function isMobileToolApprovalPrompt(p: RunPromptRecord): boolean {
+  const title = (p.title || "").trim();
+  if (/^(?:dangerous|approve)\s/i.test(title)) return true;
+  const spec = p.spec_json || "";
+  return (
+    spec.includes('"id":"decision"') &&
+    (spec.includes('"Allow once"') || spec.includes('"Deny"'))
+  );
+}
+
+/** Summarize the resolved outcome badge & tone for a tool approval prompt. */
+export function summarizeMobileApproval(p: RunPromptRecord): { badge: string; tone: "ok" | "err" | "muted" } {
+  if (p.status === "dismissed") return { badge: "Skipped", tone: "muted" };
+  try {
+    const parsed = JSON.parse(p.response_json || "{}") as { answers?: Record<string, unknown> };
+    const dec = parsed?.answers?.decision;
+    if (typeof dec === "string" && dec.trim()) {
+      const low = dec.toLowerCase();
+      const tone = low.includes("deny") || low.includes("reject") || low.includes("block") ? "err" : "ok";
+      return { badge: dec.trim(), tone };
+    }
+  } catch {}
+  return { badge: "Resolved", tone: "ok" };
 }

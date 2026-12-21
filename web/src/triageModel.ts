@@ -10,6 +10,10 @@ export interface TriageNavItemLike {
   unread: boolean;
 }
 
+export function isRunSettled(r: { archived?: boolean; settled_at?: number | null }): boolean {
+  return Boolean(r.archived) || (r.settled_at ?? 0) > 0;
+}
+
 export function isItemActiveThread(item: TriageNavItemLike): boolean {
   if (item.kind !== "chat" && item.kind !== "side") return false;
   return (
