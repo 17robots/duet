@@ -361,8 +361,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         if diff_snap.len > 0 {
           set_step_diff_snapshot(eng, run_id, step_id, diff_snap)
         }
-        emit_event(eng, run_id, step_id, "step_completed", strings.format("Completed {}", step.title))
         update_step_state(eng, run_id, step_id, "completed", attempt, res.output, "", false, true)
+        emit_event(eng, run_id, step_id, "step_completed", strings.format("Completed {}", step.title))
         return
       }
       if res.rate_limited {
@@ -375,8 +375,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         return
       }
       if is_run_cancelled(eng, run_id) {
-        emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
         update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
+        emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
         return
       }
       if attempt < max_attempts {
@@ -389,8 +389,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         )
         time.sleep(400 * time.Millisecond)
       } else {
-        emit_event(eng, run_id, step_id, "step_failed", res.error)
         update_step_state(eng, run_id, step_id, "failed", attempt, res.output, res.error, false, true)
+        emit_event(eng, run_id, step_id, "step_failed", res.error)
         return
       }
     }
@@ -454,6 +454,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
   last_hook_step_count: usize = 0
 
   for {
+    sync.lock(&eng.lock)
+    observed_coord_seq := eng.coord_seq
+    sync.unlock(&eng.lock)
+
     launched_any := false
     should_wait := false
     region {
@@ -709,9 +713,11 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
 
     if launched_any || !should_wait { continue }
 
-    // Sleep cleanly on condition variable until any step completes, approves, or cancels.
+    // Sleep cleanly on coordinator condvar (never woken by streaming chunk/thought tokens).
     sync.lock(&eng.lock)
-    _ = sync.condition_wait_timeout(&eng.event_cond, &eng.lock, 250 * time.Millisecond) catch .TimedOut
+    if eng.coord_seq == observed_coord_seq {
+      _ = sync.condition_wait_timeout(&eng.coord_cond, &eng.lock, 2 * time.Second) catch .TimedOut
+    }
     sync.unlock(&eng.lock)
   }
 }
@@ -1671,6 +1677,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
   }
   last_prov_ms := now0
   last_cleanup_ms := now0
+  last_import_ms: i64 = 0
   last_jsonl_ms := now0
   last_rate_ms := now0
   last_bridge_ms := now0
@@ -1730,13 +1737,20 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
         reap_idle_shared_browser(now)
       }
 
-      // 1. Live-sync active imported threads from T3 Code / OpenCode (adaptive) and Claude / Codex (~10s, stat-cached).
+      // 1. Live-sync active imported threads from T3 Code / OpenCode (throttled so thought-flush wake-ups don't hammer SQLite/stat) and Claude / Codex (~10s).
       do_jsonl := (now - last_jsonl_ms) >= 10_000
-      if do_jsonl { last_jsonl_ms = now }
-      sync_res := sync_active_imported_runs(eng, do_jsonl, false)
-      if sync_res.synced_count > 0 {
-        had_activity = true
-        should_shrink = true
+      import_interval_ms: i64 = if has_any_active_local_work(eng) { 1500 } else { 4000 }
+      if do_jsonl || (now - last_import_ms) >= import_interval_ms {
+        last_import_ms = now
+        if do_jsonl { last_jsonl_ms = now }
+        sync_res := sync_active_imported_runs(eng, do_jsonl, false)
+        if sync_res.synced_count > 0 {
+          had_activity = true
+          should_shrink = true
+        } else if (now - last_shrink_ms) >= 120_000 {
+          last_shrink_ms = now
+          should_shrink = true
+        }
       } else if (now - last_shrink_ms) >= 120_000 {
         last_shrink_ms = now
         should_shrink = true

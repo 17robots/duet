@@ -328,6 +328,10 @@ body.is-pointer-dragging * {
   cursor: grabbing !important;
 }
 
+body.is-pointer-dragging iframe {
+  pointer-events: none !important;
+}
+
 .ptr-drag-ghost {
   position: fixed;
   top: 0;

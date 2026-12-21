@@ -201,11 +201,37 @@ export interface BootstrapResponse {
 
 /** True when a run belongs in the active workspace strip / overview (not settled, subagent, snoozed, or vaulted). */
 export function isRunActiveOnStage(r: RunRecord, now = Date.now()): boolean {
-  if (r.archived) return false;
+  if (r.archived || (r.settled_at && r.settled_at > 0)) return false;
   if (r.thread_kind === "subagent") return false;
   if (r.vault_archived_at && r.vault_archived_at > 0) return false;
   if (r.snoozed_until && r.snoozed_until > now) return false;
   return true;
+}
+
+export type MobileRunState = "input" | "working" | "done" | "failed" | "limited" | "woke" | "";
+
+/** Shared desktop-aligned state classifier for mobile Drawer, Overview, and Badges. */
+export function classifyMobileRunState(r: RunRecord): MobileRunState {
+  const st = (r.status || "").toLowerCase();
+  if (st === "waiting_approval" || st === "waiting_input" || st === "needs_input" || st === "paused") {
+    return "input";
+  }
+  if (st === "rate_limited") return "limited";
+  if (st === "failed" || st === "error") return "failed";
+  if (st === "running" || st === "starting" || st === "queued" || st === "pending") return "working";
+  if (r.woke_from_snooze) return "woke";
+  if (st === "completed" || st === "done") return "done";
+  return "";
+}
+
+export function isMobileRunActive(r: RunRecord, unread = false): boolean {
+  const st = classifyMobileRunState(r);
+  return st === "working" || st === "input" || st === "woke" || st === "failed" || st === "limited" || unread;
+}
+
+export function isMobileRunWaiting(r: RunRecord, unread = false): boolean {
+  const st = classifyMobileRunState(r);
+  return st === "input" || st === "woke" || st === "failed" || st === "limited" || (unread && st === "done");
 }
 
 export interface SyncStatePayload {

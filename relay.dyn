@@ -561,6 +561,8 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
   last_mid_len: usize = 0
   last_sec_buf: [256]u8
   last_sec_len: usize = 0
+  poll_pool := http.ClientPool{ timeout_ns: 25 * time.Second, max_response_bytes: 4 * MiB }
+  defer http.pool_close(&poll_pool)
 
   for {
     sleep_secs: i64 = 0
@@ -671,8 +673,6 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
             poll_hdrs[phc] = http.Header{ name: "X-Machine-Token", value: cur_mtok }
             phc += 1
             poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
-            poll_pool := http.ClientPool{ timeout_ns: 25 * time.Second, max_response_bytes: 4 * MiB }
-            defer http.pool_close(&poll_pool)
             poll_ok := true
             poll_http := http.client_fetch(&poll_pool, poll_url, "GET", poll_hdrs[..phc], "", 0) catch {
               relay_rt_set_state(false, "Relay poll connection dropped")

@@ -141,7 +141,6 @@ export interface CommandPaletteProps {
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
-  onOpenSettledDrawer?: () => void;
   onSnoozeFocused?: () => void;
   onGoHome?: () => void;
   onToggleCollapse?: () => void;
@@ -761,8 +760,8 @@ export function CommandPalette(props: CommandPaletteProps) {
             {
               id: "act-minimize-dock",
               group: "Actions",
-              title: "Minimize Thread to Bottom Dock",
-              sub: "Hide thread from strip without settling or archiving it",
+              title: "Park Thread",
+              sub: "Tuck thread into Navigator's Parked bucket without settling or archiving it",
               shortcut: kbHint("minimizeToDock"),
               run: () => {
                 props.onClose();
@@ -971,21 +970,6 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onSnoozeFocused?.();
-              },
-            },
-          ]
-        : []),
-      ...(props.onOpenSettledDrawer
-        ? [
-            {
-              id: "act-settled-drawer",
-              group: "Actions",
-              title: "Toggle Vertical Tabs Sidebar",
-              sub: "Browse active threads, settled history, pin/restore, or sweep finished",
-              shortcut: kbHint("toggleVerticalTabs"),
-              run: () => {
-                props.onClose();
-                props.onOpenSettledDrawer?.();
               },
             },
           ]

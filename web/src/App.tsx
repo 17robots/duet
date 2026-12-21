@@ -1112,12 +1112,12 @@ function AppMain() {
     setKeybinds(def);
   };
 
-  // Drag-and-Drop in Overview (columns & workspace rows)
+  // Drag-and-Drop in Navigator (Overview & Sidebar columns, threads & workspace rows)
   const [dragging, setDragging] = createSignal<DragPayload | null>(null);
-  const [, setDropTargetWs] = createSignal<string>("");
-  const [, setDropTargetCol] = createSignal<string>("");
-  const [, setDraggingWs] = createSignal<string | null>(null);
-  const [, setDropWsTarget] = createSignal<{
+  const [dropTargetWs, setDropTargetWs] = createSignal<string>("");
+  const [dropTargetCol, setDropTargetCol] = createSignal<string>("");
+  const [draggingWs, setDraggingWs] = createSignal<string | null>(null);
+  const [dropWsTarget, setDropWsTarget] = createSignal<{
     ws: string;
     pos: "before" | "after";
   } | null>(null);
@@ -1239,6 +1239,7 @@ function AppMain() {
   const ovStripRefs = new Map<string, HTMLDivElement>();
   const ovSlotRefs = new Map<string, HTMLDivElement>();
   let ovContainerRef: HTMLDivElement | undefined;
+  let sidebarScrollRef: HTMLDivElement | undefined;
   let stripShellRef: HTMLDivElement | undefined;
   const stripRefs = new Map<string, HTMLDivElement>();
   const registerElRef = <T extends HTMLElement>(map: Map<string, T>, key: string, el: T) => {
@@ -4143,9 +4144,9 @@ function AppMain() {
         });
         continue;
       }
-      const r = runsById().get(id) ?? detailsMap()[id]?.run;
+      const r = runsById().get(id);
       if (!r || r.archived) continue;
-      const liveSt = detailsMap()[r.id]?.run.status ?? r.status;
+      const liveSt = liveStatusById()[r.id] ?? r.status;
       out.push({
         id: r.id,
         title:
@@ -4180,7 +4181,7 @@ function AppMain() {
       if (r.archived || r.thread_kind === "subagent") continue;
       if (parked.has(r.id)) continue;
       if (r.snoozed_until && r.snoozed_until > now) continue;
-      const st = detailsMap()[r.id]?.run.status ?? r.status;
+      const st = liveStatusById()[r.id] ?? r.status;
       const p = priority(r, st);
       if (p < 99) items.push({ run: r, status: st, prio: p });
     }
@@ -4423,7 +4424,14 @@ function AppMain() {
 
   const toggleInboxRail = () => {
     cancelVtabsHoverClose();
-    if (inboxVisible() && !vtabsPinned()) {
+    if (vtabsPinned()) {
+      const next = toggleActiveScopeFn?.();
+      if (next) {
+        showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
+      }
+      return;
+    }
+    if (inboxVisible()) {
       dismissUnpinnedInbox(320);
       return;
     }
@@ -6789,16 +6797,6 @@ function AppMain() {
           const n = Number(digitMatch[1]);
           e.preventDefault();
           e.stopPropagation();
-          if (overviewMode()) {
-            const ovCols = activeColumns();
-            if (ovCols.length > 0) {
-              const target = n === 9 && ovCols.length > 9 ? ovCols[ovCols.length - 1] : ovCols[n - 1];
-              if (target) {
-                selectOverviewColumn(activeWorkspace(), target.id);
-              }
-            }
-            return;
-          }
           // Always route Ctrl+1..9 through the unified Navigator jump list — works instantly
           // even before Ctrl-hold numbers appear and whether Navigator is pinned or hidden.
           if (sidebarJumpFn?.(n)) {
@@ -8145,14 +8143,14 @@ function AppMain() {
   const startDesktopPointerDrag = (
     e: PointerEvent,
     spec:
-      | { kind: "ov-col"; colId: string; fromWs: string; label?: string }
-      | { kind: "ov-ws"; fromWs: string; label?: string }
+      | { kind: "ov-col"; colId: string; runId?: string; fromWs: string; label?: string; source?: "overview" | "sidebar" }
+      | { kind: "ov-ws"; fromWs: string; label?: string; source?: "overview" | "sidebar" }
       | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean },
   ) => {
     if (e.button !== 0) return;
     const startX = e.clientX;
     const startY = e.clientY;
-    const threshold = spec.kind === "ov-ws" || (spec.kind === "strip-col" && spec.immediate) ? 3 : 6;
+    const threshold = spec.kind === "ov-ws" || (spec.kind === "strip-col" && spec.immediate) ? 4 : 6;
     let activated = false;
     let finished = false;
     let autoScrollRaf: number | null = null;
@@ -8162,7 +8160,9 @@ function AppMain() {
     const label =
       spec.label ||
       (spec.kind === "ov-col" || spec.kind === "strip-col"
-        ? columnDragLabel(spec.colId, spec.fromWs)
+        ? spec.colId
+          ? columnDragLabel(spec.colId, spec.fromWs)
+          : "Thread"
         : spec.fromWs === HOME_WS
           ? "Home"
           : `/${spec.fromWs}`);
@@ -8192,12 +8192,24 @@ function AppMain() {
       let targetLabel = "";
 
       if (spec.kind === "ov-col") {
-        const colEl = findEl(els, "data-ov-drop-col");
-        const wsEl = findEl(els, "data-ov-drop-ws");
-        const colId = colEl?.getAttribute("data-ov-drop-col") || "";
-        const colWs = colEl?.getAttribute("data-ov-drop-col-ws") || "";
-        const wsName = colWs || wsEl?.getAttribute("data-ov-drop-ws") || "";
-        const validCol = colId && colId !== spec.colId ? colId : "";
+        const colEl = findEl(els, "data-nav-drop-col") || findEl(els, "data-ov-drop-col");
+        const wsEl =
+          findEl(els, "data-nav-drop-ws") ||
+          findEl(els, "data-ov-drop-ws") ||
+          findEl(els, "data-vtabs-drop-ws");
+        const colId =
+          colEl?.getAttribute("data-nav-drop-col") || colEl?.getAttribute("data-ov-drop-col") || "";
+        const colWs =
+          colEl?.getAttribute("data-nav-drop-col-ws") ||
+          colEl?.getAttribute("data-ov-drop-col-ws") ||
+          "";
+        const wsName =
+          colWs ||
+          wsEl?.getAttribute("data-nav-drop-ws") ||
+          wsEl?.getAttribute("data-ov-drop-ws") ||
+          wsEl?.getAttribute("data-vtabs-drop-ws") ||
+          "";
+        const validCol = spec.colId && colId && colId !== spec.colId ? colId : "";
         setDropTargetWs(wsName);
         setDropTargetCol(validCol);
         if (wsName && wsName !== spec.fromWs) {
@@ -8209,8 +8221,15 @@ function AppMain() {
       }
 
       if (spec.kind === "ov-ws") {
-        const wsEl = findEl(els, "data-ov-drop-ws");
-        const wsName = wsEl?.getAttribute("data-ov-drop-ws") || "";
+        const wsEl =
+          findEl(els, "data-nav-drop-ws") ||
+          findEl(els, "data-ov-drop-ws") ||
+          findEl(els, "data-vtabs-drop-ws");
+        const wsName =
+          wsEl?.getAttribute("data-nav-drop-ws") ||
+          wsEl?.getAttribute("data-ov-drop-ws") ||
+          wsEl?.getAttribute("data-vtabs-drop-ws") ||
+          "";
         if (wsEl && wsName && wsName !== spec.fromWs) {
           const rect = wsEl.getBoundingClientRect();
           const pos: "before" | "after" =
@@ -8224,16 +8243,19 @@ function AppMain() {
       }
 
       // strip-col
-      if (cx <= 140 || findEl(els, "data-vtabs-drop-ws")) {
+      if (cx <= 140 || findEl(els, "data-nav-drop-ws") || findEl(els, "data-vtabs-drop-ws")) {
         openVtabsHoverPeek();
       }
-      const vtabEl = findEl(els, "data-vtabs-drop-ws");
-      const vtabWs = vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
+      const vtabEl = findEl(els, "data-nav-drop-ws") || findEl(els, "data-vtabs-drop-ws");
+      const vtabWs =
+        vtabEl?.getAttribute("data-nav-drop-ws") || vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
       if (vtabWs && vtabWs !== spec.fromWs) {
+        setDropTargetWs(vtabWs);
         setStripDropTargetId(null);
         targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
         return { vtabWs, stripCol: "", targetLabel };
       }
+      setDropTargetWs("");
       const colEl = findEl(els, "data-strip-drop-col");
       const stripCol = colEl?.getAttribute("data-strip-drop-col") || "";
       const stripWs = colEl?.getAttribute("data-strip-drop-ws") || "";
@@ -8248,17 +8270,23 @@ function AppMain() {
 
     const tickAutoScroll = () => {
       if (finished || !activated) return;
-      if ((spec.kind === "ov-col" || spec.kind === "ov-ws") && ovContainerRef) {
-        const rect = ovContainerRef.getBoundingClientRect();
-        const edge = 68;
+      const scrollEl =
+        spec.kind === "ov-col" || spec.kind === "ov-ws"
+          ? spec.source === "sidebar"
+            ? sidebarScrollRef
+            : ovContainerRef
+          : undefined;
+      if (scrollEl) {
+        const rect = scrollEl.getBoundingClientRect();
+        const edge = 56;
         let dy = 0;
         if (lastClientY < rect.top + edge) {
-          dy = -Math.max(4, Math.round(((rect.top + edge - lastClientY) / edge) * 16));
+          dy = -Math.max(4, Math.round(((rect.top + edge - lastClientY) / edge) * 14));
         } else if (lastClientY > rect.bottom - edge) {
-          dy = Math.max(4, Math.round(((lastClientY - (rect.bottom - edge)) / edge) * 16));
+          dy = Math.max(4, Math.round(((lastClientY - (rect.bottom - edge)) / edge) * 14));
         }
         if (dy !== 0) {
-          ovContainerRef.scrollTop += dy;
+          scrollEl.scrollTop += dy;
           const res = evaluateHit(lastClientX, lastClientY);
           setPointerDrag((cur) => (cur ? { ...cur, targetLabel: res.targetLabel } : cur));
         }
@@ -8276,7 +8304,7 @@ function AppMain() {
         window.getSelection()?.removeAllRanges();
         document.body.classList.add("is-pointer-dragging");
         if (spec.kind === "ov-col") {
-          setDragging({ colId: spec.colId, fromWs: spec.fromWs });
+          setDragging({ colId: spec.colId || spec.runId || "", fromWs: spec.fromWs });
         } else if (spec.kind === "ov-ws") {
           setDraggingWs(spec.fromWs);
         } else if (spec.kind === "strip-col") {
@@ -8325,7 +8353,16 @@ function AppMain() {
       if (spec.kind === "ov-col") {
         const h = finalHit as { wsName: string; validCol: string };
         if (h.wsName) {
-          dropColumnInto(h.wsName, h.validCol || undefined, { colId: spec.colId, fromWs: spec.fromWs }, true);
+          if (spec.colId) {
+            dropColumnInto(
+              h.wsName,
+              h.validCol || undefined,
+              { colId: spec.colId, fromWs: spec.fromWs },
+              spec.source !== "sidebar",
+            );
+          } else if (spec.runId && h.wsName !== spec.fromWs) {
+            moveRunToWorkspaceAction(spec.runId, "", spec.fromWs, h.wsName);
+          }
         }
       } else if (spec.kind === "ov-ws") {
         const h = finalHit as { wsName: string; pos: "before" | "after" };
@@ -9336,11 +9373,24 @@ function AppMain() {
                             paneId={rid()}
                             hidden={!isVisibleWs()}
                             focused={isFocusedPane()}
+                            zenFocused={isZen}
                             overviewMode={false}
                             columnWidth={col().width}
+                            isStacked={col().runIds.length > 1}
+                            canConsumeRight={colIndex() < totalCols() - 1}
                             onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                            onToggleZenFocus={() => {
+                              focusPane(col().id, paneIdx(), ws());
+                              setOverviewMode(false);
+                              setZenFocusMode((v) => !v);
+                            }}
                             onCycleWidth={() => cycleColumnWidth(col().id, ws())}
-                            onClosePane={() => closePane(col().id, rid(), ws())}
+                            onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                            onExpel={() => expelPane(col().id, rid(), ws())}
+                            onClosePane={() => {
+                              setZenFocusMode(false);
+                              closePane(col().id, rid(), ws());
+                            }}
                             onPreviewImage={(url, name) => setLightboxImage({ url, name })}
                             onAskAgent={(promptText) => spawnDraftColumn("quick", ws(), promptText)}
                             onNotify={(msg) => showToast(msg)}
@@ -9452,7 +9502,7 @@ function AppMain() {
                                         wsDefaultModelPref(ws()).provider || defaultProvider(),
                                       )
                                       .then(() => {
-                                        showToast("Sent diff review comment to active thread");
+                                        showToast("Sent file context to active thread");
                                         void ensureRunDetail(targetRunId);
                                       })
                                       .catch(() => spawnDraftColumn("quick", ws(), prompt));
@@ -9541,7 +9591,7 @@ function AppMain() {
                                         wsDefaultModelPref(ws()).provider || defaultProvider(),
                                       )
                                       .then(() => {
-                                        showToast("Sent diff review comment to active thread");
+                                        showToast("Sent file context to active thread");
                                         void ensureRunDetail(targetRunId);
                                       })
                                       .catch(() => spawnDraftColumn("quick", ws(), prompt));
@@ -9756,7 +9806,7 @@ function AppMain() {
                               <button
                                 type="button"
                                 class="icon-btn tp-hover-only"
-                                title="Minimize side chat to dock"
+                                title="Park side chat in Navigator"
                                 onClick={() => minimizeSideChat(rid(), ws())}
                               >
                                 —
@@ -9766,7 +9816,7 @@ function AppMain() {
                               <button
                                 type="button"
                                 class="icon-btn tp-hover-only"
-                                title="Collapse to spine (Alt+M) · Shift+click to minimize to dock"
+                                title={`Collapse to spine (${formatChord(keybinds().toggleCollapse)}) · Shift+click to park`}
                                 onClick={(e) => {
                                   if (e.shiftKey) minimizeThreadToDock(rid(), ws());
                                   else toggleCollapseColumn(col().id, ws());
@@ -10645,7 +10695,12 @@ function AppMain() {
     );
   };
 
+  const hasAnySnoozedRun = createMemo(() =>
+    runs().some((r) => Boolean(r.snoozed_until && r.snoozed_until > 0 && !(r.settled_at && r.settled_at > 0))),
+  );
+
   const snoozedCount = createMemo(() => {
+    if (!hasAnySnoozedRun()) return 0;
     const now = nowMs();
     return runs().filter(
       (r) => Boolean(r.snoozed_until && r.snoozed_until > now && !(r.settled_at && r.settled_at > 0)),
@@ -10807,7 +10862,7 @@ function AppMain() {
     >
       {/* Main Workspace Canvas */}
       <main
-        class={`strip-stage ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""}`}
+        class={`strip-stage ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
           if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
@@ -10916,7 +10971,7 @@ function AppMain() {
           }}
           onJumpAttention={() => {
             if (!vtabsPinned()) dismissUnpinnedInbox(300);
-            jumpToNextFlowThread();
+            jumpToNextAttention();
           }}
           onSelectWorkspace={(ws) => {
             if (!vtabsPinned()) dismissUnpinnedInbox(300);
@@ -10967,14 +11022,43 @@ function AppMain() {
             if (!vtabsPinned()) dismissUnpinnedInbox(300);
             restoreMinimizedThread(id);
           }}
-          onClosePane={(colId, paneId, ws) => closePane(colId, paneId, ws)}
+          onClosePane={(colId, paneId, ws) => {
+            if (paneId.startsWith("term-")) {
+              const evt = new CustomEvent("duet:request-close-terminal", {
+                detail: { termId: paneId },
+                cancelable: true,
+              });
+              if (!window.dispatchEvent(evt)) return;
+            }
+            closePane(colId, paneId, ws);
+          }}
           onSweepWorkspace={(ws) => void settleAllAction(ws)}
           onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
           onItemContextMenu={(e, item) => openNavItemContextMenu(e, item)}
-          onStartOverviewDrag={(e, colId, fromWs, label) =>
-            startDesktopPointerDrag(e, { kind: "ov-col", colId, fromWs, label })
+          onStartItemDrag={(e, item, source) =>
+            startDesktopPointerDrag(e, {
+              kind: "ov-col",
+              colId: item.colId || "",
+              runId: item.run?.id,
+              fromWs: item.workspace,
+              label: item.title,
+              source,
+            })
           }
+          onStartWorkspaceDrag={(e, ws, source) =>
+            startDesktopPointerDrag(e, { kind: "ov-ws", fromWs: ws, source })
+          }
+          dropTargetWs={dropTargetWs()}
+          dropTargetCol={dropTargetCol()}
+          draggingWs={draggingWs()}
+          dropWsTarget={dropWsTarget()}
+          onBindScrollContainer={(kind, el) => {
+            if (kind === "overview") ovContainerRef = el;
+            else sidebarScrollRef = el;
+          }}
+          keybinds={keybinds()}
           onOpenPrs={() => setPrInboxOpen(true)}
+          onOpenDiff={() => spawnDiffColumn()}
           onOpenIssues={() => setIssuesOpen(true)}
           onOpenUsage={() => setUsageDashOpen(true)}
           onOpenDevices={() => setDeviceHubOpen(true)}
@@ -11574,7 +11658,7 @@ function AppMain() {
                             <button
                               type="button"
                               class="strip-spine-dock-btn"
-                              title={`Send to bottom dock (${formatChord(keybinds().minimizeToDock)})`}
+                              title={`Park thread in Navigator (${formatChord(keybinds().minimizeToDock)})`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 const activeId = col().runIds[col().activePane] ?? col().runIds[0];
@@ -11624,9 +11708,10 @@ function AppMain() {
                 <button
                   type="button"
                   class="mini-counter-pill"
-                  title="Column position in this row (Ctrl+1..9 to jump · hold Ctrl to preview titles)"
+                  title={`Column position in this row · click for Spatial Overview (${formatChord(keybinds().toggleOverview)})`}
                   onClick={() => {
-                    setSettledDrawerOpen((v) => !v);
+                    setZenFocusMode(false);
+                    setOverviewMode(true);
                   }}
                 >
                   {minimapSlice().focusedPos + 1}/{minimapSlice().total}
@@ -11874,9 +11959,6 @@ function AppMain() {
               setModalOpen(true);
             }}
             onSettleAll={() => void settleAllAction(activeWorkspace())}
-            onOpenSettledDrawer={() => {
-              setSettledDrawerOpen(true);
-            }}
             onSnoozeFocused={() => snoozeFocusedThread()}
           />
         </Loading>

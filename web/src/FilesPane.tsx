@@ -1265,6 +1265,12 @@ export function FilesPane(props: FilesPaneProps) {
                 aria-label="Close files pane"
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (
+                    isDirty() &&
+                    !window.confirm("You have unsaved edits in this file. Close without saving?")
+                  ) {
+                    return;
+                  }
                   props.onClosePane();
                 }}
               >

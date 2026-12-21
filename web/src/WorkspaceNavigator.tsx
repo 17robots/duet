@@ -19,6 +19,7 @@ import {
   IconSidebar,
 } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
+import { formatChord, type KeybindMap } from "./keybinds";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
 import type { RunRecord, StripColumn, TerminalInfo } from "./types";
 
@@ -123,9 +124,17 @@ export interface WorkspaceNavigatorProps {
   onSweepWorkspace: (ws: string) => void;
   onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
   onItemContextMenu?: (e: MouseEvent, item: NavItem) => void;
-  onStartOverviewDrag?: (e: PointerEvent, colId: string, fromWs: string, label: string) => void;
+  onStartItemDrag?: (e: PointerEvent, item: NavItem, source: "overview" | "sidebar") => void;
+  onStartWorkspaceDrag?: (e: PointerEvent, ws: string, source: "overview" | "sidebar") => void;
+  dropTargetWs?: string;
+  dropTargetCol?: string;
+  draggingWs?: string | null;
+  dropWsTarget?: { ws: string; pos: "before" | "after" } | null;
+  onBindScrollContainer?: (kind: "overview" | "sidebar", el: HTMLDivElement | undefined) => void;
+  keybinds?: KeybindMap;
   /** Tools menu actions */
   onOpenPrs: () => void;
+  onOpenDiff: () => void;
   onOpenIssues: () => void;
   onOpenUsage: () => void;
   onOpenDevices: () => void;
@@ -411,6 +420,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       bucket.push(r);
     }
 
+    const focusedLiveRunId =
+      props.activeWorkspace === HOME_WS && props.focusedColId.startsWith("live-")
+        ? props.focusedColId.slice(5)
+        : "";
+
     for (const ws of props.workspaces) {
       const list: NavItem[] = [];
       const seenRunIds = new Set<string>();
@@ -422,7 +436,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         const isFocusedCol = isActiveWs && col.id === props.focusedColId;
         for (let pi = 0; pi < col.runIds.length; pi++) {
           const paneId = col.runIds[pi];
-          const isFocusedPane = isFocusedCol && pi === (col.activePane ?? 0);
+          const isFocusedPane =
+            (isFocusedCol && pi === (col.activePane ?? 0)) ||
+            (focusedLiveRunId.length > 0 && paneId === focusedLiveRunId);
           if (!isVirtualPaneId(paneId)) {
             const run = rMap.get(paneId);
             if (!run) continue;
@@ -432,7 +448,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
             const unread = props.unreadRunIds.has(run.id);
             const st = classifyRunState(run, props.liveStatusById[run.id], unread);
-            const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
+            const hint = cleanPromptText(run.prompt || "", "").slice(0, 96);
             list.push({
               key: `${ws}::${paneId}`,
               paneId,
@@ -587,7 +603,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
             const unread = props.unreadRunIds.has(run.id);
             const st = classifyRunState(run, props.liveStatusById[run.id], unread);
-            const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
+            const hint = cleanPromptText(run.prompt || "", "").slice(0, 96);
             list.push({
               key: `${ws}::${run.id}`,
               paneId: run.id,
@@ -597,7 +613,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               snippet: hint,
               state: st,
               onStrip: false,
-              isFocused: false,
+              isFocused: focusedLiveRunId.length > 0 && run.id === focusedLiveRunId,
               unread,
               pinned: Boolean(run.pinned),
               run,
@@ -723,6 +739,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       diff: 0,
       web: 0,
       screen: 0,
+      img: 0,
     };
     for (const it of allItemsFlat()) {
       if (it.kind in counts) counts[it.kind] += 1;
@@ -829,6 +846,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       if (!isOv) return;
       const onKeyDown = (e: KeyboardEvent) => {
         if (!props.overview) return;
+        // Never hijack keyboard events when a modal, dialog, command palette, or context menu is open above Overview
+        if (
+          document.querySelector(
+            '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .glass-menu',
+          )
+        ) {
+          return;
+        }
         const key = e.key;
         const lower = key.toLowerCase();
 
@@ -1016,13 +1041,16 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return m;
   });
 
+  const kbdLabel = (chord: string | undefined, fallback: string) =>
+    formatChord(chord ?? fallback) || fallback;
+
   return (
     <>
       {/* Subtle left-edge handle + hover zone when Navigator is hidden */}
       <Show when={!props.pinned && !props.overview}>
         <div
           class={`nav-edge-trigger ${props.waitingCount > 0 ? "st-warn" : props.runningCount > 0 ? "st-working" : ""}`}
-          title="Hover for Navigator · Hold Alt for Workspaces · Hold Ctrl for Threads (⌘B)"
+          title={`Hover for Navigator · Hold Alt for Workspaces · Hold Ctrl for Threads (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")})`}
           onMouseEnter={props.onHoverEnter}
           onMouseLeave={props.onHoverLeave}
           onClick={props.onTogglePin}
@@ -1193,7 +1221,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 <span class="nav-filter-sep" aria-hidden="true" />
 
                 <div class="nav-chip-group">
-                  {(["chat", "side", "term", "files", "diff", "web"] as const).map((k) => (
+                  {(["chat", "side", "term", "files", "diff", "web", "screen", "img"] as const).map((k) => (
                     <Show when={ovKindCounts()[k] > 0 || ovKindFilter() === k}>
                       <button
                         type="button"
@@ -1250,7 +1278,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               <button
                 type="button"
                 class="nav-icon-btn"
-                title="Command Palette (⌘K)"
+                title={`Command Palette (${kbdLabel(props.keybinds?.openPalette, "Mod+K")})`}
                 aria-label="Command Palette"
                 onClick={props.onOpenPalette}
               >
@@ -1259,7 +1287,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               <button
                 type="button"
                 class="nav-icon-btn"
-                title="Expanded Spatial Overview (Alt+O)"
+                title={`Expanded Spatial Overview (${kbdLabel(props.keybinds?.toggleOverview, "Alt+O")})`}
                 aria-label="Open Spatial Overview"
                 onClick={props.onToggleOverview}
               >
@@ -1268,7 +1296,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               <button
                 type="button"
                 class={`nav-icon-btn ${props.pinned ? "active" : ""}`}
-                title={props.pinned ? "Hide Navigator (⌘B · hold Alt/Ctrl to peek)" : "Pin Navigator (⌘B)"}
+                title={
+                  props.pinned
+                    ? `Hide Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")} · hold Alt/Ctrl to peek)`
+                    : `Pin Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")})`
+                }
                 aria-label={props.pinned ? "Hide Navigator" : "Pin Navigator"}
                 onClick={props.onTogglePin}
               >
@@ -1295,12 +1327,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 type="button"
                 class="nav-triage-btn"
                 onClick={props.onJumpAttention}
-                title="Jump to next thread needing attention (Alt+U)"
+                title={`Jump to next thread needing attention (${kbdLabel(props.keybinds?.jumpAttention, "Alt+U")})`}
               >
                 <span class="nav-warn-dot" aria-hidden="true" />
                 <span class="nav-triage-txt">{props.waitingCount} waiting</span>
                 <span class="spacer" />
-                <span class="nav-triage-arrow">{props.altPeek ? "Alt+U" : "→"}</span>
+                <span class="nav-triage-arrow">
+                  {props.altPeek ? kbdLabel(props.keybinds?.jumpAttention, "Alt+U") : "→"}
+                </span>
               </button>
             </Show>
 
@@ -1353,9 +1387,13 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           when={!props.overview}
           fallback={
             /* Expanded Dense Spatial Matrix */
-            <div class="nav-ov-matrix">
+            <div
+              class="nav-ov-matrix"
+              ref={(el) => props.onBindScrollContainer?.("overview", el)}
+            >
               <For
                 each={ovFilteredRows()}
+                keyed={(row) => row.ws}
                 fallback={
                   <div class="nav-ov-empty">
                     No matching threads or panes.{" "}
@@ -1374,46 +1412,56 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 }
               >
                 {(row) => {
-                  const isHome = () => row.ws === HOME_WS;
-                  const isActiveWs = () => row.ws === props.activeWorkspace;
-                  const isLockedJump = () => ovJumpRowWs() === row.ws;
-                  const hasDone = () => row.items.some((i) => i.run && i.state === "done");
+                  const isHome = () => row().ws === HOME_WS;
+                  const isActiveWs = () => row().ws === props.activeWorkspace;
+                  const isLockedJump = () => ovJumpRowWs() === row().ws;
+                  const hasDone = () => row().items.some((i) => i.run && i.state === "done");
+                  const isDropWs = () => props.dropTargetWs === row().ws;
+                  const isDraggingThisWs = () => props.draggingWs === row().ws;
+                  const dropWsPos = () =>
+                    props.dropWsTarget?.ws === row().ws ? props.dropWsTarget.pos : null;
                   return (
                     <section
-                      class={`nav-ov-row ${isActiveWs() ? "is-active-ws" : ""} ${isLockedJump() ? "is-jump-locked" : ""}`}
-                      data-ov-drop-ws={row.ws}
+                      class={`nav-ov-row ${isActiveWs() ? "is-active-ws" : ""} ${isLockedJump() ? "is-jump-locked" : ""} ${isDropWs() ? "is-drop-target" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropWsPos() === "before" ? "is-drop-ws-before" : ""} ${dropWsPos() === "after" ? "is-drop-ws-after" : ""}`}
+                      data-ov-drop-ws={row().ws}
+                      data-nav-drop-ws={row().ws}
                     >
                       <div
                         class="nav-ov-ws-col"
+                        onPointerDown={(e) => {
+                          if (isHome()) return;
+                          if (e.target instanceof Element && e.target.closest("button")) return;
+                          props.onStartWorkspaceDrag?.(e, row().ws, "overview");
+                        }}
                         onClick={() => {
-                          props.onSelectWorkspace(row.ws);
+                          props.onSelectWorkspace(row().ws);
                           props.onCloseOverview();
                         }}
-                        onContextMenu={(e) => props.onWorkspaceContextMenu?.(e, row.ws)}
+                        onContextMenu={(e) => props.onWorkspaceContextMenu?.(e, row().ws)}
                         title={
                           isHome()
                             ? "Home · Live workspace (Alt+0)"
-                            : `/${row.ws}${props.workspaceDirs[row.ws] ? ` · ${props.workspaceDirs[row.ws]}` : ""}`
+                            : `/${row().ws}${props.workspaceDirs[row().ws] ? ` · ${props.workspaceDirs[row().ws]}` : ""} · Drag to reorder`
                         }
                       >
                         <div class="nav-ov-ws-top">
-                          <Show when={row.digit !== null}>
-                            <span class={`nav-ws-digit ${isLockedJump() ? "locked" : ""}`}>{row.digit}</span>
+                          <Show when={row().digit !== null}>
+                            <span class={`nav-ws-digit ${isLockedJump() ? "locked" : ""}`}>{row().digit}</span>
                           </Show>
                           <Show when={isHome()}>
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
-                          <span class="nav-ov-ws-name">{isHome() ? "Home" : row.ws}</span>
-                          <span class="nav-ov-ws-cnt">{row.items.length}</span>
+                          <span class="nav-ov-ws-name">{isHome() ? "Home" : row().ws}</span>
+                          <span class="nav-ov-ws-cnt">{row().items.length}</span>
                         </div>
                         <div class="nav-ov-ws-acts">
                           <button
                             type="button"
                             class="nav-mini-btn"
-                            title={`New chat in ${isHome() ? "Home" : `/${row.ws}`}`}
+                            title={`New chat in ${isHome() ? "Home" : `/${row().ws}`}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              props.onNewChatInWorkspace(row.ws);
+                              props.onNewChatInWorkspace(row().ws);
                               props.onCloseOverview();
                             }}
                           >
@@ -1423,10 +1471,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                             <button
                               type="button"
                               class="nav-mini-btn settle"
-                              title={`Settle finished threads in /${row.ws}`}
+                              title={`Settle finished threads in ${isHome() ? "Home" : `/${row().ws}`}`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                props.onSweepWorkspace(row.ws);
+                                props.onSweepWorkspace(row().ws);
                               }}
                             >
                               <IconCheck size={11} />
@@ -1437,13 +1485,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
                       <div class={`nav-ov-tiles ${ovMinimized() ? "is-compact" : "is-cards"}`}>
                         <For
-                          each={row.items}
+                          each={row().items}
+                          keyed={(item) => item.key}
                           fallback={
                             <button
                               type="button"
                               class="nav-ov-empty-tile"
                               onClick={() => {
-                                props.onNewChatInWorkspace(row.ws);
+                                props.onNewChatInWorkspace(row().ws);
                                 props.onCloseOverview();
                               }}
                             >
@@ -1452,31 +1501,36 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           }
                         >
                           {(item, idx) => {
-                            const isSel = () => ovSelectedKey() === item.key;
+                            const isSel = () => ovSelectedKey() === item().key;
+                            const isDropCol = () => Boolean(item().colId && props.dropTargetCol === item().colId);
                             const jumpChar = () =>
                               isLockedJump() && idx() < TILE_JUMP_KEYS.length ? TILE_JUMP_KEYS[idx()] : "";
+                            const cardSnippet = () =>
+                              (!ovMinimized() && (props.liveActivityById[item().paneId] || item().snippet)) || "";
                             return (
                               <div
                                 role="button"
                                 tabindex={0}
-                                class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${item.isFocused ? "is-focused" : ""} ${item.onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${item.state ? `st-${item.state}` : ""}`}
-                                data-ov-drop-col={item.colId || undefined}
-                                data-ov-drop-col-ws={item.colId ? row.ws : undefined}
+                                class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${item().isFocused ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${isDropCol() ? "is-drop-col" : ""} ${item().state ? `st-${item().state}` : ""}`}
+                                data-ov-drop-col={item().colId || undefined}
+                                data-ov-drop-col-ws={item().colId ? row().ws : undefined}
+                                data-nav-drop-col={item().colId || undefined}
+                                data-nav-drop-col-ws={item().colId ? row().ws : undefined}
                                 onPointerDown={(e) => {
-                                  if (!item.colId) return;
+                                  if (!item().colId && !item().run) return;
                                   if (e.target instanceof Element && e.target.closest("button")) return;
-                                  props.onStartOverviewDrag?.(e, item.colId, row.ws, item.title);
+                                  props.onStartItemDrag?.(e, item(), "overview");
                                 }}
                                 onMouseEnter={() => {
-                                  setOvSelectedKey(item.key);
-                                  if (item.run) props.onPrefetchRun(item.run.id);
+                                  setOvSelectedKey(item().key);
+                                  if (item().run) props.onPrefetchRun(item().run!.id);
                                 }}
-                                onContextMenu={(e) => props.onItemContextMenu?.(e, item)}
-                                onClick={() => props.onSelectItem(item)}
+                                onContextMenu={(e) => props.onItemContextMenu?.(e, item())}
+                                onClick={() => props.onSelectItem(item())}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" || e.key === " ") {
                                     e.preventDefault();
-                                    props.onSelectItem(item);
+                                    props.onSelectItem(item());
                                   }
                                 }}
                               >
@@ -1484,11 +1538,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   <Show when={jumpChar()}>
                                     <span class="nav-tile-jump-kbd">{jumpChar()}</span>
                                   </Show>
-                                  {renderKindPill(item.kind, true)}
-                                  <span class="nav-ov-tile-title">{item.title}</span>
-                                  {renderStatePill(item.state)}
+                                  {renderKindPill(item().kind, true)}
+                                  <span class="nav-ov-tile-title">{item().title}</span>
+                                  {renderStatePill(item().state)}
                                   <div class="nav-ov-tile-acts">
-                                    <Show when={item.run}>
+                                    <Show when={item().run}>
                                       {(r) => (
                                         <>
                                           <button
@@ -1505,7 +1559,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-tile-act"
-                                            title="Snooze thread"
+                                            title={`Snooze thread (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSnoozeRun(r());
@@ -1516,7 +1570,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                         </>
                                       )}
                                     </Show>
-                                    <Show when={item.colId}>
+                                    <Show when={item().colId}>
                                       {(cid) => (
                                         <button
                                           type="button"
@@ -1524,7 +1578,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           title="Close pane from strip"
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            props.onClosePane(cid(), item.paneId, item.workspace);
+                                            props.onClosePane(cid(), item().paneId, item().workspace);
                                           }}
                                         >
                                           ×
@@ -1533,8 +1587,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                     </Show>
                                   </div>
                                 </div>
-                                <Show when={!ovMinimized() && item.snippet}>
-                                  <div class="nav-ov-tile-sub">{item.snippet}</div>
+                                <Show when={cardSnippet()}>
+                                  <div class="nav-ov-tile-sub">{cardSnippet()}</div>
                                 </Show>
                               </div>
                             );
@@ -1572,6 +1626,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 <div class="nav-bucket-list">
                   <For
                     each={bucketRuns()}
+                    keyed={(r) => r.id}
                     fallback={<div class="nav-bucket-empty">Nothing here right now.</div>}
                   >
                     {(r) => (
@@ -1579,29 +1634,27 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                         <button
                           type="button"
                           class="nav-bucket-hit"
+                          title={
+                            footerBucket() === "parked"
+                              ? "Click to restore parked thread"
+                              : footerBucket() === "snoozed"
+                                ? "Click to wake thread now"
+                                : "Click to reopen settled thread"
+                          }
                           onClick={() => {
-                            if (footerBucket() === "parked") props.onRestoreParkedRun(r.id);
-                            else if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r.id);
-                            else props.onReopenRun(r);
+                            if (footerBucket() === "parked") props.onRestoreParkedRun(r().id);
+                            else if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r().id);
+                            else props.onReopenRun(r());
                           }}
                         >
-                          <span class="nav-bucket-name">{runDisplayTitle(r)}</span>
+                          <span class="nav-bucket-name">{runDisplayTitle(r())}</span>
                           <span class="nav-bucket-meta">
-                            /{r.workspace || "main"}
-                            {footerBucket() === "snoozed" && r.snoozed_until
-                              ? ` · wakes ${formatShortTime(r.snoozed_until)}`
+                            {r().workspace === HOME_WS ? "Home" : `/${r().workspace || "main"}`}
+                            {footerBucket() === "snoozed" && r().snoozed_until
+                              ? ` · wakes ${formatShortTime(r().snoozed_until!)}`
                               : ""}
                           </span>
                         </button>
-                        <Show when={footerBucket() === "snoozed"}>
-                          <button
-                            type="button"
-                            class="nav-bucket-act"
-                            onClick={() => props.onWakeSnoozedRun(r.id)}
-                          >
-                            Wake
-                          </button>
-                        </Show>
                       </div>
                     )}
                   </For>
@@ -1609,7 +1662,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               </div>
             }
           >
-            <div class="nav-ws-scroll">
+            <div
+              class="nav-ws-scroll"
+              ref={(el) => props.onBindScrollContainer?.("sidebar", el)}
+            >
               <Show when={navScope() !== "all" && sidebarJumpItems().length === 0}>
                 <div class="nav-scope-empty">
                   <span>
@@ -1635,14 +1691,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   const digit = () => wsDigitForIndex(idx());
                   const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
                   const hasWorking = () => items().some((i) => i.state === "working");
+                  const isDropWs = () => props.dropTargetWs === ws();
+                  const isDraggingThisWs = () => props.draggingWs === ws();
+                  const dropWsPos = () =>
+                    props.dropWsTarget?.ws === ws() ? props.dropWsTarget.pos : null;
                   return (
                     <Show when={navScope() === "all" || items().length > 0}>
                     <div
-                      class={`nav-ws-group ${isActiveWs() ? "active" : ""}`}
+                      class={`nav-ws-group ${isActiveWs() ? "active" : ""} ${isDropWs() ? "is-drop-target" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropWsPos() === "before" ? "is-drop-ws-before" : ""} ${dropWsPos() === "after" ? "is-drop-ws-after" : ""}`}
                       data-vtabs-drop-ws={ws()}
+                      data-nav-drop-ws={ws()}
                     >
                       <div
                         class="nav-ws-row"
+                        onPointerDown={(e) => {
+                          if (isHome()) return;
+                          if (e.target instanceof Element && e.target.closest(".nav-ws-toggle, .nav-ws-add")) return;
+                          props.onStartWorkspaceDrag?.(e, ws(), "sidebar");
+                        }}
                         onContextMenu={(e) => props.onWorkspaceContextMenu?.(e, ws())}
                       >
                         <button
@@ -1667,7 +1733,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           title={
                             isHome()
                               ? "Home · Live (Alt+0)"
-                              : `/${ws()}${props.workspaceDirs[ws()] ? ` · ${props.workspaceDirs[ws()]}` : ""}`
+                              : `/${ws()}${props.workspaceDirs[ws()] ? ` · ${props.workspaceDirs[ws()]}` : ""} · Drag to reorder`
                           }
                         >
                           <Show when={props.altPeek && digit() !== null}>
@@ -1704,34 +1770,42 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
                       <Show when={!isCollapsed()}>
                         <div class="nav-ws-items">
-                          <For each={items()}>
+                          <For each={items()} keyed={(item) => item.key}>
                             {(item) => {
-                              const ctrlNum = () => ctrlIndexMap().get(item.key);
+                              const ctrlNum = () => ctrlIndexMap().get(item().key);
+                              const isDropCol = () => Boolean(item().colId && props.dropTargetCol === item().colId);
                               return (
                                 <div
                                   role="button"
                                   tabindex={0}
-                                  class={`nav-item ${item.isFocused ? "is-focused" : ""} ${item.onStrip ? "on-strip" : ""} ${item.unread ? "is-unread" : ""}`}
-                                  onMouseEnter={() => {
-                                    if (item.run) props.onPrefetchRun(item.run.id);
+                                  class={`nav-item ${item().isFocused ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${item().unread ? "is-unread" : ""} ${isDropCol() ? "is-drop-col" : ""}`}
+                                  data-nav-drop-col={item().colId || undefined}
+                                  data-nav-drop-col-ws={item().colId ? ws() : undefined}
+                                  onPointerDown={(e) => {
+                                    if (!item().colId && !item().run) return;
+                                    if (e.target instanceof Element && e.target.closest("button")) return;
+                                    props.onStartItemDrag?.(e, item(), "sidebar");
                                   }}
-                                  onContextMenu={(e) => props.onItemContextMenu?.(e, item)}
-                                  onClick={() => props.onSelectItem(item)}
+                                  onMouseEnter={() => {
+                                    if (item().run) props.onPrefetchRun(item().run!.id);
+                                  }}
+                                  onContextMenu={(e) => props.onItemContextMenu?.(e, item())}
+                                  onClick={() => props.onSelectItem(item())}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter" || e.key === " ") {
                                       e.preventDefault();
-                                      props.onSelectItem(item);
+                                      props.onSelectItem(item());
                                     }
                                   }}
                                 >
                                   <Show when={props.ctrlPeek && ctrlNum()}>
                                     <span class="nav-ctrl-keycap">{ctrlNum()}</span>
                                   </Show>
-                                  {renderKindPill(item.kind, false)}
-                                  <span class="nav-item-title">{item.title}</span>
-                                  {renderStatePill(item.state)}
+                                  {renderKindPill(item().kind, false)}
+                                  <span class="nav-item-title">{item().title}</span>
+                                  {renderStatePill(item().state)}
                                   <div class="nav-item-acts">
-                                    <Show when={item.run}>
+                                    <Show when={item().run}>
                                       {(r) => (
                                         <>
                                           <button
@@ -1748,7 +1822,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-item-act"
-                                            title="Snooze (Alt+Z)"
+                                            title={`Snooze (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSnoozeRun(r());
@@ -1759,7 +1833,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                         </>
                                       )}
                                     </Show>
-                                    <Show when={item.colId}>
+                                    <Show when={item().colId}>
                                       {(cid) => (
                                         <button
                                           type="button"
@@ -1767,7 +1841,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           title="Close pane from strip"
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            props.onClosePane(cid(), item.paneId, item.workspace);
+                                            props.onClosePane(cid(), item().paneId, item().workspace);
                                           }}
                                         >
                                           ×
@@ -1857,12 +1931,22 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       class="menu-row"
                       onClick={() => {
                         setToolsOpen(false);
+                        props.onOpenDiff();
+                      }}
+                    >
+                      <span class="menu-row-label">Git Diff</span>
+                      <span class="spacer" />
+                      <span class="kbd">{kbdLabel(props.keybinds?.openDiff, "Alt+D")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setToolsOpen(false);
                         props.onOpenPrs();
                       }}
                     >
-                      <span class="menu-row-label">PRs &amp; Diff</span>
-                      <span class="spacer" />
-                      <span class="kbd">Alt+D</span>
+                      <span class="menu-row-label">Pull Requests</span>
                     </button>
                     <button
                       type="button"
@@ -1915,7 +1999,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     >
                       <span class="menu-row-label">Keyboard Shortcuts</span>
                       <span class="spacer" />
-                      <span class="kbd">Alt+/</span>
+                      <span class="kbd">{kbdLabel(props.keybinds?.showShortcuts, "Alt+/")}</span>
                     </button>
                   </div>
                 </Show>
@@ -1924,7 +2008,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               <button
                 type="button"
                 class="nav-icon-btn"
-                title="Settings (Alt+,)"
+                title={`Settings (${kbdLabel(props.keybinds?.openSettings, "Alt+,")})`}
                 aria-label="Settings"
                 onClick={props.onOpenSettings}
               >

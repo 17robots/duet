@@ -5,6 +5,7 @@ import { api, openEventStream } from "./api";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconSearch } from "./icons";
 import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
+import { loadAppearance } from "./themes";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 import { safeExternalOpenUrl } from "./urlSafety";
 
@@ -279,8 +280,26 @@ interface TerminalSlotHandle {
   clearSearch: () => void;
 }
 
+const DEFAULT_TERMINAL_FONT =
+  '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+function readTerminalFontPrefs(): { fontFamily: string; fontSize: number } {
+  const prefs = loadAppearance();
+  const fontFamily = (prefs.terminalFont || "").trim() || DEFAULT_TERMINAL_FONT;
+  const rawSize = prefs.terminalFontSize;
+  const fontSize =
+    typeof rawSize === "number" && Number.isFinite(rawSize)
+      ? Math.min(18, Math.max(11, Math.round(rawSize)))
+      : 13;
+  return { fontFamily, fontSize };
+}
+
 export function shouldConfirmTerminalClose(): boolean {
   try {
+    const prefs = loadAppearance();
+    if (typeof prefs.confirmCloseTerminal === "boolean") {
+      return prefs.confirmCloseTerminal;
+    }
     return localStorage.getItem("duet.confirm.closeTerminal") !== "false";
   } catch {
     return true;
@@ -431,10 +450,11 @@ function TerminalSlot(props: {
         .then(
           ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }) => {
             if (disposed || !hostRef) return;
+            const fontPrefs = readTerminalFontPrefs();
             const term = new XTerm({
               cursorBlink: props.paneFocused && props.active && !props.overviewMode,
-              fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
-              fontSize: 13,
+              fontFamily: fontPrefs.fontFamily,
+              fontSize: fontPrefs.fontSize,
               lineHeight: 1.0,
               letterSpacing: 0,
               customGlyphs: true,
@@ -544,6 +564,17 @@ function TerminalSlot(props: {
 
           const syncXtermTheme = () => {
             term.options.theme = readXtermTheme();
+            const nextFont = readTerminalFontPrefs();
+            const fontChanged =
+              term.options.fontFamily !== nextFont.fontFamily ||
+              term.options.fontSize !== nextFont.fontSize;
+            if (fontChanged) {
+              term.options.fontFamily = nextFont.fontFamily;
+              term.options.fontSize = nextFont.fontSize;
+              try {
+                fit.fit();
+              } catch {}
+            }
           };
           const unsubXtermTheme = subscribeXtermThemeChange(syncXtermTheme);
 

@@ -15,14 +15,18 @@ import {
 import { MONO_FONT, useTheme } from "./theme";
 import { pressStyle, PulseDot } from "./ui";
 import {
+  classifyMobileRunState,
   importSourceLabel,
+  isMobileRunActive,
   isRunActiveOnStage,
+  type MobileRunState,
   type RunRecord,
   type WorkspacePaneItem,
 } from "./types";
 
 type MobileTileKind = "chat" | "side" | "term" | "files" | "diff" | "web" | "lab" | "scr" | "dev";
-type MobileTileState = "input" | "working" | "done" | "failed" | "limited" | "woke" | "";
+type MobileTileState = MobileRunState;
+type MobileStateFilter = "all" | "active" | Exclude<MobileTileState, "">;
 
 function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
   switch (k) {
@@ -44,16 +48,7 @@ function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
 }
 
 function runToInlineState(r: RunRecord): MobileTileState {
-  const st = (r.status || "").toLowerCase();
-  if (st === "waiting_approval" || st === "waiting_input" || st === "needs_input" || st === "paused") {
-    return "input";
-  }
-  if (st === "rate_limited") return "limited";
-  if (st === "failed" || st === "error") return "failed";
-  if (st === "running" || st === "starting" || st === "queued") return "working";
-  if (r.woke_from_snooze) return "woke";
-  if (st === "completed" || st === "done") return "done";
-  return "";
+  return classifyMobileRunState(r);
 }
 
 interface OverviewScreenProps {
@@ -61,6 +56,8 @@ interface OverviewScreenProps {
   workspaces: string[];
   runs: RunRecord[];
   activeRunId: string | null;
+  parkedRunIds?: Record<string, boolean>;
+  nowTick?: number;
   workspacePanesByWs?: Record<string, WorkspacePaneItem[]>;
   activePaneId?: string | null;
   refreshing: boolean;
@@ -100,6 +97,8 @@ export const OverviewScreen = memo(
     workspaces,
     runs,
     activeRunId,
+    parkedRunIds,
+    nowTick,
     workspacePanesByWs,
     activePaneId,
     refreshing,
@@ -116,14 +115,15 @@ export const OverviewScreen = memo(
   }: OverviewScreenProps) {
   const { theme } = useTheme();
   const [query, setQuery] = useState("");
-  const [stateFilter, setStateFilter] = useState<"all" | MobileTileState>("all");
+  const [stateFilter, setStateFilter] = useState<MobileStateFilter>("all");
   const [kindFilter, setKindFilter] = useState<"all" | MobileTileKind>("all");
   const [compactMode, setCompactMode] = useState(true);
 
-  const activeRuns = useMemo(
-    () => runs.filter((r) => isRunActiveOnStage(r)),
-    [runs],
-  );
+  const activeRuns = useMemo(() => {
+    const now = Math.max(Date.now(), nowTick ?? 0);
+    return runs.filter((r) => isRunActiveOnStage(r, now) && !parkedRunIds?.[r.id]);
+  }, [runs, parkedRunIds, nowTick]);
+
   const runsByWs = useMemo(() => {
     const map = new Map<string, RunRecord[]>();
     for (const r of activeRuns) {
@@ -135,41 +135,90 @@ export const OverviewScreen = memo(
     return map;
   }, [activeRuns]);
 
-  const filteredWorkspaces = useMemo(() => {
+  const stateCounts = useMemo(() => {
+    const counts: Record<MobileStateFilter, number> = {
+      all: 0,
+      active: 0,
+      input: 0,
+      working: 0,
+      done: 0,
+      failed: 0,
+      limited: 0,
+      woke: 0,
+    };
+    for (const r of activeRuns) {
+      counts.all += 1;
+      if (isMobileRunActive(r)) counts.active += 1;
+      const st = runToInlineState(r);
+      if (st) {
+        if (st === "woke") counts.input += 1;
+        counts[st] += 1;
+      }
+    }
+    if (workspacePanesByWs) {
+      for (const list of Object.values(workspacePanesByWs)) {
+        counts.all += list.length;
+      }
+    }
+    return counts;
+  }, [activeRuns, workspacePanesByWs]);
+
+  const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase();
     const hasFilter = Boolean(q || stateFilter !== "all" || kindFilter !== "all");
-    if (!hasFilter) return workspaces;
-    return workspaces.filter((ws) => {
+    const rows: Array<{
+      ws: string;
+      wsRuns: RunRecord[];
+      wsPanes: WorkspacePaneItem[];
+      runningCnt: number;
+      approvalCnt: number;
+    }> = [];
+    for (const ws of workspaces) {
       const wsMatch = q ? ws.toLowerCase().includes(q) : false;
-      const wsRuns = runsByWs.get(ws) ?? [];
-      const wsPanes = workspacePanesByWs?.[ws] ?? [];
-      const hasRun = wsRuns.some((r) => {
-        const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
+      const rawRuns = runsByWs.get(ws) ?? [];
+      const rawPanes = workspacePanesByWs?.[ws] ?? [];
+      const wsRuns = hasFilter
+        ? rawRuns.filter((r) => {
+            const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
+            const st = runToInlineState(r);
+            if (kindFilter !== "all" && kindFilter !== k) return false;
+            if (stateFilter === "active") {
+              if (!isMobileRunActive(r)) return false;
+            } else if (stateFilter !== "all") {
+              if (stateFilter === "input") {
+                if (st !== "input" && st !== "woke") return false;
+              } else if (st !== stateFilter) return false;
+            }
+            if (q && !wsMatch) {
+              const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+        : rawRuns;
+      const wsPanes = hasFilter
+        ? rawPanes.filter((p) => {
+            const k = paneKindToBadge(p.kind);
+            if (kindFilter !== "all" && kindFilter !== k) return false;
+            if (stateFilter !== "all") return false;
+            if (q && !wsMatch) {
+              const hay = `${p.title} ${k} ${ws}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+        : rawPanes;
+      if (hasFilter && wsRuns.length === 0 && wsPanes.length === 0) continue;
+      let runningCnt = 0;
+      let approvalCnt = 0;
+      for (const r of wsRuns) {
         const st = runToInlineState(r);
-        if (kindFilter !== "all" && kindFilter !== k) return false;
-        if (stateFilter !== "all") {
-          if (stateFilter === "input") {
-            if (st !== "input" && st !== "woke") return false;
-          } else if (st !== stateFilter) return false;
-        }
-        if (q && !wsMatch) {
-          const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      });
-      const hasPane = wsPanes.some((p) => {
-        const k = paneKindToBadge(p.kind);
-        if (kindFilter !== "all" && kindFilter !== k) return false;
-        if (stateFilter !== "all") return false;
-        if (q && !wsMatch) {
-          const hay = `${p.title} ${k} ${ws}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      });
-      return hasRun || hasPane;
-    });
+        if (st === "working") runningCnt += 1;
+        else if (st === "input" || st === "woke" || st === "failed" || st === "limited") approvalCnt += 1;
+      }
+      rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt });
+    }
+    return rows;
   }, [workspaces, runsByWs, workspacePanesByWs, query, stateFilter, kindFilter]);
   const canMoveWorkspaces = workspaces.length > 1;
 
@@ -178,7 +227,7 @@ export const OverviewScreen = memo(
 
   const rootRef = useRef<React.ComponentRef<typeof View>>(null);
   const scrollWrapRef = useRef<React.ComponentRef<typeof View>>(null);
-  const vScrollRef = useRef<FlatList<string>>(null);
+  const vScrollRef = useRef<FlatList<{ ws: string; wsRuns: RunRecord[]; wsPanes: WorkspacePaneItem[]; runningCnt: number; approvalCnt: number }>>(null);
   const wsRowRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
   const wsRectsRef = useRef<Record<string, { y: number; height: number }>>({});
   const rootRectRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
@@ -608,8 +657,10 @@ export const OverviewScreen = memo(
           )}
         </View>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChipsRow}>
-          {(["all", "input", "working", "done", "failed", "limited"] as const).map((st) => {
+          {(["all", "active", "input", "working", "done", "failed", "limited"] as const).map((st) => {
             const on = stateFilter === st;
+            const cnt = stateCounts[st];
+            if (st !== "all" && st !== "active" && cnt === 0 && !on) return null;
             return (
               <Pressable
                 key={st}
@@ -626,7 +677,7 @@ export const OverviewScreen = memo(
                 }}
               >
                 <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textMuted }]}>
-                  {st === "all" ? "All" : st}
+                  {st === "all" ? `All ${cnt}` : cnt > 0 ? `${st} ${cnt}` : st}
                 </Text>
               </Pressable>
             );
@@ -669,8 +720,8 @@ export const OverviewScreen = memo(
       >
       <FlatList
         ref={vScrollRef}
-        data={filteredWorkspaces}
-        keyExtractor={(ws) => ws}
+        data={filteredRows}
+        keyExtractor={(row) => row.ws}
         scrollEnabled={!dragging}
         scrollEventThrottle={16}
         windowSize={5}
@@ -686,39 +737,9 @@ export const OverviewScreen = memo(
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
         }
-        renderItem={({ item: ws }) => {
-          const q = query.trim().toLowerCase();
-          const wsMatch = q ? ws.toLowerCase().includes(q) : false;
-          const rawRuns = runsByWs.get(ws) ?? [];
-          const wsRuns = rawRuns.filter((r) => {
-            const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
-            const st = runToInlineState(r);
-            if (kindFilter !== "all" && kindFilter !== k) return false;
-            if (stateFilter !== "all") {
-              if (stateFilter === "input") {
-                if (st !== "input" && st !== "woke") return false;
-              } else if (st !== stateFilter) return false;
-            }
-            if (q && !wsMatch) {
-              const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
-              if (!hay.includes(q)) return false;
-            }
-            return true;
-          });
-          const rawPanes = workspacePanesByWs?.[ws] ?? [];
-          const wsPanes = rawPanes.filter((p) => {
-            const k = paneKindToBadge(p.kind);
-            if (kindFilter !== "all" && kindFilter !== k) return false;
-            if (stateFilter !== "all") return false;
-            if (q && !wsMatch) {
-              const hay = `${p.title} ${k} ${ws}`.toLowerCase();
-              if (!hay.includes(q)) return false;
-            }
-            return true;
-          });
+        renderItem={({ item: row }) => {
+          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt } = row;
           const isHome = ws === "home";
-          const runningCnt = wsRuns.filter((r) => r.status === "running").length;
-          const approvalCnt = wsRuns.filter((r) => r.status === "waiting_approval").length;
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
           const totalItems = wsRuns.length + wsPanes.length;
@@ -855,10 +876,20 @@ export const OverviewScreen = memo(
                           },
                           pressStyle(pressed, 0.96),
                         ]}
-                        onLongPress={(evt) => {
+                        onPressIn={(evt) => {
                           if (!canMoveWorkspaces || draggingRef.current) return;
                           const { pageX, pageY } = evt.nativeEvent;
-                          beginDrag(run, ws, title, pageX, pageY);
+                          clearPendingHold();
+                          pendingStartRef.current = { x: pageX, y: pageY };
+                          pendingTimerRef.current = setTimeout(() => {
+                            beginDrag(run, ws, title, pageX, pageY);
+                          }, 230);
+                        }}
+                        onPressOut={() => {
+                          clearPendingHold();
+                          if (draggingRef.current && !panClaimedRef.current) {
+                            endDrag(false);
+                          }
                         }}
                         onPress={() => {
                           if (suppressPressRef.current || draggingRef.current) return;
@@ -932,8 +963,11 @@ export const OverviewScreen = memo(
               ) : (
               <FlatList
                 horizontal
-                data={wsRuns}
-                keyExtractor={(r) => r.id}
+                data={[
+                  ...wsRuns.map((run) => ({ kind: "run" as const, id: run.id, run })),
+                  ...wsPanes.map((pane) => ({ kind: "pane" as const, id: pane.id, pane })),
+                ]}
+                keyExtractor={(item) => item.id}
                 scrollEnabled={!dragging}
                 showsHorizontalScrollIndicator={false}
                 contentContainerStyle={styles.stripRow}
@@ -945,8 +979,54 @@ export const OverviewScreen = memo(
                   offset: 14 + index * CARD_STEP_W,
                   index,
                 })}
-                renderItem={({ item: run }) => {
-                  const focused = activeRunId === run.id;
+                renderItem={({ item }) => {
+                  if (item.kind === "pane") {
+                    const pane = item.pane;
+                    const focused = activePaneId === pane.id;
+                    const badge = paneKindToBadge(pane.kind);
+                    return (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.miniCard,
+                          {
+                            backgroundColor: theme.bgCard,
+                            borderColor: focused ? theme.accent : theme.borderStrong,
+                          },
+                          focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
+                          pressStyle(pressed, 0.97),
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onSelectPane?.(pane);
+                        }}
+                      >
+                        <View style={styles.miniCardTop}>
+                          <Text style={[styles.tileKind, { color: theme.ok, borderColor: theme.border }]}>
+                            {badge}
+                          </Text>
+                          <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
+                            {pane.title}
+                          </Text>
+                          {onClosePane && (
+                            <Pressable
+                              hitSlop={8}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                onClosePane(pane);
+                              }}
+                            >
+                              <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>×</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                        <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={2}>
+                          Open workspace pane in {isHome ? "Home" : `/${ws}`}
+                        </Text>
+                      </Pressable>
+                    );
+                  }
+                  const run = item.run;
+                  const focused = !activePaneId && activeRunId === run.id;
                   const isLifted = dragging?.run.id === run.id;
                   const title =
                     (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 44) || "Untitled";
@@ -1124,6 +1204,8 @@ export const OverviewScreen = memo(
       prev.runs === next.runs &&
       prev.workspaces === next.workspaces &&
       prev.activeRunId === next.activeRunId &&
+      prev.parkedRunIds === next.parkedRunIds &&
+      prev.nowTick === next.nowTick &&
       prev.workspacePanesByWs === next.workspacePanesByWs &&
       prev.activePaneId === next.activePaneId &&
       prev.refreshing === next.refreshing &&

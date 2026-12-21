@@ -2743,9 +2743,9 @@ export function SettingsModal(props: SettingsModalProps) {
 
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Auto-minimize Side Chats after Fold</strong>
+                        <strong>Auto-park Side Chats after Fold</strong>
                         <div class="settings-prov-detail">
-                          Automatically tuck a Side Chat into the bottom-right dock once folded back.
+                          Automatically tuck a Side Chat into Navigator&apos;s Parked bucket once folded back.
                         </div>
                       </div>
                       <ToggleSwitch
@@ -2897,100 +2897,20 @@ export function SettingsModal(props: SettingsModalProps) {
                   <div class="settings-section-card">
                     <div class="settings-opt-row">
                       <div>
-                        <strong>Confirm Thread Deletion</strong>
-                        <div class="settings-prov-detail">
-                          Ask for confirmation before permanently deleting a thread and its history.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={props.appearance.confirmDeleteThread !== false}
-                        label="Confirm Thread Deletion"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            confirmDeleteThread: props.appearance.confirmDeleteThread === false,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Confirm Settling</strong>
-                        <div class="settings-prov-detail">
-                          Prompt before settling a thread and cleaning up its temporary worktree.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={Boolean(props.appearance.confirmSettleThread)}
-                        label="Confirm Settling"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            confirmSettleThread: !props.appearance.confirmSettleThread,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
                         <strong>Confirm Closing Terminals</strong>
                         <div class="settings-prov-detail">
                           Warn before closing an active PTY terminal pane.
                         </div>
                       </div>
                       <ToggleSwitch
-                        checked={Boolean(props.appearance.confirmCloseTerminal)}
+                        checked={props.appearance.confirmCloseTerminal !== false}
                         label="Confirm Closing Terminals"
                         onChange={() =>
                           props.onUpdateAppearance({
-                            confirmCloseTerminal: !props.appearance.confirmCloseTerminal,
+                            confirmCloseTerminal: props.appearance.confirmCloseTerminal === false,
                           })
                         }
                       />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Confirm Unpinning</strong>
-                        <div class="settings-prov-detail">
-                          Require confirmation before unpinning a pinned thread from the top rail.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={Boolean(props.appearance.confirmUnpinThread)}
-                        label="Confirm Unpinning"
-                        onChange={() =>
-                          props.onUpdateAppearance({
-                            confirmUnpinThread: !props.appearance.confirmUnpinThread,
-                          })
-                        }
-                      />
-                    </div>
-
-                    <div class="settings-opt-row">
-                      <div>
-                        <strong>Quit Guard</strong>
-                        <div class="settings-prov-detail">
-                          Protect against accidental app exits while background runs are active.
-                        </div>
-                      </div>
-                      <div class="segmented-group">
-                        {(
-                          [
-                            { id: "direct", label: "Direct" },
-                            { id: "hold", label: "Hold" },
-                            { id: "double", label: "Double-press" },
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            type="button"
-                            class={`seg-btn ${(props.appearance.quitGuard ?? "direct") === opt.id ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ quitGuard: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
                     </div>
                   </div>
 

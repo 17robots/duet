@@ -728,7 +728,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         setFocusedStepId("");
         setSelectionPop(null);
         setGhostSuggestion("");
-        setMoveProjectMenuOpen(false);
         setApprovalNotes({});
         setComposerText(loadSavedDraft(id));
         setComposerProvider(props.detail.steps[0]?.provider || props.defaultProvider);
@@ -745,7 +744,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     loadAppearance().followUpMode === "steer" ? "steer" : "queue",
   );
   const [regeneratingTitle, setRegeneratingTitle] = createSignal(false);
-  const [moveProjectMenuOpen, setMoveProjectMenuOpen] = createSignal(false);
   let lastSuggestedKey = "";
   let initialScrollAppliedForRun = "";
 
@@ -2940,10 +2938,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       onMouseDown={() => {
         if (projMenuOpen()) setProjMenuOpen(false);
         if (outlineOpen()) setOutlineOpen(false);
-        if (moreMenuOpen()) {
-          setMoreMenuOpen(false);
-          setMoveProjectMenuOpen(false);
-        }
+        if (moreMenuOpen()) setMoreMenuOpen(false);
         if (settleOpen()) setSettleOpen(false);
         if (composerToolsOpen()) setComposerToolsOpen(false);
         if (selectionPop()) setSelectionPop(null);
@@ -3137,9 +3132,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                   title={fullTip()}
                   onClick={(e) => {
                     e.stopPropagation();
+                    const next = !projMenuOpen();
                     setSettleOpen(false);
                     setMoreMenuOpen(false);
-                    setProjMenuOpen((v) => !v);
+                    setOutlineOpen(false);
+                    setShipOpen(false);
+                    setProjMenuOpen(next);
                   }}
                 >
                   <Show when={!isHome()} fallback={<IconHome size={11} />}>
@@ -3196,7 +3194,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       </Show>
                     </Show>
                     <Show when={otherWorkspaces().length > 0 && props.onMoveToWorkspace}>
-                      <div class="menu-section-label">Move Thread to Row</div>
+                      <div class="menu-section-label">Move to Workspace</div>
                       <div class="menu-list">
                         <For each={otherWorkspaces()} keyed={(w) => w}>
                           {(targetWs) => (
@@ -3343,10 +3341,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                   title="Jump to any turn in this thread"
                   onClick={(e) => {
                     e.stopPropagation();
+                    const next = !outlineOpen();
                     setProjMenuOpen(false);
                     setSettleOpen(false);
                     setMoreMenuOpen(false);
-                    setOutlineOpen((v) => !v);
+                    setShipOpen(false);
+                    setOutlineOpen(next);
                   }}
                 >
                   <span>{steps().length}t</span>
@@ -3685,8 +3685,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                 aria-label="Thread actions"
                 onClick={(e) => {
                   e.stopPropagation();
+                  const next = !moreMenuOpen();
+                  setProjMenuOpen(false);
+                  setOutlineOpen(false);
                   setSettleOpen(false);
-                  setMoreMenuOpen((v) => !v);
+                  setShipOpen(false);
+                  setMoreMenuOpen(next);
                 }}
               >
                 ⋯
@@ -3746,7 +3750,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   >
                     <IconBranch size={13} />
                     <span class="menu-row-label">Open Side Chat</span>
-                    <kbd>Alt+S</kbd>
+                    <kbd>{formatChord(props.keybinds?.sideChat || "Alt+S")}</kbd>
                   </button>
                   <Show when={!props.zenFocused}>
                     <button
@@ -3759,7 +3763,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     >
                       <span class="menu-glyph">{WIDTH_LABELS[props.columnWidth]}</span>
                       <span class="menu-row-label">Cycle column width</span>
-                      <kbd>Alt+R</kbd>
+                      <kbd>{formatChord(props.keybinds?.cycleWidth || "Alt+R")}</kbd>
                     </button>
                     <Show when={props.isStacked}>
                       <button
@@ -3772,7 +3776,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       >
                         <span class="menu-glyph">↗</span>
                         <span class="menu-row-label">Expel pane from stack</span>
-                        <kbd>Alt+E</kbd>
+                        <kbd>{formatChord(props.keybinds?.expelPane || "Alt+E")}</kbd>
                       </button>
                     </Show>
                     <Show when={!props.isStacked && props.canConsumeRight}>
@@ -3786,7 +3790,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       >
                         <span class="menu-glyph">⇳</span>
                         <span class="menu-row-label">Stack right column</span>
-                        <kbd>Alt+C</kbd>
+                        <kbd>{formatChord(props.keybinds?.consumeRight || "Alt+C")}</kbd>
                       </button>
                     </Show>
                     <button
@@ -3799,7 +3803,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     >
                       <span class="menu-glyph">+</span>
                       <span class="menu-row-label">New thread right</span>
-                      <kbd>Alt+N</kbd>
+                      <kbd>{formatChord(props.keybinds?.newChat || "Alt+N")}</kbd>
                     </button>
                   </Show>
                   <Show when={props.onCollapseColumn}>
@@ -3813,7 +3817,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     >
                       <span class="menu-glyph">⇥</span>
                       <span class="menu-row-label">Collapse to spine</span>
-                      <kbd>Alt+M</kbd>
+                      <kbd>{formatChord(props.keybinds?.toggleCollapse || "Alt+M")}</kbd>
                     </button>
                   </Show>
                   <Show when={props.onMinimizeToDock}>
@@ -3826,8 +3830,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                       }}
                     >
                       <span class="menu-glyph">⊟</span>
-                      <span class="menu-row-label">Park thread in rail</span>
-                      <kbd>Alt+⇧M</kbd>
+                      <span class="menu-row-label">Park thread</span>
+                      <kbd>{formatChord(props.keybinds?.minimizeToDock || "Alt+Shift+M")}</kbd>
                     </button>
                   </Show>
                   <button
@@ -3969,70 +3973,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-glyph">↗</span>
                     <span class="menu-row-label">Pop out window</span>
                   </button>
-                  {(() => {
-                    const curWs = () => run().workspace || "main";
-                    const targets = () => (props.workspaces ?? []).filter((w) => w !== curWs());
-                    return (
-                      <Show when={targets().length > 0}>
-                        <button
-                          type="button"
-                          class={`menu-row ${moveProjectMenuOpen() ? "active" : ""}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMoveProjectMenuOpen((v) => !v);
-                          }}
-                        >
-                          <IconFolder size={13} />
-                          <span class="menu-row-label">Move to project</span>
-                          <span class="menu-glyph">{moveProjectMenuOpen() ? "▾" : "▸"}</span>
-                        </button>
-                        <Show when={moveProjectMenuOpen()}>
-                          <div class="menu-list" style="padding-left:14px;">
-                            <For each={targets()} keyed={(w) => w}>
-                              {(targetWs) => (
-                                <button
-                                  type="button"
-                                  class="menu-row"
-                                  onClick={() => {
-                                    const wsName = targetWs();
-                                    setMoveProjectMenuOpen(false);
-                                    setMoreMenuOpen(false);
-                                    if (props.onMoveWorkspace) {
-                                      props.onMoveWorkspace(run().id, wsName);
-                                    } else if (props.onMoveToWorkspace) {
-                                      props.onMoveToWorkspace(wsName);
-                                    } else {
-                                      void api
-                                        .moveWorkspace(run().id, wsName)
-                                        .then(() => {
-                                          props.onRefreshDetail?.();
-                                          props.onRefreshRuns?.();
-                                          props.onNotify?.(
-                                            `Moved thread to ${wsName === "home" ? "Home" : `/${wsName}`}`,
-                                          );
-                                        })
-                                        .catch((err) =>
-                                          props.onNotify?.(
-                                            err instanceof Error ? err.message : "Move workspace failed",
-                                          ),
-                                        );
-                                    }
-                                  }}
-                                >
-                                  <span class="menu-glyph">
-                                    {targetWs() === "home" ? <IconHome size={11} /> : "/"}
-                                  </span>
-                                  <span class="menu-row-label">
-                                    {targetWs() === "home" ? "Home" : targetWs()}
-                                  </span>
-                                </button>
-                              )}
-                            </For>
-                          </div>
-                        </Show>
-                      </Show>
-                    );
-                  })()}
                   <div class="menu-sep" />
                   <Show when={props.onToggleAutoTileWorkers}>
                     <button
@@ -4071,7 +4011,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   >
                     <IconSearch size={13} />
                     <span class="menu-row-label">Find in thread</span>
-                    <kbd>⌘F</kbd>
+                    <kbd>{formatChord("Mod+F")}</kbd>
                   </button>
                   <button
                     type="button"
@@ -4138,7 +4078,11 @@ export function ThreadPane(props: ThreadPaneProps) {
             <button
               type="button"
               class={`icon-btn tp-hover-only ${props.zenFocused ? "active" : ""}`}
-              title={props.zenFocused ? "Return to workspace strip (Alt+F)" : "Focus on this thread (Alt+F)"}
+              title={
+                props.zenFocused
+                  ? `Return to workspace strip (${formatChord(props.keybinds?.toggleFocus || "Alt+F")})`
+                  : `Focus on this thread (${formatChord(props.keybinds?.toggleFocus || "Alt+F")})`
+              }
               onClick={(e) => {
                 e.stopPropagation();
                 props.onToggleZenFocus();
@@ -4150,7 +4094,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <button
                 type="button"
                 class="icon-btn tp-hover-only"
-                title="Close column (Alt+W)"
+                title={`Close column (${formatChord(props.keybinds?.closePane || "Alt+W")})`}
                 aria-label="Close thread column"
                 onClick={(e) => {
                   e.stopPropagation();

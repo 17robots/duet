@@ -24,7 +24,7 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
         <div class="proj-modal-head">
           <div style="display:flex;align-items:center;gap:8px;">
             <strong style="font-size:13.5px;color:var(--text);">Keyboard Shortcuts &amp; Gestures</strong>
-            <span class="ql-tab-hint">Alt+0–9 Rows · Ctrl+1–9 Columns · Hold Alt/Ctrl to Peek</span>
+            <span class="ql-tab-hint">Alt+0–9 Workspaces · Ctrl+1–9 Threads · Hold Alt/Ctrl to Peek</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <button type="button" class="mini-btn" onClick={() => props.onCustomize()}>
@@ -51,7 +51,7 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
                     <div class="shortcuts-row">
                       <span class="shortcuts-label">{def.label}</span>
                       <kbd class="kbd">
-                        {formatChord(props.keybinds[def.id] ?? def.defaultChord)}
+                        {formatChord(props.keybinds[def.id] ?? def.defaultChord) || "—"}
                       </kbd>
                     </div>
                   )}

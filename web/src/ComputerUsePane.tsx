@@ -11,10 +11,16 @@ export interface ComputerUsePaneProps {
   paneId: string;
   hidden?: boolean;
   focused: boolean;
+  zenFocused?: boolean;
   overviewMode: boolean;
   columnWidth: ColumnWidthPreset;
+  isStacked?: boolean;
+  canConsumeRight?: boolean;
   onFocus: () => void;
+  onToggleZenFocus?: () => void;
   onCycleWidth: () => void;
+  onConsumeRight?: () => void;
+  onExpel?: () => void;
   onClosePane: () => void;
   onPreviewImage?: (url: string, alt: string) => void;
   onAskAgent: (prefillPrompt: string) => void;
@@ -398,28 +404,71 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
             {status()?.halted ? "Resume" : "Stop"}
           </button>
 
-          <button
-            type="button"
-            class="icon-btn"
-            title="Cycle column width (Alt+R)"
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onCycleWidth();
-            }}
-          >
-            ↔
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            title="Close"
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onClosePane();
-            }}
-          >
-            ×
-          </button>
+          <Show when={!props.zenFocused}>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Cycle column width (Alt+R)"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onCycleWidth();
+              }}
+            >
+              ↔
+            </button>
+            <Show when={props.isStacked && props.onExpel}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Expel pane from stack (Alt+E)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onExpel?.();
+                }}
+              >
+                ↗
+              </button>
+            </Show>
+            <Show when={!props.isStacked && props.canConsumeRight && props.onConsumeRight}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Stack right column (Alt+C)"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onConsumeRight?.();
+                }}
+              >
+                ⇳
+              </button>
+            </Show>
+          </Show>
+          <Show when={props.onToggleZenFocus}>
+            <button
+              type="button"
+              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
+              title={props.zenFocused ? "Return to workspace strip (Alt+F)" : "Focus on this pane (Alt+F)"}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onToggleZenFocus?.();
+              }}
+            >
+              {props.zenFocused ? "⤡" : "⤢"}
+            </button>
+          </Show>
+          <Show when={!props.zenFocused}>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Close (Alt+W)"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onClosePane();
+              }}
+            >
+              ×
+            </button>
+          </Show>
         </div>
       </header>
 

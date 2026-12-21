@@ -125,14 +125,17 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
     head_event_id := app.eng.last_event_id
     srv_boot_id := app.eng.boot_id
     sync.unlock(&app.eng.lock)
+    // Snapshot runs_etag BEFORE list_runs so a concurrent mutation never pairs a stale list with a newer ETag.
+    runs_etag_snap := runs_list_etag(app.eng, 1000)
+    runs_snap := list_runs(app.eng, 1000)
     payload := BootstrapResponse{
       default_provider: eng_default_provider(app.eng),
       port: eng_port(app.eng),
       providers: detect_all_providers(app.eng),
       workflows: list_workflows_cached(app.eng),
-      runs: list_runs(app.eng, 1000),
+      runs: runs_snap,
       sync_state: get_sync_state_db(app.eng),
-      runs_etag: runs_list_etag(app.eng, 1000),
+      runs_etag: runs_etag_snap,
       last_event_id: head_event_id,
       boot_id: srv_boot_id,
     }
@@ -4879,12 +4882,12 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     ring_min := app.eng.ring_min_id
     sync.unlock(&app.eng.lock)
     resync_needed := had_client_cursor && ring_min > 0 && cursor + 1 < ring_min
-    sync_state_head := get_sync_state_db(app.eng)
+    sync_ver := get_sync_version_cached(app.eng)
     ready_payload := strings.format(
       `{{"connected":true,"boot_id":{},"last_event_id":{},"sync_version":{},"resync":{}}}`,
       srv_boot_id,
       head_event_id,
-      sync_state_head.version,
+      sync_ver,
       resync_needed,
     )
     init_buf: [512]u8
