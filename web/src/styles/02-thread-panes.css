@@ -4531,3 +4531,35 @@ mark.duet-find-mark.active {
   opacity: 1;
   pointer-events: auto;
 }
+
+/* Calm collapsible consecutive tool-call groups inside ActivityWindow */
+.t3-tool-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.t3-tool-group-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--text-soft);
+  flex-shrink: 0;
+}
+
+.t3-tool-group-body {
+  padding-left: 14px;
+  margin-left: 4px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+
+.turn-more-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  min-width: 170px;
+  z-index: 60;
+}

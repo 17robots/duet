@@ -17,39 +17,21 @@ import { pressStyle, PulseDot } from "./ui";
 import {
   classifyMobileRunState,
   importSourceLabel,
-  isMobileRunActive,
   isRunActiveOnStage,
-  type MobileRunState,
   type RunRecord,
   type WorkspacePaneItem,
 } from "./types";
-
-type MobileTileKind = "chat" | "side" | "term" | "files" | "diff" | "web" | "lab" | "scr" | "dev";
-type MobileTileState = MobileRunState;
-type MobileStateFilter = "all" | "active" | Exclude<MobileTileState, "">;
-
-function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
-  switch (k) {
-    case "term":
-      return "term";
-    case "files":
-      return "files";
-    case "diff":
-      return "diff";
-    case "preview":
-      return "web";
-    case "lab":
-      return "lab";
-    case "screen":
-      return "scr";
-    case "devices":
-      return "dev";
-  }
-}
-
-function runToInlineState(r: RunRecord): MobileTileState {
-  return classifyMobileRunState(r);
-}
+import {
+  cleanSnippet,
+  computeOverviewKindCounts,
+  computeOverviewRows,
+  computeOverviewStateCounts,
+  computeRunStatusTone,
+  paneKindToBadge,
+  type MobileStateFilter,
+  type MobileTileKind,
+  type OverviewRowData,
+} from "./runFilters";
 
 interface OverviewScreenProps {
   isVisible: boolean;
@@ -57,28 +39,26 @@ interface OverviewScreenProps {
   runs: RunRecord[];
   activeRunId: string | null;
   parkedRunIds?: Record<string, boolean>;
+  unreadRunIds?: Record<string, boolean>;
   nowTick?: number;
   workspacePanesByWs?: Record<string, WorkspacePaneItem[]>;
   activePaneId?: string | null;
+  compactMode?: boolean;
+  onCompactModeChange?: (compact: boolean) => void;
   refreshing: boolean;
   onRefresh: () => void;
   onSelectRun: (run: RunRecord) => void;
   onSelectPane?: (pane: WorkspacePaneItem) => void;
   onClosePane?: (pane: WorkspacePaneItem) => void;
+  onSettleRun?: (run: RunRecord) => void;
+  onSnoozeRun?: (run: RunRecord) => void;
+  onSweepWorkspace?: (ws: string) => void;
   onNewInWorkspace: (ws: string) => void;
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
   onMoveRunToWorkspace: (run: RunRecord, targetWorkspace: string) => void | Promise<void>;
   onClose: () => void;
   onPinchOutProgress?: (progress: number) => void;
   onPinchOutEnd?: (commit: boolean, velocity: number) => void;
-}
-
-function cleanSnippet(raw: string): string {
-  return (raw || "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\[Attached (?:image|file):[^\]]+\]\([^)]+\)/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 interface DragState {
@@ -98,14 +78,20 @@ export const OverviewScreen = memo(
     runs,
     activeRunId,
     parkedRunIds,
+    unreadRunIds,
     nowTick,
     workspacePanesByWs,
     activePaneId,
+    compactMode: compactModeProp,
+    onCompactModeChange,
     refreshing,
     onRefresh,
     onSelectRun,
     onSelectPane,
     onClosePane,
+    onSettleRun,
+    onSnoozeRun,
+    onSweepWorkspace,
     onNewInWorkspace,
     onOpenToolForWorkspace,
     onMoveRunToWorkspace,
@@ -117,7 +103,15 @@ export const OverviewScreen = memo(
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState<MobileStateFilter>("all");
   const [kindFilter, setKindFilter] = useState<"all" | MobileTileKind>("all");
-  const [compactMode, setCompactMode] = useState(true);
+  const [localCompactMode, setLocalCompactMode] = useState(true);
+  const compactMode = compactModeProp ?? localCompactMode;
+  const setCompactMode = useCallback(
+    (next: boolean) => {
+      setLocalCompactMode(next);
+      onCompactModeChange?.(next);
+    },
+    [onCompactModeChange],
+  );
 
   const activeRuns = useMemo(() => {
     const now = Math.max(Date.now(), nowTick ?? 0);
@@ -135,91 +129,29 @@ export const OverviewScreen = memo(
     return map;
   }, [activeRuns]);
 
-  const stateCounts = useMemo(() => {
-    const counts: Record<MobileStateFilter, number> = {
-      all: 0,
-      active: 0,
-      input: 0,
-      working: 0,
-      done: 0,
-      failed: 0,
-      limited: 0,
-      woke: 0,
-    };
-    for (const r of activeRuns) {
-      counts.all += 1;
-      if (isMobileRunActive(r)) counts.active += 1;
-      const st = runToInlineState(r);
-      if (st) {
-        if (st === "woke") counts.input += 1;
-        counts[st] += 1;
-      }
-    }
-    if (workspacePanesByWs) {
-      for (const list of Object.values(workspacePanesByWs)) {
-        counts.all += list.length;
-      }
-    }
-    return counts;
-  }, [activeRuns, workspacePanesByWs]);
+  const stateCounts = useMemo(
+    () => computeOverviewStateCounts(activeRuns, workspacePanesByWs, unreadRunIds),
+    [activeRuns, workspacePanesByWs, unreadRunIds],
+  );
 
-  const filteredRows = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const hasFilter = Boolean(q || stateFilter !== "all" || kindFilter !== "all");
-    const rows: Array<{
-      ws: string;
-      wsRuns: RunRecord[];
-      wsPanes: WorkspacePaneItem[];
-      runningCnt: number;
-      approvalCnt: number;
-    }> = [];
-    for (const ws of workspaces) {
-      const wsMatch = q ? ws.toLowerCase().includes(q) : false;
-      const rawRuns = runsByWs.get(ws) ?? [];
-      const rawPanes = workspacePanesByWs?.[ws] ?? [];
-      const wsRuns = hasFilter
-        ? rawRuns.filter((r) => {
-            const k: MobileTileKind = r.thread_kind === "side" ? "side" : "chat";
-            const st = runToInlineState(r);
-            if (kindFilter !== "all" && kindFilter !== k) return false;
-            if (stateFilter === "active") {
-              if (!isMobileRunActive(r)) return false;
-            } else if (stateFilter !== "all") {
-              if (stateFilter === "input") {
-                if (st !== "input" && st !== "woke") return false;
-              } else if (st !== stateFilter) return false;
-            }
-            if (q && !wsMatch) {
-              const hay = `${r.title || ""} ${r.prompt || ""} ${k} ${st} ${ws}`.toLowerCase();
-              if (!hay.includes(q)) return false;
-            }
-            return true;
-          })
-        : rawRuns;
-      const wsPanes = hasFilter
-        ? rawPanes.filter((p) => {
-            const k = paneKindToBadge(p.kind);
-            if (kindFilter !== "all" && kindFilter !== k) return false;
-            if (stateFilter !== "all") return false;
-            if (q && !wsMatch) {
-              const hay = `${p.title} ${k} ${ws}`.toLowerCase();
-              if (!hay.includes(q)) return false;
-            }
-            return true;
-          })
-        : rawPanes;
-      if (hasFilter && wsRuns.length === 0 && wsPanes.length === 0) continue;
-      let runningCnt = 0;
-      let approvalCnt = 0;
-      for (const r of wsRuns) {
-        const st = runToInlineState(r);
-        if (st === "working") runningCnt += 1;
-        else if (st === "input" || st === "woke" || st === "failed" || st === "limited") approvalCnt += 1;
-      }
-      rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt });
-    }
-    return rows;
-  }, [workspaces, runsByWs, workspacePanesByWs, query, stateFilter, kindFilter]);
+  const kindCounts = useMemo(
+    () => computeOverviewKindCounts(activeRuns, workspacePanesByWs),
+    [activeRuns, workspacePanesByWs],
+  );
+
+  const filteredRows = useMemo(
+    () =>
+      computeOverviewRows({
+        workspaces,
+        runsByWs,
+        workspacePanesByWs,
+        unreadRunIds,
+        query,
+        stateFilter,
+        kindFilter,
+      }),
+    [workspaces, runsByWs, workspacePanesByWs, unreadRunIds, query, stateFilter, kindFilter],
+  );
   const canMoveWorkspaces = workspaces.length > 1;
 
   const [dragging, setDragging] = useState<DragState | null>(null);
@@ -227,7 +159,7 @@ export const OverviewScreen = memo(
 
   const rootRef = useRef<React.ComponentRef<typeof View>>(null);
   const scrollWrapRef = useRef<React.ComponentRef<typeof View>>(null);
-  const vScrollRef = useRef<FlatList<{ ws: string; wsRuns: RunRecord[]; wsPanes: WorkspacePaneItem[]; runningCnt: number; approvalCnt: number }>>(null);
+  const vScrollRef = useRef<FlatList<OverviewRowData>>(null);
   const wsRowRefs = useRef<Record<string, React.ComponentRef<typeof View> | null>>({});
   const wsRectsRef = useRef<Record<string, { y: number; height: number }>>({});
   const rootRectRef = useRef({ x: 0, y: 0, width: 0, height: 0 });
@@ -657,10 +589,10 @@ export const OverviewScreen = memo(
           )}
         </View>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChipsRow}>
-          {(["all", "active", "input", "working", "done", "failed", "limited"] as const).map((st) => {
+          {(["all", "active", "waiting", "input", "working", "done", "failed", "limited"] as const).map((st) => {
             const on = stateFilter === st;
             const cnt = stateCounts[st];
-            if (st !== "all" && st !== "active" && cnt === 0 && !on) return null;
+            if (st !== "all" && st !== "active" && st !== "waiting" && cnt === 0 && !on) return null;
             return (
               <Pressable
                 key={st}
@@ -682,8 +614,10 @@ export const OverviewScreen = memo(
               </Pressable>
             );
           })}
-          {(["chat", "side", "term", "files", "diff", "web"] as const).map((k) => {
+          {(["chat", "side", "term", "files", "diff", "web", "lab", "scr", "dev"] as const).map((k) => {
             const on = kindFilter === k;
+            const cnt = kindCounts[k];
+            if (cnt === 0 && !on) return null;
             return (
               <Pressable
                 key={k}
@@ -700,7 +634,7 @@ export const OverviewScreen = memo(
                 }}
               >
                 <Text style={[styles.filterChipTxt, { color: on ? theme.accent : theme.textSoft, fontFamily: MONO_FONT }]}>
-                  {k}
+                  {k} {cnt}
                 </Text>
               </Pressable>
             );
@@ -735,10 +669,18 @@ export const OverviewScreen = memo(
         }}
         contentContainerStyle={styles.scroll}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.accent} />
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => {
+              void Haptics.selectionAsync();
+              onRefresh();
+            }}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+          />
         }
         renderItem={({ item: row }) => {
-          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt } = row;
+          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt, finishedCount } = row;
           const isHome = ws === "home";
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
@@ -830,6 +772,21 @@ export const OverviewScreen = memo(
                         </Pressable>
                       </>
                     )}
+                    {onSweepWorkspace && finishedCount > 0 && (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.wsToolChip,
+                          { borderColor: theme.ok, backgroundColor: theme.bgCard },
+                          pressStyle(pressed, 0.94),
+                        ]}
+                        onPress={() => {
+                          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                          onSweepWorkspace(ws);
+                        }}
+                      >
+                        <Text style={[styles.wsToolTxt, { color: theme.ok }]}>✓ {finishedCount}</Text>
+                      </Pressable>
+                    )}
                     <Pressable
                       style={({ pressed }) => [
                         styles.wsToolChip,
@@ -854,15 +811,17 @@ export const OverviewScreen = memo(
                     const title =
                       (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 36) || "Untitled";
                     const kind: MobileTileKind = run.thread_kind === "side" ? "side" : "chat";
-                    const st = runToInlineState(run);
+                    const st = classifyMobileRunState(run);
+                    const isUnread = Boolean(unreadRunIds?.[run.id]);
+                    const tone = computeRunStatusTone(run);
                     const stColor =
-                      st === "input"
+                      tone === "warn"
                         ? theme.warn
-                        : st === "failed" || st === "limited"
+                        : tone === "err"
                           ? theme.err
-                          : st === "working"
+                          : tone === "accent"
                             ? theme.accent
-                            : st === "done" || st === "woke"
+                            : tone === "ok"
                               ? theme.ok
                               : theme.textMuted;
                     return (
@@ -903,6 +862,9 @@ export const OverviewScreen = memo(
                         <Text style={[styles.tileTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
+                        {isUnread && (
+                          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.accent }} />
+                        )}
                         {st ? (
                           <Text style={[styles.tileState, { color: stColor }]}>{st}</Text>
                         ) : null}
@@ -1038,15 +1000,20 @@ export const OverviewScreen = memo(
                     run.workflow_name !== "imported"
                       ? run.workflow_name
                       : "";
-                  const isLive = run.status === "running" || run.status === "waiting_approval";
+                  const st = classifyMobileRunState(run);
+                  const isUnread = Boolean(unreadRunIds?.[run.id]);
+                  const isLive = st === "working" || st === "input";
+                  const tone = computeRunStatusTone(run);
                   const dotCol =
-                    run.status === "waiting_approval"
-                      ? theme.err
-                      : run.status === "running"
-                        ? theme.warn
-                        : run.status === "failed"
-                          ? theme.err
-                          : theme.ok;
+                    tone === "warn"
+                      ? theme.warn
+                      : tone === "err"
+                        ? theme.err
+                        : tone === "accent"
+                          ? theme.accent
+                          : tone === "ok"
+                            ? theme.ok
+                            : theme.textMuted;
                   return (
                     <Pressable
                       style={({ pressed }) => [
@@ -1085,6 +1052,9 @@ export const OverviewScreen = memo(
                         <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
                         </Text>
+                        {isUnread && (
+                          <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: theme.accent, marginRight: 2 }} />
+                        )}
                         {canMoveWorkspaces && (
                           <Pressable
                             hitSlop={8}
@@ -1126,6 +1096,33 @@ export const OverviewScreen = memo(
                             </Text>
                           </View>
                         ) : null}
+                        <View style={{ flex: 1 }} />
+                        {onSnoozeRun && (
+                          <Pressable
+                            hitSlop={6}
+                            style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                            onPress={(e) => {
+                              e.stopPropagation?.();
+                              void Haptics.selectionAsync();
+                              onSnoozeRun(run);
+                            }}
+                          >
+                            <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>⏱</Text>
+                          </Pressable>
+                        )}
+                        {onSettleRun && (
+                          <Pressable
+                            hitSlop={6}
+                            style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                            onPress={(e) => {
+                              e.stopPropagation?.();
+                              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                              onSettleRun(run);
+                            }}
+                          >
+                            <Text style={[styles.miniTagTxt, { color: theme.ok }]}>✓</Text>
+                          </Pressable>
+                        )}
                       </View>
                     </Pressable>
                   );

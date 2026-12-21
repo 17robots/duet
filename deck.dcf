@@ -47,8 +47,18 @@ recipes {
   }
 
   test {
-    doc = "Run Dyn backend unit tests"
-    sh = "{{dyn}} test ."
+    doc = "Run Dyn backend, Solid web, and Expo mobile unit tests"
+    steps {
+      backend {
+        sh = "{{dyn}} test ."
+      }
+      web {
+        sh = "cd web && {{bun}} test"
+      }
+      mobile {
+        sh = "cd mobile && {{bun}} test"
+      }
+    }
   }
 
   e2e {

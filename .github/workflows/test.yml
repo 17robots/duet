@@ -73,16 +73,18 @@ jobs:
           ./build/duet version
           ./build/duet providers
 
-      - name: Typecheck & build Web UI + typecheck Mobile
+      - name: Typecheck, test & build Web UI + Mobile
         run: |
           cd web
           bun install --frozen-lockfile
           bun run typecheck
+          bun test
           node ../scripts/check-web-tdz.mjs
           bun run build
           cd ../mobile
           bun install --frozen-lockfile
           bun run typecheck
+          bun test
 
   macos:
     runs-on: macos-15

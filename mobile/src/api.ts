@@ -2305,7 +2305,8 @@ export function subscribeDuetStream(
         wasRotating = false;
         handlers.onStatus(false);
         handlers.onDisconnect?.();
-        const wait = retryDelay;
+        const jitter = Math.round(retryDelay * (Math.random() * 0.25));
+        const wait = retryDelay + jitter;
         retryDelay = Math.min(8_000, Math.round(retryDelay * 1.7));
         scheduleReconnect(wait);
       }

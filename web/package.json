@@ -1,12 +1,13 @@
 {
   "name": "duet-web",
   "private": true,
-  "version": "0.1.21",
+  "version": "0.1.22",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "node ../scripts/build-web.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@solidjs/web": "^2.0.5",

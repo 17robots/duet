@@ -1,4 +1,5 @@
 import * as Haptics from "expo-haptics";
+import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -48,10 +49,14 @@ import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
 import { deferModal, pressStyle, PulseDot, SheetModal } from "./ui";
 import {
+  computeBucketCounts,
+  computeNextWaitingRun,
+  computeRunStatusTone,
+  filterDrawerRuns,
+} from "./runFilters";
+import {
   classifyMobileRunState,
   importSourceLabel,
-  isMobileRunActive,
-  isMobileRunWaiting,
   isRunActiveOnStage,
   type EventRecord,
   type IssueSummary,
@@ -445,6 +450,10 @@ function DuetMobileInner() {
   const [parkedRunIds, setParkedRunIds] = useState<Record<string, boolean>>({});
   const parkedRunIdsRef = useRef<Record<string, boolean>>({});
   parkedRunIdsRef.current = parkedRunIds;
+  const [overviewCompactMode, setOverviewCompactMode] = useState(true);
+  const readCursorsRef = useRef<Record<string, number>>({});
+  const syncStateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasDisconnectedRef = useRef(false);
   const openRunByIdRef = useRef<(runId: string) => void>(() => {});
   const [recentRunIds, setRecentRunIds] = useState<string[]>([]);
   const [draftSideContext, setDraftSideContext] = useState<{ parentTitle: string; context: string } | null>(null);
@@ -1356,6 +1365,7 @@ function DuetMobileInner() {
       try {
         const cursors = JSON.parse(sync.read_cursors_json) as Record<string, number>;
         if (cursors && typeof cursors === "object") {
+          readCursorsRef.current = { ...readCursorsRef.current, ...cursors };
           setUnreadRunIds((prev) => {
             const next = { ...prev };
             for (const r of runsRef.current) {
@@ -1370,6 +1380,58 @@ function DuetMobileInner() {
       } catch {}
     }
   }, []);
+
+  // Load persisted mobile UI prefs (parked threads & Overview density) per active host
+  useEffect(() => {
+    if (!activeHost) return;
+    let cancelled = false;
+    const hostKey = activeHost.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+    void SecureStore.getItemAsync(`duet.parked.${hostKey}`)
+      .then((raw) => {
+        if (cancelled || !raw) return;
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          const map: Record<string, boolean> = {};
+          for (const id of arr) if (typeof id === "string" && id) map[id] = true;
+          setParkedRunIds(map);
+        }
+      })
+      .catch(() => {});
+    void SecureStore.getItemAsync("duet.overview.compact")
+      .then((raw) => {
+        if (cancelled || raw === null) return;
+        setOverviewCompactMode(raw !== "0");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeHost?.id]);
+
+  const schedulePushReadCursors = useCallback(
+    (host: PairedHost | null) => {
+      if (!host) return;
+      if (syncStateSaveTimerRef.current) clearTimeout(syncStateSaveTimerRef.current);
+      syncStateSaveTimerRef.current = setTimeout(() => {
+        syncStateSaveTimerRef.current = null;
+        void duetApi
+          .syncStateSave(host, {
+            version: Math.max(0, seenSyncVersionRef.current) + 1,
+            workspaces_json: JSON.stringify(workspacesRef.current),
+            workspace_dirs_json: JSON.stringify(workspaceDirsRef.current),
+            active_workspace: activeStripWsRef.current || "home",
+            read_cursors_json: JSON.stringify(readCursorsRef.current),
+          })
+          .then((res) => {
+            if (typeof res?.version === "number" && res.version > seenSyncVersionRef.current) {
+              seenSyncVersionRef.current = res.version;
+            }
+          })
+          .catch(() => {});
+      }, 400);
+    },
+    [],
+  );
 
   // Handle notification tap → navigate to thread
   useEffect(() => {
@@ -2228,7 +2290,16 @@ function DuetMobileInner() {
 
     const unsubscribe = subscribeDuetStream(activeHost, {
       initialLastEventId: lastEventIdRef.current,
-      onStatus: (ok) => setConnected(ok),
+      onStatus: (ok) => {
+        if (!ok) {
+          wasDisconnectedRef.current = true;
+        } else if (wasDisconnectedRef.current) {
+          wasDisconnectedRef.current = false;
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+          showBriefHud("Reconnected", 1600);
+        }
+        setConnected(ok);
+      },
       onReady: (info, isReconnect) => {
         const bootChanged =
           typeof info.boot_id === "number" &&
@@ -2244,6 +2315,9 @@ function DuetMobileInner() {
           info.sync_version !== seenSyncVersionRef.current;
         if (typeof info.last_event_id === "number" && info.last_event_id > lastEventIdRef.current) {
           lastEventIdRef.current = info.last_event_id;
+        }
+        if (bootChanged) {
+          showBriefHud("Host restarted — synced", 2200);
         }
         if (isReconnect || bootChanged || syncVersionChanged) {
           void syncHost(activeHost, {
@@ -2715,6 +2789,11 @@ function DuetMobileInner() {
         delete next[run.id];
         return next;
       });
+      const seenAt = Math.max(Date.now(), run.updated_at || 0);
+      if ((readCursorsRef.current[run.id] || 0) < seenAt) {
+        readCursorsRef.current[run.id] = seenAt;
+        schedulePushReadCursors(activeHostRef.current);
+      }
       // Always fetch fresh detail so switching back to a cached thread never shows stale turns/status
       if (!detailsMapRef.current[run.id]) {
         await loadRunDetail(run.id);
@@ -2722,18 +2801,27 @@ function DuetMobileInner() {
         void loadRunDetail(run.id);
       }
     },
-    [closeDrawer, loadRunDetail],
+    [closeDrawer, loadRunDetail, schedulePushReadCursors],
   );
 
-  const handleToggleUnread = useCallback((runId: string) => {
-    void Haptics.selectionAsync();
-    setUnreadRunIds((prev) => {
-      const next = { ...prev };
-      if (next[runId]) delete next[runId];
-      else next[runId] = true;
-      return next;
-    });
-  }, []);
+  const handleToggleUnread = useCallback(
+    (runId: string) => {
+      void Haptics.selectionAsync();
+      setUnreadRunIds((prev) => {
+        const next = { ...prev };
+        if (next[runId]) {
+          delete next[runId];
+          readCursorsRef.current[runId] = Date.now();
+        } else {
+          next[runId] = true;
+          readCursorsRef.current[runId] = 0;
+        }
+        schedulePushReadCursors(activeHostRef.current);
+        return next;
+      });
+    },
+    [schedulePushReadCursors],
+  );
 
   const vaultSeqRef = useRef(0);
   const ftsSeqRef = useRef(0);
@@ -3423,11 +3511,70 @@ function DuetMobileInner() {
         const copy = { ...prev };
         if (willPark) copy[runId] = true;
         else delete copy[runId];
+        const host = activeHostRef.current;
+        if (host) {
+          const hostKey = host.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+          void SecureStore.setItemAsync(`duet.parked.${hostKey}`, JSON.stringify(Object.keys(copy))).catch(() => {});
+        }
         return copy;
       });
       showBriefHud(willPark ? "Thread parked in Drawer" : "Thread restored to strip", 1800);
     },
     [showBriefHud],
+  );
+
+  const handleOverviewCompactModeChange = useCallback((compact: boolean) => {
+    setOverviewCompactMode(compact);
+    void SecureStore.setItemAsync("duet.overview.compact", compact ? "1" : "0").catch(() => {});
+  }, []);
+
+  const handleOverviewSettleRun = useCallback(
+    (run: RunRecord) => {
+      const host = activeHostRef.current;
+      if (!host) return;
+      void duetApi
+        .settleRun(host, run.id, { note: "", cleanup_worktree: false, commit_message: "" })
+        .then(() => {
+          setRuns((prev) =>
+            prev.map((x) => (x.id === run.id ? { ...x, archived: true, settled_at: Date.now() } : x)),
+          );
+          showBriefHud("Thread settled", 1600);
+        })
+        .catch(() => showBriefHud("Settle failed", 2000));
+    },
+    [showBriefHud],
+  );
+
+  const handleOverviewSnoozeRun = useCallback(
+    (run: RunRecord) => {
+      const host = activeHostRef.current;
+      if (!host) return;
+      void duetApi
+        .snoozeRun(host, run.id, { duration_mins: 60 })
+        .then(() => {
+          const until = Date.now() + 60 * 60_000;
+          setRuns((prev) => prev.map((x) => (x.id === run.id ? { ...x, snoozed_until: until } : x)));
+          showBriefHud("Snoozed for 1 hour", 1600);
+        })
+        .catch(() => showBriefHud("Snooze failed", 2000));
+    },
+    [showBriefHud],
+  );
+
+  const handleOverviewSweepWorkspace = useCallback(
+    (ws: string) => {
+      const host = activeHostRef.current;
+      if (!host) return;
+      void duetApi
+        .settleAll(host, ws === "home" ? "" : ws)
+        .then((res) => {
+          void syncHost(host, { full: true, force: true, openRun: false });
+          const n = typeof res?.settled_count === "number" ? res.settled_count : 0;
+          showBriefHud(n > 0 ? `Settled ${n} finished` : "Settled finished threads", 1800);
+        })
+        .catch(() => showBriefHud("Sweep failed", 2000));
+    },
+    [showBriefHud, syncHost],
   );
 
   const childrenByParent = useMemo(() => {
@@ -3450,46 +3597,20 @@ function DuetMobileInner() {
 
   const filteredRuns = useMemo(() => {
     if (!drawerOpen) return EMPTY_RUNS;
-    if (threadBucket === "vault") return vaultRuns;
-    const now = Math.max(Date.now(), nowTick);
-    const q = searchQuery.trim().toLowerCase();
-    const isSnoozed = (r: RunRecord) => Boolean(r.snoozed_until && r.snoozed_until > now);
-    const inBucket = (r: RunRecord) => {
-      if (r.thread_kind === "subagent") return false;
-      if (r.vault_archived_at && r.vault_archived_at > 0) return false;
-      if (threadBucket === "parked") return !r.archived && Boolean(parkedRunIds[r.id]);
-      if (threadBucket === "snoozed") return !r.archived && isSnoozed(r);
-      if (threadBucket === "active") return !r.archived && !isSnoozed(r) && !parkedRunIds[r.id];
-      if (threadBucket === "settled") return Boolean(r.archived);
-      return true;
-    };
-    const matchesDrawerFilters = (r: RunRecord) => {
-      if (!inBucket(r)) return false;
-      if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
-      const isUnread = Boolean(unreadRunIds[r.id]);
-      if (drawerSubFilter === "active" && !isMobileRunActive(r, isUnread)) return false;
-      if (drawerSubFilter === "waiting" && !isMobileRunWaiting(r, isUnread)) return false;
-      return true;
-    };
-    const visibleIds = new Set(runs.filter(matchesDrawerFilters).map((r) => r.id));
-    const list = runs.filter((r) => {
-      if (!matchesDrawerFilters(r)) return false;
-      // Nest non-archived side chats under their parent when not searching
-      if (!q && r.thread_kind === "side" && r.parent_run_id && visibleIds.has(r.parent_run_id)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        Boolean(ftsHits[r.id]) ||
-        (r.title || "").toLowerCase().includes(q) ||
-        (r.prompt || "").toLowerCase().includes(q) ||
-        (r.workspace || "").toLowerCase().includes(q)
-      );
-    });
-    return list.sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      if (drawerSort === "created") return (b.created_at || 0) - (a.created_at || 0);
-      return (b.updated_at || 0) - (a.updated_at || 0);
+    const ftsMap: Record<string, boolean> = {};
+    for (const k of Object.keys(ftsHits)) ftsMap[k] = true;
+    return filterDrawerRuns({
+      runs,
+      vaultRuns,
+      threadBucket,
+      selectedWsFilter,
+      drawerSubFilter,
+      drawerSort,
+      parkedRunIds,
+      unreadRunIds,
+      searchQuery,
+      ftsHits: ftsMap,
+      now: Math.max(Date.now(), nowTick),
     });
   }, [
     drawerOpen,
@@ -3506,22 +3627,22 @@ function DuetMobileInner() {
     nowTick,
   ]);
 
-  const activeCounts = useMemo(() => {
-    const now = Math.max(Date.now(), nowTick);
-    let working = 0;
-    let parked = 0;
-    let snoozed = 0;
-    let settled = 0;
-    for (const r of runs) {
-      if (r.thread_kind === "subagent") continue;
-      if (r.vault_archived_at && r.vault_archived_at > 0) continue;
-      if (r.archived) settled += 1;
-      else if (parkedRunIds[r.id]) parked += 1;
-      else if (r.snoozed_until && r.snoozed_until > now) snoozed += 1;
-      else working += 1;
-    }
-    return { working, parked, snoozed, settled };
-  }, [runs, nowTick, parkedRunIds]);
+  const activeCounts = useMemo(
+    () => computeBucketCounts(runs, parkedRunIds, unreadRunIds, Math.max(Date.now(), nowTick)),
+    [runs, nowTick, parkedRunIds, unreadRunIds],
+  );
+
+  const drawerWaitingTriage = useMemo(
+    () =>
+      computeNextWaitingRun(
+        runs,
+        openRunId,
+        unreadRunIds,
+        parkedRunIds,
+        Math.max(Date.now(), nowTick),
+      ),
+    [runs, openRunId, unreadRunIds, parkedRunIds, nowTick],
+  );
 
   // Cross-workspace background attention badge for ≡ drawer button (must be above early returns)
   const drawerBadge = useMemo(() => {
@@ -4341,14 +4462,20 @@ function DuetMobileInner() {
               runs={runs}
               activeRunId={openRunId}
               parkedRunIds={parkedRunIds}
+              unreadRunIds={unreadRunIds}
               nowTick={nowTick}
               workspacePanesByWs={workspacePanesByWs}
               activePaneId={activePaneId}
+              compactMode={overviewCompactMode}
+              onCompactModeChange={handleOverviewCompactModeChange}
               refreshing={refreshing}
               onRefresh={handleOverviewRefresh}
               onSelectRun={handleOverviewSelectRun}
               onSelectPane={handleOverviewSelectPane}
               onClosePane={closeWorkspacePane}
+              onSettleRun={handleOverviewSettleRun}
+              onSnoozeRun={handleOverviewSnoozeRun}
+              onSweepWorkspace={handleOverviewSweepWorkspace}
               onNewInWorkspace={handleOverviewNewInWorkspace}
               onOpenToolForWorkspace={handleOverviewOpenTool}
               onMoveRunToWorkspace={moveRunToWorkspace}
@@ -4657,16 +4784,36 @@ function DuetMobileInner() {
 
               {/* FTS5 Search + Select Mode */}
               <View style={styles.filterBlock}>
-                <TextInput
-                  style={[
-                    styles.searchInput,
-                    { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text },
-                  ]}
-                  placeholder="Search threads & messages…"
-                  placeholderTextColor={theme.textDim}
-                  value={searchQuery}
-                  onChangeText={setSearchQuery}
-                />
+                <View style={{ flex: 1, flexDirection: "row", alignItems: "center", position: "relative" }}>
+                  <TextInput
+                    style={[
+                      styles.searchInput,
+                      {
+                        flex: 1,
+                        paddingRight: searchQuery.length > 0 ? 28 : 10,
+                        backgroundColor: theme.bgInput,
+                        borderColor: theme.border,
+                        color: theme.text,
+                      },
+                    ]}
+                    placeholder="Search threads & messages…"
+                    placeholderTextColor={theme.textDim}
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                  />
+                  {searchQuery.length > 0 && (
+                    <Pressable
+                      hitSlop={8}
+                      style={{ position: "absolute", right: 8, padding: 2 }}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setSearchQuery("");
+                      }}
+                    >
+                      <Text style={{ color: theme.textMuted, fontSize: 16 }}>×</Text>
+                    </Pressable>
+                  )}
+                </View>
                 {threadBucket !== "vault" && (
                   <Pressable
                     style={[
@@ -4691,6 +4838,41 @@ function DuetMobileInner() {
                   </Pressable>
                 )}
               </View>
+
+              {/* Global Waiting Triage Banner (matching Desktop Navigator) */}
+              {drawerWaitingTriage.waiting.length > 0 && drawerWaitingTriage.next && (
+                <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
+                  <Pressable
+                    style={({ pressed }) => [
+                      {
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: theme.warn,
+                        backgroundColor: theme.warnBg,
+                      },
+                      pressStyle(pressed, 0.97),
+                    ]}
+                    onPress={() => {
+                      if (drawerWaitingTriage.next) void openThread(drawerWaitingTriage.next);
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <PulseDot color={theme.warn} size={7} active={drawerOpen} />
+                      <Text style={{ color: theme.warn, fontSize: 12, fontWeight: "700" }}>
+                        {drawerWaitingTriage.waiting.length} waiting
+                      </Text>
+                    </View>
+                    <Text style={{ color: theme.warn, fontSize: 11, fontWeight: "600" }}>
+                      Jump →
+                    </Text>
+                  </Pressable>
+                </View>
+              )}
 
               {/* Bucket Tabs: Active / Snoozed / Settled / Vault */}
               <View style={{ paddingHorizontal: 12, paddingBottom: 6 }}>
@@ -4795,7 +4977,10 @@ function DuetMobileInner() {
                       { borderColor: !selectedWsFilter ? theme.borderStrong : theme.border },
                       !selectedWsFilter && { backgroundColor: theme.bgElevated },
                     ]}
-                    onPress={() => setSelectedWsFilter(null)}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setSelectedWsFilter(null);
+                    }}
                   >
                     <Text style={[styles.wsChipTxt, { color: !selectedWsFilter ? theme.text : theme.textMuted }]}>
                       All
@@ -4811,7 +4996,10 @@ function DuetMobileInner() {
                           { borderColor: active ? theme.borderStrong : theme.border },
                           active && { backgroundColor: theme.bgElevated },
                         ]}
-                        onPress={() => setSelectedWsFilter(active ? null : ws)}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setSelectedWsFilter(active ? null : ws);
+                        }}
                       >
                         <Text style={[styles.wsChipTxt, { color: active ? theme.text : theme.textMuted }]}>
                           {ws === "home" ? "Home" : `/${ws}`}
@@ -4833,8 +5021,14 @@ function DuetMobileInner() {
                   {(
                     [
                       { id: "all", label: "All" },
-                      { id: "active", label: "Active" },
-                      { id: "waiting", label: "Waiting" },
+                      {
+                        id: "active",
+                        label: activeCounts.activeScopeCount > 0 ? `Active ${activeCounts.activeScopeCount}` : "Active",
+                      },
+                      {
+                        id: "waiting",
+                        label: activeCounts.waitingScopeCount > 0 ? `Waiting ${activeCounts.waitingScopeCount}` : "Waiting",
+                      },
                     ] as const
                   ).map((sf) => {
                     const active = drawerSubFilter === sf.id;
@@ -4849,7 +5043,10 @@ function DuetMobileInner() {
                             backgroundColor: active ? theme.accentBg : "transparent",
                           },
                         ]}
-                        onPress={() => setDrawerSubFilter(active && sf.id !== "all" ? "all" : sf.id)}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          setDrawerSubFilter(active && sf.id !== "all" ? "all" : sf.id);
+                        }}
                       >
                         <Text style={[styles.wsChipTxt, { fontSize: 11, color: active ? theme.accent : theme.textMuted }]}>
                           {sf.label}
@@ -4859,7 +5056,10 @@ function DuetMobileInner() {
                   })}
                   <Pressable
                     style={[styles.wsChip, { paddingVertical: 3, borderColor: theme.border }]}
-                    onPress={() => setDrawerSort((s) => (s === "updated" ? "created" : "updated"))}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setDrawerSort((s) => (s === "updated" ? "created" : "updated"));
+                    }}
                   >
                     <Text style={[styles.wsChipTxt, { fontSize: 11, color: theme.textMuted }]}>
                       ⇅ {drawerSort === "updated" ? "Updated" : "Created"}
@@ -4882,13 +5082,16 @@ function DuetMobileInner() {
                   <RefreshControl
                     refreshing={refreshing}
                     onRefresh={() => {
+                      void Haptics.selectionAsync();
                       setRefreshing(true);
+                      if (!connected) setStreamEpoch((e) => e + 1);
                       void loadIssues(activeHost);
                       void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
                         setRefreshing(false),
                       );
                     }}
                     tintColor={theme.accent}
+                    colors={[theme.accent]}
                   />
                 }
                 ListHeaderComponent={
@@ -5048,14 +5251,16 @@ function DuetMobileInner() {
                   const isUnread = Boolean(unreadRunIds[run.id]);
                   const isBulkChecked = Boolean(bulkSelected[run.id]);
                   const hitSnippet = searchQuery.trim().length >= 2 ? ftsHits[run.id]?.snippet || "" : "";
-                  const isRunLive = run.status === "running" || run.status === "waiting_approval";
+                  const st = classifyMobileRunState(run);
+                  const isRunLive = st === "working" || st === "input";
+                  const tone = computeRunStatusTone(run);
                   const dotColor =
-                    run.status === "waiting_approval"
-                      ? theme.err
-                      : run.status === "running"
-                        ? theme.warn
-                        : run.status === "failed"
-                          ? theme.err
+                    tone === "warn"
+                      ? theme.warn
+                      : tone === "err"
+                        ? theme.err
+                        : tone === "accent"
+                          ? theme.accent
                           : isUnread
                             ? theme.accent
                             : theme.ok;
