@@ -14,6 +14,7 @@ use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/sync"
 use "std/thread"
 use "std/thread/posix"
 use "std/time"
@@ -272,18 +273,26 @@ fn cmd_run(eng: *Engine, args: []str) i32 in region {
     model: model,
     cwd: cwd,
   }
+  sync.lock(&eng.lock)
+  cursor := eng.last_event_id
+  sync.unlock(&eng.lock)
+
   run_id := start_run(eng, req, true) catch err {
     console.eprintln("duet run: failed to start: {}", err)
     return 1
   }
   console.println("Started {} ({})", run_id, workflow)
 
-  cursor: i64 = 0
   for {
+    drained := false
     region {
-      evs := get_run_events(eng, run_id, cursor, 100)
+      // Read from the live RAM event ring (falling back to SQLite on wrap) so streaming
+      // `chunk` events — which never write to SQLite — print in real time for `duet run`.
+      evs := get_events_after(eng, cursor, 100)
+      if evs.len > 0 { drained = true }
       for ev in evs {
         cursor = ev.id
+        if ev.run_id != run_id { continue }
         case ev.kind {
           "chunk" => {
             console.print("{}", ev.text)
@@ -304,17 +313,21 @@ fn cmd_run(eng: *Engine, args: []str) i32 in region {
           _ => {}
         }
       }
-      run := get_run(eng, run_id) catch { return 1 }
-      if run.status == "completed" {
-        console.println("\n\nRun {} completed.", run_id)
-        return 0
-      }
-      if run.status == "failed" || run.status == "cancelled" {
-        console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
-        return 1
+      if !drained {
+        run := get_run(eng, run_id) catch { return 1 }
+        if run.status == "completed" {
+          console.println("\n\nRun {} completed.", run_id)
+          return 0
+        }
+        if run.status == "failed" || run.status == "cancelled" {
+          console.eprintln("\n\nRun {} ended with status: {}", run_id, run.status)
+          return 1
+        }
       }
     }
-    time.sleep(80 * time.Millisecond)
+    if !drained {
+      time.sleep(80 * time.Millisecond)
+    }
   }
 }
 

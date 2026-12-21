@@ -67,9 +67,158 @@ fn gpi_is_within(root: str, target: str) bool {
   return strings.starts_with(t, r) && t[r.len] == '/'
 }
 
+fn gpi_utf8_tail_slice(s: str, max_bytes: usize) str {
+  if s.len <= max_bytes { return s }
+  start := s.len - max_bytes
+  for start < s.len && (s[start] & 0xC0) == 0x80 {
+    start += 1
+  }
+  return s[start..]
+}
+
+fn gpi_resolve_new_target_path_depth(path: str, depth: usize) str in region {
+  if depth > 16 || path.len == 0 { return "" }
+  for i in 0..path.len {
+    if path[i] == 0 { return "" }
+  }
+  direct := canonical_path(path)
+  if direct.len > 0 { return direct }
+
+  cur := trim_trailing_slash(path)
+  if cur.len == 0 { return "" }
+  if cur[0] != '/' {
+    cwd := process.current_directory() catch { return "" }
+    if cwd.len == 0 { return "" }
+    cur = strings.format("{}/{}", trim_trailing_slash(cwd), cur)
+  }
+
+  tails: [64]str
+  tail_cnt: usize = 0
+  for cur.len > 1 {
+    linfo := fs.link_metadata(cur) catch fs.Metadata{}
+    if fs.is_symbolic_link(linfo) {
+      target := fs.read_link(cur) catch { return "" }
+      if target.len == 0 { return "" }
+      resolved_target := target
+      if target[0] != '/' {
+        pdir := parent_dir_of(cur)
+        if pdir.len == 0 { return "" }
+        resolved_target = strings.format("{}/{}", trim_trailing_slash(pdir), target)
+      }
+      if tail_cnt > 0 {
+        rb := strings.make_builder(resolved_target.len + 128)
+        strings.push(&rb, trim_trailing_slash(resolved_target))
+        for ti in 0..tail_cnt {
+          strings.push_byte(&rb, '/')
+          strings.push(&rb, tails[tail_cnt - 1 - ti])
+        }
+        resolved_target = strings.text(&rb)
+      }
+      return gpi_resolve_new_target_path_depth(resolved_target, depth + 1)
+    }
+
+    idx: isize = -1
+    for i in 0..cur.len {
+      if cur[i] == '/' { idx = #cast(isize, i) }
+    }
+    if idx < 0 { break }
+    seg := cur[(#cast(usize, idx) + 1)..]
+    if seg == ".." { return "" }
+    if seg.len > 0 && seg != "." {
+      if tail_cnt >= 64 { return "" }
+      tails[tail_cnt] = seg
+      tail_cnt += 1
+    }
+    parent := if idx == 0 { "/" } else { trim_trailing_slash(cur[..#cast(usize, idx)]) }
+    anc := canonical_path(parent)
+    if anc.len > 0 {
+      if tail_cnt == 0 { return anc }
+      b := strings.make_builder(anc.len + 128)
+      if anc != "/" {
+        strings.push(&b, trim_trailing_slash(anc))
+      }
+      for ti in 0..tail_cnt {
+        strings.push_byte(&b, '/')
+        strings.push(&b, tails[tail_cnt - 1 - ti])
+      }
+      return strings.text(&b)
+    }
+    cur = parent
+  }
+  return ""
+}
+
+fn gpi_resolve_new_target_path(dest: str) str in region {
+  return gpi_resolve_new_target_path_depth(dest, 0)
+}
+
 fn gpi_is_valid_clone_url(url: str) bool {
   if url.len == 0 || url[0] == '-' { return false }
-  if strings.starts_with(url, "https://") || strings.starts_with(url, "http://") || strings.starts_with(url, "ssh://") {
+  for i in 0..url.len {
+    c := url[i]
+    if c <= 0x20 || c == 0x7f { return false }
+  }
+  scheme_len: usize = 0
+  is_ssh := false
+  if strings.starts_with(url, "https://") {
+    scheme_len = 8
+  } else if strings.starts_with(url, "http://") {
+    scheme_len = 7
+  } else if strings.starts_with(url, "ssh://") {
+    scheme_len = 6
+    is_ssh = true
+  }
+  if scheme_len > 0 {
+    rest := url[scheme_len..]
+    auth_end := rest.len
+    for i in 0..rest.len {
+      ch := rest[i]
+      if ch == '/' || ch == '?' || ch == '#' {
+        auth_end = i
+        break
+      }
+    }
+    auth := rest[..auth_end]
+    if auth.len == 0 { return false }
+    host_port := auth
+    at_found := true
+    at_idx := strings.find_byte(auth, '@') catch {
+      at_found = false
+      break 0
+    }
+    if at_found {
+      if !is_ssh || at_idx == 0 || at_idx + 1 >= auth.len { return false }
+      user := auth[..at_idx]
+      if user[0] == '-' { return false }
+      for ui in 0..user.len {
+        uc := user[ui]
+        ok := (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') || (uc >= '0' && uc <= '9') || uc == '.' || uc == '_' || uc == '-'
+        if !ok { return false }
+      }
+      host_port = auth[at_idx + 1..]
+      has_second_at := true
+      _ = strings.find_byte(host_port, '@') catch {
+        has_second_at = false
+        break 0
+      }
+      if has_second_at { return false }
+    }
+    if host_port.len == 0 { return false }
+    host := host_port
+    if host_port[0] == '[' {
+      rb := strings.find_byte(host_port, ']') catch { return false }
+      host = host_port[1..rb]
+      if host.len == 0 { return false }
+    } else {
+      cidx := strings.find_byte(host_port, ':') catch host_port.len
+      host = host_port[..cidx]
+      if host.len == 0 || host[0] == '-' { return false }
+      for hi in 0..host.len {
+        hc := host[hi]
+        ok := (hc >= 'a' && hc <= 'z') || (hc >= 'A' && hc <= 'Z') || (hc >= '0' && hc <= '9') || hc == '.' || hc == '-'
+        if !ok { return false }
+      }
+    }
     return true
   }
   // SCP-style: user@host:repo
@@ -77,6 +226,7 @@ fn gpi_is_valid_clone_url(url: str) bool {
   if at == 0 { return false }
   colon := strings.find_byte(url, ':') catch { return false }
   if colon <= at + 1 || colon + 1 >= url.len { return false }
+  if url[at + 1] == '-' { return false }
   for i in 0..colon {
     if i == at { continue }
     c := url[i]
@@ -84,6 +234,41 @@ fn gpi_is_valid_clone_url(url: str) bool {
     if !ok { return false }
   }
   return true
+}
+
+fn gpi_is_safe_clone_target_url(url: str) bool in region {
+  if !gpi_is_valid_clone_url(url) { return false }
+  if strings.starts_with(url, "http://") || strings.starts_with(url, "https://") {
+    return is_safe_external_tracker_url(url)
+  }
+  if strings.starts_with(url, "ssh://") {
+    rest := url[6..]
+    auth_end := rest.len
+    for i in 0..rest.len {
+      ch := rest[i]
+      if ch == '/' || ch == '?' || ch == '#' {
+        auth_end = i
+        break
+      }
+    }
+    auth := rest[..auth_end]
+    tail := rest[auth_end..]
+    host_port := auth
+    at_found := true
+    at_idx := strings.find_byte(auth, '@') catch {
+      at_found = false
+      break 0
+    }
+    if at_found { host_port = auth[at_idx + 1..] }
+    check_url := strings.format("https://{}{}", host_port, if tail.len > 0 { tail } else { "/" })
+    return is_safe_external_tracker_url(check_url)
+  }
+  // SCP-style: user@host:repo — validate host against SSRF rules too.
+  at := strings.find_byte(url, '@') catch { return false }
+  colon := strings.find_byte(url, ':') catch { return false }
+  if colon <= at + 1 { return false }
+  host := url[at + 1..colon]
+  return is_safe_external_tracker_url(strings.format("https://{}/", host))
 }
 
 fn gpi_derive_repo_slug(url: str) str in region {
@@ -384,14 +569,12 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       try send_api_error(response, 400, "url required")
       return
     }
-    if (strings.starts_with(clean_clone_url, "http://") || strings.starts_with(clean_clone_url, "https://")) &&
-      !is_safe_external_tracker_url(clean_clone_url)
-    {
-      try send_api_error(response, 403, "clone URL targets blocked loopback/private/metadata host")
-      return
-    }
     if !gpi_is_valid_clone_url(clean_clone_url) {
       try http.json(response, 200, `{"ok":false,"error":"clone URL must use https://, ssh://, or git@host:repo"}`)
+      return
+    }
+    if !gpi_is_safe_clone_target_url(clean_clone_url) {
+      try send_api_error(response, 403, "clone URL targets blocked loopback/private/metadata host")
       return
     }
 
@@ -407,7 +590,7 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
         return
       }
       dest = expand_home_path(raw_dest)
-      cp := canonical_parent_path(dest)
+      cp := gpi_resolve_new_target_path(dest)
       if cp.len == 0 || is_forbidden_system_dir(cp) {
         try send_api_error(response, 403, "destination path is not permitted")
         return
@@ -419,8 +602,8 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       }
     }
 
-    abs_dest := canonical_parent_path(dest)
-    if abs_dest.len == 0 {
+    abs_dest := gpi_resolve_new_target_path(dest)
+    if abs_dest.len == 0 || is_forbidden_system_dir(abs_dest) {
       try http.json(response, 200, `{"ok":false,"error":"invalid destination path"}`)
       return
     }
@@ -825,8 +1008,8 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       a_gql: [10]str = [
         "api", "graphql",
         "-f", strings.format("query={}", gql_q),
-        "-F", strings.format("o={}", owner),
-        "-F", strings.format("r={}", repo),
+        "-f", strings.format("o={}", owner),
+        "-f", strings.format("r={}", repo),
         "-F", strings.format("n={}", num),
       ]
       c_gql := gpi_run_gh(dir, a_gql[..], 2 * MiB, 20)
@@ -1021,19 +1204,22 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     viewed_cnt: usize = 0
     guide_json := ""
 
+    canon_dir := canonical_path(dir)
+    if canon_dir.len == 0 { canon_dir = dir }
+
     sqlite.checkout(&app.eng.db_gate)
 
     json.key(&w, "linked_threads")
     json.array_begin(&w)
     p_links_ok := true
-    p_links := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?1") catch {
+    p_links := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
       p_links_ok = false
       break sqlite.Prepared{}
     }
     if p_links_ok {
       st := p_links.statement
       q_ok := true
-      sqlite.query(&st, num) catch { q_ok = false }
+      sqlite.query(&st, num, dir, canon_dir) catch { q_ok = false }
       if q_ok {
         for sqlite.next(&st) catch false {
           json.object_begin(&w)
@@ -1047,14 +1233,14 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     json.array_end(&w)
 
     p_vf_ok := true
-    p_vf := sq_prepare(app.eng.db, "SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?1") catch {
+    p_vf := sq_prepare(app.eng.db, "SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
       p_vf_ok = false
       break sqlite.Prepared{}
     }
     if p_vf_ok {
       st := p_vf.statement
       q_ok := true
-      sqlite.query(&st, num) catch { q_ok = false }
+      sqlite.query(&st, num, dir, canon_dir) catch { q_ok = false }
       if q_ok {
         for (sqlite.next(&st) catch false) && viewed_cnt < 256 {
           viewed_paths[viewed_cnt] = sq_text(&st, 0)
@@ -1066,14 +1252,14 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     }
 
     p_g_ok := true
-    p_g := sq_prepare(app.eng.db, "SELECT guide_json FROM pr_review_guides WHERE pr_number = ?1 ORDER BY updated_at DESC LIMIT 1") catch {
+    p_g := sq_prepare(app.eng.db, "SELECT guide_json FROM pr_review_guides WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3) ORDER BY updated_at DESC LIMIT 1") catch {
       p_g_ok = false
       break sqlite.Prepared{}
     }
     if p_g_ok {
       st := p_g.statement
       q_ok := true
-      sqlite.query(&st, num) catch { q_ok = false }
+      sqlite.query(&st, num, dir, canon_dir) catch { q_ok = false }
       if q_ok && (sqlite.next(&st) catch false) {
         guide_json = sq_text(&st, 0)
       }
@@ -1462,8 +1648,15 @@ fn api_prs_link(response: *http.Response, request: *const http.Request, app: *Se
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    if req.run_id.len == 0 || req.pr_number.len == 0 {
-      try send_api_error(response, 400, "run_id and pr_number required")
+    pr_num := normalize_pr_issue_num(req.pr_number)
+    if req.run_id.len == 0 || pr_num.len == 0 {
+      try send_api_error(response, 400, "run_id and valid pr_number required")
+      return
+    }
+    repo_dir := strings.trim(req.repo_dir)
+    if repo_dir.len == 0 { repo_dir = "." }
+    if !is_allowed_workspace_dir(app.eng, repo_dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
     now := unix_ms()
@@ -1472,14 +1665,14 @@ fn api_prs_link(response: *http.Response, request: *const http.Request, app: *Se
       app.eng.db,
       `INSERT INTO thread_pr_links(run_id, pr_number, pr_url, repo_dir, title, created_at)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT(run_id, pr_number) DO UPDATE SET pr_url=excluded.pr_url, title=excluded.title`,
+       ON CONFLICT(run_id, pr_number) DO UPDATE SET pr_url=excluded.pr_url, repo_dir=excluded.repo_dir, title=excluded.title`,
     ) catch {
       sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "link failed")
       return
     }
     stmt := prep.statement
-    sqlite.run(&stmt, req.run_id, req.pr_number, req.pr_url, req.repo_dir, req.title, now) catch {}
+    sqlite.run(&stmt, req.run_id, pr_num, req.pr_url, repo_dir, req.title, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
@@ -1488,9 +1681,20 @@ fn api_prs_link(response: *http.Response, request: *const http.Request, app: *Se
 
 fn api_prs_guide_save(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    num := try http.param(request, "number")
+    raw_num := try http.param(request, "number")
+    num := normalize_pr_issue_num(raw_num)
+    if num.len == 0 {
+      try send_api_error(response, 400, "invalid PR number (digits only)")
+      return
+    }
     req := json.unmarshal_bytes<PrGuideSaveRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    repo_dir := strings.trim(req.repo_dir)
+    if repo_dir.len == 0 { repo_dir = "." }
+    if !is_allowed_workspace_dir(app.eng, repo_dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
     now := unix_ms()
@@ -1506,7 +1710,7 @@ fn api_prs_guide_save(response: *http.Response, request: *const http.Request, ap
       return
     }
     stmt := prep.statement
-    sqlite.run(&stmt, req.repo_dir, num, req.guide_json, now) catch {}
+    sqlite.run(&stmt, repo_dir, num, req.guide_json, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: num })
@@ -1753,6 +1957,10 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     for sub.len > 0 && sub[sub.len - 1] == '/' { sub = sub[..sub.len - 1] }
     target_join := if sub.len > 0 { strings.format("{}/{}", trim_trailing_slash(root), sub) } else { root }
     target := canonical_path(target_join)
+    if target.len > 0 && is_sensitive_canon_path(target) {
+      try send_api_error(response, 403, "protected directory path")
+      return
+    }
     tmeta := fs.metadata(target) catch fs.Metadata{}
     if root.len == 0 || target.len == 0 || !gpi_is_within(root, target) || !fs.is_directory(tmeta) {
       try http.json(response, 200, `{"entries":[],"error":"invalid directory"}`)
@@ -1762,7 +1970,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     // Git status map (relative to root)
     gs_map := #alloc([]TreeGitEntry, 2048)
     gs_cnt: usize = 0
-    a_st: [3]str = ["status", "--porcelain", "-uall"]
+    a_st: [5]str = ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
     c_st := gpi_run_git(root, a_st[..], 512 * KiB, 5)
     if c_st.exit.code == 0 {
       pos: usize = 0
@@ -1824,7 +2032,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
     ents := fs.list(target) catch empty_dir_entries()
     for e in ents {
       if item_cnt >= 1024 { break }
-      if e.name.len == 0 || e.name == "." || e.name == ".." || e.name == ".git" || e.name == "node_modules" || e.name == ".duet" {
+      if e.name.len == 0 || e.name == "." || e.name == ".." || e.name == ".git" || e.name == ".jj" || e.name == "node_modules" || e.name == ".duet" {
         continue
       }
       rel := if sub.len > 0 { strings.format("{}/{}", sub, e.name) } else { e.name }
@@ -1905,10 +2113,13 @@ fn gpi_has_blocked_file_op_segment(rel: str) bool {
         seg := rel[start..i]
         seg_count += 1
         if seg == ".." ||
-          (seg.len == 4 && diag_starts_with_ci(seg, 0, ".git")) ||
-          (seg.len == 3 && diag_starts_with_ci(seg, 0, ".jj")) ||
-          (seg.len == 5 && diag_starts_with_ci(seg, 0, ".duet")) ||
-          (seg.len == 8 && diag_starts_with_ci(seg, 0, "duet.dcf"))
+          eq_ascii_ci(seg, ".git") ||
+          eq_ascii_ci(seg, ".jj") ||
+          eq_ascii_ci(seg, ".duet") ||
+          eq_ascii_ci(seg, "duet.dcf") ||
+          eq_ascii_ci(seg, ".duet.dcf") ||
+          eq_ascii_ci(seg, ".env") ||
+          (seg.len > 5 && eq_ascii_ci(seg[..5], ".env."))
         {
           return true
         }
@@ -1922,16 +2133,19 @@ fn gpi_has_blocked_file_op_segment(rel: str) bool {
 fn gpi_safe_file_op_target(root: str, raw_rel: str) str in region {
   rel := raw_rel
   for rel.len > 0 && rel[0] == '/' { rel = rel[1..] }
-  if gpi_has_blocked_file_op_segment(rel) { return "" }
-  joined := strings.format("{}/{}", trim_trailing_slash(root), rel)
-  real := canonical_parent_path(joined)
-  if real.len == 0 { return "" }
-  r_norm := trim_trailing_slash(root)
-  t_norm := trim_trailing_slash(real)
+  if gpi_has_blocked_file_op_segment(rel) || is_sensitive_rel_path(rel) { return "" }
+  canon_root := canonical_path(root)
+  if canon_root.len == 0 { return "" }
+  r_norm := trim_trailing_slash(canon_root)
+  joined := strings.format("{}/{}", r_norm, rel)
+  resolved := gpi_resolve_new_target_path(joined)
+  if resolved.len == 0 { return "" }
+  t_norm := trim_trailing_slash(resolved)
   if t_norm == r_norm || !gpi_is_within(r_norm, t_norm) { return "" }
+  if is_sensitive_canon_path(t_norm) { return "" }
   real_rel := t_norm[r_norm.len + 1..]
-  if gpi_has_blocked_file_op_segment(real_rel) { return "" }
-  return joined
+  if gpi_has_blocked_file_op_segment(real_rel) || is_sensitive_rel_path(real_rel) { return "" }
+  return t_norm
 }
 
 fn api_files_ops(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2125,216 +2339,7 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
   }
 }
 
-fn api_files_inspect(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
-    dir := qparam(request, "dir", ".")
-    rel := qparam(request, "path", "")
-    kind := qparam(request, "kind", "auto") // "archive"|"sqlite"|"office"|"notebook"|"epub"|"csv"
-    entry := qparam(request, "entry", "")
-    table := qparam(request, "table", "")
-    offset_s := qparam(request, "offset", "0")
-    if !is_allowed_workspace_dir(app.eng, dir) {
-      try send_api_error(response, 403, "directory outside registered workspaces")
-      return
-    }
-    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
-      try send_api_error(response, 400, "invalid or protected path")
-      return
-    }
-    full_chk := strings.format("{}/{}", dir, rel)
-    if !is_path_within(dir, full_chk) || is_sensitive_canon_path(canonical_path(full_chk)) {
-      try send_api_error(response, 403, "path resolves outside workspace or is protected")
-      return
-    }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 || rel.len == 0 {
-      try send_api_error(response, 400, "path required")
-      return
-    }
-    script := `
-import sys, os, json, zipfile, tarfile, sqlite3, csv, xml.etree.ElementTree as ET
-from urllib.parse import quote
-root = os.path.realpath(sys.argv[1] or ".")
-rel, kind, entry, table = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-SENSITIVE = {".duet", ".git", "duet.dcf"}
-def has_sensitive_seg(path_str):
-    return any(p.lower() in SENSITIVE for p in path_str.replace("\\", "/").split("/") if p)
-try:
-    offset = max(0, int(sys.argv[6] or "0"))
-except ValueError:
-    offset = 0
-full = os.path.realpath(os.path.join(root, rel.lstrip("/")))
-try:
-    inside = os.path.commonpath([root, full]) == root and not has_sensitive_seg(rel) and not has_sensitive_seg(os.path.relpath(full, root))
-except ValueError:
-    inside = False
-if not inside or not os.path.isfile(full):
-    print(json.dumps({"ok": False, "error": "file not found"}))
-    sys.exit(0)
-ext = os.path.splitext(full)[1].lower()
-
-try:
-    if kind == "sqlite" or ext in (".sqlite", ".sqlite3", ".db"):
-        con = sqlite3.connect(f"file:{quote(full, safe='/')}?mode=ro", uri=True)
-        tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        cur_t = table if table in tables else (tables[0] if tables else "")
-        cols, rows, total = [], [], 0
-        if cur_t:
-            esc_t = cur_t.replace('"', '""')
-            total = con.execute(f'SELECT COUNT(*) FROM "{esc_t}"').fetchone()[0]
-            cur = con.execute(f'SELECT * FROM "{esc_t}" LIMIT 100 OFFSET ?', (offset,))
-            cols = [d[0] for d in cur.description][:50]
-            for r in cur.fetchall():
-                rows.append([str(v)[:512] if v is not None else "NULL" for v in r[:50]])
-        con.close()
-        print(json.dumps({"ok": True, "kind": "sqlite", "tables": tables, "table": cur_t, "columns": cols, "rows": rows, "total": total, "offset": offset}))
-    elif kind == "archive" or ext in (".zip", ".jar", ".tar", ".gz", ".tgz"):
-        if ext in (".zip", ".jar"):
-            with zipfile.ZipFile(full, "r") as zf:
-                if entry:
-                    with zf.open(entry) as ef:
-                        data = ef.read(200000)
-                    print(json.dumps({"ok": True, "kind": "archive_entry", "entry": entry, "text": data.decode("utf-8", "replace")}))
-                else:
-                    items = [{"name": i.filename, "size": i.file_size, "is_dir": i.is_dir()} for i in zf.infolist()[:500]]
-                    print(json.dumps({"ok": True, "kind": "archive", "entries": items}))
-        else:
-            with tarfile.open(full, "r:*") as tf:
-                if entry:
-                    f = tf.extractfile(entry)
-                    data = f.read(200000) if f else b""
-                    print(json.dumps({"ok": True, "kind": "archive_entry", "entry": entry, "text": data.decode("utf-8", "replace")}))
-                else:
-                    items = [{"name": m.name, "size": m.size, "is_dir": m.isdir()} for m in tf.getmembers()[:500]]
-                    print(json.dumps({"ok": True, "kind": "archive", "entries": items}))
-    elif ext in (".docx", ".odt"):
-        with zipfile.ZipFile(full, "r") as zf:
-            xml_name = "word/document.xml" if ext == ".docx" else "content.xml"
-            with zf.open(xml_name) as xf:
-                root_el = ET.fromstring(xf.read(4_000_000))
-            paras = []
-            for p in root_el.iter():
-                if p.tag.endswith("}p") or p.tag == "p":
-                    t = "".join(p.itertext()).strip()
-                    if t: paras.append(t)
-        print(json.dumps({"ok": True, "kind": "document", "paragraphs": paras[:1000]}))
-    elif ext == ".pptx":
-        slides = []
-        MAX_ENTRY = 2 * 1024 * 1024
-        MAX_TOTAL = 8 * 1024 * 1024
-        total_bytes = 0
-        with zipfile.ZipFile(full, "r") as zf:
-            names = sorted([n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")])
-            for idx, nm in enumerate(names[:100]):
-                rem = MAX_TOTAL - total_bytes
-                if rem <= 0: break
-                lim = min(MAX_ENTRY, rem)
-                with zf.open(nm) as xf:
-                    raw_xml = xf.read(lim + 1)
-                if len(raw_xml) > lim:
-                    raise ValueError("pptx entry exceeds uncompressed size budget")
-                total_bytes += len(raw_xml)
-                root_el = ET.fromstring(raw_xml)
-                txt = "\n".join(t.strip() for t in root_el.itertext() if t.strip())
-                slides.append({"slide": idx + 1, "text": txt})
-        print(json.dumps({"ok": True, "kind": "slides", "slides": slides}))
-    elif ext == ".xlsx":
-        MAX_ENTRY = 2 * 1024 * 1024
-        MAX_TOTAL = 8 * 1024 * 1024
-        total_bytes = 0
-        with zipfile.ZipFile(full, "r") as zf:
-            shared = []
-            if "xl/sharedStrings.xml" in zf.namelist():
-                with zf.open("xl/sharedStrings.xml") as xf:
-                    raw_ss = xf.read(MAX_ENTRY + 1)
-                if len(raw_ss) > MAX_ENTRY:
-                    raise ValueError("xlsx sharedStrings exceeds size limit")
-                total_bytes += len(raw_ss)
-                sr = ET.fromstring(raw_ss)
-                for si in sr:
-                    shared.append("".join(si.itertext()))
-            sheet_names = sorted([n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")])
-            sel = sheet_names[0] if sheet_names else ""
-            if table and table in sheet_names: sel = table
-            rows = []
-            if sel:
-                rem = MAX_TOTAL - total_bytes
-                lim = min(MAX_ENTRY, rem)
-                with zf.open(sel) as xf:
-                    raw_sh = xf.read(lim + 1)
-                if len(raw_sh) > lim:
-                    raise ValueError("xlsx worksheet exceeds size limit")
-                sh = ET.fromstring(raw_sh)
-                for row in sh.iter():
-                    if row.tag.endswith("}row"):
-                        vals = []
-                        for c in row:
-                            t = c.attrib.get("t", "")
-                            v_el = next((ch for ch in c if ch.tag.endswith("}v")), None)
-                            v = v_el.text if v_el is not None and v_el.text else ""
-                            if t == "s" and v.isdigit() and int(v) < len(shared):
-                                v = shared[int(v)]
-                            vals.append(v[:300])
-                        if vals: rows.append(vals[:100])
-                        if len(rows) >= 500: break
-        print(json.dumps({"ok": True, "kind": "spreadsheet", "sheets": sheet_names, "sheet": sel, "rows": rows}))
-    elif ext == ".epub":
-        import re
-        chapters = []
-        MAX_ENTRY = 2 * 1024 * 1024
-        MAX_TOTAL = 8 * 1024 * 1024
-        total_bytes = 0
-        with zipfile.ZipFile(full, "r") as zf:
-            htmls = sorted([n for n in zf.namelist() if n.endswith((".xhtml", ".html", ".htm"))])
-            for nm in htmls[:80]:
-                rem = MAX_TOTAL - total_bytes
-                if rem <= 0: break
-                lim = min(MAX_ENTRY, rem)
-                with zf.open(nm) as xf:
-                    raw_b = xf.read(lim)
-                total_bytes += len(raw_b)
-                raw = raw_b.decode("utf-8", "replace")
-                txt = re.sub(r"<[^>]+>", " ", raw)
-                txt = re.sub(r"\s+", " ", txt).strip()
-                if txt: chapters.append({"name": os.path.basename(nm), "text": txt[:25000]})
-        print(json.dumps({"ok": True, "kind": "epub", "chapters": chapters}))
-    elif ext == ".ipynb":
-        if os.path.getsize(full) > 8_000_000:
-            print(json.dumps({"ok": False, "error": "notebook exceeds 8 MB inspect limit"}))
-            sys.exit(0)
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
-            nb = json.load(f)
-        cells = []
-        for idx, c in enumerate(nb.get("cells", [])[:200]):
-            src = "".join(c.get("source", [])) if isinstance(c.get("source"), list) else str(c.get("source", ""))
-            outs = []
-            for o in c.get("outputs", []):
-                if "text" in o: outs.append("".join(o["text"]) if isinstance(o["text"], list) else str(o["text"]))
-                elif "data" in o and "text/plain" in o["data"]:
-                    tp = o["data"]["text/plain"]
-                    outs.append("".join(tp) if isinstance(tp, list) else str(tp))
-            cells.append({"index": idx + 1, "cell_type": c.get("cell_type", "code"), "source": src, "outputs": outs})
-        print(json.dumps({"ok": True, "kind": "notebook", "cells": cells}))
-    elif ext in (".csv", ".tsv"):
-        delim = "\t" if ext == ".tsv" else ","
-        with open(full, newline="", encoding="utf-8", errors="replace") as f:
-            rows = [r[:100] for _, r in zip(range(500), csv.reader(f, delimiter=delim))]
-        print(json.dumps({"ok": True, "kind": "spreadsheet", "sheets": [os.path.basename(full)], "sheet": os.path.basename(full), "rows": rows}))
-    else:
-        print(json.dumps({"ok": False, "error": f"unsupported inspect format {ext}"}))
-except Exception as e:
-    print(json.dumps({"ok": False, "error": str(e)}))
-`
-    argv: [9]str = [py, "-c", script, dir, rel, kind, entry, table, offset_s]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "inspect failed")
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
-    try http.json(response, 200, body)
-  }
-}
+// NOTE: `api_files_inspect` is implemented natively in `files_inspect.dyn` (zero python3).
 
 // ============================================================
 // MOBILE DEVICE HUB (ADB / ANDROID EMULATORS / IOS SIMULATORS)
@@ -2665,8 +2670,7 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
     } else if req.action == "logcat" {
       a: [4]str = ["logcat", "-d", "-t", "80"]
       c := gpi_run_adb(adb, req.serial, a[..], 8)
-      tail := c.output
-      if tail.len > 12000 { tail = tail[tail.len - 12000..] }
+      tail := gpi_utf8_tail_slice(c.output, 12000)
       json.field(&w, "ok", c.exit.code == 0)
       json.field(&w, "output", tail)
     } else {

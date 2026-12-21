@@ -283,3 +283,30 @@ export function groupConsecutiveToolRuns(
   }
   return out;
 }
+
+export type ActivityVisibilityMode = "all" | "hide_ok" | "zen";
+export type ActivityCategoryFilter = "all" | "thought" | "command" | "approval";
+
+export function filterTimelineByVisibility(
+  items: TimelineEntry[],
+  mode: ActivityVisibilityMode,
+): TimelineEntry[] {
+  if (mode === "all") return items;
+  // hide_ok and zen suppress non-failed tool/command noise; keep thoughts and failures
+  return items.filter((i) => i.category === "thought" || i.failed);
+}
+
+export function filterTimelineItems(
+  items: TimelineEntry[],
+  mode: ActivityVisibilityMode,
+  filter: ActivityCategoryFilter,
+): TimelineEntry[] {
+  // Explicitly selecting Approvals always shows approval entries even under hide_ok/zen.
+  if (filter === "approval") {
+    return items.filter((i) => i.category === "approval");
+  }
+  const base = filterTimelineByVisibility(items, mode);
+  if (filter === "all") return base;
+  if (filter === "thought") return base.filter((i) => i.category === "thought");
+  return base.filter((i) => i.category === "command" || i.category === "tool");
+}

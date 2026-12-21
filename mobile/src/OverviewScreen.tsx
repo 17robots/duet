@@ -28,6 +28,7 @@ import {
   computeOverviewStateCounts,
   computeRunStatusTone,
   paneKindToBadge,
+  runStatusToneColor,
   type MobileStateFilter,
   type MobileTileKind,
   type OverviewRowData,
@@ -70,6 +71,290 @@ interface DragState {
 const GHOST_W = 216;
 const GHOST_H = 74;
 const CARD_STEP_W = 220; // 210 card width + 10 marginRight
+
+type OverviewCardItem =
+  | { kind: "run"; id: string; run: RunRecord }
+  | { kind: "pane"; id: string; pane: WorkspacePaneItem };
+
+const keyExtractorOverviewCard = (item: OverviewCardItem) => item.id;
+const getOverviewCardLayout = (_data: ArrayLike<OverviewCardItem> | null | undefined, index: number) => ({
+  length: CARD_STEP_W,
+  offset: 14 + index * CARD_STEP_W,
+  index,
+});
+
+interface OverviewCardStripProps {
+  ws: string;
+  isHome: boolean;
+  wsRuns: RunRecord[];
+  wsPanes: WorkspacePaneItem[];
+  activeRunId: string | null;
+  activePaneId?: string | null;
+  unreadRunIds?: Record<string, boolean>;
+  isVisible: boolean;
+  isDragging: boolean;
+  draggingRunId: string | null;
+  canMoveWorkspaces: boolean;
+  onSelectRun: (run: RunRecord) => void;
+  onSelectPane?: (pane: WorkspacePaneItem) => void;
+  onClosePane?: (pane: WorkspacePaneItem) => void;
+  onSnoozeRun?: (run: RunRecord) => void;
+  onSettleRun?: (run: RunRecord) => void;
+  onPressInCard: (run: RunRecord, ws: string, title: string, pageX: number, pageY: number) => void;
+  onPressOutCard: () => void;
+  onBeginDragCard: (run: RunRecord, ws: string, title: string, pageX: number, pageY: number) => void;
+  onPressOutGrip: () => void;
+  onPressNewFooter: (ws: string) => void;
+}
+
+const OverviewCardStrip = memo(function OverviewCardStrip({
+  ws,
+  isHome,
+  wsRuns,
+  wsPanes,
+  activeRunId,
+  activePaneId,
+  unreadRunIds,
+  isVisible,
+  isDragging,
+  draggingRunId,
+  canMoveWorkspaces,
+  onSelectRun,
+  onSelectPane,
+  onClosePane,
+  onSnoozeRun,
+  onSettleRun,
+  onPressInCard,
+  onPressOutCard,
+  onBeginDragCard,
+  onPressOutGrip,
+  onPressNewFooter,
+}: OverviewCardStripProps) {
+  const { theme } = useTheme();
+  const data = useMemo<OverviewCardItem[]>(
+    () => [
+      ...wsRuns.map((run) => ({ kind: "run" as const, id: run.id, run })),
+      ...wsPanes.map((pane) => ({ kind: "pane" as const, id: pane.id, pane })),
+    ],
+    [wsRuns, wsPanes],
+  );
+
+  const renderCard = useCallback(
+    ({ item }: { item: OverviewCardItem }) => {
+      if (item.kind === "pane") {
+        const pane = item.pane;
+        const focused = activePaneId === pane.id;
+        const badge = paneKindToBadge(pane.kind);
+        return (
+          <Pressable
+            style={({ pressed }) => [
+              styles.miniCard,
+              {
+                backgroundColor: theme.bgCard,
+                borderColor: focused ? theme.accent : theme.borderStrong,
+              },
+              focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
+              pressStyle(pressed, 0.97),
+            ]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onSelectPane?.(pane);
+            }}
+          >
+            <View style={styles.miniCardTop}>
+              <Text style={[styles.tileKind, { color: theme.ok, borderColor: theme.border }]}>
+                {badge}
+              </Text>
+              <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
+                {pane.title}
+              </Text>
+              {onClosePane && (
+                <Pressable
+                  hitSlop={8}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onClosePane(pane);
+                  }}
+                >
+                  <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>×</Text>
+                </Pressable>
+              )}
+            </View>
+            <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={2}>
+              Open workspace pane in {isHome ? "Home" : `/${ws}`}
+            </Text>
+          </Pressable>
+        );
+      }
+
+      const run = item.run;
+      const focused = !activePaneId && activeRunId === run.id;
+      const isLifted = draggingRunId === run.id;
+      const title =
+        (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 44) || "Untitled";
+      const snippet = cleanSnippet(run.prompt);
+      const src = importSourceLabel(run.external_ref, run.workflow_name);
+      const wfBadge =
+        run.workflow_name &&
+        run.workflow_name !== "quick" &&
+        run.workflow_name !== "imported"
+          ? run.workflow_name
+          : "";
+      const st = classifyMobileRunState(run);
+      const isUnread = Boolean(unreadRunIds?.[run.id]);
+      const isLive = st === "working" || st === "input";
+      const dotCol = runStatusToneColor(computeRunStatusTone(run), theme);
+      return (
+        <Pressable
+          style={({ pressed }) => [
+            styles.miniCard,
+            {
+              backgroundColor: theme.bgCard,
+              borderColor: focused ? theme.accent : theme.borderStrong,
+            },
+            focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
+            isLifted && styles.miniCardLifted,
+            !isLifted && pressStyle(pressed, 0.97),
+          ]}
+          onPressIn={(evt) => {
+            const { pageX, pageY } = evt.nativeEvent;
+            onPressInCard(run, ws, title, pageX, pageY);
+          }}
+          onPressOut={onPressOutCard}
+          onPress={() => onSelectRun(run)}
+        >
+          <View style={styles.miniCardTop}>
+            <PulseDot color={dotCol} size={8} active={isVisible && isLive} />
+            <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
+              {title}
+            </Text>
+            {isUnread && (
+              <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: theme.accent, marginRight: 2 }} />
+            )}
+            {canMoveWorkspaces && (
+              <Pressable
+                hitSlop={8}
+                style={styles.dragGripBtn}
+                onPressIn={(evt) => {
+                  evt.stopPropagation?.();
+                  const { pageX, pageY } = evt.nativeEvent;
+                  onBeginDragCard(run, ws, title, pageX, pageY);
+                }}
+                onPressOut={onPressOutGrip}
+              >
+                <Text style={[styles.dragGripTxt, { color: theme.textDim }]}>⋮⋮</Text>
+              </Pressable>
+            )}
+          </View>
+          <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={3}>
+            {snippet || "Empty thread"}
+          </Text>
+          <View style={styles.miniCardFoot}>
+            {wfBadge ? (
+              <View style={[styles.miniTag, { backgroundColor: theme.accentBg }]}>
+                <Text style={[styles.miniTagTxt, { color: theme.accent }]} numberOfLines={1}>
+                  {wfBadge}
+                </Text>
+              </View>
+            ) : src ? (
+              <View style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}>
+                <Text style={[styles.miniTagTxt, { color: theme.textSoft }]}>{src}</Text>
+              </View>
+            ) : null}
+            {run.worktree_branch ? (
+              <View style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}>
+                <Text style={[styles.miniTagTxt, { color: theme.textMuted }]} numberOfLines={1}>
+                  {run.worktree_branch.slice(0, 14)}
+                </Text>
+              </View>
+            ) : null}
+            <View style={{ flex: 1 }} />
+            {onSnoozeRun && (
+              <Pressable
+                hitSlop={6}
+                style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  onSnoozeRun(run);
+                }}
+              >
+                <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>⏱</Text>
+              </Pressable>
+            )}
+            {onSettleRun && (
+              <Pressable
+                hitSlop={6}
+                style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  onSettleRun(run);
+                }}
+              >
+                <Text style={[styles.miniTagTxt, { color: theme.ok }]}>✓</Text>
+              </Pressable>
+            )}
+          </View>
+        </Pressable>
+      );
+    },
+    [
+      activePaneId,
+      activeRunId,
+      canMoveWorkspaces,
+      draggingRunId,
+      isHome,
+      isVisible,
+      onBeginDragCard,
+      onClosePane,
+      onPressInCard,
+      onPressOutCard,
+      onPressOutGrip,
+      onSelectPane,
+      onSelectRun,
+      onSettleRun,
+      onSnoozeRun,
+      theme,
+      unreadRunIds,
+      ws,
+    ],
+  );
+
+  const listFooter = useMemo(
+    () => (
+      <Pressable
+        style={({ pressed }) => [
+          styles.addSlot,
+          { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
+          pressStyle(pressed, 0.95),
+        ]}
+        onPress={() => onPressNewFooter(ws)}
+      >
+        <Text style={[styles.addPlus, { color: theme.accent }]}>+</Text>
+        <Text style={[styles.addLbl, { color: theme.textMuted }]}>New</Text>
+      </Pressable>
+    ),
+    [onPressNewFooter, theme.accent, theme.bgCard, theme.borderStrong, theme.textMuted, ws],
+  );
+
+  return (
+    <FlatList
+      horizontal
+      data={data}
+      keyExtractor={keyExtractorOverviewCard}
+      scrollEnabled={!isDragging}
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={styles.stripRow}
+      windowSize={5}
+      initialNumToRender={4}
+      maxToRenderPerBatch={4}
+      getItemLayout={getOverviewCardLayout}
+      renderItem={renderCard}
+      ListFooterComponent={listFooter}
+    />
+  );
+});
 
 export const OverviewScreen = memo(
   function OverviewScreen({
@@ -293,6 +578,53 @@ export const OverviewScreen = memo(
     [clearPendingHold, stopAutoScroll, dragScale],
   );
 
+  const handleCardPressIn = useCallback(
+    (run: RunRecord, ws: string, title: string, pageX: number, pageY: number) => {
+      if (!canMoveWorkspaces || draggingRef.current) return;
+      clearPendingHold();
+      pendingStartRef.current = { x: pageX, y: pageY };
+      pendingTimerRef.current = setTimeout(() => {
+        beginDragRef.current(run, ws, title, pageX, pageY);
+      }, 230);
+    },
+    [canMoveWorkspaces, clearPendingHold],
+  );
+
+  const handleCardPressOut = useCallback(() => {
+    clearPendingHold();
+    if (draggingRef.current && !panClaimedRef.current) {
+      endDrag(false);
+    }
+  }, [clearPendingHold, endDrag]);
+
+  const handleCardSelect = useCallback(
+    (run: RunRecord) => {
+      if (suppressPressRef.current || draggingRef.current) return;
+      void Haptics.selectionAsync();
+      onSelectRun(run);
+    },
+    [onSelectRun],
+  );
+
+  const handleGripPressOut = useCallback(() => {
+    if (draggingRef.current && !panClaimedRef.current) {
+      endDrag(false);
+    }
+  }, [endDrag]);
+
+  const handleNewFooterPress = useCallback(
+    (ws: string) => {
+      if (draggingRef.current) return;
+      void Haptics.selectionAsync();
+      onNewInWorkspace(ws);
+    },
+    [onNewInWorkspace],
+  );
+
+  const beginDragRef = useRef<
+    (run: RunRecord, sourceWs: string, title: string, pageX: number, pageY: number) => void
+  >(() => {});
+
   const beginDrag = useCallback(
     (run: RunRecord, sourceWs: string, title: string, pageX: number, pageY: number) => {
       if (!canMoveWorkspaces || draggingRef.current) return;
@@ -366,6 +698,7 @@ export const OverviewScreen = memo(
     },
     [canMoveWorkspaces, clearPendingHold, measureDropTargets, dragPos, dragScale, stopAutoScroll, hitTestWorkspace],
   );
+  beginDragRef.current = beginDrag;
 
   useEffect(() => {
     return () => {
@@ -680,7 +1013,7 @@ export const OverviewScreen = memo(
           />
         }
         renderItem={({ item: row }) => {
-          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt, finishedCount } = row;
+          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt, warnCnt, failedCnt, finishedCount } = row;
           const isHome = ws === "home";
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
@@ -711,17 +1044,24 @@ export const OverviewScreen = memo(
                     <View style={[styles.dropPill, { backgroundColor: theme.accent }]}>
                       <Text style={[styles.dropPillTxt, { color: theme.accentText }]}>Drop here</Text>
                     </View>
-                  ) : approvalCnt > 0 ? (
-                    <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                      <PulseDot color={theme.err} size={6} active={isVisible} />
-                      <Text style={[styles.livePillTxt, { color: theme.err }]}>
-                        {approvalCnt} input
-                      </Text>
-                    </View>
-                  ) : runningCnt > 0 ? (
+                  ) : warnCnt > 0 ? (
                     <View style={[styles.livePill, { backgroundColor: theme.warnBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
                       <PulseDot color={theme.warn} size={6} active={isVisible} />
                       <Text style={[styles.livePillTxt, { color: theme.warn }]}>
+                        {approvalCnt} input
+                      </Text>
+                    </View>
+                  ) : failedCnt > 0 ? (
+                    <View style={[styles.livePill, { backgroundColor: theme.errBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
+                      <PulseDot color={theme.err} size={6} active={false} />
+                      <Text style={[styles.livePillTxt, { color: theme.err }]}>
+                        {failedCnt} failed
+                      </Text>
+                    </View>
+                  ) : runningCnt > 0 ? (
+                    <View style={[styles.livePill, { backgroundColor: theme.accentBg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
+                      <PulseDot color={theme.accent} size={6} active={isVisible} />
+                      <Text style={[styles.livePillTxt, { color: theme.accent }]}>
                         {runningCnt} working
                       </Text>
                     </View>
@@ -813,17 +1153,7 @@ export const OverviewScreen = memo(
                     const kind: MobileTileKind = run.thread_kind === "side" ? "side" : "chat";
                     const st = classifyMobileRunState(run);
                     const isUnread = Boolean(unreadRunIds?.[run.id]);
-                    const tone = computeRunStatusTone(run);
-                    const stColor =
-                      tone === "warn"
-                        ? theme.warn
-                        : tone === "err"
-                          ? theme.err
-                          : tone === "accent"
-                            ? theme.accent
-                            : tone === "ok"
-                              ? theme.ok
-                              : theme.textMuted;
+                    const stColor = runStatusToneColor(computeRunStatusTone(run), theme);
                     return (
                       <Pressable
                         key={run.id}
@@ -923,228 +1253,29 @@ export const OverviewScreen = memo(
                   )}
                 </View>
               ) : (
-              <FlatList
-                horizontal
-                data={[
-                  ...wsRuns.map((run) => ({ kind: "run" as const, id: run.id, run })),
-                  ...wsPanes.map((pane) => ({ kind: "pane" as const, id: pane.id, pane })),
-                ]}
-                keyExtractor={(item) => item.id}
-                scrollEnabled={!dragging}
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.stripRow}
-                windowSize={5}
-                initialNumToRender={4}
-                maxToRenderPerBatch={4}
-                getItemLayout={(_data, index) => ({
-                  length: CARD_STEP_W,
-                  offset: 14 + index * CARD_STEP_W,
-                  index,
-                })}
-                renderItem={({ item }) => {
-                  if (item.kind === "pane") {
-                    const pane = item.pane;
-                    const focused = activePaneId === pane.id;
-                    const badge = paneKindToBadge(pane.kind);
-                    return (
-                      <Pressable
-                        style={({ pressed }) => [
-                          styles.miniCard,
-                          {
-                            backgroundColor: theme.bgCard,
-                            borderColor: focused ? theme.accent : theme.borderStrong,
-                          },
-                          focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
-                          pressStyle(pressed, 0.97),
-                        ]}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          onSelectPane?.(pane);
-                        }}
-                      >
-                        <View style={styles.miniCardTop}>
-                          <Text style={[styles.tileKind, { color: theme.ok, borderColor: theme.border }]}>
-                            {badge}
-                          </Text>
-                          <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
-                            {pane.title}
-                          </Text>
-                          {onClosePane && (
-                            <Pressable
-                              hitSlop={8}
-                              onPress={() => {
-                                void Haptics.selectionAsync();
-                                onClosePane(pane);
-                              }}
-                            >
-                              <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>×</Text>
-                            </Pressable>
-                          )}
-                        </View>
-                        <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={2}>
-                          Open workspace pane in {isHome ? "Home" : `/${ws}`}
-                        </Text>
-                      </Pressable>
-                    );
-                  }
-                  const run = item.run;
-                  const focused = !activePaneId && activeRunId === run.id;
-                  const isLifted = dragging?.run.id === run.id;
-                  const title =
-                    (run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 44) || "Untitled";
-                  const snippet = cleanSnippet(run.prompt);
-                  const src = importSourceLabel(run.external_ref, run.workflow_name);
-                  const wfBadge =
-                    run.workflow_name &&
-                    run.workflow_name !== "quick" &&
-                    run.workflow_name !== "imported"
-                      ? run.workflow_name
-                      : "";
-                  const st = classifyMobileRunState(run);
-                  const isUnread = Boolean(unreadRunIds?.[run.id]);
-                  const isLive = st === "working" || st === "input";
-                  const tone = computeRunStatusTone(run);
-                  const dotCol =
-                    tone === "warn"
-                      ? theme.warn
-                      : tone === "err"
-                        ? theme.err
-                        : tone === "accent"
-                          ? theme.accent
-                          : tone === "ok"
-                            ? theme.ok
-                            : theme.textMuted;
-                  return (
-                    <Pressable
-                      style={({ pressed }) => [
-                        styles.miniCard,
-                        {
-                          backgroundColor: theme.bgCard,
-                          borderColor: focused ? theme.accent : theme.borderStrong,
-                        },
-                        focused && { backgroundColor: theme.bgElevated, borderWidth: 1.5 },
-                        isLifted && styles.miniCardLifted,
-                        !isLifted && pressStyle(pressed, 0.97),
-                      ]}
-                      onPressIn={(evt) => {
-                        if (!canMoveWorkspaces || draggingRef.current) return;
-                        const { pageX, pageY } = evt.nativeEvent;
-                        clearPendingHold();
-                        pendingStartRef.current = { x: pageX, y: pageY };
-                        pendingTimerRef.current = setTimeout(() => {
-                          beginDrag(run, ws, title, pageX, pageY);
-                        }, 230);
-                      }}
-                      onPressOut={() => {
-                        clearPendingHold();
-                        if (draggingRef.current && !panClaimedRef.current) {
-                          endDrag(false);
-                        }
-                      }}
-                      onPress={() => {
-                        if (suppressPressRef.current || draggingRef.current) return;
-                        void Haptics.selectionAsync();
-                        onSelectRun(run);
-                      }}
-                    >
-                      <View style={styles.miniCardTop}>
-                        <PulseDot color={dotCol} size={8} active={isVisible && isLive} />
-                        <Text style={[styles.miniTitle, { color: theme.text }]} numberOfLines={1}>
-                          {title}
-                        </Text>
-                        {isUnread && (
-                          <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: theme.accent, marginRight: 2 }} />
-                        )}
-                        {canMoveWorkspaces && (
-                          <Pressable
-                            hitSlop={8}
-                            style={styles.dragGripBtn}
-                            onPressIn={(evt) => {
-                              evt.stopPropagation?.();
-                              const { pageX, pageY } = evt.nativeEvent;
-                              beginDrag(run, ws, title, pageX, pageY);
-                            }}
-                            onPressOut={() => {
-                              if (draggingRef.current && !panClaimedRef.current) {
-                                endDrag(false);
-                              }
-                            }}
-                          >
-                            <Text style={[styles.dragGripTxt, { color: theme.textDim }]}>⋮⋮</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                      <Text style={[styles.miniSnippet, { color: theme.textMuted }]} numberOfLines={3}>
-                        {snippet || "Empty thread"}
-                      </Text>
-                      <View style={styles.miniCardFoot}>
-                        {wfBadge ? (
-                          <View style={[styles.miniTag, { backgroundColor: theme.accentBg }]}>
-                            <Text style={[styles.miniTagTxt, { color: theme.accent }]} numberOfLines={1}>
-                              {wfBadge}
-                            </Text>
-                          </View>
-                        ) : src ? (
-                          <View style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}>
-                            <Text style={[styles.miniTagTxt, { color: theme.textSoft }]}>{src}</Text>
-                          </View>
-                        ) : null}
-                        {run.worktree_branch ? (
-                          <View style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}>
-                            <Text style={[styles.miniTagTxt, { color: theme.textMuted }]} numberOfLines={1}>
-                              {run.worktree_branch.slice(0, 14)}
-                            </Text>
-                          </View>
-                        ) : null}
-                        <View style={{ flex: 1 }} />
-                        {onSnoozeRun && (
-                          <Pressable
-                            hitSlop={6}
-                            style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
-                            onPress={(e) => {
-                              e.stopPropagation?.();
-                              void Haptics.selectionAsync();
-                              onSnoozeRun(run);
-                            }}
-                          >
-                            <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>⏱</Text>
-                          </Pressable>
-                        )}
-                        {onSettleRun && (
-                          <Pressable
-                            hitSlop={6}
-                            style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
-                            onPress={(e) => {
-                              e.stopPropagation?.();
-                              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                              onSettleRun(run);
-                            }}
-                          >
-                            <Text style={[styles.miniTagTxt, { color: theme.ok }]}>✓</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    </Pressable>
-                  );
-                }}
-                ListFooterComponent={
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.addSlot,
-                      { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
-                      pressStyle(pressed, 0.95),
-                    ]}
-                    onPress={() => {
-                      if (draggingRef.current) return;
-                      void Haptics.selectionAsync();
-                      onNewInWorkspace(ws);
-                    }}
-                  >
-                    <Text style={[styles.addPlus, { color: theme.accent }]}>+</Text>
-                    <Text style={[styles.addLbl, { color: theme.textMuted }]}>New</Text>
-                  </Pressable>
-                }
-              />
+                <OverviewCardStrip
+                  ws={ws}
+                  isHome={isHome}
+                  wsRuns={wsRuns}
+                  wsPanes={wsPanes}
+                  activeRunId={activeRunId}
+                  activePaneId={activePaneId}
+                  unreadRunIds={unreadRunIds}
+                  isVisible={isVisible}
+                  isDragging={Boolean(dragging)}
+                  draggingRunId={dragging?.run.id ?? null}
+                  canMoveWorkspaces={canMoveWorkspaces}
+                  onSelectRun={handleCardSelect}
+                  onSelectPane={onSelectPane}
+                  onClosePane={onClosePane}
+                  onSnoozeRun={onSnoozeRun}
+                  onSettleRun={onSettleRun}
+                  onPressInCard={handleCardPressIn}
+                  onPressOutCard={handleCardPressOut}
+                  onBeginDragCard={beginDrag}
+                  onPressOutGrip={handleGripPressOut}
+                  onPressNewFooter={handleNewFooterPress}
+                />
               )}
             </View>
           );
@@ -1202,14 +1333,20 @@ export const OverviewScreen = memo(
       prev.workspaces === next.workspaces &&
       prev.activeRunId === next.activeRunId &&
       prev.parkedRunIds === next.parkedRunIds &&
+      prev.unreadRunIds === next.unreadRunIds &&
       prev.nowTick === next.nowTick &&
       prev.workspacePanesByWs === next.workspacePanesByWs &&
       prev.activePaneId === next.activePaneId &&
+      prev.compactMode === next.compactMode &&
+      prev.onCompactModeChange === next.onCompactModeChange &&
       prev.refreshing === next.refreshing &&
       prev.onRefresh === next.onRefresh &&
       prev.onSelectRun === next.onSelectRun &&
       prev.onSelectPane === next.onSelectPane &&
       prev.onClosePane === next.onClosePane &&
+      prev.onSettleRun === next.onSettleRun &&
+      prev.onSnoozeRun === next.onSnoozeRun &&
+      prev.onSweepWorkspace === next.onSweepWorkspace &&
       prev.onNewInWorkspace === next.onNewInWorkspace &&
       prev.onOpenToolForWorkspace === next.onOpenToolForWorkspace &&
       prev.onMoveRunToWorkspace === next.onMoveRunToWorkspace &&

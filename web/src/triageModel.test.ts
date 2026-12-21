@@ -4,6 +4,7 @@ import {
   filterItemsByScope,
   isItemActiveThread,
   isItemWaitingThread,
+  isRunSettled,
   wsDigitForIndex,
   type TriageNavItemLike,
 } from "./triageModel";
@@ -49,5 +50,15 @@ describe("triageModel", () => {
     expect(wsDigitForIndex(0, false)).toBe(1);
     expect(wsDigitForIndex(8, false)).toBe(9);
     expect(wsDigitForIndex(9, false)).toBeNull();
+  });
+
+  test("isRunSettled unifies archived and settled_at consistently", () => {
+    expect(isRunSettled({ archived: false, settled_at: 0 })).toBe(false);
+    expect(isRunSettled({ archived: false, settled_at: undefined })).toBe(false);
+    expect(isRunSettled({ archived: true, settled_at: 0 })).toBe(true);
+    expect(isRunSettled({ archived: false, settled_at: 1_700_000_000_000 })).toBe(true);
+    expect(isRunSettled({ archived: true, settled_at: 1_700_000_000_000 })).toBe(true);
+    // Restored run clears both archived and settled_at
+    expect(isRunSettled({ archived: false, settled_at: 0 })).toBe(false);
   });
 });

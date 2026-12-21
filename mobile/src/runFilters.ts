@@ -58,7 +58,7 @@ export function cleanSnippet(raw: string): string {
 }
 
 export function formatAgo(ts: number, now = Date.now()): string {
-  if (!ts) return "";
+  if (!ts || ts <= 0) return "";
   const sec = Math.max(0, Math.floor((now - ts) / 1000));
   if (sec < 60) return "now";
   if (sec < 3600) return `${Math.floor(sec / 60)}m`;
@@ -87,6 +87,65 @@ export function computeRunStatusTone(r: RunRecord): RunStatusTone {
   if (st === "failed") return "err";
   if (st === "done") return "ok";
   return "dim";
+}
+
+export function runStatusToneColor(
+  tone: RunStatusTone,
+  theme: { warn: string; err: string; accent: string; ok: string; textMuted: string },
+): string {
+  switch (tone) {
+    case "warn":
+      return theme.warn;
+    case "err":
+      return theme.err;
+    case "accent":
+      return theme.accent;
+    case "ok":
+      return theme.ok;
+    default:
+      return theme.textMuted;
+  }
+}
+
+function isRunInDrawerBucket(
+  r: RunRecord,
+  threadBucket: DrawerBucket,
+  parkedRunIds: Record<string, boolean>,
+  now: number,
+): boolean {
+  if (r.thread_kind === "subagent") return false;
+  if (r.vault_archived_at && r.vault_archived_at > 0) return false;
+  const settled = isRunSettled(r);
+  const snoozed = Boolean(r.snoozed_until && r.snoozed_until > now);
+  if (threadBucket === "parked") return !settled && Boolean(parkedRunIds[r.id]);
+  if (threadBucket === "snoozed") return !settled && snoozed;
+  if (threadBucket === "active") return !settled && !snoozed && !parkedRunIds[r.id];
+  if (threadBucket === "settled") return settled;
+  return false;
+}
+
+export function computeDrawerScopeCounts(opts: {
+  runs: RunRecord[];
+  threadBucket: DrawerBucket;
+  selectedWsFilter: string | null;
+  parkedRunIds: Record<string, boolean>;
+  unreadRunIds: Record<string, boolean>;
+  now?: number;
+}): { activeScopeCount: number; waitingScopeCount: number } {
+  if (opts.threadBucket === "vault") {
+    return { activeScopeCount: 0, waitingScopeCount: 0 };
+  }
+  const now = opts.now ?? Date.now();
+  let activeScopeCount = 0;
+  let waitingScopeCount = 0;
+  for (const r of opts.runs) {
+    if (!isRunInDrawerBucket(r, opts.threadBucket, opts.parkedRunIds, now)) continue;
+    if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) continue;
+    const unread = Boolean(opts.unreadRunIds[r.id]);
+    if (isMobileRunActive(r, unread)) activeScopeCount += 1;
+    if (isMobileRunWaiting(r, unread)) waitingScopeCount += 1;
+  }
+  return { activeScopeCount, waitingScopeCount };
 }
 
 export function computeBucketCounts(
@@ -143,19 +202,8 @@ export function filterDrawerRuns(opts: {
   if (opts.threadBucket === "vault") return opts.vaultRuns;
   const now = opts.now ?? Date.now();
   const q = opts.searchQuery.trim().toLowerCase();
-  const isSnoozed = (r: RunRecord) => Boolean(r.snoozed_until && r.snoozed_until > now);
-  const inBucket = (r: RunRecord) => {
-    if (r.thread_kind === "subagent") return false;
-    if (r.vault_archived_at && r.vault_archived_at > 0) return false;
-    const settled = isRunSettled(r);
-    if (opts.threadBucket === "parked") return !settled && Boolean(opts.parkedRunIds[r.id]);
-    if (opts.threadBucket === "snoozed") return !settled && isSnoozed(r);
-    if (opts.threadBucket === "active") return !settled && !isSnoozed(r) && !opts.parkedRunIds[r.id];
-    if (opts.threadBucket === "settled") return settled;
-    return true;
-  };
   const matchesDrawerFilters = (r: RunRecord) => {
-    if (!inBucket(r)) return false;
+    if (!isRunInDrawerBucket(r, opts.threadBucket, opts.parkedRunIds, now)) return false;
     if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) return false;
     const isUnread = Boolean(opts.unreadRunIds[r.id]);
     if (opts.drawerSubFilter === "active" && !isMobileRunActive(r, isUnread)) return false;
@@ -281,6 +329,8 @@ export interface OverviewRowData {
   wsPanes: WorkspacePaneItem[];
   runningCnt: number;
   approvalCnt: number;
+  warnCnt: number;
+  failedCnt: number;
   finishedCount: number;
 }
 
@@ -337,14 +387,77 @@ export function computeOverviewRows(opts: {
     if (hasFilter && wsRuns.length === 0 && wsPanes.length === 0) continue;
     let runningCnt = 0;
     let approvalCnt = 0;
+    let warnCnt = 0;
+    let failedCnt = 0;
     let finishedCount = 0;
     for (const r of wsRuns) {
-      const st = classifyMobileRunState(r);
-      if (st === "working") runningCnt += 1;
-      else if (st === "input" || st === "woke" || st === "failed" || st === "limited") approvalCnt += 1;
-      else if (st === "done") finishedCount += 1;
+      const tone = computeRunStatusTone(r);
+      if (tone === "accent") runningCnt += 1;
+      else if (tone === "warn") {
+        warnCnt += 1;
+        approvalCnt += 1;
+      } else if (tone === "err") {
+        failedCnt += 1;
+        approvalCnt += 1;
+      } else if (tone === "ok") finishedCount += 1;
     }
-    rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt, finishedCount });
+    rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt, warnCnt, failedCnt, finishedCount });
   }
   return rows;
+}
+
+/** Reconcile workspace panes against live host terminals: prune exited auto-discovered terminals while keeping non-terminal panes. */
+export function reconcileHostTerminalPanes(
+  prev: Record<string, WorkspacePaneItem[]>,
+  aliveTerminals: ReadonlyArray<{ id: string; cwd?: string; shell?: string }>,
+  workspaceDirs: Record<string, string>,
+): { next: Record<string, WorkspacePaneItem[]>; changed: boolean; prunedPaneIds: string[] } {
+  const aliveIds = new Set(aliveTerminals.map((t) => t.id));
+  const keptTerminalIds = new Set<string>();
+  const prunedPaneIds: string[] = [];
+  let changed = false;
+  const next: Record<string, WorkspacePaneItem[]> = {};
+
+  for (const [ws, panes] of Object.entries(prev)) {
+    const kept: WorkspacePaneItem[] = [];
+    for (const p of panes) {
+      if (p.kind === "term" && p.terminalId) {
+        if (!aliveIds.has(p.terminalId)) {
+          prunedPaneIds.push(p.id);
+          changed = true;
+          continue;
+        }
+        keptTerminalIds.add(p.terminalId);
+      }
+      kept.push(p);
+    }
+    if (kept.length > 0) {
+      next[ws] = kept.length === panes.length ? panes : kept;
+    } else if (panes.length > 0) {
+      changed = true;
+    }
+  }
+
+  for (const t of aliveTerminals) {
+    if (keptTerminalIds.has(t.id)) continue;
+    const ws =
+      Object.entries(workspaceDirs).find(([, dir]) => dir && dir === t.cwd)?.[0] || "home";
+    const cur = next[ws] ?? [];
+    const shell = (t.shell || "shell").split("/").pop() || "shell";
+    const folder = ws === "home" ? "Home" : ws;
+    next[ws] = [
+      ...cur,
+      {
+        id: `term-${t.id}`,
+        kind: "term",
+        workspace: ws,
+        title: `${shell} · ${folder}`,
+        terminalId: t.id,
+      },
+    ];
+    keptTerminalIds.add(t.id);
+    changed = true;
+  }
+
+  return { next: changed ? next : prev, changed, prunedPaneIds };
 }

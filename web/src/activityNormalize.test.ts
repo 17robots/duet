@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { groupConsecutiveToolRuns, normalizeTimeline } from "./activityNormalize";
-import type { EventRecord } from "./types";
+import {
+  filterTimelineByVisibility,
+  filterTimelineItems,
+  groupConsecutiveToolRuns,
+  normalizeTimeline,
+} from "./activityNormalize";
+import type { EventRecord, RunPromptRecord } from "./types";
 
 describe("activityNormalize", () => {
   test("merges consecutive streamed thought deltas into one entry", () => {
@@ -45,5 +50,52 @@ describe("activityNormalize", () => {
     expect(norm[1].category).toBe("command");
     expect(norm[1].exitCode).toBe(1);
     expect(norm[1].failed).toBe(true);
+  });
+
+  test("filterTimelineItems preserves approvals under hide_ok and zen visibility modes", () => {
+    const evs: EventRecord[] = [
+      { id: 1, run_id: "r1", step_id: "s1", kind: "thought", text: "Planning edit", ts: 10 },
+      { id: 2, run_id: "r1", step_id: "s1", kind: "tool", text: "read_file foo.ts", ts: 20 },
+      { id: 3, run_id: "r1", step_id: "s1", kind: "command", text: "$ bun test\nexit code 1", ts: 30 },
+    ];
+    const approvals: RunPromptRecord[] = [
+      {
+        id: "p1",
+        run_id: "r1",
+        step_id: "s1",
+        title: "Run shell command",
+        description: "rm -rf build",
+        spec_json: "{}",
+        status: "answered",
+        response_json: JSON.stringify({ answers: { decision: "Allow once" } }),
+        is_secret: false,
+        created_at: 25,
+        answered_at: 26,
+      },
+    ];
+    const items = normalizeTimeline(evs, approvals);
+    expect(items.length).toBe(4);
+
+    // Visibility filtering hides passing tools & resolved OK approvals in "all" category
+    expect(filterTimelineByVisibility(items, "all").length).toBe(4);
+    expect(filterTimelineByVisibility(items, "hide_ok").map((x) => x.category)).toEqual([
+      "thought",
+      "command",
+    ]);
+    expect(filterTimelineByVisibility(items, "zen").map((x) => x.category)).toEqual([
+      "thought",
+      "command",
+    ]);
+
+    // Explicitly selecting "approval" filter pill ALWAYS returns approval items even under hide_ok / zen
+    expect(filterTimelineItems(items, "all", "approval").length).toBe(1);
+    expect(filterTimelineItems(items, "hide_ok", "approval").length).toBe(1);
+    expect(filterTimelineItems(items, "zen", "approval").length).toBe(1);
+    expect(filterTimelineItems(items, "hide_ok", "approval")[0].category).toBe("approval");
+
+    // Other category filters still respect visibility mode
+    expect(filterTimelineItems(items, "hide_ok", "command").map((x) => x.failed)).toEqual([true]);
+    expect(filterTimelineItems(items, "all", "command").length).toBe(2);
+    expect(filterTimelineItems(items, "zen", "thought").length).toBe(1);
   });
 });

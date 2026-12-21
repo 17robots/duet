@@ -145,18 +145,18 @@
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .tp-header,
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .pane-header,
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .cu-head,
-.strip-stage:not(.nav-pinned) .zen-stage .tp-header,
-.strip-stage:not(.nav-pinned) .zen-stage .pane-header,
-.strip-stage:not(.nav-pinned) .zen-stage .cu-head {
+.strip-stage:not(.nav-pinned) .strip-col.zen-column .tp-header,
+.strip-stage:not(.nav-pinned) .strip-col.zen-column .pane-header,
+.strip-stage:not(.nav-pinned) .strip-col.zen-column .cu-head {
   padding-left: 74px;
 }
 
 .strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .tp-header,
 .strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .pane-header,
 .strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .cu-head,
-.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .tp-header,
-.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .pane-header,
-.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .cu-head {
+.strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .tp-header,
+.strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .pane-header,
+.strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .cu-head {
   padding-left: 94px;
 }
 

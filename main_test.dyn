@@ -1,3 +1,4 @@
+use test_bin "core/encoding/binary"
 use "heap/strings"
 use "heap/encoding/json"
 use "std/sync"
@@ -3086,5 +3087,475 @@ fn test_native_zero_python_helpers() {
     testing.expect(!gpi_is_safe_device_serial("-s"), "flag-like serial rejected")
     testing.expect(gpi_is_safe_pkg_id("com.example.duet"), "valid android pkg allowed")
     testing.expect(!gpi_is_safe_pkg_id("com.example;rm -rf /"), "shell metachar in pkg rejected")
+  }
+}
+
+fn test_backend_hardening_and_regressions() {
+  region {
+    // 1. gpi_resolve_new_target_path & gpi_safe_file_op_target
+    tmp_root := strings.format("/tmp/duet-test-fops-{}", time.monotonic_ns())
+    _ = fs.make_directory_all(tmp_root) catch {}
+    defer { remove_dir_recursive(tmp_root, 0) }
+    canon_root := canonical_path(tmp_root)
+    testing.expect(canon_root.len > 0, "tmp_root must canonicalize")
+
+    // Clone destination preserves non-existent leaf & nested dirs instead of truncating to parent
+    clone_leaf := gpi_resolve_new_target_path(strings.format("{}/duet", tmp_root))
+    testing.expect(clone_leaf == strings.format("{}/duet", canon_root), "clone dest must keep non-existent leaf dir")
+    clone_nested := gpi_resolve_new_target_path(strings.format("{}/org/sub/duet", tmp_root))
+    testing.expect(clone_nested == strings.format("{}/org/sub/duet", canon_root), "clone dest must keep nested non-existent dirs")
+    clone_trav := gpi_resolve_new_target_path(strings.format("{}/nonexistent/../escape", tmp_root))
+    testing.expect(clone_trav.len == 0, "non-existent trailing .. traversal must be rejected")
+
+    // Workspace-root & nested new file ops must succeed
+    root_file := gpi_safe_file_op_target(canon_root, "README.md")
+    testing.expect(root_file == strings.format("{}/README.md", canon_root), "root-level new file must be allowed")
+    nested_file := gpi_safe_file_op_target(canon_root, "newdir/sub/app.dyn")
+    testing.expect(nested_file == strings.format("{}/newdir/sub/app.dyn", canon_root), "nested new file must be allowed")
+    testing.expect(gpi_safe_file_op_target(canon_root, "").len == 0, "empty rel path blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".").len == 0, "workspace root itself blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, "/").len == 0, "slash workspace root blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, "../outside.txt").len == 0, "parent traversal blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, "a/../../outside.txt").len == 0, "nested traversal blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".git/config").len == 0, ".git file op blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".duet/secrets/x").len == 0, ".duet file op blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".jj/repo").len == 0, ".jj file op blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".env").len == 0, ".env file op blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, ".env.local").len == 0, ".env.local file op blocked")
+
+    // Symlink escapes (existing outside dir, sensitive .git dir, dangling .env.local) must be blocked
+    _ = fs.make_directory_all(strings.format("{}/.git", tmp_root)) catch {}
+    _ = fs.symbolic_link("/etc", strings.format("{}/sym_etc", tmp_root)) catch {}
+    _ = fs.symbolic_link(strings.format("{}/.git", canon_root), strings.format("{}/sym_git", tmp_root)) catch {}
+    _ = fs.symbolic_link(strings.format("{}/.env.local", canon_root), strings.format("{}/sym_env", tmp_root)) catch {}
+    testing.expect(gpi_safe_file_op_target(canon_root, "sym_etc/passwd").len == 0, "symlink escaping workspace must be blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, "sym_git/config").len == 0, "symlink into .git must be blocked")
+    testing.expect(gpi_safe_file_op_target(canon_root, "sym_env").len == 0, "dangling symlink to .env.local must be blocked")
+
+    // 2. Clone URL validation & SSH SSRF checks
+    testing.expect(gpi_is_valid_clone_url("ssh://git@github.com/17robots/duet.git"), "ssh:// clone url valid")
+    testing.expect(gpi_is_valid_clone_url("ssh://github.com:22/17robots/duet.git"), "ssh:// with port valid")
+    testing.expect(!gpi_is_valid_clone_url("ssh://-oProxyCommand=id/repo"), "ssh:// leading dash host blocked")
+    testing.expect(!gpi_is_valid_clone_url("ssh://git@-oProxyCommand=id/repo"), "ssh:// user@-host blocked")
+    testing.expect(!gpi_is_valid_clone_url("ssh://-git@github.com/repo"), "ssh:// leading dash user blocked")
+    testing.expect(!gpi_is_valid_clone_url("user@-host:org/repo"), "scp user@-host blocked")
+    testing.expect(!gpi_is_valid_clone_url("https://-evil.example/repo"), "https leading dash host blocked")
+    testing.expect(gpi_is_safe_clone_target_url("ssh://git@github.com/17robots/duet.git"), "public ssh clone url allowed")
+    testing.expect(!gpi_is_safe_clone_target_url("ssh://127.0.0.1/org/repo"), "ssh loopback blocked")
+    testing.expect(!gpi_is_safe_clone_target_url("ssh://git@localhost/org/repo"), "ssh localhost blocked")
+    testing.expect(!gpi_is_safe_clone_target_url("ssh://169.254.169.254/latest"), "ssh metadata IP blocked")
+    testing.expect(!gpi_is_safe_clone_target_url("git@127.0.0.1:org/repo"), "scp loopback blocked")
+
+    // 3. Editor allowlist parity for nvim & wezterm
+    testing.expect(editor_id_is_allowed("nvim"), "nvim must be in editor allowlist")
+    testing.expect(editor_id_is_allowed("wezterm"), "wezterm must be in editor allowlist")
+    testing.expect(!editor_id_is_allowed("sh"), "raw shell must not be in editor allowlist")
+
+    // 4. is_sensitive_canon_path coverage (.git, .duet, .jj, .env, .env.local)
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.git"), ".git sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.git/HEAD"), ".git child sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.duet/secrets/k"), ".duet secrets sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.jj"), ".jj sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.jj/repo/store"), ".jj child sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.env"), ".env sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.env.local"), ".env.local sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/sub/.env.production"), "nested .env.* sensitive")
+    testing.expect(!is_sensitive_canon_path("/tmp/ws/src/environment.ts"), "environment.ts is not sensitive")
+    testing.expect(!is_sensitive_canon_path("/tmp/ws/.duet/worktrees/wt1/src/main.dyn"), "worktree source file allowed")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.duet/worktrees/wt1/.env.local"), "worktree .env.local still sensitive")
+    testing.expect(is_sensitive_canon_path("/tmp/ws/.duet/worktrees/wt1/.jj/op"), "worktree .jj still sensitive")
+
+    // 5. Multi-alias SSH Host parsing
+    ssh_cfg := "# comment\nHost web1 web2\n  HostName 10.0.0.5\n  User deploy\n  Port 2222\nHost *\n  User wildcard\nHost db\n  HostName db.internal\n"
+    ssh_hosts: [16]SshHostEntry
+    ssh_cnt := diag_parse_ssh_config(ssh_cfg, ssh_hosts[..])
+    testing.expect(ssh_cnt == 3, "expected 3 concrete SSH hosts (wildcard skipped)")
+    testing.expect(ssh_hosts[0].alias == "web1" && ssh_hosts[0].hostname == "10.0.0.5" && ssh_hosts[0].user == "deploy" && ssh_hosts[0].port == 2222, "first alias on multi-alias Host line must inherit HostName/User/Port")
+    testing.expect(ssh_hosts[1].alias == "web2" && ssh_hosts[1].hostname == "10.0.0.5" && ssh_hosts[1].user == "deploy" && ssh_hosts[1].port == 2222, "second alias on multi-alias Host line must inherit HostName/User/Port")
+    testing.expect(ssh_hosts[2].alias == "db" && ssh_hosts[2].hostname == "db.internal" && ssh_hosts[2].user == "" && ssh_hosts[2].port == 22, "subsequent Host block must have independent fields")
+
+    // 6. UTF-8 safe tail slicing
+    u8s := "ab🚀cd" // 2 + 4 + 2 = 8 bytes
+    testing.expect(gpi_utf8_tail_slice(u8s, 20) == u8s, "tail slice larger than len returns full string")
+    testing.expect(gpi_utf8_tail_slice(u8s, 6) == "🚀cd", "exact char boundary keeps full emoji")
+    testing.expect(gpi_utf8_tail_slice(u8s, 5) == "cd", "mid-emoji cut advances past continuation bytes")
+    testing.expect(gpi_utf8_tail_slice(u8s, 4) == "cd", "mid-emoji cut (byte 2) advances past continuation bytes")
+    testing.expect(gpi_utf8_tail_slice(u8s, 3) == "cd", "mid-emoji cut (byte 3) advances past continuation bytes")
+    testing.expect(gpi_utf8_tail_slice(u8s, 2) == "cd", "ascii boundary preserved")
+
+    // 7. Resource classifier must not misclassify /usr/share/... or ssh as Terminal
+    testing.expect(diag_classify_process("python3", "/usr/bin/python3 /usr/share/app/worker.py") == "Process", "/usr/share/ must not be classified as Terminal")
+    testing.expect(diag_classify_process("ssh", "ssh deploy@example.com") == "Process", "ssh must not be classified as Terminal")
+    testing.expect(diag_classify_process("chromium", "/usr/share/chromium/chrome --headless") == "Browser", "chromium under /usr/share must stay Browser")
+    testing.expect(diag_classify_process("bash", "/bin/bash -i") == "Terminal", "bash classified as Terminal")
+    testing.expect(diag_classify_process("zsh", "-zsh") == "Terminal", "login -zsh classified as Terminal")
+    testing.expect(diag_classify_process("sh", "/bin/sh -c echo hi") == "Terminal", "/bin/sh classified as Terminal")
+    testing.expect(diag_classify_process("tmux: server", "tmux new-session") == "Terminal", "tmux classified as Terminal")
+
+    // 8. Host OS detection returns real OS string
+    hos := diag_host_os()
+    testing.expect(hos == "linux" || hos == "macos", "diag_host_os must report host OS")
+  }
+}
+
+struct TestZipSpec {
+  name: str,
+  data: str,
+}
+
+// Build a valid stored ZIP32 archive (Local Headers + Central Directory + EOCD) in pure Dyn.
+fn build_stored_zip_fixture(entries: []const TestZipSpec) []u8 in region {
+  local_total: usize = 0
+  cd_total: usize = 0
+  for e in entries {
+    local_total += 30 + e.name.len + e.data.len
+    cd_total += 46 + e.name.len
+  }
+  total := local_total + cd_total + 22
+  buf := #alloc([]u8, total)
+  offsets := #alloc([]u32, entries.len)
+  crcs := #alloc([]u32, entries.len)
+
+  pos: usize = 0
+  for e, i in entries {
+    offsets[i] = #cast(u32, pos)
+    dbytes := strings.as_bytes(e.data)
+    nbytes := strings.as_bytes(e.name)
+    crc := hash.crc32(dbytes)
+    crcs[i] = crc
+    // Local file header (30 bytes)
+    test_bin.store_u32_le(buf[pos..], 0x04034B50)
+    test_bin.store_u16_le(buf[pos + 4..], 20)
+    test_bin.store_u16_le(buf[pos + 6..], 0)
+    test_bin.store_u16_le(buf[pos + 8..], 0) // stored
+    test_bin.store_u16_le(buf[pos + 10..], 0)
+    test_bin.store_u16_le(buf[pos + 12..], 0)
+    test_bin.store_u32_le(buf[pos + 14..], crc)
+    test_bin.store_u32_le(buf[pos + 18..], #cast(u32, dbytes.len))
+    test_bin.store_u32_le(buf[pos + 22..], #cast(u32, dbytes.len))
+    test_bin.store_u16_le(buf[pos + 26..], #cast(u16, nbytes.len))
+    test_bin.store_u16_le(buf[pos + 28..], 0)
+    pos += 30
+    for k in 0..nbytes.len { buf[pos + k] = nbytes[k] }
+    pos += nbytes.len
+    for k in 0..dbytes.len { buf[pos + k] = dbytes[k] }
+    pos += dbytes.len
+  }
+
+  cd_start := pos
+  for e, i in entries {
+    dbytes := strings.as_bytes(e.data)
+    nbytes := strings.as_bytes(e.name)
+    // Central directory header (46 bytes)
+    test_bin.store_u32_le(buf[pos..], 0x02014B50)
+    test_bin.store_u16_le(buf[pos + 4..], 20)
+    test_bin.store_u16_le(buf[pos + 6..], 20)
+    test_bin.store_u16_le(buf[pos + 8..], 0)
+    test_bin.store_u16_le(buf[pos + 10..], 0) // stored
+    test_bin.store_u16_le(buf[pos + 12..], 0)
+    test_bin.store_u16_le(buf[pos + 14..], 0)
+    test_bin.store_u32_le(buf[pos + 16..], crcs[i])
+    test_bin.store_u32_le(buf[pos + 20..], #cast(u32, dbytes.len))
+    test_bin.store_u32_le(buf[pos + 24..], #cast(u32, dbytes.len))
+    test_bin.store_u16_le(buf[pos + 28..], #cast(u16, nbytes.len))
+    test_bin.store_u16_le(buf[pos + 30..], 0)
+    test_bin.store_u16_le(buf[pos + 32..], 0)
+    test_bin.store_u16_le(buf[pos + 34..], 0)
+    test_bin.store_u16_le(buf[pos + 36..], 0)
+    test_bin.store_u32_le(buf[pos + 38..], 0)
+    test_bin.store_u32_le(buf[pos + 42..], offsets[i])
+    pos += 46
+    for k in 0..nbytes.len { buf[pos + k] = nbytes[k] }
+    pos += nbytes.len
+  }
+
+  cd_size := pos - cd_start
+  // End of central directory record (22 bytes)
+  test_bin.store_u32_le(buf[pos..], 0x06054B50)
+  test_bin.store_u16_le(buf[pos + 4..], 0)
+  test_bin.store_u16_le(buf[pos + 6..], 0)
+  test_bin.store_u16_le(buf[pos + 8..], #cast(u16, entries.len))
+  test_bin.store_u16_le(buf[pos + 10..], #cast(u16, entries.len))
+  test_bin.store_u32_le(buf[pos + 12..], #cast(u32, cd_size))
+  test_bin.store_u32_le(buf[pos + 16..], #cast(u32, cd_start))
+  test_bin.store_u16_le(buf[pos + 20..], 0)
+  return buf
+}
+
+fn test_native_files_inspect_all_formats() {
+  region {
+    tmp_root := strings.format("/tmp/duet_native_inspect_{}", unix_ms())
+    _ = fs.make_directory_all(tmp_root) catch {}
+    defer { _ = fs.remove_tree_in(tmp_root) catch {} }
+    canon_root := canonical_path(tmp_root)
+
+    // 1. SQLite DB (strictly read-only + pagination + NULL/UTF-8/table switching)
+    db_path := strings.format("{}/sample.db", tmp_root)
+    db := sqlite.open_str(db_path) catch {
+      testing.expect(false, "failed to create temp sqlite db")
+      return
+    }
+    _ = sqlite.execute_str(db, "CREATE TABLE alpha (id INTEGER, name TEXT, score REAL); INSERT INTO alpha VALUES (1, 'Alice 🚀', 9.5), (2, NULL, 4.25); CREATE TABLE beta (k TEXT, v TEXT); INSERT INTO beta VALUES ('k1', 'v1'), ('k2', 'v2');") catch {
+      testing.expect(false, "failed to seed temp sqlite db")
+    }
+    sqlite.close(db)
+
+    sq_j := inspect_file_json(db_path, "auto", "", "", 0)
+    sq_v := json.parse(sq_j) catch nil
+    testing.expect(sq_v != nil && (json.get<bool>(sq_v, "ok") catch false), "sqlite inspect ok")
+    testing.expect((json.get<str>(sq_v, "kind") catch "") == "sqlite", "sqlite kind")
+    testing.expect((json.get<str>(sq_v, "table") catch "") == "alpha", "sqlite defaults to first table alpha")
+    testing.expect((json.get<i64>(sq_v, "total") catch -1) == 2, "sqlite total=2")
+    sq_tables := json.object_get(sq_v, "tables")
+    testing.expect(json.count(sq_tables) == 2, "sqlite lists 2 tables")
+    sq_cols := json.object_get(sq_v, "columns")
+    testing.expect(json.count(sq_cols) == 3 && (json.as<str>(json.at(sq_cols, 1)) catch "") == "name", "sqlite columns match")
+    sq_rows := json.object_get(sq_v, "rows")
+    testing.expect(json.count(sq_rows) == 2, "sqlite 2 rows")
+    testing.expect((json.as<str>(json.at(json.at(sq_rows, 0), 1)) catch "") == "Alice 🚀", "sqlite utf8 text preserved")
+    testing.expect((json.as<str>(json.at(json.at(sq_rows, 1), 1)) catch "") == "NULL", "sqlite NULL formatted as NULL")
+
+    sq_b := inspect_file_json(db_path, "sqlite", "", "beta", 1)
+    sq_bv := json.parse(sq_b) catch nil
+    testing.expect(sq_bv != nil && (json.get<str>(sq_bv, "table") catch "") == "beta", "sqlite switches to beta")
+    testing.expect((json.get<i64>(sq_bv, "offset") catch -1) == 1, "sqlite offset=1")
+    sq_brows := json.object_get(sq_bv, "rows")
+    testing.expect(json.count(sq_brows) == 1 && (json.as<str>(json.at(json.at(sq_brows, 0), 0)) catch "") == "k2", "sqlite offset row matches")
+
+    // 2. CSV & TSV (RFC-4180 quotes, commas, escaped quotes, embedded newlines, BOM)
+    csv_path := strings.format("{}/data.csv", tmp_root)
+    csv_content := "name,note,qty\r\n\"Smith, Alice\",\"He said \"\"hi\"\"\nline2\",42\r\nBob,plain,7\n"
+    _ = fs.write_text(csv_path, csv_content) catch {}
+    csv_j := inspect_file_json(csv_path, "auto", "", "", 0)
+    csv_v := json.parse(csv_j) catch nil
+    testing.expect(csv_v != nil && (json.get<bool>(csv_v, "ok") catch false), "csv inspect ok")
+    testing.expect((json.get<str>(csv_v, "kind") catch "") == "spreadsheet", "csv kind=spreadsheet")
+    testing.expect((json.get<str>(csv_v, "sheet") catch "") == "data.csv", "csv sheet=basename")
+    csv_rows := json.object_get(csv_v, "rows")
+    testing.expect(json.count(csv_rows) == 3, "csv parsed 3 rows")
+    testing.expect((json.as<str>(json.at(json.at(csv_rows, 1), 0)) catch "") == "Smith, Alice", "csv comma inside quotes")
+    testing.expect((json.as<str>(json.at(json.at(csv_rows, 1), 1)) catch "") == "He said \"hi\"\nline2", "csv escaped quote and embedded newline")
+    testing.expect((json.as<str>(json.at(json.at(csv_rows, 2), 2)) catch "") == "7", "csv third row value")
+
+    tsv_path := strings.format("{}/items.tsv", tmp_root)
+    _ = fs.write_text(tsv_path, "col1\tcol2\na\tb\n") catch {}
+    tsv_j := inspect_file_json(tsv_path, "auto", "", "", 0)
+    tsv_v := json.parse(tsv_j) catch nil
+    testing.expect(tsv_v != nil && (json.get<bool>(tsv_v, "ok") catch false), "tsv inspect ok")
+    tsv_rows := json.object_get(tsv_v, "rows")
+    testing.expect(json.count(tsv_rows) == 2 && (json.as<str>(json.at(json.at(tsv_rows, 1), 1)) catch "") == "b", "tsv cells parsed")
+
+    // 3. Jupyter Notebook (.ipynb)
+    nb_path := strings.format("{}/demo.ipynb", tmp_root)
+    nb_json := `{"cells":[{"cell_type":"markdown","source":["# Title\n","Intro"]},{"cell_type":"code","source":"print(42)","outputs":[{"output_type":"stream","text":["42\n"]},{"output_type":"execute_result","data":{"text/plain":["result=42"]}},{"output_type":"display_data","data":{"image/png":"iVBORw0KGgo="}},{"output_type":"error","ename":"ValueError","evalue":"bad input"}]}]}`
+    _ = fs.write_text(nb_path, nb_json) catch {}
+    nb_res := inspect_file_json(nb_path, "auto", "", "", 0)
+    nb_v := json.parse(nb_res) catch nil
+    testing.expect(nb_v != nil && (json.get<bool>(nb_v, "ok") catch false), "ipynb inspect ok")
+    testing.expect((json.get<str>(nb_v, "kind") catch "") == "notebook", "ipynb kind=notebook")
+    nb_cells := json.object_get(nb_v, "cells")
+    testing.expect(json.count(nb_cells) == 2, "ipynb 2 cells")
+    testing.expect((json.get<str>(json.at(nb_cells, 0), "source") catch "") == "# Title\nIntro", "ipynb array source joined")
+    nb_outs := json.object_get(json.at(nb_cells, 1), "outputs")
+    testing.expect(json.count(nb_outs) == 4, "ipynb 4 outputs (stream, text/plain, image/png, error)")
+    testing.expect((json.as<str>(json.at(nb_outs, 0)) catch "") == "42\n", "ipynb stream output")
+    testing.expect((json.as<str>(json.at(nb_outs, 1)) catch "") == "result=42", "ipynb text/plain output")
+    testing.expect((json.as<str>(json.at(nb_outs, 2)) catch "") == "[image/png output]", "ipynb image/png placeholder")
+    testing.expect((json.as<str>(json.at(nb_outs, 3)) catch "") == "ValueError: bad input", "ipynb error output")
+
+    // 4. ZIP Archive (list + entry extract)
+    zip_entries: [3]TestZipSpec = [
+      TestZipSpec{ name: "src/", data: "" },
+      TestZipSpec{ name: "src/hello.txt", data: "Hello from native ZIP!" },
+      TestZipSpec{ name: "README.md", data: "# Readme" },
+    ]
+    zip_path := strings.format("{}/bundle.zip", tmp_root)
+    _ = fs.write_all(zip_path, build_stored_zip_fixture(zip_entries[..])) catch {}
+    zp_list := inspect_file_json(zip_path, "archive", "", "", 0)
+    zp_v := json.parse(zp_list) catch nil
+    testing.expect(zp_v != nil && (json.get<bool>(zp_v, "ok") catch false), "zip list ok")
+    testing.expect((json.get<str>(zp_v, "kind") catch "") == "archive", "zip kind=archive")
+    zp_ents := json.object_get(zp_v, "entries")
+    testing.expect(json.count(zp_ents) == 3, "zip lists 3 entries")
+    testing.expect((json.get<bool>(json.at(zp_ents, 0), "is_dir") catch false), "zip dir entry flagged")
+    testing.expect((json.get<str>(json.at(zp_ents, 1), "name") catch "") == "src/hello.txt", "zip file entry name")
+
+    zp_ent := inspect_file_json(zip_path, "archive", "src/hello.txt", "", 0)
+    zp_ev := json.parse(zp_ent) catch nil
+    testing.expect(zp_ev != nil && (json.get<bool>(zp_ev, "ok") catch false), "zip entry extract ok")
+    testing.expect((json.get<str>(zp_ev, "kind") catch "") == "archive_entry", "zip entry kind")
+    testing.expect((json.get<str>(zp_ev, "text") catch "") == "Hello from native ZIP!", "zip entry text exact")
+
+    // 5. DOCX & ODT
+    docx_entries: [1]TestZipSpec = [
+      TestZipSpec{
+        name: "word/document.xml",
+        data: `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello &amp; welcome &#x1F680;</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph &lt;ok&gt;</w:t></w:r></w:p></w:body></w:document>`,
+      },
+    ]
+    docx_path := strings.format("{}/report.docx", tmp_root)
+    _ = fs.write_all(docx_path, build_stored_zip_fixture(docx_entries[..])) catch {}
+    dx_res := inspect_file_json(docx_path, "auto", "", "", 0)
+    dx_v := json.parse(dx_res) catch nil
+    testing.expect(dx_v != nil && (json.get<bool>(dx_v, "ok") catch false), "docx inspect ok")
+    testing.expect((json.get<str>(dx_v, "kind") catch "") == "document", "docx kind=document")
+    dx_ps := json.object_get(dx_v, "paragraphs")
+    testing.expect(json.count(dx_ps) == 2, "docx 2 paragraphs")
+    testing.expect((json.as<str>(json.at(dx_ps, 0)) catch "") == "Hello & welcome 🚀", "docx entities decoded")
+    testing.expect((json.as<str>(json.at(dx_ps, 1)) catch "") == "Second paragraph <ok>", "docx second paragraph")
+
+    odt_entries: [1]TestZipSpec = [
+      TestZipSpec{
+        name: "content.xml",
+        data: `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>ODT line one</text:p></office:text></office:body></office:document-content>`,
+      },
+    ]
+    odt_path := strings.format("{}/notes.odt", tmp_root)
+    _ = fs.write_all(odt_path, build_stored_zip_fixture(odt_entries[..])) catch {}
+    odt_v := json.parse(inspect_file_json(odt_path, "auto", "", "", 0)) catch nil
+    testing.expect(odt_v != nil && (json.get<bool>(odt_v, "ok") catch false), "odt inspect ok")
+    testing.expect((json.as<str>(json.at(json.object_get(odt_v, "paragraphs"), 0)) catch "") == "ODT line one", "odt paragraph extracted")
+
+    // 6. PPTX (verify numeric slide sorting: slide1, slide2, slide10)
+    pptx_entries: [3]TestZipSpec = [
+      TestZipSpec{ name: "ppt/slides/slide10.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Tenth Slide</a:t></p:sld>` },
+      TestZipSpec{ name: "ppt/slides/slide1.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Title Slide</a:t><a:t>Subtitle</a:t></p:sld>` },
+      TestZipSpec{ name: "ppt/slides/slide2.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Second Slide</a:t></p:sld>` },
+    ]
+    pptx_path := strings.format("{}/deck.pptx", tmp_root)
+    _ = fs.write_all(pptx_path, build_stored_zip_fixture(pptx_entries[..])) catch {}
+    px_v := json.parse(inspect_file_json(pptx_path, "auto", "", "", 0)) catch nil
+    testing.expect(px_v != nil && (json.get<bool>(px_v, "ok") catch false), "pptx inspect ok")
+    testing.expect((json.get<str>(px_v, "kind") catch "") == "slides", "pptx kind=slides")
+    px_slides := json.object_get(px_v, "slides")
+    testing.expect(json.count(px_slides) == 3, "pptx 3 slides")
+    testing.expect((json.get<str>(json.at(px_slides, 0), "text") catch "") == "Title Slide\nSubtitle", "pptx slide 1 text")
+    testing.expect((json.get<str>(json.at(px_slides, 1), "text") catch "") == "Second Slide", "pptx slide 2 before slide 10")
+    testing.expect((json.get<str>(json.at(px_slides, 2), "text") catch "") == "Tenth Slide", "pptx slide 10 last")
+
+    // 7. XLSX (workbook.xml + rels + sharedStrings + inlineStr + multi-sheet switching)
+    xlsx_entries: [5]TestZipSpec = [
+      TestZipSpec{
+        name: "xl/workbook.xml",
+        data: `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Details" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+      },
+      TestZipSpec{
+        name: "xl/_rels/workbook.xml.rels",
+        data: `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>`,
+      },
+      TestZipSpec{
+        name: "xl/sharedStrings.xml",
+        data: `<?xml version="1.0"?><sst><si><t>Product</t></si><si><t>Widget &amp; Co</t></si></sst>`,
+      },
+      TestZipSpec{
+        name: "xl/worksheets/sheet1.xml",
+        data: `<?xml version="1.0"?><worksheet><sheetData><row><c t="s"><v>0</v></c><c t="inlineStr"><is><t>Price</t></is></c></row><row><c t="s"><v>1</v></c><c><v>99.5</v></c></row></sheetData></worksheet>`,
+      },
+      TestZipSpec{
+        name: "xl/worksheets/sheet2.xml",
+        data: `<?xml version="1.0"?><worksheet><sheetData><row><c t="inlineStr"><is><t>DetailKey</t></is></c><c><v>777</v></c></row></sheetData></worksheet>`,
+      },
+    ]
+    xlsx_path := strings.format("{}/book.xlsx", tmp_root)
+    _ = fs.write_all(xlsx_path, build_stored_zip_fixture(xlsx_entries[..])) catch {}
+    xl_v := json.parse(inspect_file_json(xlsx_path, "auto", "", "", 0)) catch nil
+    testing.expect(xl_v != nil && (json.get<bool>(xl_v, "ok") catch false), "xlsx inspect ok")
+    testing.expect((json.get<str>(xl_v, "kind") catch "") == "spreadsheet", "xlsx kind=spreadsheet")
+    testing.expect((json.get<str>(xl_v, "sheet") catch "") == "Summary", "xlsx default sheet=Summary")
+    xl_rows := json.object_get(xl_v, "rows")
+    testing.expect(json.count(xl_rows) == 2, "xlsx sheet1 2 rows")
+    testing.expect((json.as<str>(json.at(json.at(xl_rows, 0), 0)) catch "") == "Product", "xlsx shared string 0")
+    testing.expect((json.as<str>(json.at(json.at(xl_rows, 0), 1)) catch "") == "Price", "xlsx inlineStr")
+    testing.expect((json.as<str>(json.at(json.at(xl_rows, 1), 0)) catch "") == "Widget & Co", "xlsx shared string entity decoded")
+    testing.expect((json.as<str>(json.at(json.at(xl_rows, 1), 1)) catch "") == "99.5", "xlsx numeric cell")
+
+    xl2_v := json.parse(inspect_file_json(xlsx_path, "auto", "", "Details", 0)) catch nil
+    testing.expect(xl2_v != nil && (json.get<str>(xl2_v, "sheet") catch "") == "Details", "xlsx switched to Details")
+    testing.expect((json.as<str>(json.at(json.at(json.object_get(xl2_v, "rows"), 0), 1)) catch "") == "777", "xlsx sheet2 cell")
+
+    // 8. EPUB (META-INF/container.xml -> OPF spine ordering + HTML/script/style stripping)
+    epub_entries: [4]TestZipSpec = [
+      TestZipSpec{
+        name: "META-INF/container.xml",
+        data: `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+      },
+      TestZipSpec{
+        name: "OEBPS/content.opf",
+        data: `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="c1" href="ch1.xhtml"/><item id="c2" href="ch2.xhtml"/></manifest><spine><itemref idref="c2"/><itemref idref="c1"/></spine></package>`,
+      },
+      TestZipSpec{
+        name: "OEBPS/ch1.xhtml",
+        data: `<!DOCTYPE html><html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Chapter One</h1><p>Alpha &amp;&nbsp;Beta</p></body></html>`,
+      },
+      TestZipSpec{
+        name: "OEBPS/ch2.xhtml",
+        data: `<!DOCTYPE html><html><body><p>Prologue First</p></body></html>`,
+      },
+    ]
+    epub_path := strings.format("{}/book.epub", tmp_root)
+    _ = fs.write_all(epub_path, build_stored_zip_fixture(epub_entries[..])) catch {}
+    ep_v := json.parse(inspect_file_json(epub_path, "auto", "", "", 0)) catch nil
+    testing.expect(ep_v != nil && (json.get<bool>(ep_v, "ok") catch false), "epub inspect ok")
+    testing.expect((json.get<str>(ep_v, "kind") catch "") == "epub", "epub kind=epub")
+    ep_ch := json.object_get(ep_v, "chapters")
+    testing.expect(json.count(ep_ch) == 2, "epub 2 chapters")
+    testing.expect((json.get<str>(json.at(ep_ch, 0), "name") catch "") == "ch2.xhtml", "epub respects OPF spine order")
+    testing.expect((json.get<str>(json.at(ep_ch, 0), "text") catch "") == "Prologue First", "epub first spine text")
+    ch1_txt := json.get<str>(json.at(ep_ch, 1), "text") catch ""
+    testing.expect(ch1_txt == "Chapter One Alpha & Beta", "epub strips script/style and decodes entities")
+
+    // 9. Tarballs (.tar.gz and .tar.xz) + GNU/BSD tar -tvf line parser
+    gnu_e := fi_parse_tar_tvf_line("-rw-r--r-- alice/staff      1234 2026-05-01 10:30 dir/my file.txt")
+    testing.expect(gnu_e.ok && !gnu_e.is_dir && gnu_e.size == 1234 && gnu_e.name == "dir/my file.txt", "GNU tar -tvf line parsed")
+    bsd_e := fi_parse_tar_tvf_line("drwxr-xr-x  0 root   wheel       0 Jan  1 12:00 sub dir/")
+    testing.expect(bsd_e.ok && bsd_e.is_dir && bsd_e.size == 0 && bsd_e.name == "sub dir/", "BSD tar -tvf dir line parsed")
+    sym_e := fi_parse_tar_tvf_line("lrwxrwxrwx alice/staff         0 2026-05-01 10:30 link_a -> target_b")
+    testing.expect(sym_e.ok && !sym_e.is_dir && sym_e.name == "link_a", "tar symlink strips target arrow")
+
+    tar_exe := process.find_executable("tar") catch ""
+    if tar_exe.len > 0 {
+      _ = fs.write_text(strings.format("{}/tar_hello.txt", tmp_root), "hello from tarball") catch {}
+      tgz_path := strings.format("{}/sample.tar.gz", tmp_root)
+      mk_tgz: [6]str = [tar_exe, "-czf", tgz_path, "-C", tmp_root, "tar_hello.txt"]
+      mk_cap := run_lab_cmd_timeout(tar_exe, mk_tgz[..], tmp_root, 64 * KiB, 10) catch { break CmdCaptured{} }
+      if mk_cap.exit.code == 0 {
+        tgz_v := json.parse(inspect_file_json(tgz_path, "archive", "", "", 0)) catch nil
+        testing.expect(tgz_v != nil && (json.get<bool>(tgz_v, "ok") catch false), "tar.gz list ok")
+        testing.expect(json.count(json.object_get(tgz_v, "entries")) == 1, "tar.gz has 1 entry")
+        tgz_ev := json.parse(inspect_file_json(tgz_path, "archive", "tar_hello.txt", "", 0)) catch nil
+        testing.expect(tgz_ev != nil && (json.get<str>(tgz_ev, "text") catch "") == "hello from tarball", "tar.gz entry extracted")
+      }
+      xz_exe := process.find_executable("xz") catch ""
+      if xz_exe.len > 0 {
+        txz_path := strings.format("{}/sample.tar.xz", tmp_root)
+        mk_txz: [6]str = [tar_exe, "-cJf", txz_path, "-C", tmp_root, "tar_hello.txt"]
+        xz_cap := run_lab_cmd_timeout(tar_exe, mk_txz[..], tmp_root, 64 * KiB, 10) catch { break CmdCaptured{} }
+        if xz_cap.exit.code == 0 {
+          txz_v := json.parse(inspect_file_json(txz_path, "archive", "", "", 0)) catch nil
+          testing.expect(txz_v != nil && (json.get<bool>(txz_v, "ok") catch false), "tar.xz list ok")
+          testing.expect(json.count(json.object_get(txz_v, "entries")) == 1, "tar.xz has 1 entry")
+        }
+      }
+    }
+
+    // 10. Security: sensitive path & traversal/symlink rejection + tar entry option injection guard
+    testing.expect(inspect_resolve_workspace_path(canon_root, "data.csv").len > 0, "normal workspace file allowed")
+    testing.expect(inspect_resolve_workspace_path(canon_root, "../etc/passwd").len == 0, "traversal rejected")
+    testing.expect(inspect_resolve_workspace_path(canon_root, ".git/HEAD").len == 0, ".git rejected")
+    testing.expect(inspect_resolve_workspace_path(canon_root, ".duet/secrets/key").len == 0, ".duet rejected")
+    testing.expect(inspect_resolve_workspace_path(canon_root, ".jj/repo").len == 0, ".jj rejected")
+    testing.expect(inspect_resolve_workspace_path(canon_root, ".env").len == 0, ".env rejected")
+    testing.expect(inspect_resolve_workspace_path(canon_root, ".env.production").len == 0, ".env.* rejected")
+    testing.expect(!fi_is_safe_tar_entry("--checkpoint=1"), "tar option injection rejected")
+    testing.expect(fi_is_safe_tar_entry("src/main.dyn"), "normal tar entry accepted")
+    // Zip-bomb guard: entry exceeding uncompressed size budget must fail before decompression
+    bomb_ent := fi_zip.Entry{ uncompressed_size: 16 * MiB, compressed_size: 16 }
+    bomb_blocked := false
+    empty_b: []u8
+    _ = fi_zip_extract_bounded(bomb_ent, 2 * MiB) catch {
+      bomb_blocked = true
+      break empty_b
+    }
+    testing.expect(bomb_blocked, "zip-bomb entry exceeding uncompressed budget must be rejected")
   }
 }

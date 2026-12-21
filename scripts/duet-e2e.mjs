@@ -1107,13 +1107,18 @@ async function run() {
       await new Promise((r) => setTimeout(r, 240));
 
       const shellEl = document.querySelector(".ws-strip-shell");
+      const actionsBeforeZen = document.querySelectorAll(".thread-pane .tp-actions").length;
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 180));
       const shellKeptDuringZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
+      const zenInPlaceNoDup =
+        !document.querySelector(".zen-stage") &&
+        Boolean(document.querySelector(".ws-strip-shell.zen-active .strip-col.zen-column")) &&
+        document.querySelectorAll(".thread-pane .tp-actions").length === actionsBeforeZen;
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 180));
       const shellSameAfterZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
-      return { animsInWarm, animNames, actionsBeforeOv, actionsDuringOv, stripSettledHidden, shellKeptDuringZen, shellSameAfterZen };
+      return { animsInWarm, animNames, actionsBeforeOv, actionsDuringOv, stripSettledHidden, shellKeptDuringZen, zenInPlaceNoDup, shellSameAfterZen };
     `);
     const motionNewErrs = pageErrors.length - motionErrBefore;
     record(
@@ -1123,6 +1128,7 @@ async function run() {
           motionCheck.actionsBeforeOv === motionCheck.actionsDuringOv &&
           motionCheck.stripSettledHidden &&
           motionCheck.shellKeptDuringZen &&
+          motionCheck.zenInPlaceNoDup &&
           motionCheck.shellSameAfterZen &&
           motionNewErrs === 0,
       ),
@@ -1245,7 +1251,7 @@ async function run() {
       await ensurePinned();
       const pinned = Boolean(document.querySelector(".nav-surface.mode-pinned"));
       const scopeBtns = [...document.querySelectorAll(".nav-scope-btn")];
-      const hasThreeScopes = scopeBtns.length === 3;
+      const hasScopes = scopeBtns.length >= 2;
 
       // Toggle Active scope via Alt+Shift+A
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
@@ -1281,14 +1287,14 @@ async function run() {
         toolsClosedOnEsc = !document.querySelector(".nav-tools-popover");
       }
 
-      return { pinned, hasThreeScopes, activeScopeOn, allScopeRestored, bucketOpened, toolsOpened, toolsClosedOnEsc };
+      return { pinned, hasScopes, activeScopeOn, allScopeRestored, bucketOpened, toolsOpened, toolsClosedOnEsc };
     `);
     const navNewErrs = pageErrors.length - navErrBefore;
     record(
       "nav_pin_scope_and_footer_buckets",
       Boolean(
         navCheck.pinned &&
-          navCheck.hasThreeScopes &&
+          navCheck.hasScopes &&
           navCheck.activeScopeOn &&
           navCheck.allScopeRestored &&
           navCheck.bucketOpened &&

@@ -245,8 +245,11 @@ fn is_sensitive_rel_path(rel_path: str) bool {
 fn is_sensitive_canon_path(canon: str) bool in region {
   if canon.len == 0 || is_forbidden_system_dir(canon) { return true }
   low := strings.ascii_lower(canon)
+  if has_forbidden_duet_segment(low) { return true }
   if strings.contains(low, "/.git/") || strings.ends_with(low, "/.git") { return true }
-  if strings.ends_with(low, "/duet.dcf") { return true }
+  if strings.contains(low, "/.jj/") || strings.ends_with(low, "/.jj") { return true }
+  if strings.contains(low, "/.env/") || strings.ends_with(low, "/.env") || strings.contains(low, "/.env.") { return true }
+  if strings.ends_with(low, "/duet.dcf") || strings.ends_with(low, "/.duet.dcf") { return true }
   return false
 }
 
