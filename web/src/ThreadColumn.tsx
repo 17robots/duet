@@ -559,7 +559,7 @@ export interface ThreadPaneProps {
   onApprove: (stepId: string, note: string) => void;
   onReject: (stepId: string, note: string) => void;
   onRetry: (stepId: string, note: string) => void;
-  onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void;
+  onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void | Promise<void>;
   onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
   threadBudgetMicros?: number;
   onOpenGuestShare?: (runId: string, title: string) => void;
@@ -588,6 +588,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     text: string;
     attachments: ParsedAttachment[];
   } | null>(null);
+  const [sendError, setSendError] = createSignal("");
+  let hydratedRunId = props.detail.run.id;
+  let hydratedStepIds = new Set(props.detail.steps.map((s) => s.step_id));
+  let hydratedMaxSeq = props.detail.steps.reduce((m, s) => Math.max(m, s.seq), 0);
   const [composerProvider, setComposerProvider] = createSignal(
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
@@ -1726,14 +1730,26 @@ export function ThreadPane(props: ThreadPaneProps) {
     const last = list.length > 0 ? list[list.length - 1] : null;
     const evs = events();
     const lastEv = evs.length > 0 ? evs[evs.length - 1] : null;
+    const opt = optimisticMsg();
     return (
       list.length * 97 +
       (last ? last.prompt.length + last.output.length + last.status.length * 17 : 0) +
       evs.length * 7 +
       (lastEv?.id ?? 0) * 13 +
-      (lastEv?.text.length ?? 0)
+      (lastEv?.text.length ?? 0) +
+      (opt ? 100003 + opt.text.length : 0)
     );
   });
+
+  const smoothScrollToBottom = () => {
+    setStickBottom(true);
+    setHasUnreadBelow(false);
+    requestAnimationFrame(() => {
+      if (!streamRef) return;
+      programmaticScrollUntil = performance.now() + 360;
+      streamRef.scrollTo({ top: streamRef.scrollHeight, behavior: "smooth" });
+    });
+  };
 
   const scrollToLastUserMessage = (): boolean => {
     if (!streamRef) return false;
@@ -2422,7 +2438,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!res || res.ok) return;
     const prompt = `The verification check \`${res.command}\` failed (exit ${res.exit_code}). Please diagnose and fix the failure:\n\n\`\`\`\n${res.output.slice(-6000)}\n\`\`\``;
     setVerifyResult(null);
-    props.onSteer(prompt, composerProvider(), composerModel(), composerEffort(), composerMode());
+    void Promise.resolve(
+      props.onSteer(prompt, composerProvider(), composerModel(), composerEffort(), composerMode()),
+    ).catch(() => {});
   };
 
   const threadUsage = createMemo(() => {
@@ -2658,39 +2676,58 @@ export function ThreadPane(props: ThreadPaneProps) {
   const handleSendWithText = (rawText: string, opts?: { invertFollowUp?: boolean }) => {
     const note = rawText.trim();
     if (!note) return;
+    const targetRunId = run().id;
+    const prevComposerText = composerText();
+    setSendError("");
     recordPromptHistory(note);
-    setStickBottom(true);
     setGhostSuggestion("");
     const running = isActiveRun();
     const mode = resolveSendMode(Boolean(opts?.invertFollowUp));
     if (running && mode === "queue") {
+      setStickBottom(true);
       props.onQueueMessage(note);
       return;
     }
     setOptimisticMsg({ text: note, attachments: [] });
+    smoothScrollToBottom();
+    const invokeSteer = () =>
+      Promise.resolve()
+        .then(() =>
+          props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode()),
+        )
+        .catch((err) => {
+          if (run().id !== targetRunId) return;
+          setOptimisticMsg(null);
+          if (!composerText().trim()) {
+            setComposerText(prevComposerText || note);
+          }
+          setSendError(err instanceof Error ? err.message : "Failed to send message");
+        });
     if (running && mode === "steer") {
       void api
-        .cancelRun(run().id)
+        .cancelRun(targetRunId)
         .catch(() => {})
         .finally(() => {
-          props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode());
+          if (run().id !== targetRunId) return;
+          void invokeSteer();
         });
     } else {
-      props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode());
+      void invokeSteer();
     }
   };
 
   const handleSend = (opts?: { invertFollowUp?: boolean }) => {
-    const note = composerText().trim();
-    const tags = composerTags();
-    if (!note && tags.length === 0) return;
+    const prevText = composerText();
+    const prevTags = composerTags();
+    const prevReply = replyingTo();
+    const note = prevText.trim();
+    if (!note && prevTags.length === 0) return;
     const targetRunId = run().id;
-    const replyCtx = replyingTo();
-    const effectiveNote = replyCtx
-      ? `> Replying to: "${replyCtx.excerpt}"\n\n${note}`
+    const effectiveNote = prevReply
+      ? `> Replying to: "${prevReply.excerpt}"\n\n${note}`
       : note;
+    setSendError("");
     recordPromptHistory(note);
-    setStickBottom(true);
     setComposerText("");
     setComposerTags([]);
     setReplyingTo(null);
@@ -2712,25 +2749,50 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!shouldQueue) {
       setOptimisticMsg({
         text: effectiveNote,
-        attachments: tagsToParsedAttachments(tags),
+        attachments: tagsToParsedAttachments(prevTags),
       });
+      smoothScrollToBottom();
+    } else {
+      setStickBottom(true);
     }
-    void buildTaggedPrompt(effectiveNote, tags, cwd).then((finalText) => {
+    const restoreDraftOnError = (err: unknown) => {
       if (run().id !== targetRunId) return;
-      if (shouldQueue) {
-        props.onQueueMessage(finalText);
-      } else if (shouldInterruptSteer) {
-        void api
-          .cancelRun(targetRunId)
-          .catch(() => {})
-          .finally(() => {
-            if (run().id !== targetRunId) return;
-            props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
-          });
-      } else {
-        props.onSteer(finalText, composerProvider(), composerModel(), composerEffort(), composerMode());
-      }
-    });
+      setOptimisticMsg(null);
+      setComposerText(prevText);
+      setComposerTags(prevTags);
+      setReplyingTo(prevReply);
+      setSendError(err instanceof Error ? err.message : "Failed to send message");
+    };
+    const invokeSteer = (finalText: string) =>
+      Promise.resolve()
+        .then(() =>
+          props.onSteer(
+            finalText,
+            composerProvider(),
+            composerModel(),
+            composerEffort(),
+            composerMode(),
+          ),
+        )
+        .catch(restoreDraftOnError);
+    void buildTaggedPrompt(effectiveNote, prevTags, cwd)
+      .then((finalText) => {
+        if (run().id !== targetRunId) return;
+        if (shouldQueue) {
+          props.onQueueMessage(finalText);
+        } else if (shouldInterruptSteer) {
+          void api
+            .cancelRun(targetRunId)
+            .catch(() => {})
+            .finally(() => {
+              if (run().id !== targetRunId) return;
+              void invokeSteer(finalText);
+            });
+        } else {
+          void invokeSteer(finalText);
+        }
+      })
+      .catch(restoreDraftOnError);
   };
 
   const reorderQueuedItem = (fromIdx: number, toIdx: number) => {
@@ -4833,11 +4895,23 @@ export function ThreadPane(props: ThreadPaneProps) {
                 const targetId = unreadStepId();
                 return Boolean(targetId && step().step_id === targetId);
               };
+              const isFreshStep = () => {
+                const rid = run().id;
+                if (hydratedRunId !== rid) {
+                  const list = steps();
+                  hydratedRunId = rid;
+                  hydratedStepIds = new Set(list.map((x) => x.step_id));
+                  hydratedMaxSeq = list.reduce((m, x) => Math.max(m, x.seq), 0);
+                  return false;
+                }
+                const cur = step();
+                return !hydratedStepIds.has(cur.step_id) && cur.seq > hydratedMaxSeq;
+              };
 
               return (
                 <div
                   data-turn-id={step().step_id}
-                  class={`turn-block st-${step().status} ${isFindHit() ? "find-hit-active" : ""}`}
+                  class={`turn-block st-${step().status} ${isFreshStep() ? "turn-enter-slide" : ""} ${isFindHit() ? "find-hit-active" : ""}`}
                 >
                   <Show when={showUnreadDivider()}>
                     <div class="unread-turn-divider" aria-label="New unread turns below">
@@ -5067,13 +5141,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
                           onSubmitInlinePrompt={(formatted) => {
-                            props.onSteer(
-                              formatted,
-                              composerProvider(),
-                              composerModel(),
-                              composerEffort(),
-                              composerMode(),
-                            );
+                            void Promise.resolve(
+                              props.onSteer(
+                                formatted,
+                                composerProvider(),
+                                composerModel(),
+                                composerEffort(),
+                                composerMode(),
+                              ),
+                            ).catch(() => {});
                           }}
                         />
                       );
@@ -5404,13 +5480,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                                     JSON.stringify({ answers: ans }),
                                   );
                                   if (isT3Synced() && formattedText) {
-                                    props.onSteer(
-                                      formattedText,
-                                      composerProvider(),
-                                      composerModel(),
-                                      composerEffort(),
-                                      composerMode(),
-                                    );
+                                    void Promise.resolve(
+                                      props.onSteer(
+                                        formattedText,
+                                        composerProvider(),
+                                        composerModel(),
+                                        composerEffort(),
+                                        composerMode(),
+                                      ),
+                                    ).catch(() => {});
                                   }
                                 }}
                                 onDismiss={
@@ -5510,12 +5588,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                   onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
                 />
                 <div class="optimistic-think">
-                  <span class="t3-dots" aria-hidden="true">
+                  <span class="wave-dots" aria-hidden="true">
                     <span />
                     <span />
                     <span />
                   </span>
-                  <span class="t3-shimmer-text">Sending…</span>
+                  <span class="shimmer-text">Thinking…</span>
                 </div>
               </div>
             )}
@@ -5854,13 +5932,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                             JSON.stringify({ answers: ans }),
                           );
                           if (isT3Synced() && formattedText) {
-                            props.onSteer(
-                              formattedText,
-                              composerProvider(),
-                              composerModel(),
-                              composerEffort(),
-                              composerMode(),
-                            );
+                            void Promise.resolve(
+                              props.onSteer(
+                                formattedText,
+                                composerProvider(),
+                                composerModel(),
+                                composerEffort(),
+                                composerMode(),
+                              ),
+                            ).catch(() => {});
                           }
                         }}
                         onDismiss={
@@ -6078,6 +6158,19 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </Show>
 
+          <Show when={sendError()}>
+            <div class="composer-send-error" role="alert">
+              <span>{sendError()}</span>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => setSendError("")}
+              >
+                Dismiss
+              </button>
+            </div>
+          </Show>
+
           <form
             ref={composerFormRef}
             class="tp-composer"
@@ -6104,7 +6197,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               attachPulse={attachPulse()}
               voiceInterim={voiceInterim()}
               onPreviewImage={props.onPreviewImage}
-              onValueChange={(val) => setComposerText(val)}
+              onValueChange={(val) => {
+                setComposerText(val);
+                if (sendError()) setSendError("");
+              }}
               onTagsChange={(nextTags) => setComposerTags(nextTags)}
               onBuiltinCommand={(cmd, arg) => {
                 if (cmd === "delegate") {

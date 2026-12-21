@@ -49,6 +49,8 @@ export interface DraftState {
   tags: ContextTag[];
   cwd: string;
   launching: boolean;
+  submittedPrompt?: string;
+  submittedTags?: ContextTag[];
   sideOf?: {
     parentRunId: string;
     parentTitle: string;

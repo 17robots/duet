@@ -511,6 +511,11 @@ struct PrSummary {
   url: str,
   updated_at: str,
   is_draft: bool,
+  checks_passed: i64,
+  checks_failed: i64,
+  checks_pending: i64,
+  checks_total: i64,
+  labels: []str,
 }
 
 struct PrListResponse {

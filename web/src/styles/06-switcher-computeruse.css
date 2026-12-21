@@ -1767,9 +1767,54 @@
   background: rgba(15, 23, 42, 0.035);
 }
 
-[data-theme="paper"] .composer-code-ta,
-[data-theme="paper"] .shimmer-text {
+[data-theme="paper"] .composer-code-ta {
   color: #0f172a;
+}
+
+[data-theme="paper"] .shimmer-text {
+  color: #64748b;
+  background-image: linear-gradient(
+    90deg,
+    #64748b 0%,
+    #64748b 34%,
+    #0f172a 50%,
+    #64748b 66%,
+    #64748b 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+}
+
+[data-theme="paper"] .shimmer-text-soft {
+  color: #7c8798;
+  background-image: linear-gradient(
+    90deg,
+    #7c8798 0%,
+    #7c8798 34%,
+    #1e293b 50%,
+    #7c8798 66%,
+    #7c8798 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+}
+
+[data-theme="paper"] .t3-think-trigger.is-settled {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+[data-theme="paper"] .t3-work-summary:hover,
+[data-theme="paper"] .t3-work-cmd:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+[data-theme="paper"] .t3-work-cmd {
+  background: rgba(15, 23, 42, 0.03);
 }
 
 [data-theme="paper"] .wf-save-btn,

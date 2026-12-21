@@ -18,6 +18,7 @@ import React, {
   useState,
 } from "react";
 import {
+  ActivityIndicator,
   Alert,
   AppState,
   Image,
@@ -218,6 +219,7 @@ export const ThreadComposer = memo(
       setActionErr: onSetActionErr,
     } = useThreadActions();
     const hasRun = Boolean(runId);
+    const isOptimisticRun = runId.startsWith("opt-run-");
 
     // Composer-local state: keystrokes & cursor changes never re-render ThreadScreen!
     const [reply, setReply] = useState("");
@@ -347,11 +349,13 @@ export const ThreadComposer = memo(
 
     // Preserve per-thread composer drafts across thread switches
     useEffect(() => {
+      if (isOptimisticRun) return;
       const key = runId || "__blank__";
       draftsByRunRef.current[key] = reply;
-    }, [reply, runId]);
+    }, [reply, runId, isOptimisticRun]);
 
     useEffect(() => {
+      if (isOptimisticRun) return;
       const nextKey = runId || "__blank__";
       if (lastDraftKeyRef.current !== nextKey) {
         lastDraftKeyRef.current = nextKey;
@@ -362,11 +366,11 @@ export const ThreadComposer = memo(
         setReply(restored);
       }
       setFollowUpMode("steer");
-    }, [runId]);
+    }, [runId, isOptimisticRun]);
 
     // Predictive next-prompt suggestion when idle after a completed turn
     useEffect(() => {
-      if (!runId || !hasSteps) {
+      if (!runId || isOptimisticRun || !hasSteps) {
         setSuggestedPrompt("");
         return;
       }
@@ -737,7 +741,8 @@ export const ThreadComposer = memo(
       const rawDraft = reply;
       const text = rawDraft.trim();
       const draftAttachments = attachments;
-      if ((!text && draftAttachments.length === 0) || sending || sendingGuardRef.current) return;
+      const origDraftKey = runId || "__blank__";
+      if ((!text && draftAttachments.length === 0) || sending || isOptimisticRun || sendingGuardRef.current) return;
 
       if (draftAttachments.length === 0 && text.startsWith("/")) {
         const handled = await tryExecuteSlashCommand(text);
@@ -764,6 +769,7 @@ export const ThreadComposer = memo(
       setAttachments([]);
 
       const restoreDraftIfEmpty = () => {
+        draftsByRunRef.current[origDraftKey] = rawDraft;
         if (!prevReplyRef.current) {
           updateReply(rawDraft);
         }
@@ -1757,10 +1763,10 @@ export const ThreadComposer = memo(
                         },
                         pressStyle(pressed, 0.93),
                       ]}
-                      disabled={stoppingRun}
+                      disabled={stoppingRun || isOptimisticRun}
                       hitSlop={6}
                       onPress={() => {
-                        if (stoppingRun || !runId) return;
+                        if (stoppingRun || !runId || isOptimisticRun) return;
                         setStoppingRun(true);
                         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
                         void duetApi
@@ -1784,16 +1790,20 @@ export const ThreadComposer = memo(
                       styles.sendBtn,
                       {
                         backgroundColor: theme.accent,
-                        opacity: (reply.trim() || attachments.length > 0) && !sending ? 1 : 0.32,
+                        opacity: (reply.trim() || attachments.length > 0) && !sending && !isOptimisticRun ? 1 : 0.32,
                       },
                       pressStyle(pressed, 0.9),
                     ]}
-                    disabled={(!reply.trim() && attachments.length === 0) || sending}
+                    disabled={(!reply.trim() && attachments.length === 0) || sending || isOptimisticRun}
                     onPress={() => void sendReply()}
                   >
-                    <Text style={[styles.sendTxt, { color: theme.accentText }]}>
-                      {sending ? "…" : isBusy ? "+" : "↑"}
-                    </Text>
+                    {sending || isOptimisticRun ? (
+                      <ActivityIndicator size="small" color={theme.accentText} />
+                    ) : (
+                      <Text style={[styles.sendTxt, { color: theme.accentText }]}>
+                        {isBusy ? "+" : "↑"}
+                      </Text>
+                    )}
                   </Pressable>
                 </View>
               </View>

@@ -396,3 +396,69 @@ export function normalizeFlatActivityTimeline(
   }
   return grouped;
 }
+
+/**
+ * Format a millisecond timestamp as a short wall-clock string like "12:26 AM".
+ */
+export function formatClockTime(tsMs: number): string {
+  if (!tsMs || tsMs <= 0) return "";
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return "";
+  let h = d.getHours();
+  const m = d.getMinutes();
+  const suffix = h >= 12 ? "PM" : "AM";
+  h = h % 12;
+  if (h === 0) h = 12;
+  return `${h}:${m < 10 ? "0" : ""}${m} ${suffix}`;
+}
+
+/**
+ * Produce a natural-language T3-style work summary from normalized timeline items:
+ * e.g. "Read 2 files, ran 1 command, and performed 1 other action".
+ */
+export function summarizeActivityNatural(
+  entries: ReadonlyArray<Pick<TimelineEntry, "category" | "summary" | "text">>,
+): string {
+  let reads = 0;
+  let edits = 0;
+  let searches = 0;
+  let prs = 0;
+  let cmds = 0;
+  let other = 0;
+
+  for (const e of entries) {
+    if (e.category === "thought") continue;
+    if (e.category === "command") {
+      cmds += 1;
+      continue;
+    }
+    const low = `${e.summary || ""} ${e.text || ""}`.toLowerCase();
+    if (/\b(pr|pull request|gh pr)\b/.test(low)) {
+      prs += 1;
+    } else if (/^(read|view|inspect|open|cat)\b/.test(low) || /\bread_file\b/.test(low)) {
+      reads += 1;
+    } else if (/^(edit|write|patch|create|update|delete|save|replace)\b/.test(low) || /\b(edit_file|write_file|apply_patch)\b/.test(low)) {
+      edits += 1;
+    } else if (/^(search|grep|find|glob|list|ls)\b/.test(low)) {
+      searches += 1;
+    } else {
+      other += 1;
+    }
+  }
+
+  const parts: string[] = [];
+  const pl = (n: number, s: string, p?: string) => `${n} ${n === 1 ? s : (p ?? `${s}s`)}`;
+  if (prs > 0) parts.push(`read ${pl(prs, "pull request")}`);
+  if (reads > 0) parts.push(`read ${pl(reads, "file")}`);
+  if (edits > 0) parts.push(`edited ${pl(edits, "file")}`);
+  if (searches > 0) parts.push(`ran ${pl(searches, "search", "searches")}`);
+  if (cmds > 0) parts.push(`ran ${pl(cmds, "command")}`);
+  if (other > 0) parts.push(`performed ${pl(other, "other action")}`);
+
+  if (parts.length === 0) return "";
+  let sentence = "";
+  if (parts.length === 1) sentence = parts[0];
+  else if (parts.length === 2) sentence = `${parts[0]} and ${parts[1]}`;
+  else sentence = `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}

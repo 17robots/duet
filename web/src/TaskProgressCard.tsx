@@ -74,7 +74,9 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
               when={!expanded() && activeTask()}
               fallback={allDone() ? "All tasks completed" : "Tasks"}
             >
-              {activeTask()!.text}
+              <span class={props.running !== false ? "shimmer-text" : ""}>
+                {activeTask()!.text}
+              </span>
             </Show>
           </span>
           <span class="tasks-count-pill">
@@ -104,7 +106,11 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
                             ? "●"
                             : "○"}
                   </span>
-                  <span class="task-text">{task().text}</span>
+                  <span
+                    class={`task-text ${task().status === "in_progress" && props.running !== false ? "shimmer-text" : ""}`}
+                  >
+                    {task().text}
+                  </span>
                 </div>
               )}
             </For>

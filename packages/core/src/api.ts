@@ -727,7 +727,8 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
     }) => post<RaceAdoptResponse>("/api/race/adopt", payload),
 
     // Pull Requests & Issues
-    prsList: (dir = ".") => get<PrListResponse>(`/api/prs?dir=${enc(dir)}`),
+    prsList: (dir = ".", force = false) =>
+      get<PrListResponse>(`/api/prs?dir=${enc(dir)}${force ? "&force=1" : ""}`),
     prDetail: (number: string, dir = ".") =>
       get<PrDetailResponse>(`/api/prs/${enc(number)}?dir=${enc(dir)}`),
     prViewedGet: (number: string, dir = ".") =>
@@ -738,8 +739,10 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         path,
         viewed,
       }),
-    prChecks: (number: string, dir = ".") =>
-      get<PrChecksResponse>(`/api/prs/${enc(number)}/checks?dir=${enc(dir)}`),
+    prChecks: (number: string, dir = ".", includeLogs = false) =>
+      get<PrChecksResponse>(
+        `/api/prs/${enc(number)}/checks?dir=${enc(dir)}${includeLogs ? "&logs=1" : ""}`,
+      ),
     prRerunFailed: (number: string, dir = ".") =>
       post<PrRerunResponse>(`/api/prs/${enc(number)}/rerun?dir=${enc(dir)}`),
     prInspect: (inspectOpts: {
@@ -748,6 +751,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       dir?: string;
       diff?: boolean;
       logs?: boolean;
+      force?: boolean;
     }) => {
       const qs = buildQuery([
         ["url", inspectOpts.url],
@@ -755,6 +759,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         ["dir", inspectOpts.dir],
         ["diff", inspectOpts.diff ? "1" : ""],
         ["logs", inspectOpts.logs ? "1" : ""],
+        ["force", inspectOpts.force ? "1" : ""],
       ]);
       return get<PrInspectResponse>(`/api/prs/inspect${qs}`);
     },
@@ -788,8 +793,10 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         method: "",
         delete_branch: false,
       }),
-    prFull: (number: string, dir = ".") =>
-      get<PrFullResponse>(`/api/prs/${enc(number)}/full?dir=${enc(dir || ".")}`),
+    prFull: (number: string, dir = ".", opts?: { skipStack?: boolean }) =>
+      get<PrFullResponse>(
+        `/api/prs/${enc(number)}/full?dir=${enc(dir || ".")}${opts?.skipStack ? "&skip_stack=1" : ""}`,
+      ),
     prReviewAction: (
       number: string,
       mode: "comment" | "review" | "reply" | "resolve" | "react",

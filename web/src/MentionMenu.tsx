@@ -464,6 +464,7 @@ export interface MentionComposerProps {
   tags: ContextTag[];
   placeholder: string;
   rows?: number;
+  disabled?: boolean;
   dataAttr?: string;
   forceOpenSignal?: { mode: "all" | "slash"; seq: number };
   attachPulse?: number;
@@ -1904,6 +1905,7 @@ export function MentionComposer(props: MentionComposerProps) {
           data-draft-input={props.dataAttr}
           class={`tp-input ${useLiveMdBackdrop() ? "md-live-ta" : ""}`}
           rows={props.rows ?? 2}
+          disabled={props.disabled}
           placeholder={props.placeholder}
           value={props.value}
           onScroll={() => syncBackdropScroll()}

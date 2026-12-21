@@ -980,15 +980,18 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     pr_head := json_str(pr_node, "headRefName")
     pr_base := json_str(pr_node, "baseRefName")
     head_sha := json_str(pr_node, "headRefOid")
+    pr_url := json_str(pr_node, "url")
 
-    // Owner/repo for GraphQL
-    owner_repo := ""
-    a_repo: [4]str = ["repo", "view", "--json", "nameWithOwner"]
-    c_repo := gpi_run_gh(dir, a_repo[..], 64 * KiB, 20)
-    if c_repo.exit.code == 0 {
-      rn := json.parse(strings.trim(c_repo.output)) catch nil
-      if rn != nil && json.is_object(rn) {
-        owner_repo = json_str(rn, "nameWithOwner")
+    // Owner/repo for GraphQL: extract from PR URL first, only fall back to `gh repo view` if empty
+    owner_repo := pr_owner_repo_from_url(pr_url)
+    if owner_repo.len == 0 {
+      a_repo: [4]str = ["repo", "view", "--json", "nameWithOwner"]
+      c_repo := gpi_run_gh(dir, a_repo[..], 64 * KiB, 20)
+      if c_repo.exit.code == 0 {
+        rn := json.parse(strings.trim(c_repo.output)) catch nil
+        if rn != nil && json.is_object(rn) {
+          owner_repo = json_str(rn, "nameWithOwner")
+        }
       }
     }
 
@@ -1083,115 +1086,131 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     }
     json.array_end(&w)
 
-    // Detect stacked PRs
+    // Detect stacked PRs (skip when ?skip_stack=1; otherwise use short-TTL cached open PR list)
+    skip_stack_q := strings.trim(qparam(request, "skip_stack", ""))
+    skip_stack := skip_stack_q == "1" || skip_stack_q == "true"
+    force_stack := qparam(request, "force", "") == "1"
     json.key(&w, "stack")
     json.array_begin(&w)
-    a_list: [8]str = ["pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,headRefName,baseRefName,state,isDraft"]
-    c_list := gpi_run_gh(dir, a_list[..], 512 * KiB, 20)
-    if c_list.exit.code == 0 && strings.trim(c_list.output).len > 0 {
-      all_arr := json.parse(strings.trim(c_list.output)) catch nil
-      if all_arr != nil && all_arr.kind == .Array {
-        open_prs: [64]StackPrNode
-        open_cnt: usize = 0
-        it := all_arr.first
-        for it != nil && open_cnt < 64 {
-          if json.is_object(it) {
-            open_prs[open_cnt] = StackPrNode{
-              number: gpi_json_i64(it, "number"),
-              title: json_str(it, "title"),
-              head: json_str(it, "headRefName"),
-              base: json_str(it, "baseRefName"),
-            }
-            open_cnt += 1
+    if !skip_stack {
+      stack_key := pr_cache_stack_key(dir)
+      stack_raw := pr_cache_get_now(stack_key, force_stack)
+      if stack_raw.len == 0 {
+        a_list: [8]str = ["pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,headRefName,baseRefName,state,isDraft"]
+        c_list := gpi_run_gh(dir, a_list[..], 512 * KiB, 20)
+        if c_list.exit.code == 0 {
+          trimmed_list := strings.trim(c_list.output)
+          if trimmed_list.len > 0 {
+            stack_raw = trimmed_list
+            pr_cache_put(stack_key, stack_raw)
           }
-          it = it.next
         }
-        // Build chain: walk ancestors first, then self, then descendants
-        ancestors: [32]StackPrNode
-        anc_cnt: usize = 0
-        seen_nums: [64]i64
-        seen_cnt: usize = 0
-        seen_nums[0] = pr_num_i64
-        seen_cnt = 1
-        cur_base := pr_base
-        for _ in 0..32 {
-          found_idx: isize = -1
-          for oi in 0..open_cnt {
-            if open_prs[oi].head.len > 0 && open_prs[oi].head == cur_base {
-              dup := false
-              for si in 0..seen_cnt {
-                if seen_nums[si] == open_prs[oi].number {
-                  dup = true
+      }
+      if stack_raw.len > 0 {
+        all_arr := json.parse(stack_raw) catch nil
+        if all_arr != nil && all_arr.kind == .Array {
+          open_prs: [64]StackPrNode
+          open_cnt: usize = 0
+          it := all_arr.first
+          for it != nil && open_cnt < 64 {
+            if json.is_object(it) {
+              open_prs[open_cnt] = StackPrNode{
+                number: gpi_json_i64(it, "number"),
+                title: json_str(it, "title"),
+                head: json_str(it, "headRefName"),
+                base: json_str(it, "baseRefName"),
+              }
+              open_cnt += 1
+            }
+            it = it.next
+          }
+          // Build chain: walk ancestors first, then self, then descendants
+          ancestors: [32]StackPrNode
+          anc_cnt: usize = 0
+          seen_nums: [64]i64
+          seen_cnt: usize = 0
+          seen_nums[0] = pr_num_i64
+          seen_cnt = 1
+          cur_base := pr_base
+          for _ in 0..32 {
+            found_idx: isize = -1
+            for oi in 0..open_cnt {
+              if open_prs[oi].head.len > 0 && open_prs[oi].head == cur_base {
+                dup := false
+                for si in 0..seen_cnt {
+                  if seen_nums[si] == open_prs[oi].number {
+                    dup = true
+                    break
+                  }
+                }
+                if !dup {
+                  found_idx = #cast(isize, oi)
                   break
                 }
               }
-              if !dup {
-                found_idx = #cast(isize, oi)
-                break
-              }
             }
+            if found_idx < 0 || anc_cnt >= 32 { break }
+            p := open_prs[#cast(usize, found_idx)]
+            ancestors[anc_cnt] = p
+            anc_cnt += 1
+            if seen_cnt < 64 {
+              seen_nums[seen_cnt] = p.number
+              seen_cnt += 1
+            }
+            cur_base = p.base
           }
-          if found_idx < 0 || anc_cnt >= 32 { break }
-          p := open_prs[#cast(usize, found_idx)]
-          ancestors[anc_cnt] = p
-          anc_cnt += 1
-          if seen_cnt < 64 {
-            seen_nums[seen_cnt] = p.number
-            seen_cnt += 1
-          }
-          cur_base = p.base
-        }
 
-        chain: [64]StackPrNode
-        chain_cnt: usize = 0
-        for ai in 0..anc_cnt {
-          chain[chain_cnt] = ancestors[anc_cnt - 1 - ai]
+          chain: [64]StackPrNode
+          chain_cnt: usize = 0
+          for ai in 0..anc_cnt {
+            chain[chain_cnt] = ancestors[anc_cnt - 1 - ai]
+            chain_cnt += 1
+          }
+          chain[chain_cnt] = StackPrNode{ number: pr_num_i64, title: pr_title, head: pr_head, base: pr_base }
           chain_cnt += 1
-        }
-        chain[chain_cnt] = StackPrNode{ number: pr_num_i64, title: pr_title, head: pr_head, base: pr_base }
-        chain_cnt += 1
 
-        cur_head := pr_head
-        for _ in 0..32 {
-          found_idx: isize = -1
-          for oi in 0..open_cnt {
-            if open_prs[oi].base.len > 0 && open_prs[oi].base == cur_head {
-              dup := false
-              for si in 0..seen_cnt {
-                if seen_nums[si] == open_prs[oi].number {
-                  dup = true
+          cur_head := pr_head
+          for _ in 0..32 {
+            found_idx: isize = -1
+            for oi in 0..open_cnt {
+              if open_prs[oi].base.len > 0 && open_prs[oi].base == cur_head {
+                dup := false
+                for si in 0..seen_cnt {
+                  if seen_nums[si] == open_prs[oi].number {
+                    dup = true
+                    break
+                  }
+                }
+                if !dup {
+                  found_idx = #cast(isize, oi)
                   break
                 }
               }
-              if !dup {
-                found_idx = #cast(isize, oi)
-                break
-              }
             }
+            if found_idx < 0 || chain_cnt >= 64 { break }
+            nxt := open_prs[#cast(usize, found_idx)]
+            chain[chain_cnt] = nxt
+            chain_cnt += 1
+            if seen_cnt < 64 {
+              seen_nums[seen_cnt] = nxt.number
+              seen_cnt += 1
+            }
+            cur_head = nxt.head
           }
-          if found_idx < 0 || chain_cnt >= 64 { break }
-          nxt := open_prs[#cast(usize, found_idx)]
-          chain[chain_cnt] = nxt
-          chain_cnt += 1
-          if seen_cnt < 64 {
-            seen_nums[seen_cnt] = nxt.number
-            seen_cnt += 1
-          }
-          cur_head = nxt.head
-        }
 
-        if chain_cnt > 1 {
-          for ci in 0..chain_cnt {
-            cp := &chain[ci]
-            json.object_begin(&w)
-            json.field(&w, "number", cp.number)
-            json.field(&w, "title", cp.title)
-            json.field(&w, "head", cp.head)
-            json.field(&w, "base", cp.base)
-            json.field(&w, "layer", #cast(i64, ci + 1))
-            json.field(&w, "total", #cast(i64, chain_cnt))
-            json.field(&w, "current", cp.number == pr_num_i64)
-            json.object_end(&w)
+          if chain_cnt > 1 {
+            for ci in 0..chain_cnt {
+              cp := &chain[ci]
+              json.object_begin(&w)
+              json.field(&w, "number", cp.number)
+              json.field(&w, "title", cp.title)
+              json.field(&w, "head", cp.head)
+              json.field(&w, "base", cp.base)
+              json.field(&w, "layer", #cast(i64, ci + 1))
+              json.field(&w, "total", #cast(i64, chain_cnt))
+              json.field(&w, "current", cp.number == pr_num_i64)
+              json.object_end(&w)
+            }
           }
         }
       }
@@ -1362,17 +1381,22 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       if req.path.len > 0 && req.line > 0 {
         owner_repo := ""
         head_oid := ""
-        a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
-        c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
-        if c_r.exit.code == 0 {
-          rn := json.parse(strings.trim(c_r.output)) catch nil
-          if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
-        }
-        a_p: [5]str = ["pr", "view", num, "--json", "headRefOid"]
+        a_p: [5]str = ["pr", "view", num, "--json", "headRefOid,url"]
         c_p := gpi_run_gh(dir, a_p[..], 64 * KiB, 20)
         if c_p.exit.code == 0 {
           pn := json.parse(strings.trim(c_p.output)) catch nil
-          if pn != nil && json.is_object(pn) { head_oid = json_str(pn, "headRefOid") }
+          if pn != nil && json.is_object(pn) {
+            head_oid = json_str(pn, "headRefOid")
+            owner_repo = pr_owner_repo_from_url(json_str(pn, "url"))
+          }
+        }
+        if owner_repo.len == 0 {
+          a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
+          c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
+          if c_r.exit.code == 0 {
+            rn := json.parse(strings.trim(c_r.output)) catch nil
+            if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
+          }
         }
         if strings.contains(owner_repo, "/") && head_oid.len > 0 {
           a_api: [14]str = [
@@ -1448,6 +1472,8 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       rc = c_rx.exit.code
       out = gpi_combine_out_err(c_rx.output, c_rx.errors)
     }
+
+    invalidate_pr_cache()
 
     trimmed_out := truncate_utf8_bytes(out, 1000)
     w := json.region_writer(1024)
@@ -1631,6 +1657,8 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       }
       out = strings.text(&ob)
     }
+
+    invalidate_pr_cache()
 
     w := json.region_writer(1024)
     json.object_begin(&w)

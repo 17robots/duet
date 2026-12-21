@@ -1,8 +1,12 @@
+import { formatClockTime, summarizeActivityNatural } from "@duet/core/activity";
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
+  Animated,
   AppState,
+  Easing,
   FlatList,
   Image,
   Keyboard,
@@ -22,10 +26,11 @@ import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
 import {
   type PrReference,
   extractPrsFromDetail,
-  getCachedPr,
   prCacheKey,
+  prChecksSummary,
   prStateKind,
   prStateLabel,
+  usePrInspect,
 } from "./prUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import {
@@ -44,7 +49,7 @@ export {
   summarizeMobileApproval,
   type ParsedAttachment,
 };
-import { pressStyle, PulseDot } from "./ui";
+import { pressStyle, PulseDot, ShimmerText } from "./ui";
 import type {
   EventRecord,
   PairedHost,
@@ -92,10 +97,114 @@ export function formatDuration(startMs: number, endMs: number): string {
 const EMPTY_NORM_ACTS: MobileActivityItem[] = [];
 const EMPTY_DIFF_FILES: MobileTurnDiffFile[] = [];
 
+const InlinePrCard = memo(function InlinePrCard({
+  host,
+  pr,
+  dir,
+  onOpenPr,
+}: {
+  host: PairedHost;
+  pr: PrReference;
+  dir: string;
+  onOpenPr: (pr: PrReference) => void;
+}) {
+  const { theme } = useTheme();
+  const { data: cached, loading } = usePrInspect(host, pr, { dir });
+  const kind = prStateKind(cached, pr.draftHint);
+  const checks = prChecksSummary(cached);
+  const dotC =
+    kind === "merged"
+      ? "#c084fc"
+      : kind === "closed"
+        ? theme.err
+        : kind === "draft"
+          ? theme.textMuted
+          : theme.ok;
+
+  const pendingChecks = (cached?.checks_pending ?? 0) > 0;
+  const failedChecks = (cached?.checks_fail ?? 0) > 0;
+  const hasChecks = (cached?.checks?.length ?? 0) > 0;
+  const showSpinner = (loading && !cached) || pendingChecks;
+
+  const ciPillText =
+    loading && !cached
+      ? "checking…"
+      : pendingChecks
+        ? "checks running…"
+        : failedChecks
+          ? `${cached?.checks_fail ?? 1} failed`
+          : hasChecks && checks.tone === "pass"
+            ? "checks passed"
+            : "";
+
+  const ciPillColor =
+    loading && !cached
+      ? theme.accent
+      : pendingChecks
+        ? theme.warn
+        : failedChecks
+          ? theme.err
+          : theme.ok;
+
+  return (
+    <Pressable
+      style={({ pressed }) => [
+        styles.inlinePrRow,
+        { borderColor: theme.border, backgroundColor: theme.bgCard },
+        pressStyle(pressed, 0.985),
+      ]}
+      onPress={() => {
+        void Haptics.selectionAsync();
+        onOpenPr(pr);
+      }}
+    >
+      <View style={[styles.inlinePrDot, { backgroundColor: dotC }]} />
+      <Text style={[styles.inlinePrNum, { color: dotC }]}>#{pr.number}</Text>
+      <Text style={[styles.inlinePrTitle, { color: theme.textSoft }]} numberOfLines={1}>
+        {cached?.title || pr.titleHint || pr.repo}
+      </Text>
+      {ciPillText ? (
+        <View
+          style={[
+            styles.inlinePrCiPill,
+            {
+              borderColor: ciPillColor,
+              backgroundColor:
+                failedChecks
+                  ? theme.errBg
+                  : pendingChecks
+                    ? theme.warnBg
+                    : loading && !cached
+                      ? theme.accentBg
+                      : theme.okBg,
+            },
+          ]}
+        >
+          {showSpinner && (
+            <ActivityIndicator
+              size="small"
+              color={ciPillColor}
+              style={styles.inlinePrSpinner}
+            />
+          )}
+          <Text style={[styles.inlinePrCiTxt, { color: ciPillColor }]} numberOfLines={1}>
+            {ciPillText}
+          </Text>
+        </View>
+      ) : (
+        <Text style={[styles.inlinePrState, { color: dotC }]}>{prStateLabel(kind)}</Text>
+      )}
+      <Text style={{ color: theme.textDim, fontSize: 13 }}>›</Text>
+    </Pressable>
+  );
+});
+
 export interface TurnRowProps {
   runId: string;
+  runDir?: string;
   step: StepRecord;
   prevStepId?: string;
+  animateEntrance?: boolean;
   fallbackPrompt: string;
   acts: EventRecord[];
   approvals: RunPromptRecord[];
@@ -132,8 +241,10 @@ export interface TurnRowProps {
 
 export const TurnRow = memo(function TurnRow({
   runId,
+  runDir = ".",
   step,
   prevStepId = "",
+  animateEntrance,
   fallbackPrompt,
   acts,
   approvals,
@@ -194,11 +305,40 @@ export const TurnRow = memo(function TurnRow({
     [isCompact, rawPrompt],
   );
   const stepRunning = step.status === "running";
+  const shouldAnimateOnMountRef = useRef(
+    animateEntrance ?? step.step_id.startsWith("opt-"),
+  );
+  const enterProgress = useRef(
+    new Animated.Value(shouldAnimateOnMountRef.current ? 0 : 1),
+  ).current;
+
+  useEffect(() => {
+    if (!shouldAnimateOnMountRef.current) return;
+    Animated.timing(enterProgress, {
+      toValue: 1,
+      duration: 220,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [enterProgress]);
+
+  const [nowTick, setNowTick] = useState(0);
+  useEffect(() => {
+    if (!stepRunning) return;
+    const t = setInterval(() => setNowTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [stepRunning]);
+
   const shouldShowActs = expanded || (stepRunning && acts.length > 0);
   const normActs = useMemo(
     () => (shouldShowActs ? normalizeMobileActivityTimeline(acts) : EMPTY_NORM_ACTS),
     [shouldShowActs, acts],
   );
+  const workSummary = useMemo(() => {
+    if (stepRunning || acts.length === 0) return "";
+    const flat = normalizeMobileActivityTimeline(acts, { collapseToolRuns: false });
+    return summarizeActivityNatural(flat);
+  }, [stepRunning, acts]);
   const extractedPlan = useMemo(() => {
     if (!step.output || isCompact) return null;
     if (
@@ -210,7 +350,23 @@ export const TurnRow = memo(function TurnRow({
     }
     return extractProposedPlan(step.output);
   }, [step.output, isCompact, stepRunning]);
+  void nowTick;
   const dur = formatDuration(step.started_at, step.finished_at);
+  const finishedClock = !stepRunning && step.finished_at > 0 ? formatClockTime(step.finished_at) : "";
+  const latestAct = normActs.length > 0 ? normActs[normActs.length - 1] : null;
+  const activeVerb = useMemo(() => {
+    if (!stepRunning) return "";
+    if (!latestAct) return "Working";
+    if (latestAct.category === "command") return "Running command";
+    if (latestAct.category === "tool") {
+      const low = (latestAct.summary || "").trim().toLowerCase();
+      if (/^(?:read|view|inspect|open|cat)\b/.test(low)) return "Reading";
+      if (/^(?:search|grep|rg|find|glob|list|ls)\b/.test(low)) return "Searching";
+      if (/^(?:edit|write|patch|create|update|replace)\b/.test(low)) return "Editing";
+      return "Working";
+    }
+    return "Working";
+  }, [stepRunning, latestAct]);
 
   if (isCompact) {
     const estK = Math.max(0.1, Math.round(((step.output?.length || 0) / 4000) * 10) / 10);
@@ -251,12 +407,26 @@ export const TurnRow = memo(function TurnRow({
   }
 
   const shownActs = expanded ? normActs.slice(-40) : normActs.slice(-3);
+  const entranceAnimStyle = shouldAnimateOnMountRef.current
+    ? {
+        opacity: enterProgress,
+        transform: [
+          {
+            translateY: enterProgress.interpolate({
+              inputRange: [0, 1],
+              outputRange: [12, 0],
+            }),
+          },
+        ],
+      }
+    : undefined;
 
   return (
-    <View
+    <Animated.View
       style={[
         styles.turnBlock,
         isFindMatch && { borderLeftWidth: 2, borderLeftColor: theme.accent, paddingLeft: 8 },
+        entranceAnimStyle,
       ]}
     >
       {/* Right-aligned User Bubble + Inline Uploaded Images */}
@@ -342,31 +512,80 @@ export const TurnRow = memo(function TurnRow({
         </View>
       )}
 
-      {/* Collapsible Thinking / Tool Drawer (includes resolved tool approvals when expanded) */}
+      {/* Collapsible Thinking / Tool Drawer (T3-style work header + calm summary) */}
       {(acts.length > 0 || approvals.length > 0 || stepRunning) && (
         <View style={styles.activityWrap}>
-          <Pressable
-            style={({ pressed }) => [styles.activityToggle, pressStyle(pressed, 0.98)]}
-            onPress={() => onToggleExpand(step.step_id)}
-          >
-            {stepRunning && (
-              <PulseDot color={theme.accent} size={7} active style={{ marginRight: 2 }} />
-            )}
-            <Text style={[styles.activityLabel, { color: stepRunning ? theme.accent : theme.textMuted }]}>
-              {stepRunning
-                ? `Working${dur ? ` for ${dur}` : ""}…`
-                : `Worked${dur ? ` for ${dur}` : ""}`}
-              {acts.length > 0 ? ` · ${acts.length} steps` : ""}
-              {approvals.length > 0
-                ? ` · ${approvals.length} ${approvals.length === 1 ? "approval" : "approvals"}`
-                : ""}{" "}
-              {expanded ? "▾" : "›"}
-            </Text>
-          </Pressable>
+          <View style={styles.activityHeaderRow}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.activityToggle,
+                !stepRunning && [
+                  styles.workedPill,
+                  { borderColor: theme.border, backgroundColor: theme.bgCard },
+                ],
+                pressStyle(pressed, 0.98),
+              ]}
+              onPress={() => onToggleExpand(step.step_id)}
+            >
+              {stepRunning ? (
+                <>
+                  <PulseDot color={theme.accent} size={7} active style={{ marginRight: 2 }} />
+                  <ShimmerText style={[styles.activityLabel, { color: theme.accent }]}>
+                    {`${activeVerb}${dur ? ` for ${dur}` : ""}…`}
+                    {acts.length > 0 ? ` · ${acts.length} ${acts.length === 1 ? "step" : "steps"}` : ""}
+                  </ShimmerText>
+                  <Text style={[styles.activityChevron, { color: theme.textMuted }]}>
+                    {expanded ? "⌃" : "⌄"}
+                  </Text>
+                </>
+              ) : (
+                <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
+                  {`Worked${dur ? ` for ${dur}` : ""}`}
+                  {approvals.length > 0
+                    ? ` · ${approvals.length} ${approvals.length === 1 ? "approval" : "approvals"}`
+                    : ""}{" "}
+                  {expanded ? "⌃" : "⌄"}
+                </Text>
+              )}
+            </Pressable>
+            {finishedClock ? (
+              <Text style={[styles.activityTimestamp, { color: theme.textDim }]}>
+                {finishedClock}
+              </Text>
+            ) : null}
+          </View>
+
+          {!stepRunning && !expanded && workSummary ? (
+            <Pressable
+              onPress={() => onToggleExpand(step.step_id)}
+              style={({ pressed }) => [
+                styles.activitySummaryWrap,
+                { borderTopColor: theme.border },
+                pressStyle(pressed, 0.98),
+              ]}
+            >
+              <Text
+                style={[styles.activitySummaryTxt, { color: theme.textMuted }]}
+                numberOfLines={1}
+              >
+                {workSummary}
+              </Text>
+            </Pressable>
+          ) : null}
 
           {shouldShowActs && (
             <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
-              {shownActs.map((item) => (
+              {shownActs.map((item, idx) => {
+                const isLivePeek = stepRunning && idx === shownActs.length - 1;
+                const lineText = `${
+                  item.category === "command" ? "$ " : item.category === "tool" && !item.groupLabel ? "› " : ""
+                }${item.category === "thought" && expanded ? item.text.trim() : item.summary}`;
+                const lineColor = item.failed
+                  ? theme.err
+                  : item.category === "thought"
+                    ? theme.textMuted
+                    : theme.textSoft;
+                return (
                 <View key={item.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 5 }}>
                   {item.groupLabel ? (
                     <Text
@@ -395,23 +614,21 @@ export const TurnRow = memo(function TurnRow({
                       [{item.mcpServer}]
                     </Text>
                   ) : null}
-                  <Text
-                    style={[
-                      styles.activityLine,
-                      {
-                        flex: 1,
-                        color: item.failed
-                          ? theme.err
-                          : item.category === "thought"
-                            ? theme.textMuted
-                            : theme.textSoft,
-                      },
-                    ]}
-                    numberOfLines={expanded ? 5 : 2}
-                  >
-                    {item.category === "command" ? "$ " : item.category === "tool" && !item.groupLabel ? "› " : ""}
-                    {item.category === "thought" && expanded ? item.text.trim() : item.summary}
-                  </Text>
+                  {isLivePeek ? (
+                    <ShimmerText
+                      style={[styles.activityLine, { flex: 1, color: lineColor }]}
+                      numberOfLines={expanded ? 5 : 2}
+                    >
+                      {lineText}
+                    </ShimmerText>
+                  ) : (
+                    <Text
+                      style={[styles.activityLine, { flex: 1, color: lineColor }]}
+                      numberOfLines={expanded ? 5 : 2}
+                    >
+                      {lineText}
+                    </Text>
+                  )}
                   {item.exitCode !== null && item.exitCode !== 0 ? (
                     <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>
                       exit {item.exitCode}
@@ -420,7 +637,8 @@ export const TurnRow = memo(function TurnRow({
                     <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>fail</Text>
                   ) : null}
                 </View>
-              ))}
+                );
+              })}
               {expanded &&
                 approvals.map((prm) => {
                   const { badge, tone } = summarizeMobileApproval(prm);
@@ -499,39 +717,15 @@ export const TurnRow = memo(function TurnRow({
       {/* Slim Inline PR Rows pinned to the turn where created/referenced */}
       {prs.length > 0 && (
         <View style={{ gap: 4, marginVertical: 2 }}>
-          {prs.map((pr) => {
-            const cached = getCachedPr(host.id, pr);
-            const kind = prStateKind(cached, pr.draftHint);
-            const dotC =
-              kind === "merged"
-                ? "#c084fc"
-                : kind === "closed"
-                  ? theme.err
-                  : kind === "draft"
-                    ? theme.textMuted
-                    : theme.ok;
-            return (
-              <Pressable
-                key={prCacheKey(pr)}
-                style={[
-                  styles.inlinePrRow,
-                  { borderColor: theme.border, backgroundColor: theme.bgCard },
-                ]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onOpenPr(pr);
-                }}
-              >
-                <View style={[styles.inlinePrDot, { backgroundColor: dotC }]} />
-                <Text style={[styles.inlinePrNum, { color: dotC }]}>#{pr.number}</Text>
-                <Text style={[styles.inlinePrTitle, { color: theme.textSoft }]} numberOfLines={1}>
-                  {cached?.title || pr.titleHint || pr.repo}
-                </Text>
-                <Text style={[styles.inlinePrState, { color: dotC }]}>{prStateLabel(kind)}</Text>
-                <Text style={{ color: theme.textDim, fontSize: 13 }}>›</Text>
-              </Pressable>
-            );
-          })}
+          {prs.map((pr) => (
+            <InlinePrCard
+              key={prCacheKey(pr)}
+              host={host}
+              pr={pr}
+              dir={runDir}
+              onOpenPr={onOpenPr}
+            />
+          ))}
         </View>
       )}
 
@@ -812,7 +1006,7 @@ export const TurnRow = memo(function TurnRow({
           </Pressable>
         </View>
       ) : null}
-    </View>
+    </Animated.View>
   );
 });
 
@@ -1202,8 +1396,28 @@ const styles = StyleSheet.create({
   },
   userImg: { width: "100%", height: "100%" },
   activityWrap: { gap: 4 },
+  activityHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
   activityToggle: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 2 },
+  workedPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   activityLabel: { fontSize: 12.5, fontWeight: "500" },
+  activityChevron: { fontSize: 12, fontWeight: "600" },
+  activityTimestamp: { fontSize: 11, fontFamily: MONO_FONT },
+  activitySummaryWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: 5,
+    marginTop: 1,
+  },
+  activitySummaryTxt: { fontSize: 12, lineHeight: 16 },
   activityDrawer: {
     borderLeftWidth: 2,
     paddingLeft: 10,
@@ -1339,6 +1553,24 @@ const styles = StyleSheet.create({
   },
   inlinePrState: {
     fontSize: 11,
+    fontWeight: "600",
+  },
+  inlinePrCiPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  inlinePrSpinner: {
+    transform: [{ scale: 0.65 }],
+    width: 12,
+    height: 12,
+  },
+  inlinePrCiTxt: {
+    fontSize: 10.5,
     fontWeight: "600",
   },
 });

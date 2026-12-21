@@ -197,6 +197,54 @@ export const ThinkingBar = memo(function ThinkingBar({
   );
 });
 
+/** Lightweight native-driver text shimmer (0.42 <-> 1.0 over 1.4s cycle) for active thinking/working verbs & live peeks. */
+export const ShimmerText = memo(function ShimmerText({
+  children,
+  active = true,
+  style,
+  numberOfLines,
+}: {
+  children: React.ReactNode;
+  active?: boolean;
+  style?: StyleProp<TextStyle>;
+  numberOfLines?: number;
+}) {
+  const sheen = useRef(new Animated.Value(active ? 0.42 : 1)).current;
+
+  useEffect(() => {
+    if (!active) {
+      sheen.stopAnimation();
+      sheen.setValue(1);
+      return;
+    }
+    sheen.setValue(0.42);
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(sheen, {
+          toValue: 1,
+          duration: 700,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(sheen, {
+          toValue: 0.42,
+          duration: 700,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [active, sheen]);
+
+  return (
+    <Animated.Text style={[style, active ? { opacity: sheen } : undefined]} numberOfLines={numberOfLines}>
+      {children}
+    </Animated.Text>
+  );
+});
+
 /** Subtle pulsing skeleton placeholders while an uncached thread hydrates. */
 export const SkeletonThread = memo(function SkeletonThread() {
   const { theme } = useTheme();
