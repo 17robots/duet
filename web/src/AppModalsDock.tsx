@@ -1,27 +1,15 @@
 import { Loading, Show, lazy, onCleanup } from "solid-js";
 import { api, getApiTarget } from "./api";
-import type { BroadcastTarget } from "./BroadcastModal";
-import { ContextMenu, type ContextMenuState } from "./ContextMenu";
-import type { ImportCategory, ImportInitialSource } from "./ImportModal";
-import type { KeybindActionId, KeybindMap } from "./keybinds";
-import type { BuiltinSlashCommand, ContextTag } from "./MentionMenu";
+import { useAppContext } from "./AppContext";
+import { ContextMenu } from "./ContextMenu";
 import { attachModalFocusTrap } from "./modalFocus";
-import type { ComparePresetItem } from "./QuickLaunchModal";
 import { ReconnectBanner } from "./ReconnectBanner";
 import type { SettingsTabId } from "./SettingsModal";
 import { isVirtualPaneId } from "./stripState";
-import { ALL_WIDTH_PRESETS, type AppearancePrefs } from "./themes";
-import type {
-  AppSettings,
-  ColumnWidthPreset,
-  ImportedRunInfo,
-  ProviderStatus,
-  RunRecord,
-  StripColumn,
-  WorkflowFileInfo,
-  WorkspacePreset,
-} from "./types";
+import { ALL_WIDTH_PRESETS } from "./themes";
 import { ReadAloudBar } from "./VoiceInput";
+
+export type { PointerDragGhost, QuickSnoozeTarget, ToastState } from "./AppContext";
 
 // Lazy-loaded heavy modals to keep initial JS parse/eval minimal
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
@@ -69,427 +57,203 @@ export function isSafeFloatingPreviewUrl(raw: string | null | undefined): boolea
   }
 }
 
-export interface QuickSnoozeTarget {
-  runId: string;
-  title: string;
-  isRateLimited?: boolean;
-}
+export function AppModalsDock() {
+  const app = useAppContext();
 
-export interface PointerDragGhost {
-  kind: "ov-col" | "ov-ws" | "strip-col";
-  label: string;
-  fromWs: string;
-  targetLabel: string;
-  x: number;
-  y: number;
-}
+  const focusedPid = () => {
+    const c = app.focusedCol();
+    return c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+  };
 
-export interface ToastState {
-  text: string;
-  undoLabel?: string;
-  onUndo?: () => void;
-  actionLabel?: string;
-  onClick?: () => void;
-}
+  const openSettings = (tab: SettingsTabId) => {
+    app.setSettingsTab(tab);
+    app.setSettingsOpen(true);
+  };
 
-export interface AppModalsDockProps {
-  // Core shared state
-  workspaces: string[];
-  visibleWorkspaces: string[];
-  workspaceDirs: Record<string, string>;
-  activeWorkspace: string;
-  runs: RunRecord[];
-  runsById: Map<string, RunRecord>;
-  workflows: WorkflowFileInfo[];
-  providers: ProviderStatus[];
-  pickerProviders: ProviderStatus[];
-  defaultProvider: string;
-  defaultModeSetting: string;
-  defaultEffortSetting: string;
-  keybinds: KeybindMap;
-  appearance: AppearancePrefs;
-  notifyEnabled: boolean;
-  activeWsOpenRunIds: Set<string>;
-  activeRemoteId: string | null;
-  focusedCol: StripColumn | null | undefined;
-  focusedColId: string;
-  recentRunIds: string[];
-  recentSelectedIdx: number;
-  liveStatusById: Record<string, string>;
-  zenFocusMode: boolean;
+  const closeSettings = () => {
+    app.setSettingsOpen(false);
+    app.refreshBudgetStatus();
+  };
 
-  // Quick Launch
-  quickLaunchOpen: boolean;
-  quickLaunchWs: string;
-  quickLaunchDir: string;
-  quickLaunchPrompt: string;
-  quickLaunchTags: ContextTag[];
-  quickLaunchProvider: string;
-  quickLaunchModel: string;
-  quickLaunchMode: string;
-  quickLaunchEffort: string;
-  quickLaunchWorktree: boolean;
-  quickLaunchBackground: boolean;
-  quickLaunchSending: boolean;
-  quickCompareMode: boolean;
-  quickCompareKeys: string[];
-  quickRaceWorktree: boolean;
-  quickRaceAutoVerify: boolean;
-  comparePresets: ComparePresetItem[];
-  onCloseQuickLaunch: () => void;
-  onSelectQuickLaunchWs: (ws: string) => void;
-  onSetQuickCompareMode: (next: boolean) => void;
-  onSetQuickCompareKeys: (keys: string[]) => void;
-  onToggleComparePreset: (key: string) => void;
-  onToggleRaceWorktree: () => void;
-  onToggleRaceAutoVerify: () => void;
-  onQuickLaunchPromptChange: (val: string) => void;
-  onQuickLaunchTagsChange: (tags: ContextTag[]) => void;
-  onQuickLaunchProviderModelChange: (prov: string, mod: string) => void;
-  onQuickLaunchEffortModeChange: (mode: string, effort: string) => void;
-  onToggleQuickLaunchWorktree: () => void;
-  onToggleQuickLaunchBackground: () => void;
-  onSubmitQuickLaunch: (keepOpen: boolean) => void;
-
-  // Command Palette / Lab
-  modalOpen: boolean;
-  modalMode: "palette" | "lab";
-  onCloseModal: () => void;
-  onOpenLab: () => void;
-
-  // Snooze
-  quickSnoozeTarget: QuickSnoozeTarget | null;
-  onCloseSnooze: () => void;
-  onMarkRunSnoozed: (runId: string, untilMs: number) => void;
-  onJumpToNextFlowThread: (runId: string) => void;
-
-  // Shortcuts cheatsheet
-  shortcutsOpen: boolean;
-  onOpenShortcuts: () => void;
-  onCloseShortcuts: () => void;
-
-  // Project creator
-  projectCreatorOpen: boolean;
-  projectCreatorTab: "open" | "create" | "clone";
-  onOpenProjectCreator: (tab: "open" | "create" | "clone") => void;
-  onCloseProjectCreator: () => void;
-
-  // Import modal
-  importModalOpen: boolean;
-  importModalSource: ImportInitialSource | undefined;
-  importModalCategory: ImportCategory | undefined;
-  onOpenImportModal: (cat?: ImportCategory) => void;
-  onCloseImportModal: () => void;
-  onImportProjects: (projects: Array<{ name: string; path: string }>) => void;
-  onThreadsImported: (runsInfo: ImportedRunInfo[], openInStrip: boolean) => void;
-  onOpenByExternalRef: (extRef: string) => void;
-  onImportAndOpen: (info: ImportedRunInfo) => void;
-
-  // Open Thread modal
-  openThreadOpen: boolean;
-  openThreadQuery: string;
-  openThreadTab: "all" | "working" | "settled" | "external";
-  onTriggerOpenThread: (q: string, tab: "all" | "working" | "settled" | "external") => void;
-  onCloseOpenThread: () => void;
-  onStackRun: (run: RunRecord) => void;
-
-  // Connect modal
-  connectModalOpen: boolean;
-  onOpenConnect: () => void;
-  onCloseConnect: () => void;
-  onSwitchRemote: (hostId: string | null) => void;
-  onRemotesChanged: () => void;
-
-  // Settings modal
-  settingsOpen: boolean;
-  settingsTab: SettingsTabId;
-  onOpenSettings: (tab: SettingsTabId) => void;
-  onCloseSettings: () => void;
-  onUpdateAppearance: (patch: Partial<AppearancePrefs>) => void;
-  onToggleNotify: (enabled: boolean) => void;
-  onSetWorkspaceDir: (ws: string, dir: string) => void;
-  onCreateWorkspace: (name: string, dir: string) => void;
-  onRemoveWorkspace: (ws: string) => void;
-  onMoveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
-  onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
-  onResetKeybinds: () => void;
-  onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
-  onWorkflowsChanged: () => void;
-  onLaunchWorkspacePreset: (ws: string, preset: WorkspacePreset) => void;
-  onApplyWidthToOpenChats: (w: ColumnWidthPreset) => void;
-  onApplyWidthToOpenTools: (w: ColumnWidthPreset) => void;
-  onSettingsChanged: (s: AppSettings) => void;
-
-  // Broadcast
-  broadcastOpen: boolean;
-  broadcastTargets: BroadcastTarget[];
-  onOpenBroadcast: () => void;
-  onCloseBroadcast: () => void;
-  onDispatchBroadcast: (targets: BroadcastTarget[], body: string) => Promise<void> | void;
-
-  // Lightbox
-  lightboxImage: { url: string; name: string } | null;
-  onSetLightboxImage: (img: { url: string; name: string } | null) => void;
-  onSpawnImageColumn: (url: string, name: string) => void;
-
-  // Usage dashboard
-  usageDashOpen: boolean;
-  onOpenUsageDashboard: () => void;
-  onCloseUsageDashboard: () => void;
-
-  // Pull Requests Inbox
-  prInboxOpen: boolean;
-  onOpenPrInbox: () => void;
-  onClosePrInbox: () => void;
-
-  // Issues modal
-  issuesOpen: boolean;
-  issuesDir: string;
-  onOpenIssues: () => void;
-  onCloseIssues: () => void;
-
-  // Theme editor
-  themeEditorOpen: boolean;
-  onOpenThemeEditor: () => void;
-  onCloseThemeEditor: () => void;
-
-  // Guest share
-  guestShareTarget: { runId: string; title: string } | null;
-  onSetGuestShareTarget: (target: { runId: string; title: string } | null) => void;
-
-  // Welcome wizard
-  welcomeOpen: boolean;
-  onOpenWelcome: () => void;
-  onCloseWelcome: () => void;
-
-  // Recent threads overlay
-  recentOverlayOpen: boolean;
-  onOpenRecentSwitcher: () => void;
-  onCloseRecentOverlay: () => void;
-
-  // Device hub
-  deviceHubOpen: boolean;
-  onOpenDevices: () => void;
-  onCloseDevices: () => void;
-
-  // Floating overlays
-  floatingPreviewUrl: string | null;
-  onCloseFloatingPreview: () => void;
-  reconnectVisible: boolean;
-  reconnectQueuedCount: number;
-  onReconnectRetryNow: () => void;
-  ctxMenu: ContextMenuState | null;
-  onCloseCtxMenu: () => void;
-  pointerDrag: PointerDragGhost | null;
-  toastState: ToastState | null;
-  onDismissToast: () => void;
-
-  // Shared App actions
-  workspaceDirOf: (ws: string) => string;
-  onExecuteSlashCommand: (
-    cmd: BuiltinSlashCommand,
-    arg: string,
-    parentRunId?: string,
-    ws?: string,
-  ) => void;
-  onJumpToRun: (run: RunRecord) => void;
-  onGoHome: () => void;
-  onGoToWorkspace: (ws: string) => void;
-  onSwitchWorkspacePalette: (ws: string) => void;
-  onToggleCollapseColumn: (colId: string) => void;
-  onMinimizeThreadToDock: (pid: string) => void;
-  onOpenQuickLaunch: (ws: string) => void;
-  onReopenLastClosed: () => void;
-  onJumpAttention: () => void;
-  onApproveFocused: (andNext: boolean) => void;
-  onNavigateHistory: (delta: -1 | 1) => void;
-  onToggleMuteRun: (runId: string) => void;
-  onResetColumnWidth: (colId: string, ws: string) => void;
-  onCloseOtherColumnsInWorkspace: (colId: string, ws: string) => void;
-  onSpawnDraft: (wf?: string, ws?: string, prefill?: string, cwdOverride?: string) => void;
-  onSpawnDraftFromPalette: (wf?: string, prefill?: string) => void;
-  onSpawnSideChat: () => void;
-  onSpawnTerminal: (ws?: string, dir?: string, sshTarget?: string, initCmd?: string) => void;
-  onSpawnFiles: () => void;
-  onSpawnDiff: (ws?: string, dir?: string) => void;
-  onSpawnPreview: () => void;
-  onToggleOverview: () => void;
-  onToggleRail: () => void;
-  onToggleActiveFilter: () => void;
-  onToggleThreadInfo: () => void;
-  onCycleColumnWidth: (colId: string) => void;
-  onSettleAll: (ws: string) => void;
-  onSnoozeFocused: () => void;
-  onRefreshRunsAndUsage: () => Promise<void> | void;
-  onShowToast: (
-    msg: string,
-    opts?: { undoLabel?: string; onUndo?: () => void; actionLabel?: string; onClick?: () => void },
-  ) => void;
-  onShowError: (msg: string) => void;
-}
-
-export function AppModalsDock(props: AppModalsDockProps) {
   return (
     <>
       {/* Quick Spin-Up Bar (Alt+X) — pick any row and fire off a chat without leaving your spot */}
-      <Show when={props.quickLaunchOpen}>
+      <Show when={app.quickLaunchOpen()}>
         <Loading fallback={null}>
           <QuickLaunchModal
-            workspaces={props.workspaces}
-            activeWorkspace={props.activeWorkspace}
-            quickLaunchWs={props.quickLaunchWs}
-            quickLaunchDir={props.quickLaunchDir}
-            quickLaunchPrompt={props.quickLaunchPrompt}
-            quickLaunchTags={props.quickLaunchTags}
-            quickLaunchProvider={props.quickLaunchProvider}
-            quickLaunchModel={props.quickLaunchModel}
-            quickLaunchMode={props.quickLaunchMode}
-            quickLaunchEffort={props.quickLaunchEffort}
-            quickLaunchWorktree={props.quickLaunchWorktree}
-            quickLaunchBackground={props.quickLaunchBackground}
-            quickLaunchSending={props.quickLaunchSending}
-            quickCompareMode={props.quickCompareMode}
-            quickCompareKeys={props.quickCompareKeys}
-            quickRaceWorktree={props.quickRaceWorktree}
-            quickRaceAutoVerify={props.quickRaceAutoVerify}
-            comparePresets={props.comparePresets}
-            providers={props.pickerProviders}
-            defaultProvider={props.defaultProvider}
-            defaultMode={props.defaultModeSetting}
-            defaultEffort={props.defaultEffortSetting}
-            onClose={() => props.onCloseQuickLaunch()}
-            onSelectWs={(ws) => props.onSelectQuickLaunchWs(ws)}
-            onSetCompareMode={(next) => props.onSetQuickCompareMode(next)}
-            onSetCompareKeys={(keys) => props.onSetQuickCompareKeys(keys)}
-            onToggleComparePreset={(key) => props.onToggleComparePreset(key)}
-            onToggleRaceWorktree={() => props.onToggleRaceWorktree()}
-            onToggleRaceAutoVerify={() => props.onToggleRaceAutoVerify()}
-            onPromptChange={(val) => props.onQuickLaunchPromptChange(val)}
-            onTagsChange={(nextTags) => props.onQuickLaunchTagsChange(nextTags)}
-            onPreviewImage={(url, name) => props.onSetLightboxImage({ url, name })}
+            workspaces={app.workspaces()}
+            activeWorkspace={app.activeWorkspace()}
+            quickLaunchWs={app.quickLaunchWs()}
+            quickLaunchDir={app.workspaceDirOf(app.quickLaunchWs()) || "."}
+            quickLaunchPrompt={app.quickLaunchPrompt()}
+            quickLaunchTags={app.quickLaunchTags()}
+            quickLaunchProvider={app.quickLaunchProvider()}
+            quickLaunchModel={app.quickLaunchModel()}
+            quickLaunchMode={app.quickLaunchMode()}
+            quickLaunchEffort={app.quickLaunchEffort()}
+            quickLaunchWorktree={app.quickLaunchWorktree()}
+            quickLaunchBackground={app.quickLaunchBackground()}
+            quickLaunchSending={app.quickLaunchSending()}
+            quickCompareMode={app.quickCompareMode()}
+            quickCompareKeys={app.quickCompareKeys()}
+            quickRaceWorktree={app.quickRaceWorktree()}
+            quickRaceAutoVerify={app.quickRaceAutoVerify()}
+            comparePresets={app.comparePresets()}
+            providers={app.pickerProviders()}
+            defaultProvider={app.defaultProvider()}
+            defaultMode={app.defaultModeSetting()}
+            defaultEffort={app.defaultEffortSetting()}
+            onClose={() => app.setQuickLaunchOpen(false)}
+            onSelectWs={(ws) => app.selectQuickLaunchWs(ws)}
+            onSetCompareMode={(next) => app.setQuickCompareMode(next)}
+            onSetCompareKeys={(keys) => app.setQuickCompareKeys(keys)}
+            onToggleComparePreset={(key) => app.toggleComparePreset(key)}
+            onToggleRaceWorktree={() => app.setQuickRaceWorktree((v) => !v)}
+            onToggleRaceAutoVerify={() => app.setQuickRaceAutoVerify((v) => !v)}
+            onPromptChange={(val) => app.setQuickLaunchPrompt(val)}
+            onTagsChange={(nextTags) => app.setQuickLaunchTags(nextTags)}
+            onPreviewImage={(url, name) => app.setLightboxImage({ url, name })}
             onBuiltinCommand={(cmd, arg) =>
-              props.onExecuteSlashCommand(cmd, arg, undefined, props.quickLaunchWs)
+              app.executeSlashCommand(cmd, arg, undefined, app.quickLaunchWs())
             }
-            onProviderModelChange={(prov, mod) => props.onQuickLaunchProviderModelChange(prov, mod)}
-            onEffortModeChange={(m, ef) => props.onQuickLaunchEffortModeChange(m, ef)}
-            onToggleWorktree={() => props.onToggleQuickLaunchWorktree()}
-            onToggleBackground={() => props.onToggleQuickLaunchBackground()}
-            onSubmit={(keepOpen) => props.onSubmitQuickLaunch(keepOpen)}
+            onProviderModelChange={(prov, mod) => {
+              app.setQuickLaunchProvider(prov);
+              app.setQuickLaunchModel(mod);
+            }}
+            onEffortModeChange={(m, ef) => {
+              app.setQuickLaunchMode(m);
+              app.setQuickLaunchEffort(ef);
+            }}
+            onToggleWorktree={() =>
+              app.setQuickLaunchWorktree((v) => {
+                const next = !v;
+                app.rememberWsModelPref(app.quickLaunchWs(), { defaultWorktree: next });
+                return next;
+              })
+            }
+            onToggleBackground={() => app.setQuickLaunchBackground((v) => !v)}
+            onSubmit={(keepOpen) => void app.submitQuickLaunch(keepOpen)}
           />
         </Loading>
       </Show>
 
-      <Show when={props.modalOpen}>
+      <Show when={app.modalOpen()}>
         <Loading fallback={null}>
           <CommandPalette
-            open={props.modalOpen}
-            mode={props.modalMode}
-            runs={props.runs}
-            workflows={props.workflows}
-            workspaces={props.visibleWorkspaces}
-            keybinds={props.keybinds}
-            onClose={() => props.onCloseModal()}
-            onSelectRun={(r) => props.onJumpToRun(r)}
-            onGoHome={() => props.onGoHome()}
+            open={app.modalOpen()}
+            mode={app.modalMode()}
+            runs={app.runs()}
+            workflows={app.workflows()}
+            workspaces={app.visibleWorkspaces()}
+            keybinds={app.keybinds()}
+            onClose={() => app.setModalOpen(false)}
+            onSelectRun={(r) => app.jumpToRun(r)}
+            onGoHome={() => app.goHome()}
             onToggleCollapse={() => {
-              const c = props.focusedCol;
-              if (c) props.onToggleCollapseColumn(c.id);
+              const c = app.focusedCol();
+              if (c) app.toggleCollapseColumn(c.id);
             }}
             onMinimizeToDock={() => {
-              const c = props.focusedCol;
-              if (c) {
-                const pid = c.runIds[c.activePane] ?? c.runIds[0];
-                if (pid) props.onMinimizeThreadToDock(pid);
-              }
+              const pid = focusedPid();
+              if (pid) app.minimizeThreadToDock(pid);
             }}
-            onQuickLaunch={() => props.onOpenQuickLaunch(props.activeWorkspace)}
-            onOpenProjectCreator={() => props.onOpenProjectCreator("open")}
-            onOpenImport={() => props.onOpenImportModal()}
-            onOpenThreadPicker={(q, tab) => props.onTriggerOpenThread(q ?? "", tab ?? "all")}
-            onOpenConnect={() => props.onOpenConnect()}
-            onReopenClosed={() => props.onReopenLastClosed()}
-            onShowShortcuts={() => props.onOpenShortcuts()}
-            onJumpAttention={() => props.onJumpAttention()}
-            onApproveFocused={() => props.onApproveFocused(false)}
-            onApproveAndNext={() => props.onApproveFocused(true)}
-            onNavBack={() => props.onNavigateHistory(-1)}
-            onNavForward={() => props.onNavigateHistory(1)}
+            onQuickLaunch={() => app.openQuickLaunch(app.activeWorkspace())}
+            onOpenProjectCreator={() => app.openProjectCreator("open")}
+            onOpenImport={() => app.openImportModal()}
+            onOpenThreadPicker={(q, tab) => app.triggerOpenThread(q ?? "", tab ?? "all")}
+            onOpenConnect={() => app.setConnectModalOpen(true)}
+            onReopenClosed={() => app.reopenLastClosed()}
+            onShowShortcuts={() => app.setShortcutsOpen(true)}
+            onJumpAttention={() => app.jumpToNextAttention()}
+            onApproveFocused={() => void app.approveFocusedGate(false)}
+            onApproveAndNext={() => void app.approveFocusedGate(true)}
+            onNavBack={() => app.navigateHistory(-1)}
+            onNavForward={() => app.navigateHistory(1)}
             onToggleMuteFocused={() => {
-              const c = props.focusedCol;
-              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
-              if (pid && !isVirtualPaneId(pid)) props.onToggleMuteRun(pid);
-              else props.onShowToast("Focus a thread to mute/unmute notifications.");
+              const pid = focusedPid();
+              if (pid && !isVirtualPaneId(pid)) app.toggleMuteRun(pid);
+              else app.showToast("Focus a thread to mute/unmute notifications.");
             }}
             onCopyFocusedLink={() => {
-              const c = props.focusedCol;
-              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              const pid = focusedPid();
               if (!pid || isVirtualPaneId(pid)) {
-                props.onShowToast("Focus a thread to copy its link.");
+                app.showToast("Focus a thread to copy its link.");
                 return;
               }
               const url = `${window.location.origin}/?run=${encodeURIComponent(pid)}`;
               void navigator.clipboard?.writeText(url).catch(() => {});
-              props.onShowToast("Copied thread deep-link");
+              app.showToast("Copied thread deep-link");
             }}
             onResetColumnWidth={() => {
-              const c = props.focusedCol;
+              const c = app.focusedCol();
               if (c) {
-                props.onResetColumnWidth(c.id, props.activeWorkspace);
-                props.onShowToast("Reset column to preset width");
+                app.resetColumnWidth(c.id, app.activeWorkspace());
+                app.showToast("Reset column to preset width");
               }
             }}
             onTuckOtherColumns={() => {
-              const c = props.focusedCol;
-              if (c) props.onCloseOtherColumnsInWorkspace(c.id, props.activeWorkspace);
+              const c = app.focusedCol();
+              if (c) app.closeOtherColumnsInWorkspace(c.id, app.activeWorkspace());
             }}
-            onOpenBroadcast={() => props.onOpenBroadcast()}
-            onOpenSchedules={() => props.onOpenSettings("schedules")}
-            onOpenUsageDashboard={() => props.onOpenUsageDashboard()}
-            onOpenPrInbox={() => props.onOpenPrInbox()}
-            onOpenIssues={() => props.onOpenIssues()}
-            onOpenDevices={() => props.onOpenDevices()}
-            onOpenThemeEditor={() => props.onOpenThemeEditor()}
-            onOpenDiagnostics={() => props.onOpenSettings("diagnostics" as SettingsTabId)}
-            onOpenSecrets={() => props.onOpenSettings("secrets" as SettingsTabId)}
-            onOpenArchiveVault={() => props.onOpenSettings("vault" as SettingsTabId)}
+            onOpenBroadcast={() => app.setBroadcastOpen(true)}
+            onOpenSchedules={() => openSettings("schedules")}
+            onOpenUsageDashboard={() => app.setUsageDashOpen(true)}
+            onOpenPrInbox={() => app.setPrInboxOpen(true)}
+            onOpenIssues={() => app.setIssuesOpen(true)}
+            onOpenDevices={() => app.setDeviceHubOpen(true)}
+            onOpenThemeEditor={() => app.setThemeEditorOpen(true)}
+            onOpenDiagnostics={() => openSettings("diagnostics" as SettingsTabId)}
+            onOpenSecrets={() => openSettings("secrets" as SettingsTabId)}
+            onOpenArchiveVault={() => openSettings("vault" as SettingsTabId)}
             onOpenGuestShare={() => {
-              const c = props.focusedCol;
-              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              const pid = focusedPid();
               if (pid && !isVirtualPaneId(pid)) {
-                const r = props.runsById.get(pid);
-                props.onSetGuestShareTarget({ runId: pid, title: r?.title || r?.prompt || pid });
+                const r = app.runsById().get(pid);
+                app.setGuestShareTarget({ runId: pid, title: r?.title || r?.prompt || pid });
               } else {
-                props.onShowToast("Focus a thread to share it with a guest.");
+                app.showToast("Focus a thread to share it with a guest.");
               }
             }}
-            onCloneRepo={() => props.onOpenProjectCreator("clone")}
-            onOpenRecentSwitcher={() => props.onOpenRecentSwitcher()}
-            onOpenWelcome={() => props.onOpenWelcome()}
-            onSpawnDraft={(wf, prefill) => props.onSpawnDraftFromPalette(wf, prefill)}
-            onSpawnSideChat={() => props.onSpawnSideChat()}
-            onSpawnTerminal={() => props.onSpawnTerminal()}
-            onSpawnFiles={() => props.onSpawnFiles()}
-            onSpawnDiff={() => props.onSpawnDiff()}
-            onSpawnPreview={() => props.onSpawnPreview()}
-            onOpenSettings={() => props.onOpenSettings("general")}
-            onSwitchWorkspace={(ws) => props.onSwitchWorkspacePalette(ws)}
-            onToggleOverview={() => props.onToggleOverview()}
-            onToggleRail={() => props.onToggleRail()}
-            onToggleActiveFilter={() => props.onToggleActiveFilter()}
-            onToggleThreadInfo={() => props.onToggleThreadInfo()}
-            onCycleWidth={() => {
-              const id = props.focusedColId;
-              if (id) props.onCycleColumnWidth(id);
+            onCloneRepo={() => app.openProjectCreator("clone")}
+            onOpenRecentSwitcher={() => {
+              app.setRecentSelectedIdx(0);
+              app.setRecentOverlayOpen(true);
             }}
-            onOpenLab={() => props.onOpenLab()}
-            onSettleAll={() => props.onSettleAll(props.activeWorkspace)}
-            onSnoozeFocused={() => props.onSnoozeFocused()}
+            onOpenWelcome={() => app.setWelcomeOpen(true)}
+            onSpawnDraft={(wf, prefill) => {
+              app.setZenFocusMode(false);
+              app.spawnDraftColumn(wf ?? "quick", app.activeWorkspace(), prefill ?? "");
+            }}
+            onSpawnSideChat={() => app.spawnSideChatForRun()}
+            onSpawnTerminal={() => void app.spawnTerminalColumn()}
+            onSpawnFiles={() => app.spawnFilesColumn()}
+            onSpawnDiff={() => app.spawnDiffColumn()}
+            onSpawnPreview={() => app.spawnPreviewColumn()}
+            onOpenSettings={() => openSettings("general")}
+            onSwitchWorkspace={(ws) => app.switchWorkspacePalette(ws)}
+            onToggleOverview={() => {
+              app.setZenFocusMode(false);
+              app.setOverviewMode((v) => !v);
+            }}
+            onToggleRail={() => app.toggleVtabsPinned()}
+            onToggleActiveFilter={() => app.toggleActiveFilter()}
+            onToggleThreadInfo={() => app.toggleThreadInfoForRun()}
+            onCycleWidth={() => {
+              const id = app.focusedColId();
+              if (id) app.cycleColumnWidth(id);
+            }}
+            onOpenLab={() => {
+              app.setModalMode("lab");
+              app.setModalOpen(true);
+            }}
+            onSettleAll={() => void app.settleAllAction(app.activeWorkspace())}
+            onSnoozeFocused={() => app.snoozeFocusedThread()}
           />
         </Loading>
       </Show>
 
       {/* Global 1-Key Snooze Modal (Alt+Z) */}
-      <Show when={props.quickSnoozeTarget}>
+      <Show when={app.quickSnoozeTarget()}>
         {(target) => (
           <Loading fallback={null}>
             <SnoozeModal
@@ -497,20 +261,24 @@ export function AppModalsDock(props: AppModalsDockProps) {
               runIds={[target().runId]}
               runTitle={target().title}
               isRateLimited={target().isRateLimited}
-              onClose={() => props.onCloseSnooze()}
+              onClose={() => app.setQuickSnoozeTarget(null)}
               onDone={(untilMs) => {
                 const rid = target().runId;
                 const label = target().title.slice(0, 36);
-                props.onCloseSnooze();
-                props.onMarkRunSnoozed(rid, untilMs);
-                void props.onRefreshRunsAndUsage();
-                if (props.zenFocusMode) {
-                  props.onJumpToNextFlowThread(rid);
+                app.setQuickSnoozeTarget(null);
+                app.setRuns((prev) =>
+                  prev.map((r) =>
+                    r.id === rid ? { ...r, snoozed_until: untilMs, woke_from_snooze: false } : r,
+                  ),
+                );
+                void app.refreshRunsAndUsage();
+                if (app.zenFocusMode()) {
+                  app.jumpToNextFlowThread(rid);
                 }
-                props.onShowToast(`Snoozed "${label}"`, {
+                app.showToast(`Snoozed "${label}"`, {
                   undoLabel: "Wake",
                   onUndo: () => {
-                    void api.wakeRun(rid).then(() => props.onRefreshRunsAndUsage());
+                    void api.wakeRun(rid).then(() => app.refreshRunsAndUsage());
                   },
                 });
               }}
@@ -520,327 +288,334 @@ export function AppModalsDock(props: AppModalsDockProps) {
       </Show>
 
       {/* Instant Keyboard Shortcuts Cheatsheet (Alt+/) */}
-      <Show when={props.shortcutsOpen}>
+      <Show when={app.shortcutsOpen()}>
         <Loading fallback={null}>
           <CheatsheetModal
-            keybinds={props.keybinds}
-            onClose={() => props.onCloseShortcuts()}
+            keybinds={app.keybinds()}
+            onClose={() => app.setShortcutsOpen(false)}
             onCustomize={() => {
-              props.onCloseShortcuts();
-              props.onOpenSettings("keys");
+              app.setShortcutsOpen(false);
+              openSettings("keys");
             }}
           />
         </Loading>
       </Show>
 
-      <Show when={props.projectCreatorOpen}>
+      <Show when={app.projectCreatorOpen()}>
         <Loading fallback={null}>
           <ProjectCreatorModal
-            open={props.projectCreatorOpen}
-            initialTab={props.projectCreatorTab}
-            workspaces={props.workspaces}
-            workspaceDirs={props.workspaceDirs}
-            onClose={() => props.onCloseProjectCreator()}
-            onOpenProject={(name, dir) => props.onCreateWorkspace(name, dir)}
-            onSwitchWorkspace={(ws) => props.onGoToWorkspace(ws)}
-            onOpenImport={() => props.onOpenImportModal("projects")}
+            open={app.projectCreatorOpen()}
+            initialTab={app.projectCreatorTab()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            onClose={() => app.setProjectCreatorOpen(false)}
+            onOpenProject={(name, dir) => app.createAndSwitchWorkspace(name, dir)}
+            onSwitchWorkspace={(ws) => app.goToWorkspace(ws)}
+            onOpenImport={() => app.openImportModal("projects")}
           />
         </Loading>
       </Show>
 
-      <Show when={props.importModalOpen}>
+      <Show when={app.importModalOpen()}>
         <Loading fallback={null}>
           <ImportModal
-            open={props.importModalOpen}
-            initialSource={props.importModalSource}
-            initialCategory={props.importModalCategory}
-            workspaces={props.workspaces}
-            workspaceDirs={props.workspaceDirs}
-            activeWorkspace={props.activeWorkspace}
-            defaultProvider={props.defaultProvider}
-            onClose={() => props.onCloseImportModal()}
-            onImportProjects={(projs) => props.onImportProjects(projs)}
+            open={app.importModalOpen()}
+            initialSource={app.importModalSource()}
+            initialCategory={app.importModalCategory()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            activeWorkspace={app.activeWorkspace()}
+            defaultProvider={app.defaultProvider()}
+            onClose={() => app.setImportModalOpen(false)}
+            onImportProjects={(projs) => app.handleImportProjects(projs)}
             onThreadsImported={(runsInfo, openInStrip) =>
-              props.onThreadsImported(runsInfo, openInStrip)
+              app.handleThreadsImported(runsInfo, openInStrip)
             }
-            onOpenByExternalRef={(extRef) => props.onOpenByExternalRef(extRef)}
-            onQuickOpenThread={(info) => props.onImportAndOpen(info)}
+            onOpenByExternalRef={(extRef) => app.openRunByExternalRef(extRef)}
+            onQuickOpenThread={(info) => app.handleImportAndOpen(info)}
             onMcpsImported={(count) => {
-              props.onShowToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
+              app.showToast(`Imported ${count} MCP server${count === 1 ? "" : "s"}`);
             }}
           />
         </Loading>
       </Show>
 
-      <Show when={props.openThreadOpen}>
+      <Show when={app.openThreadOpen()}>
         <Loading fallback={null}>
           <OpenThreadModal
-            open={props.openThreadOpen}
-            initialQuery={props.openThreadQuery}
-            initialTab={props.openThreadTab}
-            runs={props.runs}
-            workspaces={props.workspaces}
-            workspaceDirs={props.workspaceDirs}
-            activeWorkspace={props.activeWorkspace}
-            openRunIds={props.activeWsOpenRunIds}
-            onClose={() => props.onCloseOpenThread()}
-            onOpenRun={(run) => props.onJumpToRun(run)}
-            onStackRun={(run) => props.onStackRun(run)}
-            onImportProjects={(projs) => props.onImportProjects(projs)}
-            onImportAndOpen={(info) => props.onImportAndOpen(info)}
+            open={app.openThreadOpen()}
+            initialQuery={app.openThreadQuery()}
+            initialTab={app.openThreadTab()}
+            runs={app.runs()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            activeWorkspace={app.activeWorkspace()}
+            openRunIds={app.activeWsOpenRunIds()}
+            onClose={() => app.setOpenThreadOpen(false)}
+            onOpenRun={(run) => app.jumpToRun(run)}
+            onStackRun={(run) => app.openRunStackedBelow(run)}
+            onImportProjects={(projs) => app.handleImportProjects(projs)}
+            onImportAndOpen={(info) => app.handleImportAndOpen(info)}
           />
         </Loading>
       </Show>
 
-      <Show when={props.connectModalOpen}>
+      <Show when={app.connectModalOpen()}>
         <Loading fallback={null}>
           <ConnectModal
-            open={props.connectModalOpen}
-            onClose={() => props.onCloseConnect()}
-            onToast={(msg) => props.onShowToast(msg)}
-            activeRemoteId={props.activeRemoteId}
-            onSwitchRemote={(hostId) => props.onSwitchRemote(hostId)}
-            onRemotesChanged={() => props.onRemotesChanged()}
+            open={app.connectModalOpen()}
+            onClose={() => app.setConnectModalOpen(false)}
+            onToast={(msg) => app.showToast(msg)}
+            activeRemoteId={app.activeRemoteId()}
+            onSwitchRemote={(hostId) => void app.switchActiveMachine(hostId)}
+            onRemotesChanged={() => app.refreshLinkedRemotes()}
           />
         </Loading>
       </Show>
 
-      <Show when={props.settingsOpen}>
+      <Show when={app.settingsOpen()}>
         <Loading fallback={null}>
           <SettingsModal
-            open={props.settingsOpen}
-            initialTab={props.settingsTab}
-            providers={props.providers}
-            defaultProvider={props.defaultProvider}
-            workspaces={props.workspaces}
-            workspaceDirs={props.workspaceDirs}
-            keybinds={props.keybinds}
-            appearance={props.appearance}
-            notifyEnabled={props.notifyEnabled}
-            onOpenImport={(cat) => props.onOpenImportModal(cat)}
+            open={app.settingsOpen()}
+            initialTab={app.settingsTab()}
+            providers={app.providers()}
+            defaultProvider={app.defaultProvider()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            keybinds={app.keybinds()}
+            appearance={app.appearance()}
+            notifyEnabled={app.notifyEnabled()}
+            onOpenImport={(cat) => app.openImportModal(cat)}
             onOpenThemeEditor={() => {
-              props.onCloseSettings();
-              props.onOpenThemeEditor();
+              closeSettings();
+              app.setThemeEditorOpen(true);
             }}
             onOpenUsageDashboard={() => {
-              props.onCloseSettings();
-              props.onOpenUsageDashboard();
+              closeSettings();
+              app.setUsageDashOpen(true);
             }}
             onOpenWelcome={() => {
-              props.onCloseSettings();
-              props.onOpenWelcome();
+              closeSettings();
+              app.setWelcomeOpen(true);
             }}
-            onToast={(msg) => props.onShowToast(msg)}
-            onRefreshRuns={() => void props.onRefreshRunsAndUsage()}
-            onUpdateAppearance={(patch) => props.onUpdateAppearance(patch)}
-            onToggleNotify={(enabled) => props.onToggleNotify(enabled)}
-            onClose={() => props.onCloseSettings()}
-            onSetWorkspaceDir={(ws, dir) => props.onSetWorkspaceDir(ws, dir)}
-            onCreateWorkspace={(name, dir) => props.onCreateWorkspace(name, dir)}
-            onRemoveWorkspace={(ws) => props.onRemoveWorkspace(ws)}
-            onMoveWorkspaceOrder={(ws, delta) => props.onMoveWorkspaceOrder(ws, delta)}
-            onUpdateKeybind={(action, chord) => props.onUpdateKeybind(action, chord)}
-            onResetKeybinds={() => props.onResetKeybinds()}
-            onConfigReloaded={(defProv, provs) => props.onConfigReloaded(defProv, provs)}
-            onWorkflowsChanged={() => props.onWorkflowsChanged()}
-            onRunWorkflow={(wfName) => props.onSpawnDraft(wfName)}
+            onToast={(msg) => app.showToast(msg)}
+            onRefreshRuns={() => void app.refreshRunsAndUsage()}
+            onUpdateAppearance={(patch) => app.updateAppearance(patch)}
+            onToggleNotify={(enabled) => app.toggleNotify(enabled)}
+            onClose={closeSettings}
+            onSetWorkspaceDir={(ws, dir) => app.setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))}
+            onCreateWorkspace={(name, dir) => app.createAndSwitchWorkspace(name, dir)}
+            onRemoveWorkspace={(ws) => app.removeWorkspace(ws)}
+            onMoveWorkspaceOrder={(ws, delta) => app.moveWorkspaceOrder(ws, delta)}
+            onUpdateKeybind={(action, chord) => app.updateKeybind(action, chord)}
+            onResetKeybinds={() => app.resetKeybinds()}
+            onConfigReloaded={(defProv, provs) => {
+              app.setDefaultProvider(defProv);
+              app.setProviders(provs);
+            }}
+            onWorkflowsChanged={() => {
+              void api
+                .workflows()
+                .then((wfs) => app.setWorkflows(wfs))
+                .catch(() => {});
+            }}
+            onRunWorkflow={(wfName) => app.spawnDraftColumn(wfName)}
             onOpenSshTerminal={(target, remotePath) =>
-              props.onSpawnTerminal(
-                props.activeWorkspace,
-                remotePath || props.workspaceDirOf(props.activeWorkspace),
+              void app.spawnTerminalColumn(
+                app.activeWorkspace(),
+                remotePath || app.workspaceDirOf(app.activeWorkspace()),
                 target,
               )
             }
             onRunTerminalCommand={(cmd) =>
-              props.onSpawnTerminal(
-                props.activeWorkspace,
-                props.workspaceDirOf(props.activeWorkspace),
+              void app.spawnTerminalColumn(
+                app.activeWorkspace(),
+                app.workspaceDirOf(app.activeWorkspace()),
                 "",
                 cmd,
               )
             }
-            onLaunchWorkspacePreset={(ws, preset) => props.onLaunchWorkspacePreset(ws, preset)}
+            onLaunchWorkspacePreset={(ws, preset) => app.launchWorkspacePreset(ws, preset)}
             onApplyWidthToOpenChats={(w) => {
-              props.onApplyWidthToOpenChats(w);
-              props.onShowToast(
+              app.applyWidthToOpenChats(w);
+              app.showToast(
                 `Resized open chats to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`,
               );
             }}
             onApplyWidthToOpenTools={(w) => {
-              props.onApplyWidthToOpenTools(w);
-              props.onShowToast(
+              app.applyWidthToOpenTools(w);
+              app.showToast(
                 `Resized open tools to ${ALL_WIDTH_PRESETS.find((x) => x.id === w)?.pct ?? w}`,
               );
             }}
-            onSettingsChanged={(s) => props.onSettingsChanged(s)}
+            onSettingsChanged={(s) => app.applySettingsChanged(s)}
           />
         </Loading>
       </Show>
 
-      <Show when={props.broadcastOpen}>
+      <Show when={app.broadcastOpen()}>
         <Loading fallback={null}>
           <BroadcastModal
-            open={props.broadcastOpen}
-            activeWorkspace={props.activeWorkspace}
-            targets={props.broadcastTargets}
-            onClose={() => props.onCloseBroadcast()}
-            onDispatch={(targets, body) => props.onDispatchBroadcast(targets, body)}
+            open={app.broadcastOpen()}
+            activeWorkspace={app.activeWorkspace()}
+            targets={app.getBroadcastTargets()}
+            onClose={() => app.setBroadcastOpen(false)}
+            onDispatch={(targets, body) => app.dispatchBroadcast(targets, body)}
           />
         </Loading>
       </Show>
 
       {/* Image Lightbox Modal */}
-      <Show when={props.lightboxImage}>
+      <Show when={app.lightboxImage()}>
         {(img) => (
           <Loading fallback={null}>
             <ImageLightboxModal
               url={img().url}
               name={img().name}
-              onClose={() => props.onSetLightboxImage(null)}
-              onOpenInPane={(url, name) => props.onSpawnImageColumn(url, name)}
-              onError={(msg) => props.onShowError(msg)}
+              onClose={() => app.setLightboxImage(null)}
+              onOpenInPane={(url, name) => app.spawnImageColumn(url, name)}
+              onError={(msg) => app.showError(msg)}
             />
           </Loading>
         )}
       </Show>
 
       {/* Usage & Rate-Limits Dashboard */}
-      <Show when={props.usageDashOpen}>
+      <Show when={app.usageDashOpen()}>
         <Loading fallback={null}>
           <UsageDashboardModal
-            open={props.usageDashOpen}
-            onClose={() => props.onCloseUsageDashboard()}
-            providers={props.providers}
-            onToast={(msg) => props.onShowToast(msg)}
+            open={app.usageDashOpen()}
+            onClose={() => app.setUsageDashOpen(false)}
+            providers={app.providers()}
+            onToast={(msg) => app.showToast(msg)}
           />
         </Loading>
       </Show>
 
       {/* Cross-Project Pull Requests Inbox */}
-      <Show when={props.prInboxOpen}>
+      <Show when={app.prInboxOpen()}>
         <Loading fallback={null}>
           <PullRequestsModal
-            open={props.prInboxOpen}
-            workspaces={props.workspaces}
-            workspaceDirs={props.workspaceDirs}
-            activeWorkspace={props.activeWorkspace}
-            onClose={() => props.onClosePrInbox()}
+            open={app.prInboxOpen()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            activeWorkspace={app.activeWorkspace()}
+            onClose={() => app.setPrInboxOpen(false)}
             onOpenPr={(prNum, dir) => {
-              props.onClosePrInbox();
-              props.onSpawnDiff(props.activeWorkspace, dir);
-              props.onShowToast(`Opened PR #${prNum}`);
+              app.setPrInboxOpen(false);
+              app.spawnDiffColumn(app.activeWorkspace(), dir);
+              app.showToast(`Opened PR #${prNum}`);
             }}
             onCheckoutPr={(prNum, dir) => {
-              props.onClosePrInbox();
+              app.setPrInboxOpen(false);
               void api.gitCheckoutPr(dir, String(prNum), true).then((res) => {
                 if (res.ok && res.path) {
-                  props.onSpawnDraft(
+                  app.spawnDraftColumn(
                     "quick",
-                    props.activeWorkspace,
+                    app.activeWorkspace(),
                     `Review and work on PR #${prNum} checked out at ${res.path}`,
                     res.path,
                   );
-                  props.onShowToast(`Checked out PR #${prNum} into worktree`);
+                  app.showToast(`Checked out PR #${prNum} into worktree`);
                 } else {
-                  props.onShowError(res.error || "Checkout failed");
+                  app.showError(res.error || "Checkout failed");
                 }
               });
             }}
             onSendPrompt={(prompt) => {
-              props.onClosePrInbox();
-              props.onSpawnDraft("quick", props.activeWorkspace, prompt);
+              app.setPrInboxOpen(false);
+              app.spawnDraftColumn("quick", app.activeWorkspace(), prompt);
             }}
           />
         </Loading>
       </Show>
 
       {/* Full Issues Browser & Detail Panel */}
-      <Show when={props.issuesOpen}>
+      <Show when={app.issuesOpen()}>
         <Loading fallback={null}>
           <IssuesModal
-            open={props.issuesOpen}
-            dir={props.issuesDir}
+            open={app.issuesOpen()}
+            dir={app.workspaceDirOf(app.activeWorkspace())}
             activeRunId={(() => {
-              const c = props.focusedCol;
-              const pid = c ? c.runIds[c.activePane] ?? c.runIds[0] : "";
+              const pid = focusedPid();
               return pid && !isVirtualPaneId(pid) ? pid : undefined;
             })()}
-            onClose={() => props.onCloseIssues()}
+            onClose={() => app.setIssuesOpen(false)}
             onStartThreadWithIssue={(prompt) => {
-              props.onCloseIssues();
-              props.onSpawnDraft("quick", props.activeWorkspace, prompt);
+              app.setIssuesOpen(false);
+              app.spawnDraftColumn("quick", app.activeWorkspace(), prompt);
             }}
           />
         </Loading>
       </Show>
 
       {/* Visual Theme Studio & Typography */}
-      <Show when={props.themeEditorOpen}>
+      <Show when={app.themeEditorOpen()}>
         <Loading fallback={null}>
           <ThemeEditorModal
-            open={props.themeEditorOpen}
-            onClose={() => props.onCloseThemeEditor()}
-            prefs={props.appearance}
-            onUpdatePrefs={(patch) => props.onUpdateAppearance(patch)}
-            onToast={(msg) => props.onShowToast(msg)}
+            open={app.themeEditorOpen()}
+            onClose={() => app.setThemeEditorOpen(false)}
+            prefs={app.appearance()}
+            onUpdatePrefs={(patch) => app.updateAppearance(patch)}
+            onToast={(msg) => app.showToast(msg)}
           />
         </Loading>
       </Show>
 
       {/* Guest Thread Share Modal */}
-      <Show when={props.guestShareTarget}>
+      <Show when={app.guestShareTarget()}>
         {(target) => (
           <Loading fallback={null}>
             <GuestShareModal
               open={true}
               runId={target().runId}
               runTitle={target().title}
-              onClose={() => props.onSetGuestShareTarget(null)}
-              onToast={(msg) => props.onShowToast(msg)}
+              onClose={() => app.setGuestShareTarget(null)}
+              onToast={(msg) => app.showToast(msg)}
             />
           </Loading>
         )}
       </Show>
 
       {/* First-Run Onboarding / Welcome Wizard */}
-      <Show when={props.welcomeOpen}>
+      <Show when={app.welcomeOpen()}>
         <Loading fallback={null}>
           <WelcomeWizard
-            open={props.welcomeOpen}
-            onClose={() => props.onCloseWelcome()}
-            onAddProject={(name, dir) => props.onCreateWorkspace(name, dir)}
+            open={app.welcomeOpen()}
+            onClose={() => app.setWelcomeOpen(false)}
+            onAddProject={(name, dir) => app.createAndSwitchWorkspace(name, dir)}
             onOpenImport={() => {
-              props.onCloseWelcome();
-              props.onOpenImportModal();
+              app.setWelcomeOpen(false);
+              app.openImportModal();
             }}
-            prefs={props.appearance}
-            onUpdatePrefs={(patch) => props.onUpdateAppearance(patch)}
-            onToast={(msg) => props.onShowToast(msg)}
+            prefs={app.appearance()}
+            onUpdatePrefs={(patch) => app.updateAppearance(patch)}
+            onToast={(msg) => app.showToast(msg)}
           />
         </Loading>
       </Show>
 
       {/* Recent Threads MRU Switcher Overlay */}
-      <Show when={props.recentOverlayOpen}>
+      <Show when={app.recentOverlayOpen()}>
         <Loading fallback={null}>
           <RecentThreadsOverlay
-            open={props.recentOverlayOpen}
-            runs={props.runs}
-            recentIds={props.recentRunIds}
-            selectedIdx={props.recentSelectedIdx}
-            liveStatusById={props.liveStatusById}
+            open={app.recentOverlayOpen()}
+            runs={app.runs()}
+            recentIds={app.recentRunIds()}
+            selectedIdx={app.recentSelectedIdx()}
+            liveStatusById={app.liveStatusById()}
             onSelect={(r) => {
-              props.onCloseRecentOverlay();
-              props.onJumpToRun(r);
+              app.setRecentOverlayOpen(false);
+              app.jumpToRun(r);
             }}
-            onClose={() => props.onCloseRecentOverlay()}
+            onClose={() => app.setRecentOverlayOpen(false)}
           />
         </Loading>
       </Show>
 
       {/* Mobile Device Hub Modal */}
-      <Show when={props.deviceHubOpen}>
-        <div class="parity-modal-backdrop" onClick={() => props.onCloseDevices()}>
+      <Show when={app.deviceHubOpen()}>
+        <div class="parity-modal-backdrop" onClick={() => app.setDeviceHubOpen(false)}>
           <div
             ref={(el) => {
               const cleanup = attachModalFocusTrap(el);
@@ -855,11 +630,11 @@ export function AppModalsDock(props: AppModalsDockProps) {
           >
             <Loading fallback={<div class="parity-modal-body">Loading Device Hub…</div>}>
               <DevicePane
-                hidden={!props.deviceHubOpen}
-                onClose={() => props.onCloseDevices()}
+                hidden={!app.deviceHubOpen()}
+                onClose={() => app.setDeviceHubOpen(false)}
                 onSendPrompt={(prompt) => {
-                  props.onCloseDevices();
-                  props.onSpawnDraft("quick", props.activeWorkspace, prompt);
+                  app.setDeviceHubOpen(false);
+                  app.spawnDraftColumn("quick", app.activeWorkspace(), prompt);
                 }}
               />
             </Loading>
@@ -870,7 +645,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
       {/* Floating Preview Mini-Player (PiP over chat) */}
       <Show
         when={(() => {
-          const u = props.floatingPreviewUrl;
+          const u = app.floatingPreviewUrl();
           return u && isSafeFloatingPreviewUrl(u) ? u : null;
         })()}
       >
@@ -897,7 +672,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
               <button
                 type="button"
                 class="mini-btn"
-                onClick={() => props.onCloseFloatingPreview()}
+                onClick={() => app.setFloatingPreviewUrl(null)}
                 title="Close mini-player"
                 aria-label="Close floating preview"
               >
@@ -919,16 +694,16 @@ export function AppModalsDock(props: AppModalsDockProps) {
 
       {/* Graceful Reconnect Banner + Queued Prompt Auto-Retry */}
       <ReconnectBanner
-        visible={props.reconnectVisible}
-        queuedCount={props.reconnectQueuedCount}
-        onRetryNow={() => props.onReconnectRetryNow()}
+        visible={app.reconnectVisible()}
+        queuedCount={app.reconnectQueuedCount()}
+        onRetryNow={() => app.retryReconnect()}
       />
 
       {/* Floating Right-Click Context Menu */}
-      <ContextMenu menu={props.ctxMenu} onClose={() => props.onCloseCtxMenu()} />
+      <ContextMenu menu={app.ctxMenu()} onClose={() => app.setCtxMenu(null)} />
 
       {/* Floating Pointer-Drag Ghost Pill (works identically on Wayland/WebKitGTK & browsers) */}
-      <Show when={props.pointerDrag}>
+      <Show when={app.pointerDrag()}>
         {(dg) => (
           <div
             class={`ptr-drag-ghost ${dg().targetLabel ? "has-target" : ""}`}
@@ -945,7 +720,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
       </Show>
 
       {/* Glass Toast with Optional Undo / Click-to-Navigate Action */}
-      <Show when={props.toastState}>
+      <Show when={app.toastState()}>
         {(t) => (
           <div
             class={`toast glass-toast ${t().onClick ? "clickable" : ""}`}
@@ -954,7 +729,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
             onClick={() => {
               const fn = t().onClick;
               if (!fn) return;
-              props.onDismissToast();
+              app.setToastState(null);
               fn();
             }}
             onKeyDown={(e) => {
@@ -962,7 +737,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 const fn = t().onClick;
-                props.onDismissToast();
+                app.setToastState(null);
                 fn?.();
               }
             }}
@@ -978,7 +753,7 @@ export function AppModalsDock(props: AppModalsDockProps) {
                 onClick={(e) => {
                   e.stopPropagation();
                   const fn = t().onUndo;
-                  props.onDismissToast();
+                  app.setToastState(null);
                   fn?.();
                 }}
               >

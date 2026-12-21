@@ -18,6 +18,7 @@ import { ConnectionsImportPanel } from "./ConnectionsImportPanel";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SecretsVaultPanel } from "./SecretsVaultPanel";
 import { MONO_FONT, useTheme } from "./theme";
+import { ChipPill, SheetHeader } from "./ui";
 import { UsagePanel } from "./UsagePanel";
 import { WorkflowsPanel } from "./WorkflowsPanel";
 import {
@@ -42,6 +43,15 @@ interface ControlsModalProps {
   onRunTriggered: (runId: string) => void;
   onImported?: () => void;
 }
+
+const TAB_ITEMS: ReadonlyArray<{ id: ControlsTab; label: string; title: string }> = [
+  { id: "controls", label: "Settings", title: "Settings & Controls" },
+  { id: "workflows", label: "Workflows", title: "Workflows & Schedules" },
+  { id: "connections", label: "Import & MCP", title: "Import, CLIs & MCP" },
+  { id: "usage", label: "Usage", title: "Usage & Analytics" },
+  { id: "diagnostics", label: "Health", title: "Diagnostics & Storage" },
+  { id: "vault", label: "Secrets", title: "Secrets Vault" },
+];
 
 const POLICIES: Array<{ id: PermissionPolicy; label: string; hint: string }> = [
   { id: "read_only", label: "Read-only", hint: "Safe exploration only" },
@@ -293,90 +303,33 @@ export function ControlsModal({
       style={[styles.root, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
-      <View style={[styles.header, { borderBottomColor: theme.border }]}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>
-            {activeTab === "usage"
-              ? "Usage & Analytics"
-              : activeTab === "diagnostics"
-                ? "Diagnostics & Storage"
-                : activeTab === "vault"
-                  ? "Secrets Vault"
-                  : activeTab === "workflows"
-                    ? "Workflows & Schedules"
-                    : activeTab === "connections"
-                      ? "Import, CLIs & MCP"
-                      : "Settings & Controls"}
-          </Text>
-          <Text style={[styles.sub, { color: theme.textMuted }]}>
-            {host.name} · {workspace === "home" ? "Home" : `/${workspace}`}
-          </Text>
-        </View>
-        {saving ? <ActivityIndicator size="small" color={theme.accent} /> : null}
-        <Pressable
-          style={[styles.closeBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
-          onPress={onClose}
-        >
-          <Text style={[styles.closeTxt, { color: theme.text }]}>Done</Text>
-        </Pressable>
-      </View>
+      <SheetHeader
+        title={TAB_ITEMS.find((t) => t.id === activeTab)?.title ?? "Settings & Controls"}
+        subtitle={`${host.name} · ${workspace === "home" ? "Home" : `/${workspace}`}`}
+        onClose={onClose}
+        rightExtra={saving ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
+        style={{ paddingVertical: 12 }}
+      />
 
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        style={{
-          flexGrow: 0,
-          borderBottomWidth: StyleSheet.hairlineWidth,
-          borderBottomColor: theme.border,
-          backgroundColor: theme.bg,
-        }}
-        contentContainerStyle={{
-          flexDirection: "row",
-          gap: 6,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-        }}
+        style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bg }}
+        contentContainerStyle={{ flexDirection: "row", gap: 6, paddingHorizontal: 12, paddingVertical: 8 }}
       >
-        {(
-          [
-            { id: "controls", label: "Settings" },
-            { id: "workflows", label: "Workflows" },
-            { id: "connections", label: "Import & MCP" },
-            { id: "usage", label: "Usage" },
-            { id: "diagnostics", label: "Health" },
-            { id: "vault", label: "Secrets" },
-          ] as const
-        ).map((t) => {
-          const on = activeTab === t.id;
-          return (
-            <Pressable
-              key={t.id}
-              style={{
-                paddingHorizontal: 12,
-                paddingVertical: 6,
-                borderRadius: 8,
-                borderWidth: 1,
-                alignItems: "center",
-                borderColor: on ? theme.accent : theme.border,
-                backgroundColor: on ? theme.accentBg : theme.bgCard,
-              }}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                setActiveTab(t.id);
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 11.8,
-                  fontWeight: "600",
-                  color: on ? theme.accent : theme.textMuted,
-                }}
-              >
-                {t.label}
-              </Text>
-            </Pressable>
-          );
-        })}
+        {TAB_ITEMS.map((t) => (
+          <ChipPill
+            key={t.id}
+            label={t.label}
+            active={activeTab === t.id}
+            haptic
+            style={[
+              { borderRadius: 8, paddingHorizontal: 12 },
+              activeTab !== t.id && { backgroundColor: theme.bgCard },
+            ]}
+            onPress={() => setActiveTab(t.id)}
+          />
+        ))}
       </ScrollView>
 
       {activeTab === "usage" ? (
@@ -465,85 +418,65 @@ export function ControlsModal({
                 <View>
                   <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Preferred VCS</Text>
                   <View style={{ flexDirection: "row", gap: 6 }}>
-                    {(["auto", "jj", "git"] as const).map((v) => {
-                      const on = (settings.vcs_preferred || "auto") === v;
-                      return (
-                        <Pressable
-                          key={v}
-                          onPress={() => void patchSettings({ vcs_preferred: v })}
-                          style={[
-                            styles.smallBtn,
-                            {
-                              borderColor: on ? theme.accent : theme.border,
-                              backgroundColor: on ? theme.accentBg : theme.bgElevated,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.smallBtnTxt, { color: on ? theme.accent : theme.textSoft }]}>{v}</Text>
-                        </Pressable>
-                      );
-                    })}
+                    {(["auto", "jj", "git"] as const).map((v) => (
+                      <ChipPill
+                        key={v}
+                        label={v}
+                        active={(settings.vcs_preferred || "auto") === v}
+                        size="sm"
+                        style={{ borderRadius: 7, paddingVertical: 5 }}
+                        onPress={() => void patchSettings({ vcs_preferred: v })}
+                      />
+                    ))}
                   </View>
                 </View>
 
                 <View>
                   <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Default Reasoning Effort</Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    {["", "low", "medium", "high", "max"].map((ef) => {
-                      const on = (settings.default_effort || "") === ef;
-                      return (
-                        <Pressable
-                          key={ef || "auto"}
-                          onPress={() => void patchSettings({ default_effort: ef })}
-                          style={[
-                            styles.smallBtn,
-                            {
-                              borderColor: on ? theme.accent : theme.border,
-                              backgroundColor: on ? theme.accentBg : theme.bgElevated,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.smallBtnTxt, { color: on ? theme.accent : theme.textSoft }]}>
-                            {ef || "default"}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
+                    {["", "low", "medium", "high", "max"].map((ef) => (
+                      <ChipPill
+                        key={ef || "auto"}
+                        label={ef || "default"}
+                        active={(settings.default_effort || "") === ef}
+                        size="sm"
+                        style={{ borderRadius: 7, paddingVertical: 5 }}
+                        onPress={() => void patchSettings({ default_effort: ef })}
+                      />
+                    ))}
                   </View>
                 </View>
 
-                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]}>Auto-Compact Long Threads</Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Automatically summarize near context limit</Text>
+                {(
+                  [
+                    {
+                      title: "Auto-Compact Long Threads",
+                      sub: "Automatically summarize near context limit",
+                      value: Boolean(settings.auto_compact_enabled),
+                      onChange: (v: boolean) => void patchSettings({ auto_compact_enabled: v }),
+                    },
+                    {
+                      title: "Auto-Cleanup Worktrees",
+                      sub: "Remove worktree after settling",
+                      value: Boolean(settings.vcs_auto_cleanup),
+                      onChange: (v: boolean) => void patchSettings({ vcs_auto_cleanup: v }),
+                    },
+                    {
+                      title: "Notifications & Sound",
+                      sub: "Host completion & approval alerts",
+                      value: Boolean(settings.notify_enabled),
+                      onChange: (v: boolean) => void patchSettings({ notify_enabled: v, sound_enabled: v }),
+                    },
+                  ] as const
+                ).map((item) => (
+                  <View key={item.title} style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.rowTitle, { color: theme.text }]}>{item.title}</Text>
+                      <Text style={[styles.rowSub, { color: theme.textMuted }]}>{item.sub}</Text>
+                    </View>
+                    <Switch value={item.value} onValueChange={item.onChange} />
                   </View>
-                  <Switch
-                    value={Boolean(settings.auto_compact_enabled)}
-                    onValueChange={(v) => void patchSettings({ auto_compact_enabled: v })}
-                  />
-                </View>
-
-                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]}>Auto-Cleanup Worktrees</Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Remove worktree after settling</Text>
-                  </View>
-                  <Switch
-                    value={Boolean(settings.vcs_auto_cleanup)}
-                    onValueChange={(v) => void patchSettings({ vcs_auto_cleanup: v })}
-                  />
-                </View>
-
-                <View style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]}>Notifications &amp; Sound</Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>Host completion &amp; approval alerts</Text>
-                  </View>
-                  <Switch
-                    value={Boolean(settings.notify_enabled)}
-                    onValueChange={(v) => void patchSettings({ notify_enabled: v, sound_enabled: v })}
-                  />
-                </View>
+                ))}
 
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <TextInput
@@ -791,23 +724,6 @@ export function ControlsModal({
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  title: { fontSize: 16, fontWeight: "700" },
-  sub: { fontSize: 11.5, fontFamily: MONO_FONT, marginTop: 2 },
-  closeBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
-  },
-  closeTxt: { fontSize: 13, fontWeight: "600" },
   banner: {
     paddingHorizontal: 16,
     paddingVertical: 6,

@@ -31,7 +31,8 @@ import {
   View,
 } from "react-native";
 import { authImageSource, duetApi } from "./api";
-import { lockHorizontalSwipe } from "./MarkdownView";
+import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
+import { useMobileActions, useThreadActions, type ThreadMode, type ToolId } from "./MobileContexts";
 import { MONO_FONT, useTheme } from "./theme";
 import {
   extractDraftCodeBlocks,
@@ -44,13 +45,76 @@ import {
   workflowDisplayName,
   type CommandInfo,
   type FileTreeEntry,
-  type PairedHost,
   type PromptSnippet,
   type ProviderStatus,
   type SkillInfo,
   type WorkflowFileInfo,
 } from "./types";
-import { pressStyle, PulseDot, SheetModal } from "./ui";
+import { ChipPill, pressStyle, PulseDot, SectionLabel, SheetModal } from "./ui";
+
+const SLASH_TOOL_MAP: Record<string, ToolId> = {
+  "/files": "files",
+  "/diff": "diff",
+  "/pr": "diff",
+  "/terminal": "terminal",
+  "/term": "terminal",
+  "/preview": "preview",
+  "/lab": "lab",
+  "/devices": "devices",
+  "/screen": "screen",
+};
+
+const ACTIVE_RUN_ONLY_CMDS = new Set([
+  "/settle",
+  "/compact",
+  "/fork",
+  "/export",
+  "/side",
+  "/branch",
+  "/delegate",
+  "/subagent",
+  "/loop",
+]);
+
+const BUILTIN_SLASH_SUGGESTIONS: ReadonlyArray<{
+  key: string;
+  label: string;
+  desc: string;
+  kind: "cmd";
+  insert: string;
+}> = (
+  [
+    ["settle", "/settle", "Settle thread with optional commit & cleanup"],
+    ["verify", "/verify", "Run project verification check"],
+    ["loop", "/loop 3", "Arm verify-until-green loop"],
+    ["compact", "/compact", "Compact conversation context", "/compact "],
+    ["fork", "/fork", "Fork thread into a new branch"],
+    ["export", "/export", "Export Markdown transcript"],
+    ["side", "/side", "Open exploratory side chat"],
+    ["delegate", "/delegate", "Spawn subagent worker"],
+    ["board", "/board", "Open shared blackboard & memory"],
+    ["files", "/files", "Open Files explorer & editor"],
+    ["diff", "/diff", "Open Git / jj / PRs / Radar"],
+    ["terminal", "/terminal", "Open live PTY terminal"],
+    ["preview", "/preview", "Open Live Dev Preview browser"],
+    ["lab", "/lab", "Open Polyglot Code Lab"],
+    ["devices", "/devices", "Open Android Device Hub"],
+    ["overview", "/overview", "Zoom out to Workspace Overview"],
+    ["settings", "/settings", "Open Settings & Controls"],
+  ] as ReadonlyArray<readonly [string, string, string, string?]>
+).map(([k, label, desc, insert]) => ({
+  key: `cmd:${k}`,
+  label,
+  desc,
+  kind: "cmd" as const,
+  insert: insert ?? label,
+}));
+
+const DYNAMIC_MENTIONS = [
+  { key: "at:diff", label: "@diff", desc: "Include current Git working diff", kind: "mention" as const, insert: "@diff " },
+  { key: "at:terminal", label: "@terminal", desc: "Include recent live terminal output", kind: "mention" as const, insert: "@terminal " },
+  { key: "at:pr", label: "@pr", desc: "Include open PR summary", kind: "mention" as const, insert: "@pr " },
+];
 
 export { extractDraftCodeBlocks, isOffsetInsideFence, type DraftCodeBlock };
 
@@ -62,7 +126,6 @@ export interface ThreadComposerHandle {
 }
 
 export interface ThreadComposerProps {
-  host: PairedHost;
   runId: string;
   runStatus: string;
   runCwd: string;
@@ -79,64 +142,21 @@ export interface ThreadComposerProps {
   workflows: WorkflowFileInfo[];
   defaultProvider: string;
   selectedProvider: string;
-  onChangeProvider: (id: string) => void;
   selectedModel: string;
-  onChangeModel: (model: string) => void;
   selectedEffort: string;
-  onChangeEffort: (effort: string) => void;
-  selectedMode: "default" | "plan" | "auto" | "conductor";
-  onChangeMode: (mode: "default" | "plan" | "auto" | "conductor") => void;
+  selectedMode: ThreadMode;
   loopMax: number;
   loopBusy: boolean;
-  onSetLoopMax: (max: number) => void;
-  onToggleVerifyLoop: () => void;
   savedSnippets: PromptSnippet[];
   tts: MobileTtsState;
   keyboardVisible: boolean;
   bottomInset: number;
   draftAppendText?: string;
-  onConsumedDraftAppend?: () => void;
-  onStartNewThread: (payload: {
-    workspace: string;
-    workflow?: string;
-    prompt: string;
-    provider: string;
-    model?: string;
-    effort?: string;
-    useWorktree?: boolean;
-    mode: "default" | "plan" | "auto" | "conductor";
-    verifyLoopMax: number;
-  }) => Promise<void>;
-  onStartRace: (payload: {
-    workspace: string;
-    prompt: string;
-    providers: string[];
-    useWorktree: boolean;
-    autoVerify: boolean;
-    mode: "default" | "plan" | "auto" | "conductor";
-  }) => Promise<void>;
-  onStartSideChat?: () => void;
-  onNewChat: () => void;
-  onOpenOverview: () => void;
-  onOpenSettings?: () => void;
-  onOpenTool?: (tool: "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices") => void;
-  onRunVerify: () => void;
-  onOpenBoard: () => void;
-  onOpenSettle: () => void;
-  onOpenDelegate: () => void;
-  onForkThread: () => void;
-  onExportMarkdown: () => void;
-  onOptimisticSteer?: (runId: string, prompt: string, provider: string) => string;
-  onRollbackOptimisticSteer?: (runId: string, tempStepId: string) => void;
-  onRefresh: () => void;
-  onScrollToBottom: () => void;
-  onSetActionErr: (msg: string) => void;
 }
 
 export const ThreadComposer = memo(
   forwardRef<ThreadComposerHandle, ThreadComposerProps>(function ThreadComposer(
     {
-      host,
       runId,
       runStatus,
       runCwd,
@@ -153,45 +173,50 @@ export const ThreadComposer = memo(
       workflows,
       defaultProvider,
       selectedProvider,
-      onChangeProvider,
       selectedModel,
-      onChangeModel,
       selectedEffort,
-      onChangeEffort,
       selectedMode,
-      onChangeMode,
       loopMax,
       loopBusy,
-      onSetLoopMax,
-      onToggleVerifyLoop,
       savedSnippets,
       tts,
       keyboardVisible,
       bottomInset,
       draftAppendText,
-      onConsumedDraftAppend,
-      onStartNewThread,
-      onStartRace,
-      onStartSideChat,
-      onNewChat,
-      onOpenOverview,
-      onOpenSettings,
-      onOpenTool,
-      onRunVerify,
-      onOpenBoard,
-      onOpenSettle,
-      onOpenDelegate,
-      onForkThread,
-      onExportMarkdown,
-      onOptimisticSteer,
-      onRollbackOptimisticSteer,
-      onRefresh,
-      onScrollToBottom,
-      onSetActionErr,
     },
     ref,
   ) {
     const { theme } = useTheme();
+    const {
+      host,
+      consumedDraftAppend: onConsumedDraftAppend,
+      startNewThread: onStartNewThread,
+      startRace: onStartRace,
+      startBlankChat: onNewChat,
+      openOverview: onOpenOverview,
+      openSettings: onOpenSettings,
+      selectTool: onOpenTool,
+      optimisticSteer: onOptimisticSteer,
+      rollbackOptimisticSteer: onRollbackOptimisticSteer,
+      refreshThread: onRefresh,
+    } = useMobileActions();
+    const {
+      changeProvider: onChangeProvider,
+      changeModel: onChangeModel,
+      changeEffort: onChangeEffort,
+      changeMode: onChangeMode,
+      setLoopMax: onSetLoopMax,
+      toggleVerifyLoop: onToggleVerifyLoop,
+      startSideChatForCurrent: onStartSideChat,
+      runVerify: onRunVerify,
+      openBoardModal: onOpenBoard,
+      openSettleModal: onOpenSettle,
+      openDelegateModal: onOpenDelegate,
+      forkThread: onForkThread,
+      exportMarkdown: onExportMarkdown,
+      scrollToBottom: onScrollToBottom,
+      setActionErr: onSetActionErr,
+    } = useThreadActions();
     const hasRun = Boolean(runId);
 
     // Composer-local state: keystrokes & cursor changes never re-render ThreadScreen!
@@ -546,110 +571,57 @@ export const ThreadComposer = memo(
         const cmd = parts[0].toLowerCase();
         const arg = trimmed.slice(cmd.length).trim();
 
-        if (cmd === "/clear") {
-          updateReply("");
+        const toolTarget = SLASH_TOOL_MAP[cmd];
+        if (toolTarget) {
+          onOpenTool(toolTarget);
           return true;
         }
-        if (cmd === "/new") {
-          onNewChat();
+        const directCmds: Record<string, () => void> = {
+          "/clear": () => updateReply(""),
+          "/new": onNewChat,
+          "/overview": onOpenOverview,
+          "/settings": onOpenSettings,
+          "/verify": onRunVerify,
+          "/board": onOpenBoard,
+          "/memory": onOpenBoard,
+        };
+        if (directCmds[cmd]) {
+          directCmds[cmd]();
           return true;
         }
-        if (cmd === "/overview") {
-          onOpenOverview();
-          return true;
-        }
-        if (cmd === "/settings") {
-          onOpenSettings?.();
-          return true;
-        }
-        if (cmd === "/files") {
-          onOpenTool?.("files");
-          return true;
-        }
-        if (cmd === "/diff" || cmd === "/pr") {
-          onOpenTool?.("diff");
-          return true;
-        }
-        if (cmd === "/terminal" || cmd === "/term") {
-          onOpenTool?.("terminal");
-          return true;
-        }
-        if (cmd === "/preview") {
-          onOpenTool?.("preview");
-          return true;
-        }
-        if (cmd === "/lab") {
-          onOpenTool?.("lab");
-          return true;
-        }
-        if (cmd === "/devices") {
-          onOpenTool?.("devices");
-          return true;
-        }
-        if (cmd === "/screen") {
-          onOpenTool?.("screen");
-          return true;
-        }
-        if (cmd === "/verify") {
-          onRunVerify();
-          return true;
-        }
-        if (cmd === "/board" || cmd === "/memory") {
-          onOpenBoard();
-          return true;
-        }
-        if (cmd === "/settle" && runId) {
-          onOpenSettle();
-          return true;
-        }
-        if (cmd === "/compact" && runId) {
-          void duetApi
-            .compactRun(host, runId, arg)
-            .then(() => onRefresh())
-            .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Compact failed"));
-          return true;
-        }
-        if (cmd === "/fork" && runId) {
-          onForkThread();
-          return true;
-        }
-        if (cmd === "/export" && runId) {
-          onExportMarkdown();
-          return true;
-        }
-        if ((cmd === "/side" || cmd === "/branch") && runId && onStartSideChat) {
-          onStartSideChat();
-          return true;
-        }
-        if ((cmd === "/delegate" || cmd === "/subagent") && runId) {
-          onOpenDelegate();
-          return true;
-        }
-        if (cmd === "/loop" && runId) {
-          const n = Number(parts[1] || "3");
-          const maxIters = Number.isFinite(n) && n >= 0 ? Math.min(10, Math.round(n)) : 3;
-          const loopCmd = parts.slice(2).join(" ");
-          onSetLoopMax(maxIters);
-          void duetApi
-            .setRunLoop(host, runId, maxIters, loopCmd)
-            .then(() => onRefresh())
-            .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Loop update failed"));
-          return true;
-        }
-        if (
-          !runId &&
-          [
-            "/settle",
-            "/compact",
-            "/fork",
-            "/export",
-            "/side",
-            "/branch",
-            "/delegate",
-            "/subagent",
-            "/loop",
-          ].includes(cmd)
-        ) {
+        if (runId) {
+          const runCmds: Record<string, () => void> = {
+            "/settle": onOpenSettle,
+            "/fork": onForkThread,
+            "/export": onExportMarkdown,
+            "/side": onStartSideChat,
+            "/branch": onStartSideChat,
+            "/delegate": onOpenDelegate,
+            "/subagent": onOpenDelegate,
+          };
+          if (runCmds[cmd]) {
+            runCmds[cmd]();
+            return true;
+          }
+          if (cmd === "/compact") {
+            void duetApi
+              .compactRun(host, runId, arg)
+              .then(() => onRefresh())
+              .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Compact failed"));
+            return true;
+          }
+          if (cmd === "/loop") {
+            const n = Number(parts[1] || "3");
+            const maxIters = Number.isFinite(n) && n >= 0 ? Math.min(10, Math.round(n)) : 3;
+            const loopCmd = parts.slice(2).join(" ");
+            onSetLoopMax(maxIters);
+            void duetApi
+              .setRunLoop(host, runId, maxIters, loopCmd)
+              .then(() => onRefresh())
+              .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Loop update failed"));
+            return true;
+          }
+        } else if (ACTIVE_RUN_ONLY_CMDS.has(cmd)) {
           onSetActionErr(`${cmd} requires an active thread — send a message first.`);
           return true;
         }
@@ -685,127 +657,6 @@ export const ThreadComposer = memo(
       const slashM = /^\/([a-z0-9_-]*)$/i.exec(before.trimStart());
       if (slashM && !reply.includes("\n")) {
         const q = slashM[1].toLowerCase();
-        const builtins = [
-          {
-            key: "cmd:settle",
-            label: "/settle",
-            desc: "Settle thread with optional commit & cleanup",
-            kind: "cmd" as const,
-            insert: "/settle",
-          },
-          {
-            key: "cmd:verify",
-            label: "/verify",
-            desc: "Run project verification check",
-            kind: "cmd" as const,
-            insert: "/verify",
-          },
-          {
-            key: "cmd:loop",
-            label: "/loop 3",
-            desc: "Arm verify-until-green loop",
-            kind: "cmd" as const,
-            insert: "/loop 3",
-          },
-          {
-            key: "cmd:compact",
-            label: "/compact",
-            desc: "Compact conversation context",
-            kind: "cmd" as const,
-            insert: "/compact ",
-          },
-          {
-            key: "cmd:fork",
-            label: "/fork",
-            desc: "Fork thread into a new branch",
-            kind: "cmd" as const,
-            insert: "/fork",
-          },
-          {
-            key: "cmd:export",
-            label: "/export",
-            desc: "Export Markdown transcript",
-            kind: "cmd" as const,
-            insert: "/export",
-          },
-          {
-            key: "cmd:side",
-            label: "/side",
-            desc: "Open exploratory side chat",
-            kind: "cmd" as const,
-            insert: "/side",
-          },
-          {
-            key: "cmd:delegate",
-            label: "/delegate",
-            desc: "Spawn subagent worker",
-            kind: "cmd" as const,
-            insert: "/delegate",
-          },
-          {
-            key: "cmd:board",
-            label: "/board",
-            desc: "Open shared blackboard & memory",
-            kind: "cmd" as const,
-            insert: "/board",
-          },
-          {
-            key: "cmd:files",
-            label: "/files",
-            desc: "Open Files explorer & editor",
-            kind: "cmd" as const,
-            insert: "/files",
-          },
-          {
-            key: "cmd:diff",
-            label: "/diff",
-            desc: "Open Git / jj / PRs / Radar",
-            kind: "cmd" as const,
-            insert: "/diff",
-          },
-          {
-            key: "cmd:terminal",
-            label: "/terminal",
-            desc: "Open live PTY terminal",
-            kind: "cmd" as const,
-            insert: "/terminal",
-          },
-          {
-            key: "cmd:preview",
-            label: "/preview",
-            desc: "Open Live Dev Preview browser",
-            kind: "cmd" as const,
-            insert: "/preview",
-          },
-          {
-            key: "cmd:lab",
-            label: "/lab",
-            desc: "Open Polyglot Code Lab",
-            kind: "cmd" as const,
-            insert: "/lab",
-          },
-          {
-            key: "cmd:devices",
-            label: "/devices",
-            desc: "Open Android Device Hub",
-            kind: "cmd" as const,
-            insert: "/devices",
-          },
-          {
-            key: "cmd:overview",
-            label: "/overview",
-            desc: "Zoom out to Workspace Overview",
-            kind: "cmd" as const,
-            insert: "/overview",
-          },
-          {
-            key: "cmd:settings",
-            label: "/settings",
-            desc: "Open Settings & Controls",
-            kind: "cmd" as const,
-            insert: "/settings",
-          },
-        ];
         const skillItems = wsSkillsCache.map((sk, idx) => ({
           key: `sk:${sk.source || "repo"}:${sk.name}:${idx}`,
           label: `/${sk.name}`,
@@ -827,7 +678,7 @@ export const ThreadComposer = memo(
           kind: "snippet" as const,
           insert: sn.prompt,
         }));
-        return [...builtins, ...skillItems, ...cmdItems, ...snipItems]
+        return [...BUILTIN_SLASH_SUGGESTIONS, ...skillItems, ...cmdItems, ...snipItems]
           .filter(
             (item) =>
               !q || item.label.toLowerCase().includes(q) || item.desc.toLowerCase().includes(q),
@@ -838,29 +689,6 @@ export const ThreadComposer = memo(
       const atM = /(?:^|\s)@([^\s@]*)$/.exec(before);
       if (atM) {
         const q = atM[1].toLowerCase();
-        const dynamic = [
-          {
-            key: "at:diff",
-            label: "@diff",
-            desc: "Include current Git working diff",
-            kind: "mention" as const,
-            insert: "@diff ",
-          },
-          {
-            key: "at:terminal",
-            label: "@terminal",
-            desc: "Include recent live terminal output",
-            kind: "mention" as const,
-            insert: "@terminal ",
-          },
-          {
-            key: "at:pr",
-            label: "@pr",
-            desc: "Include open PR summary",
-            kind: "mention" as const,
-            insert: "@pr ",
-          },
-        ];
         const files = wsFilesCache
           .filter((f) => !q || f.path.toLowerCase().includes(q))
           .slice(0, 12)
@@ -872,7 +700,7 @@ export const ThreadComposer = memo(
             insert: `@${f.path} `,
           }));
         return [
-          ...dynamic.filter((d) => !q || d.label.toLowerCase().includes(q)),
+          ...DYNAMIC_MENTIONS.filter((d) => !q || d.label.toLowerCase().includes(q)),
           ...files,
         ].slice(0, 8);
       }
@@ -1071,20 +899,16 @@ export const ThreadComposer = memo(
             return;
           }
         }
+        const pickerOpts: ImagePicker.ImagePickerOptions = {
+          mediaTypes: ["images"],
+          base64: true,
+          quality: 0.72,
+          exif: false,
+        };
         const picked =
           source === "camera"
-            ? await ImagePicker.launchCameraAsync({
-                mediaTypes: ["images"],
-                base64: true,
-                quality: 0.72,
-                exif: false,
-              })
-            : await ImagePicker.launchImageLibraryAsync({
-                mediaTypes: ["images"],
-                base64: true,
-                quality: 0.72,
-                exif: false,
-              });
+            ? await ImagePicker.launchCameraAsync(pickerOpts)
+            : await ImagePicker.launchImageLibraryAsync(pickerOpts);
         if (picked.canceled || !picked.assets?.length) return;
         const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
         const asset = picked.assets[0];
@@ -1617,9 +1441,9 @@ export const ThreadComposer = memo(
                     styles.composerCodeEmbed,
                     { borderColor: theme.border, backgroundColor: theme.bgCode },
                   ]}
-                  onTouchStart={() => lockHorizontalSwipe(true)}
-                  onTouchEnd={() => lockHorizontalSwipe(false)}
-                  onTouchCancel={() => lockHorizontalSwipe(false)}
+                  onTouchStart={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchStart}
+                  onTouchEnd={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchEnd}
+                  onTouchCancel={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchCancel}
                 >
                   <View
                     style={[styles.composerCodeEmbedHead, { borderBottomColor: theme.border }]}
@@ -1662,8 +1486,8 @@ export const ThreadComposer = memo(
                             horizontal
                             nestedScrollEnabled
                             showsHorizontalScrollIndicator={false}
-                            onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-                            onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                            onScrollBeginDrag={HORIZONTAL_SWIPE_LOCK_PROPS.onScrollBeginDrag}
+                            onScrollEndDrag={HORIZONTAL_SWIPE_LOCK_PROPS.onScrollEndDrag}
                           >
                             <Text style={[styles.composerCodeEmbedTxt, { color: theme.text }]}>
                               {blk.code || " "}
@@ -1755,11 +1579,7 @@ export const ThreadComposer = memo(
                   showsHorizontalScrollIndicator={false}
                   style={{ flex: 1 }}
                   contentContainerStyle={styles.composerLeft}
-                  onTouchStart={() => lockHorizontalSwipe(true)}
-                  onTouchEnd={() => lockHorizontalSwipe(false)}
-                  onTouchCancel={() => lockHorizontalSwipe(false)}
-                  onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-                  onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                  {...HORIZONTAL_SWIPE_LOCK_PROPS}
                 >
                   {activeLineCanIndent && (
                     <>
@@ -1998,79 +1818,43 @@ export const ThreadComposer = memo(
 
             {!hasRun && (
               <>
-                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
-                  WORKFLOW / RACE ARENA
-                </Text>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  <Pressable
-                    style={[
-                      styles.blankWsChip,
-                      {
-                        borderColor:
-                          !raceMode && selectedWorkflow === "quick" ? theme.accent : theme.border,
-                      },
-                      !raceMode &&
-                        selectedWorkflow === "quick" && { backgroundColor: theme.accentBg },
-                    ]}
+                <SectionLabel>WORKFLOW / RACE ARENA</SectionLabel>
+                <View style={styles.chipRow}>
+                  <ChipPill
+                    label="Quick Chat"
+                    active={!raceMode && selectedWorkflow === "quick"}
+                    haptic
                     onPress={() => {
-                      void Haptics.selectionAsync();
                       setRaceMode(false);
                       setSelectedWorkflow("quick");
                     }}
-                  >
-                    <Text
-                      style={[
-                        styles.blankWsTxt,
-                        {
-                          color:
-                            !raceMode && selectedWorkflow === "quick"
-                              ? theme.accent
-                              : theme.textMuted,
-                        },
-                      ]}
-                    >
-                      Quick Chat
-                    </Text>
-                  </Pressable>
+                  />
                   {workflows
                     .filter((w) => workflowDisplayName(w) !== "quick")
                     .map((wf) => {
                       const wfName = workflowDisplayName(wf);
                       const active = !raceMode && selectedWorkflow === wfName;
                       return (
-                        <Pressable
+                        <ChipPill
                           key={wfName}
-                          style={[
-                            styles.blankWsChip,
-                            { borderColor: active ? theme.accent : theme.border },
-                            active && { backgroundColor: theme.accentBg },
-                          ]}
+                          label={wfName}
+                          active={active}
+                          haptic
+                          textStyle={!active ? { color: theme.text } : undefined}
                           onPress={() => {
-                            void Haptics.selectionAsync();
                             setRaceMode(false);
                             setSelectedWorkflow(wfName);
                           }}
-                        >
-                          <Text
-                            style={[
-                              styles.blankWsTxt,
-                              { color: active ? theme.accent : theme.text },
-                            ]}
-                          >
-                            {wfName}
-                          </Text>
-                        </Pressable>
+                        />
                       );
                     })}
                   {providers.filter((p) => p.available).length >= 2 && (
-                    <Pressable
-                      style={[
-                        styles.blankWsChip,
-                        { borderColor: raceMode ? theme.accent : theme.border },
-                        raceMode && { backgroundColor: theme.accentBg },
-                      ]}
+                    <ChipPill
+                      label="Race Arena"
+                      active={raceMode}
+                      haptic
+                      textStyle={!raceMode ? { color: theme.text } : undefined}
                       onPress={() => {
-                        void Haptics.selectionAsync();
                         const next = !raceMode;
                         setRaceMode(next);
                         if (next && raceProviders.length < 2) {
@@ -2082,22 +1866,16 @@ export const ThreadComposer = memo(
                           );
                         }
                       }}
-                    >
-                      <Text
-                        style={[styles.blankWsTxt, { color: raceMode ? theme.accent : theme.text }]}
-                      >
-                        Race Arena
-                      </Text>
-                    </Pressable>
+                    />
                   )}
                 </View>
               </>
             )}
 
-            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+            <SectionLabel>
               {!hasRun && raceMode ? `RACE CONTENDERS (${raceProviders.length}/3)` : "PROVIDER"}
-            </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            </SectionLabel>
+            <View style={styles.chipRow}>
               {providers
                 .filter((p) => p.available)
                 .map((p) => {
@@ -2106,87 +1884,50 @@ export const ThreadComposer = memo(
                       ? raceProviders.includes(p.id)
                       : (selectedProvider || defaultProvider) === p.id;
                   return (
-                    <Pressable
+                    <ChipPill
                       key={p.id}
-                      style={[
-                        styles.blankWsChip,
-                        { borderColor: active ? theme.accent : theme.border },
-                        active && { backgroundColor: theme.accentBg },
-                      ]}
+                      label={p.label || p.id}
+                      active={active}
+                      haptic
+                      textStyle={!active ? { color: theme.text } : undefined}
                       onPress={() => {
-                        void Haptics.selectionAsync();
                         if (!hasRun && raceMode) toggleRaceProvider(p.id);
                         else onChangeProvider(p.id);
                       }}
-                    >
-                      <Text
-                        style={[styles.blankWsTxt, { color: active ? theme.accent : theme.text }]}
-                      >
-                        {p.label || p.id}
-                      </Text>
-                    </Pressable>
+                    />
                   );
                 })}
             </View>
 
             {!hasRun && raceMode && (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <View style={styles.chipRow}>
                 {draftWorkspace !== "home" && (
-                  <Pressable
-                    style={[
-                      styles.blankWsChip,
-                      { borderColor: raceWorktree ? theme.accent : theme.border },
-                      raceWorktree && { backgroundColor: theme.accentBg },
-                    ]}
+                  <ChipPill
+                    label="Isolated worktrees"
+                    active={raceWorktree}
                     onPress={() => setRaceWorktree((v) => !v)}
-                  >
-                    <Text
-                      style={[
-                        styles.blankWsTxt,
-                        { color: raceWorktree ? theme.accent : theme.textMuted },
-                      ]}
-                    >
-                      Isolated worktrees
-                    </Text>
-                  </Pressable>
+                  />
                 )}
-                <Pressable
-                  style={[
-                    styles.blankWsChip,
-                    { borderColor: raceAutoVerify ? theme.accent : theme.border },
-                    raceAutoVerify && { backgroundColor: theme.accentBg },
-                  ]}
+                <ChipPill
+                  label="↻ Auto-verify"
+                  active={raceAutoVerify}
                   onPress={() => setRaceAutoVerify((v) => !v)}
-                >
-                  <Text
-                    style={[
-                      styles.blankWsTxt,
-                      { color: raceAutoVerify ? theme.accent : theme.textMuted },
-                    ]}
-                  >
-                    ↻ Auto-verify
-                  </Text>
-                </Pressable>
+                />
               </View>
             )}
 
             {!(!hasRun && raceMode) && (
               <>
-                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
-                  MODEL OVERRIDE (OPTIONAL)
-                </Text>
+                <SectionLabel>MODEL OVERRIDE (OPTIONAL)</SectionLabel>
                 <TextInput
-                  style={{
-                    backgroundColor: theme.bgInput,
-                    borderWidth: 1,
-                    borderColor: theme.borderStrong,
-                    borderRadius: 9,
-                    paddingHorizontal: 11,
-                    paddingVertical: 8,
-                    color: theme.text,
-                    fontFamily: MONO_FONT,
-                    fontSize: 12.5,
-                  }}
+                  style={[
+                    styles.modelInput,
+                    {
+                      backgroundColor: theme.bgInput,
+                      borderColor: theme.borderStrong,
+                      color: theme.text,
+                    },
+                  ]}
                   value={selectedModel}
                   onChangeText={onChangeModel}
                   placeholder={
@@ -2198,47 +1939,21 @@ export const ThreadComposer = memo(
                   autoCorrect={false}
                 />
 
-                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
-                  REASONING EFFORT
-                </Text>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  {["", "low", "medium", "high", "max"].map((ef) => {
-                    const active = selectedEffort === ef;
-                    return (
-                      <Pressable
-                        key={ef || "default"}
-                        style={[
-                          styles.blankWsChip,
-                          { borderColor: active ? theme.accent : theme.border },
-                          active && { backgroundColor: theme.accentBg },
-                        ]}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          onChangeEffort(ef);
-                        }}
-                      >
-                        <Text
-                          style={[
-                            styles.blankWsTxt,
-                            { color: active ? theme.accent : theme.textMuted },
-                          ]}
-                        >
-                          {ef || "default"}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                <SectionLabel>REASONING EFFORT</SectionLabel>
+                <View style={styles.chipRow}>
+                  {["", "low", "medium", "high", "max"].map((ef) => (
+                    <ChipPill
+                      key={ef || "default"}
+                      label={ef || "default"}
+                      active={selectedEffort === ef}
+                      haptic
+                      onPress={() => onChangeEffort(ef)}
+                    />
+                  ))}
                 </View>
 
                 {!hasRun && draftWorkspace !== "home" && (
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingVertical: 4,
-                    }}
-                  >
+                  <View style={styles.switchRow}>
                     <View style={{ flex: 1 }}>
                       <Text style={{ fontSize: 13, fontWeight: "600", color: theme.text }}>
                         Isolated Git Worktree
@@ -2253,36 +1968,17 @@ export const ThreadComposer = memo(
               </>
             )}
 
-            <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
-              INTERACTION MODE
-            </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {(["conductor", "default", "plan", "auto"] as const).map((m) => {
-                const active = selectedMode === m;
-                return (
-                  <Pressable
-                    key={m}
-                    style={[
-                      styles.blankWsChip,
-                      { borderColor: active ? theme.accent : theme.border },
-                      active && { backgroundColor: theme.accentBg },
-                    ]}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      onChangeMode(m);
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.blankWsTxt,
-                        { color: active ? theme.accent : theme.textMuted },
-                      ]}
-                    >
-                      {m === "conductor" ? "Conductor" : m}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+            <SectionLabel>INTERACTION MODE</SectionLabel>
+            <View style={styles.chipRow}>
+              {(["conductor", "default", "plan", "auto"] as const).map((m) => (
+                <ChipPill
+                  key={m}
+                  label={m === "conductor" ? "Conductor" : m}
+                  active={selectedMode === m}
+                  haptic
+                  onPress={() => onChangeMode(m)}
+                />
+              ))}
             </View>
             <Pressable
               style={({ pressed }) => [
@@ -2404,17 +2100,22 @@ const styles = StyleSheet.create({
   voiceTxt: { flex: 1, fontSize: 13.5, fontWeight: "500" },
   voiceDoneBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   voiceDoneTxt: { fontSize: 12, fontWeight: "600" },
-  promptTitle: {
-    fontSize: 14,
-    fontWeight: "600",
-  },
-  blankWsChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-    borderRadius: 999,
+  promptTitle: { fontSize: 14, fontWeight: "600" },
+  chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  modelInput: {
     borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    fontFamily: MONO_FONT,
+    fontSize: 12.5,
   },
-  blankWsTxt: { fontSize: 12, fontWeight: "600" },
+  switchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 4,
+  },
   approveBtn: {
     paddingHorizontal: 14,
     paddingVertical: 7,

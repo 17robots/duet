@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
+import { SettingsSectionCard, SettingsSegmentedRow, SettingsToggleRow } from "./SettingsPrimitives";
 import type {
   AppSettings,
   BudgetStatusResponse,
@@ -117,65 +118,42 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
   };
 
   return (
-    <>
-      <div class="menu-section-label">Permissions &amp; Tool Approvals</div>
-      <div class="settings-section-card">
-        <div class="settings-opt-row">
-          <div>
-            <strong>Global Permission Policy</strong>
-            <div class="settings-prov-detail">
-              {props.settings.permission_policy === "read_only"
-                ? "Safe read-only — agents can inspect & plan, never edit files or run shell commands."
-                : props.settings.permission_policy === "ask"
-                  ? "Live approval cards in Duet before edits & shell commands (press Alt+Y to approve)."
-                  : props.settings.permission_policy === "full_auto"
-                    ? "Skip tool confirmation prompts across providers (auto-approve edits & commands)."
-                    : "Auto-approve file edits; pop a live Duet approval card before shell commands."}
-            </div>
-          </div>
-          <div class="segmented-group">
-            {(
-              [
-                { id: "read_only", label: "Read-only" },
-                { id: "ask", label: "Ask" },
-                { id: "accept_edits", label: "Accept Edits" },
-                { id: "full_auto", label: "Full Auto" },
-              ] as Array<{ id: PermissionPolicy; label: string }>
-            ).map((opt) => (
-              <button
-                type="button"
-                class={`seg-btn ${(props.settings.permission_policy || "accept_edits") === opt.id ? "active" : ""}`}
-                onClick={() => props.onUpdate({ permission_policy: opt.id })}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div class="settings-opt-row">
-          <div>
-            <strong>Dangerous Command Guard</strong>
-            <div class="settings-prov-detail">
+    <SettingsSectionCard label="Permissions & Tool Approvals">
+        <SettingsSegmentedRow
+          title="Global Permission Policy"
+          description={
+            props.settings.permission_policy === "read_only"
+              ? "Safe read-only — agents can inspect & plan, never edit files or run shell commands."
+              : props.settings.permission_policy === "ask"
+                ? "Live approval cards in Duet before edits & shell commands (press Alt+Y to approve)."
+                : props.settings.permission_policy === "full_auto"
+                  ? "Skip tool confirmation prompts across providers (auto-approve edits & commands)."
+                  : "Auto-approve file edits; pop a live Duet approval card before shell commands."
+          }
+          value={(props.settings.permission_policy || "accept_edits") as PermissionPolicy}
+          options={[
+            { id: "read_only" as PermissionPolicy, label: "Read-only" },
+            { id: "ask" as PermissionPolicy, label: "Ask" },
+            { id: "accept_edits" as PermissionPolicy, label: "Accept Edits" },
+            { id: "full_auto" as PermissionPolicy, label: "Full Auto" },
+          ]}
+          onChange={(id) => props.onUpdate({ permission_policy: id })}
+        />
+        <SettingsToggleRow
+          title="Dangerous Command Guard"
+          description={
+            <>
               Always pause for a live Duet approval card on destructive commands (<code>rm -rf</code>,{" "}
               <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) — even in Full Auto.
-            </div>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={props.settings.dangerous_cmd_guard !== false ? "true" : "false"}
-            aria-label="Dangerous Command Guard"
-            class={`toggle-switch ${props.settings.dangerous_cmd_guard !== false ? "on" : ""}`}
-            onClick={() =>
-              props.onUpdate({
-                dangerous_cmd_guard: props.settings.dangerous_cmd_guard === false,
-              })
-            }
-          >
-            <span class="toggle-thumb" />
-          </button>
-        </div>
+            </>
+          }
+          checked={props.settings.dangerous_cmd_guard !== false}
+          onChange={() =>
+            props.onUpdate({
+              dangerous_cmd_guard: props.settings.dangerous_cmd_guard === false,
+            })
+          }
+        />
 
         <div class="perm-prov-list">
           <For each={props.providers.filter((p) => p.kind !== "mock")} keyed={(p) => p.id}>
@@ -482,7 +460,6 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
             </div>
           </Show>
         </div>
-      </div>
-    </>
+    </SettingsSectionCard>
   );
 }

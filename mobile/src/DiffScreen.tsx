@@ -1455,7 +1455,6 @@ const styles = StyleSheet.create({
   segWrap: { flexDirection: "row", borderRadius: 9, borderWidth: 1, padding: 2 },
   segBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7 },
   segTxt: { fontSize: 12, fontWeight: "500" },
-  branchTxt: { fontSize: 11.5, fontFamily: MONO_FONT, maxWidth: 140 },
   scroll: { padding: 14, gap: 12, paddingBottom: 28 },
   errTxt: { fontSize: 12.5 },
   okTxt: { fontSize: 12.5 },

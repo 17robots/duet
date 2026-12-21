@@ -1,10 +1,11 @@
 import { For, Show } from "solid-js";
+import { useAppContext } from "./AppContext";
 import { IconBranch, IconFolder, IconHome, IconPaperclip } from "./icons";
 import { formatChord } from "./keybinds";
-import { type BuiltinSlashCommand, MentionComposer } from "./MentionMenu";
+import { MentionComposer } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
-import { type DraftState, HOME_WS, type WsModelPref } from "./stripState";
-import type { ColumnWidthPreset, ProviderStatus, WorkflowFileInfo } from "./types";
+import { type DraftState, HOME_WS } from "./stripState";
+import type { ColumnWidthPreset } from "./types";
 import { VoiceInputButton } from "./VoiceInput";
 
 export interface DraftPaneProps {
@@ -13,58 +14,31 @@ export interface DraftPaneProps {
   colId: string;
   colWidth: ColumnWidthPreset;
   ws: string;
-  isHome: boolean;
-  workspaceDir: string;
-  otherWorkspaces: string[];
   isFocusedPane: boolean;
   isZen: boolean;
-  overviewMode: boolean;
-  projMenuOpen: boolean;
-  editingCwd: boolean;
-  attachPulse: number;
-  voiceInterim: string;
-  pickerProviders: ProviderStatus[];
-  validWorkflows: WorkflowFileInfo[];
-  soundEnabled: boolean;
-  toggleCollapseChord: string;
-  toggleVoiceChord: string;
-  onStartDrag: (e: PointerEvent) => void;
-  onJumpToParent: (parentRunId: string) => void;
-  onToggleProjMenu: () => void;
-  onCloseProjMenu: () => void;
-  onOpenFiles: (dir: string) => void;
-  onRetargetWorkspace: (targetWs: string) => void;
-  onMinimizeSideChat: () => void;
-  onMinimizeToDock: () => void;
-  onToggleCollapse: () => void;
-  onToggleZen: () => void;
-  onCycleWidth: () => void;
-  onClosePane: () => void;
-  onLaunch: () => void;
-  onPreviewImage: (url: string, name: string) => void;
-  onUpdateDraft: (updater: (prev: DraftState) => DraftState) => void;
-  onRememberWsModelPref: (patch: Partial<WsModelPref>) => void;
-  onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
-  onTriggerAttach: () => void;
-  onVoiceInterimChange: (interim: string) => void;
-  onVoiceError: (msg: string) => void;
-  onSetEditingCwd: (editing: boolean) => void;
 }
 
 export function DraftPane(props: DraftPaneProps) {
-  const rawDir = () => (props.draft.cwd || props.workspaceDir || "").replace(/\/+$/, "");
+  const app = useAppContext();
+  const isHome = () => props.ws === HOME_WS;
+  const projMenuOpen = () => app.draftProjMenuId() === props.rid;
+  const editingCwd = () => app.editingCwdDraft() === props.rid;
+  const rawDir = () => (props.draft.cwd || app.workspaceDirOf(props.ws) || "").replace(/\/+$/, "");
   const baseName = () => {
-    if (props.isHome) return "Home";
+    if (isHome()) return "Home";
     const d = rawDir();
     if (!d || d === ".") return props.ws;
     return d.split("/").filter(Boolean).pop() || props.ws;
   };
+  const updateDraft = (updater: (prev: DraftState) => DraftState) =>
+    app.setDrafts((p) => (p[props.rid] ? { ...p, [props.rid]: updater(p[props.rid]) } : p));
+  const launch = () => void app.launchDraftInPlace(props.colId, props.rid, props.ws);
 
   return (
     <article
       class={`thread-pane draft-pane ${props.draft.sideOf ? "side-pane" : ""} ${props.isFocusedPane ? "focused" : ""} ${props.isZen ? "zen-pane" : ""}`}
     >
-      <header class={`tp-header ${props.projMenuOpen ? "has-menu" : ""}`}>
+      <header class={`tp-header ${projMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
           <Show when={!props.isZen}>
             <span
@@ -74,7 +48,13 @@ export function DraftPane(props: DraftPaneProps) {
               onPointerDown={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                props.onStartDrag(e);
+                app.startDesktopPointerDrag(e, {
+                  kind: "strip-col",
+                  colId: props.colId,
+                  fromWs: props.ws,
+                  label: "New chat",
+                  immediate: true,
+                });
               }}
             >
               ⋮⋮
@@ -101,7 +81,8 @@ export function DraftPane(props: DraftPaneProps) {
                   }
                   onClick={() => {
                     if (side().parentRunId) {
-                      props.onJumpToParent(side().parentRunId);
+                      const parent = app.runsById().get(side().parentRunId);
+                      if (parent) app.jumpToRun(parent);
                     }
                   }}
                 >
@@ -117,34 +98,34 @@ export function DraftPane(props: DraftPaneProps) {
           <div class="menu-anchor">
             <button
               type="button"
-              class={`tp-tag proj-tag ${props.isHome ? "home" : "tp-quiet-meta"} ${props.projMenuOpen ? "active" : ""}`}
+              class={`tp-tag proj-tag ${isHome() ? "home" : "tp-quiet-meta"} ${projMenuOpen() ? "active" : ""}`}
               title={
-                props.isHome
+                isHome()
                   ? "Home · click to move draft to a project"
                   : `Project: ${rawDir() || `/${props.ws}`} — click for Files or Move`
               }
               onClick={(e) => {
                 e.stopPropagation();
-                props.onToggleProjMenu();
+                app.setDraftProjMenuId((cur) => (cur === props.rid ? null : props.rid));
               }}
             >
-              <Show when={!props.isHome} fallback={<IconHome size={11} />}>
+              <Show when={!isHome()} fallback={<IconHome size={11} />}>
                 <IconFolder size={11} />
               </Show>
               <span>{baseName()}</span>
             </button>
-            <Show when={props.projMenuOpen}>
+            <Show when={projMenuOpen()}>
               <div
                 class="glass-menu proj-move-popover"
                 onMouseDown={(e) => e.stopPropagation()}
               >
-                <Show when={!props.isHome}>
+                <Show when={!isHome()}>
                   <button
                     type="button"
                     class="menu-row"
                     onClick={() => {
-                      props.onCloseProjMenu();
-                      props.onOpenFiles(rawDir() || ".");
+                      app.setDraftProjMenuId(null);
+                      app.spawnFilesColumn(props.ws, rawDir() || ".");
                     }}
                   >
                     <IconFolder size={12} />
@@ -154,14 +135,14 @@ export function DraftPane(props: DraftPaneProps) {
                 </Show>
                 <div class="menu-section-label">Move Draft to Row</div>
                 <div class="menu-list">
-                  <For each={props.otherWorkspaces} keyed={(w) => w}>
+                  <For each={app.workspaces().filter((w) => w !== props.ws)} keyed={(w) => w}>
                     {(targetWs) => (
                       <button
                         type="button"
                         class="menu-row"
                         onClick={() => {
-                          props.onCloseProjMenu();
-                          props.onRetargetWorkspace(targetWs());
+                          app.setDraftProjMenuId(null);
+                          app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs());
                         }}
                       >
                         <span class="menu-glyph">
@@ -187,7 +168,7 @@ export function DraftPane(props: DraftPaneProps) {
               type="button"
               class="icon-btn tp-hover-only"
               title="Park side chat in Navigator"
-              onClick={() => props.onMinimizeSideChat()}
+              onClick={() => app.minimizeSideChat(props.rid, props.ws)}
             >
               —
             </button>
@@ -196,10 +177,10 @@ export function DraftPane(props: DraftPaneProps) {
             <button
               type="button"
               class="icon-btn tp-hover-only"
-              title={`Collapse to spine (${formatChord(props.toggleCollapseChord)}) · Shift+click to park`}
+              title={`Collapse to spine (${formatChord(app.keybinds().toggleCollapse)}) · Shift+click to park`}
               onClick={(e) => {
-                if (e.shiftKey) props.onMinimizeToDock();
-                else props.onToggleCollapse();
+                if (e.shiftKey) app.minimizeThreadToDock(props.rid, props.ws);
+                else app.toggleCollapseColumn(props.colId, props.ws);
               }}
             >
               —
@@ -209,7 +190,7 @@ export function DraftPane(props: DraftPaneProps) {
             type="button"
             class={`icon-btn tp-hover-only ${props.isZen ? "active" : ""}`}
             title="Toggle focus mode (Alt+F)"
-            onClick={() => props.onToggleZen()}
+            onClick={() => app.setZenFocusMode((v) => !v)}
           >
             {props.isZen ? "⤡" : "⤢"}
           </button>
@@ -218,7 +199,7 @@ export function DraftPane(props: DraftPaneProps) {
               type="button"
               class="icon-btn tp-hover-only"
               title="Cycle width (Alt+R)"
-              onClick={() => props.onCycleWidth()}
+              onClick={() => app.cycleColumnWidth(props.colId, props.ws)}
             >
               {props.colWidth === "narrow"
                 ? "⅓"
@@ -232,7 +213,7 @@ export function DraftPane(props: DraftPaneProps) {
               type="button"
               class="icon-btn tp-hover-only"
               title="Close column"
-              onClick={() => props.onClosePane()}
+              onClick={() => app.closePane(props.colId, props.rid, props.ws)}
             >
               ×
             </button>
@@ -247,10 +228,10 @@ export function DraftPane(props: DraftPaneProps) {
           fallback={
             <div class="empty-chat-mark">
               <span class="brand-glyph lg">
-                {props.isHome ? <IconHome size={20} /> : "d"}
+                {isHome() ? <IconHome size={20} /> : "d"}
               </span>
               <div class="empty-chat-sub">
-                {props.isHome ? "Home · no project" : `/${props.ws}`}
+                {isHome() ? "Home · no project" : `/${props.ws}`}
               </div>
             </div>
           }
@@ -276,7 +257,7 @@ export function DraftPane(props: DraftPaneProps) {
           class="tp-composer"
           onSubmit={(e) => {
             e.preventDefault();
-            props.onLaunch();
+            launch();
           }}
         >
           <MentionComposer
@@ -290,41 +271,43 @@ export function DraftPane(props: DraftPaneProps) {
             }
             value={props.draft.prompt}
             tags={props.draft.tags}
-            attachPulse={props.attachPulse}
-            voiceInterim={props.voiceInterim}
-            onPreviewImage={(url, name) => props.onPreviewImage(url, name)}
-            onValueChange={(val) => props.onUpdateDraft((prev) => ({ ...prev, prompt: val }))}
-            onTagsChange={(nextTags) => props.onUpdateDraft((prev) => ({ ...prev, tags: nextTags }))}
-            onBuiltinCommand={(cmd, arg) => props.onBuiltinCommand(cmd, arg)}
-            onSubmit={() => props.onLaunch()}
+            attachPulse={app.draftAttachPulse()[props.rid] ?? 0}
+            voiceInterim={app.draftVoiceInterim()[props.rid] ?? ""}
+            onPreviewImage={(url, name) => app.setLightboxImage({ url, name })}
+            onValueChange={(val) => updateDraft((prev) => ({ ...prev, prompt: val }))}
+            onTagsChange={(nextTags) => updateDraft((prev) => ({ ...prev, tags: nextTags }))}
+            onBuiltinCommand={(cmd, arg) =>
+              app.executeSlashCommand(cmd, arg, props.draft.sideOf?.parentRunId, props.ws)
+            }
+            onSubmit={launch}
           />
           <div class="tp-composer-foot">
             <ModelPicker
-              providers={props.pickerProviders}
+              providers={app.pickerProviders()}
               provider={props.draft.provider}
               model={props.draft.model}
               onChange={(prov, mod) => {
-                props.onRememberWsModelPref({ provider: prov, model: mod });
-                props.onUpdateDraft((prev) => ({ ...prev, provider: prov, model: mod }));
+                app.rememberWsModelPref(props.ws, { provider: prov, model: mod });
+                updateDraft((prev) => ({ ...prev, provider: prov, model: mod }));
               }}
             />
 
             <ModePicker
               workflow={props.draft.workflow}
-              workflows={props.validWorkflows}
-              onChange={(wf) => props.onUpdateDraft((prev) => ({ ...prev, workflow: wf }))}
+              workflows={app.validWorkflows()}
+              onChange={(wf) => updateDraft((prev) => ({ ...prev, workflow: wf }))}
             />
 
             <EffortModePicker
               mode={props.draft.mode}
               effort={props.draft.effort}
               onChange={(m, ef) => {
-                props.onRememberWsModelPref({ mode: m, effort: ef });
-                props.onUpdateDraft((prev) => ({ ...prev, mode: m, effort: ef }));
+                app.rememberWsModelPref(props.ws, { mode: m, effort: ef });
+                updateDraft((prev) => ({ ...prev, mode: m, effort: ef }));
               }}
             />
 
-            <Show when={!props.isHome}>
+            <Show when={!isHome()}>
               <button
                 type="button"
                 class={`composer-pill quiet mono ${props.draft.useWorktree ? "tinted" : ""}`}
@@ -332,9 +315,9 @@ export function DraftPane(props: DraftPaneProps) {
                 onClick={() => {
                   const nextWt = !props.draft.useWorktree;
                   if (!props.draft.sideOf) {
-                    props.onRememberWsModelPref({ defaultWorktree: nextWt });
+                    app.rememberWsModelPref(props.ws, { defaultWorktree: nextWt });
                   }
-                  props.onUpdateDraft((prev) => ({ ...prev, useWorktree: nextWt }));
+                  updateDraft((prev) => ({ ...prev, useWorktree: nextWt }));
                 }}
               >
                 <IconBranch size={11} />
@@ -345,32 +328,39 @@ export function DraftPane(props: DraftPaneProps) {
               type="button"
               class="composer-pill quiet"
               title="Attach any file or image from disk (or drag & drop)"
-              onClick={() => props.onTriggerAttach()}
+              onClick={() =>
+                app.setDraftAttachPulse((prev) => ({
+                  ...prev,
+                  [props.rid]: (prev[props.rid] ?? 0) + 1,
+                }))
+              }
             >
               <IconPaperclip size={12} />
             </button>
             <VoiceInputButton
-              soundEnabled={props.soundEnabled}
-              activeShortcut={props.isFocusedPane && !props.overviewMode}
-              shortcutChord={props.toggleVoiceChord}
+              soundEnabled={app.soundEnabled()}
+              activeShortcut={props.isFocusedPane && !app.overviewMode()}
+              shortcutChord={app.keybinds().toggleVoice}
               onTranscript={(txt) =>
-                props.onUpdateDraft((prev) => ({
+                updateDraft((prev) => ({
                   ...prev,
                   prompt: prev.prompt.trim() ? `${prev.prompt.trim()} ${txt}` : txt,
                 }))
               }
-              onStatusChange={(st) => props.onVoiceInterimChange(st.interim)}
-              onError={(msg) => props.onVoiceError(msg)}
+              onStatusChange={(st) =>
+                app.setDraftVoiceInterim((prev) => ({ ...prev, [props.rid]: st.interim }))
+              }
+              onError={(msg) => app.showToast(msg)}
             />
 
             <Show
-              when={props.editingCwd}
+              when={editingCwd()}
               fallback={
                 <button
                   type="button"
                   class="composer-pill quiet mono"
                   title={`Working directory: ${props.draft.cwd} (click to change)`}
-                  onClick={() => props.onSetEditingCwd(true)}
+                  onClick={() => app.setEditingCwdDraft(props.rid)}
                 >
                   <IconFolder size={12} />
                   <span>
@@ -387,16 +377,16 @@ export function DraftPane(props: DraftPaneProps) {
                 title="Working directory"
                 value={props.draft.cwd}
                 autofocus
-                onBlur={() => props.onSetEditingCwd(false)}
+                onBlur={() => app.setEditingCwdDraft("")}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === "Escape") {
                     e.preventDefault();
-                    props.onSetEditingCwd(false);
+                    app.setEditingCwdDraft("");
                   }
                 }}
                 onInput={(e) => {
                   const val = e.currentTarget.value;
-                  props.onUpdateDraft((prev) => ({ ...prev, cwd: val }));
+                  updateDraft((prev) => ({ ...prev, cwd: val }));
                 }}
               />
             </Show>

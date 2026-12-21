@@ -21,6 +21,7 @@ import { duetApi } from "./api";
 import { isRfc1918LanUrl } from "./hosts";
 import { useTheme } from "./theme";
 import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
+import { SheetHeader } from "./ui";
 
 const SAFE_GUEST_PATH_RE = /^\/(?:\?|#)guest=[A-Za-z0-9._-]+$/;
 
@@ -245,21 +246,7 @@ export function GuestShareModal({
           style={styles.safe}
           behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
-        <View style={[styles.header, { borderBottomColor: theme.border }]}>
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.title, { color: theme.text }]}>Guest Share</Text>
-            <Text style={[styles.sub, { color: theme.textMuted }]} numberOfLines={1}>
-              {runTitle}
-            </Text>
-          </View>
-          <Pressable
-            hitSlop={8}
-            style={[styles.closeBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
-            onPress={onClose}
-          >
-            <Text style={[styles.closeTxt, { color: theme.text }]}>Done</Text>
-          </Pressable>
-        </View>
+        <SheetHeader title="Guest Share" subtitle={runTitle} onClose={onClose} style={{ paddingVertical: 11 }} />
 
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
           {isCleartextHttp || isLanIp ? (
@@ -428,18 +415,6 @@ export function GuestShareModal({
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  title: { fontSize: 16, fontWeight: "700" },
-  sub: { fontSize: 12, marginTop: 1 },
-  closeBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
-  closeTxt: { fontSize: 12.5, fontWeight: "600" },
   body: { padding: 14, paddingBottom: 32, gap: 10 },
   secLabel: { fontSize: 10.5, fontWeight: "700", letterSpacing: 0.7, marginTop: 4 },
   card: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
