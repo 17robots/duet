@@ -20,6 +20,11 @@ import {
 } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
 import { formatChord, type KeybindMap } from "./keybinds";
+import {
+  type OverviewNavDirection,
+  type OverviewTileBox,
+  stepOverviewSelection,
+} from "./overviewNav";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
 import {
   TILE_JUMP_KEYS,
@@ -271,6 +276,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [ovJumpRowWs, setOvJumpRowWs] = createSignal<string | null>(null);
 
   let ovSearchRef: HTMLInputElement | undefined;
+  let ovMatrixRef: HTMLDivElement | undefined;
+  let ovPreferredX: number | null = null;
+  let ovKeyNavUntil = 0;
   let toolsAnchorRef: HTMLDivElement | undefined;
 
   const isOverlayPeek = createMemo(
@@ -814,6 +822,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setFooterBucket("active");
         setToolsOpen(false);
         setOvJumpRowWs(null);
+        ovPreferredX = null;
         const focused = allItemsFlat().find((x) => isItemFocused(x));
         setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
         const ae = document.activeElement;
@@ -825,6 +834,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setOvStateFilter("all");
         setOvKindFilter("all");
         setOvJumpRowWs(null);
+        ovPreferredX = null;
       }
     },
   );
@@ -840,6 +850,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       }
       const cur = ovSelectedKey();
       if (!flat.some((x) => x.key === cur)) {
+        ovPreferredX = null;
         setOvSelectedKey(flat[0].key);
       }
     },
@@ -1005,7 +1016,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           }
         }
 
-        // Arrow navigation & Enter across filtered tiles
+        // 2D spatial arrow navigation, Tab/Shift+Tab, Home/End & Enter across filtered tiles
         const flat = ovFlatVisible();
         if (key === "Enter" && flat.length > 0) {
           e.preventDefault();
@@ -1015,23 +1026,94 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           return;
         }
 
-        if ((key === "ArrowRight" || key === "ArrowDown" || key === "Tab") && flat.length > 0) {
-          if (key === "ArrowRight" && inSearch && searchHasText) return;
+        const navigateOverview = (dir: OverviewNavDirection) => {
+          const boxes: OverviewTileBox[] = [];
+          const elByKey = new Map<string, HTMLElement>();
+          if (ovMatrixRef) {
+            const nodes = ovMatrixRef.querySelectorAll<HTMLElement>("[data-ov-tile-key]");
+            for (const el of nodes) {
+              const tileKey = el.dataset.ovTileKey;
+              if (!tileKey) continue;
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) continue;
+              boxes.push({
+                key: tileKey,
+                ws: el.dataset.ovWs || "",
+                left: rect.left,
+                right: rect.right,
+                top: rect.top,
+                bottom: rect.bottom,
+              });
+              elByKey.set(tileKey, el);
+            }
+          }
+          if (boxes.length === 0) {
+            const rows = ovFilteredRows();
+            rows.forEach((row, rIdx) => {
+              row.items.forEach((it, cIdx) => {
+                boxes.push({
+                  key: it.key,
+                  ws: row.ws,
+                  left: cIdx * 230,
+                  right: cIdx * 230 + 220,
+                  top: rIdx * 72,
+                  bottom: rIdx * 72 + 56,
+                });
+              });
+            });
+          }
+          const res = stepOverviewSelection(boxes, ovSelectedKey(), dir, ovPreferredX);
+          if (!res) return;
+          ovPreferredX = res.preferredX;
+          ovKeyNavUntil = performance.now() + 220;
+          setOvSelectedKey(res.key);
+          const targetEl = elByKey.get(res.key);
+          targetEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+          const nextItem = flat.find((x) => x.key === res.key);
+          if (nextItem?.run) props.onPrefetchRun(nextItem.run.id);
+        };
+
+        if (
+          (key === "ArrowRight" || key === "ArrowLeft" || key === "ArrowDown" || key === "ArrowUp") &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          flat.length > 0
+        ) {
+          if ((key === "ArrowRight" || key === "ArrowLeft") && inSearch && searchHasText) return;
           e.preventDefault();
           e.stopPropagation();
-          const curIdx = flat.findIndex((x) => x.key === ovSelectedKey());
-          const nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % flat.length;
-          setOvSelectedKey(flat[nextIdx].key);
+          const dir: OverviewNavDirection =
+            key === "ArrowRight"
+              ? "right"
+              : key === "ArrowLeft"
+                ? "left"
+                : key === "ArrowDown"
+                  ? "down"
+                  : "up";
+          navigateOverview(dir);
           return;
         }
 
-        if ((key === "ArrowLeft" || key === "ArrowUp") && flat.length > 0) {
-          if (key === "ArrowLeft" && inSearch && searchHasText) return;
+        if (key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && flat.length > 0) {
           e.preventDefault();
           e.stopPropagation();
-          const curIdx = flat.findIndex((x) => x.key === ovSelectedKey());
-          const nextIdx = curIdx <= 0 ? flat.length - 1 : curIdx - 1;
-          setOvSelectedKey(flat[nextIdx].key);
+          navigateOverview(e.shiftKey ? "prev" : "next");
+          return;
+        }
+
+        if (
+          (key === "Home" || key === "End") &&
+          !inSearch &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          flat.length > 0
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          navigateOverview(key === "Home" ? "home" : "end");
           return;
         }
       };
@@ -1423,7 +1505,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             /* Expanded Dense Spatial Matrix */
             <div
               class="nav-ov-matrix"
-              ref={(el) => props.onBindScrollContainer?.("overview", el)}
+              ref={(el) => {
+                ovMatrixRef = el;
+                props.onBindScrollContainer?.("overview", el);
+              }}
             >
               <For
                 each={ovFilteredRows()}
@@ -1577,6 +1662,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                 role="button"
                                 tabindex={0}
                                 class={`nav-ov-tile ${ovMinimized() ? "compact" : "card"} ${isItemFocused(item()) ? "is-focused" : ""} ${item().onStrip ? "on-strip" : ""} ${isSel() ? "is-selected" : ""} ${isDropCol() ? "is-drop-col" : ""} ${item().state ? `st-${item().state}` : ""}`}
+                                data-ov-tile-key={item().key}
+                                data-ov-ws={row().ws}
                                 data-ov-drop-col={item().colId || undefined}
                                 data-ov-drop-col-ws={item().colId ? row().ws : undefined}
                                 data-nav-drop-col={item().colId || undefined}
@@ -1587,6 +1674,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   props.onStartItemDrag?.(e, item(), "overview");
                                 }}
                                 onMouseEnter={() => {
+                                  if (performance.now() < ovKeyNavUntil) return;
+                                  ovPreferredX = null;
                                   setOvSelectedKey(item().key);
                                   if (item().run) props.onPrefetchRun(item().run!.id);
                                 }}

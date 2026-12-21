@@ -845,6 +845,8 @@ export function subscribeDuetStream(
   let readyCount = 0;
   let wasDisconnected = false;
   let wasRotating = false;
+  let consecutiveFailures = 0;
+  let attemptFailed = false;
   const isRelayTarget = host.activeUrl.includes("/m/");
 
   const markOffline = (notifyDisconnect = false) => {
@@ -852,6 +854,24 @@ export function subscribeDuetStream(
     wasRotating = false;
     handlers.onStatus(false);
     if (notifyDisconnect) handlers.onDisconnect?.();
+  };
+
+  const handleTransientFailure = (notifyDisconnect: boolean) => {
+    // Only count once per XHR attempt (onerror + onreadystatechange readyState=4 fire together).
+    if (!attemptFailed) {
+      attemptFailed = true;
+      consecutiveFailures += 1;
+    }
+    if (notifyDisconnect) handlers.onDisconnect?.();
+    // Stay calm on the first transient socket blip when previously connected — let fast
+    // auto-reconnect (450ms) recover silently before flipping UI to Offline.
+    if (readyCount > 0 && consecutiveFailures < 2) {
+      wasRotating = true;
+      return;
+    }
+    wasDisconnected = true;
+    wasRotating = false;
+    handlers.onStatus(false);
   };
 
   const handle = openRnEventStream({
@@ -864,8 +884,13 @@ export function subscribeDuetStream(
     relayReconnectMs: 90,
     relayResetRetryMs: 450,
     sendCatchReconnectMs: 2_000,
-    heartbeatWatchdogMs: isRelayTarget ? 18_000 : 25_000,
+    // Server pings every 15s on direct LAN/Tailscale and holds once=1 relay bursts up to 12s.
+    // Give >2x headroom so iOS/Android XHR chunk buffering never false-triggers Offline.
+    heartbeatWatchdogMs: isRelayTarget ? 28_000 : 38_000,
     getLastEventId: () => lastId,
+    onConnectStart: () => {
+      attemptFailed = false;
+    },
     onRotate: () => {
       wasRotating = true;
     },
@@ -875,6 +900,8 @@ export function subscribeDuetStream(
         if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
       }
       if (frame.event === "ready") {
+        consecutiveFailures = 0;
+        attemptFailed = false;
         ctrl.resetRetry();
         handlers.onStatus(true);
         readyCount += 1;
@@ -914,9 +941,13 @@ export function subscribeDuetStream(
         wasRotating = false;
         handlers.onReady?.(info, isReconnect);
       } else if (frame.event === "ping") {
+        consecutiveFailures = 0;
+        attemptFailed = false;
         ctrl.resetRetry();
         handlers.onStatus(true);
       } else if (frame.event === "duet" && frame.data) {
+        consecutiveFailures = 0;
+        attemptFailed = false;
         ctrl.resetRetry();
         handlers.onStatus(true);
         try {
@@ -930,9 +961,14 @@ export function subscribeDuetStream(
       markOffline(false);
       handlers.onAuthError?.(status);
     },
-    onDisconnect: () => markOffline(true),
-    onError: () => markOffline(false),
-    onWatchdogTimeout: () => markOffline(true),
+    onDisconnect: () => handleTransientFailure(true),
+    onError: () => handleTransientFailure(false),
+    onWatchdogTimeout: () => {
+      // On mobile XHR, idle sockets or buffered 23-byte SSE pings can trip the watchdog
+      // even while the desktop is completely healthy. Silently recycle once before
+      // declaring Offline so the banner never flashes on idle connections.
+      handleTransientFailure(true);
+    },
   });
 
   return handle.close;

@@ -7,6 +7,7 @@ import {
   normalizeMobileActivityTimeline,
   parseTurnDiffFiles,
   parseUserTextAndImages,
+  resolveStepUserPrompt,
   summarizeMobileApproval,
   validateHtmlPreviewUrl,
   validateWorkspaceFilePath,
@@ -134,6 +135,31 @@ describe("mobile threadUtils", () => {
       "<open_prs>\n#12 [OPEN] Fix\n</open_prs>",
     ].join("\n\n");
     expect(parseUserTextAndImages(withContextBlocks).text).toBe("Check @src/app.ts and @diff");
+  });
+
+  test("resolveStepUserPrompt resolves {{input}} on turn 1 and never leaks run.prompt onto later turns", () => {
+    const sidePrompt = '<side_chat parent="Parent">\nParent prompt: Old parent\n</side_chat>\n\nStatus update?';
+    expect(
+      parseUserTextAndImages(
+        resolveStepUserPrompt({ step_id: "main", prompt: "{{input}}" }, sidePrompt, true, "quick"),
+      ).text,
+    ).toBe("Status update?");
+    // Truncated tail window or SSE placeholder steer step must never fall back to run.prompt
+    expect(
+      resolveStepUserPrompt({ step_id: "steer_60", prompt: "" }, "Original turn 1 prompt", false, "quick"),
+    ).toBe("");
+    expect(
+      resolveStepUserPrompt({ step_id: "steer_60", prompt: "Actual follow-up" }, "Original turn 1 prompt", false, "quick"),
+    ).toBe("Actual follow-up");
+    // Multi-step workflow templates should not render as user bubbles on step 2+
+    expect(
+      resolveStepUserPrompt(
+        { step_id: "implement", prompt: "Implement:\n{{input}}\n{{steps.plan.output}}" },
+        "Build feature",
+        false,
+        "plan_and_build",
+      ),
+    ).toBe("");
   });
 
   test("isMobileToolApprovalPrompt and summarizeMobileApproval classify approval prompts", () => {

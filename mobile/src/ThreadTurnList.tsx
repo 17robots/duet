@@ -42,6 +42,7 @@ import {
   normalizeMobileActivityTimeline,
   parseTurnDiffFiles,
   parseUserTextAndImages,
+  resolveStepUserPrompt,
   summarizeMobileApproval,
   type MobileActivityItem,
   type MobileTurnDiffFile,
@@ -210,6 +211,8 @@ export interface TurnRowProps {
   prevStepId?: string;
   animateEntrance?: boolean;
   fallbackPrompt: string;
+  isFirstStepOfRun?: boolean;
+  workflowName?: string;
   acts: EventRecord[];
   approvals: RunPromptRecord[];
   htmlRenders: HtmlRenderCardItem[];
@@ -250,6 +253,8 @@ export const TurnRow = memo(function TurnRow({
   prevStepId = "",
   animateEntrance,
   fallbackPrompt,
+  isFirstStepOfRun = false,
+  workflowName = "",
   acts,
   approvals,
   htmlRenders,
@@ -303,7 +308,7 @@ export const TurnRow = memo(function TurnRow({
     [diffOpen, step.diff_snapshot],
   );
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
-  const rawPrompt = !step.prompt?.trim() ? fallbackPrompt : step.prompt || "";
+  const rawPrompt = resolveStepUserPrompt(step, fallbackPrompt, isFirstStepOfRun, workflowName);
   const parsedUser = useMemo(
     () => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)),
     [isCompact, rawPrompt],

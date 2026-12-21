@@ -206,6 +206,42 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
 }
 
 /**
+ * Resolve the raw user prompt string to display for a step bubble.
+ * - Turn 1 of `quick` / template workflows stores `{{input}}` (or a template containing `{{input}}`)
+ *   in `step.prompt`; substitute `fallbackPrompt` (`run.prompt`) only on the true first step of the run.
+ * - Never fall back to `run.prompt` on later turns, truncated tail windows (`has_earlier_steps`), or
+ *   SSE placeholder `steer_*` steps whose prompt hasn't arrived yet.
+ */
+export function resolveStepUserPrompt(
+  step: { step_id: string; kind?: string; prompt?: string },
+  fallbackPrompt: string,
+  isFirstStepOfRun: boolean,
+  workflowName = "",
+): string {
+  if (step.kind === "compact" || step.step_id.startsWith("compact_")) return "";
+  const isSteerOrOpt = step.step_id.startsWith("steer_") || step.step_id.startsWith("opt-");
+  const trimmed = (step.prompt || "").trim();
+  if (isSteerOrOpt) return step.prompt || "";
+
+  const isTemplatePlaceholder =
+    trimmed.length === 0 ||
+    trimmed === "{{input}}" ||
+    trimmed.includes("{{input}}") ||
+    trimmed.includes("{{steps.");
+
+  if (workflowName === "import") {
+    if (isFirstStepOfRun && isTemplatePlaceholder) return fallbackPrompt;
+    return step.prompt || "";
+  }
+
+  if (isFirstStepOfRun) {
+    return isTemplatePlaceholder ? fallbackPrompt : step.prompt || "";
+  }
+  // Non-first workflow steps: don't render internal workflow templates as if the user typed them.
+  return isTemplatePlaceholder ? "" : step.prompt || "";
+}
+
+/**
  * Wrap inline pill text (such as clickable file links) with non-breaking spaces
  * so iOS TextKit never splits the leading padding onto the previous line as an
  * orphan highlighted rectangle when the filename wraps.

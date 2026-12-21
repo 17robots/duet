@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import { duetApi } from "./api";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
+import { parseUserTextAndImages, resolveStepUserPrompt } from "./threadUtils";
 import type {
   BoardNoteRecord,
   ConnectionRecord,
@@ -1038,6 +1039,9 @@ export function HandoffRemoteModal({
 export function TurnOutlineModal({
   visible,
   steps,
+  runPrompt = "",
+  hasEarlierSteps = false,
+  workflowName = "",
   bookmarkedIds,
   onToggleBookmark,
   onJumpToStep,
@@ -1046,6 +1050,9 @@ export function TurnOutlineModal({
 }: {
   visible: boolean;
   steps: StepRecord[];
+  runPrompt?: string;
+  hasEarlierSteps?: boolean;
+  workflowName?: string;
   bookmarkedIds: Record<string, boolean>;
   onToggleBookmark: (stepId: string) => void;
   onJumpToStep: (stepId: string) => void;
@@ -1083,7 +1090,15 @@ export function TurnOutlineModal({
         ) : (
           visibleSteps.map((st, idx) => {
             const starred = Boolean(bookmarkedIds[st.step_id]);
-            const preview = (st.prompt || st.title || "Turn").replace(/\s+/g, " ").trim().slice(0, 90);
+            const isFirstOfRun = !hasEarlierSteps && steps[0]?.step_id === st.step_id;
+            const resolved = resolveStepUserPrompt(
+              st,
+              isFirstOfRun ? runPrompt : "",
+              isFirstOfRun,
+              workflowName,
+            );
+            const cleanText = parseUserTextAndImages(resolved).text;
+            const preview = (cleanText || st.title || "Turn").replace(/\s+/g, " ").trim().slice(0, 90);
             return (
               <View key={st.step_id} style={s.card}>
                 <View style={s.fieldRow}>
