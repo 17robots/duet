@@ -3,6 +3,7 @@ export {
   filterTimelineByVisibility,
   filterTimelineItems,
   formatClockTime,
+  formatFriendlyToolSummary,
   groupConsecutiveToolRuns,
   isToolApprovalPrompt,
   normalizeTimeline,

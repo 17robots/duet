@@ -8,6 +8,8 @@ interface SpringState {
   vel: number;
   lastTs: number;
   omega: number;
+  followBottom?: boolean;
+  onFrame?: (pos: number) => void;
   onComplete?: () => void;
 }
 
@@ -52,13 +54,22 @@ export function springScrollTo(
   el: HTMLElement,
   axis: "left" | "top",
   target: number,
-  opts?: { instant?: boolean; omega?: number; onComplete?: () => void },
+  opts?: {
+    instant?: boolean;
+    omega?: number;
+    followBottom?: boolean;
+    onFrame?: (pos: number) => void;
+    onComplete?: () => void;
+  },
 ): void {
   const maxScroll =
     axis === "left"
       ? Math.max(0, el.scrollWidth - el.clientWidth)
       : Math.max(0, el.scrollHeight - el.clientHeight);
-  const dest = Math.max(0, Math.min(maxScroll, target));
+  const dest =
+    opts?.followBottom && axis === "top"
+      ? maxScroll
+      : Math.max(0, Math.min(maxScroll, target));
   const current = axis === "left" ? el.scrollLeft : el.scrollTop;
   const map = mapFor(axis);
 
@@ -66,6 +77,7 @@ export function springScrollTo(
     cancelSpringScroll(el, axis);
     if (axis === "left") el.scrollLeft = dest;
     else el.scrollTop = dest;
+    opts?.onFrame?.(axis === "left" ? el.scrollLeft : el.scrollTop);
     opts?.onComplete?.();
     return;
   }
@@ -77,6 +89,8 @@ export function springScrollTo(
     prev.pos = current;
     prev.target = dest;
     prev.omega = omega;
+    prev.followBottom = Boolean(opts?.followBottom);
+    prev.onFrame = opts?.onFrame;
     prev.onComplete = opts?.onComplete;
     return;
   }
@@ -88,6 +102,8 @@ export function springScrollTo(
     vel: prev ? prev.vel : 0,
     lastTs: performance.now(),
     omega,
+    followBottom: Boolean(opts?.followBottom),
+    onFrame: opts?.onFrame,
     onComplete: opts?.onComplete,
   };
   map.set(el, state);
@@ -107,6 +123,7 @@ export function springScrollTo(
   const applyPos = (v: number) => {
     if (axis === "left") el.scrollLeft = v;
     else el.scrollTop = v;
+    state.onFrame?.(axis === "left" ? el.scrollLeft : el.scrollTop);
   };
 
   stepSpring(0.008);
@@ -115,6 +132,9 @@ export function springScrollTo(
   const tick = (now: number) => {
     const dtSec = Math.min(0.04, Math.max(0.001, (now - state.lastTs) / 1000));
     state.lastTs = now;
+    if (state.followBottom && axis === "top") {
+      state.target = Math.max(0, el.scrollHeight - el.clientHeight);
+    }
     stepSpring(dtSec);
 
     if (Math.abs(state.pos - state.target) < 0.65 && Math.abs(state.vel) < 12) {

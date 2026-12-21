@@ -4,6 +4,7 @@ import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { type AuthImageSource, authImageSource, duetApi, openSafeExternalUrl } from "./api";
 import { MONO_FONT, useTheme } from "./theme";
+import { formatInlinePillText } from "./threadUtils";
 import type { PairedHost } from "./types";
 
 let swipeLockUntil = 0;
@@ -507,7 +508,7 @@ function renderInlineNodes(
               onOpenFile(local.path, local.line);
             }}
           >
-            {` ${label} `}
+            {formatInlinePillText(label)}
           </Text>
         );
       }
@@ -544,7 +545,7 @@ function renderInlineNodes(
               onOpenFile(fm[1], fm[2] ? Number(fm[2]) : 0);
             }}
           >
-            {` ${inner} `}
+            {formatInlinePillText(inner)}
           </Text>
         );
       }

@@ -1,5 +1,6 @@
 import { Show, createMemo, createSignal } from "solid-js";
 import { IconGitPr } from "./icons";
+import { WIDTH_LABELS } from "./paneWidths";
 import {
   type PrReference,
   fetchPrInspectCached,
@@ -34,15 +35,9 @@ export interface PrPaneProps {
   onAddToChat?: (prompt: string) => void;
   onSelectPr?: (pr: PrReference) => void;
   onCheckoutPr?: (prNumber: string, path: string, branch: string) => void;
+  onOpenRun?: (runId: string) => void;
   onNotify?: (msg: string) => void;
 }
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 export function PrPane(props: PrPaneProps) {
   const [refreshing, setRefreshing] = createSignal(false);
@@ -195,6 +190,7 @@ export function PrPane(props: PrPaneProps) {
           onAddToChat={props.onAddToChat}
           onSelectPr={props.onSelectPr}
           onCheckoutPr={props.onCheckoutPr}
+          onOpenRun={props.onOpenRun}
           onNotify={props.onNotify}
         />
       </div>

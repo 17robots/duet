@@ -810,8 +810,31 @@ fn pr_cache_canon_dir(raw_dir: str) str in region {
   return d
 }
 
+fn normalize_pr_list_state(raw: str) str {
+  s := strings.trim(raw)
+  if s == "open" || s == "closed" || s == "merged" || s == "all" {
+    return s
+  }
+  return "open"
+}
+
+fn normalize_pr_list_limit(raw: str) i64 {
+  s := strings.trim(raw)
+  if s.len == 0 { return 30 }
+  n := parse.value<i64>(s) catch { return 30 }
+  if n < 1 { return 1 }
+  if n > 100 { return 100 }
+  return n
+}
+
+fn pr_cache_list_key_opts(raw_dir: str, state: str, limit: i64) str in region {
+  st := normalize_pr_list_state(state)
+  lim := if limit < 1 { 1 } else if limit > 100 { 100 } else { limit }
+  return strings.format("list:{}\t{}\t{}", pr_cache_canon_dir(raw_dir), st, lim)
+}
+
 fn pr_cache_list_key(raw_dir: str) str in region {
-  return strings.format("list:{}", pr_cache_canon_dir(raw_dir))
+  return pr_cache_list_key_opts(raw_dir, "open", 30)
 }
 
 fn pr_cache_inspect_key(raw_dir: str, target: str) str in region {
@@ -986,6 +1009,8 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
       url: json_str(item, "url"),
       updated_at: json_str(item, "updatedAt"),
       is_draft: json.is_bool(draft_val) && draft_val.boolean,
+      review_decision: json_str(item, "reviewDecision"),
+      mergeable: json_str(item, "mergeable"),
       checks_passed: pass_cnt,
       checks_failed: fail_cnt,
       checks_pending: pend_cnt,
@@ -996,23 +1021,26 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
   return PrListResponse{ available: true, prs: items }
 }
 
-fn list_github_prs(cwd: str) PrListResponse in region {
+fn list_github_prs_opts(cwd: str, raw_state: str, raw_limit: i64) PrListResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   gh_b := process.find_executable("gh") catch ""
   if gh_b.len == 0 {
     return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
   }
+  st := normalize_pr_list_state(raw_state)
+  lim := if raw_limit < 1 { 1 } else if raw_limit > 100 { 100 } else { raw_limit }
+  lim_str := strings.format("{}", lim)
   argv: [9]str = [
     gh_b,
     "pr",
     "list",
     "--limit",
-    "20",
+    lim_str,
     "--state",
-    "open",
+    st,
     "--json",
-    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft,statusCheckRollup,labels",
+    "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft,statusCheckRollup,labels,reviewDecision,mergeable",
   ]
   cap := run_lab_cmd(gh_b, argv[..], dir) catch err {
     return PrListResponse{ available: false, error: strings.format("gh failed: {}", err) }
@@ -1023,6 +1051,10 @@ fn list_github_prs(cwd: str) PrListResponse in region {
     return PrListResponse{ available: true, error: msg }
   }
   return parse_github_pr_list_json(cap.output)
+}
+
+fn list_github_prs(cwd: str) PrListResponse in region {
+  return list_github_prs_opts(cwd, "open", 30)
 }
 
 fn is_safe_pr_target(raw: str) bool {
@@ -2391,6 +2423,116 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   }
 }
 
+fn collect_failed_check_run_ids(checks: []const PrCheckItem) []str in region {
+  out := #alloc([]str, 64)
+  cnt: usize = 0
+  for c in checks {
+    if c.bucket == "fail" || c.state == "FAILURE" || c.state == "ERROR" {
+      rid := extract_actions_run_id(c.link)
+      if rid.len > 0 && is_digits_only(rid) {
+        seen := false
+        for i in 0..cnt {
+          if out[i] == rid {
+            seen = true
+            break
+          }
+        }
+        if !seen && cnt < out.len {
+          out[cnt] = rid
+          cnt += 1
+        }
+      }
+    }
+  }
+  return out[..cnt]
+}
+
+fn collect_failed_workflow_run_ids_from_json(raw_json: str, head_sha: str) []str in region {
+  empty_ids: []str
+  root := json.parse(strings.trim(raw_json)) catch nil
+  if root == nil { return empty_ids }
+  arr := root
+  if json.is_object(root) {
+    wr := json.object_get(root, "workflow_runs")
+    if json.is_array(wr) { arr = wr }
+  }
+  if !json.is_array(arr) { return empty_ids }
+  n := json.count(arr)
+  if n == 0 { return empty_ids }
+  out := #alloc([]str, 64)
+  cnt: usize = 0
+  want_sha := strings.trim(head_sha)
+  for i in 0..n {
+    if cnt >= out.len { break }
+    it := json.at(arr, i)
+    if want_sha.len > 0 {
+      hsha := json_str(it, "headSha")
+      if hsha.len == 0 { hsha = json_str(it, "head_sha") }
+      if hsha.len > 0 && hsha != want_sha { continue }
+    }
+    conc := json_str(it, "conclusion")
+    if conc == "success" || conc == "SUCCESS" || conc == "skipped" || conc == "SKIPPED" || conc == "neutral" || conc == "NEUTRAL" {
+      continue
+    }
+    st := json_str(it, "status")
+    if conc.len == 0 && (st == "in_progress" || st == "IN_PROGRESS" || st == "queued" || st == "QUEUED" || st == "waiting" || st == "WAITING" || st == "pending" || st == "PENDING" || st == "requested" || st == "REQUESTED") {
+      continue
+    }
+    id_v := json.object_get(it, "databaseId")
+    if id_v == nil || id_v.kind == .Missing || id_v.kind == .Null || id_v.text.len == 0 {
+      id_v = json.object_get(it, "id")
+    }
+    if id_v == nil || id_v.text.len == 0 || !is_digits_only(id_v.text) { continue }
+    rid := id_v.text
+    seen := false
+    for j in 0..cnt {
+      if out[j] == rid {
+        seen = true
+        break
+      }
+    }
+    if !seen {
+      out[cnt] = rid
+      cnt += 1
+    }
+  }
+  return out[..cnt]
+}
+
+fn merge_unique_run_ids(primary: []const str, extra: []const str) []str in region {
+  out := #alloc([]str, 64)
+  cnt: usize = 0
+  for rid in primary {
+    if rid.len == 0 || !is_digits_only(rid) { continue }
+    seen := false
+    for j in 0..cnt {
+      if out[j] == rid {
+        seen = true
+        break
+      }
+    }
+    if !seen && cnt < out.len {
+      out[cnt] = rid
+      cnt += 1
+    }
+  }
+  for rid in extra {
+    if rid.len == 0 || !is_digits_only(rid) { continue }
+    seen := false
+    for j in 0..cnt {
+      if out[j] == rid {
+        seen = true
+        break
+      }
+    }
+    if !seen && cnt < out.len {
+      out[cnt] = rid
+      cnt += 1
+    }
+  }
+  return out[..cnt]
+}
+
 fn first_failed_check_run_id(checks: []const PrCheckItem) str {
   for c in checks {
     if c.bucket == "fail" || c.state == "FAILURE" || c.state == "ERROR" {
@@ -2489,72 +2631,228 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
   }
 }
 
-fn resolve_pr_head_branch(gh: str, pr_num: str, cwd: str) str in region {
-  if pr_num.len == 0 || !is_digits_only(pr_num) { return "" }
-  v_argv: [6]str = [gh, "pr", "view", pr_num, "--json", "headRefName"]
-  v_cap := run_lab_cmd(gh, v_argv[..], cwd) catch { return "" }
-  if v_cap.exit.code != 0 { return "" }
-  v_obj := json.parse(strings.trim(v_cap.output)) catch nil
-  href := json.object_get(v_obj, "headRefName")
-  if href != nil && href.text.len > 0 && href.text[0] != '-' {
-    return href.text
-  }
-  return ""
+struct PrHeadContext {
+  head_ref: str,
+  head_sha: str,
+  repo: str,
+  failed_check_run_ids: []str,
 }
 
-fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in region {
+fn resolve_pr_head_context(gh: str, pr_target: str, cwd: str) PrHeadContext in region {
+  empty_ids: []str
+  res := PrHeadContext{ failed_check_run_ids: empty_ids }
+  if pr_target.len == 0 || !is_safe_pr_target(pr_target) { return res }
+  res.repo = pr_owner_repo_from_url(pr_target)
+  v_argv: [6]str = [gh, "pr", "view", pr_target, "--json", "headRefName,headRefOid,url,statusCheckRollup"]
+  v_cap := run_lab_cmd(gh, v_argv[..], cwd) catch { return res }
+  if v_cap.exit.code != 0 { return res }
+  root := json.parse(strings.trim(v_cap.output)) catch nil
+  if root == nil || !json.is_object(root) { return res }
+
+  href := json_str(root, "headRefName")
+  if href.len > 0 && is_safe_git_ref_arg(href) { res.head_ref = href }
+  hoid := json_str(root, "headRefOid")
+  if hoid.len > 0 && is_safe_git_ref_arg(hoid) { res.head_sha = hoid }
+  pr_url := json_str(root, "url")
+  if pr_url.len > 0 {
+    r := pr_owner_repo_from_url(pr_url)
+    if r.len > 0 { res.repo = r }
+  }
+
+  rollup := json.object_get(root, "statusCheckRollup")
+  if json.is_array(rollup) {
+    rn := json.count(rollup)
+    checks_buf := #alloc([]PrCheckItem, 96)
+    cnt: usize = 0
+    for i in 0..rn {
+      if cnt >= checks_buf.len { break }
+      it := json.at(rollup, i)
+      cst := json_str(it, "status")
+      cconc := json_str(it, "conclusion")
+      cstate := json_str(it, "state")
+      link := json_str(it, "detailsUrl")
+      if link.len == 0 { link = json_str(it, "targetUrl") }
+      bucket := classify_check_bucket(cst, cconc, cstate)
+      display_state := cconc
+      if display_state.len == 0 { display_state = cstate }
+      if display_state.len == 0 { display_state = cst }
+      checks_buf[cnt] = PrCheckItem{
+        name: json_str(it, "name"),
+        state: display_state,
+        bucket: bucket,
+        workflow: json_str(it, "workflowName"),
+        link: link,
+      }
+      cnt += 1
+    }
+    res.failed_check_run_ids = collect_failed_check_run_ids(checks_buf[..cnt])
+  }
+  return res
+}
+
+fn list_failed_workflow_run_ids_via_gh(
+  gh: str,
+  cwd: str,
+  repo: str,
+  head_sha: str,
+  head_ref: str,
+) []str in region {
+  empty_ids: []str
+  has_repo := repo.len > 0 && is_safe_github_repo_slug(repo)
+  if head_sha.len > 0 && is_safe_git_ref_arg(head_sha) {
+    argv_buf: [13]str
+    n: usize = 0
+    argv_buf[n] = gh
+    n += 1
+    argv_buf[n] = "run"
+    n += 1
+    argv_buf[n] = "list"
+    n += 1
+    if has_repo {
+      argv_buf[n] = "-R"
+      n += 1
+      argv_buf[n] = repo
+      n += 1
+    }
+    argv_buf[n] = "--commit"
+    n += 1
+    argv_buf[n] = head_sha
+    n += 1
+    argv_buf[n] = "--status"
+    n += 1
+    argv_buf[n] = "failure"
+    n += 1
+    argv_buf[n] = "--limit"
+    n += 1
+    argv_buf[n] = "50"
+    n += 1
+    argv_buf[n] = "--json"
+    n += 1
+    argv_buf[n] = "databaseId,headSha"
+    n += 1
+    cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch { break CmdCaptured{} }
+    if cap.exit.code == 0 {
+      return collect_failed_workflow_run_ids_from_json(cap.output, head_sha)
+    }
+  }
+  argv_buf: [13]str
+  n: usize = 0
+  argv_buf[n] = gh
+  n += 1
+  argv_buf[n] = "run"
+  n += 1
+  argv_buf[n] = "list"
+  n += 1
+  if has_repo {
+    argv_buf[n] = "-R"
+    n += 1
+    argv_buf[n] = repo
+    n += 1
+  }
+  if head_ref.len > 0 && is_safe_git_ref_arg(head_ref) {
+    argv_buf[n] = "--branch"
+    n += 1
+    argv_buf[n] = head_ref
+    n += 1
+  }
+  argv_buf[n] = "--status"
+  n += 1
+  argv_buf[n] = "failure"
+  n += 1
+  argv_buf[n] = "--limit"
+  n += 1
+  argv_buf[n] = "50"
+  n += 1
+  argv_buf[n] = "--json"
+  n += 1
+  argv_buf[n] = "databaseId,headSha"
+  n += 1
+  cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch { return empty_ids }
+  if cap.exit.code != 0 { return empty_ids }
+  return collect_failed_workflow_run_ids_from_json(cap.output, head_sha)
+}
+
+fn rerun_pr_failed_workflows_core(raw_dir: str, raw_target: str) PrRerunResponse in region {
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
+  target := strings.trim(raw_target)
+  if target.len > 0 && !is_safe_pr_target(target) {
+    return PrRerunResponse{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
+  }
   gh := process.find_executable("gh") catch ""
-  if gh.len == 0 { return PrRerunResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
-  branch := resolve_pr_head_branch(gh, strings.trim(pr_number), cwd)
-  argv_buf: [9]str
-  argv_len: usize = 0
-  if branch.len > 0 {
-    argv_buf[0] = gh
-    argv_buf[1] = "run"
-    argv_buf[2] = "list"
-    argv_buf[3] = "--branch"
-    argv_buf[4] = branch
-    argv_buf[5] = "--status"
-    argv_buf[6] = "failure"
-    argv_buf[7] = "--json"
-    argv_buf[8] = "databaseId"
-    argv_len = 9
+  if gh.len == 0 {
+    return PrRerunResponse{ ok: false, rerun_count: 0, error: "`gh` CLI not found on PATH" }
+  }
+
+  ctx := resolve_pr_head_context(gh, target, cwd)
+  run_ids := ctx.failed_check_run_ids
+  if ctx.head_sha.len > 0 || ctx.head_ref.len > 0 || run_ids.len == 0 {
+    listed_ids := list_failed_workflow_run_ids_via_gh(gh, cwd, ctx.repo, ctx.head_sha, ctx.head_ref)
+    run_ids = merge_unique_run_ids(run_ids, listed_ids)
+  }
+
+  if run_ids.len == 0 {
+    return PrRerunResponse{ ok: false, rerun_count: 0, error: "No failed GitHub Actions runs found to rerun" }
+  }
+
+  has_repo := ctx.repo.len > 0 && is_safe_github_repo_slug(ctx.repo)
+  ok_cnt: i64 = 0
+  fail_cnt: i64 = 0
+  last_err: str = ""
+  for rid in run_ids {
+    rr_cap := CmdCaptured{}
+    rr_ok := true
+    if has_repo {
+      rr_argv: [7]str = [gh, "run", "rerun", rid, "-R", ctx.repo, "--failed"]
+      rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
+        rr_ok = false
+        break CmdCaptured{}
+      }
+    } else {
+      rr_argv: [5]str = [gh, "run", "rerun", rid, "--failed"]
+      rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
+        rr_ok = false
+        break CmdCaptured{}
+      }
+    }
+    if rr_ok && rr_cap.exit.code == 0 {
+      ok_cnt += 1
+    } else {
+      fail_cnt += 1
+      e := strings.trim(rr_cap.errors)
+      if e.len == 0 { e = strings.trim(rr_cap.output) }
+      if e.len == 0 { e = "Failed running `gh run rerun --failed`" }
+      last_err = e
+    }
+  }
+
+  invalidate_pr_cache()
+
+  if ok_cnt == 0 {
+    return PrRerunResponse{
+      ok: false,
+      rerun_count: 0,
+      error: if last_err.len > 0 { last_err } else { "Failed running `gh run rerun --failed`" },
+    }
+  }
+
+  msg := if ok_cnt == 1 && fail_cnt == 0 {
+    "Re-ran 1 failed workflow run"
+  } else if fail_cnt == 0 {
+    strings.format("Re-ran {} failed workflow runs", ok_cnt)
   } else {
-    argv_buf[0] = gh
-    argv_buf[1] = "run"
-    argv_buf[2] = "list"
-    argv_buf[3] = "--status"
-    argv_buf[4] = "failure"
-    argv_buf[5] = "--json"
-    argv_buf[6] = "databaseId"
-    argv_len = 7
-  }
-  j_cap := run_lab_cmd(gh, argv_buf[..argv_len], cwd) catch {
-    return PrRerunResponse{ ok: false, error: "Could not list failed workflow runs" }
-  }
-  arr := json.parse(strings.trim(j_cap.output)) catch nil
-  if !json.is_array(arr) || json.count(arr) == 0 {
-    return PrRerunResponse{ ok: false, error: "No failed CI runs found to rerun" }
-  }
-  first := json.at(arr, 0)
-  db_id := json.object_get(first, "databaseId")
-  if db_id == nil || db_id.text.len == 0 || !is_digits_only(db_id.text) {
-    return PrRerunResponse{ ok: false, error: "Could not resolve failed workflow run ID" }
-  }
-  rr_argv: [5]str = [gh, "run", "rerun", db_id.text, "--failed"]
-  rr_cap := run_lab_cmd(gh, rr_argv[..], cwd) catch {
-    return PrRerunResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
-  }
-  if rr_cap.exit.code != 0 {
-    return PrRerunResponse{ ok: false, error: strings.trim(rr_cap.errors) }
+    strings.format("Re-ran {} failed workflow runs ({} could not be rerun)", ok_cnt, fail_cnt)
   }
   return PrRerunResponse{
     ok: true,
-    message: strings.format("Re-triggered failed jobs on workflow run #{}", db_id.text),
+    message: msg,
+    rerun_count: ok_cnt,
     error: "",
   }
+}
+
+fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in region {
+  return rerun_pr_failed_workflows_core(raw_dir, pr_number)
 }
 
 fn open_url_external(raw_url: str) OpenUrlResponse in region out {
@@ -2656,6 +2954,24 @@ fn classify_check_bucket(status: str, conclusion: str, state: str) str {
   }
   if conclusion.len == 0 && state.len == 0 { return "pending" }
   return "pending"
+}
+
+struct PrDiffCapResult {
+  diff: str,
+  truncated: bool,
+}
+
+fn cap_pr_diff_for_inspect(raw_diff: str, max_bytes: usize) PrDiffCapResult {
+  if raw_diff.len > max_bytes {
+    return PrDiffCapResult{
+      diff: truncate_utf8_bytes(raw_diff, max_bytes),
+      truncated: true,
+    }
+  }
+  return PrDiffCapResult{
+    diff: raw_diff,
+    truncated: false,
+  }
 }
 
 fn inspect_github_pr(
@@ -2796,13 +3112,14 @@ fn inspect_github_pr(
   }
 
   diff_out: str = ""
+  diff_truncated := false
   if include_diff {
     diff_argv: [4]str = [gh, "pr", "diff", target]
     dcap := run_lab_cmd(gh, diff_argv[..], cwd) catch { break CmdCaptured{} }
     if dcap.exit.code == 0 {
-      raw_diff := dcap.output
-      if raw_diff.len > 204800 { raw_diff = raw_diff[..204800] }
-      diff_out = raw_diff
+      capped := cap_pr_diff_for_inspect(dcap.output, 204800)
+      diff_out = capped.diff
+      diff_truncated = capped.truncated
     }
   }
 
@@ -2842,6 +3159,7 @@ fn inspect_github_pr(
     checks_pending: pend_cnt,
     failed_logs: failed_logs,
     diff: diff_out,
+    diff_truncated: diff_truncated,
     error: "",
   }
 }
@@ -2910,67 +3228,18 @@ fn ready_github_pr(req: *const PrActionRequest) PrActionResponse in region {
 }
 
 fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionResponse in region {
-  cwd := trim_trailing_slash(strings.trim(req.dir))
-  if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
-  gh := process.find_executable("gh") catch ""
-  if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
-  info := inspect_github_pr(cwd, target, false, false)
-  run_id: str = ""
-  for chk in info.checks {
-    if chk.bucket == "fail" {
-      rid := extract_actions_run_id(chk.link)
-      if rid.len > 0 {
-        run_id = rid
-        break
-      }
-    }
+  if !is_safe_pr_target(target) {
+    return PrActionResponse{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
   }
-  if run_id.len == 0 {
-    if info.repo.len > 0 && is_safe_github_repo_slug(info.repo) {
-      j_argv: [9]str = [gh, "run", "list", "-R", info.repo, "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch { break CmdCaptured{} }
-      arr := json.parse(strings.trim(j_cap.output)) catch nil
-      if json.is_array(arr) && json.count(arr) > 0 {
-        db_id := json.object_get(json.at(arr, 0), "databaseId")
-        if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
-      }
-    } else {
-      j_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-      j_cap := run_lab_cmd(gh, j_argv[..], cwd) catch { break CmdCaptured{} }
-      arr := json.parse(strings.trim(j_cap.output)) catch nil
-      if json.is_array(arr) && json.count(arr) > 0 {
-        db_id := json.object_get(json.at(arr, 0), "databaseId")
-        if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
-      }
-    }
-  }
-  if run_id.len == 0 || !is_digits_only(run_id) {
-    return PrActionResponse{ ok: false, error: "No failed GitHub Actions run found to rerun" }
-  }
-  rr_cap := CmdCaptured{}
-  if info.repo.len > 0 && is_safe_github_repo_slug(info.repo) {
-    rr_argv: [7]str = [gh, "run", "rerun", run_id, "-R", info.repo, "--failed"]
-    rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
-      return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
-    }
-  } else {
-    rr_argv: [5]str = [gh, "run", "rerun", run_id, "--failed"]
-    rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
-      return PrActionResponse{ ok: false, error: "Failed running `gh run rerun --failed`" }
-    }
-  }
-  if rr_cap.exit.code != 0 {
-    err_s := strings.trim(rr_cap.errors)
-    if err_s.len == 0 { err_s = strings.trim(rr_cap.output) }
-    return PrActionResponse{ ok: false, error: err_s }
-  }
+  r := rerun_pr_failed_workflows_core(req.dir, target)
   return PrActionResponse{
-    ok: true,
-    message: strings.format("Re-triggered failed jobs on workflow run #{}", run_id),
+    ok: r.ok,
+    message: r.message,
     url: target,
+    rerun_count: r.rerun_count,
+    error: r.error,
   }
 }
 

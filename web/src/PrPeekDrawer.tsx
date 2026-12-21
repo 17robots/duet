@@ -24,6 +24,7 @@ import {
   Spinner,
   extractNamedStrings,
   isLowPriorityFile,
+  parseUnifiedDiffLineNumbers,
   prCheckBucketGlyph,
   sortPrChecks,
   splitDiffByFile,
@@ -44,8 +45,11 @@ export interface PrPeekDrawerProps {
   onAddToChat?: (prompt: string) => void;
   onSelectPr?: (pr: PrReference) => void;
   onCheckoutPr?: (prNumber: string, path: string, branch: string) => void;
+  onOpenRun?: (runId: string) => void;
   onNotify?: (msg: string) => void;
 }
+
+const DEFAULT_DIFF_PREVIEW_LINES = 260;
 
 type PeekTab = "checks" | "review" | "overview" | "diff" | "guide";
 
@@ -104,9 +108,13 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const [logsLoading, setLogsLoading] = createSignal(false);
   const [logsExpanded, setLogsExpanded] = createSignal(false);
   const [diffLoading, setDiffLoading] = createSignal(false);
-  const [busyAction, setBusyAction] = createSignal<string | null>(null);
-  const isAnyBusy = () => busyAction() !== null;
-  const isBusy = (name: string) => busyAction() === name;
+  // Scoped busy states: refreshing checks never locks out thread resolution or metadata edits
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [mutatingAction, setMutatingAction] = createSignal<string | null>(null);
+  const [busyThreads, setBusyThreads] = createSignal<Set<string>>(new Set());
+  const isMutating = () => mutatingAction() !== null;
+  const isMutatingKey = (name: string) => mutatingAction() === name;
+  const isThreadBusy = (name: string) => busyThreads().has(name);
   const [actionFeedback, setActionFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [mergeMethod, setMergeMethod] = createSignal<"squash" | "merge" | "rebase">("squash");
   const [deleteBranch, setDeleteBranch] = createSignal(false);
@@ -123,6 +131,22 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const [replyOpenId, setReplyOpenId] = createSignal<string | null>(null);
   const [replyText, setReplyText] = createSignal("");
   const [reactPickerCommentId, setReactPickerCommentId] = createSignal<string | null>(null);
+  const [toggledReactions, setToggledReactions] = createSignal<Set<string>>(new Set());
+
+  // Inline PR title & body edit state
+  const [editingMeta, setEditingMeta] = createSignal(false);
+  const [editTitle, setEditTitle] = createSignal("");
+  const [editBody, setEditBody] = createSignal("");
+
+  // Files tab: per-file expand beyond preview limit + inline diff line commenting
+  const [expandedDiffFiles, setExpandedDiffFiles] = createSignal<Set<string>>(new Set());
+  const [inlineCommentTarget, setInlineCommentTarget] = createSignal<{
+    path: string;
+    line: number;
+    side: "LEFT" | "RIGHT";
+  } | null>(null);
+  const [inlineCommentBody, setInlineCommentBody] = createSignal("");
+  const [inlineCommentErr, setInlineCommentErr] = createSignal("");
 
   // Inline metadata edit state
   const [newLabelInput, setNewLabelInput] = createSignal("");
@@ -288,6 +312,12 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       setGuideStops([]);
       setActiveStopIdx(0);
       setReplyOpenId(null);
+      setEditingMeta(false);
+      setExpandedDiffFiles(new Set<string>());
+      setInlineCommentTarget(null);
+      setInlineCommentBody("");
+      setInlineCommentErr("");
+      setToggledReactions(new Set<string>());
       const unregister = registerPrLiveWatch(props.pr, dir);
       void loadInfo(false, { resetSha: true });
       return unregister;
@@ -301,38 +331,40 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     (tok) => {
       if (tok <= 0 || tok === lastRefreshToken) return;
       lastRefreshToken = tok;
-      void runNamedAction(
-        "refresh",
-        async () => {
-          await loadInfo(true, { resetSha: true });
-          return true;
-        },
-        "Refresh failed",
-      );
+      void runRefreshAction(async () => {
+        await loadInfo(true, { resetSha: true });
+        return true;
+      }, "Refresh failed");
     },
   );
 
-  // Fast 10s live poll while checks are pending: ONLY calls lightweight fetchPrInspectCached,
-  // and only triggers loadFullPr(false, { skipStack: true }) when check counts or PR state actually changed.
+  // React to central PrCard registerPrLiveWatch updates without spawning a duplicate 10s interval:
+  // when check counts or PR state change in the shared cache, refresh full PR review/thread data.
+  let watchedPrKey = "";
+  let watchedPrSig = "";
   createEffect(
-    () => [props.pr.url, props.dir, info()?.checks_pending ?? 0] as const,
-    ([, dir, pending]) => {
-      if (pending <= 0) return;
-      const timer = window.setInterval(() => {
-        if (document.hidden) return;
-        const before = info();
-        const prevSig = before
-          ? `${before.state}|${before.is_draft}|${before.checks_pass}|${before.checks_fail}|${before.checks_pending}`
-          : "";
-        void fetchPrInspectCached(props.pr, dir, { force: true }).then((fresh) => {
-          if (!fresh || !fresh.ok) return;
-          const nextSig = `${fresh.state}|${fresh.is_draft}|${fresh.checks_pass}|${fresh.checks_fail}|${fresh.checks_pending}`;
-          if (prevSig && nextSig !== prevSig) {
-            void loadFullPr(false, { skipStack: true });
-          }
-        });
-      }, 10_000);
-      return () => window.clearInterval(timer);
+    () => {
+      const inf = info();
+      return {
+        prKey: key(),
+        sig: inf
+          ? `${inf.state}|${inf.is_draft}|${inf.checks_pass}|${inf.checks_fail}|${inf.checks_pending}`
+          : "",
+      };
+    },
+    ({ prKey, sig }) => {
+      if (!sig) return;
+      if (prKey !== watchedPrKey) {
+        watchedPrKey = prKey;
+        watchedPrSig = sig;
+        return;
+      }
+      if (watchedPrSig && sig !== watchedPrSig) {
+        watchedPrSig = sig;
+        void loadFullPr(false, { skipStack: true });
+      } else {
+        watchedPrSig = sig;
+      }
     },
   );
 
@@ -378,36 +410,73 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     }
   };
 
-  const runNamedAction = async (
-    actionKey: string,
+  const runRefreshAction = async (
     fn: () => Promise<boolean>,
     fallbackErr: string,
   ): Promise<boolean> => {
-    if (busyAction() !== null) return false;
-    setBusyAction(actionKey);
-    if (actionKey !== "refresh") setActionFeedback(null);
+    if (refreshing()) return false;
+    setRefreshing(true);
     try {
       return await fn();
     } catch (e) {
       setActionFeedback({ ok: false, text: e instanceof Error ? e.message : fallbackErr });
       return false;
     } finally {
-      setBusyAction(null);
+      setRefreshing(false);
+    }
+  };
+
+  const runMutateAction = async (
+    actionKey: string,
+    fn: () => Promise<boolean>,
+    fallbackErr: string,
+  ): Promise<boolean> => {
+    if (mutatingAction() !== null) return false;
+    setMutatingAction(actionKey);
+    setActionFeedback(null);
+    try {
+      return await fn();
+    } catch (e) {
+      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : fallbackErr });
+      return false;
+    } finally {
+      setMutatingAction(null);
+    }
+  };
+
+  const runThreadAction = async (
+    threadKey: string,
+    fn: () => Promise<boolean>,
+    fallbackErr: string,
+  ): Promise<boolean> => {
+    if (busyThreads().has(threadKey)) return false;
+    setBusyThreads((prev) => {
+      const next = new Set(prev);
+      next.add(threadKey);
+      return next;
+    });
+    try {
+      return await fn();
+    } catch (e) {
+      setActionFeedback({ ok: false, text: e instanceof Error ? e.message : fallbackErr });
+      return false;
+    } finally {
+      setBusyThreads((prev) => {
+        const next = new Set(prev);
+        next.delete(threadKey);
+        return next;
+      });
     }
   };
 
   const handleManualRefresh = () =>
-    void runNamedAction(
-      "refresh",
-      async () => {
-        await loadInfo(true, { resetSha: true });
-        return true;
-      },
-      "Refresh failed",
-    );
+    void runRefreshAction(async () => {
+      await loadInfo(true, { resetSha: true });
+      return true;
+    }, "Refresh failed");
 
   const handleRerunFailed = () =>
-    runNamedAction(
+    runMutateAction(
       "rerun",
       async () => {
         const res = await api.prRerunByTarget({
@@ -419,8 +488,13 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           setActionFeedback({ ok: false, text: res.error || "Could not rerun failed checks." });
           return false;
         }
-        setActionFeedback({ ok: true, text: res.message || "Re-triggered failed checks." });
-        props.onNotify?.(res.message || "Re-triggered failed CI checks");
+        const countSuffix =
+          typeof res.rerun_count === "number" && res.rerun_count > 0
+            ? ` (${res.rerun_count} job${res.rerun_count === 1 ? "" : "s"})`
+            : "";
+        const msg = res.message || `Re-triggered failed checks${countSuffix}.`;
+        setActionFeedback({ ok: true, text: msg });
+        props.onNotify?.(msg);
         clearRerunRefreshTimer();
         rerunRefreshTimer = window.setTimeout(() => {
           rerunRefreshTimer = null;
@@ -450,6 +524,9 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
     action: string,
     opts?: {
       value?: string;
+      title?: string;
+      body?: string;
+      base?: string;
       comment?: string;
       method?: string;
       strip_agent_credits?: boolean;
@@ -457,13 +534,16 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       okMsg?: string;
     },
   ): Promise<boolean> =>
-    runNamedAction(
+    runMutateAction(
       mutationBusyKey(action, opts?.value),
       async () => {
         const res = await api.prMutate(props.pr.number, {
           dir: props.dir,
           action,
           value: opts?.value || "",
+          title: opts?.title || "",
+          body: opts?.body || "",
+          base: opts?.base || "",
           comment: opts?.comment || "",
           method: opts?.method || mergeMethod(),
           strip_agent_credits: opts?.strip_agent_credits ?? false,
@@ -485,6 +565,57 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       `PR ${action} failed`,
     );
 
+  const openEditMeta = () => {
+    setEditTitle(String(fullData()?.pr?.title || info()?.title || props.pr.titleHint || ""));
+    setEditBody(String(fullData()?.pr?.body ?? info()?.body ?? ""));
+    setEditingMeta(true);
+  };
+
+  const handleSaveMeta = async () => {
+    const nextTitle = editTitle().trim();
+    if (!nextTitle) {
+      setActionFeedback({ ok: false, text: "PR title cannot be empty." });
+      return;
+    }
+    const ok = await runPrMutation("edit_meta", {
+      title: nextTitle,
+      body: editBody(),
+      okMsg: `Updated PR #${props.pr.number} title & description`,
+    });
+    if (ok) setEditingMeta(false);
+  };
+
+  const handleSubmitInlineComment = async () => {
+    const target = inlineCommentTarget();
+    const body = inlineCommentBody().trim();
+    if (!target || !body) return;
+    setInlineCommentErr("");
+    const busyKey = `inline:${target.path}:${target.side}:${target.line}`;
+    await runThreadAction(
+      busyKey,
+      async () => {
+        const res = await api.prReviewAction(props.pr.number, "comment", {
+          dir: props.dir,
+          body,
+          path: target.path,
+          line: target.line,
+          side: target.side,
+        });
+        if (!res.ok) {
+          setInlineCommentErr(res.error || "Failed to post inline comment");
+          return false;
+        }
+        setInlineCommentBody("");
+        setInlineCommentTarget(null);
+        setActionFeedback({ ok: true, text: `Commented on ${target.path}:${target.line}` });
+        props.onNotify?.(`Posted inline comment on ${target.path}:${target.line}`);
+        await loadFullPr(false, { skipStack: true });
+        return true;
+      },
+      "Failed to post inline comment",
+    );
+  };
+
   const handleMerge = async () => {
     if (!confirmMerge()) {
       setConfirmMerge(true);
@@ -500,7 +631,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       });
       return;
     }
-    await runNamedAction(
+    await runMutateAction(
       "merge",
       async () => {
         const res = await api.prMerge({
@@ -529,7 +660,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       setActionFeedback({ ok: false, text: "Please provide a summary when requesting changes." });
       return;
     }
-    await runNamedAction(
+    await runMutateAction(
       "review",
       async () => {
         const res = await api.prReviewAction(props.pr.number, "review", {
@@ -554,7 +685,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const handleReplyThread = async (threadId: string) => {
     const body = replyText().trim();
     if (!body) return;
-    await runNamedAction(
+    await runThreadAction(
       `reply:${threadId}`,
       async () => {
         const res = await api.prReviewAction(props.pr.number, "reply", {
@@ -576,7 +707,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   };
 
   const handleToggleResolveThread = (thread: PrReviewThread) =>
-    runNamedAction(
+    runThreadAction(
       `resolve:${thread.id}`,
       async () => {
         const res = await api.prReviewAction(props.pr.number, "resolve", {
@@ -594,18 +725,33 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       "Failed to update thread state",
     );
 
-  const handleReactComment = async (commentId: string, reaction: string) => {
+  const handleReactComment = async (commentId: string, reaction: string, forceRemove?: boolean) => {
     if (!commentId) return;
     setReactPickerCommentId(null);
-    await runNamedAction(
+    const reactKey = `${commentId}:${reaction}`;
+    const remove = forceRemove ?? toggledReactions().has(reactKey);
+    await runThreadAction(
       `react:${commentId}`,
       async () => {
         const res = await api.prReviewAction(props.pr.number, "react", {
           dir: props.dir,
           comment_id: commentId,
           reaction,
+          remove,
         });
         if (res.ok) {
+          setToggledReactions((prev) => {
+            const next = new Set(prev);
+            if (remove) next.delete(reactKey);
+            else next.add(reactKey);
+            return next;
+          });
+          setActionFeedback({
+            ok: true,
+            text: remove
+              ? `Removed ${emojiForReaction(reaction)} reaction`
+              : `Added ${emojiForReaction(reaction)} reaction`,
+          });
           await loadFullPr(false, { skipStack: true });
           return true;
         }
@@ -617,7 +763,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   };
 
   const handleCheckoutPr = () =>
-    runNamedAction(
+    runMutateAction(
       "checkout",
       async () => {
         const res = await api.gitCheckoutPr(props.dir, props.pr.number, checkoutUseWorktree());
@@ -640,7 +786,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
       setLinkPromptOpen(true);
       return;
     }
-    await runNamedAction(
+    await runMutateAction(
       "link",
       async () => {
         const res = await api.prLinkThread(
@@ -818,11 +964,11 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
             <button
               type="button"
               class="icon-btn"
-              title={loading() || fullLoading() || isBusy("refresh") ? "Refreshing…" : "Refresh PR status, review threads & CI checks"}
-              disabled={loading() || fullLoading() || isBusy("refresh")}
+              title={loading() || fullLoading() || refreshing() ? "Refreshing…" : "Refresh PR status, review threads & CI checks"}
+              disabled={loading() || fullLoading() || refreshing()}
               onClick={() => handleManualRefresh()}
             >
-              <Show when={loading() || fullLoading() || isBusy("refresh")} fallback="↻">
+              <Show when={loading() || fullLoading() || refreshing()} fallback="↻">
                 <Spinner size={12} />
               </Show>
             </button>
@@ -872,22 +1018,18 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           <button
             type="button"
             class="mini-btn active-pill pr-inline-spinner-btn"
-            disabled={loading() || isBusy("refresh")}
+            disabled={loading() || refreshing()}
             onClick={() =>
-              void runNamedAction(
-                "refresh",
-                async () => {
-                  await loadInfo(true, { diff: true, resetSha: true });
-                  return true;
-                },
-                "Reload failed",
-              )
+              void runRefreshAction(async () => {
+                await loadInfo(true, { diff: true, resetSha: true });
+                return true;
+              }, "Reload failed")
             }
           >
-            <Show when={loading() || isBusy("refresh")} fallback="↻">
+            <Show when={loading() || refreshing()} fallback="↻">
               <Spinner size={11} />
             </Show>
-            <span>{loading() || isBusy("refresh") ? "Refreshing…" : "Reload PR"}</span>
+            <span>{loading() || refreshing() ? "Refreshing…" : "Reload PR"}</span>
           </button>
         </div>
       </Show>
@@ -906,7 +1048,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
             <button
               type="button"
               class="mini-btn pr-inline-spinner-btn"
-              disabled={isAnyBusy()}
+              disabled={isMutating()}
               title="Rebase every PR in this stack"
               onClick={() =>
                 void runPrMutation("rebase_stack", {
@@ -917,15 +1059,15 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 })
               }
             >
-              <Show when={isBusy("rebase-stack")}>
+              <Show when={isMutatingKey("rebase-stack")}>
                 <Spinner size={11} />
               </Show>
-              <span>{isBusy("rebase-stack") ? "Rebasing…" : "Rebase stack"}</span>
+              <span>{isMutatingKey("rebase-stack") ? "Rebasing…" : "Rebase stack"}</span>
             </button>
             <PrConfirmAction
               confirming={confirmMergeStack()}
-              disabled={isAnyBusy()}
-              busy={isBusy("merge-stack")}
+              disabled={isMutating()}
+              busy={isMutatingKey("merge-stack")}
               busyLabel="Merging stack…"
               triggerLabel="Merge stack"
               triggerClass="primary-btn"
@@ -1016,14 +1158,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           <button
             type="button"
             class="mini-btn pr-inline-spinner-btn"
-            disabled={isAnyBusy()}
+            disabled={isMutating()}
             title="Check out this PR locally (worktree or current repo)"
             onClick={() => void handleCheckoutPr()}
           >
-            <Show when={isBusy("checkout")}>
+            <Show when={isMutatingKey("checkout")}>
               <Spinner size={11} />
             </Show>
-            <span>{isBusy("checkout") ? "Checking out…" : "Checkout PR"}</span>
+            <span>{isMutatingKey("checkout") ? "Checking out…" : "Checkout PR"}</span>
           </button>
           <label class="settle-check-row compact" style="font-size:10.5px;">
             <input
@@ -1036,21 +1178,36 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           <button
             type="button"
             class="mini-btn pr-inline-spinner-btn"
-            disabled={isAnyBusy()}
+            disabled={isMutating()}
             title={props.activeRunId ? `Link PR #${props.pr.number} to active thread` : "Link PR to a thread"}
             onClick={() => void handleLinkToThread()}
           >
-            <Show when={isBusy("link")} fallback={<IconLink size={11} />}>
+            <Show when={isMutatingKey("link")} fallback={<IconLink size={11} />}>
               <Spinner size={11} />
             </Show>
-            <span>{isBusy("link") ? "Linking…" : "Link to thread"}</span>
+            <span>{isMutatingKey("link") ? "Linking…" : "Link to thread"}</span>
           </button>
           <Show when={(fullData()?.linked_threads?.length ?? 0) > 0}>
             <For each={fullData()!.linked_threads!}>
               {(lt) => (
-                <span class="tp-tag" title={`Linked thread ${lt.run_id}`}>
-                  🔗 {lt.title || lt.run_id.slice(0, 8)}
-                </span>
+                <Show
+                  when={props.onOpenRun}
+                  fallback={
+                    <span class="tp-tag" title={`Linked thread ${lt.run_id}`}>
+                      🔗 {lt.title || lt.run_id.slice(0, 8)}
+                    </span>
+                  }
+                >
+                  <button
+                    type="button"
+                    class="tp-tag pr-linked-thread-btn"
+                    style="cursor:pointer;border:1px solid var(--border);background:var(--surface-2, var(--surface));"
+                    title={`Open linked thread ${lt.title || lt.run_id}`}
+                    onClick={() => props.onOpenRun?.(lt.run_id)}
+                  >
+                    🔗 {lt.title || lt.run_id.slice(0, 8)} ↗
+                  </button>
+                </Show>
               )}
             </For>
           </Show>
@@ -1075,12 +1232,12 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
               type="submit"
               class="primary-btn pr-inline-spinner-btn"
               style="height:24px;padding:0 9px;font-size:11px;"
-              disabled={isAnyBusy()}
+              disabled={isMutating()}
             >
-              <Show when={isBusy("link")}>
+              <Show when={isMutatingKey("link")}>
                 <Spinner size={11} />
               </Show>
-              <span>{isBusy("link") ? "Linking…" : "Link"}</span>
+              <span>{isMutatingKey("link") ? "Linking…" : "Link"}</span>
             </button>
             <button type="button" class="mini-btn" onClick={() => setLinkPromptOpen(false)}>
               Cancel
@@ -1268,13 +1425,13 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   <button
                     type="button"
                     class="mini-btn pr-inline-spinner-btn"
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void handleRerunFailed()}
                   >
-                    <Show when={isBusy("rerun")} fallback="↻">
+                    <Show when={isMutatingKey("rerun")} fallback="↻">
                       <Spinner size={11} />
                     </Show>
-                    <span>{isBusy("rerun") ? "Rerunning…" : "Rerun Failed"}</span>
+                    <span>{isMutatingKey("rerun") ? "Rerunning…" : "Rerun Failed"}</span>
                   </button>
                   <button
                     type="button"
@@ -1356,20 +1513,20 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 <button
                   type="button"
                   class="primary-btn pr-inline-spinner-btn"
-                  disabled={isAnyBusy()}
+                  disabled={isMutating()}
                   onClick={() => void handleSubmitReview()}
                 >
-                  <Show when={isBusy("review")}>
+                  <Show when={isMutatingKey("review")}>
                     <Spinner size={11} />
                   </Show>
-                  <span>{isBusy("review") ? "Submitting…" : "Submit review"}</span>
+                  <span>{isMutatingKey("review") ? "Submitting…" : "Submit review"}</span>
                 </button>
                 <button
                   type="button"
                   class="mini-btn pr-inline-spinner-btn"
-                  disabled={isAnyBusy() || !reviewBody().trim()}
+                  disabled={isMutating() || !reviewBody().trim()}
                   onClick={() =>
-                    void runNamedAction(
+                    void runMutateAction(
                       "comment",
                       async () => {
                         const res = await api.prReviewAction(props.pr.number, "comment", {
@@ -1389,10 +1546,10 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                     )
                   }
                 >
-                  <Show when={isBusy("comment")}>
+                  <Show when={isMutatingKey("comment")}>
                     <Spinner size={11} />
                   </Show>
-                  <span>{isBusy("comment") ? "Posting…" : "Post comment only"}</span>
+                  <span>{isMutatingKey("comment") ? "Posting…" : "Post comment only"}</span>
                 </button>
               </div>
             </div>
@@ -1465,14 +1622,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                           <button
                             type="button"
                             class="mini-btn pr-inline-spinner-btn"
-                            disabled={isAnyBusy()}
+                            disabled={isThreadBusy(`resolve:${th().id}`)}
                             onClick={() => void handleToggleResolveThread(th())}
                           >
-                            <Show when={isBusy(`resolve:${th().id}`)}>
+                            <Show when={isThreadBusy(`resolve:${th().id}`)}>
                               <Spinner size={11} />
                             </Show>
                             <span>
-                              {isBusy(`resolve:${th().id}`)
+                              {isThreadBusy(`resolve:${th().id}`)
                                 ? th().is_resolved
                                   ? "Unresolving…"
                                   : "Resolving…"
@@ -1497,29 +1654,33 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                                 {/* Reactions + Quick React */}
                                 <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:6px;">
                                   <For each={Object.entries(cm().reactions || {})}>
-                                    {([rKey, count]) => (
-                                      <button
-                                        type="button"
-                                        class="mini-btn pr-inline-spinner-btn"
-                                        style="height:20px;padding:0 6px;font-size:11px;"
-                                        disabled={isAnyBusy()}
-                                        onClick={() => void handleReactComment(cm().id, rKey)}
-                                      >
-                                        {emojiForReaction(rKey)} {count}
-                                      </button>
-                                    )}
+                                    {([rKey, count]) => {
+                                      const reacted = () => toggledReactions().has(`${cm().id}:${rKey}`);
+                                      return (
+                                        <button
+                                          type="button"
+                                          class={`mini-btn pr-inline-spinner-btn ${reacted() ? "active-pill" : ""}`}
+                                          style="height:20px;padding:0 6px;font-size:11px;"
+                                          title={reacted() ? "Click to remove your reaction" : "Click to toggle reaction"}
+                                          disabled={isThreadBusy(`react:${cm().id}`)}
+                                          onClick={() => void handleReactComment(cm().id, rKey)}
+                                        >
+                                          {emojiForReaction(rKey)} {count}
+                                        </button>
+                                      );
+                                    }}
                                   </For>
                                   <button
                                     type="button"
                                     class="mini-btn pr-inline-spinner-btn"
                                     style="height:20px;padding:0 6px;font-size:10.5px;"
-                                    title="Add reaction"
-                                    disabled={isAnyBusy()}
+                                    title="Add or toggle reaction"
+                                    disabled={isThreadBusy(`react:${cm().id}`)}
                                     onClick={() =>
                                       setReactPickerCommentId((cur) => (cur === cm().id ? null : cm().id))
                                     }
                                   >
-                                    <Show when={isBusy(`react:${cm().id}`)} fallback="☺+">
+                                    <Show when={isThreadBusy(`react:${cm().id}`)} fallback="☺+">
                                       <Spinner size={10} />
                                     </Show>
                                   </button>
@@ -1585,12 +1746,12 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                                 type="submit"
                                 class="primary-btn pr-inline-spinner-btn"
                                 style="height:24px;padding:0 9px;font-size:11px;"
-                                disabled={isAnyBusy() || !replyText().trim()}
+                                disabled={isThreadBusy(`reply:${th().id}`) || !replyText().trim()}
                               >
-                                <Show when={isBusy(`reply:${th().id}`)}>
+                                <Show when={isThreadBusy(`reply:${th().id}`)}>
                                   <Spinner size={11} />
                                 </Show>
-                                <span>{isBusy(`reply:${th().id}`) ? "Posting…" : "Reply"}</span>
+                                <span>{isThreadBusy(`reply:${th().id}`) ? "Posting…" : "Reply"}</span>
                               </button>
                               <button type="button" class="mini-btn" onClick={() => setReplyOpenId(null)}>
                                 Cancel
@@ -1648,13 +1809,87 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         {/* TAB 3: OVERVIEW, METADATA EDITORS & LIFECYCLE / MERGE */}
         <Show when={tab() === "overview"}>
           <div class="pr-peek-overview">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <strong style="font-size:11.5px;color:var(--text-dim);">Description</strong>
+              <Show
+                when={!editingMeta()}
+                fallback={
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={isMutatingKey("edit_meta")}
+                    onClick={() => setEditingMeta(false)}
+                  >
+                    Cancel
+                  </button>
+                }
+              >
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Edit PR title & description"
+                  onClick={() => openEditMeta()}
+                >
+                  ✎ Edit
+                </button>
+              </Show>
+            </div>
             <Show
-              when={((fullData()?.pr?.body ?? info()?.body) || "").trim().length > 0}
-              fallback={<div class="pr-peek-empty">No description provided on this pull request.</div>}
+              when={editingMeta()}
+              fallback={
+                <Show
+                  when={((fullData()?.pr?.body ?? info()?.body) || "").trim().length > 0}
+                  fallback={<div class="pr-peek-empty">No description provided on this pull request.</div>}
+                >
+                  <div class="pr-peek-md">
+                    <RichText text={fullData()?.pr?.body || info()!.body} allowHtmlRender={false} />
+                  </div>
+                </Show>
+              }
             >
-              <div class="pr-peek-md">
-                <RichText text={fullData()?.pr?.body || info()!.body} allowHtmlRender={false} />
-              </div>
+              <form
+                class="pr-peek-merge-box"
+                style="margin-top:0;display:flex;flex-direction:column;gap:8px;"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSaveMeta();
+                }}
+              >
+                <input
+                  class="settings-path-input"
+                  type="text"
+                  placeholder="Pull Request title…"
+                  value={editTitle()}
+                  onInput={(e) => setEditTitle(e.currentTarget.value)}
+                />
+                <textarea
+                  class="settings-path-input"
+                  style="width:100%;min-height:110px;resize:vertical;padding:6px 8px;font-size:12px;"
+                  placeholder="Pull Request description (Markdown)…"
+                  value={editBody()}
+                  onInput={(e) => setEditBody(e.currentTarget.value)}
+                />
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <button
+                    type="submit"
+                    class="primary-btn pr-inline-spinner-btn"
+                    disabled={isMutating() || !editTitle().trim()}
+                  >
+                    <Show when={isMutatingKey("edit_meta")}>
+                      <Spinner size={11} />
+                    </Show>
+                    <span>{isMutatingKey("edit_meta") ? "Saving…" : "Save changes"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={isMutatingKey("edit_meta")}
+                    onClick={() => setEditingMeta(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
             </Show>
 
             {/* Inline Labels, Reviewers, Assignees Editors */}
@@ -1667,8 +1902,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 placeholder="+ label…"
                 inputWidth="110px"
                 value={newLabelInput()}
-                busy={busyAction() === "label" || (busyAction()?.startsWith("label:") ?? false)}
-                removingItem={busyAction()?.startsWith("label:") ? busyAction()!.slice(6) : undefined}
+                busy={mutatingAction() === "label" || (mutatingAction()?.startsWith("label:") ?? false)}
+                removingItem={mutatingAction()?.startsWith("label:") ? mutatingAction()!.slice(6) : undefined}
                 onInput={setNewLabelInput}
                 onAdd={(v) =>
                   void runPrMutation("add_label", { value: v }).then((ok) => {
@@ -1684,8 +1919,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 removeVerb="reviewer"
                 placeholder="+ @reviewer…"
                 value={newReviewerInput()}
-                busy={busyAction() === "reviewer" || (busyAction()?.startsWith("reviewer:") ?? false)}
-                removingItem={busyAction()?.startsWith("reviewer:") ? busyAction()!.slice(9) : undefined}
+                busy={mutatingAction() === "reviewer" || (mutatingAction()?.startsWith("reviewer:") ?? false)}
+                removingItem={mutatingAction()?.startsWith("reviewer:") ? mutatingAction()!.slice(9) : undefined}
                 onInput={setNewReviewerInput}
                 onAdd={(v) =>
                   void runPrMutation("add_reviewer", { value: v }).then((ok) => {
@@ -1701,8 +1936,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 removeVerb="assignee"
                 placeholder="+ @assignee…"
                 value={newAssigneeInput()}
-                busy={busyAction() === "assignee" || (busyAction()?.startsWith("assignee:") ?? false)}
-                removingItem={busyAction()?.startsWith("assignee:") ? busyAction()!.slice(9) : undefined}
+                busy={mutatingAction() === "assignee" || (mutatingAction()?.startsWith("assignee:") ?? false)}
+                removingItem={mutatingAction()?.startsWith("assignee:") ? mutatingAction()!.slice(9) : undefined}
                 onInput={setNewAssigneeInput}
                 onAdd={(v) =>
                   void runPrMutation("add_assignee", { value: v }).then((ok) => {
@@ -1722,44 +1957,44 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   <button
                     type="button"
                     class="mini-btn pr-inline-spinner-btn"
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void runPrMutation("update_branch", { okMsg: "Updated PR branch" })}
                   >
-                    <Show when={isBusy("update-branch")} fallback="↻">
+                    <Show when={isMutatingKey("update-branch")} fallback="↻">
                       <Spinner size={11} />
                     </Show>
-                    <span>{isBusy("update-branch") ? "Updating…" : "Update Branch"}</span>
+                    <span>{isMutatingKey("update-branch") ? "Updating…" : "Update Branch"}</span>
                   </button>
                 </Show>
                 <Show when={kind() === "draft"}>
                   <button
                     type="button"
                     class="primary-btn pr-inline-spinner-btn"
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void runPrMutation("ready", { okMsg: "Marked ready for review" })}
                   >
-                    <Show when={isBusy("ready")}>
+                    <Show when={isMutatingKey("ready")}>
                       <Spinner size={11} />
                     </Show>
-                    <span>{isBusy("ready") ? "Marking ready…" : "Mark Ready for Review"}</span>
+                    <span>{isMutatingKey("ready") ? "Marking ready…" : "Mark Ready for Review"}</span>
                   </button>
                 </Show>
                 <Show when={kind() === "open"}>
                   <button
                     type="button"
                     class="mini-btn pr-inline-spinner-btn"
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void runPrMutation("draft", { okMsg: "Converted PR to draft" })}
                   >
-                    <Show when={isBusy("draft")}>
+                    <Show when={isMutatingKey("draft")}>
                       <Spinner size={11} />
                     </Show>
-                    <span>{isBusy("draft") ? "Converting…" : "Convert to Draft"}</span>
+                    <span>{isMutatingKey("draft") ? "Converting…" : "Convert to Draft"}</span>
                   </button>
                   <button
                     type="button"
                     class={`mini-btn pr-inline-spinner-btn ${fullData()?.pr?.autoMergeRequest ? "active-pill" : ""}`}
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() =>
                       void runPrMutation(
                         fullData()?.pr?.autoMergeRequest ? "disable_auto_merge" : "auto_merge",
@@ -1770,11 +2005,11 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                       )
                     }
                   >
-                    <Show when={isBusy("automerge")}>
+                    <Show when={isMutatingKey("automerge")}>
                       <Spinner size={11} />
                     </Show>
                     <span>
-                      {isBusy("automerge")
+                      {isMutatingKey("automerge")
                         ? "Updating…"
                         : fullData()?.pr?.autoMergeRequest
                           ? "Auto-merge: ON"
@@ -1785,8 +2020,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 <Show when={kind() === "open" || kind() === "draft"}>
                   <PrConfirmAction
                     confirming={confirmClosePr()}
-                    disabled={isAnyBusy()}
-                    busy={isBusy("close")}
+                    disabled={isMutating()}
+                    busy={isMutatingKey("close")}
                     busyLabel="Closing…"
                     triggerLabel="Close PR"
                     confirmLabel="Confirm Close PR?"
@@ -1802,13 +2037,13 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   <button
                     type="button"
                     class="primary-btn pr-inline-spinner-btn"
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void runPrMutation("reopen", { okMsg: `Reopened PR #${props.pr.number}` })}
                   >
-                    <Show when={isBusy("reopen")}>
+                    <Show when={isMutatingKey("reopen")}>
                       <Spinner size={11} />
                     </Show>
-                    <span>{isBusy("reopen") ? "Reopening…" : "Reopen PR"}</span>
+                    <span>{isMutatingKey("reopen") ? "Reopening…" : "Reopen PR"}</span>
                   </button>
                 </Show>
               </div>
@@ -1853,14 +2088,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                   <button
                     type="button"
                     class={`primary-btn pr-inline-spinner-btn ${confirmMerge() ? "danger-confirm" : ""}`}
-                    disabled={isAnyBusy()}
+                    disabled={isMutating()}
                     onClick={() => void handleMerge()}
                   >
-                    <Show when={isBusy("merge")}>
+                    <Show when={isMutatingKey("merge")}>
                       <Spinner size={11} />
                     </Show>
                     <span>
-                      {isBusy("merge")
+                      {isMutatingKey("merge")
                         ? "Merging…"
                         : confirmMerge()
                           ? `Confirm ${mergeMethod()} merge`
@@ -1868,7 +2103,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                     </span>
                   </button>
                   <Show when={confirmMerge()}>
-                    <button type="button" class="mini-btn" disabled={isAnyBusy()} onClick={() => setConfirmMerge(false)}>
+                    <button type="button" class="mini-btn" disabled={isMutating()} onClick={() => setConfirmMerge(false)}>
                       Cancel
                     </button>
                   </Show>
@@ -1878,15 +2113,15 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           </div>
         </Show>
 
-        {/* TAB 4: FILES & DIFF (with Viewed check + Stale "Changed" badge) */}
+        {/* TAB 4: FILES & DIFF (with Viewed check, Stale "Changed" badge, expandable previews & inline line comments) */}
         <Show when={tab() === "diff"}>
           <div class="pr-peek-diff-wrap">
-            <Show when={props.onOpenDiffColumn}>
-              <div class="pr-peek-diff-bar">
-                <span>
-                  {diffChunks().length} changed {diffChunks().length === 1 ? "file" : "files"} ·{" "}
-                  {viewedFilesSet().size} viewed
-                </span>
+            <div class="pr-peek-diff-bar">
+              <span>
+                {diffChunks().length} changed {diffChunks().length === 1 ? "file" : "files"} ·{" "}
+                {viewedFilesSet().size} viewed · Click any diff line to comment
+              </span>
+              <Show when={props.onOpenDiffColumn}>
                 <button
                   type="button"
                   class="mini-btn"
@@ -1894,6 +2129,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                 >
                   Open Full Diff Column ↗
                 </button>
+              </Show>
+            </div>
+            <Show when={info()?.diff_truncated}>
+              <div
+                style="display:flex;align-items:center;gap:6px;padding:6px 10px;margin-bottom:6px;border-radius:6px;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.3);font-size:11px;color:var(--text-soft);"
+              >
+                <IconAlertTriangle size={12} />
+                <span>Large PR diff was truncated by the server. Open the full diff column or GitHub for remaining files.</span>
               </div>
             </Show>
             <Show
@@ -1914,7 +2157,12 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                     {(chunk) => {
                       const isViewed = () => viewedFilesSet().has(chunk().file);
                       const isStale = () => staleViewedSet().has(chunk().file);
-                      const lines = () => chunk().diff.split("\n").slice(0, 260);
+                      const isExpanded = () => expandedDiffFiles().has(chunk().file);
+                      const allNumbered = createMemo(() => parseUnifiedDiffLineNumbers(chunk().diff));
+                      const visibleLines = createMemo(() =>
+                        isExpanded() ? allNumbered() : allNumbered().slice(0, DEFAULT_DIFF_PREVIEW_LINES),
+                      );
+                      const hasMoreLines = () => allNumbered().length > DEFAULT_DIFF_PREVIEW_LINES;
                       return (
                         <div class={`pr-file-card ${isViewed() && !isStale() ? "viewed" : ""}`}>
                           <div class="pr-file-head" style="display:flex;align-items:center;gap:6px;padding:6px 8px;">
@@ -1941,7 +2189,153 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
                             </label>
                           </div>
                           <Show when={!isViewed() || isStale()}>
-                            <PrDiffCodeLines lines={lines()} />
+                            <div class="pr-peek-diff-code">
+                              <For each={visibleLines()}>
+                                {(ln) => {
+                                  const commentable = ln.commentLine !== null && ln.commentSide !== null;
+                                  const isTargeted = () => {
+                                    const t = inlineCommentTarget();
+                                    return Boolean(
+                                      t &&
+                                        commentable &&
+                                        t.path === chunk().file &&
+                                        t.line === ln.commentLine &&
+                                        t.side === ln.commentSide,
+                                    );
+                                  };
+                                  const inlineBusyKey = () =>
+                                    `inline:${chunk().file}:${ln.commentSide}:${ln.commentLine}`;
+                                  return (
+                                    <>
+                                      <div
+                                        class={`pr-diff-line ${ln.kind} ${commentable ? "commentable" : ""} ${isTargeted() ? "is-comment-target" : ""}`}
+                                        style={
+                                          commentable
+                                            ? "display:flex;align-items:flex-start;gap:6px;cursor:pointer;"
+                                            : "display:flex;align-items:flex-start;gap:6px;"
+                                        }
+                                        title={
+                                          commentable
+                                            ? `Click to comment on ${chunk().file}:${ln.commentLine} (${ln.commentSide === "LEFT" ? "old" : "new"})`
+                                            : undefined
+                                        }
+                                        onClick={() => {
+                                          if (!commentable) return;
+                                          if (isTargeted()) {
+                                            setInlineCommentTarget(null);
+                                            return;
+                                          }
+                                          setInlineCommentTarget({
+                                            path: chunk().file,
+                                            line: ln.commentLine!,
+                                            side: ln.commentSide!,
+                                          });
+                                          setInlineCommentBody("");
+                                          setInlineCommentErr("");
+                                        }}
+                                      >
+                                        <span
+                                          style="width:30px;flex-shrink:0;text-align:right;opacity:0.45;user-select:none;font-size:10px;"
+                                        >
+                                          {ln.oldLine ?? ""}
+                                        </span>
+                                        <span
+                                          style="width:30px;flex-shrink:0;text-align:right;opacity:0.45;user-select:none;font-size:10px;"
+                                        >
+                                          {ln.newLine ?? ""}
+                                        </span>
+                                        <span style="flex:1;white-space:pre;min-width:0;">{ln.raw || " "}</span>
+                                      </div>
+                                      <Show when={isTargeted()}>
+                                        <form
+                                          style="padding:8px 10px;background:var(--surface);border-top:1px solid var(--border);border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;font-family:var(--sans);"
+                                          onClick={(e) => e.stopPropagation()}
+                                          onSubmit={(e) => {
+                                            e.preventDefault();
+                                            void handleSubmitInlineComment();
+                                          }}
+                                        >
+                                          <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-dim);">
+                                            <span style="font-family:var(--mono);color:var(--text);">
+                                              {chunk().file}:{ln.commentLine}
+                                            </span>
+                                            <span class="tp-tag" style="font-size:10px;">
+                                              {ln.commentSide === "LEFT" ? "Old (LEFT)" : "New (RIGHT)"}
+                                            </span>
+                                          </div>
+                                          <textarea
+                                            class="settings-path-input"
+                                            autofocus
+                                            style="width:100%;min-height:56px;resize:vertical;padding:6px 8px;font-size:12px;"
+                                            placeholder={`Add inline review comment on line ${ln.commentLine}…`}
+                                            value={inlineCommentBody()}
+                                            onInput={(e) => setInlineCommentBody(e.currentTarget.value)}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Escape") {
+                                                e.stopPropagation();
+                                                setInlineCommentTarget(null);
+                                              } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                                                e.preventDefault();
+                                                void handleSubmitInlineComment();
+                                              }
+                                            }}
+                                          />
+                                          <Show when={inlineCommentErr()}>
+                                            <div style="font-size:11px;color:var(--err);">{inlineCommentErr()}</div>
+                                          </Show>
+                                          <div style="display:flex;align-items:center;gap:6px;">
+                                            <button
+                                              type="submit"
+                                              class="primary-btn pr-inline-spinner-btn"
+                                              style="height:24px;padding:0 10px;font-size:11px;"
+                                              disabled={isThreadBusy(inlineBusyKey()) || !inlineCommentBody().trim()}
+                                            >
+                                              <Show when={isThreadBusy(inlineBusyKey())}>
+                                                <Spinner size={10} />
+                                              </Show>
+                                              <span>{isThreadBusy(inlineBusyKey()) ? "Posting…" : "Post comment"}</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="mini-btn"
+                                              disabled={isThreadBusy(inlineBusyKey())}
+                                              onClick={() => setInlineCommentTarget(null)}
+                                            >
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        </form>
+                                      </Show>
+                                    </>
+                                  );
+                                }}
+                              </For>
+                            </div>
+                            <Show when={hasMoreLines()}>
+                              <div style="padding:6px 10px;border-top:1px solid var(--border);background:var(--surface);display:flex;align-items:center;justify-content:space-between;font-size:11px;">
+                                <span style="color:var(--text-dim);">
+                                  {isExpanded()
+                                    ? `Showing all ${allNumbered().length} lines`
+                                    : `Showing first ${DEFAULT_DIFF_PREVIEW_LINES} of ${allNumbered().length} lines`}
+                                </span>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  onClick={() =>
+                                    setExpandedDiffFiles((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(chunk().file)) next.delete(chunk().file);
+                                      else next.add(chunk().file);
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  {isExpanded()
+                                    ? `Collapse to ${DEFAULT_DIFF_PREVIEW_LINES} lines`
+                                    : `Show all ${allNumbered().length} lines`}
+                                </button>
+                              </div>
+                            </Show>
                           </Show>
                         </div>
                       );

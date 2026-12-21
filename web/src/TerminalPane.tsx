@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { api, openEventStream } from "./api";
+import { WIDTH_LABELS } from "./paneWidths";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconSearch } from "./icons";
 import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
@@ -241,13 +242,6 @@ export function preloadTerminalRuntime(): Promise<void> {
     () => undefined,
   );
 }
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 const SEARCH_DECORATIONS: NonNullable<ISearchOptions["decorations"]> = {
   matchBackground: "#3b4252",

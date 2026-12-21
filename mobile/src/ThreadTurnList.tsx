@@ -1,4 +1,8 @@
-import { formatClockTime, summarizeActivityNatural } from "@duet/core/activity";
+import {
+  formatClockTime,
+  formatFriendlyToolSummary,
+  summarizeActivityNatural,
+} from "@duet/core/activity";
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -304,7 +308,7 @@ export const TurnRow = memo(function TurnRow({
     () => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)),
     [isCompact, rawPrompt],
   );
-  const stepRunning = step.status === "running";
+  const stepRunning = step.status === "running" || step.status === "pending";
   const shouldAnimateOnMountRef = useRef(
     animateEntrance ?? step.step_id.startsWith("opt-"),
   );
@@ -360,9 +364,10 @@ export const TurnRow = memo(function TurnRow({
     if (latestAct.category === "command") return "Running command";
     if (latestAct.category === "tool") {
       const low = (latestAct.summary || "").trim().toLowerCase();
-      if (/^(?:read|view|inspect|open|cat)\b/.test(low)) return "Reading";
-      if (/^(?:search|grep|rg|find|glob|list|ls)\b/.test(low)) return "Searching";
-      if (/^(?:edit|write|patch|create|update|replace)\b/.test(low)) return "Editing";
+      if (/^(?:read|read_file|view|view_file|inspect|open|cat)\b/.test(low)) return "Reading";
+      if (/^(?:search|search_web|grep|rg|find|glob|list|ls)\b/.test(low)) return "Searching";
+      if (/^(?:edit|edit_file|write|write_file|patch|create|update|replace)\b/.test(low)) return "Editing";
+      if (/^(?:invoke_subagent|delegate_task)\b/.test(low)) return "Delegating";
       return "Working";
     }
     return "Working";
@@ -451,8 +456,29 @@ export const TurnRow = memo(function TurnRow({
             </View>
           )}
           {parsedUser.text ? (
-            <View style={styles.userBubbleRow}>
-              <View style={{ alignItems: "flex-end", gap: 4 }}>
+            <>
+              <View
+                style={[
+                  styles.userBubble,
+                  { backgroundColor: theme.bgBubble, borderColor: theme.border },
+                  /(?:^|\n)\s*```/.test(parsedUser.text) && styles.userBubbleWide,
+                ]}
+              >
+                {hasRichMarkdown(parsedUser.text) ? (
+                  <MarkdownView
+                    text={parsedUser.text}
+                    host={host}
+                    onOpenFile={onOpenFile}
+                    onPreviewImage={onPreviewImage}
+                    onRunInLab={onRunInLab}
+                  />
+                ) : (
+                  <Text style={[styles.userText, { color: theme.text }]}>
+                    {parsedUser.text}
+                  </Text>
+                )}
+              </View>
+              <View style={styles.userActionsRow}>
                 <Pressable
                   hitSlop={6}
                   style={[styles.copyChipBtn, { borderColor: theme.border }]}
@@ -486,28 +512,7 @@ export const TurnRow = memo(function TurnRow({
                   </Pressable>
                 )}
               </View>
-              <View
-                style={[
-                  styles.userBubble,
-                  { backgroundColor: theme.bgBubble, borderColor: theme.border },
-                  /(?:^|\n)\s*```/.test(parsedUser.text) && styles.userBubbleWide,
-                ]}
-              >
-                {hasRichMarkdown(parsedUser.text) ? (
-                  <MarkdownView
-                    text={parsedUser.text}
-                    host={host}
-                    onOpenFile={onOpenFile}
-                    onPreviewImage={onPreviewImage}
-                    onRunInLab={onRunInLab}
-                  />
-                ) : (
-                  <Text style={[styles.userText, { color: theme.text }]}>
-                    {parsedUser.text}
-                  </Text>
-                )}
-              </View>
-            </View>
+            </>
           ) : null}
         </View>
       )}
@@ -577,9 +582,13 @@ export const TurnRow = memo(function TurnRow({
             <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
               {shownActs.map((item, idx) => {
                 const isLivePeek = stepRunning && idx === shownActs.length - 1;
+                const rawSummary =
+                  item.category === "thought" && expanded ? item.text.trim() : item.summary;
+                const displaySummary =
+                  item.category === "tool" ? formatFriendlyToolSummary(rawSummary) : rawSummary;
                 const lineText = `${
                   item.category === "command" ? "$ " : item.category === "tool" && !item.groupLabel ? "› " : ""
-                }${item.category === "thought" && expanded ? item.text.trim() : item.summary}`;
+                }${displaySummary}`;
                 const lineColor = item.failed
                   ? theme.err
                   : item.category === "thought"
@@ -1303,12 +1312,17 @@ export interface MemoizedTurnListProps {
       layoutMeasurement: { height: number };
     };
   }) => void;
+  onScrollBeginDrag?: () => void;
+  onScrollEndDrag?: () => void;
+  onMomentumScrollEnd?: () => void;
   onContentSizeChange: () => void;
   listHeader: React.ReactElement | undefined;
   listFooter: React.ReactElement;
 }
 
 export const keyExtractorStep = (step: StepRecord) => step.step_id;
+
+const MAINTAIN_VISIBLE_CONTENT_POSITION = { minIndexForVisible: 0 } as const;
 
 export const MemoizedTurnList = memo(function MemoizedTurnList({
   listRef,
@@ -1320,6 +1334,9 @@ export const MemoizedTurnList = memo(function MemoizedTurnList({
   onPullRefresh,
   tintColor,
   onScroll,
+  onScrollBeginDrag,
+  onScrollEndDrag,
+  onMomentumScrollEnd,
   onContentSizeChange,
   listHeader,
   listFooter,
@@ -1333,9 +1350,13 @@ export const MemoizedTurnList = memo(function MemoizedTurnList({
       scrollEventThrottle={48}
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
+      maintainVisibleContentPosition={MAINTAIN_VISIBLE_CONTENT_POSITION}
       onScrollBeginDrag={() => {
+        onScrollBeginDrag?.();
         if (keyboardVisibleRef.current) Keyboard.dismiss();
       }}
+      onScrollEndDrag={onScrollEndDrag}
+      onMomentumScrollEnd={onMomentumScrollEnd}
       windowSize={7}
       initialNumToRender={8}
       maxToRenderPerBatch={6}
@@ -1375,7 +1396,7 @@ const styles = StyleSheet.create({
   turnBlock: { gap: 8 },
   userRow: { alignItems: "flex-end", gap: 5 },
   userBubble: {
-    maxWidth: "78%",
+    maxWidth: "85%",
     borderRadius: 13,
     borderWidth: 0,
     paddingHorizontal: 12,
@@ -1383,7 +1404,7 @@ const styles = StyleSheet.create({
   },
   userBubbleWide: {
     minWidth: "65%",
-    maxWidth: "82%",
+    maxWidth: "90%",
   },
   userText: { fontSize: 14, lineHeight: 20 },
   userImgList: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
@@ -1426,11 +1447,13 @@ const styles = StyleSheet.create({
   },
   activityLine: { fontSize: 12, fontFamily: MONO_FONT, lineHeight: 17 },
   assistantWrap: { paddingVertical: 2 },
-  userBubbleRow: {
+  userActionsRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 6,
+    marginTop: 4,
   },
   msgCopyRow: {
     flexDirection: "row",

@@ -850,16 +850,97 @@ struct PrCommentRequest {
   resolved: bool,
   path: str,
   line: i64,
+  side: str,
+  start_line: i64,
+  start_side: str,
+  remove: bool,
+}
+
+struct PrInlineCommentParams {
+  line: i64,
+  side: str,
+  has_range: bool,
+  start_line: i64,
+  start_side: str,
+}
+
+fn normalize_pr_comment_side(raw: str) str {
+  if strings.trim(raw) == "LEFT" { return "LEFT" }
+  return "RIGHT"
+}
+
+fn normalize_pr_comment_start_side(raw: str, end_side: str) str {
+  s := strings.trim(raw)
+  if s == "LEFT" { return "LEFT" }
+  if s == "RIGHT" { return "RIGHT" }
+  return end_side
+}
+
+fn resolve_pr_inline_comment_params(
+  line: i64,
+  raw_side: str,
+  start_line: i64,
+  raw_start_side: str,
+) PrInlineCommentParams {
+  end_side := normalize_pr_comment_side(raw_side)
+  if start_line <= 0 || start_line == line {
+    return PrInlineCommentParams{
+      line: line,
+      side: end_side,
+      has_range: false,
+      start_line: 0,
+      start_side: "",
+    }
+  }
+  s_side := normalize_pr_comment_start_side(raw_start_side, end_side)
+  if start_line > line {
+    return PrInlineCommentParams{
+      line: start_line,
+      side: s_side,
+      has_range: true,
+      start_line: line,
+      start_side: end_side,
+    }
+  }
+  return PrInlineCommentParams{
+    line: line,
+    side: end_side,
+    has_range: true,
+    start_line: start_line,
+    start_side: s_side,
+  }
+}
+
+fn gpi_count_commit_parents(rev_list_line: str) usize {
+  s := strings.trim(rev_list_line)
+  if s.len == 0 { return 0 }
+  tokens: usize = 0
+  in_tok := false
+  for i in 0..s.len {
+    c := s[i]
+    if c == '\n' || c == '\r' { break }
+    if c == ' ' || c == '\t' {
+      in_tok = false
+    } else if !in_tok {
+      in_tok = true
+      tokens += 1
+    }
+  }
+  if tokens <= 1 { return 0 }
+  return tokens - 1
 }
 
 struct PrMutateRequest {
   dir: str,
-  action: str, // "close"|"reopen"|"draft"|"ready"|"auto_merge"|"disable_auto_merge"|"update_branch"|"add_label"|"remove_label"|"add_reviewer"|"remove_reviewer"|"add_assignee"|"remove_assignee"|"approve_workflows"|"revert"|"merge_stack"|"rebase_stack"|"merge_clean"
+  action: str, // "close"|"reopen"|"draft"|"ready"|"auto_merge"|"disable_auto_merge"|"update_branch"|"add_label"|"remove_label"|"add_reviewer"|"remove_reviewer"|"add_assignee"|"remove_assignee"|"edit_meta"|"approve_workflows"|"revert"|"merge_stack"|"rebase_stack"|"merge_clean"
   value: str,
   comment: str,
   method: str,
   strip_agent_credits: bool,
   delete_branch: bool,
+  title: str,
+  body: str,
+  base: str,
 }
 
 struct PrLinkRequest {
@@ -1399,16 +1480,48 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
           }
         }
         if strings.contains(owner_repo, "/") && head_oid.len > 0 {
-          a_api: [14]str = [
-            "api", "-X", "POST",
-            strings.format("repos/{}/pulls/{}/comments", owner_repo, num),
-            "-f", strings.format("body={}", req.body),
-            "-f", strings.format("commit_id={}", head_oid),
-            "-f", strings.format("path={}", req.path),
-            "-F", strings.format("line={}", req.line),
-            "-f", "side=RIGHT",
-          ]
-          c_api := gpi_run_gh(dir, a_api[..], 128 * KiB, 20)
+          p := resolve_pr_inline_comment_params(req.line, req.side, req.start_line, req.start_side)
+          a_api: [18]str
+          ac: usize = 0
+          a_api[ac] = "api"
+          ac += 1
+          a_api[ac] = "-X"
+          ac += 1
+          a_api[ac] = "POST"
+          ac += 1
+          a_api[ac] = strings.format("repos/{}/pulls/{}/comments", owner_repo, num)
+          ac += 1
+          a_api[ac] = "-f"
+          ac += 1
+          a_api[ac] = strings.format("body={}", req.body)
+          ac += 1
+          a_api[ac] = "-f"
+          ac += 1
+          a_api[ac] = strings.format("commit_id={}", head_oid)
+          ac += 1
+          a_api[ac] = "-f"
+          ac += 1
+          a_api[ac] = strings.format("path={}", req.path)
+          ac += 1
+          a_api[ac] = "-F"
+          ac += 1
+          a_api[ac] = strings.format("line={}", p.line)
+          ac += 1
+          a_api[ac] = "-f"
+          ac += 1
+          a_api[ac] = strings.format("side={}", p.side)
+          ac += 1
+          if p.has_range {
+            a_api[ac] = "-F"
+            ac += 1
+            a_api[ac] = strings.format("start_line={}", p.start_line)
+            ac += 1
+            a_api[ac] = "-f"
+            ac += 1
+            a_api[ac] = strings.format("start_side={}", p.start_side)
+            ac += 1
+          }
+          c_api := gpi_run_gh(dir, a_api[..ac], 128 * KiB, 20)
           rc = c_api.exit.code
           out = gpi_combine_out_err(c_api.output, c_api.errors)
         } else {
@@ -1461,7 +1574,11 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       out = gpi_combine_out_err(c_rs.output, c_rs.errors)
     } else if mode == "react" {
       react := if req.reaction.len > 0 { req.reaction } else { "THUMBS_UP" }
-      q := "mutation($sid:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$sid,content:$c}){reaction{content}}}"
+      mut_op := if req.remove { "removeReaction" } else { "addReaction" }
+      q := strings.format(
+        "mutation($sid:ID!,$c:ReactionContent!){{{}(input:{{subjectId:$sid,content:$c}}){{reaction{{content}}}}}}",
+        mut_op,
+      )
       a_rx: [8]str = [
         "api", "graphql",
         "-f", strings.format("query={}", q),
@@ -1582,6 +1699,249 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
       rc = c.exit.code
       out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "edit_meta" {
+      ed_title := strings.trim(req.title)
+      ed_body := req.body
+      ed_base := strings.trim(req.base)
+      if ed_title.len == 0 && ed_body.len == 0 && ed_base.len == 0 {
+        rc = 1
+        out = "at least one of title, body, or base must be provided"
+      } else if ed_base.len > 0 && !is_safe_git_ref_arg(ed_base) {
+        rc = 1
+        out = "invalid base branch name"
+      } else {
+        args: [10]str
+        ac: usize = 0
+        args[ac] = "pr"
+        ac += 1
+        args[ac] = "edit"
+        ac += 1
+        args[ac] = num
+        ac += 1
+        if ed_title.len > 0 {
+          args[ac] = "--title"
+          ac += 1
+          args[ac] = ed_title
+          ac += 1
+        }
+        if ed_body.len > 0 {
+          args[ac] = "--body"
+          ac += 1
+          args[ac] = ed_body
+          ac += 1
+        }
+        if ed_base.len > 0 {
+          args[ac] = "--base"
+          ac += 1
+          args[ac] = ed_base
+          ac += 1
+        }
+        c := gpi_run_gh(dir, args[..ac], 128 * KiB, 30)
+        rc = c.exit.code
+        out = gpi_combine_out_err(c.output, c.errors)
+      }
+    } else if req.action == "approve_workflows" {
+      owner_repo := ""
+      head_oid := ""
+      a_p: [5]str = ["pr", "view", num, "--json", "headRefOid,url"]
+      c_p := gpi_run_gh(dir, a_p[..], 64 * KiB, 20)
+      if c_p.exit.code == 0 {
+        pn := json.parse(strings.trim(c_p.output)) catch nil
+        if pn != nil && json.is_object(pn) {
+          head_oid = json_str(pn, "headRefOid")
+          owner_repo = pr_owner_repo_from_url(json_str(pn, "url"))
+        }
+      }
+      if owner_repo.len == 0 {
+        a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
+        c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
+        if c_r.exit.code == 0 {
+          rn := json.parse(strings.trim(c_r.output)) catch nil
+          if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
+        }
+      }
+      if !is_safe_github_repo_slug(owner_repo) || head_oid.len == 0 || !is_safe_git_ref_arg(head_oid) {
+        rc = 1
+        out = "could not resolve repository or PR head SHA for workflow approval"
+      } else {
+        ep := strings.format("repos/{}/actions/runs?head_sha={}&status=action_required", owner_repo, head_oid)
+        a_ls: [2]str = ["api", ep]
+        c_ls := gpi_run_gh(dir, a_ls[..], 256 * KiB, 20)
+        if c_ls.exit.code != 0 {
+          rc = c_ls.exit.code
+          out = gpi_combine_out_err(c_ls.output, c_ls.errors)
+        } else {
+          rids := collect_failed_workflow_run_ids_from_json(c_ls.output, head_oid)
+          if rids.len == 0 {
+            rc = 0
+            out = "No pending workflow runs requiring approval"
+          } else {
+            approved_cnt: i64 = 0
+            failed_cnt: i64 = 0
+            last_err := ""
+            for rid in rids {
+              a_ap: [4]str = [
+                "api", "-X", "POST",
+                strings.format("repos/{}/actions/runs/{}/approve", owner_repo, rid),
+              ]
+              c_ap := gpi_run_gh(dir, a_ap[..], 64 * KiB, 20)
+              if c_ap.exit.code == 0 {
+                approved_cnt += 1
+              } else {
+                failed_cnt += 1
+                last_err = gpi_err_or_out(c_ap.output, c_ap.errors)
+              }
+            }
+            if approved_cnt > 0 {
+              rc = 0
+              out = if approved_cnt == 1 && failed_cnt == 0 {
+                "Approved 1 pending workflow run"
+              } else if failed_cnt == 0 {
+                strings.format("Approved {} pending workflow runs", approved_cnt)
+              } else {
+                strings.format("Approved {} pending workflow runs ({} failed)", approved_cnt, failed_cnt)
+              }
+            } else {
+              rc = 1
+              out = if last_err.len > 0 { last_err } else { "failed approving pending workflow runs" }
+            }
+          }
+        }
+      }
+    } else if req.action == "revert" {
+      a_v: [5]str = ["pr", "view", num, "--json", "state,mergeCommit,baseRefName,title"]
+      c_v := gpi_run_gh(dir, a_v[..], 128 * KiB, 20)
+      if c_v.exit.code != 0 {
+        rc = c_v.exit.code
+        out = gpi_combine_out_err(c_v.output, c_v.errors)
+      } else {
+        pn := json.parse(strings.trim(c_v.output)) catch nil
+        pr_state := if pn != nil { json_str(pn, "state") } else { "" }
+        pr_title := if pn != nil { json_str(pn, "title") } else { "" }
+        base_ref := if pn != nil { json_str(pn, "baseRefName") } else { "" }
+        mc_obj := if pn != nil { json.object_get(pn, "mergeCommit") } else { nil }
+        merge_oid := if mc_obj != nil { json_str(mc_obj, "oid") } else { "" }
+        if pr_state != "MERGED" {
+          rc = 1
+          out = strings.format(
+            "PR #{} is not merged (state: {}); only merged PRs can be reverted",
+            num,
+            if pr_state.len > 0 { pr_state } else { "UNKNOWN" },
+          )
+        } else if merge_oid.len == 0 || !is_safe_git_ref_arg(merge_oid) {
+          rc = 1
+          out = strings.format("PR #{} has no merge commit SHA available to revert", num)
+        } else {
+          if base_ref.len == 0 || !is_safe_git_ref_arg(base_ref) { base_ref = "main" }
+          a_top: [2]str = ["rev-parse", "--show-toplevel"]
+          c_top := gpi_run_git(dir, a_top[..], 16 * KiB, 15)
+          repo_root := strings.trim(c_top.output)
+          if c_top.exit.code != 0 || repo_root.len == 0 {
+            rc = 1
+            out = "revert requires a local git checkout of this repository"
+          } else {
+            a_f1: [3]str = ["fetch", "origin", base_ref]
+            _ = gpi_run_git(repo_root, a_f1[..], 64 * KiB, 30)
+            a_chk: [3]str = ["cat-file", "-e", strings.format("{}^{{commit}}", merge_oid)]
+            c_chk := gpi_run_git(repo_root, a_chk[..], 8 * KiB, 10)
+            if c_chk.exit.code != 0 {
+              a_f2: [3]str = ["fetch", "origin", merge_oid]
+              _ = gpi_run_git(repo_root, a_f2[..], 64 * KiB, 30)
+            }
+            wt_base := strings.format("{}/.duet/worktrees", repo_root)
+            fs.make_directory_all(wt_base) catch {}
+            git_b := process.find_executable("git") catch ""
+            if git_b.len > 0 { ensure_duet_git_exclude(git_b, repo_root) }
+
+            suffix := generate_random_hex(4)
+            rev_branch := strings.format("revert-pr-{}-{}", num, suffix)
+            wt_path := strings.format("{}/revert-{}-{}", wt_base, num, suffix)
+            start_ref := strings.format("origin/{}", base_ref)
+            a_wt: [6]str = ["worktree", "add", "-b", rev_branch, "--", wt_path]
+            a_wt_ref: [7]str = ["worktree", "add", "-b", rev_branch, "--", wt_path, start_ref]
+            c_wt := gpi_run_git(repo_root, a_wt_ref[..], 64 * KiB, 25)
+            if c_wt.exit.code != 0 {
+              a_wt_local: [7]str = ["worktree", "add", "-b", rev_branch, "--", wt_path, base_ref]
+              c_wt = gpi_run_git(repo_root, a_wt_local[..], 64 * KiB, 25)
+              if c_wt.exit.code != 0 {
+                c_wt = gpi_run_git(repo_root, a_wt[..], 64 * KiB, 25)
+              }
+            }
+            if c_wt.exit.code != 0 {
+              rc = 1
+              out = strings.format("failed creating revert worktree: {}", gpi_err_or_out(c_wt.output, c_wt.errors))
+            } else {
+              a_par: [5]str = ["rev-list", "--parents", "-n", "1", merge_oid]
+              c_par := gpi_run_git(wt_path, a_par[..], 8 * KiB, 15)
+              parent_cnt := gpi_count_commit_parents(c_par.output)
+              c_rev := if parent_cnt >= 2 {
+                a_r2: [5]str = ["revert", "--no-edit", "-m", "1", merge_oid]
+                break gpi_run_git(wt_path, a_r2[..], 128 * KiB, 30)
+              } else {
+                a_r1: [3]str = ["revert", "--no-edit", merge_oid]
+                break gpi_run_git(wt_path, a_r1[..], 128 * KiB, 30)
+              }
+              if c_rev.exit.code != 0 {
+                a_ab: [2]str = ["revert", "--abort"]
+                _ = gpi_run_git(wt_path, a_ab[..], 16 * KiB, 15)
+                a_rm: [4]str = ["worktree", "remove", "--force", wt_path]
+                _ = gpi_run_git(repo_root, a_rm[..], 16 * KiB, 15)
+                a_db: [3]str = ["branch", "-D", rev_branch]
+                _ = gpi_run_git(repo_root, a_db[..], 16 * KiB, 15)
+                rc = 1
+                out = strings.format(
+                  "could not cleanly revert PR #{} ({}): {}",
+                  num,
+                  merge_oid,
+                  gpi_err_or_out(c_rev.output, c_rev.errors),
+                )
+              } else {
+                a_push: [4]str = ["push", "-u", "origin", rev_branch]
+                c_push := gpi_run_git(wt_path, a_push[..], 128 * KiB, 30)
+                if c_push.exit.code != 0 {
+                  a_rm: [4]str = ["worktree", "remove", "--force", wt_path]
+                  _ = gpi_run_git(repo_root, a_rm[..], 16 * KiB, 15)
+                  rc = 1
+                  out = strings.format(
+                    "created revert commit on local branch {} but push failed: {}",
+                    rev_branch,
+                    gpi_err_or_out(c_push.output, c_push.errors),
+                  )
+                } else {
+                  rev_title := if pr_title.len > 0 {
+                    strings.format("Revert \"{}\"", pr_title)
+                  } else {
+                    strings.format("Revert PR #{}", num)
+                  }
+                  rev_body := strings.format("Reverts #{} (commit {}).", num, merge_oid)
+                  a_pr: [10]str = [
+                    "pr", "create",
+                    "--base", base_ref,
+                    "--head", rev_branch,
+                    "--title", rev_title,
+                    "--body", rev_body,
+                  ]
+                  c_pr := gpi_run_gh(wt_path, a_pr[..], 128 * KiB, 30)
+                  a_rm: [4]str = ["worktree", "remove", "--force", wt_path]
+                  _ = gpi_run_git(repo_root, a_rm[..], 16 * KiB, 15)
+                  if c_pr.exit.code == 0 {
+                    rc = 0
+                    pr_res := gpi_combine_out_err(c_pr.output, c_pr.errors)
+                    out = if pr_res.len > 0 { pr_res } else { strings.format("Opened revert PR from branch {}", rev_branch) }
+                  } else {
+                    rc = 0
+                    out = strings.format(
+                      "Pushed revert branch {} (gh pr create note: {})",
+                      rev_branch,
+                      gpi_err_or_out(c_pr.output, c_pr.errors),
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     } else if req.action == "merge_clean" {
       args: [8]str
       ac: usize = 0

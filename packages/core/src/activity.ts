@@ -412,6 +412,39 @@ export function formatClockTime(tsMs: number): string {
   return `${h}:${m < 10 ? "0" : ""}${m} ${suffix}`;
 }
 
+const FRIENDLY_TOOL_NAMES: Record<string, string> = {
+  invoke_subagent: "Delegated subagent",
+  delegate_task: "Delegated task",
+  send_message: "Messaged agent",
+  define_subagent: "Defined subagent",
+  manage_subagents: "Managed subagents",
+  read_file: "Read file",
+  edit_file: "Edited file",
+  write_file: "Wrote file",
+  run_command: "Ran command",
+  search_web: "Searched web",
+  update_steps: "Updated checklist",
+  update_tasks: "Updated tasks",
+  call_mcp_tool: "Called MCP tool",
+  ask_question: "Asked question",
+  manage_task: "Checked background task",
+};
+
+/**
+ * Convert bare snake_case tool names (e.g. `invoke_subagent`) into calm,
+ * human-readable T3-style labels while keeping any trailing arguments intact.
+ */
+export function formatFriendlyToolSummary(summary: string): string {
+  const trimmed = (summary || "").trim();
+  if (!trimmed) return "";
+  const m = /^([a-z][a-z0-9_]*)(?:\s+(.*))?$/.exec(trimmed);
+  if (!m) return trimmed;
+  const friendly = FRIENDLY_TOOL_NAMES[m[1]];
+  if (!friendly) return trimmed;
+  const rest = (m[2] || "").trim();
+  return rest ? `${friendly} · ${rest}` : friendly;
+}
+
 /**
  * Produce a natural-language T3-style work summary from normalized timeline items:
  * e.g. "Read 2 files, ran 1 command, and performed 1 other action".
@@ -424,6 +457,7 @@ export function summarizeActivityNatural(
   let searches = 0;
   let prs = 0;
   let cmds = 0;
+  let subagents = 0;
   let other = 0;
 
   for (const e of entries) {
@@ -433,13 +467,15 @@ export function summarizeActivityNatural(
       continue;
     }
     const low = `${e.summary || ""} ${e.text || ""}`.toLowerCase();
-    if (/\b(pr|pull request|gh pr)\b/.test(low)) {
+    if (/\b(invoke_subagent|delegate_task)\b/.test(low)) {
+      subagents += 1;
+    } else if (/\b(pr|pull request|gh pr)\b/.test(low)) {
       prs += 1;
     } else if (/^(read|view|inspect|open|cat)\b/.test(low) || /\bread_file\b/.test(low)) {
       reads += 1;
     } else if (/^(edit|write|patch|create|update|delete|save|replace)\b/.test(low) || /\b(edit_file|write_file|apply_patch)\b/.test(low)) {
       edits += 1;
-    } else if (/^(search|grep|find|glob|list|ls)\b/.test(low)) {
+    } else if (/^(search|grep|find|glob|list|ls)\b/.test(low) || /\bsearch_web\b/.test(low)) {
       searches += 1;
     } else {
       other += 1;
@@ -449,6 +485,7 @@ export function summarizeActivityNatural(
   const parts: string[] = [];
   const pl = (n: number, s: string, p?: string) => `${n} ${n === 1 ? s : (p ?? `${s}s`)}`;
   if (prs > 0) parts.push(`read ${pl(prs, "pull request")}`);
+  if (subagents > 0) parts.push(`delegated ${pl(subagents, "subagent")}`);
   if (reads > 0) parts.push(`read ${pl(reads, "file")}`);
   if (edits > 0) parts.push(`edited ${pl(edits, "file")}`);
   if (searches > 0) parts.push(`ran ${pl(searches, "search", "searches")}`);

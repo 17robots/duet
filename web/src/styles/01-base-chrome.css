@@ -178,13 +178,6 @@ select {
   animation-play-state: paused !important;
 }
 
-.doc-hidden .shimmer-text,
-.doc-hidden .shimmer-text-soft {
-  background-image: none !important;
-  -webkit-text-fill-color: currentColor !important;
-  color: var(--muted, var(--text-muted)) !important;
-}
-
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -566,13 +559,6 @@ body.is-pointer-dragging iframe {
 .ws-strip-warm .optimistic-turn,
 .ws-strip-warm .turn-enter-slide {
   animation: none !important;
-}
-
-.ws-strip-warm .shimmer-text,
-.ws-strip-warm .shimmer-text-soft {
-  background-image: none !important;
-  -webkit-text-fill-color: currentColor !important;
-  color: var(--muted, var(--text-muted)) !important;
 }
 
 .ws-strip-warm .thread-pane {

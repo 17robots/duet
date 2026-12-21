@@ -1,4 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { WIDTH_LABELS } from "./paneWidths";
 import {
   api,
   downloadAuthorizedAsset,
@@ -33,13 +34,6 @@ export interface ImagePaneProps {
   onClosePane: () => void;
   onNotify?: (msg: string) => void;
 }
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 export function ImagePane(props: ImagePaneProps) {
   const [naturalSize, setNaturalSize] = createSignal<{ w: number; h: number } | null>(null);

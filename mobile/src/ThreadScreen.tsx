@@ -1,3 +1,4 @@
+import { formatFriendlyToolSummary } from "@duet/core/activity";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -285,6 +286,7 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
   const isNearBottomRef = useRef(true);
+  const userDraggingRef = useRef(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const jumpAnim = useRef(new Animated.Value(0)).current;
@@ -683,6 +685,7 @@ export const ThreadScreen = memo(function ThreadScreen({
   // Snap to latest message when opening/switching threads
   useEffect(() => {
     isNearBottomRef.current = true;
+    userDraggingRef.current = false;
     needsInitialPinRef.current = Boolean(detail?.run.id);
     setShowJumpBottom(false);
     setVisibleTurnCount(12);
@@ -1644,14 +1647,22 @@ export const ThreadScreen = memo(function ThreadScreen({
     [],
   );
 
+  const handleScrollBeginDrag = useCallback(() => {
+    userDraggingRef.current = true;
+  }, []);
+
+  const handleScrollEndDrag = useCallback(() => {
+    userDraggingRef.current = false;
+  }, []);
+
   const handleListContentSizeChange = useCallback(() => {
     if (needsInitialPinRef.current) {
       needsInitialPinRef.current = false;
       scrollRef.current?.scrollToEnd({ animated: false });
       return;
     }
-    // Stay pinned to bottom when near bottom (even as a running turn transitions to completed/waiting_input)
-    if (isNearBottomRef.current) {
+    // Stay pinned to bottom when near bottom, unless the user is actively dragging upward
+    if (isNearBottomRef.current && !userDraggingRef.current) {
       scrollRef.current?.scrollToEnd({ animated: false });
     }
   }, []);
@@ -1676,6 +1687,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           ]}
           onPress={() => {
             void Haptics.selectionAsync();
+            isNearBottomRef.current = false;
             setVisibleTurnCount((c) => c + 12);
           }}
         >
@@ -1695,6 +1707,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           disabled={loadingFullHistory}
           onPress={() => {
             void Haptics.selectionAsync();
+            isNearBottomRef.current = false;
             setLoadingFullHistory(true);
             void onLoadFullHistory(runIdForLists)
               .then(() => {
@@ -1815,7 +1828,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             {visibleChildren.map((child) => {
               const cid = child.run.id;
               const cRun = child.run;
-              const cRunning = cRun.status === "running";
+              const cRunning = cRun.status === "running" || cRun.status === "pending";
               const isOpen = expandedChildren[cid] ?? false;
               const cActs = (child.events ?? []).filter(
                 (e) => e.kind === "thought" || e.kind === "command" || e.kind === "tool",
@@ -1841,14 +1854,22 @@ export const ThreadScreen = memo(function ThreadScreen({
                 >
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
                     <Pressable
-                      style={[styles.subHead, { flex: 1 }]}
+                      style={[styles.subHead, { flex: 1, minWidth: 0 }]}
                       onPress={() => onSelectColumn(cRun)}
                     >
                       <StatusDot color={dotCol} size={7} />
-                      <Text style={[styles.subTitle, { color: theme.accent }]} numberOfLines={1}>
+                      <Text
+                        style={[styles.subTitle, { color: theme.accent }]}
+                        numberOfLines={1}
+                        ellipsizeMode="tail"
+                      >
                         {cRun.role || cRun.title || "Subagent"}
                       </Text>
-                      <Text style={[styles.subMeta, { color: theme.textMuted }]}>
+                      <Text
+                        style={[styles.subMeta, { color: theme.textMuted }]}
+                        numberOfLines={1}
+                        ellipsizeMode="tail"
+                      >
                         {child.steps[0]?.provider || ""} · {cRun.status} ↗
                       </Text>
                     </Pressable>
@@ -1877,7 +1898,9 @@ export const ThreadScreen = memo(function ThreadScreen({
                               numberOfLines={2}
                             >
                               {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
-                              {ev.text.trim()}
+                              {ev.kind === "tool"
+                                ? formatFriendlyToolSummary(ev.text.trim())
+                                : ev.text.trim()}
                             </Text>
                           ))}
                         </View>
@@ -2767,6 +2790,9 @@ export const ThreadScreen = memo(function ThreadScreen({
         onPullRefresh={handlePullRefresh}
         tintColor={theme.accent}
         onScroll={handleListScroll}
+        onScrollBeginDrag={handleScrollBeginDrag}
+        onScrollEndDrag={handleScrollEndDrag}
+        onMomentumScrollEnd={handleScrollEndDrag}
         onContentSizeChange={handleListContentSizeChange}
         listHeader={listHeaderEl}
         listFooter={listFooterEl}
@@ -3251,8 +3277,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 9,
   },
-  subTitle: { fontSize: 13, fontWeight: "600", flex: 1 },
-  subMeta: { fontSize: 11, fontFamily: MONO_FONT },
+  subTitle: { fontSize: 13, fontWeight: "600", flex: 1, flexShrink: 1 },
+  subMeta: { fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1, maxWidth: "45%" },
   subBody: { paddingHorizontal: 11, paddingBottom: 10, gap: 8 },
   subOutput: { fontSize: 12.5, lineHeight: 18 },
   subSteerRow: { flexDirection: "row", alignItems: "center", gap: 6 },

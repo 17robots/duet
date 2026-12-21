@@ -1,0 +1,1272 @@
+// Git overview/staging/branches/stash/hunk-patch/AI-commit-message, diff audit,
+// PR endpoints, issues list, and VCS worktree conflicts & merge handlers.
+
+use "core/fmt"
+use "core/hash"
+use "core/io"
+use "heap/encoding/json"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/time"
+
+fn api_git_overview(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := get_git_overview(dir)
+    try send_json_value<GitOverviewResponse>(response, 200, res)
+  }
+}
+
+fn parse_diff_audit_output(raw_text: str) DiffAuditJsonPayload in region {
+  trimmed := strings.trim(raw_text)
+  empty_findings: []DiffAuditFinding
+  if trimmed.len == 0 {
+    return DiffAuditJsonPayload{ summary: "No findings reported.", findings: empty_findings }
+  }
+  // Extract outer JSON object `{ ... }` if model wrapped it in markdown fences or prose
+  has_obj := true
+  s_obj := strings.find_byte(trimmed, '{') catch {
+    has_obj = false
+    break 0
+  }
+  e_obj := strings.find_last_byte(trimmed, '}') catch {
+    has_obj = false
+    break 0
+  }
+  if has_obj && e_obj > s_obj {
+    cand := trimmed[s_obj..e_obj + 1]
+    parsed_ok := true
+    parsed := json.unmarshal<DiffAuditJsonPayload>(cand) catch {
+      parsed_ok = false
+      break DiffAuditJsonPayload{}
+    }
+    if parsed_ok && (parsed.summary.len > 0 || parsed.findings.len > 0) { return parsed }
+  }
+  // Also accept raw JSON array `[ ... ]`
+  has_arr := true
+  s_arr := strings.find_byte(trimmed, '[') catch {
+    has_arr = false
+    break 0
+  }
+  e_arr := strings.find_last_byte(trimmed, ']') catch {
+    has_arr = false
+    break 0
+  }
+  if has_arr && e_arr > s_arr {
+    cand := trimmed[s_arr..e_arr + 1]
+    parsed_ok := true
+    items := json.unmarshal<[]DiffAuditFinding>(cand) catch {
+      parsed_ok = false
+      break empty_findings
+    }
+    if parsed_ok {
+      return DiffAuditJsonPayload{
+        summary: strings.format("Found {} review item(s).", items.len),
+        findings: items,
+      }
+    }
+  }
+  // Fallback: return clipped prose as summary
+  clipped := trimmed
+  if clipped.len > 420 { clipped = clipped[..420] }
+  return DiffAuditJsonPayload{ summary: clipped, findings: empty_findings }
+}
+
+fn pick_audit_provider(
+  eng: *Engine,
+  author_provider: str,
+  requested: str,
+) ProviderStatus in region {
+  all := detect_all_providers(eng)
+  if requested.len > 0 {
+    for p in all {
+      if p.id == requested { return p }
+    }
+  }
+  // Prefer an available non-mock provider DIFFERENT from the author for genuine cross-model review
+  for p in all {
+    if p.available && p.kind != "mock" && p.id != author_provider { return p }
+  }
+  // Fallback: any available non-mock provider
+  for p in all {
+    if p.available && p.kind != "mock" { return p }
+  }
+  // Final fallback: any available provider (e.g. mock in test env)
+  for p in all {
+    if p.available { return p }
+  }
+  return ProviderStatus{ id: eng_default_provider(eng), model: "" }
+}
+
+fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<DiffAuditRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON body")
+      return
+    }
+    cwd := strings.trim(req.dir)
+    if cwd.len == 0 { cwd = "." }
+    if !is_allowed_workspace_dir(app.eng, cwd) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    diff := strings.trim(req.diff)
+    if diff.len == 0 {
+      ov := get_git_overview(cwd)
+      diff = strings.trim(ov.diff)
+    }
+    empty_findings: []DiffAuditFinding
+    if diff.len == 0 {
+      try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+        ok: true,
+        reviewer_provider: "",
+        reviewer_model: "",
+        summary: "Working tree has no diff to audit.",
+        findings: empty_findings,
+        error: "",
+      })
+      return
+    }
+    if diff.len > 20480 {
+      diff = diff[..20480]
+    }
+    reviewer := pick_audit_provider(app.eng, strings.trim(req.author_provider), strings.trim(req.provider))
+    audit_prompt := strings.format(
+      "Perform a concise, high-signal code review audit of this unified diff. Focus ONLY on real bugs, logic errors, security/race issues, regressions, and tricky edge cases. Ignore formatting nits unless clearly broken.\n\nReturn ONLY raw JSON matching this exact schema (no markdown prose outside JSON):\n{{\"summary\":\"1-sentence overall verdict\",\"findings\":[{{\"file\":\"relative/path\",\"line\":42,\"severity\":\"bug|edge|nit\",\"title\":\"Short title\",\"comment\":\"Concrete explanation and exact fix\"}}]}}\n\nIf the diff looks clean, return {{\"summary\":\"Clean diff — no bugs found.\",\"findings\":[]}}.\n\n```diff\n{}\n```",
+      diff,
+    )
+    step := StepRecord{
+      step_id: "diff_audit",
+      title: "AI Diff Audit",
+      kind: "agent",
+      provider: reviewer.id,
+      model: reviewer.model,
+      prompt: audit_prompt,
+      system: "You are a strict cross-model code reviewer. Output ONLY valid JSON matching the requested schema.",
+    }
+    res := execute_step_adapter(app.eng, "", "", "low", "plan", &step, audit_prompt, "", cwd)
+    if !res.ok {
+      err_msg := res.error
+      if err_msg.len == 0 { err_msg = "audit provider failed" }
+      try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+        ok: false,
+        reviewer_provider: reviewer.id,
+        reviewer_model: reviewer.model,
+        summary: "",
+        findings: empty_findings,
+        error: err_msg,
+      })
+      return
+    }
+    parsed := parse_diff_audit_output(res.output)
+    try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+      ok: true,
+      reviewer_provider: reviewer.id,
+      reviewer_model: reviewer.model,
+      summary: parsed.summary,
+      findings: parsed.findings,
+      error: "",
+    })
+  }
+}
+
+fn api_git_file_diff(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    path_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    rel := http.query_or(request, "path", path_buf[..], "") catch ""
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    diff := get_git_file_diff(dir, rel)
+    try send_json_value<FileDiffResponse>(response, 200, FileDiffResponse{ path: rel, diff: diff })
+  }
+}
+
+fn api_git_diffstat(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := get_git_diffstat(dir)
+    try send_json_value<GitDiffStatResponse>(response, 200, res)
+  }
+}
+
+fn api_prs_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    state := normalize_pr_list_state(qparam(request, "state", "open"))
+    limit := normalize_pr_list_limit(qparam(request, "limit", ""))
+    force := qparam(request, "force", "") == "1"
+    cache_key := pr_cache_list_key_opts(dir, state, limit)
+    cached := pr_cache_get_now(cache_key, force)
+    if cached.len > 0 {
+      try send_json_raw(response, 200, cached)
+      return
+    }
+    res := list_github_prs_opts(dir, state, limit)
+    if res.available && res.error.len == 0 {
+      encoded := json.marshal<PrListResponse>(res) catch ""
+      if encoded.len > 0 {
+        pr_cache_put(cache_key, encoded)
+        try send_json_raw(response, 200, encoded)
+        return
+      }
+    }
+    try send_json_value<PrListResponse>(response, 200, res)
+  }
+}
+
+fn api_prs_detail(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    number := try http.param(request, "number")
+    res := get_github_pr_detail(dir, number)
+    try send_json_value<PrDetailResponse>(response, 200, res)
+  }
+}
+
+fn api_prs_viewed_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    number := try http.param(request, "number")
+    files := list_pr_viewed_files_db(app.eng, dir, number)
+    try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+      pr_number: number,
+      files: files,
+    })
+  }
+}
+
+fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    number := try http.param(request, "number")
+    req := json.unmarshal_bytes<PrViewedToggleRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    dir := req.dir
+    if dir.len == 0 { dir = "." }
+    if req.path.len > 0 {
+      set_pr_file_viewed_db(app.eng, dir, number, req.path, req.viewed)
+    }
+    files := list_pr_viewed_files_db(app.eng, dir, number)
+    try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+      pr_number: number,
+      files: files,
+    })
+  }
+}
+
+fn api_prs_checks(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    number := try http.param(request, "number")
+    logs_q := strings.trim(qparam(request, "logs", ""))
+    include_logs := logs_q == "1" || logs_q == "true"
+    res := get_pr_checks(dir, number, include_logs)
+    try send_json_value<PrChecksResponse>(response, 200, res)
+  }
+}
+
+fn api_prs_rerun(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    number := try http.param(request, "number")
+    res := rerun_pr_failed_checks(dir, number)
+    invalidate_pr_cache()
+    st: u16 = 200
+    if !res.ok { st = 400 }
+    try send_json_value<PrRerunResponse>(response, st, res)
+  }
+}
+
+fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    url_buf: [512]u8
+    num_buf: [64]u8
+    diff_buf: [16]u8
+    logs_buf: [16]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    pr_url := strings.trim(http.query_or(request, "url", url_buf[..], "") catch "")
+    pr_num := strings.trim(http.query_or(request, "number", num_buf[..], "") catch "")
+    diff_q := strings.trim(http.query_or(request, "diff", diff_buf[..], "") catch "")
+    logs_q := strings.trim(http.query_or(request, "logs", logs_buf[..], "") catch "")
+    force := qparam(request, "force", "") == "1"
+    target := pr_url
+    if target.len == 0 { target = pr_num }
+    include_diff := diff_q == "1" || diff_q == "true"
+    include_logs := logs_q == "1" || logs_q == "true"
+    cacheable := !include_diff && !include_logs && target.len > 0
+    cache_key := if cacheable { pr_cache_inspect_key(dir, target) } else { "" }
+    if cacheable {
+      cached := pr_cache_get_now(cache_key, force)
+      if cached.len > 0 {
+        try send_json_raw(response, 200, cached)
+        return
+      }
+    }
+    res := inspect_github_pr(dir, target, include_diff, include_logs)
+    if cacheable && res.ok && res.error.len == 0 {
+      encoded := json.marshal<PrInspectResponse>(res) catch ""
+      if encoded.len > 0 {
+        pr_cache_put(cache_key, encoded)
+        try send_json_raw(response, 200, encoded)
+        return
+      }
+    }
+    try send_json_value<PrInspectResponse>(response, 200, res)
+  }
+}
+
+fn api_prs_merge(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := merge_github_pr(&req)
+    invalidate_pr_cache()
+    st: u16 = 200
+    if !res.ok { st = 400 }
+    try send_json_value<PrActionResponse>(response, st, res)
+  }
+}
+
+fn api_prs_ready(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := ready_github_pr(&req)
+    invalidate_pr_cache()
+    st: u16 = 200
+    if !res.ok { st = 400 }
+    try send_json_value<PrActionResponse>(response, st, res)
+  }
+}
+
+fn api_prs_rerun_target(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<PrActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    if req.dir.len > 0 && !is_allowed_workspace_dir(app.eng, req.dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := rerun_github_pr_checks_by_target(&req)
+    invalidate_pr_cache()
+    st: u16 = 200
+    if !res.ok { st = 400 }
+    try send_json_value<PrActionResponse>(response, st, res)
+  }
+}
+
+fn api_issues_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    ws_buf: [128]u8
+    dir := strings.trim(http.query_or(request, "dir", dir_buf[..], "") catch "")
+    ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+    if dir.len > 0 {
+      if !is_allowed_workspace_dir(app.eng, dir) {
+        try send_api_error(response, 403, "directory outside registered workspaces")
+        return
+      }
+      res := list_github_issues(dir, ws)
+      try send_json_value<IssuesListResponse>(response, 200, res)
+      return
+    }
+
+    // Aggregate open issues across ALL connected trackers (GitHub CLI + GitHub API + Linear + GitLab + Jira)
+    ws_list := list_workspace_summaries_db(app.eng)
+    settings := load_app_settings(app.eng)
+    all_buf := #alloc([]IssueSummary, 40)
+    total: usize = 0
+    seen_dirs: [8]str
+    seen_cnt: usize = 0
+    any_avail := false
+    last_err: str = ""
+
+    // 1. Connected Linear issues
+    if strings.trim(settings.linear_api_key).len > 0 {
+      any_avail = true
+      lin := list_linear_issues(settings.linear_api_key, settings.linear_team_key)
+      for it in lin {
+        if total >= 36 { break }
+        all_buf[total] = it
+        total += 1
+      }
+    }
+
+    // 2. Connected GitHub REST API repos
+    if strings.trim(settings.github_repos).len > 0 {
+      any_avail = true
+      ghr := list_github_rest_issues(settings.github_token, settings.github_repos)
+      for it in ghr {
+        if total >= 36 { break }
+        all_buf[total] = it
+        total += 1
+      }
+    }
+
+    // 3. Connected GitLab issues
+    if strings.trim(settings.gitlab_token).len > 0 {
+      any_avail = true
+      gl := list_gitlab_issues(settings.gitlab_url, settings.gitlab_token)
+      for it in gl {
+        if total >= 36 { break }
+        all_buf[total] = it
+        total += 1
+      }
+    }
+
+    // 4. Connected Jira issues
+    if strings.trim(settings.jira_url).len > 0 && strings.trim(settings.jira_token).len > 0 {
+      any_avail = true
+      jr := list_jira_issues(settings.jira_url, settings.jira_email, settings.jira_token)
+      for it in jr {
+        if total >= 36 { break }
+        all_buf[total] = it
+        total += 1
+      }
+    }
+
+    // 5. Local workspace repos via `gh` CLI (up to 4 unique repos)
+    for w in ws_list {
+      if w.workspace == "home" || w.cwd.len == 0 || w.cwd == "." { continue }
+      if seen_cnt >= 4 || total >= 36 { break }
+      pbuf: [1024]u8
+      base := trim_trailing_slash(w.cwd)
+      git_dir := fmt.format_to(pbuf[..], "{}/.git", base) catch ""
+      is_repo := git_dir.len > 0 && fs.exists(git_dir)
+      if !is_repo {
+        jj_dir := fmt.format_to(pbuf[..], "{}/.jj", base) catch ""
+        is_repo = jj_dir.len > 0 && fs.exists(jj_dir)
+      }
+      if !is_repo { continue }
+      dup := false
+      for j in 0..seen_cnt {
+        if seen_dirs[j] == w.cwd {
+          dup = true
+          break
+        }
+      }
+      if dup { continue }
+      seen_dirs[seen_cnt] = w.cwd
+      seen_cnt += 1
+      r := list_github_issues(w.cwd, w.workspace)
+      if r.available { any_avail = true }
+      if r.error.len > 0 && last_err.len == 0 { last_err = r.error }
+      for it in r.items {
+        if total >= 36 { break }
+        all_buf[total] = it
+        total += 1
+      }
+    }
+
+    err_out: str = ""
+    if total == 0 { err_out = last_err }
+    try send_json_value<IssuesListResponse>(response, 200, IssuesListResponse{
+      available: any_avail,
+      items: all_buf[..total],
+      error: err_out,
+    })
+  }
+}
+
+struct ConflictFileBucket {
+  used: bool,
+  file: str,
+  count: usize,
+  last_wt: usize,
+  head_node: isize,
+  tail_node: isize,
+}
+
+struct ConflictHitNode {
+  wt_idx: usize,
+  next: isize,
+}
+
+// O(W * F) overlap detection across active worktrees using an open-addressed hash table.
+fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry in region {
+  overlap_buf := #alloc([]ConflictFileEntry, 64)
+  if active_wts.len < 2 { return overlap_buf[..0] }
+
+  total_files: usize = 0
+  for wt in active_wts {
+    total_files += wt.files.len
+  }
+  if total_files == 0 { return overlap_buf[..0] }
+
+  cap: usize = 64
+  need_cap := total_files * 2
+  for cap < need_cap { cap *= 2 }
+
+  buckets := #alloc([]ConflictFileBucket, cap)
+  nodes := #alloc([]ConflictHitNode, total_files)
+  order := #alloc([]usize, total_files)
+  node_cnt: usize = 0
+  order_cnt: usize = 0
+  mask := cap - 1
+
+  for i in 0..active_wts.len {
+    for f in active_wts[i].files {
+      if f.len == 0 { continue }
+      slot := #cast(usize, hash.fnv1a64(#cast([]const u8, f))) & mask
+      for {
+        b := &buckets[slot]
+        if !b.used {
+          ni := #cast(isize, node_cnt)
+          nodes[node_cnt] = ConflictHitNode{ wt_idx: i, next: -1 }
+          node_cnt += 1
+          b.* = ConflictFileBucket{
+            used: true,
+            file: f,
+            count: 1,
+            last_wt: i,
+            head_node: ni,
+            tail_node: ni,
+          }
+          order[order_cnt] = slot
+          order_cnt += 1
+          break
+        }
+        if b.file == f {
+          if b.last_wt != i {
+            ni := #cast(isize, node_cnt)
+            nodes[node_cnt] = ConflictHitNode{ wt_idx: i, next: -1 }
+            node_cnt += 1
+            nodes[#cast(usize, b.tail_node)].next = ni
+            b.tail_node = ni
+            b.last_wt = i
+            b.count += 1
+          }
+          break
+        }
+        slot = (slot + 1) & mask
+      }
+    }
+  }
+
+  ov_cnt: usize = 0
+  for oi in 0..order_cnt {
+    if ov_cnt >= overlap_buf.len { break }
+    b := &buckets[order[oi]]
+    if b.count < 2 { continue }
+    rids := #alloc([]str, b.count)
+    brs := #alloc([]str, b.count)
+    tits := #alloc([]str, b.count)
+    hi: usize = 0
+    cur := b.head_node
+    for cur >= 0 && hi < b.count {
+      n := nodes[#cast(usize, cur)]
+      active_wts[n.wt_idx].overlapping = true
+      rids[hi] = active_wts[n.wt_idx].run_id
+      brs[hi] = active_wts[n.wt_idx].branch
+      tits[hi] = active_wts[n.wt_idx].title
+      hi += 1
+      cur = n.next
+    }
+    overlap_buf[ov_cnt] = ConflictFileEntry{
+      file: b.file,
+      run_ids: rids[..hi],
+      branches: brs[..hi],
+      titles: tits[..hi],
+    }
+    ov_cnt += 1
+  }
+  return overlap_buf[..ov_cnt]
+}
+
+fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    ws_buf: [128]u8
+    dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    ws := strings.trim(http.query_or(request, "workspace", ws_buf[..], "") catch "")
+    wt_runs := list_active_worktree_runs_db(app.eng, ws)
+
+    wt_items := #alloc([]WorktreeThreadItem, wt_runs.len)
+    wt_cnt: usize = 0
+    for r in wt_runs {
+      if !fs.exists(r.worktree_path) { continue }
+      files := list_worktree_changed_files(r.worktree_path)
+      ds := get_git_diffstat(r.worktree_path)
+      title := strings.trim(r.title)
+      if title.len == 0 { title = r.id }
+      wt_items[wt_cnt] = WorktreeThreadItem{
+        run_id: r.id,
+        title: title,
+        status: r.status,
+        branch: r.worktree_branch,
+        worktree_path: r.worktree_path,
+        files: files,
+        additions: #cast(i64, ds.insertions),
+        deletions: #cast(i64, ds.deletions),
+        overlapping: false,
+      }
+      wt_cnt += 1
+    }
+    active_wts := wt_items[..wt_cnt]
+
+    // Detect any file modified by >= 2 distinct active worktrees in O(W * F) time.
+    overlaps := compute_vcs_conflicts(active_wts)
+
+    try send_json_value<ConflictRadarResponse>(response, 200, ConflictRadarResponse{
+      dir: dir,
+      worktrees: active_wts,
+      overlaps: overlaps,
+    })
+  }
+}
+
+fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<MergeWorktreeRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON body")
+      return
+    }
+    run := get_run(app.eng, req.run_id) catch {
+      try send_api_error(response, 404, "run not found")
+      return
+    }
+    empty_cf: []str
+    if run.worktree_path.len == 0 {
+      try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+        ok: false,
+        conflict_files: empty_cf,
+        error: "Run is not using an isolated worktree",
+      })
+      return
+    }
+    base := strings.trim(req.base_dir)
+    if base.len == 0 { base = "." }
+    if !is_allowed_workspace_dir(app.eng, base) {
+      try send_api_error(response, 403, "base_dir outside registered workspaces")
+      return
+    }
+    mres := apply_worktree_to_base(run.worktree_path, run.worktree_branch, base)
+    if !mres.ok {
+      try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+        ok: false,
+        merged: false,
+        verified: false,
+        cleaned: false,
+        conflict_files: mres.conflict_files,
+        detail: "",
+        error: mres.error,
+      })
+      return
+    }
+    verified := true
+    if req.run_verify {
+      vres := run_project_verify(&ProjectVerifyRequest{ cwd: base, command: "" })
+      verified = vres.ok
+    }
+    cleaned := false
+    if req.cleanup && verified {
+      cleanup_isolated_workspace(app.eng, &run, true)
+      _ = settle_run_db(app.eng, run.id, "Merged via Merge Queue")
+      cleaned = true
+    }
+    ver_err: str = ""
+    if !verified { ver_err = "Merged, but post-merge verify command failed" }
+    try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+      ok: verified,
+      merged: true,
+      verified: verified,
+      cleaned: cleaned,
+      conflict_files: empty_cf,
+      detail: mres.detail,
+      error: ver_err,
+    })
+  }
+}
+
+fn get_cached_vcs_tools(eng: *Engine, force: bool) VcsToolsStatus in region {
+  now := unix_ms()
+  if !force {
+    ts_str := get_setting_raw(eng, "vcs_tools_cache_ts", "0")
+    ts := parse_i64_decimal(ts_str)
+    if ts > 0 && now - ts < 300000 {
+      raw := get_setting_raw(eng, "vcs_tools_cache_json", "")
+      if raw.len > 2 {
+        parsed := json.unmarshal<VcsToolsStatus>(raw) catch {
+          break VcsToolsStatus{}
+        }
+        if parsed.git_available || parsed.jj_available || parsed.ssh_available || parsed.gh_available {
+          return parsed
+        }
+      }
+    }
+  }
+  tools := detect_vcs_tools()
+  encoded := json.marshal<VcsToolsStatus>(tools) catch ""
+  if encoded.len > 2 {
+    set_setting_raw(eng, "vcs_tools_cache_json", encoded)
+    set_setting_raw(eng, "vcs_tools_cache_ts", strings.format_i64(now))
+  }
+  return tools
+}
+
+fn api_git_file_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitFileActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid git file action payload")
+      return
+    }
+    dir := strings.trim(req.dir)
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    fpath := strings.trim(req.path)
+    action := strings.trim(req.action)
+    if fpath.len == 0 || strings.starts_with(fpath, "/") || strings.contains(fpath, "..") {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid file path" })
+      return
+    }
+    git_exe := process.find_executable("git") catch ""
+    if git_exe.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      return
+    }
+    res := CmdCaptured{}
+    if action == "stage" {
+      argv: [4]str = [git_exe, "add", "--", fpath]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git add failed" } }
+    } else if action == "unstage" {
+      argv: [5]str = [git_exe, "restore", "--staged", "--", fpath]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git restore failed" } }
+    } else if action == "discard" {
+      argv: [4]str = [git_exe, "checkout", "--", fpath]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git checkout failed" } }
+    } else {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown action (use stage, unstage, or discard)" })
+      return
+    }
+    if res.exit.code != 0 {
+      err_txt := strings.trim(res.output)
+      if err_txt.len == 0 { err_txt = "git command failed" }
+      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      return
+    }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+  }
+}
+
+fn api_git_branches(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := strings.trim(http.query_or(request, "dir", dir_buf[..], ".") catch ".")
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    git_exe := process.find_executable("git") catch ""
+    empty_b: []GitBranchInfo
+    empty_s: []GitStashItem
+    if git_exe.len == 0 {
+      try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+        current: "",
+        branches: empty_b,
+        stashes: empty_s,
+        error: "git not found",
+      })
+      return
+    }
+    argv_b: [4]str = [git_exe, "branch", "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(contents:subject)", "--sort=-committerdate"]
+    res_b := run_lab_cmd(git_exe, argv_b[..], dir) catch {
+      break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
+    }
+    b_list := #alloc([]GitBranchInfo, 64)
+    b_count: usize = 0
+    cur_branch := ""
+    if res_b.exit.code == 0 {
+      lines := strings.split(res_b.output, "\n")
+      for raw in lines {
+        if b_count >= 64 { break }
+        line := strings.trim(raw)
+        if line.len == 0 { continue }
+        pos: usize = 0
+        c0 := next_tab_field(raw, &pos)
+        c1 := next_tab_field(raw, &pos)
+        if c1.len == 0 { continue }
+        is_cur := strings.trim(c0) == "*"
+        bname := strings.trim(c1)
+        if bname.len == 0 { continue }
+        up := strings.trim(next_tab_field(raw, &pos))
+        subj := strings.trim(next_tab_field(raw, &pos))
+        if is_cur { cur_branch = bname }
+        b_list[b_count] = GitBranchInfo{
+          name: bname,
+          current: is_cur,
+          upstream: up,
+          subject: subj,
+        }
+        b_count += 1
+      }
+    }
+    argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
+    res_s := run_lab_cmd(git_exe, argv_s[..], dir) catch {
+      break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
+    }
+    s_list := #alloc([]GitStashItem, 24)
+    s_count: usize = 0
+    if res_s.exit.code == 0 {
+      slines := strings.split(res_s.output, "\n")
+      for raw in slines {
+        if s_count >= 24 { break }
+        if strings.trim(raw).len == 0 { continue }
+        cols := strings.split(raw, "\t")
+        if cols.len < 2 { continue }
+        s_list[s_count] = GitStashItem{
+          ref_name: strings.trim(cols[0]),
+          message: strings.trim(cols[1]),
+        }
+        s_count += 1
+      }
+    }
+    try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+      current: cur_branch,
+      branches: b_list[..b_count],
+      stashes: s_list[..s_count],
+      error: "",
+    })
+  }
+}
+
+fn api_git_branch_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitBranchActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid branch action payload")
+      return
+    }
+    dir := strings.trim(req.dir)
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    branch := strings.trim(req.branch)
+    action := strings.trim(req.action)
+    if branch.len == 0 || strings.starts_with(branch, "-") || strings.contains(branch, "..") || strings.contains(branch, " ") {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid branch name" })
+      return
+    }
+    git_exe := process.find_executable("git") catch ""
+    if git_exe.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      return
+    }
+    res := CmdCaptured{}
+    if action == "create" {
+      argv: [4]str = [git_exe, "switch", "-c", branch]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch -c failed" } }
+    } else {
+      argv: [3]str = [git_exe, "switch", branch]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch failed" } }
+    }
+    if res.exit.code != 0 {
+      err_txt := strings.trim(res.output)
+      if err_txt.len == 0 { err_txt = "git switch failed" }
+      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      return
+    }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+  }
+}
+
+fn api_git_stash_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitStashActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid stash action payload")
+      return
+    }
+    dir := strings.trim(req.dir)
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    action := strings.trim(req.action)
+    git_exe := process.find_executable("git") catch ""
+    if git_exe.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      return
+    }
+    res := CmdCaptured{}
+    if action == "push" {
+      msg := strings.trim(req.message)
+      if msg.len == 0 { msg = "duet stash" }
+      argv: [6]str = [git_exe, "stash", "push", "-u", "-m", msg]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash push failed" } }
+    } else if action == "pop" {
+      ref_n := strings.trim(req.ref_name)
+      if ref_n.len > 0 && !strings.starts_with(ref_n, "-") {
+        argv: [4]str = [git_exe, "stash", "pop", ref_n]
+        res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+      } else {
+        argv: [3]str = [git_exe, "stash", "pop"]
+        res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+      }
+    } else {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown stash action (use push or pop)" })
+      return
+    }
+    if res.exit.code != 0 {
+      err_txt := strings.trim(res.output)
+      if err_txt.len == 0 { err_txt = "git stash failed" }
+      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      return
+    }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+  }
+}
+
+fn is_safe_patch_path(raw: str) bool {
+  p := strings.trim(raw)
+  if p.len == 0 || p == "/dev/null" { return true }
+  // Strip optional tab timestamp or trailing CR
+  tab := strings.find_byte(p, '\t') catch p.len
+  p = strings.trim(p[..tab])
+  if p.len >= 2 && p[0] == '"' && p[p.len - 1] == '"' {
+    p = p[1..(p.len - 1)]
+  }
+  if strings.starts_with(p, "a/") || strings.starts_with(p, "b/") {
+    p = p[2..]
+  }
+  if p.len == 0 { return false }
+  if p[0] == '/' || p[0] == '\\' || strings.contains(p, "..") || strings.contains(p, "\\") {
+    return false
+  }
+  if is_sensitive_rel_path(p) { return false }
+  return true
+}
+
+fn validate_git_hunk_patch(patch: str) bool {
+  if patch.len == 0 || patch.len > 4 * MiB { return false }
+  for i in 0..patch.len {
+    if patch[i] == 0 { return false }
+  }
+  saw_header := false
+  pos: usize = 0
+  for pos < patch.len {
+    nl := strings.find_byte(patch[pos..], '\n') catch (patch.len - pos)
+    line := patch[pos..(pos + nl)]
+    if line.len > 0 && line[line.len - 1] == '\r' {
+      line = line[..(line.len - 1)]
+    }
+    if strings.starts_with(line, "new file mode ") || strings.starts_with(line, "old mode ") ||
+      strings.starts_with(line, "new mode ") || strings.starts_with(line, "deleted file mode ")
+    {
+      // Block symlink creation/modification (git mode 120000) via patches.
+      if strings.contains(line, "120000") { return false }
+    } else if strings.starts_with(line, "--- ") {
+      saw_header = true
+      if !is_safe_patch_path(line[4..]) { return false }
+    } else if strings.starts_with(line, "+++ ") {
+      saw_header = true
+      if !is_safe_patch_path(line[4..]) { return false }
+    } else if strings.starts_with(line, "rename from ") {
+      if !is_safe_patch_path(line[12..]) { return false }
+    } else if strings.starts_with(line, "rename to ") {
+      if !is_safe_patch_path(line[10..]) { return false }
+    } else if strings.starts_with(line, "copy from ") {
+      if !is_safe_patch_path(line[10..]) { return false }
+    } else if strings.starts_with(line, "copy to ") {
+      if !is_safe_patch_path(line[8..]) { return false }
+    } else if strings.starts_with(line, "diff --git ") {
+      rest := strings.trim(line[11..])
+      sp := strings.find_byte(rest, ' ') catch rest.len
+      if sp < rest.len {
+        if !is_safe_patch_path(rest[..sp]) || !is_safe_patch_path(rest[(sp + 1)..]) {
+          return false
+        }
+      }
+    }
+    if pos + nl >= patch.len { break }
+    pos += nl + 1
+  }
+  return saw_header
+}
+
+fn api_git_hunk_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitHunkActionRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid hunk action payload")
+      return
+    }
+    dir := strings.trim(req.dir)
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    action := strings.trim(req.action)
+    patch := req.patch
+    if patch.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "empty patch" })
+      return
+    }
+    if !validate_git_hunk_patch(patch) {
+      try send_api_error(response, 403, "patch targets protected path, symlink, or invalid file header")
+      return
+    }
+    if !strings.ends_with(patch, "\n") {
+      patch = strings.format("{}\n", patch)
+    }
+    git_exe := process.find_executable("git") catch ""
+    if git_exe.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      return
+    }
+    _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
+      _ = fs.make_directory_all(".duet/tmp") catch {}
+    }
+    rand_hex := generate_random_hex(12)
+    if rand_hex.len == 0 {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "system cryptographic RNG unavailable" })
+      return
+    }
+    tmp_path := strings.format(".duet/tmp/hunk-{}.patch", rand_hex)
+    abs_tmp_path := tmp_path
+    proc_cwd := process.current_directory() catch ""
+    if proc_cwd.len > 0 && !strings.starts_with(tmp_path, "/") {
+      abs_tmp_path = strings.format("{}/{}", trim_trailing_slash(proc_cwd), tmp_path)
+    }
+    if !write_private_text(abs_tmp_path, patch) {
+      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "failed writing patch file" })
+      return
+    }
+    defer { _ = fs.remove(abs_tmp_path) catch {} }
+
+    res := CmdCaptured{}
+    if action == "stage" {
+      argv: [5]str = [git_exe, "apply", "--cached", "--unidiff-zero", abs_tmp_path]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply --cached failed" } }
+    } else if action == "discard" {
+      argv: [5]str = [git_exe, "apply", "-R", "--unidiff-zero", abs_tmp_path]
+      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply -R failed" } }
+    } else {
+      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown hunk action (use stage or discard)" })
+      return
+    }
+    if res.exit.code != 0 {
+      err_txt := strings.trim(res.output)
+      if err_txt.len == 0 { err_txt = "git apply failed" }
+      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      return
+    }
+    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+  }
+}
+
+fn api_git_commit_message(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<GitCommitMsgRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid commit message request")
+      return
+    }
+    dir := strings.trim(req.dir)
+    if dir.len == 0 { dir = "." }
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    git_exe := process.find_executable("git") catch ""
+    if git_exe.len == 0 {
+      try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "git not found" })
+      return
+    }
+    // Prefer staged diff; fallback to unstaged diff
+    argv_st: [4]str = [git_exe, "diff", "--cached", "--stat"]
+    stat_res := run_lab_cmd(git_exe, argv_st[..], dir) catch { break CmdCaptured{} }
+    diff_txt := ""
+    if strings.trim(stat_res.output).len > 0 {
+      argv_d: [3]str = [git_exe, "diff", "--cached"]
+      d_res := run_lab_cmd(git_exe, argv_d[..], dir) catch { break CmdCaptured{} }
+      diff_txt = d_res.output
+    } else {
+      argv_d2: [2]str = [git_exe, "diff"]
+      d_res := run_lab_cmd(git_exe, argv_d2[..], dir) catch { break CmdCaptured{} }
+      diff_txt = d_res.output
+    }
+    if strings.trim(diff_txt).len == 0 {
+      ov := get_git_overview(dir)
+      if ov.changed.len == 0 {
+        try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "no changes to summarize" })
+        return
+      }
+      first_f := ov.changed[0].path
+      msg := strings.format("Update {} ({} files)", first_f, ov.changed.len)
+      if ov.changed.len == 1 { msg = strings.format("Update {}", first_f) }
+      try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: true, message: msg, provider: "fallback" })
+      return
+    }
+    if diff_txt.len > 12000 { diff_txt = diff_txt[..12000] }
+    prov := pick_audit_provider(app.eng, "", strings.trim(req.provider))
+    prompt := strings.format(
+      "Write a single concise imperative git commit subject line (<= 68 chars, no quotes, no backticks, no prefix bullets, no trailing period) summarizing this diff:\n\n```diff\n{}\n```",
+      diff_txt,
+    )
+    step := StepRecord{
+      step_id: "commit_msg",
+      title: "Suggest Commit Message",
+      kind: "agent",
+      provider: prov.id,
+      model: prov.model,
+      prompt: prompt,
+      system: "Output ONLY a single-line git commit subject (max 68 chars). No explanation, no markdown.",
+    }
+    out := execute_step_adapter(app.eng, "", "", "low", "plan", &step, prompt, "", dir)
+    cleaned := strings.trim(out.output)
+    if cleaned.len > 0 {
+      lines := strings.split(cleaned, "\n")
+      for l in lines {
+        t := strip_dcf_quotes(strings.trim(l))
+        if t.len > 0 && !strings.starts_with(t, "```") {
+          cleaned = t
+          break
+        }
+      }
+    }
+    if !out.ok || cleaned.len == 0 || strings.starts_with(cleaned, "[mock]") {
+      ov := get_git_overview(dir)
+      if ov.changed.len == 1 {
+        cleaned = strings.format("Update {}", ov.changed[0].path)
+      } else if ov.changed.len > 1 {
+        cleaned = strings.format("Update {} and {} other files", ov.changed[0].path, ov.changed.len - 1)
+      } else {
+        cleaned = "Update repository files"
+      }
+    }
+    if cleaned.len > 90 { cleaned = cleaned[..90] }
+    try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{
+      ok: true,
+      message: cleaned,
+      provider: prov.id,
+      error: "",
+    })
+  }
+}
+
+fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    dir_buf: [512]u8
+    dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
+    if !is_allowed_workspace_dir(app.eng, dir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := get_vcs_ship_status(dir)
+    try send_json_value<VcsShipStatusResponse>(response, 200, res)
+  }
+}
+
+fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<VcsCommitRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    vdir := strings.trim(req.cwd)
+    if vdir.len == 0 { vdir = "." }
+    if !is_allowed_workspace_dir(app.eng, vdir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := run_vcs_commit(vdir, req.message)
+    status: u16 = 200
+    if !res.ok { status = 400 }
+    try send_json_value<VcsCommitResponse>(response, status, res)
+  }
+}
+
+fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<VcsPrCreateRequest>(request.body) catch {
+      try send_api_error(response, 400, "invalid JSON payload")
+      return
+    }
+    vdir := strings.trim(req.cwd)
+    if vdir.len == 0 { vdir = "." }
+    if !is_allowed_workspace_dir(app.eng, vdir) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    res := run_vcs_pr_create(&req)
+    if res.ok && strings.trim(req.run_id).len > 0 && res.url.len > 0 {
+      ev_obj := PrOpenedEventPayload{
+        url: res.url,
+        title: strings.trim(req.title),
+        draft: req.draft,
+      }
+      raw_payload := json.marshal<PrOpenedEventPayload>(ev_obj) catch ""
+      payload: str = raw_payload
+      if payload.len == 0 { payload = res.url }
+      emit_event(app.eng, strings.trim(req.run_id), strings.trim(req.step_id), "pr_opened", payload)
+    }
+    status: u16 = 200
+    if !res.ok { status = 400 }
+    try send_json_value<VcsPrCreateResponse>(response, status, res)
+  }
+}

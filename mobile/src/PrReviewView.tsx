@@ -2,7 +2,9 @@ import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -21,6 +23,7 @@ interface PrReviewViewProps {
   prNumber: string;
   prTitleHint?: string;
   prUrlHint?: string;
+  compactReviewOnly?: boolean;
   onSelectPrNumber?: (num: string) => void;
   onOpenRun?: (runId: string) => void;
   onBack?: () => void;
@@ -32,12 +35,32 @@ function authorName(a?: { login?: string } | string): string {
   return a.login || "";
 }
 
+function extractHandles(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const val =
+      typeof item === "string"
+        ? item.trim()
+        : item && typeof item === "object"
+          ? String((item as { login?: string; name?: string }).login || (item as { name?: string }).name || "").trim()
+          : "";
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
 export function PrReviewView({
   host,
   dir,
   prNumber,
   prTitleHint,
   prUrlHint,
+  compactReviewOnly = false,
   onSelectPrNumber,
   onOpenRun,
   onBack,
@@ -58,6 +81,10 @@ export function PrReviewView({
   // Mutations
   const [labelInput, setLabelInput] = useState("");
   const [reviewerInput, setReviewerInput] = useState("");
+  const [assigneeInput, setAssigneeInput] = useState("");
+  const [editingMeta, setEditingMeta] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editBody, setEditBody] = useState("");
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [deleteBranchOnMerge, setDeleteBranchOnMerge] = useState(true);
@@ -69,10 +96,15 @@ export function PrReviewView({
 
   const loadReqIdRef = useRef(0);
   const mountedRef = useRef(true);
+  const rerunTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (rerunTimerRef.current) {
+        clearTimeout(rerunTimerRef.current);
+        rerunTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -93,7 +125,7 @@ export function PrReviewView({
     data: inspectData,
     loading: inspectLoading,
     refresh: refreshInspect,
-  } = usePrInspect(host, prRef, { dir });
+  } = usePrInspect(host, prRef, { dir, enabled: !compactReviewOnly });
 
   const load = useCallback(async () => {
     const reqId = ++loadReqIdRef.current;
@@ -116,6 +148,7 @@ export function PrReviewView({
 
   useEffect(() => {
     setConfirmMerge(false);
+    setEditingMeta(false);
     setStatusMsg("");
     void load();
   }, [load]);
@@ -124,7 +157,7 @@ export function PrReviewView({
     if (busyAction === "refresh") return;
     setBusyAction("refresh");
     try {
-      await Promise.all([load(), refreshInspect(true)]);
+      await Promise.all(compactReviewOnly ? [load()] : [load(), refreshInspect(true)]);
     } finally {
       if (mountedRef.current) setBusyAction((cur) => (cur === "refresh" ? null : cur));
     }
@@ -145,8 +178,17 @@ export function PrReviewView({
       if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || "Rerun failed");
       else {
-        setStatusMsg(res.message || "Re-triggered failed checks.");
-        void refreshInspect(true);
+        const countSuffix =
+          typeof res.rerun_count === "number" && res.rerun_count > 0
+            ? ` (${res.rerun_count} workflow${res.rerun_count === 1 ? "" : "s"})`
+            : "";
+        setStatusMsg(res.message || `Re-triggered failed checks${countSuffix}.`);
+        // Wait ~1.8s so GitHub flips checks to pending and the 10s live poll kicks in
+        if (rerunTimerRef.current) clearTimeout(rerunTimerRef.current);
+        rerunTimerRef.current = setTimeout(() => {
+          rerunTimerRef.current = null;
+          if (mountedRef.current) void refreshInspect(true);
+        }, 1800);
       }
     } catch (e) {
       if (mountedRef.current) setErr(e instanceof Error ? e.message : "Rerun failed");
@@ -349,9 +391,17 @@ export function PrReviewView({
     }
   };
 
-  const handleMutate = async (action: string, value = "", method = mergeMethod) => {
+  const handleMutate = async (
+    action: string,
+    value = "",
+    method = mergeMethod,
+    extra?: { title?: string; body?: string; base?: string },
+  ) => {
     if (busyAction) return;
-    const actionKey = action === "remove_label" ? `remove_label:${value}` : action;
+    const actionKey =
+      action === "remove_label" || action === "remove_reviewer" || action === "remove_assignee"
+        ? `${action}:${value}`
+        : action;
     setBusyAction(actionKey);
     setErr("");
     setStatusMsg("");
@@ -363,6 +413,7 @@ export function PrReviewView({
         method,
         delete_branch: deleteBranchOnMerge,
         strip_agent_credits: stripAiCredits,
+        ...extra,
       });
       if (!mountedRef.current) return;
       if (!res.ok) setErr(res.error || `PR ${action} failed`);
@@ -371,15 +422,39 @@ export function PrReviewView({
         setStatusMsg(res.output?.trim() || `Updated (${action}).`);
         if (action === "add_label") setLabelInput("");
         if (action === "add_reviewer") setReviewerInput("");
+        if (action === "add_assignee") setAssigneeInput("");
+        if (action === "edit_meta") setEditingMeta(false);
         setConfirmMerge(false);
         void load();
-        void refreshInspect(true);
+        if (!compactReviewOnly) void refreshInspect(true);
       }
     } catch (e) {
       if (mountedRef.current) setErr(e instanceof Error ? e.message : "Action failed");
     } finally {
       if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
     }
+  };
+
+  const openEditMeta = () => {
+    setEditTitle(pr?.title || prTitleHint || "");
+    setEditBody(pr?.body || "");
+    setEditingMeta(true);
+  };
+
+  const confirmClosePr = () => {
+    if (isBusy) return;
+    Alert.alert(
+      "Close Pull Request?",
+      `Close PR #${prNumber} ("${title}") without merging? You can reopen it later if needed.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Close PR",
+          style: "destructive",
+          onPress: () => void handleMutate("close"),
+        },
+      ],
+    );
   };
 
   const handleCheckoutWorktree = async () => {
@@ -407,6 +482,11 @@ export function PrReviewView({
   const state = (pr?.state || "OPEN").toUpperCase();
   const isDraft = Boolean(pr?.isDraft);
   const labels = (pr?.labels ?? []).map((l) => (typeof l === "string" ? l : l.name || "")).filter(Boolean);
+  const reviewers = useMemo(() => extractHandles(pr?.reviewRequests), [pr?.reviewRequests]);
+  const assignees = useMemo(
+    () => extractHandles((pr as { assignees?: unknown } | undefined)?.assignees),
+    [pr],
+  );
   const stack = data?.stack ?? [];
   const threads = data?.review_threads ?? [];
   const unresolvedCount = threads.filter((t) => !t.is_resolved).length;
@@ -420,79 +500,167 @@ export function PrReviewView({
   const isBusy = Boolean(busyAction);
 
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-      <View style={styles.topRow}>
-        {onBack ? (
-          <Pressable
-            style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-            onPress={onBack}
-          >
-            <Text style={[styles.smallTxt, { color: theme.text }]}>‹ PRs</Text>
-          </Pressable>
-        ) : null}
-        <Text style={[styles.prNum, { color: theme.accent }]}>#{prNumber}</Text>
-        <View style={{ flex: 1 }} />
-        <Pressable
-          style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-          disabled={busyAction === "refresh" || loading}
-          onPress={() => void handleRefreshAll()}
-        >
-          {busyAction === "refresh" || (loading && Boolean(data)) ? (
-            <>
-              <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
-              <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Refreshing…</Text>
-            </>
-          ) : (
-            <Text style={[styles.smallTxt, { color: theme.textSoft }]}>↻</Text>
+    <ScrollView
+      style={{ flex: 1 }}
+      contentContainerStyle={styles.body}
+      keyboardShouldPersistTaps="handled"
+      refreshControl={
+        <RefreshControl
+          refreshing={busyAction === "refresh"}
+          tintColor={theme.accent}
+          colors={[theme.accent]}
+          onRefresh={() => void handleRefreshAll()}
+        />
+      }
+    >
+      {!compactReviewOnly && (
+        <>
+          <View style={styles.topRow}>
+            {onBack ? (
+              <Pressable
+                style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                onPress={onBack}
+              >
+                <Text style={[styles.smallTxt, { color: theme.text }]}>‹ PRs</Text>
+              </Pressable>
+            ) : null}
+            <Text style={[styles.prNum, { color: theme.accent }]}>#{prNumber}</Text>
+            <View style={{ flex: 1 }} />
+            <Pressable
+              style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              disabled={isBusy}
+              onPress={openEditMeta}
+            >
+              <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Edit</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              disabled={busyAction === "refresh" || loading}
+              onPress={() => void handleRefreshAll()}
+            >
+              {busyAction === "refresh" || (loading && Boolean(data)) ? (
+                <>
+                  <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                  <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Refreshing…</Text>
+                </>
+              ) : (
+                <Text style={[styles.smallTxt, { color: theme.textSoft }]}>↻</Text>
+              )}
+            </Pressable>
+            {url ? (
+              <Pressable
+                style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+                onPress={() => void openSafeExternalUrl(url)}
+              >
+                <Text style={[styles.smallTxt, { color: theme.accent }]}>GitHub ↗</Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          <Text style={[styles.title, { color: theme.text }]}>{title}</Text>
+          <View style={styles.metaRow}>
+            <View
+              style={[
+                styles.stateBadge,
+                {
+                  backgroundColor:
+                    state === "MERGED" ? "#2e1f45" : state === "CLOSED" ? theme.errBg : theme.accentBg,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.stateTxt,
+                  { color: state === "MERGED" ? "#c084fc" : state === "CLOSED" ? theme.err : theme.ok },
+                ]}
+              >
+                {isDraft ? "DRAFT" : state}
+              </Text>
+            </View>
+            {pr?.headRefName ? (
+              <Text style={[styles.mono, { color: theme.textMuted }]} numberOfLines={1}>
+                {pr.headRefName} → {pr.baseRefName || "main"}
+              </Text>
+            ) : null}
+          </View>
+
+          {loc && (
+            <Text style={[styles.mono, { color: theme.textMuted }]}>
+              Code +{loc.code_add ?? 0} / -{loc.code_del ?? 0}
+              {(loc.gen_add ?? 0) + (loc.gen_del ?? 0) > 0 ? ` · Generated +${loc.gen_add ?? 0}/-${loc.gen_del ?? 0}` : ""}
+              {pr?.reviewDecision ? ` · ${pr.reviewDecision}` : ""}
+            </Text>
           )}
-        </Pressable>
-        {url ? (
-          <Pressable
-            style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-            onPress={() => void openSafeExternalUrl(url)}
-          >
-            <Text style={[styles.smallTxt, { color: theme.accent }]}>GitHub ↗</Text>
-          </Pressable>
-        ) : null}
-      </View>
+        </>
+      )}
 
-      <Text style={[styles.title, { color: theme.text }]}>{title}</Text>
-      <View style={styles.metaRow}>
-        <View
-          style={[
-            styles.stateBadge,
-            {
-              backgroundColor:
-                state === "MERGED" ? "#2e1f45" : state === "CLOSED" ? theme.errBg : theme.accentBg,
-            },
-          ]}
-        >
-          <Text
-            style={[
-              styles.stateTxt,
-              { color: state === "MERGED" ? "#c084fc" : state === "CLOSED" ? theme.err : theme.ok },
-            ]}
-          >
-            {isDraft ? "DRAFT" : state}
-          </Text>
+      {editingMeta && (
+        <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.accentBorder, padding: 11, gap: 8 }]}>
+          <Text style={[styles.secLabel, { color: theme.accent, marginTop: 0 }]}>EDIT PR TITLE &amp; DESCRIPTION</Text>
+          <TextInput
+            style={[styles.inlineInput, { flex: 0, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+            placeholder="Pull request title…"
+            placeholderTextColor={theme.textDim}
+            value={editTitle}
+            onChangeText={setEditTitle}
+          />
+          <TextInput
+            style={[styles.textArea, { minHeight: 88, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+            placeholder="Pull request description…"
+            placeholderTextColor={theme.textDim}
+            multiline
+            value={editBody}
+            onChangeText={setEditBody}
+          />
+          <View style={styles.btnWrap}>
+            <Pressable
+              style={[
+                styles.actBtn,
+                styles.btnInlineRow,
+                { backgroundColor: theme.accent, opacity: isBusy || !editTitle.trim() ? 0.55 : 1 },
+              ]}
+              disabled={isBusy || !editTitle.trim()}
+              onPress={() =>
+                void handleMutate("edit_meta", "", mergeMethod, {
+                  title: editTitle.trim(),
+                  body: editBody,
+                })
+              }
+            >
+              {busyAction === "edit_meta" ? (
+                <>
+                  <ActivityIndicator size="small" color={theme.accentText} style={styles.miniSpinner} />
+                  <Text style={[styles.actTxt, { color: theme.accentText }]}>Saving…</Text>
+                </>
+              ) : (
+                <Text style={[styles.actTxt, { color: theme.accentText }]}>Save Changes</Text>
+              )}
+            </Pressable>
+            <Pressable
+              style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              disabled={busyAction === "edit_meta"}
+              onPress={() => setEditingMeta(false)}
+            >
+              <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Cancel</Text>
+            </Pressable>
+          </View>
         </View>
-        {pr?.headRefName ? (
-          <Text style={[styles.mono, { color: theme.textMuted }]} numberOfLines={1}>
-            {pr.headRefName} → {pr.baseRefName || "main"}
-          </Text>
-        ) : null}
-      </View>
-
-      {loc && (
-        <Text style={[styles.mono, { color: theme.textMuted }]}>
-          Code +{loc.code_add ?? 0} / -{loc.code_del ?? 0}
-          {(loc.gen_add ?? 0) + (loc.gen_del ?? 0) > 0 ? ` · Generated +${loc.gen_add ?? 0}/-${loc.gen_del ?? 0}` : ""}
-          {pr?.reviewDecision ? ` · ${pr.reviewDecision}` : ""}
-        </Text>
       )}
 
       {statusMsg ? <Text style={[styles.okTxt, { color: theme.ok }]}>{statusMsg}</Text> : null}
       {err ? <Text style={[styles.errTxt, { color: theme.err }]}>{err}</Text> : null}
+      {inspectData?.diff_truncated ? (
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: theme.warnBg, borderColor: theme.warn, paddingHorizontal: 10, paddingVertical: 7 },
+          ]}
+        >
+          <Text style={[styles.tinyTxt, { color: theme.warn }]}>
+            Large PR diff was truncated for mobile preview. Open on GitHub for the complete diff.
+          </Text>
+        </View>
+      ) : null}
 
       {loading && !data ? (
         <View style={styles.center}>
@@ -501,7 +669,7 @@ export function PrReviewView({
       ) : (
         <>
           {/* Live CI Checks Summary & Auto-Polling */}
-          {(sortedChecks.length > 0 || inspectLoading) && (
+          {!compactReviewOnly && (sortedChecks.length > 0 || inspectLoading) && (
             <>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -610,7 +778,7 @@ export function PrReviewView({
           )}
 
           {/* PR Description, Linked Threads & Conversation */}
-          {pr?.body ? (
+          {!compactReviewOnly && pr?.body ? (
             <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 11 }]}>
               <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0, marginBottom: 4 }]}>DESCRIPTION</Text>
               <Text selectable style={[styles.commentBody, { color: theme.textSoft }]}>{pr.body}</Text>
@@ -927,9 +1095,9 @@ export function PrReviewView({
             </View>
           </View>
 
-          {/* Labels, Reviewers, Auto-Merge & Merge Controls */}
+          {/* Labels, Reviewers, Assignees, Auto-Merge & Merge Controls */}
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            LABELS, REVIEWERS &amp; MERGE
+            {compactReviewOnly ? "LABELS, REVIEWERS & ACTIONS" : "LABELS, REVIEWERS & MERGE"}
           </Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 11, gap: 9 }]}>
             {labels.length > 0 && (
@@ -977,6 +1145,27 @@ export function PrReviewView({
                 )}
               </Pressable>
             </View>
+            {reviewers.length > 0 && (
+              <View style={styles.btnWrap}>
+                {reviewers.map((rev) => (
+                  <Pressable
+                    key={`rev:${rev}`}
+                    disabled={isBusy}
+                    style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
+                    onPress={() => void handleMutate("remove_reviewer", rev)}
+                  >
+                    {busyAction === `remove_reviewer:${rev}` ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.accent} style={styles.miniSpinner} />
+                        <Text style={[styles.tinyTxt, { color: theme.accent }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.tinyTxt, { color: theme.accent }]}>👀 @{rev} ×</Text>
+                    )}
+                  </Pressable>
+                ))}
+              </View>
+            )}
             <View style={styles.inlineRow}>
               <TextInput
                 style={[styles.inlineInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
@@ -1001,8 +1190,62 @@ export function PrReviewView({
                 )}
               </Pressable>
             </View>
+            {assignees.length > 0 && (
+              <View style={styles.btnWrap}>
+                {assignees.map((asg) => (
+                  <Pressable
+                    key={`asg:${asg}`}
+                    disabled={isBusy}
+                    style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }]}
+                    onPress={() => void handleMutate("remove_assignee", asg)}
+                  >
+                    {busyAction === `remove_assignee:${asg}` ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                        <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>👤 @{asg} ×</Text>
+                    )}
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            <View style={styles.inlineRow}>
+              <TextInput
+                style={[styles.inlineInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                placeholder="Add assignee (@user)…"
+                placeholderTextColor={theme.textDim}
+                value={assigneeInput}
+                onChangeText={setAssigneeInput}
+                autoCapitalize="none"
+              />
+              <Pressable
+                style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: !assigneeInput.trim() || isBusy ? 0.55 : 1 }]}
+                disabled={!assigneeInput.trim() || isBusy}
+                onPress={() => void handleMutate("add_assignee", assigneeInput.trim().replace(/^@/, ""))}
+              >
+                {busyAction === "add_assignee" ? (
+                  <>
+                    <ActivityIndicator size="small" color={theme.text} style={styles.miniSpinner} />
+                    <Text style={[styles.smallTxt, { color: theme.text }]}>Updating…</Text>
+                  </>
+                ) : (
+                  <Text style={[styles.smallTxt, { color: theme.text }]}>+ Assignee</Text>
+                )}
+              </Pressable>
+            </View>
 
             <View style={styles.btnWrap}>
+              {compactReviewOnly && !editingMeta && (
+                <Pressable
+                  style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: isBusy ? 0.55 : 1 }]}
+                  disabled={isBusy}
+                  onPress={openEditMeta}
+                >
+                  <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Edit Title / Body</Text>
+                </Pressable>
+              )}
               <Pressable
                 style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: isBusy && busyAction !== "checkout" ? 0.55 : 1 }]}
                 disabled={isBusy}
@@ -1019,6 +1262,20 @@ export function PrReviewView({
               </Pressable>
               {state === "OPEN" && (
                 <>
+                  <Pressable
+                    style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: isBusy && busyAction !== "update_branch" ? 0.55 : 1 }]}
+                    disabled={isBusy}
+                    onPress={() => void handleMutate("update_branch")}
+                  >
+                    {busyAction === "update_branch" ? (
+                      <>
+                        <ActivityIndicator size="small" color={theme.textSoft} style={styles.miniSpinner} />
+                        <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Updating…</Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Update Branch</Text>
+                    )}
+                  </Pressable>
                   <Pressable
                     style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.accentBorder, backgroundColor: theme.accentBg, opacity: isBusy && busyAction !== "auto_merge" && busyAction !== "disable_auto_merge" ? 0.55 : 1 }]}
                     disabled={isBusy}
@@ -1054,12 +1311,12 @@ export function PrReviewView({
                   <Pressable
                     style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.err, backgroundColor: theme.errBg, opacity: isBusy && busyAction !== "close" ? 0.55 : 1 }]}
                     disabled={isBusy}
-                    onPress={() => void handleMutate("close")}
+                    onPress={confirmClosePr}
                   >
                     {busyAction === "close" ? (
                       <>
                         <ActivityIndicator size="small" color={theme.err} style={styles.miniSpinner} />
-                        <Text style={[styles.smallTxt, { color: theme.err }]}>Updating…</Text>
+                        <Text style={[styles.smallTxt, { color: theme.err }]}>Closing…</Text>
                       </>
                     ) : (
                       <Text style={[styles.smallTxt, { color: theme.err }]}>Close PR</Text>
@@ -1067,9 +1324,25 @@ export function PrReviewView({
                   </Pressable>
                 </>
               )}
+              {state === "CLOSED" && (
+                <Pressable
+                  style={[styles.smallBtn, styles.btnInlineRow, { borderColor: theme.ok, backgroundColor: theme.okBg, opacity: isBusy && busyAction !== "reopen" ? 0.55 : 1 }]}
+                  disabled={isBusy}
+                  onPress={() => void handleMutate("reopen")}
+                >
+                  {busyAction === "reopen" ? (
+                    <>
+                      <ActivityIndicator size="small" color={theme.ok} style={styles.miniSpinner} />
+                      <Text style={[styles.smallTxt, { color: theme.ok }]}>Reopening…</Text>
+                    </>
+                  ) : (
+                    <Text style={[styles.smallTxt, { color: theme.ok }]}>Reopen PR</Text>
+                  )}
+                </Pressable>
+              )}
             </View>
 
-            {state === "OPEN" && !isDraft && (
+            {!compactReviewOnly && state === "OPEN" && !isDraft && (
               <View style={styles.btnWrap}>
                 <Pressable
                   onPress={() => setDeleteBranchOnMerge((v) => !v)}
@@ -1090,7 +1363,7 @@ export function PrReviewView({
               </View>
             )}
 
-            {state === "OPEN" && !isDraft && (
+            {!compactReviewOnly && state === "OPEN" && !isDraft && (
               <View style={styles.inlineRow}>
                 {(["squash", "merge", "rebase"] as const).map((m) => (
                   <Pressable

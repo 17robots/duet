@@ -115,13 +115,7 @@ export interface EventStreamDeps {
   soundEnabled: () => boolean;
   notifyEnabled: () => boolean;
   appearance: () => AppearancePrefs;
-  queuedByRun: () => Record<string, string[]>;
-  setQueuedByRun: (
-    fn: (prev: Record<string, string[]>) => Record<string, string[]>,
-  ) => void;
-  setOfflineSteerQueue: (
-    fn: (prev: OfflineSteerItem[]) => OfflineSteerItem[],
-  ) => void;
+  drainNextQueuedForRun: (runId: string) => void;
   setUsageSummary: (u: UsageSummaryResponse) => void;
 
   // App action helpers
@@ -1173,47 +1167,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         // Auto-dispatch next queued follow-up message when a thread finishes a turn!
         if (ev.kind === "run_completed") {
           void api.usageSummary().then((u) => deps.setUsageSummary(u)).catch(() => {});
-          const qList = deps.queuedByRun()[ev.run_id];
-          if (qList && qList.length > 0) {
-            const [nextMsg, ...rest] = qList;
-            deps.setQueuedByRun((prev) => ({ ...prev, [ev.run_id]: rest }));
-            const detail = deps.detailsCache.get(ev.run_id);
-            const prov = detail?.steps[0]?.provider || deps.defaultProvider();
-            const mod = detail?.steps[0]?.model || "";
-            const eff = detail?.run.effort || "";
-            const mode = detail?.run.interaction_mode || "";
-            const reqMachineId = deps.activeRemote()?.id ?? "local";
-            void api
-              .steerRun(ev.run_id, nextMsg, prov, mod, eff, mode)
-              .then(() => deps.ensureRunDetail(ev.run_id))
-              .catch((err) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                if (
-                  !deps.connected() ||
-                  /failed to fetch|networkerror|load failed|fetch|aborted|offline/i.test(msg)
-                ) {
-                  deps.setOfflineSteerQueue((q) => [
-                    ...q,
-                    {
-                      machineId: reqMachineId,
-                      runId: ev.run_id,
-                      note: nextMsg,
-                      prov,
-                      model: mod,
-                      effort: eff,
-                      mode,
-                    },
-                  ]);
-                  deps.showToast("Server offline — queued message will auto-send on reconnect");
-                } else {
-                  deps.setQueuedByRun((prev) => ({
-                    ...prev,
-                    [ev.run_id]: [nextMsg, ...(prev[ev.run_id] ?? [])],
-                  }));
-                  deps.showError(msg);
-                }
-              });
-          }
+          deps.drainNextQueuedForRun(ev.run_id);
         }
         if (
           deps.notifyEnabled() &&
