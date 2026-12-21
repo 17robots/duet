@@ -66,9 +66,9 @@
   color: var(--text);
   font-family: var(--font-sans);
   overflow: hidden;
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 150ms ease;
+  will-change: transform, opacity;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 130ms ease;
 }
 
 .nav-surface.mode-hidden {
@@ -112,13 +112,6 @@
   background: var(--canvas);
 }
 
-/* When topbar is explicitly shown (classic mode), align fixed navigator beneath it */
-.compositor-shell:not(.topbar-hidden) .nav-surface.mode-peek,
-.compositor-shell:not(.topbar-hidden) .nav-surface.mode-hidden,
-.compositor-shell:not(.topbar-hidden) .nav-edge-trigger {
-  top: 38px;
-}
-
 /* Ensure strip-stage lays out pinned sidebar + strip-main-view cleanly side-by-side */
 .strip-stage.nav-pinned {
   display: flex;
@@ -147,13 +140,11 @@
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
 }
 
-.compositor-shell:not(.topbar-hidden) .nav-float-trigger {
-  display: none;
-}
-
-/* Reserve clean top-left breathing room for floating ☰/⊞ trigger when Navigator is hidden */
-.compositor-shell.topbar-hidden .strip-stage:not(.nav-pinned) .tp-header,
-.compositor-shell.topbar-hidden .strip-stage:not(.nav-pinned) .pane-header {
+/* Reserve top-left breathing room for floating ☰/⊞ trigger only on leftmost column / Zen view
+   (mobile < 768px applies padding-left to all full-width columns below) */
+.strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .tp-header,
+.strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .pane-header,
+.strip-stage:not(.nav-pinned) .zen-layer .tp-header {
   padding-left: 74px;
 }
 
