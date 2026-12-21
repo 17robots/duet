@@ -228,6 +228,7 @@ export function AppModalsDock() {
             }}
             onSpawnSideChat={() => app.spawnSideChatForRun()}
             onSpawnTerminal={() => void app.spawnTerminalColumn()}
+            onToggleTerminalDrawer={() => app.toggleFocusedThreadTerminal()}
             onSpawnFiles={() => app.spawnFilesColumn()}
             onSpawnDiff={() => app.spawnDiffColumn()}
             onSpawnPreview={() => app.spawnPreviewColumn()}

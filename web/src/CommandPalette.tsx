@@ -129,6 +129,7 @@ export interface CommandPaletteProps {
   onSpawnDraft: (workflowName?: string, prefillPrompt?: string) => void;
   onSpawnSideChat: () => void;
   onSpawnTerminal: () => void;
+  onToggleTerminalDrawer?: () => void;
   onSpawnFiles: () => void;
   onSpawnDiff: () => void;
   onSpawnPreview: () => void;
@@ -373,10 +374,21 @@ export function CommandPalette(props: CommandPaletteProps) {
         },
       },
       {
+        id: "act-term-drawer",
+        group: "Actions",
+        title: "Toggle Thread Terminal Drawer",
+        sub: "Open or hide the collapsible T3-style terminal drawer inside the focused thread",
+        shortcut: kbHint("toggleTerminalDrawer"),
+        run: () => {
+          props.onClose();
+          props.onToggleTerminalDrawer?.();
+        },
+      },
+      {
         id: "act-term",
         group: "Actions",
-        title: "New Terminal",
-        sub: "Opens a live interactive shell (native Dyn PTY) beside your chat",
+        title: "New Terminal Column",
+        sub: "Opens a full-height interactive shell (native Dyn PTY) beside your chat",
         shortcut: kbHint("newTerminal"),
         run: () => {
           props.onClose();

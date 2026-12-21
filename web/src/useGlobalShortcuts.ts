@@ -117,6 +117,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   spawnStackedDraftBelow: () => void;
   spawnSideChatForRun: () => void;
   spawnTerminalColumn: () => Promise<void> | void;
+  toggleFocusedThreadTerminal: () => void;
   spawnFilesColumn: () => void;
   spawnDiffColumn: () => void;
   spawnPreviewColumn: () => void;
@@ -362,7 +363,7 @@ export function attachGlobalShortcutsAndLifecycle(
     const aeEl =
       document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
     const targetEl = e.target instanceof Element ? (e.target as HTMLElement) : aeEl;
-    const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane"));
+    const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane, .t3-term-drawer"));
     const inDiff = Boolean(targetEl?.closest(".diff-pane"));
     const inInput = Boolean(
       targetEl &&
@@ -761,6 +762,9 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("newTerminal")) {
       e.preventDefault();
       void deps.spawnTerminalColumn();
+    } else if (matchAct("toggleTerminalDrawer")) {
+      e.preventDefault();
+      deps.toggleFocusedThreadTerminal();
     } else if (matchAct("openFiles")) {
       e.preventDefault();
       deps.spawnFilesColumn();

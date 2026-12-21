@@ -1,7 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
+import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, IconTerminal, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
@@ -29,6 +29,8 @@ const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRen
 const PrPeekDrawer = lazy(() => import("./PrPeekDrawer"), { export: "PrPeekDrawer" });
 const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
 const ThreadInfoDrawer = lazy(() => import("./ThreadInfoDrawer"), { export: "ThreadInfoDrawer" });
+const ThreadTerminalDrawer = lazy(() => import("./TerminalPane"), { export: "ThreadTerminalDrawer" });
+import { getCachedThreadDrawerState, saveThreadDrawerOpen } from "./terminalState";
 import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type BuiltinSlashCommand,
@@ -66,6 +68,7 @@ import {
   type RunRecord,
   type RunPromptRecord,
   SettleInfoResponse,
+  type TerminalInfo,
   UsageSummaryResponse,
   type VcsShipStatusResponse,
 } from "./types";
@@ -252,6 +255,7 @@ export interface ThreadPaneProps {
   onOpenDiff?: (dir: string) => void;
   onOpenPrColumn?: (pr: PrReference, dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
+  onPopOutTerminal?: (info: TerminalInfo) => void;
   autoTileWorkers?: boolean;
   onToggleAutoTileWorkers?: () => void;
   onPromoteWorker?: (workerRunId: string, targetWorkspace?: string) => void;
@@ -503,6 +507,43 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [stickBottom, setStickBottom] = createSignal(true);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
+  const [termDrawerOpen, setTermDrawerOpen] = createSignal(false);
+  const [termDrawerRunningCount, setTermDrawerRunningCount] = createSignal(0);
+
+  // Sync per-thread T3 terminal drawer state when switching threads
+  createEffect(
+    () => run().id,
+    (rid) => {
+      const cached = getCachedThreadDrawerState(rid);
+      setTermDrawerOpen(cached.open);
+      const running = cached.tabs.reduce(
+        (sum, t) => sum + t.splits.filter((s) => !s.exited).length,
+        0,
+      );
+      setTermDrawerRunningCount(running);
+    },
+  );
+
+  const toggleTermDrawer = () => {
+    const rid = run().id;
+    const next = !termDrawerOpen();
+    setTermDrawerOpen(next);
+    saveThreadDrawerOpen(rid, next);
+    if (!next) {
+      requestAnimationFrame(() => focusComposerTextarea());
+    }
+  };
+
+  if (typeof window !== "undefined") {
+    const onToggleTermEvt = (ev: Event) => {
+      const ce = ev as CustomEvent<{ runId?: string }>;
+      if (ce.detail?.runId === run().id) {
+        toggleTermDrawer();
+      }
+    };
+    window.addEventListener("duet:toggle-thread-terminal", onToggleTermEvt);
+    onCleanup(() => window.removeEventListener("duet:toggle-thread-terminal", onToggleTermEvt));
+  }
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
@@ -3337,6 +3378,23 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
+            {/* Quiet T3 Code-style Terminal Drawer toggle (Ctrl+J) */}
+            <button
+              type="button"
+              class={`icon-btn tp-term-toggle ${termDrawerOpen() ? "active" : ""} ${!termDrawerOpen() && termDrawerRunningCount() === 0 ? "tp-hover-only" : ""}`}
+              title={`Toggle thread terminal drawer (${formatChord(props.keybinds?.toggleTerminalDrawer || "Mod+J")})`}
+              aria-label="Toggle thread terminal drawer"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleTermDrawer();
+              }}
+            >
+              <IconTerminal size={12} />
+              <Show when={termDrawerRunningCount() > 0 && !termDrawerOpen()}>
+                <span class="t-dot ok" />
+              </Show>
+            </button>
+
             {/* Unified Thread Info Badge — quiet on hover unless PRs, side chats, subagents, or pending actions exist (Alt+I) */}
             <Show when={props.onToggleInfoDrawer}>
               <button
@@ -6133,6 +6191,30 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </form>
         </div>
+
+      {/* Collapsible T3 Code-style Thread Terminal Drawer (Ctrl+J) */}
+      <Show when={termDrawerOpen() && !props.overviewMode}>
+        <Loading fallback={<div class="t3-term-drawer-loading"><span class="mini-spinner" /><span>Loading terminal…</span></div>}>
+          <ThreadTerminalDrawer
+            threadId={run().id}
+            cwd={run().worktree_path || run().cwd || "."}
+            focused={props.focused}
+            overviewMode={props.overviewMode}
+            onClose={() => {
+              setTermDrawerOpen(false);
+              saveThreadDrawerOpen(run().id, false);
+              requestAnimationFrame(() => focusComposerTextarea());
+            }}
+            onSendToComposer={(snippet) => {
+              setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`));
+              requestAnimationFrame(() => focusComposerTextarea());
+            }}
+            onOpenFileRef={props.onOpenFileRef}
+            onPopOutToColumn={props.onPopOutTerminal}
+            onRunningCountChange={setTermDrawerRunningCount}
+          />
+        </Loading>
+      </Show>
 
       {/* Floating Text-Selection Popover on Assistant Responses */}
       <Show when={selectionPop()}>

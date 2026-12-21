@@ -4,9 +4,36 @@ import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { api, openEventStream } from "./api";
 import { WIDTH_LABELS } from "./paneWidths";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
-import { IconSearch } from "./icons";
+import { IconClose, IconPlus, IconSearch, IconTerminal } from "./icons";
 import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
 import { loadAppearance } from "./themes";
+import { findTerminalFileLinks, resolveTerminalFilePath } from "./terminalLinks";
+import {
+  DEFAULT_TERMINAL_DRAWER_HEIGHT,
+  MAX_SPLITS_PER_TAB,
+  MAX_TABS_PER_SURFACE,
+  addSplitToTab,
+  addTabGroup,
+  clampDrawerHeight,
+  clampSplitRatio,
+  closeSplitInTab,
+  closeTabGroup,
+  formatTabLabel,
+  getCachedThreadDrawerState,
+  makeTabGroup,
+  markTerminalExitedInState,
+  pruneDeadTerminals,
+  replaceTerminalInState,
+  selectTabGroup,
+  setActiveSplitInTab,
+  setCachedThreadDrawerState,
+  setTabSplitRatio,
+  shortCwdTail,
+  shortShellName,
+  type TerminalSplitEntry,
+  type TerminalSurfaceState,
+  type TerminalTabGroup,
+} from "./terminalState";
 import type { ColumnWidthPreset, TerminalInfo } from "./types";
 import { safeExternalOpenUrl } from "./urlSafety";
 
@@ -252,12 +279,6 @@ const SEARCH_DECORATIONS: NonNullable<ISearchOptions["decorations"]> = {
   activeMatchColorOverviewRuler: "#f59e0b",
 };
 
-interface TerminalSplitItem {
-  info: TerminalInfo;
-  isPrimary: boolean;
-  exited: boolean;
-}
-
 interface TerminalSlotHandle {
   term: Terminal | null;
   search: SearchAddon | null;
@@ -300,11 +321,6 @@ export function shouldConfirmTerminalClose(): boolean {
   }
 }
 
-function shortShellName(shell: string): string {
-  const parts = (shell || "").split("/");
-  return parts[parts.length - 1] || "shell";
-}
-
 function formatTerminalExcerpt(term: Terminal): string {
   const buf = term.buffer.active;
   const sel = term.getSelection().trim();
@@ -336,9 +352,10 @@ function formatTerminalExcerpt(term: Terminal): string {
 }
 
 function TerminalSlot(props: {
-  split: TerminalSplitItem;
+  split: TerminalSplitEntry;
   active: boolean;
   multiSplit: boolean;
+  visible: boolean;
   overviewMode: boolean;
   paneFocused: boolean;
   onActivate: () => void;
@@ -347,12 +364,14 @@ function TerminalSlot(props: {
   onRegister: (id: string, handle: TerminalSlotHandle | null) => void;
   onSearchResults: (id: string, idx: number, count: number) => void;
   onOpenContextMenu: (id: string, x: number, y: number) => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
   onError?: (msg: string) => void;
 }) {
   let hostRef: HTMLDivElement | undefined;
   let termInstance: Terminal | null = null;
   let searchInstance: SearchAddon | null = null;
   let reconnectStreamFn: (() => void) | null = null;
+  let syncSizeFn: ((immediate?: boolean) => void) | null = null;
   const [streamDisconnected, setStreamDisconnected] = createSignal(false);
 
   createEffect(
@@ -363,8 +382,6 @@ function TerminalSlot(props: {
       let cleanupFn: (() => void) | null = null;
       setStreamDisconnected(false);
 
-      // Start SSE stream immediately in parallel with loadXterm() so initial shell output is
-      // already buffered by the time xterm finishes mounting.
       let pendingOut = "";
       let writeRafId = 0;
       let exitedEarly = false;
@@ -441,49 +458,80 @@ function TerminalSlot(props: {
       connectStream();
 
       void loadXterm()
-        .then(
-          ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }) => {
-            if (disposed || !hostRef) return;
-            const fontPrefs = readTerminalFontPrefs();
-            const term = new XTerm({
-              cursorBlink: props.paneFocused && props.active && !props.overviewMode,
-              fontFamily: fontPrefs.fontFamily,
-              fontSize: fontPrefs.fontSize,
-              lineHeight: 1.0,
-              letterSpacing: 0,
-              customGlyphs: true,
-              scrollback: 3000,
-              allowProposedApi: true,
-              theme: readXtermTheme(),
-            });
-            const fit = new XFit();
-            const webLinks = new XWebLinks((_event, uri) => {
-              const safe = safeExternalOpenUrl(uri);
-              if (safe) window.open(safe, "_blank", "noopener,noreferrer");
-            });
+        .then(({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }) => {
+          if (disposed || !hostRef) return;
+          const fontPrefs = readTerminalFontPrefs();
+          const term = new XTerm({
+            cursorBlink: props.paneFocused && props.active && props.visible && !props.overviewMode,
+            fontFamily: fontPrefs.fontFamily,
+            fontSize: fontPrefs.fontSize,
+            lineHeight: 1.05,
+            letterSpacing: 0,
+            customGlyphs: true,
+            scrollback: 3000,
+            allowProposedApi: true,
+            theme: readXtermTheme(),
+          });
+          const fit = new XFit();
+          const webLinks = new XWebLinks((_event, uri) => {
+            const safe = safeExternalOpenUrl(uri);
+            if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+          });
 
-            term.loadAddon(fit);
-            term.loadAddon(webLinks);
-            term.open(hostRef);
+          term.loadAddon(fit);
+          term.loadAddon(webLinks);
+          term.open(hostRef);
 
-            termInstance = term;
-            let searchDisp: { dispose: () => void } | null = null;
+          // Clickable file:line links opening directly inside Duet's Files pane
+          const fileLinkDisp = term.registerLinkProvider({
+            provideLinks(bufferLineNumber, callback) {
+              if (!props.onOpenFileRef) {
+                callback(undefined);
+                return;
+              }
+              const line = term.buffer.active.getLine(bufferLineNumber - 1);
+              if (!line) {
+                callback(undefined);
+                return;
+              }
+              const text = line.translateToString(true);
+              const found = findTerminalFileLinks(text);
+              if (found.length === 0) {
+                callback(undefined);
+                return;
+              }
+              callback(
+                found.map((m) => ({
+                  text: m.text,
+                  range: {
+                    start: { x: m.startIndex + 1, y: bufferLineNumber },
+                    end: { x: m.endIndex, y: bufferLineNumber },
+                  },
+                  decorations: { pointerCursor: true, underline: true },
+                  activate: () => {
+                    const resolved = resolveTerminalFilePath(m.path, props.split.info.cwd);
+                    props.onOpenFileRef?.(resolved, m.line);
+                  },
+                })),
+              );
+            },
+          });
 
-            // Load SearchAddon asynchronously after initial paint so it never delays terminal open.
-            void loadSearchAddon()
-              .then((XSearch) => {
-                if (disposed || termInstance !== term) return;
-                const search = new XSearch({ highlightLimit: 1000 });
-                term.loadAddon(search);
-                searchInstance = search;
-                searchDisp = search.onDidChangeResults((ev) => {
-                  props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
-                });
-              })
-              .catch(() => {});
+          termInstance = term;
+          let searchDisp: { dispose: () => void } | null = null;
 
-          // Serialized + coalesced input queue: first keystroke sends immediately (0ms delay),
-          // while rapid key-repeat or pastes coalesce into at most 1 in-flight HTTP POST in strict FIFO order.
+          void loadSearchAddon()
+            .then((XSearch) => {
+              if (disposed || termInstance !== term) return;
+              const search = new XSearch({ highlightLimit: 1000 });
+              term.loadAddon(search);
+              searchInstance = search;
+              searchDisp = search.onDidChangeResults((ev) => {
+                props.onSearchResults(termId, ev.resultIndex, ev.resultCount);
+              });
+            })
+            .catch(() => {});
+
           let pendingInput = "";
           let inputInFlight = false;
           const flushInput = () => {
@@ -524,15 +572,10 @@ function TerminalSlot(props: {
             scrollToBottom: () => termInstance?.scrollToBottom(),
             getSelection: () => termInstance?.getSelection() ?? "",
             extractExcerpt: () => (termInstance ? formatTerminalExcerpt(termInstance) : ""),
-            sendInput: (data: string) => {
-              enqueueInput(data);
-            },
+            sendInput: (data: string) => enqueueInput(data),
             paste: (data: string) => {
-              if (termInstance) {
-                termInstance.paste(data);
-              } else {
-                enqueueInput(data);
-              }
+              if (termInstance) termInstance.paste(data);
+              else enqueueInput(data);
             },
             findNext: (query: string, opts: ISearchOptions) => {
               if (!searchInstance || !query) return false;
@@ -572,7 +615,6 @@ function TerminalSlot(props: {
           };
           const unsubXtermTheme = subscribeXtermThemeChange(syncXtermTheme);
 
-          // Coalesce ResizeObserver bursts via rAF and deduplicate/debounce PTY SIGWINCH resizes.
           let lastSentCols = 0;
           let lastSentRows = 0;
           let fitRafId = 0;
@@ -602,7 +644,7 @@ function TerminalSlot(props: {
           };
 
           const syncSize = (immediate = false) => {
-            if (disposed || props.overviewMode || !hostRef) return;
+            if (disposed || props.overviewMode || !props.visible || !hostRef) return;
             if (hostRef.clientWidth < 40 || hostRef.clientHeight < 40) return;
             try {
               const proposed = fit.proposeDimensions();
@@ -621,19 +663,17 @@ function TerminalSlot(props: {
               // Ignore layout race
             }
           };
+          syncSizeFn = syncSize;
 
           const scheduleSyncSize = () => {
-            if (disposed || props.overviewMode || fitRafId) return;
+            if (disposed || props.overviewMode || !props.visible || fitRafId) return;
             fitRafId = requestAnimationFrame(() => {
               fitRafId = 0;
               syncSize(false);
             });
           };
 
-          // Flush any SSE data buffered while xterm was loading, fit immediately, and focus without artificial delay.
-          if (pendingOut) {
-            flushOutput();
-          }
+          if (pendingOut) flushOutput();
           if (exitedEarly) {
             setStreamDisconnected(false);
             props.onExited();
@@ -641,7 +681,7 @@ function TerminalSlot(props: {
           fitRafId = requestAnimationFrame(() => {
             fitRafId = 0;
             syncSize(true);
-            if (!disposed && props.paneFocused && props.active && !props.overviewMode) {
+            if (!disposed && props.paneFocused && props.active && props.visible && !props.overviewMode) {
               term.focus();
             }
           });
@@ -650,20 +690,23 @@ function TerminalSlot(props: {
             syncSize(true);
           }, 120);
 
-          // Let explicitly bound Duet chords pass through while preserving AltGr, IME, and terminal readline chords (KB-2)
           term.attachCustomKeyEventHandler((ev) => {
             if (isAltGraphOrComposing(ev)) return true;
             const lowKey = ev.key.toLowerCase();
-            // Let Duet's global Ctrl+1..9 / Alt+Shift+1..9 (pane jump), Alt+0..9 (workspace jump),
-            // and Alt+Shift+A (active threads filter) pass through cleanly without leaking into the PTY
             if (
-              ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey ||
+              (((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) ||
                 (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey)) &&
               (/^[1-9]$/.test(ev.key) || /^(?:Digit|Numpad)[1-9]$/.test(ev.code))
             ) {
               return false;
             }
-            if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (/^[0-9]$/.test(ev.key) || /^(?:Digit|Numpad)[0-9]$/.test(ev.code))) {
+            if (
+              ev.altKey &&
+              !ev.ctrlKey &&
+              !ev.metaKey &&
+              !ev.shiftKey &&
+              (/^[0-9]$/.test(ev.key) || /^(?:Digit|Numpad)[0-9]$/.test(ev.code))
+            ) {
               return false;
             }
             if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (ev.code === "KeyA" || lowKey === "a")) {
@@ -696,7 +739,9 @@ function TerminalSlot(props: {
             pendingInput = "";
             pendingOut = "";
             reconnectStreamFn = null;
+            syncSizeFn = null;
             props.onRegister(termId, null);
+            fileLinkDisp.dispose();
             searchDisp?.dispose();
             unsubXtermTheme();
             ro.disconnect();
@@ -707,8 +752,7 @@ function TerminalSlot(props: {
             termInstance = null;
             searchInstance = null;
           };
-        },
-        )
+        })
         .catch(() => {});
 
       return () => {
@@ -719,6 +763,7 @@ function TerminalSlot(props: {
           if (writeRafId) cancelAnimationFrame(writeRafId);
           pendingOut = "";
           reconnectStreamFn = null;
+          syncSizeFn = null;
           activeStream?.close();
           activeStream = null;
         }
@@ -726,9 +771,18 @@ function TerminalSlot(props: {
     },
   );
 
-  // Only blink the cursor when this terminal slot is actively focused and not in Overview
+  // Refit cleanly whenever a tab becomes visible again
   createEffect(
-    () => props.paneFocused && props.active && !props.overviewMode,
+    () => props.visible,
+    (vis) => {
+      if (vis) {
+        requestAnimationFrame(() => syncSizeFn?.(true));
+      }
+    },
+  );
+
+  createEffect(
+    () => props.paneFocused && props.active && props.visible && !props.overviewMode,
     (shouldBlink) => {
       if (termInstance && termInstance.options.cursorBlink !== shouldBlink) {
         termInstance.options.cursorBlink = shouldBlink;
@@ -738,10 +792,8 @@ function TerminalSlot(props: {
 
   return (
     <div
-      style={`position:relative;flex:1 1 0%;width:100%;height:100%;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--surface);${props.multiSplit && props.active ? "outline:1px solid var(--focus-border);outline-offset:-1px;" : ""}`}
-      onMouseDown={() => {
-        props.onActivate();
-      }}
+      class={`t3-term-slot ${props.multiSplit && props.active ? "active" : ""}`}
+      onMouseDown={() => props.onActivate()}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -750,19 +802,18 @@ function TerminalSlot(props: {
       }}
     >
       <Show when={props.multiSplit}>
-        <div style="display:flex;align-items:center;gap:6px;padding:2px 8px;height:22px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11px;color:var(--text-muted);flex-shrink:0;">
+        <div class="t3-term-split-bar">
           <span class={props.split.exited ? "t-dot" : "t-dot ok"} />
-          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-            {shortShellName(props.split.info.shell)} · {props.split.info.cwd}
+          <span class="t3-term-split-label">
+            {shortShellName(props.split.info.shell)} · {shortCwdTail(props.split.info.cwd)}
           </span>
           <span class="spacer" />
-          <Show when={!props.split.isPrimary && props.onRequestCloseSplit}>
+          <Show when={props.onRequestCloseSplit}>
             <button
               type="button"
-              class="mini-btn"
+              class="t3-term-tab-close"
               title="Close split"
               aria-label="Close terminal split"
-              style="height:16px;padding:0 5px;font-size:11px;line-height:1;"
               onClick={(e) => {
                 e.stopPropagation();
                 props.onRequestCloseSplit?.();
@@ -774,8 +825,8 @@ function TerminalSlot(props: {
         </div>
       </Show>
       <Show when={streamDisconnected() && !props.split.exited}>
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;border-bottom:1px solid var(--warn-border);background:var(--warn-soft);color:var(--warn);font-size:11.5px;flex-shrink:0;">
-          <span>Terminal stream disconnected after repeated errors.</span>
+        <div class="t3-term-warn-bar">
+          <span>Terminal stream disconnected.</span>
           <button
             type="button"
             class="mini-btn"
@@ -793,209 +844,312 @@ function TerminalSlot(props: {
   );
 }
 
-export interface TerminalPaneProps {
-  info: TerminalInfo;
+interface TerminalSurfaceCoreProps {
+  mode: "pane" | "drawer";
+  cwd: string;
+  state: TerminalSurfaceState;
+  onStateChange: (next: TerminalSurfaceState) => void;
   focused: boolean;
-  zenFocused: boolean;
   overviewMode: boolean;
-  columnWidth: ColumnWidthPreset;
-  isStacked: boolean;
-  canConsumeRight: boolean;
-  onFocus: () => void;
-  onToggleZenFocus: () => void;
-  onCycleWidth: () => void;
-  onConsumeRight: () => void;
-  onExpel: () => void;
-  onSpawnChatRight: () => void;
+  zenFocused?: boolean;
+  columnWidth?: ColumnWidthPreset;
+  isStacked?: boolean;
+  canConsumeRight?: boolean;
+  onFocus?: () => void;
+  onToggleZenFocus?: () => void;
+  onCycleWidth?: () => void;
+  onConsumeRight?: () => void;
+  onExpel?: () => void;
+  onSpawnChatRight?: () => void;
   onSendToAgent?: (snippet: string) => void;
-  onRestart?: () => void;
-  onClosePane: () => void;
-  onExited: () => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
+  onPopOutToColumn?: (info: TerminalInfo) => void;
+  onCloseSurface: () => void;
+  onAllTabsExited?: () => void;
+  /** Optional external signal that requests closing the whole surface (e.g. Alt+W on strip column). */
+  registerRequestClose?: (fn: (() => void) | null) => void;
+  /** Optional external focus helper (e.g. Ctrl+J opening drawer). */
+  registerFocusActive?: (fn: (() => void) | null) => void;
 }
 
-export function TerminalPane(props: TerminalPaneProps) {
-  const [splits, setSplits] = createSignal<TerminalSplitItem[]>([
-    { info: props.info, isPrimary: true, exited: props.info.exited },
-  ]);
-  const [activeSplitId, setActiveSplitId] = createSignal<string>(props.info.id);
-  const [splitDir, setSplitDir] = createSignal<"right" | "down">("right");
-  const [splitting, setSplitting] = createSignal(false);
+function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [caseSensitive, setCaseSensitive] = createSignal(false);
   const [useRegex, setUseRegex] = createSignal(false);
   const [findIdx, setFindIdx] = createSignal(-1);
   const [findCount, setFindCount] = createSignal(0);
-  const [ctxMenu, setCtxMenu] = createSignal<ContextMenuState | null>(null);
-  const [confirmClose, setConfirmClose] = createSignal<null | { target: "pane" } | { target: "split"; splitId: string }>(null);
+  const [busyAction, setBusyAction] = createSignal(false);
   const [paneError, setPaneError] = createSignal("");
+  const [moreOpen, setMoreOpen] = createSignal(false);
+  const [confirmClose, setConfirmClose] = createSignal<
+    | { target: "surface" }
+    | { target: "tab"; tabId: string }
+    | { target: "split"; tabId: string; termId: string }
+    | null
+  >(null);
+  const [ctxMenu, setCtxMenu] = createSignal<ContextMenuState | null>(null);
 
   let findInputRef: HTMLInputElement | undefined;
   const handles = new Map<string, TerminalSlotHandle>();
 
-  const primarySplit = createMemo(
-    () => splits().find((s) => s.isPrimary) ?? splits()[0],
-  );
-  const anyRunning = createMemo(() => splits().some((s) => !s.exited));
-  const exited = createMemo(() => Boolean(primarySplit()?.exited));
+  const activeTab = createMemo<TerminalTabGroup | null>(() => {
+    const st = props.state;
+    return st.tabs.find((t) => t.id === st.activeTabId) ?? st.tabs[0] ?? null;
+  });
 
-  const getActiveHandle = (): TerminalSlotHandle | undefined =>
-    handles.get(activeSplitId()) ?? handles.get(props.info.id);
+  const activeSplit = createMemo<TerminalSplitEntry | null>(() => {
+    const tab = activeTab();
+    if (!tab) return null;
+    return tab.splits.find((s) => s.info.id === tab.activeSplitId) ?? tab.splits[0] ?? null;
+  });
+
+  const anyRunningInSurface = createMemo(() =>
+    props.state.tabs.some((t) => t.splits.some((s) => !s.exited)),
+  );
 
   const registerHandle = (id: string, handle: TerminalSlotHandle | null) => {
     if (handle) handles.set(id, handle);
     else handles.delete(id);
   };
 
+  const getActiveHandle = (): TerminalSlotHandle | null => {
+    const sid = activeSplit()?.info.id;
+    if (sid && handles.has(sid)) return handles.get(sid) ?? null;
+    const first = handles.values().next();
+    return first.done ? null : first.value;
+  };
+
+  const focusActiveTerminal = () => {
+    requestAnimationFrame(() => {
+      if (!props.overviewMode && !findOpen()) {
+        getActiveHandle()?.focus();
+      }
+    });
+  };
+
   createEffect(
-    () => props.info.id,
-    (newId) => {
-      setSplits((prev) => {
-        if (prev[0]?.isPrimary && prev[0].info.id === newId) return prev;
-        const rest = prev.filter((s) => !s.isPrimary);
-        return [{ info: props.info, isPrimary: true, exited: props.info.exited }, ...rest];
-      });
-      setActiveSplitId(newId);
+    () => props.registerFocusActive,
+    (reg) => {
+      reg?.(focusActiveTerminal);
+      return () => reg?.(null);
     },
   );
 
-  const searchOpts = (): ISearchOptions => ({
-    caseSensitive: caseSensitive(),
-    regex: useRegex(),
-    incremental: true,
+  const searchOpts = (overrides?: Partial<ISearchOptions>): ISearchOptions => ({
+    caseSensitive: overrides?.caseSensitive ?? caseSensitive(),
+    regex: overrides?.regex ?? useRegex(),
+    incremental: overrides?.incremental ?? false,
   });
 
-  const runTerminalSearch = (raw: string, optsOverride?: Partial<ISearchOptions>) => {
-    setFindQuery(raw);
+  const runTerminalSearch = (query: string, overrides?: Partial<ISearchOptions>) => {
+    setFindQuery(query);
     const h = getActiveHandle();
     if (!h) return;
-    if (!raw) {
+    if (!query.trim()) {
       h.clearSearch();
       setFindIdx(-1);
       setFindCount(0);
       return;
     }
-    const opts: ISearchOptions = { ...searchOpts(), ...(optsOverride ?? {}) };
-    const matched = h.findNext(raw, opts);
-    if (!matched) {
-      setFindIdx(-1);
-      setFindCount(0);
-    }
+    h.findNext(query, searchOpts({ ...overrides, incremental: true }));
   };
 
-  const stepTerminalSearch = (delta: -1 | 1) => {
-    const q = findQuery();
+  const stepTerminalSearch = (dir: 1 | -1) => {
+    const q = findQuery().trim();
     const h = getActiveHandle();
-    if (!q || !h) return;
-    const opts: ISearchOptions = {
-      caseSensitive: caseSensitive(),
-      regex: useRegex(),
-      incremental: false,
-    };
-    if (delta > 0) h.findNext(q, opts);
-    else h.findPrevious(q, opts);
+    if (!h || !q) return;
+    if (dir > 0) h.findNext(q, searchOpts());
+    else h.findPrevious(q, searchOpts());
   };
 
   const closeFindBar = () => {
     setFindOpen(false);
     getActiveHandle()?.clearSearch();
-    getActiveHandle()?.focus();
+    focusActiveTerminal();
   };
 
-  const captureForAgent = (splitId?: string) => {
+  const captureForAgent = (termId?: string) => {
     if (!props.onSendToAgent) return;
-    const h = (splitId ? handles.get(splitId) : getActiveHandle()) ?? getActiveHandle();
+    const h = (termId ? handles.get(termId) : getActiveHandle()) ?? getActiveHandle();
     if (!h) return;
     const excerpt = h.extractExcerpt();
     if (excerpt) props.onSendToAgent(excerpt);
   };
 
-  let paneDisposed = false;
-  const spawnSplit = async (direction: "right" | "down") => {
-    if (splitting() || splits().length >= 4 || paneDisposed) return;
-    setSplitting(true);
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
+
+  const spawnNewTab = async () => {
+    if (busyAction() || props.state.tabs.length >= MAX_TABS_PER_SURFACE || disposed) return;
+    setBusyAction(true);
+    setPaneError("");
     try {
-      const info = await api.createTerminal({ cwd: props.info.cwd });
-      if (paneDisposed || paneClosedCleanly) {
+      const targetCwd = activeSplit()?.info.cwd || props.cwd || ".";
+      const info = await api.createTerminal({ cwd: targetCwd });
+      if (disposed) {
         void api.closeTerminal(info.id).catch(() => {});
         return;
       }
-      setSplitDir(direction);
-      setSplits((prev) => [...prev, { info, isPrimary: false, exited: info.exited }]);
-      setActiveSplitId(info.id);
+      props.onStateChange(addTabGroup(props.state, info));
+      focusActiveTerminal();
     } catch (err) {
-      if (!paneDisposed) {
+      if (!disposed) {
+        setPaneError(err instanceof Error ? `Could not open terminal tab: ${err.message}` : "Could not open terminal tab");
+      }
+    } finally {
+      if (!disposed) setBusyAction(false);
+    }
+  };
+
+  const spawnSplit = async (direction: "right" | "down") => {
+    const tab = activeTab();
+    if (!tab || busyAction() || tab.splits.length >= MAX_SPLITS_PER_TAB || disposed) return;
+    setBusyAction(true);
+    setPaneError("");
+    try {
+      const targetCwd = activeSplit()?.info.cwd || props.cwd || ".";
+      const info = await api.createTerminal({ cwd: targetCwd });
+      if (disposed) {
+        void api.closeTerminal(info.id).catch(() => {});
+        return;
+      }
+      props.onStateChange(addSplitToTab(props.state, tab.id, info, direction));
+      focusActiveTerminal();
+    } catch (err) {
+      if (!disposed) {
         setPaneError(err instanceof Error ? `Could not split terminal: ${err.message}` : "Could not split terminal");
       }
     } finally {
-      if (!paneDisposed) setSplitting(false);
+      if (!disposed) setBusyAction(false);
     }
   };
 
-  const finalizeCloseSplit = (splitId: string) => {
+  const restartActiveSplit = async () => {
+    const split = activeSplit();
+    if (!split || busyAction() || disposed) return;
+    setBusyAction(true);
+    setPaneError("");
+    try {
+      const oldId = split.info.id;
+      const targetCwd = split.info.cwd || props.cwd || ".";
+      const nextInfo = await api.createTerminal({ cwd: targetCwd });
+      if (disposed) {
+        void api.closeTerminal(nextInfo.id).catch(() => {});
+        return;
+      }
+      props.onStateChange(replaceTerminalInState(props.state, oldId, nextInfo));
+      void api.closeTerminal(oldId).catch(() => {});
+      focusActiveTerminal();
+    } catch (err) {
+      if (!disposed) {
+        setPaneError(err instanceof Error ? `Could not restart shell: ${err.message}` : "Could not restart shell");
+      }
+    } finally {
+      if (!disposed) setBusyAction(false);
+    }
+  };
+
+  const finalizeCloseSurface = () => {
     setConfirmClose(null);
-    void api.closeTerminal(splitId).catch(() => {});
-    setSplits((prev) => prev.filter((s) => s.info.id !== splitId));
-    if (activeSplitId() === splitId) {
-      setActiveSplitId(props.info.id);
+    props.onCloseSurface();
+  };
+
+  const finalizeCloseTab = (tabId: string) => {
+    setConfirmClose(null);
+    const res = closeTabGroup(props.state, tabId);
+    for (const id of res.closedTermIds) {
+      void api.closeTerminal(id).catch(() => {});
+    }
+    props.onStateChange(res.next);
+    if (res.next.tabs.length === 0) {
+      props.onCloseSurface();
+    } else {
+      focusActiveTerminal();
     }
   };
 
-  const requestCloseSplit = (splitId: string) => {
-    const target = splits().find((s) => s.info.id === splitId);
-    if (!target || target.isPrimary) return;
-    if (!target.exited && shouldConfirmTerminalClose()) {
-      setConfirmClose({ target: "split", splitId });
+  const finalizeCloseSplit = (tabId: string, termId: string) => {
+    setConfirmClose(null);
+    const res = closeSplitInTab(props.state, tabId, termId);
+    for (const id of res.closedTermIds) {
+      void api.closeTerminal(id).catch(() => {});
+    }
+    props.onStateChange(res.next);
+    if (res.next.tabs.length === 0) {
+      props.onCloseSurface();
+    } else {
+      focusActiveTerminal();
+    }
+  };
+
+  const requestCloseSurface = () => {
+    if (props.mode === "pane" && anyRunningInSurface() && shouldConfirmTerminalClose()) {
+      setConfirmClose({ target: "surface" });
       return;
     }
-    finalizeCloseSplit(splitId);
+    finalizeCloseSurface();
   };
 
-  let paneClosedCleanly = false;
-  const finalizeClosePane = () => {
-    paneClosedCleanly = true;
-    setConfirmClose(null);
-    for (const s of splits()) {
-      if (!s.isPrimary) {
-        void api.closeTerminal(s.info.id).catch(() => {});
-      }
-    }
-    props.onClosePane();
-  };
-
-  onCleanup(() => {
-    paneDisposed = true;
-    if (paneClosedCleanly) return;
-    for (const s of splits()) {
-      if (!s.isPrimary && !s.exited) {
-        void api.closeTerminal(s.info.id).catch(() => {});
-      }
-    }
-  });
-
-  const requestClosePane = () => {
-    if (anyRunning() && shouldConfirmTerminalClose()) {
-      setConfirmClose({ target: "pane" });
+  const requestCloseTab = (tabId: string) => {
+    const tab = props.state.tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    const running = tab.splits.some((s) => !s.exited);
+    if (running && shouldConfirmTerminalClose()) {
+      setConfirmClose({ target: "tab", tabId });
       return;
     }
-    finalizeClosePane();
+    finalizeCloseTab(tabId);
   };
 
-  // Listen for keyboard close requests (Alt+W) so running shells show the same inline confirmation bar (FS-1)
-  if (typeof window !== "undefined") {
-    const onRequestCloseEvt = (ev: Event) => {
-      const ce = ev as CustomEvent<{ termId?: string }>;
-      if (ce.detail?.termId === props.info.id) {
-        ev.preventDefault();
-        requestClosePane();
-      }
+  const requestCloseSplit = (tabId: string, termId: string) => {
+    const tab = props.state.tabs.find((t) => t.id === tabId);
+    const split = tab?.splits.find((s) => s.info.id === termId);
+    if (!tab || !split) return;
+    if (!split.exited && shouldConfirmTerminalClose()) {
+      setConfirmClose({ target: "split", tabId, termId });
+      return;
+    }
+    finalizeCloseSplit(tabId, termId);
+  };
+
+  createEffect(
+    () => props.registerRequestClose,
+    (reg) => {
+      reg?.(requestCloseSurface);
+      return () => reg?.(null);
+    },
+  );
+
+  const startSplitDividerDrag = (tab: TerminalTabGroup, e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const container = (e.currentTarget as HTMLElement).parentElement;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const isVert = tab.splitDir === "down";
+    const total = isVert ? rect.height : rect.width;
+    if (total < 40) return;
+
+    const onMove = (ev: MouseEvent) => {
+      const pos = isVert ? ev.clientY - rect.top : ev.clientX - rect.left;
+      const ratio = clampSplitRatio(pos / total);
+      props.onStateChange(setTabSplitRatio(props.state, tab.id, ratio));
     };
-    window.addEventListener("duet:request-close-terminal", onRequestCloseEvt);
-    onCleanup(() => window.removeEventListener("duet:request-close-terminal", onRequestCloseEvt));
-  }
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = isVert ? "row-resize" : "col-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
-  const openContextMenu = (splitId: string, x: number, y: number) => {
-    const h = handles.get(splitId);
+  const openContextMenu = (termId: string, x: number, y: number) => {
+    const h = handles.get(termId);
     if (!h) return;
     const clampedX = Math.min(x, Math.max(12, window.innerWidth - 220));
     const clampedY = Math.min(y, Math.max(12, window.innerHeight - 250));
@@ -1003,9 +1157,9 @@ export function TerminalPane(props: TerminalPaneProps) {
 
     if (props.onSendToAgent) {
       items.push({
-        label: "Add excerpt to chat",
+        label: props.mode === "drawer" ? "Insert excerpt in composer" : "Send excerpt to chat",
         hint: "↗",
-        onSelect: () => captureForAgent(splitId),
+        onSelect: () => captureForAgent(termId),
       });
     }
     items.push({
@@ -1047,40 +1201,23 @@ export function TerminalPane(props: TerminalPaneProps) {
       },
     });
 
-    setCtxMenu({
-      x: clampedX,
-      y: clampedY,
-      title: "Terminal",
-      items,
-    });
+    setCtxMenu({ x: clampedX, y: clampedY, title: "Terminal", items });
   };
 
-  const handleGlobalCloseMenu = () => {
-    if (ctxMenu()) setCtxMenu(null);
-  };
   if (typeof window !== "undefined") {
-    window.addEventListener("mousedown", handleGlobalCloseMenu);
-    onCleanup(() => window.removeEventListener("mousedown", handleGlobalCloseMenu));
+    const closeMenus = () => {
+      if (ctxMenu()) setCtxMenu(null);
+      if (moreOpen()) setMoreOpen(false);
+    };
+    window.addEventListener("mousedown", closeMenus);
+    onCleanup(() => window.removeEventListener("mousedown", closeMenus));
   }
 
-  const shellShort = () => shortShellName(props.info.shell);
-
-  const gridStyle = createMemo(() => {
-    const count = splits().length;
-    if (count <= 1) return "display:flex;flex:1;min-height:0;width:100%;height:100%;";
-    if (count === 2) {
-      return splitDir() === "down"
-        ? "display:grid;grid-template-rows:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;"
-        : "display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;";
-    }
-    return "display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;";
-  });
-
   return (
-    <article
-      class={`thread-pane terminal-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
+    <div
+      class={`t3-term-surface ${props.mode === "drawer" ? "is-drawer" : "is-pane"}`}
       onMouseDown={() => {
-        props.onFocus();
+        props.onFocus?.();
         if (!props.overviewMode && !findOpen()) {
           setTimeout(() => getActiveHandle()?.focus(), 0);
         }
@@ -1097,79 +1234,142 @@ export function TerminalPane(props: TerminalPaneProps) {
         } else if (e.key === "Escape") {
           if (ctxMenu()) {
             setCtxMenu(null);
+          } else if (moreOpen()) {
+            setMoreOpen(false);
           } else if (confirmClose()) {
             setConfirmClose(null);
           } else if (findOpen()) {
             e.preventDefault();
+            e.stopPropagation();
             closeFindBar();
           }
         }
       }}
     >
-      <header class="tp-header">
-        <div class="tp-header-left">
-          <span class={`status-pill ${exited() ? "st-muted" : "st-ok"}`}>
-            <span class={exited() ? "t-dot" : "t-dot ok"} />
-            <span>{exited() ? "Exited" : "Shell"}</span>
+      {/* Calm T3 Code Single-Row Terminal Bar */}
+      <header class="t3-term-bar">
+        <div class="t3-term-bar-left">
+          <span class="t3-term-brand-ico" aria-hidden="true">
+            <IconTerminal size={12} />
           </span>
-          <span class="tp-title">
-            Terminal · {shellShort()}
-            <Show when={splits().length > 1}> ({splits().length})</Show>
-          </span>
-          <span class="tp-tag">{props.info.cwd}</span>
+
+          <div class="t3-term-tabs" role="tablist" aria-label="Terminal tabs">
+            <For each={props.state.tabs} keyed={(t) => t.id}>
+              {(tab, idx) => {
+                const isActive = () => tab().id === activeTab()?.id;
+                const tabExited = () => tab().splits.every((s) => s.exited);
+                return (
+                  <div
+                    role="tab"
+                    tabindex={0}
+                    aria-selected={isActive() ? "true" : "false"}
+                    class={`t3-term-tab ${isActive() ? "active" : ""} ${tabExited() ? "exited" : ""}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      props.onStateChange(selectTabGroup(props.state, tab().id));
+                      focusActiveTerminal();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        requestCloseTab(tab().id);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        props.onStateChange(selectTabGroup(props.state, tab().id));
+                        focusActiveTerminal();
+                      }
+                    }}
+                  >
+                    <span class={`t-dot ${tabExited() ? "" : "ok"}`} />
+                    <span class="t3-term-tab-label">{formatTabLabel(tab(), idx())}</span>
+                    <Show when={props.state.tabs.length > 1 || props.mode === "drawer"}>
+                      <button
+                        type="button"
+                        class="t3-term-tab-close"
+                        title="Close terminal tab"
+                        aria-label="Close terminal tab"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestCloseTab(tab().id);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </Show>
+                  </div>
+                );
+              }}
+            </For>
+
+            <Show when={!props.overviewMode && props.state.tabs.length < MAX_TABS_PER_SURFACE}>
+              <button
+                type="button"
+                class="t3-term-add-btn"
+                disabled={busyAction()}
+                title="New terminal tab"
+                aria-label="New terminal tab"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void spawnNewTab();
+                }}
+              >
+                <IconPlus size={11} />
+              </button>
+            </Show>
+          </div>
+
+          <Show when={activeSplit()?.info.cwd}>
+            <span class="t3-term-cwd" title={activeSplit()!.info.cwd}>
+              {shortCwdTail(activeSplit()!.info.cwd)}
+            </span>
+          </Show>
         </div>
 
         <Show when={!props.overviewMode}>
-          <div class="tp-actions">
+          <div class="t3-term-bar-right" onMouseDown={(e) => e.stopPropagation()}>
             <Show when={props.onSendToAgent}>
               <button
                 type="button"
-                class="icon-btn term-agent-btn"
-                title="Send terminal selection (or last 40 lines) to an agent chat"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  captureForAgent();
-                }}
+                class="t3-term-pill-btn"
+                title="Send selection (or last 40 lines) to chat"
+                onClick={() => captureForAgent()}
               >
-                ↗ Agent
+                ↗ Chat
               </button>
             </Show>
+
             <button
               type="button"
-              class="icon-btn"
-              disabled={splitting() || splits().length >= 4}
-              title="Split terminal right (up to 4 panes)"
+              class="t3-term-ico-btn"
+              disabled={busyAction() || (activeTab()?.splits.length ?? 0) >= MAX_SPLITS_PER_TAB}
+              title="Split right"
               aria-label="Split terminal right"
-              onClick={(e) => {
-                e.stopPropagation();
-                void spawnSplit("right");
-              }}
+              onClick={() => void spawnSplit("right")}
             >
               ◫
             </button>
             <button
               type="button"
-              class="icon-btn"
-              disabled={splitting() || splits().length >= 4}
-              title="Split terminal down (up to 4 panes)"
+              class="t3-term-ico-btn"
+              disabled={busyAction() || (activeTab()?.splits.length ?? 0) >= MAX_SPLITS_PER_TAB}
+              title="Split down"
               aria-label="Split terminal down"
-              onClick={(e) => {
-                e.stopPropagation();
-                void spawnSplit("down");
-              }}
+              onClick={() => void spawnSplit("down")}
             >
               ⬓
             </button>
             <button
               type="button"
-              class={`icon-btn ${findOpen() ? "active" : ""}`}
-              title="Search terminal output (Ctrl+Shift+F)"
-              aria-label="Search terminal output"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (findOpen()) {
-                  closeFindBar();
-                } else {
+              class={`t3-term-ico-btn ${findOpen() ? "active" : ""}`}
+              title="Find in terminal (Ctrl+Shift+F)"
+              aria-label="Find in terminal"
+              onClick={() => {
+                if (findOpen()) closeFindBar();
+                else {
                   setFindOpen(true);
                   requestAnimationFrame(() => findInputRef?.focus());
                 }
@@ -1177,109 +1377,152 @@ export function TerminalPane(props: TerminalPaneProps) {
             >
               <IconSearch size={12} />
             </button>
-            <button
-              type="button"
-              class="icon-btn"
-              title="Clear active terminal"
-              aria-label="Clear active terminal"
-              onClick={(e) => {
-                e.stopPropagation();
-                getActiveHandle()?.clear();
-                getActiveHandle()?.focus();
-              }}
-            >
-              ⌫
-            </button>
-            <Show when={props.onRestart}>
+
+            <div class="menu-anchor">
               <button
                 type="button"
-                class="icon-btn"
-                title="Restart fresh shell in this folder"
-                aria-label="Restart shell"
+                class={`t3-term-ico-btn ${moreOpen() ? "active" : ""}`}
+                title="Terminal actions"
+                aria-label="More terminal actions"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onRestart?.();
+                  setMoreOpen((v) => !v);
                 }}
               >
-                ↻
+                ⋯
+              </button>
+              <Show when={moreOpen()}>
+                <div class="glass-menu t3-term-more-menu" onMouseDown={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      getActiveHandle()?.clear();
+                      focusActiveTerminal();
+                    }}
+                  >
+                    <span class="menu-glyph">⌫</span>
+                    <span class="menu-row-label">Clear terminal</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    disabled={busyAction()}
+                    onClick={() => {
+                      setMoreOpen(false);
+                      void restartActiveSplit();
+                    }}
+                  >
+                    <span class="menu-glyph">↻</span>
+                    <span class="menu-row-label">Restart shell</span>
+                  </button>
+                  <Show when={props.mode === "drawer" && props.onPopOutToColumn && activeSplit()}>
+                    <div class="menu-sep" />
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        const tab = activeTab();
+                        const sp = activeSplit();
+                        if (!tab || !sp || !props.onPopOutToColumn) return;
+                        const info = sp.info;
+                        // Hand the live PTY to a full Alt+T strip column without killing it
+                        const res = closeSplitInTab(props.state, tab.id, info.id);
+                        props.onStateChange(res.next);
+                        props.onPopOutToColumn(info);
+                        if (res.next.tabs.length === 0) props.onCloseSurface();
+                      }}
+                    >
+                      <span class="menu-glyph">↗</span>
+                      <span class="menu-row-label">Pop out to strip column</span>
+                    </button>
+                  </Show>
+                  <Show when={props.mode === "pane" && !props.zenFocused}>
+                    <div class="menu-sep" />
+                    <Show when={props.onCycleWidth && props.columnWidth}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          props.onCycleWidth?.();
+                        }}
+                      >
+                        <span class="menu-glyph">{WIDTH_LABELS[props.columnWidth!]}</span>
+                        <span class="menu-row-label">Cycle column width</span>
+                        <kbd>Alt+R</kbd>
+                      </button>
+                    </Show>
+                    <Show when={props.isStacked && props.onExpel}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          props.onExpel?.();
+                        }}
+                      >
+                        <span class="menu-glyph">↗</span>
+                        <span class="menu-row-label">Expel pane</span>
+                        <kbd>Alt+E</kbd>
+                      </button>
+                    </Show>
+                    <Show when={!props.isStacked && props.canConsumeRight && props.onConsumeRight}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          props.onConsumeRight?.();
+                        }}
+                      >
+                        <span class="menu-glyph">⇳</span>
+                        <span class="menu-row-label">Stack right column</span>
+                        <kbd>Alt+C</kbd>
+                      </button>
+                    </Show>
+                    <Show when={props.onSpawnChatRight}>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          props.onSpawnChatRight?.();
+                        }}
+                      >
+                        <span class="menu-glyph">+</span>
+                        <span class="menu-row-label">New chat right</span>
+                        <kbd>Alt+N</kbd>
+                      </button>
+                    </Show>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+
+            <Show when={props.mode === "pane" && props.onToggleZenFocus}>
+              <button
+                type="button"
+                class={`t3-term-ico-btn ${props.zenFocused ? "active" : ""}`}
+                title={props.zenFocused ? "Back to strip (Alt+F)" : "Focus terminal (Alt+F)"}
+                aria-label={props.zenFocused ? "Unfocus terminal" : "Focus terminal"}
+                onClick={() => props.onToggleZenFocus?.()}
+              >
+                {props.zenFocused ? "⤡" : "⤢"}
               </button>
             </Show>
-            <button
-              type="button"
-              class={`icon-btn ${props.zenFocused ? "active" : ""}`}
-              title={props.zenFocused ? "Back to strip (Alt+F)" : "Focus terminal (Alt+F)"}
-              aria-label={props.zenFocused ? "Unfocus terminal" : "Focus terminal"}
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onToggleZenFocus();
-              }}
-            >
-              {props.zenFocused ? "⤡" : "⤢"}
-            </button>
-            <Show when={!props.zenFocused}>
+
+            <Show when={props.mode === "drawer" || !props.zenFocused}>
               <button
                 type="button"
-                class="icon-btn"
-                title="Cycle column width (Alt+R)"
-                aria-label="Cycle column width"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onCycleWidth();
-                }}
+                class="t3-term-ico-btn"
+                title={props.mode === "drawer" ? "Hide terminal drawer (Ctrl+J)" : "Close terminal (Alt+W)"}
+                aria-label={props.mode === "drawer" ? "Hide terminal drawer" : "Close terminal"}
+                onClick={requestCloseSurface}
               >
-                {WIDTH_LABELS[props.columnWidth]}
-              </button>
-              <Show when={props.isStacked}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Expel pane (Alt+E)"
-                  aria-label="Expel pane"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onExpel();
-                  }}
-                >
-                  ↗
-                </button>
-              </Show>
-              <Show when={!props.isStacked && props.canConsumeRight}>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Stack right column (Alt+C)"
-                  aria-label="Stack right column"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    props.onConsumeRight();
-                  }}
-                >
-                  ⇳
-                </button>
-              </Show>
-              <button
-                type="button"
-                class="icon-btn"
-                title="New chat right (Alt+N)"
-                aria-label="New chat right"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onSpawnChatRight();
-                }}
-              >
-                +
-              </button>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Close terminal (Alt+W)"
-                aria-label="Close terminal"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  requestClosePane();
-                }}
-              >
-                ×
+                <IconClose size={12} />
               </button>
             </Show>
           </div>
@@ -1287,11 +1530,7 @@ export function TerminalPane(props: TerminalPaneProps) {
       </header>
 
       <Show when={paneError()}>
-        <div
-          role="alert"
-          style="display:flex;align-items:center;gap:8px;padding:5px 10px;border-bottom:1px solid rgba(251,113,133,0.35);background:rgba(251,113,133,0.1);color:var(--err);font-size:11.5px;flex-shrink:0;"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
+        <div role="alert" class="t3-term-err-bar" onMouseDown={(e) => e.stopPropagation()}>
           <span style="flex:1;">{paneError()}</span>
           <button type="button" class="mini-btn" aria-label="Dismiss terminal error" onClick={() => setPaneError("")}>
             Dismiss
@@ -1301,14 +1540,13 @@ export function TerminalPane(props: TerminalPaneProps) {
 
       <Show when={confirmClose()}>
         {(cc) => (
-          <div
-            style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--warn-border);background:var(--warn-soft);font-size:12px;"
-            onMouseDown={(e) => e.stopPropagation()}
-          >
+          <div class="t3-term-confirm-bar" onMouseDown={(e) => e.stopPropagation()}>
             <span style="color:var(--warn);font-weight:500;">
-              {cc().target === "pane"
+              {cc().target === "surface"
                 ? "Terminal process is still running. Close terminal?"
-                : "Split shell is still running. Close split?"}
+                : cc().target === "tab"
+                  ? "Shell in this tab is still running. Close tab?"
+                  : "Split shell is still running. Close split?"}
             </span>
             <span class="spacer" />
             <button
@@ -1319,8 +1557,9 @@ export function TerminalPane(props: TerminalPaneProps) {
                   localStorage.setItem("duet.confirm.closeTerminal", "false");
                 } catch {}
                 const cur = cc();
-                if (cur.target === "pane") finalizeClosePane();
-                else finalizeCloseSplit(cur.splitId);
+                if (cur.target === "surface") finalizeCloseSurface();
+                else if (cur.target === "tab") finalizeCloseTab(cur.tabId);
+                else finalizeCloseSplit(cur.tabId, cur.termId);
               }}
             >
               Don't ask again
@@ -1333,8 +1572,9 @@ export function TerminalPane(props: TerminalPaneProps) {
               class="mini-btn danger-text"
               onClick={() => {
                 const cur = cc();
-                if (cur.target === "pane") finalizeClosePane();
-                else finalizeCloseSplit(cur.splitId);
+                if (cur.target === "surface") finalizeCloseSurface();
+                else if (cur.target === "tab") finalizeCloseTab(cur.tabId);
+                else finalizeCloseSplit(cur.tabId, cur.termId);
               }}
             >
               Close
@@ -1349,7 +1589,7 @@ export function TerminalPane(props: TerminalPaneProps) {
             ref={findInputRef}
             type="text"
             class="tp-find-input"
-            placeholder="Find in terminal buffer…"
+            placeholder="Find in terminal…"
             value={findQuery()}
             onInput={(e) => runTerminalSearch(e.currentTarget.value)}
             onKeyDown={(e) => {
@@ -1357,6 +1597,7 @@ export function TerminalPane(props: TerminalPaneProps) {
                 e.preventDefault();
                 stepTerminalSearch(e.shiftKey ? -1 : 1);
               } else if (e.key === "Escape") {
+                e.stopPropagation();
                 closeFindBar();
               }
             }}
@@ -1388,11 +1629,7 @@ export function TerminalPane(props: TerminalPaneProps) {
             .*
           </button>
           <span class="tp-find-count">
-            {findCount() > 0
-              ? `${Math.max(0, findIdx()) + 1}/${findCount()}`
-              : findQuery().trim()
-                ? "0"
-                : ""}
+            {findCount() > 0 ? `${Math.max(0, findIdx()) + 1}/${findCount()}` : findQuery().trim() ? "0" : ""}
           </span>
           <button
             type="button"
@@ -1418,47 +1655,412 @@ export function TerminalPane(props: TerminalPaneProps) {
         </div>
       </Show>
 
-      <div class="term-host-wrap" style="display:flex;flex-direction:column;min-height:0;">
-        <div style={gridStyle()}>
-          <For each={splits()} keyed={(s) => s.info.id}>
-            {(split) => (
-              <TerminalSlot
-                split={split()}
-                active={activeSplitId() === split().info.id}
-                multiSplit={splits().length > 1}
-                overviewMode={props.overviewMode}
-                paneFocused={props.focused}
-                onActivate={() => setActiveSplitId(split().info.id)}
-                onExited={() => {
-                  const sid = split().info.id;
-                  setSplits((prev) =>
-                    prev.map((item) =>
-                      item.info.id === sid ? { ...item, exited: true } : item,
-                    ),
-                  );
-                  if (split().isPrimary) {
-                    props.onExited();
-                  }
-                }}
-                onRequestCloseSplit={
-                  split().isPrimary ? undefined : () => requestCloseSplit(split().info.id)
-                }
-                onRegister={registerHandle}
-                onSearchResults={(id, idx, count) => {
-                  if (id === activeSplitId()) {
-                    setFindIdx(idx);
-                    setFindCount(count);
-                  }
-                }}
-                onOpenContextMenu={openContextMenu}
-                onError={(msg) => setPaneError(msg)}
-              />
-            )}
-          </For>
-        </div>
+      {/* Keep mounted tabs alive in the DOM (hidden via display:none when inactive) so switching tabs preserves xterm buffers & scrollback */}
+      <div class="term-host-wrap t3-term-body">
+        <For each={props.state.tabs} keyed={(t) => t.id}>
+          {(tab) => {
+            const isTabVisible = () => tab().id === activeTab()?.id;
+            const splitCount = () => tab().splits.length;
+            const isTwoSplit = () => splitCount() === 2;
+            const isVerticalTwo = () => isTwoSplit() && tab().splitDir === "down";
+            const gridContainerStyle = () => {
+              const vis = isTabVisible();
+              const baseDisplay = vis ? (splitCount() <= 1 ? "flex" : isTwoSplit() ? "flex" : "grid") : "none";
+              if (splitCount() <= 1) {
+                return `display:${baseDisplay};flex:1;min-height:0;width:100%;height:100%;`;
+              }
+              if (isTwoSplit()) {
+                return `display:${baseDisplay};flex-direction:${isVerticalTwo() ? "column" : "row"};flex:1;min-height:0;width:100%;height:100%;`;
+              }
+              return `display:${baseDisplay};grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:1px;background:var(--border-strong);flex:1;min-height:0;width:100%;height:100%;`;
+            };
+
+            return (
+              <div style={gridContainerStyle()}>
+                <For each={tab().splits} keyed={(s) => s.info.id}>
+                  {(split, splitIdx) => {
+                    const slotWrapStyle = () => {
+                      if (!isTwoSplit()) return "display:flex;flex:1 1 0%;min-width:0;min-height:0;";
+                      const pct = splitIdx() === 0 ? tab().splitRatio * 100 : (1 - tab().splitRatio) * 100;
+                      return `display:flex;flex:0 0 calc(${pct.toFixed(3)}% - 2.5px);min-width:0;min-height:0;`;
+                    };
+                    return (
+                      <>
+                        <Show when={isTwoSplit() && splitIdx() === 1}>
+                          <div
+                            class={`t3-term-split-sash ${isVerticalTwo() ? "is-row" : "is-col"}`}
+                            title="Drag to resize split · Double-click to reset"
+                            onMouseDown={(e) => startSplitDividerDrag(tab(), e)}
+                            onDblClick={(e) => {
+                              e.stopPropagation();
+                              props.onStateChange(setTabSplitRatio(props.state, tab().id, 0.5));
+                            }}
+                          />
+                        </Show>
+                        <div style={slotWrapStyle()}>
+                          <TerminalSlot
+                            split={split()}
+                            active={tab().activeSplitId === split().info.id}
+                            multiSplit={splitCount() > 1}
+                            visible={isTabVisible()}
+                            overviewMode={props.overviewMode}
+                            paneFocused={props.focused}
+                            onActivate={() =>
+                              props.onStateChange(setActiveSplitInTab(props.state, tab().id, split().info.id))
+                            }
+                            onExited={() => {
+                              const next = markTerminalExitedInState(props.state, split().info.id);
+                              props.onStateChange(next);
+                              const allDead = next.tabs.every((t) => t.splits.every((s) => s.exited));
+                              if (allDead) props.onAllTabsExited?.();
+                            }}
+                            onRequestCloseSplit={
+                              splitCount() > 1
+                                ? () => requestCloseSplit(tab().id, split().info.id)
+                                : undefined
+                            }
+                            onRegister={registerHandle}
+                            onSearchResults={(id, idx, count) => {
+                              if (id === activeSplit()?.info.id) {
+                                setFindIdx(idx);
+                                setFindCount(count);
+                              }
+                            }}
+                            onOpenContextMenu={openContextMenu}
+                            onOpenFileRef={props.onOpenFileRef}
+                            onError={(msg) => setPaneError(msg)}
+                          />
+                        </div>
+                      </>
+                    );
+                  }}
+                </For>
+              </div>
+            );
+          }}
+        </For>
       </div>
 
       <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
+    </div>
+  );
+}
+
+export interface TerminalPaneProps {
+  info: TerminalInfo;
+  focused: boolean;
+  zenFocused: boolean;
+  overviewMode: boolean;
+  columnWidth: ColumnWidthPreset;
+  isStacked: boolean;
+  canConsumeRight: boolean;
+  onFocus: () => void;
+  onToggleZenFocus: () => void;
+  onCycleWidth: () => void;
+  onConsumeRight: () => void;
+  onExpel: () => void;
+  onSpawnChatRight: () => void;
+  onSendToAgent?: (snippet: string) => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
+  onRestart?: () => void;
+  onClosePane: () => void;
+  onExited: () => void;
+}
+
+export function TerminalPane(props: TerminalPaneProps) {
+  const initialTab = makeTabGroup(props.info);
+  const [surfaceState, setSurfaceState] = createSignal<TerminalSurfaceState>({
+    tabs: [initialTab],
+    activeTabId: initialTab.id,
+  });
+
+  let requestCloseFn: (() => void) | null = null;
+  let closedCleanly = false;
+
+  // Keep primary terminal in sync if the parent swaps props.info.id
+  createEffect(
+    () => props.info.id,
+    (nextId) => {
+      const cur = surfaceState();
+      if (!cur.tabs.some((t) => t.splits.some((s) => s.info.id === nextId))) {
+        const fresh = makeTabGroup(props.info);
+        setSurfaceState({ tabs: [fresh], activeTabId: fresh.id });
+      }
+    },
+  );
+
+  // Listen for Alt+W close requests targeting this terminal column
+  if (typeof window !== "undefined") {
+    const onRequestCloseEvt = (ev: Event) => {
+      const ce = ev as CustomEvent<{ termId?: string }>;
+      if (ce.detail?.termId === props.info.id) {
+        ev.preventDefault();
+        requestCloseFn?.();
+      }
+    };
+    window.addEventListener("duet:request-close-terminal", onRequestCloseEvt);
+    onCleanup(() => window.removeEventListener("duet:request-close-terminal", onRequestCloseEvt));
+  }
+
+  const closeAllSecondaryTerminals = () => {
+    for (const tab of surfaceState().tabs) {
+      for (const s of tab.splits) {
+        if (s.info.id !== props.info.id && !s.exited) {
+          void api.closeTerminal(s.info.id).catch(() => {});
+        }
+      }
+    }
+  };
+
+  onCleanup(() => {
+    if (!closedCleanly) {
+      closeAllSecondaryTerminals();
+    }
+  });
+
+  return (
+    <article
+      class={`thread-pane terminal-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
+    >
+      <TerminalSurfaceCore
+        mode="pane"
+        cwd={props.info.cwd}
+        state={surfaceState()}
+        onStateChange={setSurfaceState}
+        focused={props.focused}
+        overviewMode={props.overviewMode}
+        zenFocused={props.zenFocused}
+        columnWidth={props.columnWidth}
+        isStacked={props.isStacked}
+        canConsumeRight={props.canConsumeRight}
+        onFocus={props.onFocus}
+        onToggleZenFocus={props.onToggleZenFocus}
+        onCycleWidth={props.onCycleWidth}
+        onConsumeRight={props.onConsumeRight}
+        onExpel={props.onExpel}
+        onSpawnChatRight={props.onSpawnChatRight}
+        onSendToAgent={props.onSendToAgent}
+        onOpenFileRef={props.onOpenFileRef}
+        registerRequestClose={(fn) => {
+          requestCloseFn = fn;
+        }}
+        onCloseSurface={() => {
+          closedCleanly = true;
+          closeAllSecondaryTerminals();
+          props.onClosePane();
+        }}
+        onAllTabsExited={() => {
+          // Only auto-close strip column when single tab exits cleanly (matches prior UX)
+          if (surfaceState().tabs.length <= 1 && (surfaceState().tabs[0]?.splits.length ?? 0) <= 1) {
+            closedCleanly = true;
+            props.onExited();
+          }
+        }}
+      />
     </article>
+  );
+}
+
+export interface ThreadTerminalDrawerProps {
+  threadId: string;
+  cwd: string;
+  focused: boolean;
+  overviewMode: boolean;
+  onClose: () => void;
+  onSendToComposer?: (snippet: string) => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
+  onPopOutToColumn?: (info: TerminalInfo) => void;
+  onRunningCountChange?: (runningCount: number) => void;
+}
+
+export function ThreadTerminalDrawer(props: ThreadTerminalDrawerProps) {
+  let drawerRef: HTMLDivElement | undefined;
+  let focusActiveFn: (() => void) | null = null;
+
+  const initial = getCachedThreadDrawerState(props.threadId);
+  const [drawerHeight, setDrawerHeight] = createSignal(initial.height || DEFAULT_TERMINAL_DRAWER_HEIGHT);
+  const [surfaceState, setSurfaceState] = createSignal<TerminalSurfaceState>({
+    tabs: initial.tabs,
+    activeTabId: initial.activeTabId,
+  });
+  const [booting, setBooting] = createSignal(false);
+  const [bootError, setBootError] = createSignal("");
+
+  const persistState = (nextSurface: TerminalSurfaceState, nextHeight = drawerHeight(), open = true) => {
+    setCachedThreadDrawerState(props.threadId, {
+      open,
+      height: nextHeight,
+      tabs: nextSurface.tabs,
+      activeTabId: nextSurface.activeTabId,
+    });
+    const running = nextSurface.tabs.reduce(
+      (sum, t) => sum + t.splits.filter((s) => !s.exited).length,
+      0,
+    );
+    props.onRunningCountChange?.(running);
+  };
+
+  const updateSurface = (next: TerminalSurfaceState) => {
+    setSurfaceState(next);
+    persistState(next, drawerHeight(), true);
+  };
+
+  // Reconcile cached terminals against backend & auto-spawn first PTY when drawer opens
+  createEffect(
+    () => props.threadId,
+    (tid) => {
+      let cancelled = false;
+      const cached = getCachedThreadDrawerState(tid);
+      setDrawerHeight(cached.height || DEFAULT_TERMINAL_DRAWER_HEIGHT);
+      setSurfaceState({ tabs: cached.tabs, activeTabId: cached.activeTabId });
+      setBootError("");
+
+      const ensureLiveTerminal = async () => {
+        let cur: TerminalSurfaceState = { tabs: cached.tabs, activeTabId: cached.activeTabId };
+        if (cur.tabs.length > 0) {
+          try {
+            const list = await api.listTerminals();
+            if (cancelled) return;
+            const alive = new Set(list.filter((t) => !t.exited).map((t) => t.id));
+            const pruned = pruneDeadTerminals(cur, alive);
+            if (pruned.tabs.length !== cur.tabs.length) {
+              cur = pruned;
+              setSurfaceState(cur);
+              persistState(cur, cached.height, true);
+            }
+          } catch {
+            // Keep existing cached tabs if list request momentarily failed
+          }
+        }
+        if (cur.tabs.length === 0) {
+          setBooting(true);
+          try {
+            const info = await api.createTerminal({ cwd: props.cwd || "." });
+            if (cancelled) {
+              void api.closeTerminal(info.id).catch(() => {});
+              return;
+            }
+            const next = addTabGroup({ tabs: [], activeTabId: "" }, info);
+            setSurfaceState(next);
+            persistState(next, cached.height, true);
+            requestAnimationFrame(() => focusActiveFn?.());
+          } catch (err) {
+            if (!cancelled) {
+              setBootError(err instanceof Error ? err.message : "Could not start terminal");
+            }
+          } finally {
+            if (!cancelled) setBooting(false);
+          }
+        } else {
+          persistState(cur, cached.height, true);
+          requestAnimationFrame(() => focusActiveFn?.());
+        }
+      };
+
+      void ensureLiveTerminal();
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  const startResizeDrag = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startH = drawerHeight();
+    const parentH = drawerRef?.parentElement?.clientHeight || window.innerHeight || 800;
+
+    const onMove = (ev: MouseEvent) => {
+      const nextH = clampDrawerHeight(startH + (startY - ev.clientY), parentH);
+      setDrawerHeight(nextH);
+      persistState(surfaceState(), nextH, true);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+    };
+    document.body.style.cursor = "row-resize";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  return (
+    <section
+      ref={drawerRef}
+      class="t3-term-drawer"
+      style={{ height: `${drawerHeight()}px` }}
+      aria-label="Thread terminal drawer"
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div
+        class="t3-term-drawer-resize"
+        title="Drag to resize terminal · Double-click to reset"
+        onMouseDown={startResizeDrag}
+        onDblClick={(e) => {
+          e.stopPropagation();
+          setDrawerHeight(DEFAULT_TERMINAL_DRAWER_HEIGHT);
+          persistState(surfaceState(), DEFAULT_TERMINAL_DRAWER_HEIGHT, true);
+        }}
+      >
+        <span class="t3-term-drawer-grip" />
+      </div>
+
+      <Show
+        when={surfaceState().tabs.length > 0}
+        fallback={
+          <div class="t3-term-drawer-empty">
+            <Show
+              when={!bootError()}
+              fallback={
+                <>
+                  <span style="color:var(--err);">{bootError()}</span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => {
+                      setBootError("");
+                      setBooting(true);
+                      void api
+                        .createTerminal({ cwd: props.cwd || "." })
+                        .then((info) => {
+                          updateSurface(addTabGroup({ tabs: [], activeTabId: "" }, info));
+                        })
+                        .catch((err) => setBootError(err instanceof Error ? err.message : "Failed"))
+                        .finally(() => setBooting(false));
+                    }}
+                  >
+                    Retry
+                  </button>
+                </>
+              }
+            >
+              <span class="mini-spinner" />
+              <span>{booting() ? "Starting shell…" : "Opening terminal…"}</span>
+            </Show>
+          </div>
+        }
+      >
+        <TerminalSurfaceCore
+          mode="drawer"
+          cwd={props.cwd}
+          state={surfaceState()}
+          onStateChange={updateSurface}
+          focused={props.focused}
+          overviewMode={props.overviewMode}
+          onSendToAgent={props.onSendToComposer}
+          onOpenFileRef={props.onOpenFileRef}
+          onPopOutToColumn={props.onPopOutToColumn}
+          registerFocusActive={(fn) => {
+            focusActiveFn = fn;
+          }}
+          onCloseSurface={() => {
+            persistState(surfaceState(), drawerHeight(), false);
+            props.onClose();
+          }}
+        />
+      </Show>
+    </section>
   );
 }
