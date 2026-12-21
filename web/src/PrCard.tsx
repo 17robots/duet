@@ -1,87 +1,34 @@
 import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import {
+  extractPrReferences,
+  extractPrsFromDetail,
+  normalizePrUrl,
+  parsePrUrl,
+  prAuthorLogin,
+  prCacheKey,
+  prChecksSummary as corePrChecksSummary,
+  prStateKind,
+  prStateLabel,
+  type PrReference,
+  type PrStateKind,
+} from "@duet/core/pr";
 import { api } from "./api";
 import { IconGitPr } from "./icons";
 import type { PrInspectResponse } from "./types";
 import { safeHttpUrl } from "./urlSafety";
 
-export interface PrReference {
-  url: string;
-  repo: string;
-  number: string;
-  titleHint?: string;
-  draftHint?: boolean;
-}
-
-const GH_PR_URL_RE =
-  /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/[A-Za-z0-9_./-]*)?(?:#[A-Za-z0-9_.-]+)?/g;
-
-const GH_PR_CMD_RE =
-  /\bgh\s+pr\s+(?:view|checks|merge|edit|comment|review|diff|ready|reopen|close|checkout)\b[^\n;&|]*/g;
-
-export function normalizePrUrl(repo: string, number: string): string {
-  return `https://github.com/${repo}/pull/${number}`;
-}
-
-export function parsePrUrl(rawUrl: string): PrReference | null {
-  const m = rawUrl.match(
-    /https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/i,
-  );
-  if (!m) return null;
-  const repo = m[1];
-  const number = m[2];
-  return {
-    url: normalizePrUrl(repo, number),
-    repo,
-    number,
-  };
-}
-
-export function extractPrReferences(text: string): PrReference[] {
-  if (!text) return [];
-  const hasUrl = text.includes("github.com/") && text.includes("/pull/");
-  const hasGhCmd = text.includes("gh pr ");
-  if (!hasUrl && !hasGhCmd) return [];
-
-  const seen = new Set<string>();
-  const out: PrReference[] = [];
-  const push = (repo: string, number: string) => {
-    const key = `${repo.toLowerCase()}#${number}`;
-    if (seen.has(key) || out.length >= 8) return;
-    seen.add(key);
-    out.push({
-      url: normalizePrUrl(repo, number),
-      repo,
-      number,
-    });
-  };
-
-  if (hasUrl) {
-    GH_PR_URL_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = GH_PR_URL_RE.exec(text)) !== null) {
-      push(m[1], m[2]);
-      if (out.length >= 8) return out;
-    }
-  }
-
-  if (hasGhCmd) {
-    GH_PR_CMD_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = GH_PR_CMD_RE.exec(text)) !== null) {
-      const seg = m[0];
-      const repoMatch = seg.match(/(?:-R|--repo)(?:=|\s+)["']?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)["']?/);
-      const numMatch = seg.match(
-        /\bgh\s+pr\s+(?:view|checks|merge|edit|comment|review|diff|ready|reopen|close|checkout)\s+#?(\d+)\b/,
-      );
-      if (repoMatch && numMatch) {
-        push(repoMatch[1], numMatch[1]);
-        if (out.length >= 8) return out;
-      }
-    }
-  }
-
-  return out;
-}
+export {
+  extractPrReferences,
+  extractPrsFromDetail,
+  normalizePrUrl,
+  parsePrUrl,
+  prAuthorLogin,
+  prCacheKey,
+  prStateKind,
+  prStateLabel,
+  type PrReference,
+  type PrStateKind,
+};
 
 export function openInExternalBrowser(url: string) {
   const safe = safeHttpUrl(url);
@@ -123,10 +70,7 @@ function setPrCacheEntry(key: string, entry: PrCacheEntry) {
   }
 }
 
-export function prCacheKey(ref: Pick<PrReference, "url" | "repo" | "number">): string {
-  if (ref.repo && ref.number) return `${ref.repo.toLowerCase()}#${ref.number}`;
-  return ref.url.toLowerCase();
-}
+
 
 export function getCachedPr(key: string): PrInspectResponse | null {
   void prCacheTick();
@@ -199,48 +143,11 @@ export async function fetchPrInspectCached(
   return p;
 }
 
-export function prStateKind(
-  info: PrInspectResponse | null,
-  draftHint?: boolean,
-): "open" | "draft" | "merged" | "closed" {
-  if (!info) return draftHint ? "draft" : "open";
-  const st = (info.state || "").toUpperCase();
-  if (st === "MERGED") return "merged";
-  if (st === "CLOSED") return "closed";
-  if (info.is_draft) return "draft";
-  return "open";
-}
-
-export function prStateLabel(kind: "open" | "draft" | "merged" | "closed"): string {
-  if (kind === "merged") return "Merged";
-  if (kind === "closed") return "Closed";
-  if (kind === "draft") return "Draft";
-  return "Open";
-}
-
 export function prChecksSummary(info: PrInspectResponse | null): {
   tone: "pass" | "fail" | "pending" | "none";
   label: string;
 } {
-  if (!info) return { tone: "none", label: "" };
-  const total = info.checks?.length ?? 0;
-  if (total === 0) return { tone: "none", label: "" };
-  if (info.checks_fail > 0) {
-    return {
-      tone: "fail",
-      label: `${info.checks_fail} failed · ${info.checks_pass}/${total}`,
-    };
-  }
-  if (info.checks_pending > 0) {
-    return {
-      tone: "pending",
-      label: `${info.checks_pending} running · ${info.checks_pass}/${total}`,
-    };
-  }
-  return {
-    tone: "pass",
-    label: `${info.checks_pass}/${total} checks`,
-  };
+  return corePrChecksSummary(info, { includePassRatio: true });
 }
 
 export interface InlinePrCardProps {

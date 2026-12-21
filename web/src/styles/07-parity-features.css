@@ -33,39 +33,10 @@
   width: min(520px, 94vw);
 }
 
-.parity-modal-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.parity-modal-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.parity-modal-sub {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
 .parity-modal-body {
   padding: 14px 16px;
   overflow: auto;
   flex: 1;
-}
-
-.parity-modal-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
 }
 
 /* === Substring Find highlight marks === */
@@ -121,45 +92,6 @@ mark.duet-find-mark.active {
   overflow: hidden;
 }
 
-.proposed-plan-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--border);
-}
-
-.plan-ready-pill {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid var(--focus-border);
-}
-
-.proposed-plan-body {
-  padding: 10px 14px;
-  position: relative;
-}
-
-.proposed-plan-body.collapsed {
-  max-height: 220px;
-  overflow: hidden;
-}
-
-.proposed-plan-fade {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 54px;
-  background: linear-gradient(transparent, var(--surface));
-  pointer-events: none;
-}
-
 /* === Composer Stash, Reply-To Bar, Predictive Ghost Suggestion === */
 .composer-reply-bar,
 .composer-stash-bar {
@@ -189,38 +121,10 @@ mark.duet-find-mark.active {
   cursor: pointer;
 }
 
-.composer-ghost-pill:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
 /* === Markdown Table Copy Toolbar === */
 .md-table-wrap {
   position: relative;
   margin: 10px 0;
-}
-
-.md-table-tools {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-bottom: 4px;
-}
-
-.md-table-tools button {
-  font-size: 10px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-  cursor: pointer;
-}
-
-.md-table-tools button:hover {
-  color: var(--text);
-  background: var(--surface-3);
 }
 
 /* === Read-Aloud Floating Player & Preview Mini-Player === */
@@ -284,16 +188,6 @@ mark.duet-find-mark.active {
 }
 
 /* === Diff Word Highlighting & Dual Line Gutters === */
-.diff-ln-gutter {
-  display: inline-flex;
-  gap: 4px;
-  min-width: 72px;
-  padding-right: 8px;
-  color: var(--text-dim);
-  user-select: none;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
 
 .diff-ln-old,
 .diff-ln-new {
@@ -302,53 +196,7 @@ mark.duet-find-mark.active {
   display: inline-block;
 }
 
-.diff-word-add {
-  background: rgba(52, 211, 153, 0.34);
-  border-radius: 2px;
-}
-
-.diff-word-del {
-  background: rgba(251, 113, 133, 0.34);
-  border-radius: 2px;
-}
-
-/* === Usage Quota Even-Pace Bar === */
-.quota-bar-track {
-  position: relative;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--surface-3);
-  overflow: visible;
-}
-
-.quota-bar-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-}
-
-.quota-bar-fill.warn {
-  background: var(--warn);
-}
-
-.quota-bar-fill.err {
-  background: var(--err);
-}
-
-.quota-pace-tick {
-  position: absolute;
-  top: -3px;
-  bottom: -3px;
-  width: 2px;
-  background: var(--text);
-  border-radius: 1px;
-  pointer-events: none;
-}
-
 /* === Context Auto-Compaction Threshold Tick === */
-.ctx-bar-wrap {
-  position: relative;
-}
 
 .ctx-compact-tick {
   position: absolute;
@@ -357,35 +205,6 @@ mark.duet-find-mark.active {
   width: 2px;
   background: var(--warn);
   pointer-events: none;
-}
-
-/* === Bulk Triage Bar in Sidebar === */
-.sidebar-bulk-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 8px;
-  margin: 4px 6px;
-  border-radius: 8px;
-  background: var(--accent-soft);
-  border: 1px solid var(--focus-border);
-  font-size: 11px;
-}
-
-/* === Device Hub 3D Frame === */
-.device-frame-3d {
-  transform: perspective(900px) rotateY(-10deg) rotateX(4deg);
-  border-radius: 28px;
-  border: 6px solid #22252b;
-  box-shadow: 18px 22px 44px rgba(0, 0, 0, 0.6);
-  overflow: hidden;
-}
-
-.device-frame-flat {
-  border-radius: 12px;
-  border: 2px solid var(--border-strong);
-  overflow: hidden;
 }
 
 /* === Settings Search & Scope Bar === */
@@ -421,10 +240,7 @@ mark.duet-find-mark.active {
 .tp-header:focus-within .tp-hover-only,
 .diff-line:focus-within .diff-comment-btn,
 .diff-split-cell:focus-within .diff-comment-btn,
-.ov-window-slot:focus-within .ov-card-actions,
-.turn-block:focus-within .turn-copy-btn,
-.msg-user-wrap:focus-within .msg-icon-btn,
-.msg-bubble-wrap:focus-within .msg-icon-btn {
+.turn-block:focus-within .turn-copy-btn {
   opacity: 1 !important;
   pointer-events: auto !important;
 }
@@ -434,7 +250,6 @@ mark.duet-find-mark.active {
   .tp-quiet-meta,
   .tp-hover-only,
   .diff-comment-btn,
-  .ov-card-actions,
   .turn-copy-btn,
   .msg-icon-btn {
     opacity: 1 !important;
@@ -444,20 +259,7 @@ mark.duet-find-mark.active {
 
 /* LD-1: Responsive layout adjustments for tablet & compact viewports */
 @media (max-width: 900px) {
-  .chrome-bar {
-    padding: 0 8px;
-    gap: 6px;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .chrome-bar::-webkit-scrollbar {
-    display: none;
-  }
-  .chrome-right {
-    gap: 4px;
-    flex-shrink: 0;
-  }
+
   .settings-layout {
     grid-template-columns: 175px minmax(0, 1fr);
   }
@@ -470,12 +272,7 @@ mark.duet-find-mark.active {
 }
 
 @media (max-width: 680px) {
-  .chrome-bar {
-    height: auto;
-    min-height: 40px;
-    padding: 4px 8px;
-    flex-wrap: wrap;
-  }
+
   .settings-layout {
     display: flex;
     flex-direction: column;

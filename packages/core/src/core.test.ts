@@ -1,0 +1,356 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyBatchToDetail,
+  classifyRunState,
+  cleanSnippet,
+  computeRunStatusTone,
+  createCoreApi,
+  createHostBoundCoreApi,
+  DEFAULT_MOBILE_SNIPPETS,
+  extractPrReferences,
+  extractPrsFromDetail,
+  filterTimelineByVisibility,
+  filterTimelineItems,
+  formatAgo,
+  groupConsecutiveToolRuns,
+  importSourceLabel,
+  isRunActive,
+  isRunActiveOnStage,
+  isRunSettled,
+  isRunWaiting,
+  isT3SyncedRun,
+  isToolApprovalPrompt,
+  mergeStreamBatch,
+  normalizeFlatActivityTimeline,
+  normalizePrUrl,
+  normalizeSnippetName,
+  normalizeTimeline,
+  normalizeWorkspaceSlug,
+  parseMobileSnippets,
+  parsePromptSnippets,
+  parsePrUrl,
+  prAuthorLogin,
+  prCacheKey,
+  prChecksSummary,
+  prStateKind,
+  prStateLabel,
+  pruneDetailsMap,
+  runDisplayTitle,
+  shallowRecordEquals,
+  summarizeApprovalPrompt,
+  upsertPromptSnippet,
+  workflowDisplayDescription,
+  workflowDisplayName,
+  workflowStepCount,
+  wsDigitForIndex,
+  type CoreRequestOptions,
+  type EventRecord,
+  type PrInspectResponse,
+  type RunDetailResponse,
+  type RunPromptRecord,
+  type RunRecord,
+  type StepRecord,
+} from "./index";
+
+function mkRun(overrides: Partial<RunRecord> = {}): RunRecord {
+  return {
+    id: overrides.id ?? "run-1",
+    workspace: overrides.workspace ?? "duet",
+    workflow_name: overrides.workflow_name ?? "quick",
+    title: overrides.title ?? "Test Thread",
+    prompt: overrides.prompt ?? "hello",
+    status: overrides.status ?? "running",
+    cwd: ".",
+    created_at: 1000,
+    updated_at: 2000,
+    finished_at: 0,
+    error: "",
+    ...overrides,
+  };
+}
+
+function mkStep(overrides: Partial<StepRecord> = {}): StepRecord {
+  return {
+    run_id: "run-1",
+    step_id: "s1",
+    title: "Respond",
+    kind: "agent",
+    provider: "claude",
+    model: "sonnet",
+    prompt: "hi",
+    status: "running",
+    approval_required: false,
+    approved: true,
+    output: "",
+    error: "",
+    started_at: 1000,
+    finished_at: 0,
+    seq: 1,
+    ...overrides,
+  };
+}
+
+describe("@duet/core types & triage", () => {
+  test("importSourceLabel and isT3SyncedRun unify web and mobile conventions", () => {
+    expect(importSourceLabel("t3code:abc")).toBe("T3 Code");
+    expect(importSourceLabel("t3:abc")).toBe("T3 Code");
+    expect(importSourceLabel("codex:1")).toBe("Codex");
+    expect(importSourceLabel("claude:1")).toBe("Claude Code");
+    expect(importSourceLabel("opencode:1")).toBe("OpenCode");
+    expect(importSourceLabel("cursor:1")).toBe("Cursor");
+    expect(importSourceLabel("", "import")).toBe("Imported");
+    expect(importSourceLabel("", "imported")).toBe("Imported");
+    expect(isT3SyncedRun("t3:123")).toBe(true);
+    expect(isT3SyncedRun("t3code:123")).toBe(true);
+    expect(isT3SyncedRun("claude:123")).toBe(false);
+  });
+
+  test("workflowDisplay helpers handle both nested and flat metadata", () => {
+    const wf = {
+      file: "review.dcf",
+      valid: true,
+      error: "",
+      workflow: { name: "Review", description: "Code review", cwd: ".", steps: [] },
+    };
+    expect(workflowDisplayName(wf)).toBe("Review");
+    expect(workflowDisplayDescription(wf)).toBe("Code review");
+    expect(workflowStepCount(wf)).toBe(0);
+  });
+
+  test("triage helpers classify run states, tones, settled, and stage visibility", () => {
+    expect(isRunSettled({ archived: false, settled_at: 0 })).toBe(false);
+    expect(isRunSettled({ archived: true })).toBe(true);
+    expect(isRunSettled({ settled_at: 123 })).toBe(true);
+
+    expect(isRunActiveOnStage(mkRun({ status: "running" }), 5000)).toBe(true);
+    expect(isRunActiveOnStage(mkRun({ thread_kind: "subagent" }), 5000)).toBe(false);
+    expect(isRunActiveOnStage(mkRun({ snoozed_until: 9000 }), 5000)).toBe(false);
+    expect(isRunActiveOnStage(mkRun({ vault_archived_at: 100 }), 5000)).toBe(false);
+
+    expect(classifyRunState({ status: "waiting_input" })).toBe("input");
+    expect(classifyRunState({ status: "rate_limited" })).toBe("limited");
+    expect(classifyRunState({ status: "pending" })).toBe("working");
+    expect(classifyRunState({ status: "completed", woke_from_snooze: true })).toBe("woke");
+    expect(computeRunStatusTone({ status: "waiting_input" })).toBe("warn");
+    expect(computeRunStatusTone({ status: "running" })).toBe("accent");
+    expect(computeRunStatusTone({ status: "failed" })).toBe("err");
+    expect(computeRunStatusTone({ status: "completed" })).toBe("ok");
+    expect(isRunActive({ status: "completed" }, true)).toBe(true);
+    expect(isRunWaiting({ status: "completed" }, true)).toBe(true);
+    expect(isRunWaiting({ status: "running" }, false)).toBe(false);
+  });
+
+  test("cleanSnippet, formatAgo, runDisplayTitle, normalizeWorkspaceSlug, wsDigitForIndex", () => {
+    const now = 1_700_000_000_000;
+    expect(cleanSnippet("<tag>Hello</tag> [Attached image: a.png](/x)   world")).toBe("Hello world");
+    expect(formatAgo(0, now)).toBe("");
+    expect(formatAgo(now - 1_000, now)).toBe("now");
+    expect(formatAgo(now - 120_000, now)).toBe("2m");
+    expect(formatAgo(now - 7_200_000, now)).toBe("2h");
+    expect(formatAgo(now - 172_800_000, now)).toBe("2d");
+    expect(runDisplayTitle({ title: "", prompt: "<b>Fix bug</b>" })).toBe("Fix bug");
+    expect(normalizeWorkspaceSlug("  My App!! ")).toBe("my-app");
+    expect(wsDigitForIndex(0, true)).toBe(0);
+    expect(wsDigitForIndex(0, false)).toBe(1);
+  });
+});
+
+describe("@duet/core stream", () => {
+  test("mergeStreamBatch coalesces chunks, preserves events[] ref, and synthesizes placeholders", () => {
+    const existing: EventRecord[] = [
+      { id: 1, run_id: "r1", step_id: "s1", kind: "info", text: "init", ts: 10 },
+    ];
+    const res = mergeStreamBatch(
+      "r1",
+      existing,
+      [mkStep({ run_id: "r1", step_id: "s1", output: "A" })],
+      [
+        { id: 2, run_id: "r1", step_id: "s1", kind: "chunk", text: "B", ts: 20 },
+        { id: 3, run_id: "r1", step_id: "steer_1", kind: "chunk", text: "Hi", ts: 30 },
+      ],
+      { defaultProvider: "codex" },
+    );
+    expect(res).not.toBeNull();
+    expect(res!.nextEvents).toBe(existing);
+    expect(res!.nextSteps[0].output).toBe("AB");
+    expect(res!.synthesizedPlaceholder).toBe(true);
+    expect(res!.nextSteps[1].title).toBe("Reply");
+    expect(res!.nextSteps[1].output).toBe("Hi");
+  });
+
+  test("applyBatchToDetail, pruneDetailsMap, shallowRecordEquals", () => {
+    const detail: RunDetailResponse = {
+      run: mkRun({ id: "r1", updated_at: 100 }),
+      steps: [mkStep({ step_id: "opt-1", prompt: "go" })],
+      events: [],
+    };
+    const patched = applyBatchToDetail(detail, [
+      { id: 1, run_id: "r1", step_id: "steer_5", kind: "steer", text: "go", ts: 200 },
+      { id: 2, run_id: "r1", step_id: "steer_5", kind: "chunk", text: "ok", ts: 210 },
+      { id: 3, run_id: "r1", step_id: "steer_5", kind: "run_completed", text: "", ts: 220 },
+    ]);
+    expect(patched).not.toBeNull();
+    expect(patched!.next.steps[0].step_id).toBe("steer_5");
+    expect(patched!.next.steps[0].output).toBe("ok");
+    expect(patched!.next.run.status).toBe("completed");
+
+    const pruned = pruneDetailsMap(
+      {
+        a: { run: mkRun({ id: "a", updated_at: 10 }), steps: [], events: [] },
+        b: { run: mkRun({ id: "b", updated_at: 20 }), steps: [], events: [] },
+        c: { run: mkRun({ id: "c", updated_at: 30 }), steps: [], events: [] },
+      },
+      ["a"],
+      2,
+    );
+    expect(Object.keys(pruned).sort()).toEqual(["a", "c"]);
+    expect(shallowRecordEquals({ x: 1 }, { x: 1 })).toBe(true);
+    expect(shallowRecordEquals({ x: 1 }, { x: 2 })).toBe(false);
+  });
+});
+
+describe("@duet/core activity", () => {
+  test("normalizes thoughts, groups Read runs, filters visibility & approvals, and flattens", () => {
+    const events: EventRecord[] = [
+      { id: 1, run_id: "r1", step_id: "s1", kind: "thought", text: "Check ", ts: 10 },
+      { id: 2, run_id: "r1", step_id: "s1", kind: "thought", text: "code.", ts: 20 },
+      { id: 3, run_id: "r1", step_id: "s1", kind: "tool", text: "read_file a.ts", ts: 30 },
+      { id: 4, run_id: "r1", step_id: "s1", kind: "tool", text: "read_file b.ts", ts: 40 },
+      { id: 5, run_id: "r1", step_id: "s1", kind: "tool", text: "read_file c.ts", ts: 50 },
+      { id: 6, run_id: "r1", step_id: "s1", kind: "command", text: "$ bun test\nexit code 1", ts: 60 },
+    ];
+    const prompt: RunPromptRecord = {
+      id: "p1",
+      run_id: "r1",
+      step_id: "s1",
+      title: "Approve command",
+      description: "rm -rf dist",
+      spec_json: '{"questions":[{"id":"decision","options":["Allow once","Deny"]}]}',
+      status: "answered",
+      response_json: '{"answers":{"decision":"Deny"}}',
+      is_secret: false,
+      created_at: 55,
+      answered_at: 56,
+    };
+    expect(isToolApprovalPrompt(prompt)).toBe(true);
+    expect(summarizeApprovalPrompt(prompt)).toEqual({ badge: "Deny", tone: "err" });
+
+    const norm = normalizeTimeline(events, [prompt]);
+    expect(norm.length).toBe(6);
+    expect(groupConsecutiveToolRuns(norm)[1].groupLabel).toBe("Read ×3");
+    expect(filterTimelineByVisibility(norm, "hide_ok").length).toBe(3); // thought + denied approval + failed cmd
+    expect(filterTimelineItems(norm, "zen", "approval")).toHaveLength(1);
+
+    const flat = normalizeFlatActivityTimeline(events);
+    expect(flat).toHaveLength(3);
+    expect(flat[1].groupLabel).toBe("Read ×3");
+    expect(flat[2].exitCode).toBe(1);
+  });
+});
+
+describe("@duet/core snippets & pr", () => {
+  test("snippet parsing, normalization, and upsert", () => {
+    expect(normalizeSnippetName(" /Fix Bugs!! ")).toBe("fix-bugs");
+    const up = upsertPromptSnippet([{ name: "a", body: "old" }], "A", "new");
+    expect(up?.next).toEqual([{ name: "a", body: "new" }]);
+    expect(parsePromptSnippets(JSON.stringify(up?.next))).toEqual([{ name: "a", body: "new" }]);
+    expect(parseMobileSnippets(null)).toEqual(DEFAULT_MOBILE_SNIPPETS);
+  });
+
+  test("PR URL & gh CLI extraction, detail extraction, state & checks summary", () => {
+    expect(normalizePrUrl("org/repo", "42")).toBe("https://github.com/org/repo/pull/42");
+    expect(parsePrUrl("https://github.com/org/repo/pull/42/files")?.number).toBe("42");
+    const refs = extractPrReferences(
+      "See https://github.com/org/repo/pull/7 and `gh pr checks -R org/repo #8` and `gh pr view 9 -R org/repo`",
+    );
+    expect(refs.map((r) => prCacheKey(r))).toEqual(["org/repo#7", "org/repo#8", "org/repo#9"]);
+
+    const detail: RunDetailResponse = {
+      run: mkRun(),
+      steps: [mkStep({ output: "Opened https://github.com/a/b/pull/12" })],
+      events: [
+        {
+          id: 1,
+          run_id: "r1",
+          step_id: "s1",
+          kind: "pr_opened",
+          text: JSON.stringify({ url: "https://github.com/a/b/pull/11", title: "Feat", draft: true }),
+          ts: 1,
+        },
+      ],
+    };
+    const fromDetail = extractPrsFromDetail(detail);
+    expect(fromDetail).toHaveLength(2);
+    expect(fromDetail[0].titleHint).toBe("Feat");
+    expect(fromDetail[0].draftHint).toBe(true);
+    expect(prAuthorLogin({ login: "alice" })).toBe("alice");
+    expect(prAuthorLogin("bob")).toBe("bob");
+
+    const info = {
+      state: "OPEN",
+      is_draft: false,
+      checks: [{ name: "ci", state: "FAILURE", bucket: "fail", workflow: "ci", link: "" }],
+      checks_pass: 0,
+      checks_fail: 1,
+      checks_pending: 0,
+    } as PrInspectResponse;
+    expect(prStateLabel(prStateKind(info))).toBe("Open");
+    expect(prChecksSummary(info)).toEqual({ tone: "fail", label: "1 failed" });
+    expect(prChecksSummary(info, { includePassRatio: true })).toEqual({
+      tone: "fail",
+      label: "1 failed · 0/1",
+    });
+  });
+});
+
+describe("@duet/core api", () => {
+  test("createCoreApi builds transport requests cleanly with platform defaults", async () => {
+    const calls: Array<{ path: string; opts?: CoreRequestOptions }> = [];
+    const transport = async <T>(path: string, opts?: CoreRequestOptions): Promise<T> => {
+      calls.push({ path, opts });
+      return { ok: true } as T;
+    };
+
+    const api = createCoreApi(transport, {
+      defaultWorkspace: "home",
+      defaultApproveGitHooks: false,
+      defaultHtmlPreviewWidth: 640,
+    });
+
+    await api.createRun({ prompt: "hi", provider: "claude" });
+    expect(calls[0].path).toBe("/api/runs");
+    expect(calls[0].opts?.method).toBe("POST");
+    expect((calls[0].opts?.body as Record<string, unknown>).workspace).toBe("home");
+
+    await api.gitSyncAction("push", { dir: "/tmp/repo" });
+    expect(calls[1].path).toBe("/api/git/push");
+    expect((calls[1].opts?.body as Record<string, unknown>).approve_hooks).toBe(false);
+
+    await api.guestState("tok-1");
+    expect(calls[2].opts?.headers).toEqual({ "X-Guest-Token": "tok-1" });
+
+    await api.prInspect({ url: "https://github.com/a/b/pull/1", diff: true, logs: true });
+    expect(calls[3].path).toContain("/api/prs/inspect?");
+    expect(calls[3].path).toContain("diff=1");
+    expect(calls[3].path).toContain("logs=1");
+  });
+
+  test("createHostBoundCoreApi dispatches per host with leading host arg", async () => {
+    const seen: Array<{ host: string; path: string }> = [];
+    const bound = createHostBoundCoreApi<{ id: string }>(
+      (host) => async <T>(path: string) => {
+        seen.push({ host: host.id, path });
+        return { ok: true } as T;
+      },
+    );
+
+    const h1 = { id: "host-a" };
+    const h2 = { id: "host-b" };
+    await bound.wakeRun(h1, "run/1");
+    await bound.wakeRun(h2, "run/2");
+    expect(seen).toEqual([
+      { host: "host-a", path: "/api/runs/run%2F1/wake" },
+      { host: "host-b", path: "/api/runs/run%2F2/wake" },
+    ]);
+  });
+});
