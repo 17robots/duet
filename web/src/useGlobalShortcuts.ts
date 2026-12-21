@@ -487,16 +487,14 @@ export function attachGlobalShortcutsAndLifecycle(
       ) {
         return;
       }
+      if (deps.overviewMode()) {
+        // Handled by WorkspaceNavigator (staged Esc: jump-row -> blur search -> clear filters -> close)
+        return;
+      }
       if (deps.inboxVisible() && !deps.vtabsPinned()) {
         e.preventDefault();
         e.stopPropagation();
         deps.dismissUnpinnedInbox(320);
-        return;
-      }
-      if (deps.overviewMode()) {
-        e.preventDefault();
-        e.stopPropagation();
-        deps.setOverviewMode(false);
         return;
       }
       if (deps.zenFocusMode()) {
