@@ -74,7 +74,6 @@ const SLASH_TOOL_MAP: Record<string, ToolId> = {
   "/terminal": "terminal",
   "/term": "terminal",
   "/preview": "preview",
-  "/lab": "lab",
   "/devices": "devices",
   "/screen": "screen",
 };
@@ -112,7 +111,6 @@ const BUILTIN_SLASH_SUGGESTIONS: ReadonlyArray<{
     ["diff", "/diff", "Open Git / jj / PRs / Radar"],
     ["terminal", "/terminal", "Open live PTY terminal"],
     ["preview", "/preview", "Open Live Dev Preview browser"],
-    ["lab", "/lab", "Open Polyglot Code Lab"],
     ["devices", "/devices", "Open Android Device Hub"],
     ["overview", "/overview", "Zoom out to Workspace Overview"],
     ["settings", "/settings", "Open Settings & Controls"],

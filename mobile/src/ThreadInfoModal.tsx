@@ -14,6 +14,8 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, openSafeExternalUrl } from "./api";
+import { INFO_INSPECT_TOOLS } from "./AppSheets";
+import type { ToolId } from "./MobileContexts";
 import { PrReviewView } from "./PrReviewView";
 import {
   PR_PENDING_POLL_MS,
@@ -67,6 +69,7 @@ export interface ThreadInfoModalProps {
   onSelectRun: (run: RunRecord) => void;
   onNewSideChat?: () => void;
   onOpenDiff?: () => void;
+  onOpenTool?: (tool: ToolId) => void;
   onFixCi?: (prompt: string) => void;
 }
 
@@ -134,6 +137,7 @@ export function ThreadInfoModal({
   onSelectRun,
   onNewSideChat,
   onOpenDiff,
+  onOpenTool,
   onFixCi,
 }: ThreadInfoModalProps) {
   const { theme } = useTheme();
@@ -1037,6 +1041,38 @@ export function ThreadInfoModal({
             </View>
 
             <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
+              {/* 0. Code & Changes (Files + Diff & PRs) */}
+              {onOpenTool && (
+                <View style={styles.section}>
+                  <View style={styles.secHead}>
+                    <Text style={[styles.secTitle, { color: theme.textSoft }]}>Code &amp; Changes</Text>
+                  </View>
+                  <View style={styles.toolChipGrid}>
+                    {INFO_INSPECT_TOOLS.map((t) => (
+                      <Pressable
+                        key={t.id}
+                        style={[
+                          styles.toolChip,
+                          { borderColor: theme.border, backgroundColor: theme.bgCard },
+                        ]}
+                        onPress={() => {
+                          void Haptics.selectionAsync();
+                          onClose();
+                          onOpenTool(t.id);
+                        }}
+                      >
+                        <Text style={[styles.toolChipBadge, { color: theme.textMuted }]}>
+                          {t.badge}
+                        </Text>
+                        <Text style={[styles.toolChipTitle, { color: theme.text }]} numberOfLines={1}>
+                          {t.title}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )}
+
               {/* 1. Pull Requests */}
               <View style={styles.section}>
                 <View style={styles.secHead}>
@@ -1357,6 +1393,32 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   secActTxt: { fontSize: 11.5, fontWeight: "600" },
+  toolChipGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  toolChip: {
+    width: "48%",
+    flexGrow: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  toolChipBadge: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontFamily: MONO_FONT,
+  },
+  toolChipTitle: {
+    fontSize: 13,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
   emptyTxt: { fontSize: 12.5 },
   rowCard: {
     flexDirection: "row",

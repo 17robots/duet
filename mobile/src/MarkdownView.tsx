@@ -250,11 +250,9 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
 const CodeBlock = memo(function CodeBlock({
   lang,
   code,
-  onRunInLab,
 }: {
   lang?: string;
   code: string;
-  onRunInLab?: (lang: string, code: string) => void;
 }) {
   const { theme } = useTheme();
   const [copied, setCopied] = useState(false);
@@ -291,17 +289,6 @@ const CodeBlock = memo(function CodeBlock({
       <View style={[styles.codeHeader, { borderBottomColor: theme.border }]}>
         <Text style={[styles.codeLang, { color: theme.textMuted }]}>{lang || "code"}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-          {onRunInLab && lang && !/^(text|txt|markdown|md|diff|json|yaml|toml)$/i.test(lang) ? (
-            <Pressable
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onRunInLab(lang, code);
-              }}
-              hitSlop={8}
-            >
-              <Text style={[styles.codeCopy, { color: theme.accent }]}>▶ Lab</Text>
-            </Pressable>
-          ) : null}
           <Pressable onPress={() => setWrapped((v) => !v)} hitSlop={8}>
             <Text style={[styles.codeCopy, { color: wrapped ? theme.accent : theme.textMuted }]}>
               Wrap
@@ -606,20 +593,18 @@ const MarkdownBlockView = memo(
     host,
     onOpenFile,
     onPreviewImage,
-    onRunInLab,
   }: {
     block: Block;
     theme: ReturnType<typeof useTheme>["theme"];
     host?: PairedHost;
     onOpenFile?: (path: string, line?: number) => void;
     onPreviewImage?: (source: AuthImageSource, alt: string) => void;
-    onRunInLab?: (lang: string, code: string) => void;
   }) {
     const renderInline = (input: string) =>
       renderInlineNodes(input, theme, onOpenFile, host?.activeUrl);
 
     if (b.type === "code") {
-      return <CodeBlock lang={b.lang} code={b.text} onRunInLab={onRunInLab} />;
+      return <CodeBlock lang={b.lang} code={b.text} />;
     }
     if (b.type === "duet_ask") {
       return (
@@ -795,7 +780,6 @@ const MarkdownBlockView = memo(
     prev.host?.token === next.host?.token &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onPreviewImage === next.onPreviewImage &&
-    prev.onRunInLab === next.onRunInLab &&
     blockEqual(prev.block, next.block),
 );
 
@@ -824,13 +808,11 @@ export const MarkdownView = memo(function MarkdownView({
   host,
   onOpenFile,
   onPreviewImage,
-  onRunInLab,
 }: {
   text: string;
   host?: PairedHost;
   onOpenFile?: (path: string, line?: number) => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
-  onRunInLab?: (lang: string, code: string) => void;
 }) {
   const { theme } = useTheme();
   const prefixCacheRef = useRef<{ prefix: string; blocks: Block[]; isSplitPrefix: boolean }>({
@@ -888,7 +870,6 @@ export const MarkdownView = memo(function MarkdownView({
           host={host}
           onOpenFile={onOpenFile}
           onPreviewImage={onPreviewImage}
-          onRunInLab={onRunInLab}
         />
       ))}
     </View>

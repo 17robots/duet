@@ -937,7 +937,7 @@ export const OverviewScreen = memo(
               />
             );
           })}
-          {(["chat", "side", "term", "files", "diff", "web", "lab", "scr", "dev"] as const).map((k) => {
+          {(["chat", "side", "term", "files", "diff", "web", "scr", "dev"] as const).map((k) => {
             const on = kindFilter === k;
             const cnt = kindCounts[k];
             if (cnt === 0 && !on) return null;

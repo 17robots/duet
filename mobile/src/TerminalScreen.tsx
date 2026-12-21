@@ -19,6 +19,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeTerminalStream, type TerminalStreamHandle } from "./api";
+import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, SshHostItem, TerminalInfo } from "./types";
 
@@ -728,7 +729,7 @@ export function TerminalScreen({
         {/* Multi-Terminal Tab Bar & SSH Launcher */}
         {(allTerms.length > 0 || sshHosts.length > 0) && (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 5, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, alignItems: "center" }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, alignItems: "center" }} {...HORIZONTAL_SWIPE_LOCK_PROPS}>
               {allTerms.map((t, i) => {
                 const active = term?.id === t.id;
                 return (
@@ -799,6 +800,7 @@ export function TerminalScreen({
             showsHorizontalScrollIndicator={false}
             style={{ flexGrow: 0, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
             contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6 }}
+            {...HORIZONTAL_SWIPE_LOCK_PROPS}
           >
             {sshHosts.map((h, idx) => (
               <Pressable
@@ -890,6 +892,7 @@ export function TerminalScreen({
               showsHorizontalScrollIndicator={false}
               contentContainerStyle={styles.quickKeys}
               keyboardShouldPersistTaps="always"
+              {...HORIZONTAL_SWIPE_LOCK_PROPS}
             >
               {[
                 { label: "Ctrl+C", data: "\x03" },

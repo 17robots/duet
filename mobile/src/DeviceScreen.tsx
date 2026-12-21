@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
+import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { DeviceInfo, PairedHost } from "./types";
 import { pressStyle } from "./ui";
@@ -161,6 +162,7 @@ export function DeviceScreen({
         showsHorizontalScrollIndicator={false}
         style={s.bar}
         contentContainerStyle={{ paddingHorizontal: 10, gap: 6, alignItems: "center" }}
+        {...HORIZONTAL_SWIPE_LOCK_PROPS}
       >
         <Pressable onPress={() => void loadDevices()} style={s.chip}>
           <Text style={s.chipTxt}>↻ Scan</Text>

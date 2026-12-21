@@ -20,6 +20,7 @@ import {
 import * as Clipboard from "expo-clipboard";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
+import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type {
   ComputerScreenshotResponse,
@@ -280,6 +281,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         showsHorizontalScrollIndicator={false}
         style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
         contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}
+        {...HORIZONTAL_SWIPE_LOCK_PROPS}
       >
         {(["observe", "confirm", "auto"] as const).map((m) => {
           const active = (status?.safety_mode || "observe") === m;
@@ -411,7 +413,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
               <Text style={[styles.ctrlTxt, { color: theme.accentText }]}>Type</Text>
             </Pressable>
           </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} {...HORIZONTAL_SWIPE_LOCK_PROPS}>
             {["Return", "Escape", "Tab", "BackSpace", "ctrl+c", "ctrl+v", "alt+F4"].map((k) => (
               <Pressable
                 key={k}

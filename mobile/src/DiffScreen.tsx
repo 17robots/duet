@@ -19,6 +19,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi } from "./api";
 import { IssuesBrowserView } from "./IssuesBrowserView";
 import { PrReviewView } from "./PrReviewView";
+import { HORIZONTAL_SWIPE_LOCK_PROPS, lockHorizontalSwipe } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import { contrastOnFill } from "./ui";
 import type {
@@ -587,7 +588,7 @@ export function DiffScreen({
       )}
 
       <View style={[styles.subBar, { borderBottomColor: theme.border }]}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, minWidth: 0 }} {...HORIZONTAL_SWIPE_LOCK_PROPS}>
         <View style={[styles.segWrap, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
           <Pressable
             style={[styles.segBtn, subTab === "changes" && { backgroundColor: theme.bgElevated }]}
@@ -1129,7 +1130,14 @@ export function DiffScreen({
             {diffToRender ? (
               <View style={[styles.diffBox, { backgroundColor: theme.bgCode, borderColor: theme.border }]}>
                 <ScrollView nestedScrollEnabled style={{ maxHeight: 460 }}>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                  <ScrollView
+                    horizontal
+                    scrollEnabled={diffCanvasWidth > winWidth - 24}
+                    showsHorizontalScrollIndicator={false}
+                    onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+                    onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                    onMomentumScrollEnd={() => lockHorizontalSwipe(false)}
+                  >
                     <View style={{ width: diffCanvasWidth, padding: 10 }}>
                       {diffLines.map((line, idx) => renderDiffLine(line, idx))}
                     </View>

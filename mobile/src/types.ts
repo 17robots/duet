@@ -39,7 +39,7 @@ export interface MobileAppSettings extends Partial<AppSettings> {
   [key: string]: unknown;
 }
 
-export type WorkspacePaneKind = "term" | "files" | "diff" | "preview" | "lab" | "screen" | "devices";
+export type WorkspacePaneKind = "term" | "files" | "diff" | "preview" | "screen" | "devices";
 
 export interface WorkspacePaneItem {
   id: string;
@@ -48,5 +48,4 @@ export interface WorkspacePaneItem {
   title: string;
   terminalId?: string;
   fileJump?: { dir: string; path: string; line: number };
-  labInitial?: { lang: string; code: string };
 }
