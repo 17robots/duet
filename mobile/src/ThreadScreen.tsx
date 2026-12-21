@@ -95,6 +95,7 @@ import {
   type SkillInfo,
   type StepRecord,
   type WorkflowFileInfo,
+  type WorkspacePaneItem,
 } from "./types";
 
 interface ThreadScreenProps {
@@ -110,6 +111,8 @@ interface ThreadScreenProps {
   workspaces: string[];
   activeWorkspace: string;
   wsColumns: RunRecord[];
+  activeWsPanes?: WorkspacePaneItem[];
+  onSelectPane?: (pane: WorkspacePaneItem) => void;
   draftWorkspace: string;
   issues?: IssueSummary[];
   activeRace?: {
@@ -149,7 +152,6 @@ interface ThreadScreenProps {
   onStartSideChat?: (parentRun: RunRecord, turnContext?: string) => void;
   onParkRun?: (runId: string) => void;
   isParked?: boolean;
-  onOpenGroupModal?: (run: RunRecord) => void;
   onClearDraftParent?: () => void;
   onStartRace: (payload: {
     workspace: string;
@@ -1370,6 +1372,8 @@ export const ThreadScreen = memo(function ThreadScreen({
   workspaces,
   activeWorkspace,
   wsColumns,
+  activeWsPanes = [],
+  onSelectPane,
   draftWorkspace,
   issues = [],
   activeRace = null,
@@ -1391,7 +1395,6 @@ export const ThreadScreen = memo(function ThreadScreen({
   onStartSideChat,
   onParkRun,
   isParked = false,
-  onOpenGroupModal,
   onClearDraftParent,
   onStartRace,
   onVerifyRace,
@@ -1911,6 +1914,8 @@ export const ThreadScreen = memo(function ThreadScreen({
   drawerWidthRef.current = drawerWidth;
   const wsColumnsRef = useRef(wsColumns);
   wsColumnsRef.current = wsColumns;
+  const activeWsPanesRef = useRef(activeWsPanes);
+  activeWsPanesRef.current = activeWsPanes;
   const runIdRef = useRef(run?.id ?? null);
   runIdRef.current = run?.id ?? null;
   const scrollLockedRef = useRef(scrollLocked);
@@ -1925,7 +1930,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       },
       onPanResponderMove: (_evt, gs) => {
         if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2) {
-          const canGlide = wsColumnsRef.current.length >= 2;
+          const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
           onDragStageXRef.current?.(canGlide ? gs.dx * 0.72 : gs.dx * 0.22);
         }
       },
@@ -2016,15 +2021,21 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   const neighborLabelForDir = (delta: -1 | 1): string => {
     const cols = wsColumnsRef.current;
-    if (cols.length < 2) return "";
+    const panes = activeWsPanesRef.current;
+    const total = cols.length + panes.length;
+    if (total < 2) return "";
     const curId = runIdRef.current;
     const idx = curId ? cols.findIndex((c) => c.id === curId) : -1;
     const nextIdx =
       idx < 0
         ? delta > 0
           ? 0
-          : cols.length - 1
-        : (idx + delta + cols.length) % cols.length;
+          : total - 1
+        : (idx + delta + total) % total;
+    if (nextIdx >= cols.length) {
+      const p = panes[nextIdx - cols.length];
+      return p ? p.title : "";
+    }
     const target = cols[nextIdx];
     if (!target) return "";
     return (target.title || "").trim() || parseUserTextAndImages(target.prompt).text.slice(0, 26) || "Thread";
@@ -2067,7 +2078,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           return;
         }
         const winW = winWidthRef.current;
-        const canGlide = wsColumnsRef.current.length >= 2;
+        const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
         const visualDx = canGlide
           ? Math.max(-winW * 0.45, Math.min(winW * 0.45, gs.dx * 0.85))
           : Math.max(-44, Math.min(44, gs.dx * 0.22));
@@ -2108,7 +2119,7 @@ export const ThreadScreen = memo(function ThreadScreen({
 
         const winW = winWidthRef.current;
         const threshold = Math.min(92, winW * 0.22);
-        const canGlide = wsColumnsRef.current.length >= 2;
+        const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
         if (canGlide && (gs.dx <= -threshold || (gs.vx < -0.35 && gs.dx < -22))) {
           void Haptics.selectionAsync();
           onGlideRef.current(1, true);
@@ -4480,8 +4491,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       {/* Live Thinking / Streaming Progress Shimmer */}
       {isRunning && <ThinkingBar color={theme.accent} trackColor={theme.border} />}
 
-      {/* Horizontal Workspace Column Strip (auto-centers active thread pill) */}
-      {wsColumns.length > 1 && (
+      {/* Horizontal Workspace Column Strip (threads + open workspace panes) */}
+      {wsColumns.length + activeWsPanes.length > 1 && (
         <View style={[styles.stripColBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
           <ScrollView
             ref={stripScrollRef}
@@ -4530,6 +4541,32 @@ export const ThreadScreen = memo(function ThreadScreen({
                 </Pressable>
               );
             })}
+            {activeWsPanes.map((pane) => (
+              <Pressable
+                key={pane.id}
+                style={({ pressed }) => [
+                  styles.stripColPill,
+                  { borderColor: theme.border },
+                  pressStyle(pressed, 0.95),
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onSelectPane?.(pane);
+                }}
+              >
+                <Text
+                  style={{ fontSize: 9, fontWeight: "700", color: theme.ok, textTransform: "uppercase" }}
+                >
+                  {pane.kind}
+                </Text>
+                <Text
+                  style={[styles.stripColTxt, { color: theme.textMuted }]}
+                  numberOfLines={1}
+                >
+                  {pane.title}
+                </Text>
+              </Pressable>
+            ))}
             <Pressable
               style={({ pressed }) => [
                 styles.stripColAdd,
@@ -6147,19 +6184,6 @@ export const ThreadScreen = memo(function ThreadScreen({
                   >
                     <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
                       {isParked ? "Unpark Thread" : "Park Thread (Hide from Strip)"}
-                    </Text>
-                  </Pressable>
-                )}
-                {onOpenGroupModal && (
-                  <Pressable
-                    style={[styles.sheetRow, { borderBottomColor: theme.border }]}
-                    onPress={() => {
-                      setMenuOpen(false);
-                      deferModal(() => onOpenGroupModal(run));
-                    }}
-                  >
-                    <Text style={[styles.sheetRowTxt, { color: theme.text }]}>
-                      Assign Thread Group…
                     </Text>
                   </Pressable>
                 )}

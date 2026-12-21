@@ -144,8 +144,20 @@
    (mobile < 768px applies padding-left to all full-width columns below) */
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .tp-header,
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .pane-header,
-.strip-stage:not(.nav-pinned) .zen-layer .tp-header {
+.strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .cu-head,
+.strip-stage:not(.nav-pinned) .zen-stage .tp-header,
+.strip-stage:not(.nav-pinned) .zen-stage .pane-header,
+.strip-stage:not(.nav-pinned) .zen-stage .cu-head {
   padding-left: 74px;
+}
+
+.strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .tp-header,
+.strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .pane-header,
+.strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .cu-head,
+.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .tp-header,
+.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .pane-header,
+.strip-stage:not(.nav-pinned).has-float-badge .zen-stage .cu-head {
+  padding-left: 94px;
 }
 
 .nav-float-btn {
@@ -1505,11 +1517,43 @@
   }
 
   .tp-header .tp-drag-grip,
-  .tp-header .tp-elapsed,
-  .tp-header .tp-diff-pill,
-  .tp-header .tp-turns-btn,
-  .tp-header .tp-ws-pill,
-  .tp-header .tp-proj-pill {
+  .tp-header .status-dur,
+  .tp-header .tp-diffstat-pill,
+  .tp-header .turns-outline-btn,
+  .tp-header .proj-tag {
     display: none !important;
   }
+}
+
+/* === NAVIGATOR DRAG-AND-DROP FEEDBACK === */
+.nav-ws-group.is-drop-target {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border-radius: 8px;
+  outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.nav-ov-row.is-drop-target {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-1));
+}
+
+.nav-item.is-drop-col,
+.nav-ov-tile.is-drop-col {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.nav-ws-group.is-dragging-ws,
+.nav-ov-row.is-dragging-ws {
+  opacity: 0.45;
+}
+
+.nav-ws-group.is-drop-ws-before,
+.nav-ov-row.is-drop-ws-before {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+}
+
+.nav-ws-group.is-drop-ws-after,
+.nav-ov-row.is-drop-ws-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
 }

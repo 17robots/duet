@@ -45,11 +45,13 @@ import { PreviewScreen } from "./PreviewScreen";
 import { clearPrInspectCache } from "./prUtils";
 import { TerminalScreen } from "./TerminalScreen";
 import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
-import { ThreadGroupManagerModal } from "./ThreadExtrasModals";
 import { ThreadScreen } from "./ThreadScreen";
 import { deferModal, pressStyle, PulseDot, SheetModal } from "./ui";
 import {
+  classifyMobileRunState,
   importSourceLabel,
+  isMobileRunActive,
+  isMobileRunWaiting,
   isRunActiveOnStage,
   type EventRecord,
   type IssueSummary,
@@ -62,7 +64,6 @@ import {
   type RunSearchHit,
   type StepRecord,
   type SyncStatePayload,
-  type ThreadGroupRecord,
   type WorkflowFileInfo,
   type WorkspacePaneItem,
   type WorkspacePaneKind,
@@ -220,10 +221,8 @@ function DuetMobileInner() {
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [drawerSubFilter, setDrawerSubFilter] = useState<"all" | "running" | "waiting" | "unread">("all");
+  const [drawerSubFilter, setDrawerSubFilter] = useState<"all" | "active" | "waiting">("all");
   const [drawerSort, setDrawerSort] = useState<"updated" | "created">("updated");
-  const [threadGroups, setThreadGroups] = useState<ThreadGroupRecord[]>([]);
-  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string | null>(null);
   const [draftAppendText, setDraftAppendText] = useState("");
   const [labInitial, setLabInitial] = useState<{ lang?: string; code?: string } | null>(null);
   const openControlsOn = useCallback((tab: ControlsTab) => {
@@ -449,8 +448,6 @@ function DuetMobileInner() {
   const openRunByIdRef = useRef<(runId: string) => void>(() => {});
   const [recentRunIds, setRecentRunIds] = useState<string[]>([]);
   const [draftSideContext, setDraftSideContext] = useState<{ parentTitle: string; context: string } | null>(null);
-  const [groupModalOpen, setGroupModalOpen] = useState(false);
-  const [groupAssignRun, setGroupAssignRun] = useState<RunRecord | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<Record<string, RunSearchHit>>({});
   const [vaultRuns, setVaultRuns] = useState<RunRecord[]>([]);
@@ -769,18 +766,31 @@ function DuetMobileInner() {
     }),
   ).current;
 
-  // Swipe right from left edge inside a workspace pane to open Navigator drawer, or glide horizontally across strip
+  // Swipe right from left edge inside a workspace pane to smoothly open Navigator drawer (1:1 parity with ThreadScreen)
+  const startDrawerDragRef = useRef(startDrawerDrag);
+  startDrawerDragRef.current = startDrawerDrag;
+  const updateDrawerDragRef = useRef(updateDrawerDrag);
+  updateDrawerDragRef.current = updateDrawerDrag;
+  const finishDrawerDragRef = useRef(finishDrawerDrag);
+  finishDrawerDragRef.current = finishDrawerDrag;
   const toolBackPan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (evt, gs) =>
-        evt.nativeEvent.pageX < 34 && gs.dx > 18 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.4,
+        evt.nativeEvent.pageX < 34 && gs.dx > 12 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2,
+      onPanResponderGrant: () => {
+        startDrawerDragRef.current();
+      },
+      onPanResponderMove: (_evt, gs) => {
+        const progress = Math.max(0, Math.min(1, gs.dx / drawerWidthRef.current));
+        updateDrawerDragRef.current(progress);
+      },
       onPanResponderRelease: (_evt, gs) => {
-        if (gs.dx > 48) {
-          void Haptics.selectionAsync();
-          setFileJump(null);
-          setActivePaneId(null);
-          setActiveTool(null);
-        }
+        const shouldOpen = gs.dx > drawerWidthRef.current * 0.22 || gs.vx > 0.38;
+        if (shouldOpen) void Haptics.selectionAsync();
+        finishDrawerDragRef.current(shouldOpen);
+      },
+      onPanResponderTerminate: () => {
+        finishDrawerDragRef.current(false);
       },
     }),
   ).current;
@@ -1361,15 +1371,7 @@ function DuetMobileInner() {
     }
   }, []);
 
-  // Load thread groups and handle notification tap → navigate to thread
-  useEffect(() => {
-    if (!activeHost) return;
-    void duetApi
-      .threadGroupsList(activeHost)
-      .then((res) => setThreadGroups(res.groups || []))
-      .catch(() => setThreadGroups([]));
-  }, [activeHost]);
-
+  // Handle notification tap → navigate to thread
   useEffect(() => {
     return subscribeNotificationTap((runId) => {
       openRunByIdRef.current(runId);
@@ -1899,8 +1901,7 @@ function DuetMobileInner() {
     duetApi.clearRunsCache(activeHost);
     void syncHost(activeHost, { full: true, force: true, openRun: true });
     void registerPushForHost(activeHost);
-    void loadIssues(activeHost);
-  }, [activeHost, syncHost, loadIssues]);
+  }, [activeHost, syncHost]);
 
   // Refresh when opening Overview or Drawer if stale (> 1.5s), and refresh issues lazily (> 60s)
   useEffect(() => {
@@ -2112,16 +2113,16 @@ function DuetMobileInner() {
         } else if (ev.kind === "run_settled") {
           nextRun = { ...nextRun, archived: true, settled_at: ts, updated_at: ts };
         } else if (ev.kind === "run_restored") {
-          nextRun = { ...nextRun, archived: false, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
+          nextRun = { ...nextRun, archived: false, settled_at: 0, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
         } else if (ev.kind === "run_snoozed") {
           const until = Number(ev.text) || ts + 3_600_000;
           nextRun = { ...nextRun, snoozed_until: until, updated_at: ts };
         } else if (ev.kind === "run_woke") {
-          nextRun = { ...nextRun, snoozed_until: 0, updated_at: ts };
+          nextRun = { ...nextRun, snoozed_until: 0, woke_from_snooze: true, updated_at: ts };
         } else if (ev.kind === "run_vault_archived") {
           nextRun = { ...nextRun, archived: true, vault_archived_at: ts, updated_at: ts };
         } else if (ev.kind === "run_vault_unarchived") {
-          nextRun = { ...nextRun, archived: false, vault_archived_at: 0, updated_at: ts };
+          nextRun = { ...nextRun, archived: false, settled_at: 0, vault_archived_at: 0, updated_at: ts };
         } else if (ev.kind === "workspace_moved" && ev.text) {
           nextRun = { ...nextRun, workspace: ev.text, updated_at: ts };
         } else if (ev.kind === "run_updated" && ev.text) {
@@ -2433,16 +2434,16 @@ function DuetMobileInner() {
               } else if (ev.kind === "run_settled") {
                 upd = { ...cur, archived: true, settled_at: ts, updated_at: ts };
               } else if (ev.kind === "run_restored") {
-                upd = { ...cur, archived: false, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
+                upd = { ...cur, archived: false, settled_at: 0, vault_archived_at: 0, snoozed_until: 0, updated_at: ts };
               } else if (ev.kind === "run_snoozed") {
                 const until = Number(ev.text) || ts + 3_600_000;
                 upd = { ...cur, snoozed_until: until, updated_at: ts };
               } else if (ev.kind === "run_woke") {
-                upd = { ...cur, snoozed_until: 0, updated_at: ts };
+                upd = { ...cur, snoozed_until: 0, woke_from_snooze: true, updated_at: ts };
               } else if (ev.kind === "run_vault_archived") {
                 upd = { ...cur, archived: true, vault_archived_at: ts, updated_at: ts };
               } else if (ev.kind === "run_vault_unarchived") {
-                upd = { ...cur, archived: false, vault_archived_at: 0, updated_at: ts };
+                upd = { ...cur, archived: false, settled_at: 0, vault_archived_at: 0, updated_at: ts };
               } else if (ev.kind === "workspace_moved" && ev.text) {
                 upd = { ...cur, workspace: ev.text, updated_at: ts };
               } else if (ev.kind === "run_updated" && ev.text) {
@@ -2489,6 +2490,18 @@ function DuetMobileInner() {
           scheduleDetailRefresh(createdRunInstant.parent_run_id, 160);
         }
         if (
+          ev.run_id &&
+          ev.run_id !== openRunIdRef.current &&
+          (ev.kind === "run_completed" ||
+            ev.kind === "run_failed" ||
+            ev.kind === "approval_needed" ||
+            ev.kind === "prompt_needed" ||
+            ev.kind === "rate_limited")
+        ) {
+          const rid = ev.run_id;
+          setUnreadRunIds((prev) => (prev[rid] ? prev : { ...prev, [rid]: true }));
+        }
+        if (
           AppState.currentState !== "active" &&
           (ev.kind === "run_completed" ||
             ev.kind === "approval_needed" ||
@@ -2521,6 +2534,9 @@ function DuetMobileInner() {
   const resetHostSessionState = useCallback(() => {
     setOpenRunId(null);
     setActiveTool(null);
+    setActivePaneId(null);
+    setWorkspacePanesByWs({});
+    setParkedRunIds({});
     setFileJump(null);
     setRuns([]);
     setIssues([]);
@@ -3414,15 +3430,6 @@ function DuetMobileInner() {
     [showBriefHud],
   );
 
-  const reloadThreadGroups = useCallback(() => {
-    const h = activeHostRef.current;
-    if (!h) return;
-    void duetApi
-      .threadGroupsList(h)
-      .then((res) => setThreadGroups(res.groups || []))
-      .catch(() => {});
-  }, []);
-
   const childrenByParent = useMemo(() => {
     const sides = new Map<string, RunRecord[]>();
     const subs = new Map<string, RunRecord[]>();
@@ -3459,15 +3466,9 @@ function DuetMobileInner() {
     const matchesDrawerFilters = (r: RunRecord) => {
       if (!inBucket(r)) return false;
       if (selectedWsFilter && (r.workspace || "home") !== selectedWsFilter) return false;
-      if (selectedGroupFilter && r.thread_group_id !== selectedGroupFilter) return false;
-      if (drawerSubFilter === "running" && r.status !== "running" && r.status !== "pending") return false;
-      if (
-        drawerSubFilter === "waiting" &&
-        r.status !== "waiting_approval" &&
-        r.status !== "waiting_input"
-      )
-        return false;
-      if (drawerSubFilter === "unread" && !unreadRunIds[r.id]) return false;
+      const isUnread = Boolean(unreadRunIds[r.id]);
+      if (drawerSubFilter === "active" && !isMobileRunActive(r, isUnread)) return false;
+      if (drawerSubFilter === "waiting" && !isMobileRunWaiting(r, isUnread)) return false;
       return true;
     };
     const visibleIds = new Set(runs.filter(matchesDrawerFilters).map((r) => r.id));
@@ -3496,7 +3497,6 @@ function DuetMobileInner() {
     vaultRuns,
     threadBucket,
     selectedWsFilter,
-    selectedGroupFilter,
     drawerSubFilter,
     drawerSort,
     parkedRunIds,
@@ -3525,21 +3525,23 @@ function DuetMobileInner() {
 
   // Cross-workspace background attention badge for ≡ drawer button (must be above early returns)
   const drawerBadge = useMemo(() => {
+    const now = Math.max(Date.now(), nowTick);
     let approval = 0;
     let failed = 0;
     let unread = 0;
     for (const r of runs) {
-      if (r.archived || r.thread_kind === "subagent") continue;
+      if (!isRunActiveOnStage(r, now) || parkedRunIds[r.id]) continue;
       if (r.id === openRunId && !activeTool) continue;
-      if (r.status === "waiting_approval") approval += 1;
-      else if (r.status === "failed") failed += 1;
+      const st = classifyMobileRunState(r);
+      if (st === "input" || st === "woke" || st === "limited") approval += 1;
+      else if (st === "failed") failed += 1;
       if (unreadRunIds[r.id]) unread += 1;
     }
     if (approval > 0) return { count: approval, tone: "err" as const };
     if (failed > 0) return { count: failed, tone: "warn" as const };
     if (unread > 0) return { count: unread, tone: "accent" as const };
     return { count: 0, tone: "warn" as const };
-  }, [runs, openRunId, activeTool, unreadRunIds]);
+  }, [runs, openRunId, activeTool, unreadRunIds, parkedRunIds, nowTick]);
 
   const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
   const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
@@ -3714,36 +3716,7 @@ function DuetMobileInner() {
     [activeHost, activeWsForTools, openControlsOn, openOverviewAnimated, setToolClearingJump, showBriefHud, startBlankChat, syncHost],
   );
 
-  if (booting) {
-    return (
-      <SafeAreaView
-        style={[styles.safe, { backgroundColor: theme.bg, justifyContent: "center", alignItems: "center" }]}
-      >
-        <ActivityIndicator color={theme.accent} />
-      </SafeAreaView>
-    );
-  }
-
-  if (!activeHost) {
-    return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
-        <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
-        <ConnectScreen
-          hosts={hosts}
-          activeHostId={activeHostId}
-          connected={connected}
-          pendingDeepLink={pendingDeepLink}
-          onClearPendingDeepLink={() => setPendingDeepLink(null)}
-          onSelectHost={handleSelectHost}
-          onHostAdded={handleHostAdded}
-          onRemoveHost={handleRemoveHost}
-          onHostUrlUpdated={handleHostUrlUpdated}
-        />
-      </SafeAreaView>
-    );
-  }
-
-  // Auto-discover running host terminals into their matching workspace strip (desktop <-> mobile parity)
+  // Auto-discover running host terminals into their matching workspace strip (must stay above early returns)
   useEffect(() => {
     if (!activeHost || !connected) return;
     let cancelled = false;
@@ -3799,6 +3772,173 @@ function DuetMobileInner() {
     return null;
   }, [activePaneId, workspacePanesByWs]);
 
+  const wsColumnsRef = useRef(wsColumns);
+  wsColumnsRef.current = wsColumns;
+  const activeWsPanesRef = useRef(activeWsPanes);
+  activeWsPanesRef.current = activeWsPanes;
+  const activePaneRef = useRef(activePane);
+  activePaneRef.current = activePane;
+  const winWidthRef = useRef(winWidth);
+  winWidthRef.current = winWidth;
+
+  const glideColumn = useCallback(
+    (delta: -1 | 1, interactive = false) => {
+      const stripItems: Array<
+        { type: "run"; run: RunRecord } | { type: "pane"; pane: WorkspacePaneItem }
+      > = [
+        ...wsColumnsRef.current.map((run) => ({ type: "run" as const, run })),
+        ...activeWsPanesRef.current.map((pane) => ({ type: "pane" as const, pane })),
+      ];
+      if (stripItems.length < 2) {
+        snapStageBackX();
+        return;
+      }
+      const curPane = activePaneRef.current;
+      const curOpenId = openRunIdRef.current;
+      const idx = curPane
+        ? stripItems.findIndex((it) => it.type === "pane" && it.pane.id === curPane.id)
+        : curOpenId
+          ? stripItems.findIndex((it) => it.type === "run" && it.run.id === curOpenId)
+          : -1;
+      const nextIdx =
+        idx < 0
+          ? delta > 0
+            ? 0
+            : stripItems.length - 1
+          : (idx + delta + stripItems.length) % stripItems.length;
+      const target = stripItems[nextIdx];
+      if (!target) {
+        snapStageBackX();
+        return;
+      }
+      const activateTarget = () => {
+        if (target.type === "run") {
+          setActivePaneId(null);
+          setActiveTool(null);
+          void openThread(target.run);
+        } else {
+          selectWorkspacePane(target.pane);
+        }
+      };
+      const winW = winWidthRef.current;
+      if (interactive) {
+        Animated.timing(stageSlideX, {
+          toValue: delta > 0 ? -Math.min(140, winW * 0.36) : Math.min(140, winW * 0.36),
+          duration: 85,
+          useNativeDriver: true,
+        }).start(() => {
+          activateTarget();
+          triggerStageSlide("x", delta > 0 ? Math.min(120, winW * 0.3) : -Math.min(120, winW * 0.3));
+        });
+      } else {
+        triggerStageSlide("x", delta > 0 ? 48 : -48);
+        activateTarget();
+      }
+    },
+    [openThread, selectWorkspacePane, snapStageBackX, stageSlideX, triggerStageSlide],
+  );
+
+  const selectWorkspaceDirect = useCallback(
+    (nextWs: string, dirHint: -1 | 1 = 1) => {
+      const wsList = workspacesRef.current;
+      const nextIdx = wsList.indexOf(nextWs);
+      if (nextIdx < 0) return;
+      triggerStageSlide("y", dirHint > 0 ? 28 : -28);
+      setDraftWorkspace(nextWs);
+      setSelectedWsFilter(null);
+      const nextRuns = runsRef.current.filter(
+        (r) => isRunActiveOnStage(r) && (r.workspace || "home") === nextWs,
+      );
+      if (nextRuns[0]) {
+        void openThread(nextRuns[0]);
+      } else {
+        setOpenRunId(null);
+        setToolClearingJump(null);
+      }
+      const arrow = dirHint > 0 ? "↓" : "↑";
+      setWsHud(`${arrow} ${nextWs === "home" ? "Home" : `/${nextWs}`} (${nextIdx + 1}/${wsList.length})`);
+      if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
+      wsHudTimerRef.current = setTimeout(() => setWsHud(""), 1050);
+    },
+    [openThread, setToolClearingJump, triggerStageSlide],
+  );
+  selectWorkspaceDirectRef.current = selectWorkspaceDirect;
+
+  const glideWorkspace = useCallback(
+    (delta: -1 | 1) => {
+      const wsList = workspacesRef.current;
+      if (wsList.length < 2) return;
+      const curIdx = Math.max(0, wsList.indexOf(activeStripWsRef.current));
+      const nextIdx = (curIdx + delta + wsList.length) % wsList.length;
+      const nextWs = wsList[nextIdx];
+      if (!nextWs) return;
+      selectWorkspaceDirect(nextWs, delta);
+    },
+    [selectWorkspaceDirect],
+  );
+
+  const activeRace = useMemo(() => {
+    if (!openRunId) return null;
+    for (const [gid, ids] of Object.entries(raceGroups)) {
+      if (ids.includes(openRunId)) {
+        return {
+          gid,
+          runIds: ids,
+          entries: raceScorecards[gid] ?? [],
+          verifying: raceVerifying,
+          adoptingId: raceAdoptingId,
+        };
+      }
+    }
+    return null;
+  }, [openRunId, raceGroups, raceScorecards, raceVerifying, raceAdoptingId]);
+
+  const handleClearDraftParentWithCtx = useCallback(() => {
+    setDraftSideContext(null);
+    handleClearDraftParent();
+  }, [handleClearDraftParent]);
+
+  const handleOpenSettingsControls = useCallback(() => {
+    openControlsOn("controls");
+  }, [openControlsOn]);
+
+  const handleOpenCommandPalette = useCallback(() => {
+    setPaletteOpen(true);
+  }, []);
+
+  const handleConsumedDraftAppend = useCallback(() => {
+    setDraftAppendText("");
+  }, []);
+
+  if (booting) {
+    return (
+      <SafeAreaView
+        style={[styles.safe, { backgroundColor: theme.bg, justifyContent: "center", alignItems: "center" }]}
+      >
+        <ActivityIndicator color={theme.accent} />
+      </SafeAreaView>
+    );
+  }
+
+  if (!activeHost) {
+    return (
+      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
+        <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
+        <ConnectScreen
+          hosts={hosts}
+          activeHostId={activeHostId}
+          connected={connected}
+          pendingDeepLink={pendingDeepLink}
+          onClearPendingDeepLink={() => setPendingDeepLink(null)}
+          onSelectHost={handleSelectHost}
+          onHostAdded={handleHostAdded}
+          onRemoveHost={handleRemoveHost}
+          onHostUrlUpdated={handleHostUrlUpdated}
+        />
+      </SafeAreaView>
+    );
+  }
+
   rightEdgeSpawnCallbackRef.current = (choice) => {
     const ws = activeStripWsRef.current || draftWorkspace || "home";
     if (choice === "chat") {
@@ -3814,111 +3954,6 @@ function DuetMobileInner() {
       openWorkspacePane("diff", { ws });
     }
   };
-
-  const glideColumn = (delta: -1 | 1, interactive = false) => {
-    const stripItems: Array<
-      { type: "run"; run: RunRecord } | { type: "pane"; pane: WorkspacePaneItem }
-    > = [
-      ...wsColumns.map((run) => ({ type: "run" as const, run })),
-      ...activeWsPanes.map((pane) => ({ type: "pane" as const, pane })),
-    ];
-    if (stripItems.length < 2) {
-      snapStageBackX();
-      return;
-    }
-    const idx = activePane
-      ? stripItems.findIndex((it) => it.type === "pane" && it.pane.id === activePane.id)
-      : openRunId
-        ? stripItems.findIndex((it) => it.type === "run" && it.run.id === openRunId)
-        : -1;
-    const nextIdx =
-      idx < 0
-        ? delta > 0
-          ? 0
-          : stripItems.length - 1
-        : (idx + delta + stripItems.length) % stripItems.length;
-    const target = stripItems[nextIdx];
-    if (!target) {
-      snapStageBackX();
-      return;
-    }
-    const activateTarget = () => {
-      if (target.type === "run") {
-        setActivePaneId(null);
-        setActiveTool(null);
-        void openThread(target.run);
-      } else {
-        selectWorkspacePane(target.pane);
-      }
-    };
-    const winW = winWidth;
-    if (interactive) {
-      Animated.timing(stageSlideX, {
-        toValue: delta > 0 ? -Math.min(140, winW * 0.36) : Math.min(140, winW * 0.36),
-        duration: 85,
-        useNativeDriver: true,
-      }).start(() => {
-        activateTarget();
-        triggerStageSlide("x", delta > 0 ? Math.min(120, winW * 0.3) : -Math.min(120, winW * 0.3));
-      });
-    } else {
-      triggerStageSlide("x", delta > 0 ? 48 : -48);
-      activateTarget();
-    }
-  };
-
-  const selectWorkspaceDirect = (nextWs: string, dirHint: -1 | 1 = 1) => {
-    const nextIdx = workspaces.indexOf(nextWs);
-    if (nextIdx < 0) return;
-    triggerStageSlide("y", dirHint > 0 ? 28 : -28);
-    setDraftWorkspace(nextWs);
-    setSelectedWsFilter(null);
-    const nextRuns = runs.filter(
-      (r) => isRunActiveOnStage(r) && (r.workspace || "home") === nextWs,
-    );
-    if (nextRuns[0]) {
-      void openThread(nextRuns[0]);
-    } else {
-      setOpenRunId(null);
-      setToolClearingJump(null);
-    }
-    const arrow = dirHint > 0 ? "↓" : "↑";
-    setWsHud(`${arrow} ${nextWs === "home" ? "Home" : `/${nextWs}`} (${nextIdx + 1}/${workspaces.length})`);
-    if (wsHudTimerRef.current) clearTimeout(wsHudTimerRef.current);
-    wsHudTimerRef.current = setTimeout(() => setWsHud(""), 1050);
-  };
-  selectWorkspaceDirectRef.current = selectWorkspaceDirect;
-
-  const glideWorkspace = (delta: -1 | 1) => {
-    if (workspaces.length < 2) return;
-    const curIdx = Math.max(0, workspaces.indexOf(activeStripWs));
-    const nextIdx = (curIdx + delta + workspaces.length) % workspaces.length;
-    const nextWs = workspaces[nextIdx];
-    if (!nextWs) return;
-    selectWorkspaceDirect(nextWs, delta);
-  };
-
-  let activeRace: {
-    gid: string;
-    runIds: string[];
-    entries: RaceEntryResult[];
-    verifying: boolean;
-    adoptingId: string;
-  } | null = null;
-  if (openRunId) {
-    for (const [gid, ids] of Object.entries(raceGroups)) {
-      if (ids.includes(openRunId)) {
-        activeRace = {
-          gid,
-          runIds: ids,
-          entries: raceScorecards[gid] ?? [],
-          verifying: raceVerifying,
-          adoptingId: raceAdoptingId,
-        };
-        break;
-      }
-    }
-  }
 
   const toolItems = TOOL_ITEMS;
 
@@ -3993,9 +4028,7 @@ function DuetMobileInner() {
             styles.safe,
             {
               backgroundColor: theme.bg,
-              borderRadius: 16,
-              overflow: "hidden",
-              transform: [{ translateY: stageSlideY }, { scale: stageHoldScale }],
+              transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageHoldScale }],
             },
           ]}
           {...toolBackPan.panHandlers}
@@ -4177,8 +4210,6 @@ function DuetMobileInner() {
             styles.safe,
             {
               backgroundColor: theme.bg,
-              borderRadius: 16,
-              overflow: "hidden",
               transform: [{ translateX: stageSlideX }, { translateY: stageSlideY }, { scale: stageHoldScale }],
             },
           ]}
@@ -4197,6 +4228,8 @@ function DuetMobileInner() {
           workspaces={workspaces}
           activeWorkspace={activeStripWs}
           wsColumns={wsColumns}
+          activeWsPanes={activeWsPanes}
+          onSelectPane={selectWorkspacePane}
           draftWorkspace={draftWorkspace}
           issues={issues}
           activeRace={activeRace}
@@ -4218,14 +4251,7 @@ function DuetMobileInner() {
           onStartSideChat={handleStartSideChatCb}
           onParkRun={handleToggleParkRun}
           isParked={Boolean(openRunId && parkedRunIds[openRunId])}
-          onOpenGroupModal={(r) => {
-            setGroupAssignRun(r);
-            setGroupModalOpen(true);
-          }}
-          onClearDraftParent={() => {
-            setDraftSideContext(null);
-            handleClearDraftParent();
-          }}
+          onClearDraftParent={handleClearDraftParentWithCtx}
           onStartRace={handleStartRaceCb}
           onVerifyRace={handleVerifyRaceCb}
           onAdoptRaceWinner={handleAdoptRaceWinnerCb}
@@ -4235,11 +4261,11 @@ function DuetMobileInner() {
           onOpenTools={handleOpenToolsSheet}
           onOpenTool={setToolClearingJump}
           onRunInLab={openCodeInLab}
-          onOpenSettings={() => openControlsOn("controls")}
+          onOpenSettings={handleOpenSettingsControls}
           onOpenRunById={openRunById}
-          onOpenCommandPalette={() => setPaletteOpen(true)}
+          onOpenCommandPalette={handleOpenCommandPalette}
           draftAppendText={draftAppendText}
-          onConsumedDraftAppend={() => setDraftAppendText("")}
+          onConsumedDraftAppend={handleConsumedDraftAppend}
           onOpenDiff={handleOpenDiffTool}
           onOpenUsage={handleOpenUsageControls}
           onSnoozeRun={handleSnoozeRun}
@@ -4314,6 +4340,8 @@ function DuetMobileInner() {
               workspaces={workspaces}
               runs={runs}
               activeRunId={openRunId}
+              parkedRunIds={parkedRunIds}
+              nowTick={nowTick}
               workspacePanesByWs={workspacePanesByWs}
               activePaneId={activePaneId}
               refreshing={refreshing}
@@ -4794,7 +4822,7 @@ function DuetMobileInner() {
                 </ScrollView>
               )}
 
-              {/* Sub-filters (All / Running / Waiting / Unread), Sort & Thread Groups */}
+              {/* Scope filters (All / Active / Waiting — matching Desktop Navigator) & Sort */}
               {!drawerDrag && threadBucket !== "vault" && (
                 <ScrollView
                   horizontal
@@ -4805,9 +4833,8 @@ function DuetMobileInner() {
                   {(
                     [
                       { id: "all", label: "All" },
-                      { id: "running", label: "Running" },
+                      { id: "active", label: "Active" },
                       { id: "waiting", label: "Waiting" },
-                      { id: "unread", label: "Unread" },
                     ] as const
                   ).map((sf) => {
                     const active = drawerSubFilter === sf.id;
@@ -4822,7 +4849,7 @@ function DuetMobileInner() {
                             backgroundColor: active ? theme.accentBg : "transparent",
                           },
                         ]}
-                        onPress={() => setDrawerSubFilter(sf.id)}
+                        onPress={() => setDrawerSubFilter(active && sf.id !== "all" ? "all" : sf.id)}
                       >
                         <Text style={[styles.wsChipTxt, { fontSize: 11, color: active ? theme.accent : theme.textMuted }]}>
                           {sf.label}
@@ -4837,36 +4864,6 @@ function DuetMobileInner() {
                     <Text style={[styles.wsChipTxt, { fontSize: 11, color: theme.textMuted }]}>
                       ⇅ {drawerSort === "updated" ? "Updated" : "Created"}
                     </Text>
-                  </Pressable>
-                  {threadGroups.map((g) => {
-                    const active = selectedGroupFilter === g.id;
-                    return (
-                      <Pressable
-                        key={g.id}
-                        style={[
-                          styles.wsChip,
-                          {
-                            paddingVertical: 3,
-                            borderColor: active ? theme.accent : theme.border,
-                            backgroundColor: active ? theme.accentBg : "transparent",
-                          },
-                        ]}
-                        onPress={() => setSelectedGroupFilter(active ? null : g.id)}
-                      >
-                        <Text style={[styles.wsChipTxt, { fontSize: 11, color: active ? theme.accent : theme.textSoft }]}>
-                          {g.icon || "📁"} {g.name}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                  <Pressable
-                    style={[styles.wsChip, { paddingVertical: 3, borderColor: theme.borderStrong }]}
-                    onPress={() => {
-                      setGroupAssignRun(null);
-                      setGroupModalOpen(true);
-                    }}
-                  >
-                    <Text style={[styles.wsChipTxt, { fontSize: 11, color: theme.accent }]}>+ Group</Text>
                   </Pressable>
                 </ScrollView>
               )}
@@ -4895,7 +4892,61 @@ function DuetMobileInner() {
                   />
                 }
                 ListHeaderComponent={
-                  issues.length > 0 ? (
+                  <>
+                  {threadBucket === "active" && drawerSubFilter === "all" && (() => {
+                    const drawerPanes = selectedWsFilter
+                      ? (workspacePanesByWs[selectedWsFilter] ?? [])
+                      : Object.values(workspacePanesByWs).flat();
+                    if (drawerPanes.length === 0) return null;
+                    return (
+                      <View style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border, marginBottom: 8 }]}>
+                        <View style={styles.issuesHead}>
+                          <Text style={[styles.issuesTitle, { color: theme.text }]}>
+                            Open Panes ({drawerPanes.length})
+                          </Text>
+                        </View>
+                        {drawerPanes.map((pane) => {
+                          const focused = activePaneId === pane.id;
+                          return (
+                            <Pressable
+                              key={pane.id}
+                              style={[
+                                styles.issueRow,
+                                { borderTopColor: theme.border, alignItems: "center" },
+                                focused && { backgroundColor: theme.accentBg },
+                              ]}
+                              onPress={() => {
+                                void Haptics.selectionAsync();
+                                closeDrawer();
+                                selectWorkspacePane(pane);
+                              }}
+                            >
+                              <View style={[styles.issueBadge, { backgroundColor: theme.bgElevated }]}>
+                                <Text style={[styles.issueBadgeTxt, { color: theme.ok }]}>
+                                  {pane.kind.toUpperCase()}
+                                </Text>
+                              </View>
+                              <View style={{ flex: 1, minWidth: 0 }}>
+                                <Text style={[styles.issueTitle, { color: theme.text }]} numberOfLines={1}>
+                                  {pane.title}
+                                </Text>
+                              </View>
+                              <Pressable
+                                hitSlop={8}
+                                onPress={() => {
+                                  void Haptics.selectionAsync();
+                                  closeWorkspacePane(pane);
+                                }}
+                              >
+                                <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>×</Text>
+                              </Pressable>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    );
+                  })()}
+                  {issues.length > 0 ? (
                     <View style={[styles.issuesBox, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
                       <Pressable
                         style={styles.issuesHead}
@@ -4975,7 +5026,8 @@ function DuetMobileInner() {
                           );
                         })}
                     </View>
-                  ) : undefined
+                  ) : null}
+                  </>
                 }
                 ListEmptyComponent={
                   <View style={styles.emptyState}>
@@ -5675,6 +5727,32 @@ function DuetMobileInner() {
                 <Text style={[styles.machinesRowTxt, { color: theme.accent }]}>Start Side Chat</Text>
                 <Text style={{ color: theme.accent }}>↳</Text>
               </Pressable>
+              {!triageRun.archived && !(triageRun.settled_at && triageRun.settled_at > 0) && (
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.machinesRow,
+                    { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                    pressStyle(pressed, 0.98),
+                  ]}
+                  onPress={() => {
+                    const r = triageRun;
+                    setTriageRun(null);
+                    void duetApi
+                      .settleRun(activeHost, r.id, {
+                        note: "",
+                        cleanup_worktree: Boolean(r.worktree_path),
+                      })
+                      .then(() => {
+                        showBriefHud("Thread settled", 1600);
+                        return syncHost(activeHost, { full: false, force: true, openRun: false });
+                      })
+                      .catch((e) => showBriefHud(e instanceof Error ? e.message : "Settle failed", 2000));
+                  }}
+                >
+                  <Text style={[styles.machinesRowTxt, { color: theme.ok }]}>Settle Thread</Text>
+                  <Text style={{ color: theme.ok }}>✓</Text>
+                </Pressable>
+              )}
               <Pressable
                 style={({ pressed }) => [
                   styles.machinesRow,
@@ -5691,24 +5769,6 @@ function DuetMobileInner() {
                   {parkedRunIds[triageRun.id] ? "Unpark Thread" : "Park Thread"}
                 </Text>
                 <Text style={{ color: theme.textMuted }}>◫</Text>
-              </Pressable>
-              <Pressable
-                style={({ pressed }) => [
-                  styles.machinesRow,
-                  { borderColor: theme.border, backgroundColor: theme.bgElevated },
-                  pressStyle(pressed, 0.98),
-                ]}
-                onPress={() => {
-                  const r = triageRun;
-                  setTriageRun(null);
-                  deferModal(() => {
-                    setGroupAssignRun(r);
-                    setGroupModalOpen(true);
-                  });
-                }}
-              >
-                <Text style={[styles.machinesRowTxt, { color: theme.text }]}>Assign Thread Group</Text>
-                <Text style={{ color: theme.textMuted }}>📁</Text>
               </Pressable>
               <Pressable
                 style={({ pressed }) => [
@@ -5850,24 +5910,6 @@ function DuetMobileInner() {
         }}
         onClose={() => setPaletteOpen(false)}
       />
-
-      {/* Thread Group Manager & Assigner Modal */}
-      {activeHost && (
-        <ThreadGroupManagerModal
-          visible={groupModalOpen}
-          host={activeHost}
-          groups={threadGroups}
-          assignRun={groupAssignRun}
-          onClose={() => {
-            setGroupModalOpen(false);
-            setGroupAssignRun(null);
-          }}
-          onChanged={() => {
-            reloadThreadGroups();
-            void syncHost(activeHost, { full: false, force: true, openRun: false });
-          }}
-        />
-      )}
 
       {/* Host Switcher & Theme Modal */}
       <Modal

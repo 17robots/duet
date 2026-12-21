@@ -1878,20 +1878,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path, content }),
     }),
-  threadGroupsList: () => jsonFetch<{ groups: import("./types").ThreadGroupRecord[] }>("/api/thread-groups"),
-  threadGroupsUpsert: (payload: { id?: string; name: string; icon?: string; color?: string; tint?: boolean }) =>
-    jsonFetch<{ ok: boolean; run_id: string }>("/api/thread-groups", {
-      method: "POST",
-      body: JSON.stringify({
-        id: payload.id || "",
-        name: payload.name,
-        icon: payload.icon || "📁",
-        color: payload.color || "#6366f1",
-        tint: payload.tint ?? false,
-      }),
-    }),
-  threadGroupsDelete: (id: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/thread-groups/${encodeURIComponent(id)}`, { method: "DELETE" }),
   savedViewsList: (kind = "") =>
     jsonFetch<{ views: import("./types").SavedViewRecord[] }>(
       `/api/saved-views${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`,

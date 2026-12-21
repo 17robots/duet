@@ -148,6 +148,9 @@ nocopy struct Engine {
   db_gate: sqlite.Gate,
   lock: sync.Mutex,
   event_cond: sync.Condition,
+  coord_cond: sync.Condition,
+  coord_seq: u64,
+  sync_version: i64,
   last_event_id: i64,
   boot_id: i64,
   run_seq: u64,
@@ -1051,6 +1054,9 @@ fn init_engine_with_opts(
   eng.db_gate = sqlite.gate()
   eng.lock = sync.mutex()
   eng.event_cond = sync.condition()
+  eng.coord_cond = sync.condition()
+  eng.coord_seq = 0
+  eng.sync_version = 0
   eng.last_event_id = 0
   eng.boot_id = unix_ms()
   eng.run_seq = 0
@@ -1076,6 +1082,7 @@ fn init_engine_with_opts(
   eng.sched_cond = sync.condition()
   eng.sched_wake_seq = 0
   eng.last_event_id = query_max_event_id(eng)
+  eng.sync_version = query_sync_version_db(eng)
   return eng
 }
 
@@ -1130,8 +1137,17 @@ fn shrink_db_memory(eng: *Engine) {
 
 fn notify_events(eng: *Engine) {
   sync.lock(&eng.lock)
+  eng.coord_seq += 1
   sync.condition_broadcast(&eng.event_cond)
+  sync.condition_broadcast(&eng.coord_cond)
   sync.unlock(&eng.lock)
+}
+
+fn get_sync_version_cached(eng: *Engine) i64 {
+  sync.lock(&eng.lock)
+  v := eng.sync_version
+  sync.unlock(&eng.lock)
+  return v
 }
 
 fn next_event_id(eng: *Engine) i64 {
@@ -1854,8 +1870,10 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   sync.lock(&eng.lock)
   id := eng.last_event_id + 1
   eng.last_event_id = id
+  eng.coord_seq += 1
   push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
   sync.condition_broadcast(&eng.event_cond)
+  sync.condition_broadcast(&eng.coord_cond)
   sync.unlock(&eng.lock)
 
   sqlite.run(&stmt, id, run_id, step_id, kind, text, ts) catch {}
@@ -2925,31 +2943,9 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   flush_pending_thoughts_with_db(eng, run_id, 0, unix_ms())
-  cnt_sql := if after_id == 0 {
-    "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND kind NOT IN ('chunk', 'run_synced')"
-  } else {
-    "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND id > ?2"
-  }
-  prep_cnt := sq_prepare(eng.db, cnt_sql) catch {
-    empty: []EventRecord
-    return empty
-  }
-  stmt_cnt := prep_cnt.statement
-  total: usize = 0
-  has_cnt := if after_id == 0 {
-    sqlite.first(&stmt_cnt, run_id) catch false
-  } else {
-    sqlite.first(&stmt_cnt, run_id, after_id) catch false
-  }
-  if has_cnt { total = #cast(usize, sqlite.integer(&stmt_cnt, 0)) }
-  sqlite.finalize(&stmt_cnt)
-  if total == 0 {
-    empty: []EventRecord
-    return empty
-  }
   max_take := #cast(usize, limit)
-  if total > max_take { total = max_take }
-  rows := #alloc([]EventRecord, total)
+  if max_take > 4096 { max_take = 4096 }
+  rows := #alloc([]EventRecord, max_take)
   sql := if after_id == 0 {
     `SELECT id, run_id, step_id, kind, text, ts FROM (
        SELECT id, run_id, step_id, kind, text, ts
@@ -2965,9 +2961,9 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if after_id == 0 {
-    sqlite.query(&stmt, run_id, limit) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id, #cast(i64, max_take)) catch { return rows[..0] }
   } else {
-    sqlite.query(&stmt, run_id, after_id, limit) catch { return rows[..0] }
+    sqlite.query(&stmt, run_id, after_id, #cast(i64, max_take)) catch { return rows[..0] }
   }
   defer sqlite.done(&stmt)
   idx: usize = 0
@@ -2994,7 +2990,39 @@ fn ring_read_after_into_locked(
   complete: usize = 0
   overflowed := false
   seen: usize = 0
-  for k in 0..valid {
+  if valid == 0 {
+    out_total.* = 0
+    out_complete.* = 0
+    return 0
+  }
+  // Event IDs in the ring are monotonically increasing (+1 per emit_event).
+  // Jump in O(1) directly to the first candidate slot instead of scanning up to EventRingCap entries.
+  first_pos := start % EventRingCap
+  first_id := eng.ring_halves[first_pos / EventRingHalf].items[first_pos % EventRingHalf].id
+  last_pos := (start + valid - 1) % EventRingCap
+  last_id := eng.ring_halves[last_pos / EventRingHalf].items[last_pos % EventRingHalf].id
+  if after_id >= last_id {
+    out_total.* = 0
+    out_complete.* = 0
+    return 0
+  }
+  start_k: usize = 0
+  if after_id >= first_id {
+    diff := after_id - first_id + 1
+    if diff >= #cast(i64, valid) {
+      start_k = valid - 1
+    } else if diff > 0 {
+      start_k = #cast(usize, diff)
+    }
+    // Guard against any non-contiguous ID gaps by stepping back if needed.
+    for start_k > 0 {
+      prev_pos := (start + start_k - 1) % EventRingCap
+      prev_id := eng.ring_halves[prev_pos / EventRingHalf].items[prev_pos % EventRingHalf].id
+      if prev_id <= after_id { break }
+      start_k -= 1
+    }
+  }
+  for k in start_k..valid {
     pos := (start + k) % EventRingCap
     rh := &eng.ring_halves[pos / EventRingHalf]
     slot := pos % EventRingHalf
@@ -5975,6 +6003,16 @@ fn revoke_paired_device_db(eng: *Engine, id: str) bool {
   return true
 }
 
+fn query_sync_version_db(eng: *Engine) i64 {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt) catch false) { return 0 }
+  return sqlite.integer(&stmt, 0)
+}
+
 fn get_sync_state_db(eng: *Engine) SyncStatePayload in region {
   out := SyncStatePayload{
     version: 0,
@@ -6055,6 +6093,10 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
   sqlite.run(&stmt, next_ver, ws_json, dirs_json, active_ws, read_json, now) catch {}
   sqlite.finalize(&stmt)
   sqlite.checkin(&eng.db_gate)
+
+  sync.lock(&eng.lock)
+  eng.sync_version = next_ver
+  sync.unlock(&eng.lock)
 
   return SyncStatePayload{
     version: next_ver,

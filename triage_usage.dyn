@@ -153,7 +153,7 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
-      "UPDATE runs SET vault_archived_at = ?1, archived = ?2, updated_at = ?3 WHERE id = ?4",
+      "UPDATE runs SET vault_archived_at = ?1, archived = ?2, settled_at = CASE WHEN ?2 = 0 THEN 0 ELSE settled_at END, updated_at = ?3 WHERE id = ?4",
     ) catch {
       sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "vault update failed")
@@ -174,42 +174,77 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
 
 fn api_vault_archived_list(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    q := strings.trim(qparam(request, "q", ""))
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"runs":[]}`)
+    q_low := strings.ascii_lower(strings.trim(qparam(request, "q", "")))
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.key(&w, "runs")
+    json.array_begin(&w)
+
+    sqlite.checkout(&app.eng.db_gate)
+    prep := sq_prepare(
+      app.eng.db,
+      "SELECT id, workspace, title, prompt, status, created_at, updated_at, vault_archived_at, settled_at, worktree_branch FROM runs WHERE vault_archived_at > 0 ORDER BY vault_archived_at DESC LIMIT 300",
+    ) catch {
+      sqlite.checkin(&app.eng.db_gate)
+      json.array_end(&w)
+      json.object_end(&w)
+      try http.json(response, 200, json.finish(&w) catch `{"runs":[]}`)
       return
     }
-    script := `
-import sys, sqlite3, json
-from urllib.parse import quote
-db_path, q = sys.argv[1], sys.argv[2].lower()
-con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
-rows = con.execute(
-    "SELECT id, workspace, title, prompt, status, created_at, updated_at, vault_archived_at, settled_at, worktree_branch FROM runs WHERE vault_archived_at > 0 OR archived = 1 ORDER BY COALESCE(NULLIF(vault_archived_at,0), settled_at, updated_at) DESC LIMIT 300"
-).fetchall()
-con.close()
-out = []
-for r in rows:
-    item = {
-        "id": r[0], "workspace": r[1], "title": r[2], "prompt": r[3][:200], "status": r[4],
-        "created_at": r[5], "updated_at": r[6], "vault_archived_at": r[7] or r[8] or r[6],
-        "worktree_branch": r[9],
+    stmt := prep.statement
+    q_ok := true
+    sqlite.query(&stmt) catch { q_ok = false }
+    if q_ok {
+      for sqlite.next(&stmt) catch false {
+        region row_scratch {
+          rid := sq_text(&stmt, 0)
+          ws := sq_text(&stmt, 1)
+          title := sq_text(&stmt, 2)
+          prompt_full := sq_text(&stmt, 3)
+          status := sq_text(&stmt, 4)
+          created_at := sqlite.integer(&stmt, 5)
+          updated_at := sqlite.integer(&stmt, 6)
+          v_at := sqlite.integer(&stmt, 7)
+          s_at := sqlite.integer(&stmt, 8)
+          wt_branch := sq_text(&stmt, 9)
+          if v_at == 0 {
+            v_at = if s_at > 0 { s_at } else { updated_at }
+          }
+          prompt_snip := prompt_full
+          if prompt_snip.len > 200 {
+            cut: usize = 200
+            for cut > 0 && (prompt_snip[cut] & 0xC0) == 0x80 {
+              cut -= 1
+            }
+            prompt_snip = prompt_snip[..cut]
+          }
+          if q_low.len > 0 {
+            matched := strings.contains(strings.ascii_lower(title), q_low) ||
+              strings.contains(strings.ascii_lower(prompt_snip), q_low) ||
+              strings.contains(strings.ascii_lower(ws), q_low)
+            if !matched { continue }
+          }
+          json.object_begin(&w)
+          json.field(&w, "id", rid)
+          json.field(&w, "workspace", ws)
+          json.field(&w, "title", title)
+          json.field(&w, "prompt", prompt_snip)
+          json.field(&w, "status", status)
+          json.field(&w, "created_at", created_at)
+          json.field(&w, "updated_at", updated_at)
+          json.field(&w, "vault_archived_at", v_at)
+          json.field(&w, "worktree_branch", wt_branch)
+          json.object_end(&w)
+        }
+      }
+      sqlite.done(&stmt)
     }
-    if q and not (q in item["title"].lower() or q in item["prompt"].lower() or q in item["workspace"].lower()):
-        continue
-    out.append(item)
-print(json.dumps({"runs": out}))
-`
-    argv: [5]str = [py, "-c", script, db_path, q]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"runs":[]}`)
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"runs":[]}` }
-    try http.json(response, 200, body)
+    sqlite.finalize(&stmt)
+    sqlite.checkin(&app.eng.db_gate)
+
+    json.array_end(&w)
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"runs":[]}`)
   }
 }
 
@@ -221,9 +256,9 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
     }
     now := unix_ms()
     count: i64 = 0
-    for rid in req.run_ids {
-      if rid.len == 0 { continue }
-      if req.action == "delete" {
+    if req.action == "delete" {
+      for rid in req.run_ids {
+        if rid.len == 0 { continue }
         run_found := true
         run_rec := get_run(app.eng, rid) catch {
           run_found = false
@@ -236,120 +271,95 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
           emit_event(app.eng, rid, "", "run_deleted", rid)
         }
         count += 1
-        continue
       }
-      snooze_until_applied: i64 = 0
+      try http.json(response, 200, strings.format(`{{"ok":true,"count":{}}}`, count))
+      return
+    }
+
+    snooze_until_applied: i64 = 0
+    if req.action == "snooze" {
+      snooze_until_applied = req.snooze_until_ms
+      if snooze_until_applied <= now {
+        mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
+        snooze_until_applied = now + mins * 60000
+      }
+    }
+
+    sql: str = ""
+    if req.action == "settle" {
+      sql = "UPDATE runs SET archived = 1, settled_at = ?1, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "reopen" {
+      sql = "UPDATE runs SET archived = 0, settled_at = 0, vault_archived_at = 0, snoozed_until = 0, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "pin" {
+      sql = "UPDATE runs SET pinned = 1, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "unpin" {
+      sql = "UPDATE runs SET pinned = 0, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "snooze" {
+      sql = "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, updated_at = ?2 WHERE id = ?3"
+    } else if req.action == "wake" {
+      sql = "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "group" {
+      sql = "UPDATE runs SET thread_group_id = ?1, updated_at = ?2 WHERE id = ?3"
+    } else if req.action == "ungroup" {
+      sql = "UPDATE runs SET thread_group_id = '', updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "vault_archive" {
+      sql = "UPDATE runs SET vault_archived_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2"
+    } else if req.action == "vault_unarchive" {
+      sql = "UPDATE runs SET vault_archived_at = 0, archived = 0, settled_at = 0, updated_at = ?1 WHERE id = ?2"
+    }
+
+    if sql.len > 0 && req.run_ids.len > 0 {
       sqlite.checkout(&app.eng.db_gate)
-      if req.action == "settle" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 1, settled_at = ?1, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
+      tx_buf: [64]u8
+      sq_execute(app.eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {}
+      prep := sq_prepare(app.eng.db, sql) catch {
+        sq_execute(app.eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        sqlite.checkin(&app.eng.db_gate)
+        try http.json(response, 200, `{"ok":true,"count":0}`)
+        return
+      }
+      stmt := prep.statement
+      for rid in req.run_ids {
+        if rid.len == 0 { continue }
+        if req.action == "snooze" {
+          sqlite.run(&stmt, snooze_until_applied, now, rid) catch {}
+        } else if req.action == "group" {
+          sqlite.run(&stmt, req.group_id, now, rid) catch {}
+        } else {
+          sqlite.run(&stmt, now, rid) catch {}
         }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "reopen" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET archived = 0, vault_archived_at = 0, snoozed_until = 0, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "pin" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "unpin" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET pinned = 0, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "snooze" {
-        until := req.snooze_until_ms
-        if until <= now {
-          mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
-          until = now + mins * 60000
-        }
-        snooze_until_applied = until
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = ?1, snoozed_at = ?2, woke_from_snooze = 0, updated_at = ?2 WHERE id = ?3") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, until, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "wake" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "group" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = ?1, updated_at = ?2 WHERE id = ?3") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, req.group_id, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "ungroup" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET thread_group_id = '', updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "vault_archive" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET vault_archived_at = ?1, archived = 1, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
-      } else if req.action == "vault_unarchive" {
-        prep := sq_prepare(app.eng.db, "UPDATE runs SET vault_archived_at = 0, archived = 0, updated_at = ?1 WHERE id = ?2") catch {
-          sqlite.checkin(&app.eng.db_gate)
-          continue
-        }
-        stmt := prep.statement
-        sqlite.run(&stmt, now, rid) catch {}
-        sqlite.finalize(&stmt)
+        count += 1
+      }
+      sqlite.finalize(&stmt)
+      sq_execute(app.eng.db, "COMMIT;", tx_buf[..]) catch {
+        sq_execute(app.eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       }
       sqlite.checkin(&app.eng.db_gate)
-      region ev_iter {
-        if req.action == "settle" {
-          emit_event(app.eng, rid, "", "run_settled", "")
-        } else if req.action == "reopen" {
-          emit_event(app.eng, rid, "", "run_restored", "")
-        } else if req.action == "pin" {
-          emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":true}`)
-        } else if req.action == "unpin" {
-          emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":false}`)
-        } else if req.action == "snooze" {
-          emit_event(app.eng, rid, "", "run_snoozed", strings.format("{}", snooze_until_applied))
-        } else if req.action == "wake" {
-          emit_event(app.eng, rid, "", "run_woke", rid)
-        } else if req.action == "vault_archive" {
-          emit_event(app.eng, rid, "", "run_vault_archived", rid)
-        } else if req.action == "vault_unarchive" {
-          emit_event(app.eng, rid, "", "run_vault_unarchived", rid)
-        } else if req.action == "group" || req.action == "ungroup" {
-          emit_event(app.eng, rid, "", "run_synced", "bulk_group")
+
+      for rid in req.run_ids {
+        if rid.len == 0 { continue }
+        region ev_iter {
+          if req.action == "settle" {
+            emit_event(app.eng, rid, "", "run_settled", "")
+          } else if req.action == "reopen" {
+            emit_event(app.eng, rid, "", "run_restored", "")
+          } else if req.action == "pin" {
+            emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":true}`)
+          } else if req.action == "unpin" {
+            emit_event(app.eng, rid, "", "run_updated", `{"set_pinned":true,"pinned":false}`)
+          } else if req.action == "snooze" {
+            emit_event(app.eng, rid, "", "run_snoozed", strings.format("{}", snooze_until_applied))
+          } else if req.action == "wake" {
+            emit_event(app.eng, rid, "", "run_woke", rid)
+          } else if req.action == "vault_archive" {
+            emit_event(app.eng, rid, "", "run_vault_archived", rid)
+          } else if req.action == "vault_unarchive" {
+            emit_event(app.eng, rid, "", "run_vault_unarchived", rid)
+          } else if req.action == "group" || req.action == "ungroup" {
+            emit_event(app.eng, rid, "", "run_synced", "bulk_group")
+          }
         }
       }
-      count += 1
     }
     try http.json(response, 200, strings.format(`{{"ok":true,"count":{}}}`, count))
   }
@@ -399,49 +409,71 @@ fn api_run_regenerate_title(response: *http.Response, request: *const http.Reque
 fn api_run_suggest_prompt(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
+    run_status: str = ""
+    run_mode: str = ""
+    has_run := false
+    step_out: str = ""
+    step_status: str = ""
+    step_diff: str = ""
+    has_step := false
+
+    sqlite.checkout(&app.eng.db_gate)
+    p_run := sq_prepare(app.eng.db, "SELECT status, interaction_mode FROM runs WHERE id = ?1 LIMIT 1") catch {
+      sqlite.checkin(&app.eng.db_gate)
       try http.json(response, 200, `{"suggestion":""}`)
       return
     }
-    script := `
-import sys, sqlite3, json
-from urllib.parse import quote
-db_path, rid = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(f"file:{quote(db_path, safe='/')}?mode=ro", uri=True)
-row = con.execute("SELECT status, interaction_mode, worktree_branch FROM runs WHERE id = ?", (rid,)).fetchone()
-step = con.execute("SELECT output, error, status, diff_snapshot FROM run_steps WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (rid,)).fetchone()
-con.close()
-suggestion = ""
-if row and step:
-    st, mode, br = row
-    out, err, sst, diff = (step[0] or ""), (step[1] or ""), (step[2] or ""), (step[3] or "")
-    low = out.lower()
-    if st == "failed" or sst == "failed":
+    s_run := p_run.statement
+    if sqlite.first(&s_run, id) catch false {
+      has_run = true
+      run_status = sq_text(&s_run, 0)
+      run_mode = sq_text(&s_run, 1)
+    }
+    sqlite.finalize(&s_run)
+
+    if has_run {
+      p_step := sq_prepare(app.eng.db, "SELECT output, status, diff_snapshot FROM run_steps WHERE run_id = ?1 ORDER BY seq DESC LIMIT 1") catch {
+        sqlite.checkin(&app.eng.db_gate)
+        try http.json(response, 200, `{"suggestion":""}`)
+        return
+      }
+      s_step := p_step.statement
+      if sqlite.first(&s_step, id) catch false {
+        has_step = true
+        step_out = sq_text(&s_step, 0)
+        step_status = sq_text(&s_step, 1)
+        step_diff = sq_text(&s_step, 2)
+      }
+      sqlite.finalize(&s_step)
+    }
+    sqlite.checkin(&app.eng.db_gate)
+
+    suggestion: str = ""
+    if has_run && has_step {
+      low := strings.ascii_lower(step_out)
+      if run_status == "failed" || step_status == "failed" {
         suggestion = "Diagnose the error above and fix the root cause."
-    elif mode == "plan" or ("plan" in low and "## " in out):
+      } else if run_mode == "plan" || (strings.contains(low, "plan") && strings.contains(step_out, "## ")) {
         suggestion = "Implement the plan above and run the test suite."
-    elif "failing" in low or "failed" in low or "error" in low:
+      } else if strings.contains(low, "failing") || strings.contains(low, "failed") || strings.contains(low, "error") {
         suggestion = "Fix the failing checks and re-run verification."
-    elif diff.strip():
-        if "test" not in low:
-            suggestion = "Run the tests and verify all checks pass."
-        else:
-            suggestion = "Commit the changes with a clear message and open a PR."
-    elif "?" in out[-240:]:
-        suggestion = "Yes, proceed with the recommended option."
-    else:
-        suggestion = "Run verification and summarize any remaining gaps."
-print(json.dumps({"suggestion": suggestion}))
-`
-    argv: [5]str = [py, "-c", script, db_path, id]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"suggestion":""}`)
-      return
+      } else if strings.trim(step_diff).len > 0 {
+        if !strings.contains(low, "test") {
+          suggestion = "Run the tests and verify all checks pass."
+        } else {
+          suggestion = "Commit the changes with a clear message and open a PR."
+        }
+      } else {
+        tail := step_out
+        if tail.len > 240 { tail = tail[tail.len - 240..] }
+        if strings.contains(tail, "?") {
+          suggestion = "Yes, proceed with the recommended option."
+        } else {
+          suggestion = "Run verification and summarize any remaining gaps."
+        }
+      }
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"suggestion":""}` }
+    body := strings.format(`{{"suggestion":{}}}`, marshal_json_str(suggestion, `""`))
     try http.json(response, 200, body)
   }
 }
