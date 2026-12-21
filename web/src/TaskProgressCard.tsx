@@ -1,44 +1,14 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { IconChevronDown } from "./icons";
+import { type TaskStepItem } from "./taskProgress";
 
-export interface TaskStepItem {
-  text: string;
-  status: "pending" | "in_progress" | "done" | "skipped" | "failed";
-}
-
-function normalizeStatus(raw: unknown): TaskStepItem["status"] {
-  const s = String(raw ?? "").toLowerCase().trim();
-  if (s === "done" || s === "completed" || s === "complete" || s === "finished") return "done";
-  if (s === "in_progress" || s === "running" || s === "active" || s === "working") return "in_progress";
-  if (s === "skipped" || s === "cancelled" || s === "canceled") return "skipped";
-  if (s === "failed" || s === "error") return "failed";
-  return "pending";
-}
-
-export function parseTaskStepsJson(rawJson: string): TaskStepItem[] {
-  if (!rawJson || rawJson.length < 2) return [];
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    const arr = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).steps)
-        ? ((parsed as Record<string, unknown>).steps as unknown[])
-        : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).todos)
-          ? ((parsed as Record<string, unknown>).todos as unknown[])
-          : [];
-    const out: TaskStepItem[] = [];
-    for (const item of arr) {
-      if (!item || typeof item !== "object") continue;
-      const o = item as Record<string, unknown>;
-      const text = String(o.text ?? o.title ?? o.content ?? o.activeForm ?? "").trim();
-      if (!text) continue;
-      out.push({ text, status: normalizeStatus(o.status) });
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
+export {
+  parseTaskStepsJson,
+  selectActiveTasks,
+  type TaskEventLike,
+  type TaskStepItem,
+  type TaskStepStatusLike,
+} from "./taskProgress";
 
 export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boolean }) {
   const [userExpanded, setUserExpanded] = createSignal<boolean | null>(null);
@@ -68,7 +38,7 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
           class="tasks-card-head"
           onClick={() => setUserExpanded(!expanded())}
         >
-          <span class={`tasks-head-dot ${allDone() ? "ok" : activeTask() ? "live" : ""}`} />
+          <span class={`tasks-head-dot ${allDone() ? "ok" : activeTask() && props.running !== false ? "live" : ""}`} />
           <span class="tasks-head-title">
             <Show
               when={!expanded() && activeTask()}

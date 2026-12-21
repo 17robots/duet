@@ -3998,3 +3998,65 @@ fn test_synced_queued_messages() {
     testing.expect(get_all_queued_messages_json_db(eng) == "{}", "deleting run cleans up queued messages")
   }
 }
+
+fn test_terminal_stream_event_detection() {
+  region {
+    // Antigravity: only terminal `event: "result"` (or fallback `type: "result"|"final"`), never intermediate step_update
+    testing.expect(
+      detect_terminal_stream_event(.Antigravity, `{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}`) == .None,
+      "intermediate Antigravity agent_response must not be treated as terminal",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Antigravity, `{"event":"result","result":{"response":"All done","usage":{"input_tokens":10,"output_tokens":5}}}`) == .Success,
+      "Antigravity result event should be detected as terminal Success",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Antigravity, `{"event":"result","result":{"error":"rate limit"}}`) == .Error,
+      "Antigravity result event with error should be detected as terminal Error",
+    )
+
+    // Claude Code
+    testing.expect(
+      detect_terminal_stream_event(.Claude, `{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}`) == .None,
+      "Claude assistant event is not terminal",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Claude, `{"type":"result","subtype":"success","is_error":false,"result":"done"}`) == .Success,
+      "Claude result success should be detected as terminal Success",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Claude, `{"type":"result","is_error":true,"result":"boom"}`) == .Error,
+      "Claude result is_error=true should be detected as terminal Error",
+    )
+
+    // Codex
+    testing.expect(
+      detect_terminal_stream_event(.Codex, `{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}`) == .Success,
+      "Codex turn.completed should be terminal Success",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Codex, `{"type":"turn.failed","error":{"message":"failed"}}`) == .Error,
+      "Codex turn.failed should be terminal Error",
+    )
+
+    // Gemini & Pi
+    testing.expect(
+      detect_terminal_stream_event(.Gemini, `{"type":"result","status":"success"}`) == .Success,
+      "Gemini result should be terminal Success",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Pi, `{"type":"agent_end"}`) == .Success,
+      "Pi agent_end should be terminal Success",
+    )
+
+    // OpenCode step_finish is per-tool step, not turn-end; Plain never triggers
+    testing.expect(
+      detect_terminal_stream_event(.OpenCode, `{"type":"step_finish","part":{}}`) == .None,
+      "OpenCode step_finish must remain non-terminal",
+    )
+    testing.expect(
+      detect_terminal_stream_event(.Plain, `{"event":"result"}`) == .None,
+      "Plain shell output must never trigger terminal JSON exit",
+    )
+  }
+}

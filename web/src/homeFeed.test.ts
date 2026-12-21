@@ -92,4 +92,80 @@ describe("computeHomeMirrorRuns", () => {
     expect(res.liveCount).toBe(1);
     expect(res.allOpenCount).toBe(2);
   });
+
+  test("preserves exact column order across status/unread changes when previousOrder is provided (no shuffling)", () => {
+    const initial = computeHomeMirrorRuns({
+      runs: fixture,
+      scope: "all",
+      unreadRunIds: new Set(["unread-done"]),
+      parkedRunIds: new Set(["parked-1"]),
+      liveStatusById: {},
+      nowMs: now,
+    });
+    const order = initial.runs.map((r) => r.id);
+    expect(order).toEqual([
+      "waiting-1",
+      "running-1",
+      "failed-1",
+      "unread-done",
+      "done-new",
+      "woke-1",
+      "done-old",
+    ]);
+
+    // User sends a message in `done-old` (completed -> running), clears unread on `unread-done`,
+    // and `running-1` finishes (running -> completed) — EVERY column must keep its exact slot!
+    const afterSend = computeHomeMirrorRuns({
+      runs: fixture,
+      scope: "all",
+      unreadRunIds: new Set(),
+      parkedRunIds: new Set(["parked-1"]),
+      liveStatusById: {
+        "done-old": "running",
+        "running-1": "completed",
+      },
+      previousOrder: order,
+      nowMs: now,
+    });
+    expect(afterSend.runs.map((r) => r.id)).toEqual(order);
+
+    // A brand-new thread appends at the end without shifting existing columns
+    const withNew = computeHomeMirrorRuns({
+      runs: [...fixture, makeRun("brand-new", { status: "running", created_at: 9999 })],
+      scope: "all",
+      unreadRunIds: new Set(),
+      parkedRunIds: new Set(["parked-1"]),
+      liveStatusById: { "done-old": "running", "running-1": "completed" },
+      previousOrder: order,
+      nowMs: now,
+    });
+    expect(withNew.runs.map((r) => r.id)).toEqual([...order, "brand-new"]);
+  });
+
+  test("keeps pinned focused run in place in live mode even after unread clears or run completes", () => {
+    const initial = computeHomeMirrorRuns({
+      runs: fixture,
+      scope: "live",
+      unreadRunIds: new Set(["unread-done"]),
+      parkedRunIds: new Set(["parked-1"]),
+      liveStatusById: {},
+      nowMs: now,
+    });
+    const order = initial.runs.map((r) => r.id);
+    expect(order).toEqual(["waiting-1", "running-1", "failed-1", "unread-done"]);
+
+    // User clicks `unread-done` -> markRunRead clears unread, while `unread-done` is pinned as focused
+    const afterClick = computeHomeMirrorRuns({
+      runs: fixture,
+      scope: "live",
+      unreadRunIds: new Set(),
+      parkedRunIds: new Set(["parked-1"]),
+      liveStatusById: {},
+      previousOrder: order,
+      pinnedRunIds: new Set(["unread-done"]),
+      nowMs: now,
+    });
+    expect(afterClick.runs.map((r) => r.id)).toEqual(["waiting-1", "running-1", "failed-1", "unread-done"]);
+    expect(afterClick.liveCount).toBe(3);
+  });
 });

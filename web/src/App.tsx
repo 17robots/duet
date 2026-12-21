@@ -46,6 +46,11 @@ import {
   saveQueuedByRun,
 } from "./queuedMessages";
 import { shallowRecordEquals } from "./streamMerge";
+import {
+  hasInnerHorizontalScrollRoom,
+  isStripArrowEventInEditableOrWidget,
+  shouldPreventStripArrowScroll,
+} from "./streamScroll";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   HOME_FEED_SCOPE_STORAGE_KEY,
@@ -1270,7 +1275,9 @@ function AppMain() {
   let stripScrollRaf: number | null = null;
   let stripScrollSettleTimer: number | null = null;
   let ignoreStripScrollUntil = 0;
-  let widthGlideTimer: number | null = null;
+  let stripFlipAnims: Animation[] = [];
+  let stripFlipRaf: number | null = null;
+  let stripFlipSeq = 0;
   let resizeGlideTimer: number | null = null;
   let focusComposerSeq = 0;
 
@@ -1583,17 +1590,31 @@ function AppMain() {
   const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
+  // Stable ordering memory for Home mirror columns so sending a message or receiving
+  // status/unread updates NEVER shuffles chats around on the row or blurs composer focus.
+  let lastHomeRunOrder: string[] = [];
+
   // Cross-project mirror threads surfaced directly inside the ⌂ Home row:
   // - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
   // - "all": every open (non-settled, non-snoozed, non-parked) thread across all workspaces, even done
   const liveRunEntries = createMemo(() => {
+    const pinnedHome = new Set<string>();
+    if (activeWorkspace() === HOME_WS) {
+      const fCol = focusedColByWs()[HOME_WS];
+      if (fCol && fCol.startsWith("live-")) {
+        pinnedHome.add(fCol.slice(5));
+      }
+    }
     const res = computeHomeMirrorRuns({
       runs: runs(),
       scope: homeFeedScope(),
       unreadRunIds: unreadRunIdSet(),
       parkedRunIds: parkedRunIdSet(),
       liveStatusById: liveStatusById(),
+      previousOrder: lastHomeRunOrder,
+      pinnedRunIds: pinnedHome,
     });
+    lastHomeRunOrder = res.runs.map((r) => r.id);
     return {
       runs: res.runs,
       activeCount: res.liveCount,
@@ -1918,7 +1939,85 @@ function AppMain() {
     },
   );
 
-  const glideToColumn = (colId: string, instant = false) => {
+  const computeColumnGlideTargetLeft = (
+    container: HTMLElement,
+    el: HTMLElement,
+    colId: string,
+    ifClippedOnly = false,
+  ): number | null => {
+    const mode = appearance().centerFocused;
+    const cs = getComputedStyle(container);
+    const padL = parseFloat(cs.paddingLeft) || 8;
+    const padR = parseFloat(cs.paddingRight) || 8;
+    // Untransformed layout geometry stays exact even while .strip-main-view scales out of Overview
+    const relLeft = offsetLeftIn(el, container);
+    const colW = el.offsetWidth;
+    const viewW = container.clientWidth;
+    const visLeft = container.scrollLeft;
+    const visRight = visLeft + viewW;
+
+    // Clamp auto-glide right edge to the last column so two 50% columns stay flush edge-to-edge.
+    const cols = activeColumns();
+    const colObj = cols.find((c) => c.id === colId);
+    const lastCol = cols[cols.length - 1];
+    const lastEl = lastCol ? colElementRefs.get(lastCol.id) : undefined;
+    let maxColScroll = Math.max(0, container.scrollWidth - viewW);
+    if (lastEl && lastEl.isConnected && container.contains(lastEl)) {
+      const lastRight = offsetLeftIn(lastEl, container) + lastEl.offsetWidth;
+      maxColScroll = Math.max(0, Math.round(lastRight + padR - viewW));
+    }
+
+    const colIdx = cols.findIndex((c) => c.id === colId);
+    const clampLeft = (v: number) => Math.max(0, Math.min(maxColScroll, Math.round(v)));
+    const centeredLeft = clampLeft(relLeft - (viewW - colW) / 2);
+    const isFullCol = colObj?.width === "full" || colW >= viewW - padL - padR - 4;
+    const isSideBySideCol = colW <= viewW * 0.56 && cols.length >= 2;
+    const fits = relLeft >= visLeft + 2 && relLeft + colW <= visRight - 2;
+    const leftAligned = clampLeft(relLeft - padL);
+    const rightAligned = clampLeft(relLeft + colW - viewW + padR);
+    const usableW = viewW - padL - padR + 6;
+    const prevEl = colIdx > 0 ? colElementRefs.get(cols[colIdx - 1].id) : undefined;
+    const nextEl = colIdx >= 0 && colIdx + 1 < cols.length ? colElementRefs.get(cols[colIdx + 1].id) : undefined;
+    const fitsWithPrev = Boolean(prevEl && prevEl.offsetWidth > 0 && prevEl.offsetWidth + colW + 8 <= usableW);
+    const fitsWithNext = Boolean(nextEl && nextEl.offsetWidth > 0 && nextEl.offsetWidth + colW + 8 <= usableW);
+    let minimalLeft = relLeft < visLeft + padL ? leftAligned : rightAligned;
+    if (isSideBySideCol) {
+      if (relLeft >= visLeft + padL) {
+        // Scrolling right: prefer pairing with previous column if both fit, else pair flush with next column
+        if (!fitsWithPrev && fitsWithNext) minimalLeft = leftAligned;
+      } else {
+        // Scrolling left: prefer pairing with next column if both fit, else pair flush with previous column
+        if (!fitsWithNext && fitsWithPrev) minimalLeft = rightAligned;
+      }
+    }
+
+    if (ifClippedOnly && fits) {
+      // Column is already completely visible in the viewport — never yank the row under the user's cursor.
+      return null;
+    }
+    if (isFullCol) {
+      // 100% columns always snap flush & centered into the viewport
+      return centeredLeft;
+    }
+    if (fits && isSideBySideCol) {
+      // Already sitting completely in view beside another column — keep both steady instead of yanking to center
+      return null;
+    }
+    if (mode === "always") {
+      return centeredLeft;
+    }
+    if (mode === "on-overflow") {
+      if (!fits) {
+        // Frame side-by-side pairs flush edge-to-edge; center standalone or wide columns
+        return isSideBySideCol ? minimalLeft : centeredLeft;
+      }
+      return null;
+    }
+    // "never": only scroll minimally when column clips out of view
+    return fits ? null : minimalLeft;
+  };
+
+  const glideToColumn = (colId: string, instant = false, ifClippedOnly = false) => {
     const token = ++glideSeq;
     const runGlide = (attempt = 0) => {
       if (token !== glideSeq) return;
@@ -1937,72 +2036,7 @@ function AppMain() {
         return;
       }
       syncStripInnerWidth();
-      const mode = appearance().centerFocused;
-      const cs = getComputedStyle(container);
-      const padL = parseFloat(cs.paddingLeft) || 8;
-      const padR = parseFloat(cs.paddingRight) || 8;
-      // Untransformed layout geometry stays exact even while .strip-main-view scales out of Overview
-      const relLeft = offsetLeftIn(el, container);
-      const colW = el.offsetWidth;
-      const viewW = container.clientWidth;
-      const visLeft = container.scrollLeft;
-      const visRight = visLeft + viewW;
-
-      // Clamp auto-glide right edge to the last column so two 50% columns stay flush edge-to-edge.
-      const cols = activeColumns();
-      const colObj = cols.find((c) => c.id === colId);
-      const lastCol = cols[cols.length - 1];
-      const lastEl = lastCol ? colElementRefs.get(lastCol.id) : undefined;
-      let maxColScroll = Math.max(0, container.scrollWidth - viewW);
-      if (lastEl && lastEl.isConnected && container.contains(lastEl)) {
-        const lastRight = offsetLeftIn(lastEl, container) + lastEl.offsetWidth;
-        maxColScroll = Math.max(0, Math.round(lastRight + padR - viewW));
-      }
-
-      const colIdx = cols.findIndex((c) => c.id === colId);
-      const clampLeft = (v: number) => Math.max(0, Math.min(maxColScroll, Math.round(v)));
-      const centeredLeft = clampLeft(relLeft - (viewW - colW) / 2);
-      const isFullCol = colObj?.width === "full" || colW >= viewW - padL - padR - 4;
-      const isSideBySideCol = colW <= viewW * 0.56 && cols.length >= 2;
-      const fits = relLeft >= visLeft + 2 && relLeft + colW <= visRight - 2;
-      const leftAligned = clampLeft(relLeft - padL);
-      const rightAligned = clampLeft(relLeft + colW - viewW + padR);
-      const usableW = viewW - padL - padR + 6;
-      const prevEl = colIdx > 0 ? colElementRefs.get(cols[colIdx - 1].id) : undefined;
-      const nextEl = colIdx >= 0 && colIdx + 1 < cols.length ? colElementRefs.get(cols[colIdx + 1].id) : undefined;
-      const fitsWithPrev = Boolean(prevEl && prevEl.offsetWidth > 0 && prevEl.offsetWidth + colW + 8 <= usableW);
-      const fitsWithNext = Boolean(nextEl && nextEl.offsetWidth > 0 && nextEl.offsetWidth + colW + 8 <= usableW);
-      let minimalLeft = relLeft < visLeft + padL ? leftAligned : rightAligned;
-      if (isSideBySideCol) {
-        if (relLeft >= visLeft + padL) {
-          // Scrolling right: prefer pairing with previous column if both fit, else pair flush with next column
-          if (!fitsWithPrev && fitsWithNext) minimalLeft = leftAligned;
-        } else {
-          // Scrolling left: prefer pairing with next column if both fit, else pair flush with previous column
-          if (!fitsWithNext && fitsWithPrev) minimalLeft = rightAligned;
-        }
-      }
-
-      let targetLeft: number | null = null;
-      if (isFullCol) {
-        // 100% columns always snap flush & centered into the viewport
-        targetLeft = centeredLeft;
-      } else if (fits && isSideBySideCol) {
-        // Already sitting completely in view beside another column — keep both steady instead of yanking to center
-        targetLeft = null;
-      } else if (mode === "always") {
-        targetLeft = centeredLeft;
-      } else if (mode === "on-overflow") {
-        if (!fits) {
-          // Frame side-by-side pairs flush edge-to-edge; center standalone or wide columns
-          targetLeft = isSideBySideCol ? minimalLeft : centeredLeft;
-        }
-      } else {
-        // "never": only scroll minimally when column clips out of view
-        if (!fits) {
-          targetLeft = minimalLeft;
-        }
-      }
+      const targetLeft = computeColumnGlideTargetLeft(container, el, colId, ifClippedOnly);
       if (targetLeft !== null) {
         animateStripScroll(container, targetLeft, instant);
       }
@@ -2019,19 +2053,136 @@ function AppMain() {
     }
   };
 
-  const [widthAnimColId, setWidthAnimColId] = createSignal<string | null>(null);
-  // Re-center after a column width preset changes (accounts for the 155ms CSS width transition)
-  const glideAfterWidthChange = (colId: string) => {
-    setWidthAnimColId(colId);
-    glideToColumn(colId);
-    if (widthGlideTimer !== null) window.clearTimeout(widthGlideTimer);
-    widthGlideTimer = window.setTimeout(() => {
-      widthGlideTimer = null;
-      setWidthAnimColId(null);
-      if (focusedColId() === colId && !overviewMode() && !zenFocusMode()) {
-        glideToColumn(colId);
+  const cancelStripFlipAnims = () => {
+    if (stripFlipRaf !== null) {
+      cancelAnimationFrame(stripFlipRaf);
+      stripFlipRaf = null;
+    }
+    for (const anim of stripFlipAnims) {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
       }
-    }, 180);
+    }
+    stripFlipAnims = [];
+  };
+
+  const captureStripColumnRects = (): Map<string, { left: number; width: number }> => {
+    cancelStripFlipAnims();
+    const out = new Map<string, { left: number; width: number }>();
+    const container = getActiveStrip();
+    if (!container || !container.isConnected || overviewMode() || zenFocusMode()) return out;
+    for (const c of activeColumns()) {
+      const el = colElementRefs.get(c.id);
+      if (!el || !el.isConnected || !container.contains(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0) out.set(c.id, { left: r.left, width: r.width });
+    }
+    return out;
+  };
+
+  /**
+   * Zero-reflow GPU FLIP animation for column width changes & collapse/expand across ALL columns.
+   * Performs a single layout pass at the final width + final scroll position, then glides every
+   * shifted column via compositor `transform: translate3d(...)` and sweeps any growing column's
+   * right edge with GPU `clip-path: inset(...)` locked 1:1 with pushed neighbors.
+   */
+  const playStripWidthFlip = (
+    colId: string,
+    beforeRects: Map<string, { left: number; width: number }>,
+  ) => {
+    if (overviewMode() || zenFocusMode()) return;
+    if (appearance().motion === "reduced" || beforeRects.size === 0) {
+      glideToColumn(colId, true);
+      return;
+    }
+    const token = ++stripFlipSeq;
+    cancelStripGlide();
+    stripFlipRaf = requestAnimationFrame(() => {
+      stripFlipRaf = null;
+      if (token !== stripFlipSeq || overviewMode() || zenFocusMode()) return;
+      const container = getActiveStrip();
+      const targetEl = colElementRefs.get(colId);
+      if (!container || !container.isConnected || !targetEl || !targetEl.isConnected) return;
+      syncStripInnerWidth();
+      const targetLeft = computeColumnGlideTargetLeft(container, targetEl, colId);
+      if (targetLeft !== null && Math.abs(container.scrollLeft - targetLeft) > 0.5) {
+        ignoreStripScrollUntil = performance.now() + 260;
+        container.scrollLeft = targetLeft;
+      }
+      setStripScrollTick((t) => t + 1);
+      scheduleStripHydrate();
+
+      const viewRect = container.getBoundingClientRect();
+      const viewPad = viewRect.width + 64;
+      const dur = 190;
+      const easing = "cubic-bezier(0.16, 1, 0.3, 1)";
+      const nextAnims: Animation[] = [];
+
+      for (const c of activeColumns()) {
+        const before = beforeRects.get(c.id);
+        const el = colElementRefs.get(c.id);
+        if (!before || !el || !el.isConnected || !container.contains(el)) continue;
+        if (typeof el.animate !== "function") continue;
+        const after = el.getBoundingClientRect();
+        if (after.width <= 0) continue;
+
+        // Skip columns completely off-screen both before and after
+        const beforeVis = before.left + before.width > viewRect.left - viewPad && before.left < viewRect.right + viewPad;
+        const afterVis = after.left + after.width > viewRect.left - viewPad && after.left < viewRect.right + viewPad;
+        if (!beforeVis && !afterVis) continue;
+
+        const deltaW = after.width - before.width;
+        let dx = before.left - after.left;
+        // Centered single column shrinking inward shouldn't slide horizontally from the left edge
+        if (
+          c.id === colId &&
+          deltaW < -1 &&
+          before.left < after.left - 1 &&
+          before.left + before.width > after.left + after.width + 1
+        ) {
+          dx = before.left + before.width * 0.5 - (after.left + after.width * 0.5);
+        }
+
+        if (c.id === colId && deltaW > 1) {
+          const clipStart = Math.round(deltaW * 10) / 10;
+          const anim = el.animate(
+            [
+              {
+                transform: `translate3d(${dx}px, 0, 0)`,
+                clipPath: `inset(0 ${clipStart}px 0 0 round var(--radius-pane, 14px))`,
+              },
+              {
+                transform: "translate3d(0, 0, 0)",
+                clipPath: "inset(0 0px 0 0 round var(--radius-pane, 14px))",
+              },
+            ],
+            { duration: dur, easing },
+          );
+          nextAnims.push(anim);
+        } else if (Math.abs(dx) >= 0.75) {
+          const anim = el.animate(
+            [
+              { transform: `translate3d(${dx}px, 0, 0)` },
+              { transform: "translate3d(0, 0, 0)" },
+            ],
+            { duration: dur, easing },
+          );
+          nextAnims.push(anim);
+        }
+      }
+
+      stripFlipAnims = nextAnims;
+      if (nextAnims.length > 0) {
+        Promise.allSettled(nextAnims.map((a) => a.finished)).then(() => {
+          if (token === stripFlipSeq) {
+            stripFlipAnims = [];
+            scheduleStripHydrate();
+          }
+        });
+      }
+    });
   };
 
   // Measure the strip's exact inner width so 50% (2 cols) and 100% (1 col) fill the full window cleanly
@@ -2214,6 +2365,7 @@ function AppMain() {
     ws = activeWorkspace(),
     forceGlide = false,
     focusInput = true,
+    glideIfClippedOnly = false,
   ) => {
     const alreadyFocused = focusedColByWs()[ws] === colId;
     if (!alreadyFocused) {
@@ -2240,7 +2392,7 @@ function AppMain() {
     }
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
-        glideToColumn(colId);
+        glideToColumn(colId, false, glideIfClippedOnly);
       }
     } else if (overviewMode()) {
       scrollOvToTarget(ws, colId);
@@ -2780,8 +2932,13 @@ function AppMain() {
             stepsChanged = true;
             return keepLiveOutput ? { ...ns, output: effectiveOutput } : ns;
           });
-          // Preserve any newer SSE-synthesized steps if this fetch started before the steer/chunk arrived
-          if (pendingRefetchDetails.has(runId)) {
+          // Preserve any newer SSE-synthesized steps if this fetch started before the steer/chunk arrived,
+          // unless the server already reported the run as terminal (never resurrect a ghost running step).
+          const incomingTerminal =
+            incoming.run.status === "completed" ||
+            incoming.run.status === "failed" ||
+            incoming.run.status === "cancelled";
+          if (pendingRefetchDetails.has(runId) && !incomingTerminal) {
             const incomingIds = new Set(mergedSteps.map((s) => s.step_id));
             for (const os of cur.steps) {
               if ((os.step_id.startsWith("steer_") || os.status === "running") && !incomingIds.has(os.step_id)) {
@@ -4099,6 +4256,7 @@ function AppMain() {
   };
 
   const toggleCollapseColumn = (colId: string, ws = activeWorkspace()) => {
+    const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
     let becameCollapsed = false;
     setColumnsByWs((prev) => ({
       ...prev,
@@ -4108,8 +4266,12 @@ function AppMain() {
         return { ...c, collapsed: !c.collapsed };
       }),
     }));
-    if (!becameCollapsed && ws === activeWorkspace()) {
-      focusColumn(colId, ws);
+    if (ws === activeWorkspace()) {
+      if (!becameCollapsed) {
+        setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
+        focusColumnComposer(colId, ws);
+      }
+      playStripWidthFlip(colId, beforeRects);
     }
   };
 
@@ -4459,22 +4621,21 @@ function AppMain() {
     jumpToRun(nextItem.run);
   };
 
+  // Alt+A toggles Active-threads filter cleanly in-place (pinned sidebar, Alt/hover peek, or Overview)
+  // without ever opening, closing, or pinning the sidebar (Ctrl+B is the sole sidebar toggle).
   const toggleInboxRail = () => {
-    cancelVtabsHoverClose();
-    if (vtabsPinned()) {
-      const next = toggleActiveScopeFn?.();
-      if (next) {
-        showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
-      }
-      return;
+    const next = toggleActiveScopeFn?.();
+    if (!next) return;
+    const navShowing =
+      vtabsPinned() ||
+      vtabsHoverPeek() ||
+      altPeek() ||
+      ctrlPeek() ||
+      settledDrawerOpen() ||
+      overviewMode();
+    if (!navShowing) {
+      showToast(next === "active" ? "Showing active threads only (Alt+A)" : "Showing all threads");
     }
-    if (inboxVisible()) {
-      dismissUnpinnedInbox(320);
-      return;
-    }
-    setVtabsMounted(true);
-    setVtabsHoverPeek(false);
-    setSettledDrawerOpen(true);
   };
 
   // Pick next thread for flow triage: attention queue first, then unread/active inbox threads
@@ -5251,6 +5412,7 @@ function AppMain() {
         setApiTarget(null);
         setActiveRemote(null);
         const restored = loadSavedLayout();
+        lastHomeRunOrder = [];
         setRuns([]);
         setWorkspaces(
           ensureHomeAtTop(restored?.workspaces?.length ? restored.workspaces : BASE_WORKSPACES),
@@ -5274,6 +5436,7 @@ function AppMain() {
           token: sess.token,
         });
         setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
+        lastHomeRunOrder = [];
         setRuns([]);
         setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
         setActiveWorkspace("main");
@@ -5728,10 +5891,11 @@ function AppMain() {
 
   const toggleColumnFullHalf = (colId: string, ws = activeWorkspace()) => {
     if (colId.startsWith("live-")) {
+      const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
       const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: cur === "full" ? "half" : "full" }));
-      glideAfterWidthChange(colId);
+      playStripWidthFlip(colId, beforeRects);
       return;
     }
     const col = (columnsByWs()[ws] ?? []).find((c) => c.id === colId);
@@ -5904,11 +6068,12 @@ function AppMain() {
 
   const cycleColumnWidth = (colId: string, ws = activeWorkspace()) => {
     const presets = appearance().presetWidths;
+    const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
     if (colId.startsWith("live-")) {
       const cur = liveColWidths()[colId] ?? appearance().defaultChatWidth;
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: nextWidthFromPresets(cur, presets) }));
-      glideAfterWidthChange(colId);
+      playStripWidthFlip(colId, beforeRects);
       return;
     }
     setColumnsByWs((prev) => ({
@@ -5920,15 +6085,16 @@ function AppMain() {
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
-      glideAfterWidthChange(colId);
+      playStripWidthFlip(colId, beforeRects);
     }
   };
 
   const setColumnWidth = (colId: string, width: ColumnWidthPreset, ws = activeWorkspace()) => {
+    const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
     if (colId.startsWith("live-")) {
       setColumnCustomWidth(colId, undefined, ws);
       setLiveColWidths((prev) => ({ ...prev, [colId]: width }));
-      glideAfterWidthChange(colId);
+      playStripWidthFlip(colId, beforeRects);
       return;
     }
     setColumnsByWs((prev) => ({
@@ -5938,7 +6104,7 @@ function AppMain() {
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
-      glideAfterWidthChange(colId);
+      playStripWidthFlip(colId, beforeRects);
     }
   };
 
@@ -5951,6 +6117,7 @@ function AppMain() {
     id.startsWith("img-");
 
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
+    const beforeRects = captureStripColumnRects();
     setColumnsByWs((prev) => {
       const next: Record<string, StripColumn[]> = {};
       for (const [ws, cols] of Object.entries(prev)) {
@@ -5964,10 +6131,11 @@ function AppMain() {
       return next;
     });
     const cur = focusedColId();
-    if (cur) glideAfterWidthChange(cur);
+    if (cur) playStripWidthFlip(cur, beforeRects);
   };
 
   const applyWidthToOpenTools = (width: ColumnWidthPreset) => {
+    const beforeRects = captureStripColumnRects();
     setColumnsByWs((prev) => {
       const next: Record<string, StripColumn[]> = {};
       for (const [ws, cols] of Object.entries(prev)) {
@@ -5980,16 +6148,17 @@ function AppMain() {
       return next;
     });
     const cur = focusedColId();
-    if (cur) glideAfterWidthChange(cur);
+    if (cur) playStripWidthFlip(cur, beforeRects);
   };
 
   const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
+    const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
     setColumnsByWs((prev) => applyMoveColumn(prev, ws, colId, delta));
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
     } else {
-      glideToColumn(colId);
+      playStripWidthFlip(colId, beforeRects);
       focusColumnComposer(colId, ws);
     }
   };
@@ -6582,7 +6751,11 @@ function AppMain() {
         delete next[draftId];
         return next;
       });
-      focusColumn(colId, ws);
+      // Only refocus the promoted column's composer if the user is still on that column;
+      // never yank focus or scroll the strip back if they already moved to another chat.
+      if (activeWorkspace() === ws && focusedColByWs()[ws] === colId) {
+        focusColumn(colId, ws, false, true, true);
+      }
     } catch (err) {
       setDrafts((prev) => ({
         ...prev,
@@ -8762,8 +8935,8 @@ function AppMain() {
               class="nav-float-btn"
               title={
                 navScopeState() === "all"
-                  ? "Open Navigator (⌘B · hover left edge · hold Alt/Ctrl)"
-                  : `Open Navigator · Filter: ${navScopeState()} threads only (Alt+Shift+A)`
+                  ? "Open Navigator (Ctrl+B · hover left edge · hold Alt/Ctrl)"
+                  : `Open Navigator · Filter: ${navScopeState()} threads only (Alt+A)`
               }
               aria-label="Open Navigator"
               onClick={() => {
@@ -8969,7 +9142,7 @@ function AppMain() {
             toggleActiveScopeFn = fn;
           }}
           onScopeNotify={(scope) => {
-            showToast(scope === "active" ? "Showing active threads only (Alt+Shift+A)" : "Showing all threads");
+            showToast(scope === "active" ? "Showing active threads only (Alt+A)" : "Showing all threads");
           }}
           onScopeChange={(scope) => setNavScopeState(scope)}
         />
@@ -9157,8 +9330,19 @@ function AppMain() {
                   }
                   if (!bestId) return;
                   const curId = focusedColByWs()[ws] ?? cols[cols.length - 1]?.id ?? "";
+                  // If the currently focused column is still clearly visible on screen, keep focus
+                  // constant and NEVER steal focus or glide to an adjacent column.
+                  const curEl = curId ? colElementRefs.get(curId) : undefined;
+                  if (curEl && curEl.isConnected) {
+                    const cr = curEl.getBoundingClientRect();
+                    const curOverlap = Math.min(cr.right, sRect.right) - Math.max(cr.left, sRect.left);
+                    if (curOverlap >= Math.min(80, cr.width * 0.25)) {
+                      return;
+                    }
+                  }
                   if (bestId !== curId) {
-                    focusColumn(bestId, ws, true, true);
+                    // Only track focus silently once the old column scrolled off-screen; never force-glide or hijack textarea focus.
+                    focusColumn(bestId, ws, false, false, true);
                   }
                 }, 140);
               }}
@@ -9172,6 +9356,28 @@ function AppMain() {
               }}
               onTouchStart={() => {
                 if (isWsActive()) cancelStripGlide();
+              }}
+              onKeyDown={(e) => {
+                if (!isWsActive()) return;
+                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                if (
+                  shouldPreventStripArrowScroll({
+                    key: e.key,
+                    altKey: e.altKey,
+                    ctrlKey: e.ctrlKey,
+                    metaKey: e.metaKey,
+                    shiftKey: e.shiftKey,
+                    defaultPrevented: e.defaultPrevented,
+                    inEditableOrWidget: isStripArrowEventInEditableOrWidget(e.target),
+                    hasScrollableInnerAncestor: hasInnerHorizontalScrollRoom(
+                      e.target,
+                      e.currentTarget,
+                      e.key,
+                    ),
+                  })
+                ) {
+                  e.preventDefault();
+                }
               }}
             >
               <For
@@ -9509,9 +9715,9 @@ function AppMain() {
                       ref={(el) => registerElRef(colElementRefs, col().id, el)}
                       data-strip-drop-col={col().id}
                       data-strip-drop-ws={stripWs()}
-                      class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${effectivelyCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${isZenCol() ? "zen-column" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""} ${widthAnimColId() === col().id ? "is-width-anim" : ""}`}
+                      class={`${isWsActive() ? "strip-col" : "strip-col-warm"} ${effectivelyCollapsed() ? "collapsed" : `w-${col().width}`} ${isFocused() ? "focused" : ""} ${isZenCol() ? "zen-column" : ""} ${col().tabbed ? "tabbed" : ""} ${col().runIds.length > 1 ? "stacked" : ""} ${isDragging() ? "dragging" : ""} ${isDropTarget() ? "drop-target" : ""} ${resizingColId() === col().id ? "is-resizing" : ""}`}
                       style={!effectivelyCollapsed() && !isZenCol() && customW() ? `width: ${customW()}px;` : undefined}
-                      onMouseDown={() => focusColumn(col().id, stripWs(), false, false)}
+                      onMouseDown={() => focusColumn(col().id, stripWs(), false, false, true)}
                       onClick={(e) => {
                         const target = e.target instanceof Element ? e.target : null;
                         if (target?.closest("button, a, input, textarea, select, summary, [contenteditable]")) {

@@ -20,10 +20,22 @@ import {
 import { cleanPromptText } from "./MentionMenu";
 import { formatChord, type KeybindMap } from "./keybinds";
 import {
+  type OverviewCommandIntent,
   type OverviewNavDirection,
+  type OverviewSearchToken,
   type OverviewTileBox,
+  type OverviewWorkspaceCandidate,
+  applyOverviewSearchSuggestion,
+  emptyWsTileKey,
+  extractCommittedSearchTokens,
+  getOverviewSearchSuggestions,
+  jumpOverviewToVisualRow,
+  parseOverviewCommand,
+  parseOverviewSearchQuery,
   resolveOverviewEscapeAction,
+  shouldKeepEmptyOverviewRow,
   stepOverviewSelection,
+  toggleOverviewActivePill,
 } from "./overviewNav";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
 import {
@@ -274,13 +286,29 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
   // Overview state
   const [ovQuery, setOvQuery] = createSignal("");
-  const [ovStateFilter, setOvStateFilter] = createSignal<"all" | "active" | NavItemState>("all");
-  const [ovKindFilter, setOvKindFilter] = createSignal<"all" | NavItemKind>("all");
+  const [ovFilterTokens, setOvFilterTokens] = createSignal<OverviewSearchToken[]>([]);
+  const [ovSearchFocused, setOvSearchFocused] = createSignal(false);
+
+  const toggleOverviewActiveFilter = (): NavScopeFilter => {
+    const committed = extractCommittedSearchTokens(`${ovQuery()} `, ovFilterTokens());
+    const { nextTokens, isActive } = toggleOverviewActivePill(committed.tokens);
+    setOvFilterTokens(nextTokens);
+    if (committed.remainingText.trim() !== ovQuery().trim()) {
+      setOvQuery(committed.remainingText.trimEnd());
+    }
+    return isActive ? "active" : "all";
+  };
+  const [ovSuggestIdx, setOvSuggestIdx] = createSignal(0);
   const [ovMinimized, setOvMinimized] = createSignal(safeGet(OVERVIEW_DENSITY_KEY) !== "cards");
   const [ovSelectedKey, setOvSelectedKey] = createSignal<string>("");
   const [ovJumpRowWs, setOvJumpRowWs] = createSignal<string | null>(null);
+  const [ovCountStr, setOvCountStr] = createSignal("");
+  const [ovCmdOpen, setOvCmdOpen] = createSignal(false);
+  const [ovCmdText, setOvCmdText] = createSignal("");
+  const [ovCmdIdx, setOvCmdIdx] = createSignal(0);
 
   let ovSearchRef: HTMLInputElement | undefined;
+  let ovCmdRef: HTMLInputElement | undefined;
   let ovMatrixRef: HTMLDivElement | undefined;
   let ovPreferredX: number | null = null;
   let ovKeyNavUntil = 0;
@@ -380,7 +408,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           e.preventDefault();
           e.stopPropagation();
           if (props.overview) {
-            setOvStateFilter((v) => (v === "active" ? "all" : "active"));
+            toggleOverviewActiveFilter();
           } else {
             setFooterBucket("active");
             const next: NavScopeFilter = navScope() === "active" ? "all" : "active";
@@ -705,9 +733,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     (register) => {
       register?.(() => {
         if (props.overview) {
-          const next = ovStateFilter() === "active" ? "all" : "active";
-          setOvStateFilter(next);
-          return next;
+          return toggleOverviewActiveFilter();
         }
         setFooterBucket("active");
         const next: NavScopeFilter = navScope() === "active" ? "all" : "active";
@@ -780,12 +806,16 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return counts;
   });
 
+  const ovParsedSearch = createMemo(() => parseOverviewSearchQuery(ovQuery(), ovFilterTokens()));
+
   const ovFilteredRows = createMemo(() => {
-    const q = ovQuery().trim().toLowerCase();
-    const stFilter = ovStateFilter();
-    const kFilter = ovKindFilter();
+    const parsed = ovParsedSearch();
+    const q = parsed.text;
+    const stFilters = parsed.states;
+    const kFilters = parsed.kinds;
+    const wsFilters = parsed.workspaces;
     const map = itemsByWs();
-    const hasFilter = Boolean(q || stFilter !== "all" || kFilter !== "all");
+    const hasFilter = Boolean(q || parsed.hasStructuredFilter);
 
     const rows: Array<{ ws: string; digit: number | null; items: NavItem[] }> = [];
     const hasHomeFirst = props.workspaces[0] === HOME_WS;
@@ -799,41 +829,174 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           ? idx + 1
           : null;
       const raw = map.get(ws) ?? [];
-      const wsMatchesQuery = q ? ws.toLowerCase().includes(q) : false;
+      const wsLabel = ws === HOME_WS ? "home" : ws.toLowerCase();
+      if (wsFilters.length > 0 && !wsFilters.some((wf) => wsLabel.includes(wf))) {
+        return;
+      }
+      const wsMatchesQuery = q ? wsLabel.includes(q) : false;
       const filtered = raw.filter((item) => {
-        if (stFilter !== "all") {
-          if (stFilter === "active") {
-            if (!isItemActiveThread(item)) return false;
-          } else if (stFilter === "input") {
-            if (item.state !== "input" && item.state !== "woke") return false;
-          } else if (item.state !== stFilter) {
-            return false;
-          }
+        if (stFilters.length > 0) {
+          const stOk = stFilters.some((st) => {
+            if (st === "active") return isItemActiveThread(item);
+            if (st === "input") return item.state === "input" || item.state === "woke";
+            return item.state === st;
+          });
+          if (!stOk) return false;
         }
-        if (kFilter !== "all" && item.kind !== kFilter) return false;
+        if (kFilters.length > 0 && !kFilters.includes(item.kind)) return false;
         if (q && !wsMatchesQuery) {
           const hay = `${item.title} ${item.snippet} ${item.workspace} ${kindBadgeLabel(item.kind)} ${item.state}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       });
-      if (hasFilter && filtered.length === 0) return;
+      if (
+        hasFilter &&
+        filtered.length === 0 &&
+        !shouldKeepEmptyOverviewRow(
+          wsLabel,
+          q,
+          stFilters.length > 0 ? stFilters[0] : "all",
+          kFilters.length > 0 ? kFilters[0] : "all",
+          wsFilters,
+        )
+      ) {
+        return;
+      }
       rows.push({ ws, digit, items: filtered });
     });
 
     return rows;
   });
 
-  const ovFlatVisible = createMemo(() => {
-    const out: NavItem[] = [];
+  type OvSelectableEntry =
+    | { kind: "item"; key: string; workspace: string; item: NavItem }
+    | { kind: "empty_ws"; key: string; workspace: string };
+
+  const ovSelectableEntries = createMemo<OvSelectableEntry[]>(() => {
+    const out: OvSelectableEntry[] = [];
     for (const row of ovFilteredRows()) {
-      for (const it of row.items) out.push(it);
+      if (row.items.length > 0) {
+        for (const it of row.items) {
+          out.push({ kind: "item", key: it.key, workspace: row.ws, item: it });
+        }
+      } else {
+        out.push({ kind: "empty_ws", key: emptyWsTileKey(row.ws), workspace: row.ws });
+      }
     }
     return out;
   });
 
+  const ovSelectedRowIdx = createMemo(() => {
+    const sel = ovSelectedKey();
+    const rows = ovFilteredRows();
+    const idx = rows.findIndex((r) =>
+      r.items.length > 0
+        ? r.items.some((it) => it.key === sel)
+        : emptyWsTileKey(r.ws) === sel,
+    );
+    return idx >= 0 ? idx : 0;
+  });
+
+  const ovWorkspaceCandidates = createMemo<OverviewWorkspaceCandidate[]>(() => {
+    const map = itemsByWs();
+    const hasHomeFirst = props.workspaces[0] === HOME_WS;
+    return props.workspaces.map((ws, idx) => ({
+      ws,
+      label: ws === HOME_WS ? "Home" : ws,
+      rowNumber: idx + 1,
+      digit: hasHomeFirst ? (idx <= 9 ? idx : null) : idx < 9 ? idx + 1 : null,
+      itemCount: (map.get(ws) ?? []).length,
+    }));
+  });
+
+  const ovSearchSuggestions = createMemo(() =>
+    getOverviewSearchSuggestions(ovQuery(), {
+      stateCounts: ovStateCounts(),
+      kindCounts: ovKindCounts(),
+      workspaces: ovWorkspaceCandidates(),
+    }),
+  );
+
+  const handleOvSearchInput = (raw: string) => {
+    setOvJumpRowWs(null);
+    setOvSuggestIdx(0);
+    const { tokens, remainingText } = extractCommittedSearchTokens(raw, ovFilterTokens());
+    if (tokens.length !== ovFilterTokens().length) {
+      setOvFilterTokens(tokens);
+    }
+    setOvQuery(remainingText);
+  };
+
+  const applySearchSuggestion = (insert: string) => {
+    setOvJumpRowWs(null);
+    const applied = applyOverviewSearchSuggestion(ovQuery(), insert);
+    const { tokens, remainingText } = extractCommittedSearchTokens(applied, ovFilterTokens());
+    setOvFilterTokens(tokens);
+    setOvQuery(remainingText);
+    setOvSuggestIdx(0);
+    queueMicrotask(() => {
+      ovSearchRef?.focus();
+      const len = ovSearchRef?.value.length ?? 0;
+      ovSearchRef?.setSelectionRange(len, len);
+    });
+  };
+
+  const ovCmdIntent = createMemo<OverviewCommandIntent>(() =>
+    parseOverviewCommand(ovCmdText(), ovWorkspaceCandidates()),
+  );
+
+  const ovCmdMatches = createMemo(() => {
+    const intent = ovCmdIntent();
+    return intent.kind === "goto_ws" || intent.kind === "new_chat" ? intent.matches : [];
+  });
+
+  const ovCmdVisibleMatches = createMemo(() => {
+    const all = ovCmdMatches();
+    const maxVisible = 8;
+    if (all.length <= maxVisible) return all.map((m, absIdx) => ({ m, absIdx }));
+    const cur = Math.min(ovCmdIdx(), all.length - 1);
+    const start = Math.max(0, Math.min(all.length - maxVisible, cur - Math.floor(maxVisible / 2)));
+    return all.slice(start, start + maxVisible).map((m, i) => ({ m, absIdx: start + i }));
+  });
+
+  const executeOvCommand = (overrideWs?: string) => {
+    const intent = ovCmdIntent();
+    setOvCmdOpen(false);
+    setOvCmdText("");
+    setOvCmdIdx(0);
+    setOvCountStr("");
+    if (intent.kind === "close") {
+      props.onCloseOverview();
+      return;
+    }
+    if (intent.kind === "toggle_density") {
+      toggleOvDensity();
+      return;
+    }
+    if (intent.kind === "new_chat") {
+      const targetWs =
+        overrideWs ||
+        intent.matches[Math.min(ovCmdIdx(), Math.max(0, intent.matches.length - 1))]?.ws ||
+        ovFilteredRows()[ovSelectedRowIdx()]?.ws ||
+        props.activeWorkspace;
+      if (targetWs) {
+        props.onNewChatInWorkspace(targetWs);
+        props.onCloseOverview();
+      }
+      return;
+    }
+    const targetWs =
+      overrideWs ||
+      intent.matches[Math.min(ovCmdIdx(), Math.max(0, intent.matches.length - 1))]?.ws;
+    if (targetWs) {
+      props.onSelectWorkspace(targetWs);
+      props.onCloseOverview();
+    }
+  };
+
   // Reset when opening Overview; start in Vim Normal mode (search unfocused) so
-  // hjkl / gg / G / 0-9 quick-jump work immediately and `/` focuses the filter.
+  // hjkl / 5j / gg / G / : / Alt+0-9 work immediately and `/` focuses the filter.
   createEffect(
     () => props.overview,
     (isOv) => {
@@ -841,10 +1004,17 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setFooterBucket("active");
         setToolsOpen(false);
         setOvJumpRowWs(null);
+        setOvCountStr("");
+        setOvCmdOpen(false);
+        setOvCmdText("");
+        setOvCmdIdx(0);
         ovPreferredX = null;
         ovLastGPressAt = 0;
         const focused = allItemsFlat().find((x) => isItemFocused(x));
-        setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
+        const entries = ovSelectableEntries();
+        const activeEmptyKey = emptyWsTileKey(props.activeWorkspace);
+        const activeEmpty = entries.find((e) => e.key === activeEmptyKey);
+        setOvSelectedKey(focused?.key ?? activeEmpty?.key ?? entries[0]?.key ?? "");
         const ae = document.activeElement;
         if (ae instanceof HTMLElement && ae !== ovSearchRef) {
           ae.blur();
@@ -858,38 +1028,43 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       } else {
         setOvSettled(false);
         setOvJumpRowWs(null);
+        setOvCountStr("");
+        setOvCmdOpen(false);
+        setOvCmdText("");
+        setOvCmdIdx(0);
         ovPreferredX = null;
         ovLastGPressAt = 0;
       }
     },
   );
 
-  // Clear Overview search & filter chips only after the shrink-back animation finishes
+  // Clear Overview search only after the shrink-back animation finishes
   // so closing Overview never flashes unfiltered items mid-shrink.
   createEffect(
     () => [props.overview, Boolean(props.overviewClosing)] as const,
     ([isOv, isClosing]) => {
       if (!isOv && !isClosing) {
         setOvQuery("");
-        setOvStateFilter("all");
-        setOvKindFilter("all");
+        setOvFilterTokens([]);
+        setOvSearchFocused(false);
+        setOvSuggestIdx(0);
       }
     },
   );
 
   // Keep selected item valid as filters narrow (gated on props.overview so closed Overview never tracks)
   createEffect(
-    () => (props.overview ? ovFlatVisible() : null),
-    (flat) => {
-      if (!flat) return;
-      if (flat.length === 0) {
+    () => (props.overview ? ovSelectableEntries() : null),
+    (entries) => {
+      if (!entries) return;
+      if (entries.length === 0) {
         setOvSelectedKey("");
         return;
       }
       const cur = ovSelectedKey();
-      if (!flat.some((x) => x.key === cur)) {
+      if (!entries.some((x) => x.key === cur)) {
         ovPreferredX = null;
-        setOvSelectedKey(flat[0].key);
+        setOvSelectedKey(entries[0].key);
       }
     },
   );
@@ -923,10 +1098,12 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           return;
         }
 
-        // Overview keyboard triage shortcuts acting on the currently selected tile
+        // Overview keyboard triage shortcuts acting on the currently selected tile (or empty workspace row)
         if (e.altKey && !e.ctrlKey && !e.metaKey) {
-          const flat = ovFlatVisible();
-          const chosen = flat.find((x) => x.key === ovSelectedKey()) ?? flat[0];
+          const entries = ovSelectableEntries();
+          const chosenEntry = entries.find((x) => x.key === ovSelectedKey()) ?? entries[0];
+          const chosen = chosenEntry?.kind === "item" ? chosenEntry.item : undefined;
+          const chosenWs = chosenEntry?.workspace || props.activeWorkspace;
           if (e.shiftKey && lower === "s" && chosen?.run) {
             e.preventDefault();
             e.stopPropagation();
@@ -954,21 +1131,23 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           if (!e.shiftKey && lower === "n") {
             e.preventDefault();
             e.stopPropagation();
-            props.onNewChatInWorkspace(chosen?.workspace || props.activeWorkspace);
+            props.onNewChatInWorkspace(chosenWs);
             props.onCloseOverview();
             return;
           }
-          if (e.shiftKey && (lower === "j" || lower === "k") && chosen && props.onMoveWorkspaceOrder) {
-            if (chosen.workspace !== HOME_WS) {
+          if (e.shiftKey && (lower === "j" || lower === "k") && chosenEntry && props.onMoveWorkspaceOrder) {
+            if (chosenWs !== HOME_WS) {
               e.preventDefault();
               e.stopPropagation();
-              props.onMoveWorkspaceOrder(chosen.workspace, lower === "j" ? 1 : -1);
+              props.onMoveWorkspaceOrder(chosenWs, lower === "j" ? 1 : -1);
               return;
             }
           }
         }
 
         const jumpWs = ovJumpRowWs();
+        const cmdOpen = ovCmdOpen();
+        const countStr = ovCountStr();
         const searchHasText = ovQuery().trim().length > 0;
         const inSearch = document.activeElement === ovSearchRef;
         const inButton = document.activeElement?.tagName === "BUTTON";
@@ -978,35 +1157,138 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           ovLastGPressAt = 0;
         }
 
-        // Esc: clear locked jump row -> exit search input (even if empty) -> clear filters -> close overview
+        // `:` Command / Go-to-workspace bar key handling
+        if (cmdOpen) {
+          if (key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            setOvCmdOpen(false);
+            setOvCmdText("");
+            setOvCmdIdx(0);
+            ovCmdRef?.blur();
+            return;
+          }
+          if (key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            executeOvCommand();
+            return;
+          }
+          const matches = ovCmdMatches();
+          if (
+            matches.length > 0 &&
+            (key === "ArrowDown" ||
+              (key === "Tab" && !e.shiftKey) ||
+              (e.ctrlKey && !e.metaKey && !e.altKey && (lower === "j" || lower === "n")))
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOvCmdIdx((i) => (i + 1) % matches.length);
+            return;
+          }
+          if (
+            matches.length > 0 &&
+            (key === "ArrowUp" ||
+              (key === "Tab" && e.shiftKey) ||
+              (e.ctrlKey && !e.metaKey && !e.altKey && (lower === "k" || lower === "p")))
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOvCmdIdx((i) => (i - 1 + matches.length) % matches.length);
+            return;
+          }
+          if (key === "Backspace" && ovCmdText().length === 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOvCmdOpen(false);
+            ovCmdRef?.blur();
+            return;
+          }
+          return;
+        }
+
+        // Esc: close `:` command -> clear pending count -> clear jump row -> exit `/` search -> clear filters -> close overview
         if (key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
           const action = resolveOverviewEscapeAction({
+            inCommand: cmdOpen,
+            hasCount: countStr.length > 0,
             hasJumpRow: Boolean(jumpWs),
             inSearch,
-            hasActiveFilters: searchHasText || ovStateFilter() !== "all" || ovKindFilter() !== "all",
+            hasActiveFilters: searchHasText || ovParsedSearch().hasStructuredFilter,
           });
+          if (action === "clear_count") {
+            setOvCountStr("");
+            return;
+          }
           if (action === "clear_jump") {
             setOvJumpRowWs(null);
             return;
           }
           if (action === "blur_search") {
+            setOvSearchFocused(false);
             ovSearchRef?.blur();
             if (!searchHasText && ovQuery().length > 0) setOvQuery("");
             return;
           }
           if (action === "clear_filters") {
             setOvQuery("");
-            setOvStateFilter("all");
-            setOvKindFilter("all");
+            setOvFilterTokens([]);
             return;
           }
           props.onCloseOverview();
           return;
         }
 
-        // If a quick-jump row is locked (e.g., user pressed `4`), next key (`1`..`9` or `a`..`z`) jumps immediately!
+        // Discord-style `/` search token autocomplete (Tab completes typed prefixes & values; Up/Down/Enter navigate values when typing `is:` / `type:` / `in:`)
+        if (inSearch && !jumpWs) {
+          const suggest = ovSearchSuggestions();
+          if (suggest.items.length > 0) {
+            if (
+              key === "Tab" &&
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.altKey &&
+              (suggest.activeColonPrefix || ovQuery().trim().length > 0)
+            ) {
+              e.preventDefault();
+              e.stopPropagation();
+              const picked = suggest.items[Math.min(ovSuggestIdx(), suggest.items.length - 1)] ?? suggest.items[0];
+              if (picked) applySearchSuggestion(picked.insert);
+              return;
+            }
+            if (suggest.activeColonPrefix) {
+              if (
+                key === "ArrowDown" ||
+                (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (lower === "j" || lower === "n"))
+              ) {
+                e.preventDefault();
+                e.stopPropagation();
+                setOvSuggestIdx((i) => (i + 1) % suggest.items.length);
+                return;
+              }
+              if (
+                key === "ArrowUp" ||
+                (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (lower === "k" || lower === "p"))
+              ) {
+                e.preventDefault();
+                e.stopPropagation();
+                setOvSuggestIdx((i) => (i - 1 + suggest.items.length) % suggest.items.length);
+                return;
+              }
+              if (key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                const picked = suggest.items[Math.min(ovSuggestIdx(), suggest.items.length - 1)] ?? suggest.items[0];
+                if (picked) applySearchSuggestion(picked.insert);
+                return;
+              }
+            }
+          }
+        }
+
+        // If a quick-jump row is locked (e.g., user pressed `Alt+4`), next key (`1`..`9` or `a`..`z`) jumps immediately!
         if (jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey && key.length === 1) {
           const idx = TILE_JUMP_KEYS.indexOf(lower);
           if (idx >= 0) {
@@ -1024,26 +1306,20 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           }
         }
 
-        // Workspace digit lock (`0`..`9`) when NOT typing in search (or Alt+<0..9> anytime in Overview)
         const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code) || /^([0-9])$/.exec(key);
-        if (
-          digitMatch &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.shiftKey &&
-          (e.altKey || !inSearch)
-        ) {
+
+        // `Alt+0..9` jumps/locks directly to numbered workspace rows anytime in Overview
+        if (digitMatch && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
           const digit = Number(digitMatch[1]);
           const row = ovFilteredRows().find((r) => r.digit === digit);
           if (row) {
             e.preventDefault();
             e.stopPropagation();
+            setOvCountStr("");
             if (inSearch) ovSearchRef?.blur();
             if (row.items.length === 0) {
               props.onSelectWorkspace(row.ws);
               props.onCloseOverview();
-            } else if (row.items.length === 1 && !e.altKey) {
-              props.onSelectItem(row.items[0]);
             } else {
               setOvJumpRowWs(row.ws);
               setOvSelectedKey(row.items[0].key);
@@ -1052,32 +1328,73 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           }
         }
 
-        // Only `/` enters filter/search mode — leaving Normal mode free for Vim `hjkl` & navigation keys.
+        // Bare digits in Normal mode accumulate Vim count prefixes (`5j`, `3k`, `2l`, `5G`, `5gg`);
+        // bare `0` with no count jumps to start-of-row like Vim `0`.
+        if (
+          digitMatch &&
+          !inSearch &&
+          !jumpWs &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey
+        ) {
+          const d = digitMatch[1];
+          e.preventDefault();
+          e.stopPropagation();
+          if (d === "0" && countStr.length === 0) {
+            // handled below as rowStart
+          } else {
+            setOvCountStr((prev) => (prev.length >= 3 ? prev : `${prev}${d}`));
+            return;
+          }
+        }
+
+        // `/` enters filter/search mode; `:` opens Vim go-to-workspace / command prompt
         if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey && key === "/") {
           e.preventDefault();
           e.stopPropagation();
+          setOvCountStr("");
           ovSearchRef?.focus();
           ovSearchRef?.select();
           return;
         }
+        if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey && key === ":") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOvCountStr("");
+          setOvCmdText("");
+          setOvCmdIdx(0);
+          setOvCmdOpen(true);
+          queueMicrotask(() => ovCmdRef?.focus());
+          return;
+        }
 
-        // 2D spatial navigation (arrows + Vim hjkl/gg/G/^/$/Ctrl+d/Ctrl+u), Tab/Shift+Tab, Home/End & Enter
-        const flat = ovFlatVisible();
+        // 2D spatial navigation (arrows + Vim hjkl/5j/gg/G/0/^/$/Ctrl+d/Ctrl+u), Tab/Shift+Tab, Home/End & Enter
+        const entries = ovSelectableEntries();
         if (
           (key === "Enter" || (key === " " && !inSearch && !inButton && !jumpWs)) &&
           !e.ctrlKey &&
           !e.metaKey &&
           !e.altKey &&
-          flat.length > 0
+          entries.length > 0
         ) {
           e.preventDefault();
           e.stopPropagation();
-          const chosen = flat.find((x) => x.key === ovSelectedKey()) ?? flat[0];
-          if (chosen) props.onSelectItem(chosen);
+          setOvCountStr("");
+          const chosen = entries.find((x) => x.key === ovSelectedKey()) ?? entries[0];
+          if (chosen) {
+            if (chosen.kind === "item") {
+              props.onSelectItem(chosen.item);
+            } else {
+              props.onSelectWorkspace(chosen.workspace);
+              props.onCloseOverview();
+            }
+          }
           return;
         }
 
-        const navigateOverview = (dir: OverviewNavDirection) => {
+        const collectOverviewBoxes = () => {
           const boxes: OverviewTileBox[] = [];
           const elByKey = new Map<string, HTMLElement>();
           if (ovMatrixRef) {
@@ -1101,25 +1418,43 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           if (boxes.length === 0) {
             const rows = ovFilteredRows();
             rows.forEach((row, rIdx) => {
-              row.items.forEach((it, cIdx) => {
+              if (row.items.length === 0) {
                 boxes.push({
-                  key: it.key,
+                  key: emptyWsTileKey(row.ws),
                   ws: row.ws,
-                  left: cIdx * 230,
-                  right: cIdx * 230 + 220,
+                  left: 0,
+                  right: 120,
                   top: rIdx * 72,
-                  bottom: rIdx * 72 + 56,
+                  bottom: rIdx * 72 + 32,
                 });
-              });
+              } else {
+                row.items.forEach((it, cIdx) => {
+                  boxes.push({
+                    key: it.key,
+                    ws: row.ws,
+                    left: cIdx * 230,
+                    right: cIdx * 230 + 220,
+                    top: rIdx * 72,
+                    bottom: rIdx * 72 + 56,
+                  });
+                });
+              }
             });
           }
-          const res = stepOverviewSelection(boxes, ovSelectedKey(), dir, ovPreferredX);
+          return { boxes, elByKey };
+        };
+
+        const applyOverviewSelection = (
+          res: { key: string; preferredX: number | null } | null,
+          elByKey: Map<string, HTMLElement>,
+          scrollMode: "home" | "end" | "nearest" = "nearest",
+        ) => {
           if (!res) return;
           ovPreferredX = res.preferredX;
           ovKeyNavUntil = performance.now() + 220;
           setOvSelectedKey(res.key);
           const targetEl = elByKey.get(res.key);
-          if (dir === "home" && ovMatrixRef) {
+          if (scrollMode === "home" && ovMatrixRef) {
             ovMatrixRef.scrollTop = 0;
             if (targetEl) {
               const mr = ovMatrixRef.getBoundingClientRect();
@@ -1128,7 +1463,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 targetEl.scrollIntoView({ block: "start", inline: "nearest" });
               }
             }
-          } else if (dir === "end" && ovMatrixRef) {
+          } else if (scrollMode === "end" && ovMatrixRef) {
             ovMatrixRef.scrollTop = ovMatrixRef.scrollHeight;
             if (targetEl) {
               const mr = ovMatrixRef.getBoundingClientRect();
@@ -1140,21 +1475,59 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           } else {
             targetEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
           }
-          const nextItem = flat.find((x) => x.key === res.key);
-          if (nextItem?.run) props.onPrefetchRun(nextItem.run.id);
+          const nextEntry = entries.find((x) => x.key === res.key);
+          if (nextEntry?.kind === "item" && nextEntry.item.run) {
+            props.onPrefetchRun(nextEntry.item.run.id);
+          }
         };
 
-        // Arrow keys (plain or Alt+Arrow)
+        const consumeCount = (): { hasCount: boolean; n: number } => {
+          const raw = ovCountStr();
+          if (raw) setOvCountStr("");
+          return raw ? { hasCount: true, n: Math.max(1, Number(raw)) } : { hasCount: false, n: 1 };
+        };
+
+        const navigateOverview = (dir: OverviewNavDirection, count = 1) => {
+          const { boxes, elByKey } = collectOverviewBoxes();
+          const res = stepOverviewSelection(boxes, ovSelectedKey(), dir, ovPreferredX, count);
+          applyOverviewSelection(res, elByKey, dir === "home" ? "home" : dir === "end" ? "end" : "nearest");
+        };
+
+        const jumpOverviewRow = (oneBasedRow: number) => {
+          const { boxes, elByKey } = collectOverviewBoxes();
+          const res = jumpOverviewToVisualRow(boxes, oneBasedRow, ovPreferredX);
+          applyOverviewSelection(res, elByKey, "nearest");
+        };
+
+        // Bare `0` with no count prefix -> Vim start-of-row
+        if (
+          digitMatch &&
+          digitMatch[1] === "0" &&
+          countStr.length === 0 &&
+          !inSearch &&
+          !jumpWs &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          entries.length > 0
+        ) {
+          navigateOverview("rowStart", 1);
+          return;
+        }
+
+        // Arrow keys (plain or Alt+Arrow, with optional Vim count prefix)
         if (
           (key === "ArrowRight" || key === "ArrowLeft" || key === "ArrowDown" || key === "ArrowUp") &&
           !e.ctrlKey &&
           !e.metaKey &&
           !e.shiftKey &&
-          flat.length > 0
+          entries.length > 0
         ) {
           if ((key === "ArrowRight" || key === "ArrowLeft") && inSearch && searchHasText) return;
           e.preventDefault();
           e.stopPropagation();
+          const { n } = consumeCount();
           const dir: OverviewNavDirection =
             key === "ArrowRight"
               ? "right"
@@ -1163,76 +1536,83 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 : key === "ArrowDown"
                   ? "down"
                   : "up";
-          navigateOverview(dir);
+          navigateOverview(dir, n);
           return;
         }
 
         // Ctrl+j/k/n/p navigate vertically even while typing in search; Ctrl+d/u page down/up in Normal mode
-        if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && flat.length > 0) {
+        if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && entries.length > 0) {
           if (lower === "j" || lower === "n") {
             e.preventDefault();
             e.stopPropagation();
-            navigateOverview("down");
+            navigateOverview("down", consumeCount().n);
             return;
           }
           if (lower === "k" || lower === "p") {
             e.preventDefault();
             e.stopPropagation();
-            navigateOverview("up");
+            navigateOverview("up", consumeCount().n);
             return;
           }
           if (!inSearch && (lower === "d" || lower === "u")) {
             e.preventDefault();
             e.stopPropagation();
-            navigateOverview(lower === "d" ? "pageDown" : "pageUp");
+            navigateOverview(lower === "d" ? "pageDown" : "pageUp", consumeCount().n);
             return;
           }
         }
 
         // Vim Normal-mode navigation & ergonomics (only when not typing in `/` search and no row jump locked)
         if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey) {
-          // h/j/k/l (plain or Alt+h/j/k/l)
-          if (!e.shiftKey && (lower === "h" || lower === "j" || lower === "k" || lower === "l") && flat.length > 0) {
+          // h/j/k/l (plain or Alt+h/j/k/l, with optional count prefix like `5j`, `3k`, `2l`)
+          if (!e.shiftKey && (lower === "h" || lower === "j" || lower === "k" || lower === "l") && entries.length > 0) {
             e.preventDefault();
             e.stopPropagation();
+            const { n } = consumeCount();
             const dir: OverviewNavDirection =
               lower === "h" ? "left" : lower === "l" ? "right" : lower === "j" ? "down" : "up";
-            navigateOverview(dir);
+            navigateOverview(dir, n);
             return;
           }
 
           if (!e.altKey) {
-            // `gg` jumps to top / first tile
-            if (key === "g" && !e.shiftKey && flat.length > 0) {
+            // `gg` jumps to top / first tile (`<n>gg` jumps to row N)
+            if (key === "g" && !e.shiftKey && entries.length > 0) {
               e.preventDefault();
               e.stopPropagation();
               const now = performance.now();
               if (now - ovLastGPressAt <= 600) {
                 ovLastGPressAt = 0;
-                navigateOverview("home");
+                const { hasCount, n } = consumeCount();
+                if (hasCount) jumpOverviewRow(n);
+                else navigateOverview("home", 1);
               } else {
                 ovLastGPressAt = now;
               }
               return;
             }
-            // `G` jumps to bottom / last tile
-            if ((key === "G" || (e.shiftKey && lower === "g")) && flat.length > 0) {
+            // `G` jumps to bottom / last tile (`<n>G` jumps to row N)
+            if ((key === "G" || (e.shiftKey && lower === "g")) && entries.length > 0) {
               e.preventDefault();
               e.stopPropagation();
-              navigateOverview("end");
+              const { hasCount, n } = consumeCount();
+              if (hasCount) jumpOverviewRow(n);
+              else navigateOverview("end", 1);
               return;
             }
             // `^` / `$` jump to start / end of current visual row
-            if ((key === "^" || key === "$") && flat.length > 0) {
+            if ((key === "^" || key === "$") && entries.length > 0) {
               e.preventDefault();
               e.stopPropagation();
-              navigateOverview(key === "^" ? "rowStart" : "rowEnd");
+              setOvCountStr("");
+              navigateOverview(key === "^" ? "rowStart" : "rowEnd", 1);
               return;
             }
             // `m` toggles Minimized <-> Cards density
             if (!e.shiftKey && lower === "m") {
               e.preventDefault();
               e.stopPropagation();
+              setOvCountStr("");
               toggleOvDensity();
               return;
             }
@@ -1240,16 +1620,17 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             if (!e.shiftKey && lower === "q") {
               e.preventDefault();
               e.stopPropagation();
+              setOvCountStr("");
               props.onCloseOverview();
               return;
             }
           }
         }
 
-        if (key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && flat.length > 0) {
+        if (key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && entries.length > 0) {
           e.preventDefault();
           e.stopPropagation();
-          navigateOverview(e.shiftKey ? "prev" : "next");
+          navigateOverview(e.shiftKey ? "prev" : "next", consumeCount().n);
           return;
         }
 
@@ -1260,10 +1641,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           !e.metaKey &&
           !e.altKey &&
           !e.shiftKey &&
-          flat.length > 0
+          entries.length > 0
         ) {
           e.preventDefault();
           e.stopPropagation();
+          const { n } = consumeCount();
           const dir: OverviewNavDirection =
             key === "Home"
               ? "home"
@@ -1272,8 +1654,13 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 : key === "PageUp"
                   ? "pageUp"
                   : "pageDown";
-          navigateOverview(dir);
+          navigateOverview(dir, n);
           return;
+        }
+
+        // Clear stale pending count if user presses an unrelated key in Normal mode
+        if (countStr.length > 0 && !inSearch && !e.altKey && !e.ctrlKey && !e.metaKey && key.length === 1) {
+          setOvCountStr("");
         }
       };
 
@@ -1367,24 +1754,69 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </button>
                 <div class="nav-ov-search-wrap">
                   <IconSearch size={14} class="nav-ov-search-ico" />
+                  <Show when={ovFilterTokens().length > 0}>
+                    <div class="nav-ov-token-pills">
+                      <For each={ovFilterTokens()} keyed={(t) => `${t.key}:${t.value}`}>
+                        {(tok) => (
+                          <span class={`nav-ov-tok-pill ${tok().key === "is" ? `st-${tok().value}` : ""}`}>
+                            <span class="nav-ov-tok-key">{tok().key}:</span>
+                            <span class="nav-ov-tok-val">{tok().value}</span>
+                            <button
+                              type="button"
+                              class="nav-ov-tok-x"
+                              aria-label={`Remove ${tok().raw} filter`}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() =>
+                                setOvFilterTokens((prev) =>
+                                  prev.filter((p) => !(p.key === tok().key && p.value === tok().value)),
+                                )
+                              }
+                            >
+                              ×
+                            </button>
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                   <input
                     ref={(el) => (ovSearchRef = el)}
                     type="text"
                     class="nav-ov-search-input"
                     value={ovQuery()}
-                    onInput={(e) => {
-                      setOvJumpRowWs(null);
-                      setOvQuery(e.currentTarget.value);
+                    onFocus={() => {
+                      setOvSearchFocused(true);
+                      setOvSuggestIdx(0);
                     }}
-                    placeholder="Press / to filter · hjkl / gg / G to navigate · 0–9 jump row"
+                    onBlur={() => setOvSearchFocused(false)}
+                    onInput={(e) => handleOvSearchInput(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === "Backspace" &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
+                        !e.altKey &&
+                        !e.shiftKey &&
+                        e.currentTarget.selectionStart === 0 &&
+                        e.currentTarget.selectionEnd === 0 &&
+                        ovFilterTokens().length > 0
+                      ) {
+                        e.preventDefault();
+                        setOvFilterTokens((prev) => prev.slice(0, -1));
+                      }
+                    }}
+                    placeholder={ovFilterTokens().length > 0 ? "Add filter or text…" : "Search… (/)"}
                     aria-label="Search or filter overview"
                   />
-                  <Show when={ovQuery()}>
+                  <Show when={ovQuery() || ovFilterTokens().length > 0}>
                     <button
                       type="button"
                       class="nav-ov-clear"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         setOvQuery("");
+                        setOvFilterTokens([]);
+                        setOvSuggestIdx(0);
                         ovSearchRef?.focus();
                       }}
                       title="Clear filter"
@@ -1392,7 +1824,78 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       ×
                     </button>
                   </Show>
+
+                  {/* Discord-style filter suggestions: single quiet inline hint on `/`, value list only once `is:` / `type:` / `in:` is typed */}
+                  <Show when={ovSearchFocused() && ovSearchSuggestions().items.length > 0}>
+                    <Show
+                      when={ovSearchSuggestions().mode === "values"}
+                      fallback={
+                        <div class="nav-ov-suggest-hint" role="listbox" aria-label="Search filter prefixes">
+                          <span class="nav-ov-hint-label">Filter:</span>
+                          <For each={ovSearchSuggestions().items} keyed={(s) => s.id}>
+                            {(s) => (
+                              <button
+                                type="button"
+                                role="option"
+                                class="nav-ov-hint-chip"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  applySearchSuggestion(s().insert);
+                                }}
+                                title={`Filter by ${s().desc}`}
+                              >
+                                <span class="nav-ov-hint-tok">{s().label}</span>
+                                <span class="nav-ov-hint-desc">{s().desc}</span>
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                      }
+                    >
+                      <div class="nav-ov-suggest-pop" role="listbox" aria-label="Search filter values">
+                        <div class="nav-ov-suggest-head">
+                          <span>Filter values</span>
+                          <span class="nav-ov-suggest-kbd">Tab / Enter · Esc</span>
+                        </div>
+                        <For each={ovSearchSuggestions().items} keyed={(s) => s.id}>
+                          {(s, idx) => {
+                            const isPicked = () =>
+                              idx() === Math.min(ovSuggestIdx(), Math.max(0, ovSearchSuggestions().items.length - 1));
+                            return (
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={isPicked() ? "true" : "false"}
+                                class={`nav-ov-suggest-row ${isPicked() ? "is-picked" : ""}`}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  applySearchSuggestion(s().insert);
+                                }}
+                                onMouseEnter={() => setOvSuggestIdx(idx())}
+                              >
+                                <span class={`nav-ov-suggest-tok ${s().tone ? `st-${s().tone}` : ""}`}>
+                                  {s().label}
+                                </span>
+                                <span class="nav-ov-suggest-desc">{s().desc}</span>
+                                <Show when={s().count !== undefined}>
+                                  <span class="nav-ov-suggest-cnt">{s().count}</span>
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                    </Show>
+                  </Show>
                 </div>
+
+                <Show when={ovCountStr()}>
+                  {(cnt) => (
+                    <span class="nav-count-pill" title="Pending Vim motion count (press j/k/h/l/G/gg or Esc to cancel)">
+                      {cnt()}
+                    </span>
+                  )}
+                </Show>
 
                 <Show when={ovJumpRowWs()}>
                   {(ws) => (
@@ -1410,7 +1913,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       setOvMinimized(true);
                       safeSet(OVERVIEW_DENSITY_KEY, "minimized");
                     }}
-                    title="Compact wrapping titles (Alt+M)"
+                    title="Compact wrapping titles (m)"
                   >
                     Minimized
                   </button>
@@ -1421,99 +1924,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       setOvMinimized(false);
                       safeSet(OVERVIEW_DENSITY_KEY, "cards");
                     }}
-                    title="2-line preview cards (Alt+M)"
+                    title="2-line preview cards (m)"
                   >
                     Cards
                   </button>
                 </div>
-              </div>
-
-              <div class="nav-ov-filters">
-                <div class="nav-chip-group">
-                  <button
-                    type="button"
-                    class={`nav-filter-chip ${ovStateFilter() === "all" ? "active" : ""}`}
-                    onClick={() => setOvStateFilter("all")}
-                  >
-                    All <span class="nav-chip-cnt">{ovStateCounts().all}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class={`nav-filter-chip st-working ${ovStateFilter() === "active" ? "active" : ""}`}
-                    onClick={() => setOvStateFilter((v) => (v === "active" ? "all" : "active"))}
-                    title="Show only active threads (Alt+Shift+A)"
-                  >
-                    active <span class="nav-chip-cnt">{ovStateCounts().active}</span>
-                  </button>
-                  <Show when={ovStateCounts().input + ovStateCounts().woke > 0 || ovStateFilter() === "input"}>
-                    <button
-                      type="button"
-                      class={`nav-filter-chip st-input ${ovStateFilter() === "input" ? "active" : ""}`}
-                      onClick={() => setOvStateFilter((v) => (v === "input" ? "all" : "input"))}
-                    >
-                      input <span class="nav-chip-cnt">{ovStateCounts().input + ovStateCounts().woke}</span>
-                    </button>
-                  </Show>
-                  <Show when={ovStateCounts().working > 0 || ovStateFilter() === "working"}>
-                    <button
-                      type="button"
-                      class={`nav-filter-chip st-working ${ovStateFilter() === "working" ? "active" : ""}`}
-                      onClick={() => setOvStateFilter((v) => (v === "working" ? "all" : "working"))}
-                    >
-                      working <span class="nav-chip-cnt">{ovStateCounts().working}</span>
-                    </button>
-                  </Show>
-                  <Show when={ovStateCounts().done > 0 || ovStateFilter() === "done"}>
-                    <button
-                      type="button"
-                      class={`nav-filter-chip st-done ${ovStateFilter() === "done" ? "active" : ""}`}
-                      onClick={() => setOvStateFilter((v) => (v === "done" ? "all" : "done"))}
-                    >
-                      done <span class="nav-chip-cnt">{ovStateCounts().done}</span>
-                    </button>
-                  </Show>
-                  <Show when={ovStateCounts().failed > 0 || ovStateFilter() === "failed"}>
-                    <button
-                      type="button"
-                      class={`nav-filter-chip st-failed ${ovStateFilter() === "failed" ? "active" : ""}`}
-                      onClick={() => setOvStateFilter((v) => (v === "failed" ? "all" : "failed"))}
-                    >
-                      failed <span class="nav-chip-cnt">{ovStateCounts().failed}</span>
-                    </button>
-                  </Show>
-                  <Show when={ovStateCounts().limited > 0 || ovStateFilter() === "limited"}>
-                    <button
-                      type="button"
-                      class={`nav-filter-chip st-limited ${ovStateFilter() === "limited" ? "active" : ""}`}
-                      onClick={() => setOvStateFilter((v) => (v === "limited" ? "all" : "limited"))}
-                    >
-                      limited <span class="nav-chip-cnt">{ovStateCounts().limited}</span>
-                    </button>
-                  </Show>
-                </div>
-
-                <span class="nav-filter-sep" aria-hidden="true" />
-
-                <div class="nav-chip-group">
-                  {(["chat", "side", "term", "files", "diff", "web", "screen", "img"] as const).map((k) => (
-                    <Show when={ovKindCounts()[k] > 0 || ovKindFilter() === k}>
-                      <button
-                        type="button"
-                        class={`nav-filter-chip kind-chip ${ovKindFilter() === k ? "active" : ""}`}
-                        onClick={() => setOvKindFilter((v) => (v === k ? "all" : k))}
-                      >
-                        {kindBadgeLabel(k)} <span class="nav-chip-cnt">{ovKindCounts()[k]}</span>
-                      </button>
-                    </Show>
-                  ))}
-                </div>
-
-                <span class="spacer" />
-                <span class="nav-ov-kbd-legend">
-                  <span><kbd>0-9</kbd> row</span>
-                  <span><kbd>Alt+M</kbd> {ovMinimized() ? "cards" : "compact"}</span>
-                  <span><kbd>Enter</kbd> open</span>
-                </span>
               </div>
             </div>
 
@@ -1536,19 +1951,25 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       class="nav-link-btn"
                       onClick={() => {
                         setOvQuery("");
-                        setOvStateFilter("all");
-                        setOvKindFilter("all");
+                        setOvFilterTokens([]);
                       }}
                     >
-                      Clear filters
+                      Clear filter
                     </button>
                   </div>
                 }
               >
-                {(row) => {
+                {(row, rowIdx) => {
                   const isHome = () => row().ws === HOME_WS;
                   const isActiveWs = () => row().ws === props.activeWorkspace;
                   const isLockedJump = () => ovJumpRowWs() === row().ws;
+                  const isSelectedRow = () => rowIdx() === ovSelectedRowIdx();
+                  const relDelta = () => rowIdx() - ovSelectedRowIdx();
+                  const rowNumLabel = () => {
+                    if (isLockedJump() && row().digit !== null) return String(row().digit);
+                    if (isSelectedRow()) return String(rowIdx() + 1);
+                    return String(Math.abs(relDelta()));
+                  };
                   const hasDone = () => row().items.some((i) => i.run && i.state === "done");
                   const isDropWs = () => props.dropTargetWs === row().ws;
                   const isDraggingThisWs = () => props.draggingWs === row().ws;
@@ -1556,7 +1977,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     props.dropWsTarget?.ws === row().ws ? props.dropWsTarget.pos : null;
                   return (
                     <section
-                      class={`nav-ov-row ${isActiveWs() ? "is-active-ws" : ""} ${isLockedJump() ? "is-jump-locked" : ""} ${isDropWs() ? "is-drop-target" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropWsPos() === "before" ? "is-drop-ws-before" : ""} ${dropWsPos() === "after" ? "is-drop-ws-after" : ""}`}
+                      class={`nav-ov-row ${isActiveWs() ? "is-active-ws" : ""} ${isSelectedRow() ? "is-sel-row" : ""} ${isLockedJump() ? "is-jump-locked" : ""} ${isDropWs() ? "is-drop-target" : ""} ${isDraggingThisWs() ? "is-dragging-ws" : ""} ${dropWsPos() === "before" ? "is-drop-ws-before" : ""} ${dropWsPos() === "after" ? "is-drop-ws-after" : ""}`}
                       data-ov-drop-ws={row().ws}
                       data-nav-drop-ws={row().ws}
                     >
@@ -1579,9 +2000,16 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                         }
                       >
                         <div class="nav-ov-ws-top">
-                          <Show when={row().digit !== null}>
-                            <span class={`nav-ws-digit ${isLockedJump() ? "locked" : ""}`}>{row().digit}</span>
-                          </Show>
+                          <span
+                            class={`nav-ws-digit ${isLockedJump() ? "locked" : isSelectedRow() ? "is-cur-row" : "is-rel-row"}`}
+                            title={
+                              isSelectedRow()
+                                ? `Row ${rowIdx() + 1}${row().digit !== null ? ` · Alt+${row().digit}` : ""}`
+                                : `Row ${rowIdx() + 1} (${Math.abs(relDelta())}${relDelta() > 0 ? "j" : "k"})${row().digit !== null ? ` · Alt+${row().digit}` : ""}`
+                            }
+                          >
+                            {rowNumLabel()}
+                          </span>
                           <Show when={isHome()}>
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
@@ -1672,13 +2100,22 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           fallback={
                             <button
                               type="button"
-                              class="nav-ov-empty-tile"
+                              class={`nav-ov-empty-tile ${ovSelectedKey() === emptyWsTileKey(row().ws) ? "is-selected" : ""}`}
+                              data-ov-tile-key={emptyWsTileKey(row().ws)}
+                              data-ov-ws={row().ws}
+                              title={`Enter to open ${isHome() ? "Home" : `/${row().ws}`} · click or Alt+N for new chat`}
+                              onMouseEnter={() => {
+                                if (performance.now() < ovKeyNavUntil) return;
+                                ovPreferredX = null;
+                                setOvSelectedKey(emptyWsTileKey(row().ws));
+                              }}
                               onClick={() => {
                                 props.onNewChatInWorkspace(row().ws);
                                 props.onCloseOverview();
                               }}
                             >
-                              + New chat
+                              <span class="nav-ov-empty-quiet">—</span>
+                              <span class="nav-ov-empty-cta">+ New chat</span>
                             </button>
                           }
                         >
@@ -1799,6 +2236,66 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </button>
               </div>
             </div>
+
+            {/* Vim `:` Go-to-workspace / command prompt (unmounted when closed — zero clutter at rest) */}
+            <Show when={ovCmdOpen()}>
+              <div class="nav-ov-cmd-dock" onMouseDown={(e) => e.stopPropagation()}>
+                <Show when={ovCmdVisibleMatches().length > 0}>
+                  <div class="nav-ov-cmd-matches" role="listbox" aria-label="Matching workspaces">
+                    <For each={ovCmdVisibleMatches()} keyed={(entry) => entry.m.ws}>
+                      {(entry) => {
+                        const isPicked = () =>
+                          entry().absIdx === Math.min(ovCmdIdx(), Math.max(0, ovCmdMatches().length - 1));
+                        return (
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={isPicked() ? "true" : "false"}
+                            class={`nav-ov-cmd-chip ${isPicked() ? "is-picked" : ""}`}
+                            onMouseEnter={() => setOvCmdIdx(entry().absIdx)}
+                            onClick={() => executeOvCommand(entry().m.ws)}
+                          >
+                            <span class="nav-ov-cmd-row">{entry().m.rowNumber}</span>
+                            <span class="nav-ov-cmd-name">
+                              {entry().m.ws === HOME_WS ? "Home" : entry().m.label}
+                            </span>
+                            <Show when={entry().m.itemCount > 0}>
+                              <span class="nav-ov-cmd-cnt">{entry().m.itemCount}</span>
+                            </Show>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+                <div class="nav-ov-cmd-bar">
+                  <span class="nav-ov-cmd-colon">:</span>
+                  <input
+                    ref={(el) => (ovCmdRef = el)}
+                    type="text"
+                    class="nav-ov-cmd-input"
+                    value={ovCmdText()}
+                    onInput={(e) => {
+                      setOvCmdText(e.currentTarget.value);
+                      setOvCmdIdx(0);
+                    }}
+                    placeholder="workspace name or row # · n <ws> new chat · q close"
+                    aria-label="Go to workspace or run overview command"
+                  />
+                  <span class="nav-ov-cmd-hint">
+                    {ovCmdIntent().kind === "close"
+                      ? "Close Overview"
+                      : ovCmdIntent().kind === "toggle_density"
+                        ? "Toggle density"
+                        : ovCmdIntent().kind === "new_chat"
+                          ? "Enter → New chat"
+                          : ovCmdMatches().length > 0
+                            ? "Enter → Go"
+                            : "No match"}
+                  </span>
+                </div>
+              </div>
+            </Show>
           </div>
         </Show>
 
@@ -1918,7 +2415,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     aria-selected={navScope() === "active" ? "true" : "false"}
                     class={`nav-scope-btn ${navScope() === "active" ? "active" : ""}`}
                     onClick={() => updateNavScope(navScope() === "active" ? "all" : "active")}
-                    title="Show only active threads (Alt+Shift+A)"
+                    title="Show only active threads (Alt+A)"
                   >
                     Active
                     <Show when={activeThreadCount() > 0}>

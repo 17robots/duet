@@ -976,6 +976,92 @@ fn run_streaming_process(
   )
 }
 
+enum StreamTerminalKind {
+  None,
+  Success,
+  Error,
+}
+
+fn detect_terminal_stream_event(parser: StreamParser, line: str) StreamTerminalKind {
+  if parser == .Plain || parser == .OpenCode { return .None }
+  trimmed := strings.trim(line)
+  if trimmed.len < 2 || trimmed[0] != '{' || trimmed[trimmed.len - 1] != '}' { return .None }
+  region {
+    root := json.parse(trimmed) catch { return .None }
+    if !json.is_object(root) { return .None }
+
+    case parser {
+      .Antigravity => {
+        ev := json_str(root, "event")
+        if ev == "result" {
+          res_obj := json.object_get(root, "result")
+          res_err := json_str(res_obj, "error")
+          if res_err.len > 0 { return .Error }
+          ok_val := json.object_get(res_obj, "ok")
+          if ok_val != nil && ok_val.kind == .Bool && !ok_val.boolean { return .Error }
+          return .Success
+        }
+        kind := json_str(root, "type")
+        if kind == "result" || kind == "final" { return .Success }
+        return .None
+      }
+      .Claude => {
+        kind := json_str(root, "type")
+        if kind == "result" {
+          is_err := json.object_get(root, "is_error")
+          if is_err != nil && is_err.kind == .Bool && is_err.boolean { return .Error }
+          return .Success
+        }
+        return .None
+      }
+      .Codex => {
+        kind := json_str(root, "type")
+        if kind == "turn.completed" { return .Success }
+        if kind == "turn.failed" { return .Error }
+        return .None
+      }
+      .Gemini => {
+        kind := json_str(root, "type")
+        if kind == "result" {
+          st := json_str(root, "status")
+          if st == "error" || st == "failed" { return .Error }
+          return .Success
+        }
+        return .None
+      }
+      .Pi => {
+        kind := json_str(root, "type")
+        if kind == "agent_end" { return .Success }
+        return .None
+      }
+      _ => { return .None }
+    }
+  }
+}
+
+fn wait_child_bounded(child: *process.Child, max_wait_ms: i64) process.Exit {
+  deadline := unix_ms() + max_wait_ms
+  for {
+    polled := process.wait(child, true) catch {
+      return process.Exit{ code: 0, finished: true }
+    }
+    if polled.finished { return polled }
+    if unix_ms() >= deadline { break }
+    time.sleep(40 * time.Millisecond)
+  }
+  process.terminate_tree(child) catch {}
+  reap_deadline := unix_ms() + 1000
+  for {
+    polled := process.wait(child, true) catch {
+      return process.Exit{ code: 0, signal: 15, finished: true }
+    }
+    if polled.finished { return polled }
+    if unix_ms() >= reap_deadline { break }
+    time.sleep(40 * time.Millisecond)
+  }
+  return process.Exit{ code: 0, signal: 15, finished: true }
+}
+
 fn is_json_object_line(line: str) bool {
   t := strings.trim(line)
   return t.len >= 2 && t[0] == '{' && t[t.len - 1] == '}'
@@ -1134,25 +1220,42 @@ fn run_streaming_process_with_perm(
   buf: [4096]u8
   child_exited_at: i64 = 0
   child_exit_cached := process.Exit{}
+  result_seen_at: i64 = 0
+  result_is_error := false
+  finished_via_terminal_result := false
+  last_wait_poll_at: i64 = 0
 
   for {
     ready_ev := socket.wait(pipe.input, socket.PollReadable, 250 * time.Millisecond) catch socket.PollReadable
+    now_ms := unix_ms()
+    if is_run_cancelled(eng, run_id) {
+      process.terminate_tree(child) catch {}
+      break
+    }
+    // Poll child exit status periodically even if an orphaned grandchild is still writing
+    // to the inherited pipe so `ready_ev != 0` can never starve exit detection.
+    if child_exited_at == 0 && (ready_ev == 0 || now_ms - last_wait_poll_at >= 250) {
+      last_wait_poll_at = now_ms
+      polled := process.wait(child, true) catch process.Exit{}
+      if polled.finished {
+        child_exit_cached = polled
+        child_exited_at = now_ms
+      }
+    }
+    if child_exited_at > 0 && now_ms - child_exited_at >= 1500 {
+      // Main child already exited and 1.5s elapsed (orphaned grandchild holding inherited
+      // write FD open) — stop blocking so the turn completes cleanly.
+      break
+    }
+    if result_seen_at > 0 && now_ms - result_seen_at >= 3000 {
+      // Agent already emitted its terminal stream-JSON result event (work finished), but the
+      // CLI process stalled on shutdown (e.g. lingering MCP stdio child or background task).
+      // Terminate the hung tree cleanly and complete the turn with the received result.
+      finished_via_terminal_result = true
+      process.terminate_tree(child) catch {}
+      break
+    }
     if ready_ev == 0 {
-      if is_run_cancelled(eng, run_id) {
-        process.terminate_tree(child) catch {}
-        break
-      }
-      if child_exited_at == 0 {
-        polled := process.wait(child, true) catch process.Exit{}
-        if polled.finished {
-          child_exit_cached = polled
-          child_exited_at = unix_ms()
-        }
-      } else if unix_ms() - child_exited_at >= 1500 {
-        // Main child already exited and pipe has been silent for 1.5s (orphaned grandchild
-        // holding inherited write FD open) — stop blocking to avoid permanent worker leak.
-        break
-      }
       continue
     }
     n := process.read_pipe(pipe.input, buf[..]) catch { break }
@@ -1180,6 +1283,11 @@ fn run_streaming_process_with_perm(
         line := strings.text(&line_buf)
         record_stream_line_kind(parser, line, &seen_json_lines, &non_json_notes)
         dispatch_stream_line(parser, eng, run_id, step_id, line, &out, &agy_state, MaxStreamOutBytes)
+        term_kind := detect_terminal_stream_event(parser, line)
+        if term_kind != .None && result_seen_at == 0 {
+          result_seen_at = unix_ms()
+          result_is_error = term_kind == .Error
+        }
         strings.clear(&line_buf)
         start = i + 1
       }
@@ -1196,12 +1304,18 @@ fn run_streaming_process_with_perm(
     tail := strings.text(&line_buf)
     record_stream_line_kind(parser, tail, &seen_json_lines, &non_json_notes)
     dispatch_stream_line(parser, eng, run_id, step_id, tail, &out, &agy_state, MaxStreamOutBytesTail)
+    term_kind := detect_terminal_stream_event(parser, tail)
+    if term_kind != .None && result_seen_at == 0 {
+      result_seen_at = unix_ms()
+      result_is_error = term_kind == .Error
+    }
   }
 
   exit := if child_exit_cached.finished {
     child_exit_cached
   } else {
-    process.wait(child, false) catch process.Exit{ code: 1, finished: true }
+    // Bounded wait so a CLI that closed stdout/stderr and stalled during teardown can never hang the step.
+    wait_child_bounded(child, 2000)
   }
   cancelled := is_run_cancelled(eng, run_id)
   final_out := resolve_streaming_final_output(
@@ -1214,6 +1328,16 @@ fn run_streaming_process_with_perm(
   )
   if cancelled {
     return StepOutputResult{ ok: false, output: final_out, error: "Cancelled" }
+  }
+  // If we already received a valid terminal result event and had to terminate a hung CLI teardown,
+  // honor the agent's terminal result instead of failing the turn with SIGTERM.
+  if (finished_via_terminal_result || result_seen_at > 0) && exit.signal != 0 {
+    if result_is_error {
+      err_msg := "Agent reported an error"
+      if final_out.len > 0 && final_out.len < 400 { err_msg = final_out }
+      return StepOutputResult{ ok: false, output: final_out, error: err_msg }
+    }
+    return StepOutputResult{ ok: true, output: final_out }
   }
   if exit.signal != 0 {
     return StepOutputResult{

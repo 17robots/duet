@@ -588,10 +588,6 @@ body.is-pointer-dragging iframe {
   transition: opacity var(--dur-ui) var(--ease-snap);
 }
 
-.strip-col.is-width-anim {
-  transition: width var(--dur-layout) var(--ease-snap), opacity var(--dur-ui) var(--ease-snap);
-}
-
 .strip-col-body {
   flex: 1 1 0;
   min-height: 0;
@@ -1162,8 +1158,7 @@ body.is-pointer-dragging iframe {
 .import-toolbar,
 .import-file-opts,
 .cp-scrubber-head,
-.sys-prompt-foot,
-.nav-ov-filters {
+.sys-prompt-foot {
   display: flex;
   align-items: center;
   gap: 8px;

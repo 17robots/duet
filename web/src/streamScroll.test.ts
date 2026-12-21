@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateStreamScroll } from "./streamScroll";
+import { evaluateStreamScroll, shouldPreventStripArrowScroll } from "./streamScroll";
 
 describe("evaluateStreamScroll", () => {
   test("immediately unsticks on small upward trackpad/wheel scroll even within bottom zone", () => {
@@ -143,5 +143,88 @@ describe("evaluateStreamScroll", () => {
     });
     expect(d.ignoreProgrammatic).toBe(true);
     expect(d.nextStickBottom).toBe(true);
+  });
+});
+
+describe("shouldPreventStripArrowScroll", () => {
+  test("blocks plain ArrowRight and ArrowLeft on strip when outside inputs and inner scrollers", () => {
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowLeft",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(true);
+  });
+
+  test("allows ArrowRight inside editable fields, terminals, or inner horizontal scrollers", () => {
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: true,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: true,
+      }),
+    ).toBe(false);
+  });
+
+  test("ignores modified arrows (Alt+ArrowRight) and vertical arrows", () => {
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowDown",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(false);
   });
 });

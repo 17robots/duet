@@ -108,3 +108,75 @@ export function evaluateStreamScroll(s: StreamScrollSample): StreamScrollDecisio
     nextLastProgrammaticScrollTop,
   };
 }
+
+export interface StripArrowScrollCheck {
+  key: string;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  defaultPrevented: boolean;
+  inEditableOrWidget: boolean;
+  hasScrollableInnerAncestor: boolean;
+}
+
+/**
+ * Plain Left/Right Arrow keys should never natively scroll the horizontal `.ws-strip`
+ * over to an adjacent chat column (explicit horizontal navigation uses Alt+Arrows /
+ * Alt+H/L / Ctrl+1..9 / Shift+Wheel / touch swipe). Allow arrows inside text inputs,
+ * terminals, ARIA horizontal widgets, or inner horizontally scrollable code/diff blocks
+ * that still have room to scroll in that direction.
+ */
+export function shouldPreventStripArrowScroll(c: StripArrowScrollCheck): boolean {
+  if (c.defaultPrevented) return false;
+  if (c.key !== "ArrowLeft" && c.key !== "ArrowRight") return false;
+  if (c.altKey || c.ctrlKey || c.metaKey || c.shiftKey) return false;
+  if (c.inEditableOrWidget) return false;
+  if (c.hasScrollableInnerAncestor) return false;
+  return true;
+}
+
+const NON_ARROW_INPUT_TYPES = new Set(["checkbox", "button", "submit", "reset", "file", "image"]);
+
+export function isStripArrowEventInEditableOrWidget(target: EventTarget | null): boolean {
+  const el = target instanceof Element ? (target as HTMLElement) : null;
+  if (!el) return false;
+  if (el.closest("textarea, select, [contenteditable=''], [contenteditable='true'], .xterm, .xterm-screen")) {
+    return true;
+  }
+  const input = el.closest("input") as HTMLInputElement | null;
+  if (input && !NON_ARROW_INPUT_TYPES.has((input.type || "text").toLowerCase())) {
+    return true;
+  }
+  if (
+    el.closest(
+      '[role="slider"], [role="tablist"], [role="tab"], [role="menu"], [role="menubar"], [role="radiogroup"], [role="listbox"], [role="tree"], [role="grid"]',
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function hasInnerHorizontalScrollRoom(
+  target: EventTarget | null,
+  stripEl: HTMLElement,
+  direction: "ArrowLeft" | "ArrowRight",
+): boolean {
+  let cur: HTMLElement | null = target instanceof HTMLElement ? target : null;
+  while (cur && cur !== stripEl) {
+    if (cur.scrollWidth > cur.clientWidth + 1) {
+      const ox = getComputedStyle(cur).overflowX;
+      if (ox === "auto" || ox === "scroll") {
+        if (direction === "ArrowRight" && cur.scrollLeft + cur.clientWidth < cur.scrollWidth - 1) {
+          return true;
+        }
+        if (direction === "ArrowLeft" && cur.scrollLeft > 1) {
+          return true;
+        }
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
