@@ -1,6 +1,6 @@
 # Maintainer: 17robots <https://github.com/17robots/duet>
 pkgname=duet-git
-pkgver=0.1.18
+pkgver=0.1.19
 pkgrel=1
 pkgdesc="Local-first scrollable-tiling multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
 arch=('x86_64' 'aarch64')
@@ -21,7 +21,7 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd "${srcdir}/duet"
-  printf "0.1.18.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  printf "0.1.19.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {

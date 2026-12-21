@@ -1193,91 +1193,6 @@ body.is-pointer-dragging * {
   color: var(--text);
 }
 
-/* Hold-Ctrl Horizontal Row Switcher HUD (blooms above minimap so 100%-width columns are scannable) */
-.ctrl-row-hud {
-  position: fixed;
-  bottom: 34px;
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: calc(100vw - 48px);
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 6px;
-  border-radius: 10px;
-  border: 1px solid var(--border-strong);
-  background: var(--glass-bg, #111216);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.56);
-  z-index: 42;
-  overflow-x: auto;
-  scrollbar-width: none;
-  animation: hudBloom 105ms var(--ease-neovide);
-}
-
-.ctrl-row-hud::-webkit-scrollbar {
-  display: none;
-}
-
-@keyframes hudBloom {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 5px) scale3d(0.97, 0.97, 1);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0) scale3d(1, 1, 1);
-  }
-}
-
-.ctrl-row-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  max-width: 175px;
-  padding: 0 8px 0 6px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-soft);
-  font-size: 11.5px;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-
-.ctrl-row-chip:hover {
-  background: var(--surface-3);
-  color: var(--text);
-}
-
-.ctrl-row-chip.focused {
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
-.ctrl-row-num {
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: var(--surface-3);
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.ctrl-row-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .mini-bar {
   height: 5px;
   border: none;
@@ -1500,42 +1415,6 @@ body.is-pointer-dragging * {
   background: var(--surface-3);
   padding: 1px 5px;
   border-radius: 4px;
-}
-
-/* Hold-Ctrl 1..9 quick-jump peek badges (strip columns & active Overview cards) */
-.ctrl-idx-badge {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  z-index: 40;
-  min-width: 19px;
-  height: 19px;
-  padding: 0 5px;
-  border-radius: 5px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-elevated);
-  color: var(--text);
-  font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  opacity: 0;
-  transform: scale3d(0.88, 0.88, 1);
-  transition: opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease-neovide);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
-}
-
-.compositor-shell.ctrl-peek .ctrl-idx-badge {
-  opacity: 1;
-  transform: scale3d(1, 1, 1);
-}
-
-.compositor-shell.vtabs-overlay-open .col-idx-badge {
-  opacity: 0;
-  transform: scale3d(0.88, 0.88, 1);
 }
 
 .ov-ribbon.drop-hover .ov-ws-label {

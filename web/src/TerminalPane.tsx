@@ -629,6 +629,21 @@ function TerminalSlot(props: {
           term.attachCustomKeyEventHandler((ev) => {
             if (isAltGraphOrComposing(ev)) return true;
             const lowKey = ev.key.toLowerCase();
+            // Let Duet's global Ctrl+1..9 / Alt+Shift+1..9 (pane jump), Alt+0..9 (workspace jump),
+            // and Alt+Shift+A (active threads filter) pass through cleanly without leaking into the PTY
+            if (
+              ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey ||
+                (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey)) &&
+              (/^[1-9]$/.test(ev.key) || /^(?:Digit|Numpad)[1-9]$/.test(ev.code))
+            ) {
+              return false;
+            }
+            if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && (/^[0-9]$/.test(ev.key) || /^(?:Digit|Numpad)[0-9]$/.test(ev.code))) {
+              return false;
+            }
+            if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && (ev.code === "KeyA" || lowKey === "a")) {
+              return false;
+            }
             if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && (lowKey === "k" || lowKey === "o")) {
               return true;
             }

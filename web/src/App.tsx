@@ -469,33 +469,6 @@ function AppMain() {
   const [homeIssuesErr, setHomeIssuesErr] = createSignal("");
   const [homeQuickSending, setHomeQuickSending] = createSignal(false);
   const [lastAttentionRunId, setLastAttentionRunId] = createSignal<string>("");
-  const [, setRailPeekOpen] = createSignal(false);
-  const [railHidden, setRailHidden] = createSignal(true);
-  let railPeekTimer: number | null = null;
-  let railPeekSuppressUntil = 0;
-  const openRailPeek = () => {
-    if (performance.now() < railPeekSuppressUntil) return;
-    if (railPeekTimer !== null) {
-      window.clearTimeout(railPeekTimer);
-      railPeekTimer = null;
-    }
-    setRailPeekOpen(true);
-  };
-  const toggleRailHidden = () => {
-    if (railPeekTimer !== null) {
-      window.clearTimeout(railPeekTimer);
-      railPeekTimer = null;
-    }
-    railPeekSuppressUntil = performance.now() + 280;
-    setRailPeekOpen(false);
-    setRailHidden((v) => {
-      const next = !v;
-      try {
-        localStorage.setItem("duet.ui.railHidden", next ? "1" : "0");
-      } catch {}
-      return next;
-    });
-  };
 
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
@@ -1161,6 +1134,7 @@ function AppMain() {
   const [altPeek, setAltPeek] = createSignal(false);
   let altPeekTimer: number | null = null;
   let sidebarJumpFn: ((idx1Based: number) => boolean) | null = null;
+  let toggleActiveScopeFn: (() => "all" | "active" | "waiting") | null = null;
 
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
@@ -2087,7 +2061,6 @@ function AppMain() {
     () => [
       activeWorkspace(),
       appearance().columnGaps,
-      railHidden(),
       vtabsPinned(),
       settledDrawerOpen() && vtabsPinned(),
       overviewMode(),
@@ -6868,52 +6841,54 @@ function AppMain() {
           !connectModalOpen()
         ) {
           const n = Number(digitMatch[1]);
-          const wasCtrlPeeking = ctrlPeek();
-          if (ctrlPeekTimer) {
-            window.clearTimeout(ctrlPeekTimer);
-            ctrlPeekTimer = null;
-          }
-          setCtrlPeek(false);
+          e.preventDefault();
+          e.stopPropagation();
           if (overviewMode()) {
             const ovCols = activeColumns();
             if (ovCols.length > 0) {
               const target = n === 9 && ovCols.length > 9 ? ovCols[ovCols.length - 1] : ovCols[n - 1];
               if (target) {
-                e.preventDefault();
-                e.stopPropagation();
                 selectOverviewColumn(activeWorkspace(), target.id);
               }
             }
             return;
           }
-          // Route Ctrl+1..9 to Navigator when it's peeking via Ctrl-hold or transient overlay
-          if ((wasCtrlPeeking || (inboxVisible() && !vtabsPinned())) && sidebarJumpFn) {
-            if (sidebarJumpFn(n)) {
-              e.preventDefault();
-              e.stopPropagation();
-              return;
-            }
+          // Always route Ctrl+1..9 through the unified Navigator jump list — works instantly
+          // even before Ctrl-hold numbers appear and whether Navigator is pinned or hidden.
+          if (sidebarJumpFn?.(n)) {
+            return;
           }
           const stripCols = activeColumns();
           if (stripCols.length > 0) {
             const target =
               n === 9 && stripCols.length > 9 ? stripCols[stripCols.length - 1] : stripCols[n - 1];
             if (target) {
-              e.preventDefault();
-              e.stopPropagation();
               focusColumn(target.id, activeWorkspace(), true);
             }
           }
           return;
         }
 
-        // Hold Ctrl (alone) briefly to peek the Navigator 1..9 item jump badges (180ms delay avoids chord flicker)
-        if (e.key === "Control" && !e.repeat && !e.altKey && !e.shiftKey && !e.metaKey) {
+        // Hold Ctrl (alone) briefly to peek the Navigator 1..9 item jump badges (65ms — instant feel, zero chord flicker)
+        if (
+          e.key === "Control" &&
+          !e.repeat &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !e.metaKey &&
+          !modalOpen() &&
+          !openThreadOpen() &&
+          !quickLaunchOpen() &&
+          !importModalOpen() &&
+          !connectModalOpen() &&
+          !projectCreatorOpen() &&
+          !shortcutsOpen()
+        ) {
           if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
           ctrlPeekTimer = window.setTimeout(() => {
             setCtrlPeek(true);
             ctrlPeekTimer = null;
-          }, 180);
+          }, 65);
           return;
         } else if (e.key !== "Control") {
           if (ctrlPeekTimer) {
@@ -6923,7 +6898,7 @@ function AppMain() {
           if (ctrlPeek()) setCtrlPeek(false);
         }
 
-        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (180ms delay avoids chord flicker)
+        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (65ms — instant feel, zero chord flicker)
         if (
           e.key === "Alt" &&
           !e.repeat &&
@@ -6934,13 +6909,15 @@ function AppMain() {
           !openThreadOpen() &&
           !quickLaunchOpen() &&
           !importModalOpen() &&
-          !connectModalOpen()
+          !connectModalOpen() &&
+          !projectCreatorOpen() &&
+          !shortcutsOpen()
         ) {
           if (altPeekTimer) window.clearTimeout(altPeekTimer);
           altPeekTimer = window.setTimeout(() => {
             setAltPeek(true);
             altPeekTimer = null;
-          }, 180);
+          }, 65);
           return;
         } else if (e.key !== "Alt" && !e.altKey) {
           if (altPeekTimer) {
@@ -7030,7 +7007,7 @@ function AppMain() {
           toggleThreadInfoForRun();
         } else if (matchAct("toggleRail")) {
           e.preventDefault();
-          toggleRailHidden();
+          toggleVtabsPinned();
         } else if (matchAct("toggleFocus")) {
           e.preventDefault();
           setOverviewMode(false);
@@ -7664,10 +7641,10 @@ function AppMain() {
       });
     }
     items.push({
-      label: railHidden() ? "Pin workspace rail" : "Hide workspace rail",
-      hint: formatChord(keybinds().toggleRail),
+      label: vtabsPinned() ? "Hide Navigator" : "Pin Navigator",
+      hint: formatChord(keybinds().toggleVerticalTabs),
       sep: true,
-      onSelect: () => toggleRailHidden(),
+      onSelect: () => toggleVtabsPinned(),
     });
     openContextMenu(e, isHome ? "Home" : `/${ws}`, items);
   };
@@ -7708,7 +7685,7 @@ function AppMain() {
     if (isRun) {
       items.push(
         {
-          label: "Park to Mission Rail",
+          label: "Park to Parked bucket",
           hint: formatChord(keybinds().minimizeToDock),
           sep: true,
           onSelect: () => minimizeThreadToDock(paneId, ws),
@@ -8310,8 +8287,8 @@ function AppMain() {
       }
 
       if (spec.kind === "strip-col") {
-        if (cx <= 140 || findEl(els, "data-rail-drop-ws")) {
-          openRailPeek();
+        if (cx <= 140 || findEl(els, "data-vtabs-drop-ws")) {
+          openVtabsHoverPeek();
         }
         const railEl = findEl(els, "data-rail-drop-ws");
         const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
@@ -8348,8 +8325,8 @@ function AppMain() {
       }
 
       if (spec.kind === "vtab-run") {
-        if (cx <= 76 || findEl(els, "data-rail-drop-ws")) {
-          openRailPeek();
+        if (cx <= 76 || findEl(els, "data-vtabs-drop-ws")) {
+          openVtabsHoverPeek();
         }
         const railEl = findEl(els, "data-rail-drop-ws");
         const railWs = railEl?.getAttribute("data-rail-drop-ws") || "";
@@ -8442,7 +8419,6 @@ function AppMain() {
           setDraggingWs(spec.fromWs);
         } else if (spec.kind === "strip-col") {
           setStripDragColId(spec.colId);
-          openRailPeek();
         } else if (spec.kind === "vtab-run") {
           setVtabsDragRunId(spec.runId);
         } else if (spec.kind === "vtabs-ws") {
@@ -8484,7 +8460,7 @@ function AppMain() {
       const finalHit = commit ? evaluateHit(cx, cy) : null;
       clearAllDragIndicators();
       if (spec.kind === "strip-col" || spec.kind === "vtab-run") {
-        setRailPeekOpen(false);
+        setVtabsHoverPeek(false);
       }
       if (!commit || !finalHit) return;
 
@@ -11087,6 +11063,12 @@ function AppMain() {
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
           }}
+          onRegisterToggleActiveScope={(fn) => {
+            toggleActiveScopeFn = fn;
+          }}
+          onScopeNotify={(scope) => {
+            showToast(scope === "active" ? "Showing active threads only (Alt+Shift+A)" : "Showing all threads");
+          }}
         />
 
         {/* Right-edge touch pull-to-spawn HUD (mobile web / touchscreens) */}
@@ -11627,11 +11609,6 @@ function AppMain() {
                         focusColumnComposer(col().id, stripWs());
                       }}
                     >
-                      <Show when={idx() < 8 || idx() === wsCols().length - 1}>
-                        <span class="ctrl-idx-badge col-idx-badge" aria-hidden="true">
-                          {idx() < 8 ? idx() + 1 : 9}
-                        </span>
-                      </Show>
                       <Show
                         when={!isCollapsed()}
                         fallback={
@@ -11719,49 +11696,6 @@ function AppMain() {
             </For>
             </div>
             </div>
-
-            {/* Hold-Ctrl Horizontal Row Switcher HUD (shows every column 1..9 in current row even at 100% width) */}
-            <Show when={!overviewMode() && !zenFocusMode() && ctrlPeek() && !(settledDrawerOpen() && !vtabsPinned()) && activeColumns().length > 1}>
-              <div class="ctrl-row-hud" role="navigation" aria-label="Row columns">
-                <For each={activeColumns().slice(0, 9)} keyed={(c) => c.id}>
-                  {(col, i) => {
-                    const displayCol = () =>
-                      i() === 8 && activeColumns().length > 9
-                        ? activeColumns()[activeColumns().length - 1]
-                        : col();
-                    const keyNum = () => i() + 1;
-                    const firstId = () => displayCol().runIds[displayCol().activePane] ?? displayCol().runIds[0];
-                    const run = () => runsById().get(firstId());
-                    const status = () => columnPrimaryStatus(displayCol());
-                    const label = () => {
-                      const id = firstId();
-                      if (id?.startsWith("files-")) return "Files";
-                      if (id?.startsWith("diff-")) return "PR & Diff";
-                      if (id?.startsWith("preview-")) return "Preview";
-                      if (id?.startsWith("term-")) return "Terminal";
-                      return (
-                        (run()?.title || "").trim() ||
-                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
-                      );
-                    };
-                    return (
-                      <button
-                        type="button"
-                        class={`ctrl-row-chip ${focusedColId() === displayCol().id ? "focused" : ""}`}
-                        onClick={() => {
-                          setCtrlPeek(false);
-                          focusColumn(displayCol().id, activeWorkspace(), true);
-                        }}
-                      >
-                        <span class="ctrl-row-num">{keyNum()}</span>
-                        <span class={`t-dot ${status() === "running" ? "running" : status() === "waiting_approval" || status() === "waiting_input" ? "warn" : status() === "failed" ? "err" : "ok"}`} />
-                        <span class="ctrl-row-title">{label()}</span>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-            </Show>
 
             {/* Whisper-quiet Floating Pill Minimap with always-visible column position counter (e.g. 2 / 4) */}
             <Show when={!overviewMode() && !zenFocusMode() && activeColumns().length > 1}>
@@ -12204,7 +12138,13 @@ function AppMain() {
               setZenFocusMode(false);
               setOverviewMode((v) => !v);
             }}
-            onToggleRail={() => toggleRailHidden()}
+            onToggleRail={() => toggleVtabsPinned()}
+            onToggleActiveFilter={() => {
+              const next = toggleActiveScopeFn?.();
+              if (next) {
+                showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
+              }
+            }}
             onToggleThreadInfo={() => toggleThreadInfoForRun()}
             onCycleWidth={() => {
               const id = focusedColId();

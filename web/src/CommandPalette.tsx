@@ -136,6 +136,7 @@ export interface CommandPaletteProps {
   onSwitchWorkspace: (ws: string) => void;
   onToggleOverview: () => void;
   onToggleRail?: () => void;
+  onToggleActiveFilter?: () => void;
   onToggleThreadInfo?: () => void;
   onCycleWidth: () => void;
   onOpenLab: (lang?: string) => void;
@@ -449,12 +450,27 @@ export function CommandPalette(props: CommandPaletteProps) {
             {
               id: "act-toggle-rail",
               group: "Actions",
-              title: "Toggle Left Workspace Rail",
-              sub: "Hide or show the left workspace dots rail (hover left edge to peek)",
-              shortcut: kbHint("toggleRail"),
+              title: "Toggle Workspace Navigator",
+              sub: "Pin or hide the unified Workspace Navigator (hover left edge or hold Alt/Ctrl to peek)",
+              shortcut: kbHint("toggleVerticalTabs"),
               run: () => {
                 props.onClose();
                 props.onToggleRail?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleActiveFilter
+        ? [
+            {
+              id: "act-toggle-active-filter",
+              group: "Actions",
+              title: "Toggle Active Threads Only Filter",
+              sub: "Show only running, waiting, failed, or unread threads in Navigator & Overview",
+              shortcut: "Alt+Shift+A",
+              run: () => {
+                props.onClose();
+                props.onToggleActiveFilter?.();
               },
             },
           ]
@@ -906,7 +922,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               id: "act-tuck-others",
               group: "Actions",
               title: "Tuck Other Columns in Current Row",
-              sub: "Park every other column in this row to the Mission Rail",
+              sub: "Park every other column in this row to the Parked bucket",
               run: () => {
                 props.onClose();
                 props.onTuckOtherColumns?.();

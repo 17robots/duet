@@ -132,11 +132,46 @@ export interface WorkspaceNavigatorProps {
   onOpenShortcuts: () => void;
   /** Register Ctrl+1..9 jump callback */
   onRegisterJumpIndex?: (fn: (idx1Based: number) => boolean) => void;
+  /** Register callback to toggle Active-only thread scope from Command Palette */
+  onRegisterToggleActiveScope?: (fn: () => NavScopeFilter) => void;
+  /** Optional notification callback when scope toggles via keyboard while Navigator is hidden */
+  onScopeNotify?: (scope: NavScopeFilter) => void;
 }
 
 const TILE_JUMP_KEYS = "123456789abcdefghijklmnopqrstuvwxyz";
 const OVERVIEW_DENSITY_KEY = "duet.ui.ovDensity";
 const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
+const NAV_SCOPE_KEY = "duet.ui.navScopeFilter";
+
+export type NavScopeFilter = "all" | "active" | "waiting";
+
+function loadNavScope(): NavScopeFilter {
+  const v = safeGet(NAV_SCOPE_KEY);
+  return v === "active" || v === "waiting" ? v : "all";
+}
+
+function isItemActiveThread(item: NavItem): boolean {
+  if (item.kind !== "chat" && item.kind !== "side") return false;
+  return (
+    item.state === "working" ||
+    item.state === "input" ||
+    item.state === "woke" ||
+    item.state === "failed" ||
+    item.state === "limited" ||
+    item.unread
+  );
+}
+
+function isItemWaitingThread(item: NavItem): boolean {
+  if (item.kind !== "chat" && item.kind !== "side") return false;
+  return (
+    item.state === "input" ||
+    item.state === "woke" ||
+    item.state === "failed" ||
+    item.state === "limited" ||
+    (item.unread && item.state === "done")
+  );
+}
 
 function safeGet(key: string): string | null {
   try {
@@ -227,12 +262,18 @@ function formatShortTime(ts: number): string {
 
 export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [footerBucket, setFooterBucket] = createSignal<NavFooterBucket>("active");
+  const [navScope, setNavScope] = createSignal<NavScopeFilter>(loadNavScope());
   const [toolsOpen, setToolsOpen] = createSignal(false);
   const [collapsedWs, setCollapsedWs] = createSignal<Set<string>>(loadCollapsedSet());
 
+  const updateNavScope = (next: NavScopeFilter) => {
+    setNavScope(next);
+    safeSet(NAV_SCOPE_KEY, next);
+  };
+
   // Overview state
   const [ovQuery, setOvQuery] = createSignal("");
-  const [ovStateFilter, setOvStateFilter] = createSignal<"all" | NavItemState>("all");
+  const [ovStateFilter, setOvStateFilter] = createSignal<"all" | "active" | NavItemState>("all");
   const [ovKindFilter, setOvKindFilter] = createSignal<"all" | NavItemKind>("all");
   const [ovMinimized, setOvMinimized] = createSignal(safeGet(OVERVIEW_DENSITY_KEY) !== "cards");
   const [ovSelectedKey, setOvSelectedKey] = createSignal<string>("");
@@ -301,12 +342,46 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     });
   };
 
+  // Alt+Shift+A toggles Active-threads-only filter quickly from anywhere (including chat composer)
+  createEffect(
+    () => true,
+    () => {
+      const onScopeKey = (e: KeyboardEvent) => {
+        if (e.isComposing || e.getModifierState?.("AltGraph")) return;
+        if (
+          e.altKey &&
+          e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          (e.code === "KeyA" || e.key.toLowerCase() === "a")
+        ) {
+          const ae = document.activeElement;
+          if (ae instanceof HTMLElement && ae.tagName === "INPUT") {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (props.overview) {
+            setOvStateFilter((v) => (v === "active" ? "all" : "active"));
+          } else {
+            setFooterBucket("active");
+            const next: NavScopeFilter = navScope() === "active" ? "all" : "active";
+            updateNavScope(next);
+            if (!isNavVisible()) props.onScopeNotify?.(next);
+          }
+        }
+      };
+      window.addEventListener("keydown", onScopeKey);
+      onCleanup(() => window.removeEventListener("keydown", onScopeKey));
+    },
+  );
+
   // Build unified single-source-of-truth items grouped by workspace.
-  // Gated on isNavVisible() so streaming run updates do zero work while Navigator is hidden,
-  // and pre-bucketed in a single O(R) pass instead of O(W * R).
-  const itemsByWs = createMemo(() => {
+  // Gated on isNavVisible() in the reactive memo so streaming run updates do zero work
+  // while Navigator is hidden, while buildItemsByWs() can still be called on demand for
+  // instant Ctrl+1..9 jumps even before numbers are visible.
+  const buildItemsByWs = (): Map<string, NavItem[]> => {
     const out = new Map<string, NavItem[]>();
-    if (!isNavVisible()) return out;
     const now = Date.now();
     const rMap = runsById();
 
@@ -525,26 +600,39 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       out.set(ws, list);
     }
     return out;
+  };
+
+  const itemsByWs = createMemo(() => {
+    if (!isNavVisible()) return new Map<string, NavItem[]>();
+    return buildItemsByWs();
   });
 
-  // Flat visible list for sidebar Ctrl+1..9 jumps
-  const sidebarJumpItems = createMemo(() => {
+  const filterItemsForScope = (items: NavItem[], scope: NavScopeFilter): NavItem[] => {
+    if (scope === "active") return items.filter(isItemActiveThread);
+    if (scope === "waiting") return items.filter(isItemWaitingThread);
+    return items;
+  };
+
+  const computeJumpItems = (map: Map<string, NavItem[]>): NavItem[] => {
+    const scope = navScope();
     const collapsed = collapsedWs();
-    const map = itemsByWs();
     const flat: NavItem[] = [];
     for (const ws of props.workspaces) {
-      if (collapsed.has(ws)) continue;
-      const items = map.get(ws) ?? [];
+      if (scope === "all" && collapsed.has(ws)) continue;
+      const items = filterItemsForScope(map.get(ws) ?? [], scope);
       for (const item of items) flat.push(item);
     }
     return flat;
-  });
+  };
+
+  // Flat visible list for sidebar Ctrl+1..9 jumps
+  const sidebarJumpItems = createMemo(() => computeJumpItems(itemsByWs()));
 
   createEffect(
     () => props.onRegisterJumpIndex,
     (register) => {
       register?.((idx1Based: number) => {
-        const list = sidebarJumpItems();
+        const list = isNavVisible() ? sidebarJumpItems() : computeJumpItems(buildItemsByWs());
         const target = list[idx1Based - 1];
         if (!target) return false;
         props.onSelectItem(target);
@@ -553,7 +641,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     },
   );
 
-  // Overview counts & filtered rows
+  createEffect(
+    () => props.onRegisterToggleActiveScope,
+    (register) => {
+      register?.(() => {
+        if (props.overview) {
+          const next = ovStateFilter() === "active" ? "all" : "active";
+          setOvStateFilter(next);
+          return next;
+        }
+        setFooterBucket("active");
+        const next: NavScopeFilter = navScope() === "active" ? "all" : "active";
+        updateNavScope(next);
+        return next;
+      });
+    },
+  );
+
+  // Overview & sidebar counts
   const allItemsFlat = createMemo(() => {
     const map = itemsByWs();
     const out: NavItem[] = [];
@@ -564,9 +669,26 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return out;
   });
 
+  const activeThreadCount = createMemo(() => {
+    let n = 0;
+    for (const it of allItemsFlat()) {
+      if (isItemActiveThread(it)) n += 1;
+    }
+    return n;
+  });
+
+  const waitingThreadCount = createMemo(() => {
+    let n = 0;
+    for (const it of allItemsFlat()) {
+      if (isItemWaitingThread(it)) n += 1;
+    }
+    return n;
+  });
+
   const ovStateCounts = createMemo(() => {
     const counts: Record<string, number> = {
       all: 0,
+      active: 0,
       input: 0,
       working: 0,
       done: 0,
@@ -576,6 +698,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     };
     for (const it of allItemsFlat()) {
       counts.all += 1;
+      if (isItemActiveThread(it)) counts.active += 1;
       if (it.state && it.state in counts) counts[it.state] += 1;
     }
     return counts;
@@ -619,7 +742,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       const wsMatchesQuery = q ? ws.toLowerCase().includes(q) : false;
       const filtered = raw.filter((item) => {
         if (stFilter !== "all") {
-          if (stFilter === "input") {
+          if (stFilter === "active") {
+            if (!isItemActiveThread(item)) return false;
+          } else if (stFilter === "input") {
             if (item.state !== "input" && item.state !== "woke") return false;
           } else if (item.state !== stFilter) {
             return false;
@@ -1000,6 +1125,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   >
                     All <span class="nav-chip-cnt">{ovStateCounts().all}</span>
                   </button>
+                  <button
+                    type="button"
+                    class={`nav-filter-chip st-working ${ovStateFilter() === "active" ? "active" : ""}`}
+                    onClick={() => setOvStateFilter((v) => (v === "active" ? "all" : "active"))}
+                    title="Show only active threads (Alt+Shift+A)"
+                  >
+                    active <span class="nav-chip-cnt">{ovStateCounts().active}</span>
+                  </button>
                   <Show when={ovStateCounts().input + ovStateCounts().woke > 0 || ovStateFilter() === "input"}>
                     <button
                       type="button"
@@ -1134,7 +1267,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             </div>
           </div>
 
-          {/* Honest single-line triage pill */}
+          {/* Honest single-line triage pill + calm All / Active / Waiting scope filter */}
           <div class="nav-triage-wrap">
             <Show
               when={props.waitingCount > 0}
@@ -1159,6 +1292,48 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 <span class="spacer" />
                 <span class="nav-triage-arrow">{props.altPeek ? "Alt+U" : "→"}</span>
               </button>
+            </Show>
+
+            <Show when={footerBucket() === "active"}>
+              <div class="nav-scope-bar" role="tablist" aria-label="Filter threads">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={navScope() === "all" ? "true" : "false"}
+                  class={`nav-scope-btn ${navScope() === "all" ? "active" : ""}`}
+                  onClick={() => updateNavScope("all")}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={navScope() === "active" ? "true" : "false"}
+                  class={`nav-scope-btn ${navScope() === "active" ? "active" : ""}`}
+                  onClick={() => updateNavScope(navScope() === "active" ? "all" : "active")}
+                  title="Show only active threads (Alt+Shift+A)"
+                >
+                  Active
+                  <Show when={activeThreadCount() > 0}>
+                    <span class="nav-scope-cnt">{activeThreadCount()}</span>
+                  </Show>
+                </button>
+                <Show when={waitingThreadCount() > 0 || navScope() === "waiting"}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={navScope() === "waiting" ? "true" : "false"}
+                    class={`nav-scope-btn st-warn ${navScope() === "waiting" ? "active" : ""}`}
+                    onClick={() => updateNavScope(navScope() === "waiting" ? "all" : "waiting")}
+                    title="Show only threads waiting on you"
+                  >
+                    Waiting
+                    <Show when={waitingThreadCount() > 0}>
+                      <span class="nav-scope-cnt">{waitingThreadCount()}</span>
+                    </Show>
+                  </button>
+                </Show>
+              </div>
             </Show>
           </div>
         </Show>
@@ -1424,16 +1599,33 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             }
           >
             <div class="nav-ws-scroll">
+              <Show when={navScope() !== "all" && sidebarJumpItems().length === 0}>
+                <div class="nav-scope-empty">
+                  <span>
+                    {navScope() === "waiting"
+                      ? "Nothing waiting on you right now."
+                      : "All quiet — no active threads right now."}
+                  </span>
+                  <button
+                    type="button"
+                    class="nav-link-btn"
+                    onClick={() => updateNavScope("all")}
+                  >
+                    Show all
+                  </button>
+                </div>
+              </Show>
               <For each={props.workspaces} keyed={(ws) => ws}>
                 {(ws, idx) => {
                   const isHome = () => ws() === HOME_WS;
                   const isActiveWs = () => ws() === props.activeWorkspace;
-                  const items = () => itemsByWs().get(ws()) ?? [];
-                  const isCollapsed = () => collapsedWs().has(ws());
+                  const items = () => filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope());
+                  const isCollapsed = () => navScope() === "all" && collapsedWs().has(ws());
                   const digit = () => wsDigitForIndex(idx());
                   const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
                   const hasWorking = () => items().some((i) => i.state === "working");
                   return (
+                    <Show when={navScope() === "all" || items().length > 0}>
                     <div
                       class={`nav-ws-group ${isActiveWs() ? "active" : ""}`}
                       data-vtabs-drop-ws={ws()}
@@ -1578,10 +1770,12 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                         </div>
                       </Show>
                     </div>
+                    </Show>
                   );
                 }}
               </For>
 
+              <Show when={navScope() === "all"}>
               <button
                 type="button"
                 class="nav-add-ws-btn"
@@ -1591,6 +1785,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 <IconPlus size={11} />
                 <span>Add workspace</span>
               </button>
+              </Show>
             </div>
           </Show>
         </Show>
