@@ -279,6 +279,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   let ovMatrixRef: HTMLDivElement | undefined;
   let ovPreferredX: number | null = null;
   let ovKeyNavUntil = 0;
+  let ovLastGPressAt = 0;
   let toolsAnchorRef: HTMLDivElement | undefined;
 
   const isOverlayPeek = createMemo(
@@ -813,8 +814,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return out;
   });
 
-  // Reset when opening Overview; keep search unfocused initially so 0-9 quick-jump
-  // works cleanly while `/` or typing any letter jumps straight into search.
+  // Reset when opening Overview; start in Vim Normal mode (search unfocused) so
+  // hjkl / gg / G / 0-9 quick-jump work immediately and `/` focuses the filter.
   createEffect(
     () => props.overview,
     (isOv) => {
@@ -823,6 +824,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setToolsOpen(false);
         setOvJumpRowWs(null);
         ovPreferredX = null;
+        ovLastGPressAt = 0;
         const focused = allItemsFlat().find((x) => isItemFocused(x));
         setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
         const ae = document.activeElement;
@@ -835,6 +837,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setOvKindFilter("all");
         setOvJumpRowWs(null);
         ovPreferredX = null;
+        ovLastGPressAt = 0;
       }
     },
   );
@@ -933,14 +936,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         const jumpWs = ovJumpRowWs();
         const searchHasText = ovQuery().trim().length > 0;
         const inSearch = document.activeElement === ovSearchRef;
+        const inButton = document.activeElement?.tagName === "BUTTON";
 
-        // Esc: first clear locked quick-jump row or search query, else close overview
+        // Reset `gg` chord if any other key is pressed
+        if (lower !== "g" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) {
+          ovLastGPressAt = 0;
+        }
+
+        // Esc: clear locked jump row -> exit search input (keeping filter for hjkl) -> clear filters -> close overview
         if (key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
           if (jumpWs) {
             setOvJumpRowWs(null);
             return;
+          }
+          if (inSearch) {
+            ovSearchRef?.blur();
+            if (searchHasText) return;
           }
           if (searchHasText || ovStateFilter() !== "all" || ovKindFilter() !== "all") {
             setOvQuery("");
@@ -998,27 +1011,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           }
         }
 
-        // `/` focuses search explicitly (allowing numbers like `12` or `0.1.17` to be typed),
-        // and any printable non-digit key when not in search starts filtering immediately.
-        if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (key === "/") {
-            e.preventDefault();
-            e.stopPropagation();
-            ovSearchRef?.focus();
-            return;
-          }
-          if (key.length === 1 && !/^[0-9\s]$/.test(key)) {
-            e.preventDefault();
-            e.stopPropagation();
-            setOvQuery((prev) => prev + key);
-            ovSearchRef?.focus();
-            return;
-          }
+        // Only `/` enters filter/search mode — leaving Normal mode free for Vim `hjkl` & navigation keys.
+        if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey && key === "/") {
+          e.preventDefault();
+          e.stopPropagation();
+          ovSearchRef?.focus();
+          ovSearchRef?.select();
+          return;
         }
 
-        // 2D spatial arrow navigation, Tab/Shift+Tab, Home/End & Enter across filtered tiles
+        // 2D spatial navigation (arrows + Vim hjkl/gg/G/^/$/Ctrl+d/Ctrl+u), Tab/Shift+Tab, Home/End & Enter
         const flat = ovFlatVisible();
-        if (key === "Enter" && flat.length > 0) {
+        if (
+          (key === "Enter" || (key === " " && !inSearch && !inButton && !jumpWs)) &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          flat.length > 0
+        ) {
           e.preventDefault();
           e.stopPropagation();
           const chosen = flat.find((x) => x.key === ovSelectedKey()) ?? flat[0];
@@ -1068,11 +1078,32 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           ovKeyNavUntil = performance.now() + 220;
           setOvSelectedKey(res.key);
           const targetEl = elByKey.get(res.key);
-          targetEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+          if (dir === "home" && ovMatrixRef) {
+            ovMatrixRef.scrollTop = 0;
+            if (targetEl) {
+              const mr = ovMatrixRef.getBoundingClientRect();
+              const tr = targetEl.getBoundingClientRect();
+              if (tr.bottom > mr.bottom || tr.top < mr.top) {
+                targetEl.scrollIntoView({ block: "start", inline: "nearest" });
+              }
+            }
+          } else if (dir === "end" && ovMatrixRef) {
+            ovMatrixRef.scrollTop = ovMatrixRef.scrollHeight;
+            if (targetEl) {
+              const mr = ovMatrixRef.getBoundingClientRect();
+              const tr = targetEl.getBoundingClientRect();
+              if (tr.bottom > mr.bottom || tr.top < mr.top) {
+                targetEl.scrollIntoView({ block: "end", inline: "nearest" });
+              }
+            }
+          } else {
+            targetEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
           const nextItem = flat.find((x) => x.key === res.key);
           if (nextItem?.run) props.onPrefetchRun(nextItem.run.id);
         };
 
+        // Arrow keys (plain or Alt+Arrow)
         if (
           (key === "ArrowRight" || key === "ArrowLeft" || key === "ArrowDown" || key === "ArrowUp") &&
           !e.ctrlKey &&
@@ -1095,6 +1126,85 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           return;
         }
 
+        // Ctrl+j/k/n/p navigate vertically even while typing in search; Ctrl+d/u page down/up in Normal mode
+        if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && flat.length > 0) {
+          if (lower === "j" || lower === "n") {
+            e.preventDefault();
+            e.stopPropagation();
+            navigateOverview("down");
+            return;
+          }
+          if (lower === "k" || lower === "p") {
+            e.preventDefault();
+            e.stopPropagation();
+            navigateOverview("up");
+            return;
+          }
+          if (!inSearch && (lower === "d" || lower === "u")) {
+            e.preventDefault();
+            e.stopPropagation();
+            navigateOverview(lower === "d" ? "pageDown" : "pageUp");
+            return;
+          }
+        }
+
+        // Vim Normal-mode navigation & ergonomics (only when not typing in `/` search and no row jump locked)
+        if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey) {
+          // h/j/k/l (plain or Alt+h/j/k/l)
+          if (!e.shiftKey && (lower === "h" || lower === "j" || lower === "k" || lower === "l") && flat.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            const dir: OverviewNavDirection =
+              lower === "h" ? "left" : lower === "l" ? "right" : lower === "j" ? "down" : "up";
+            navigateOverview(dir);
+            return;
+          }
+
+          if (!e.altKey) {
+            // `gg` jumps to top / first tile
+            if (key === "g" && !e.shiftKey && flat.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              const now = performance.now();
+              if (now - ovLastGPressAt <= 600) {
+                ovLastGPressAt = 0;
+                navigateOverview("home");
+              } else {
+                ovLastGPressAt = now;
+              }
+              return;
+            }
+            // `G` jumps to bottom / last tile
+            if ((key === "G" || (e.shiftKey && lower === "g")) && flat.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              navigateOverview("end");
+              return;
+            }
+            // `^` / `$` jump to start / end of current visual row
+            if ((key === "^" || key === "$") && flat.length > 0) {
+              e.preventDefault();
+              e.stopPropagation();
+              navigateOverview(key === "^" ? "rowStart" : "rowEnd");
+              return;
+            }
+            // `m` toggles Minimized <-> Cards density
+            if (!e.shiftKey && lower === "m") {
+              e.preventDefault();
+              e.stopPropagation();
+              toggleOvDensity();
+              return;
+            }
+            // `q` closes Overview
+            if (!e.shiftKey && lower === "q") {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onCloseOverview();
+              return;
+            }
+          }
+        }
+
         if (key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && flat.length > 0) {
           e.preventDefault();
           e.stopPropagation();
@@ -1103,7 +1213,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         }
 
         if (
-          (key === "Home" || key === "End") &&
+          (key === "Home" || key === "End" || key === "PageUp" || key === "PageDown") &&
           !inSearch &&
           !e.ctrlKey &&
           !e.metaKey &&
@@ -1113,7 +1223,15 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         ) {
           e.preventDefault();
           e.stopPropagation();
-          navigateOverview(key === "Home" ? "home" : "end");
+          const dir: OverviewNavDirection =
+            key === "Home"
+              ? "home"
+              : key === "End"
+                ? "end"
+                : key === "PageUp"
+                  ? "pageUp"
+                  : "pageDown";
+          navigateOverview(dir);
           return;
         }
       };
@@ -1218,7 +1336,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       setOvJumpRowWs(null);
                       setOvQuery(e.currentTarget.value);
                     }}
-                    placeholder="Type to filter (or / for numbers) · 0–9 quick-jump row"
+                    placeholder="Press / to filter · hjkl / gg / G to navigate · 0–9 jump row"
                     aria-label="Search or filter overview"
                   />
                   <Show when={ovQuery()}>

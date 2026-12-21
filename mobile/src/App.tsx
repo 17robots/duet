@@ -27,7 +27,6 @@ import {
   WorkspaceToolsSheet,
   type ToolId,
 } from "./AppSheets";
-import { CodeLabScreen } from "./CodeLabScreen";
 import { CommandPaletteModal, type PaletteActionItem } from "./CommandPaletteModal";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
@@ -43,6 +42,7 @@ import {
   pickReachableUrl,
   savePairedHosts,
 } from "./hosts";
+import { isHorizontalSwipeLocked } from "./MarkdownView";
 import {
   MobileActionsContext,
   type DrawerBulkAction,
@@ -115,8 +115,6 @@ function defaultPaneTitle(kind: WorkspacePaneKind, ws: string): string {
       return `Diff · ${label}`;
     case "preview":
       return "Dev Preview";
-    case "lab":
-      return "Code Lab";
     case "screen":
       return "Desktop Screen";
     case "devices":
@@ -188,11 +186,11 @@ function DuetMobileInner() {
   const [overviewPeeking, setOverviewPeeking] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [toolsSheetMode, setToolsSheetMode] = useState<"new" | "drawer">("new");
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [draftAppendText, setDraftAppendText] = useState("");
-  const [labInitial, setLabInitial] = useState<{ lang?: string; code?: string } | null>(null);
   const openControlsOn = useCallback((tab: ControlsTab) => {
     Keyboard.dismiss();
     setControlsTab(tab);
@@ -551,27 +549,6 @@ function DuetMobileInner() {
   updateDrawerDragRef.current = updateDrawerDrag;
   const finishDrawerDragRef = useRef(finishDrawerDrag);
   finishDrawerDragRef.current = finishDrawerDrag;
-  const toolBackPan = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponder: (evt, gs) =>
-        evt.nativeEvent.pageX < 34 && gs.dx > 12 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2,
-      onPanResponderGrant: () => {
-        startDrawerDragRef.current();
-      },
-      onPanResponderMove: (_evt, gs) => {
-        const progress = Math.max(0, Math.min(1, gs.dx / drawerWidthRef.current));
-        updateDrawerDragRef.current(progress);
-      },
-      onPanResponderRelease: (_evt, gs) => {
-        const shouldOpen = gs.dx > drawerWidthRef.current * 0.22 || gs.vx > 0.38;
-        if (shouldOpen) void Haptics.selectionAsync();
-        finishDrawerDragRef.current(shouldOpen);
-      },
-      onPanResponderTerminate: () => {
-        finishDrawerDragRef.current(false);
-      },
-    }),
-  ).current;
 
   // Tight Stage Gestures (1-Finger Hold Workspace Switcher + Continuous 60fps Pinch-to-Overview):
   // 1) 1-Finger Hold (~270ms, anywhere on stage outside header/composer) -> pops open Floating Workspace Deck
@@ -2855,7 +2832,6 @@ function DuetMobileInner() {
         title?: string;
         terminalId?: string;
         fileJump?: { dir: string; path: string; line: number };
-        labInitial?: { lang: string; code: string };
         forceNew?: boolean;
       },
     ) => {
@@ -2875,18 +2851,16 @@ function DuetMobileInner() {
           title: opts?.title || defaultPaneTitle(kind, targetWs),
           terminalId: opts?.terminalId,
           fileJump: opts?.fileJump,
-          labInitial: opts?.labInitial,
         };
         setWorkspacePanesByWs((prev) => ({
           ...prev,
           [targetWs]: [...(prev[targetWs] ?? []), chosen!],
         }));
-      } else if (opts?.fileJump || opts?.labInitial || opts?.title) {
+      } else if (opts?.fileJump || opts?.title) {
         const updated: WorkspacePaneItem = {
           ...chosen,
           title: opts.title || chosen.title,
           fileJump: opts.fileJump ?? chosen.fileJump,
-          labInitial: opts.labInitial ?? chosen.labInitial,
         };
         chosen = updated;
         setWorkspacePanesByWs((prev) => ({
@@ -2896,7 +2870,6 @@ function DuetMobileInner() {
       }
       if (opts?.fileJump) setFileJump(opts.fileJump);
       else if (kind !== "files") setFileJump(null);
-      if (opts?.labInitial) setLabInitial(opts.labInitial);
       setActivePaneId(chosen.id);
       setActiveTool(paneKindToToolId(kind));
     },
@@ -2917,7 +2890,6 @@ function DuetMobileInner() {
   const selectWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
     setDraftWorkspace(pane.workspace);
     setFileJump(pane.fileJump ?? null);
-    if (pane.labInitial) setLabInitial(pane.labInitial);
     setActivePaneId(pane.id);
     setActiveTool(paneKindToToolId(pane.kind));
   }, []);
@@ -3496,13 +3468,6 @@ function DuetMobileInner() {
     [setToolClearingJump],
   );
 
-  const openCodeInLab = useCallback(
-    (lang: string, code: string) => {
-      openWorkspacePane("lab", { labInitial: { lang, code } });
-    },
-    [openWorkspacePane],
-  );
-
   const paletteActions = useMemo<PaletteActionItem[]>(
     () => [
       { id: "new", label: "+ New Chat", hint: "Start blank thread", onRun: () => startBlankChat() },
@@ -3696,6 +3661,210 @@ function DuetMobileInner() {
     [selectWorkspaceDirect],
   );
 
+  // Interactive 1:1 horizontal column swipe + drawer drag on tool panes (Files, Diff/PRs, Terminal, Preview, Screen, Devices)
+  const [toolSwipePeek, setToolSwipePeek] = useState<{
+    dir: -1 | 1;
+    label: string;
+    ready: boolean;
+  } | null>(null);
+  const toolPeekAnim = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(toolPeekAnim, {
+      toValue: toolSwipePeek ? 1 : 0,
+      useNativeDriver: true,
+      damping: 22,
+      stiffness: 360,
+      mass: 0.55,
+    }).start();
+  }, [Boolean(toolSwipePeek), toolPeekAnim]);
+
+  const toolSwipeModeRef = useRef<"none" | "drawer" | "column">("none");
+  const toolDetentFiredRef = useRef(false);
+  const glideColumnRef = useRef(glideColumn);
+  glideColumnRef.current = glideColumn;
+  const glideWorkspaceRef = useRef(glideWorkspace);
+  glideWorkspaceRef.current = glideWorkspace;
+  const updateStageDragXRef = useRef(updateStageDragX);
+  updateStageDragXRef.current = updateStageDragX;
+  const snapStageBackXRef = useRef(snapStageBackX);
+  snapStageBackXRef.current = snapStageBackX;
+
+  const toolNeighborLabelForDir = (delta: -1 | 1): string => {
+    const cols = wsColumnsRef.current;
+    const panes = activeWsPanesRef.current;
+    const total = cols.length + panes.length;
+    if (total < 2) return "";
+    const curPane = activePaneRef.current;
+    const curOpenId = openRunIdRef.current;
+    const idx = curPane
+      ? cols.length + panes.findIndex((p) => p.id === curPane.id)
+      : curOpenId
+        ? cols.findIndex((c) => c.id === curOpenId)
+        : -1;
+    const nextIdx =
+      idx < 0 || idx >= total
+        ? delta > 0
+          ? 0
+          : total - 1
+        : (idx + delta + total) % total;
+    if (nextIdx >= cols.length) {
+      return panes[nextIdx - cols.length]?.title || "Pane";
+    }
+    const target = cols[nextIdx];
+    if (!target) return "";
+    return (target.title || "").trim() || cleanSnippet(target.prompt).slice(0, 26) || "Thread";
+  };
+
+  const toolHeaderPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gs) =>
+        Math.abs(gs.dx) > 14 || Math.abs(gs.dy) > 16,
+      onPanResponderGrant: () => {
+        Keyboard.dismiss();
+      },
+      onPanResponderMove: (_evt, gs) => {
+        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.2) {
+          const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
+          updateStageDragXRef.current(canGlide ? gs.dx * 0.72 : gs.dx * 0.22);
+        }
+      },
+      onPanResponderRelease: (_evt, gs) => {
+        if (Math.abs(gs.dx) > Math.abs(gs.dy) * 1.15) {
+          if (gs.dx < -32 || (gs.vx < -0.35 && gs.dx < -16)) {
+            void Haptics.selectionAsync();
+            glideColumnRef.current(1, true);
+            return;
+          }
+          if (gs.dx > 32 || (gs.vx > 0.35 && gs.dx > 16)) {
+            void Haptics.selectionAsync();
+            glideColumnRef.current(-1, true);
+            return;
+          }
+          snapStageBackXRef.current();
+        } else {
+          snapStageBackXRef.current();
+          if (Math.abs(gs.dy) > 30) {
+            if (gs.dy > 90) {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              openOverviewRef.current(0);
+            } else if (gs.dy > 30) {
+              void Haptics.selectionAsync();
+              glideWorkspaceRef.current(-1);
+            } else if (gs.dy < -30) {
+              void Haptics.selectionAsync();
+              glideWorkspaceRef.current(1);
+            }
+          }
+        }
+      },
+      onPanResponderTerminate: () => {
+        snapStageBackXRef.current();
+      },
+    }),
+  ).current;
+
+  const toolBackPan = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gs) => {
+        if (isHorizontalSwipeLocked()) return false;
+        const absX = Math.abs(gs.dx);
+        const absY = Math.abs(gs.dy);
+        if (gs.x0 < 36 && gs.dx > 12) {
+          return absX > absY * 1.15;
+        }
+        return absX > 16 && absX > absY * 1.4;
+      },
+      onPanResponderGrant: (_evt, gs) => {
+        Keyboard.dismiss();
+        toolDetentFiredRef.current = false;
+        if (gs.x0 < 36 && gs.dx >= 0) {
+          toolSwipeModeRef.current = "drawer";
+          startDrawerDragRef.current();
+        } else {
+          toolSwipeModeRef.current = "column";
+        }
+      },
+      onPanResponderMove: (_evt, gs) => {
+        if (toolSwipeModeRef.current === "none") {
+          if (gs.x0 < 36 && gs.dx > 0) {
+            toolSwipeModeRef.current = "drawer";
+            startDrawerDragRef.current();
+          } else {
+            toolSwipeModeRef.current = "column";
+          }
+        }
+        if (toolSwipeModeRef.current === "drawer") {
+          const progress = Math.max(0, Math.min(1, gs.dx / drawerWidthRef.current));
+          updateDrawerDragRef.current(progress);
+          return;
+        }
+        const winW = winWidthRef.current;
+        const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
+        const visualDx = canGlide
+          ? Math.max(-winW * 0.45, Math.min(winW * 0.45, gs.dx * 0.85))
+          : Math.max(-44, Math.min(44, gs.dx * 0.22));
+        updateStageDragXRef.current(visualDx);
+
+        if (canGlide && Math.abs(gs.dx) > 22) {
+          const dir: -1 | 1 = gs.dx < 0 ? 1 : -1;
+          const threshold = Math.min(92, winW * 0.22);
+          const ready = Math.abs(gs.dx) >= threshold;
+          if (ready && !toolDetentFiredRef.current) {
+            toolDetentFiredRef.current = true;
+            void Haptics.selectionAsync();
+          } else if (!ready) {
+            toolDetentFiredRef.current = false;
+          }
+          const lbl = toolNeighborLabelForDir(dir);
+          setToolSwipePeek((prev) =>
+            prev && prev.dir === dir && prev.label === lbl && prev.ready === ready
+              ? prev
+              : { dir, label: lbl, ready },
+          );
+        } else {
+          setToolSwipePeek((prev) => (prev ? null : prev));
+        }
+      },
+      onPanResponderRelease: (_evt, gs) => {
+        const mode = toolSwipeModeRef.current;
+        toolSwipeModeRef.current = "none";
+        toolDetentFiredRef.current = false;
+        setToolSwipePeek(null);
+
+        if (mode === "drawer") {
+          const shouldOpen = gs.dx > drawerWidthRef.current * 0.22 || gs.vx > 0.38;
+          if (shouldOpen) void Haptics.selectionAsync();
+          finishDrawerDragRef.current(shouldOpen);
+          return;
+        }
+
+        const winW = winWidthRef.current;
+        const threshold = Math.min(92, winW * 0.22);
+        const canGlide = wsColumnsRef.current.length + activeWsPanesRef.current.length >= 2;
+        if (canGlide && (gs.dx <= -threshold || (gs.vx < -0.35 && gs.dx < -22))) {
+          void Haptics.selectionAsync();
+          glideColumnRef.current(1, true);
+        } else if (canGlide && (gs.dx >= threshold || (gs.vx > 0.35 && gs.dx > 22))) {
+          void Haptics.selectionAsync();
+          glideColumnRef.current(-1, true);
+        } else {
+          snapStageBackXRef.current();
+        }
+      },
+      onPanResponderTerminate: () => {
+        const mode = toolSwipeModeRef.current;
+        toolSwipeModeRef.current = "none";
+        toolDetentFiredRef.current = false;
+        setToolSwipePeek(null);
+        if (mode === "drawer") {
+          finishDrawerDragRef.current(false);
+        } else {
+          snapStageBackXRef.current();
+        }
+      },
+    }),
+  ).current;
+
   const activeRace = useMemo(() => {
     if (!openRunId) return null;
     for (const [gid, ids] of Object.entries(raceGroups)) {
@@ -3729,11 +3898,13 @@ function DuetMobileInner() {
             openOverview: () => openOverviewAnimated(0),
             openControls: openControlsOn,
             openSettings: () => openControlsOn("controls"),
-            openToolsSheet: () => setToolsOpen(true),
+            openToolsSheet: (mode: "new" | "drawer" = "new") => {
+              setToolsSheetMode(mode);
+              setToolsOpen(true);
+            },
             openDiffTool: () => setToolClearingJump("diff"),
             openUsageControls: () => openControlsOn("usage"),
             selectTool: setToolClearingJump,
-            runInLab: openCodeInLab,
             openFile: openFileFromThread,
             startBlankChat: (ws?: string) => startBlankChat(ws),
             selectWorkspace: (ws: string) => {
@@ -3800,7 +3971,7 @@ function DuetMobileInner() {
     [
       activeHost, openDrawer, closeDrawer, startDrawerDrag, updateDrawerDrag, finishDrawerDrag,
       updateStageDragX, snapStageBackX, openOverviewAnimated, openControlsOn, setToolClearingJump,
-      openCodeInLab, openFileFromThread, startBlankChat, selectWorkspaceDirect, handleOverviewSweepWorkspace, handleReopenRun, handleDrawerRefresh, handleRefreshThread,
+      openFileFromThread, startBlankChat, selectWorkspaceDirect, handleOverviewSweepWorkspace, handleReopenRun, handleDrawerRefresh, handleRefreshThread,
       syncHost, loadRunDetail, selectWorkspacePane, closeWorkspacePane, openThread, openRunById,
       glideColumn, glideWorkspace, handleStartSideChatCb, handleToggleParkRun, handleToggleUnread,
       handleSnoozeRun, handleWakeRun, handleVaultArchiveRun, handleVaultUnarchiveRun,
@@ -3933,7 +4104,10 @@ function DuetMobileInner() {
           ]}
           {...toolBackPan.panHandlers}
         >
-          <View style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+          <View
+            style={[styles.toolHeader, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}
+            {...toolHeaderPan.panHandlers}
+          >
             <Pressable
               hitSlop={8}
               style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -4012,7 +4186,6 @@ function DuetMobileInner() {
                 initialLine={activePane?.fileJump?.line || fileJump?.line}
                 embedded={true}
                 onQuoteToChat={sendToolSnippetToChat}
-                onRunInLab={openCodeInLab}
               />
             )}
             {activeTool === "diff" && (
@@ -4086,21 +4259,54 @@ function DuetMobileInner() {
                 onSendToChat={sendToolSnippetToChat}
               />
             )}
-            {activeTool === "lab" && (
-              <CodeLabScreen
-                key={activeHost.id}
-                host={activeHost}
-                initialLanguage={labInitial?.lang}
-                initialCode={labInitial?.code}
-                onSendToChat={sendToolSnippetToChat}
-              />
-            )}
             {activeTool === "devices" && (
               <DeviceScreen
                 key={activeHost.id}
                 host={activeHost}
                 onSendToChat={sendToolSnippetToChat}
               />
+            )}
+            {toolSwipePeek && (
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.toolSwipePeekWrap,
+                  toolSwipePeek.dir < 0 ? { left: 16 } : { right: 16 },
+                  {
+                    opacity: toolPeekAnim,
+                    transform: [
+                      {
+                        scale: toolPeekAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [0.88, 1],
+                        }),
+                      },
+                    ],
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.toolSwipePeekPill,
+                    {
+                      backgroundColor: toolSwipePeek.ready ? theme.accent : theme.bgElevated,
+                      borderColor: toolSwipePeek.ready ? theme.accent : theme.borderStrong,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.toolSwipePeekTxt,
+                      { color: toolSwipePeek.ready ? theme.accentText : theme.text },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {toolSwipePeek.dir < 0
+                      ? `‹ ${toolSwipePeek.label}`
+                      : `${toolSwipePeek.label} ›`}
+                  </Text>
+                </View>
+              </Animated.View>
             )}
           </View>
         </Animated.View>
@@ -4473,10 +4679,12 @@ function DuetMobileInner() {
         refreshing={refreshing}
       />
 
-      {/* Expandable Workspace Tools Sheet (Tap ⊞, Swipe-down to dismiss) */}
+      {/* Expandable New / Tools Sheet (Tap + for New, Drawer Tools for full Tools) */}
       <WorkspaceToolsSheet
         visible={toolsOpen}
+        mode={toolsSheetMode}
         activeWsForTools={activeWsForTools}
+        activeRun={activeDetail?.run ?? null}
         connected={connected}
         onClose={handleCloseToolsSheet}
       />
@@ -4770,6 +4978,27 @@ const styles = StyleSheet.create({
     borderRadius: 9,
   },
   edgeSpawnTxt: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  toolSwipePeekWrap: {
+    position: "absolute",
+    top: "42%",
+    zIndex: 35,
+  },
+  toolSwipePeekPill: {
+    maxWidth: 210,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    shadowColor: "#000",
+    shadowOpacity: 0.28,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
+  },
+  toolSwipePeekTxt: {
     fontSize: 12.5,
     fontWeight: "600",
   },

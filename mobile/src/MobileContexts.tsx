@@ -3,7 +3,7 @@ import type { ControlsTab } from "./ControlsModal";
 import type { QueuedFollowUpItem } from "./composerState";
 import type { PairedHost, RunRecord, WorkspacePaneItem } from "./types";
 
-export type ToolId = "files" | "diff" | "terminal" | "preview" | "lab" | "screen" | "devices";
+export type ToolId = "files" | "diff" | "terminal" | "preview" | "screen" | "devices";
 export type ThreadMode = "default" | "plan" | "auto" | "conductor";
 export type DrawerBulkAction =
   | "settle"
@@ -56,11 +56,10 @@ export interface MobileActionsContextValue {
   openOverview: () => void;
   openControls: (tab: ControlsTab) => void;
   openSettings: () => void;
-  openToolsSheet: () => void;
+  openToolsSheet: (mode?: "new" | "drawer") => void;
   openDiffTool: () => void;
   openUsageControls: () => void;
   selectTool: (tool: ToolId) => void;
-  runInLab: (lang: string, code: string) => void;
   openFile: (path: string, line?: number) => void;
   startBlankChat: (ws?: string) => void;
   selectWorkspace: (ws: string) => void;

@@ -32,7 +32,6 @@ export type MobileTileKind =
   | "files"
   | "diff"
   | "web"
-  | "lab"
   | "scr"
   | "dev";
 
@@ -56,8 +55,6 @@ export function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
       return "diff";
     case "preview":
       return "web";
-    case "lab":
-      return "lab";
     case "screen":
       return "scr";
     case "devices":
@@ -281,7 +278,6 @@ export function computeOverviewKindCounts(
     files: 0,
     diff: 0,
     web: 0,
-    lab: 0,
     scr: 0,
     dev: 0,
   };

@@ -1661,7 +1661,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                   onPress={() => {
                     void Haptics.selectionAsync();
                     onClose();
-                    onOpenToolsSheet();
+                    onOpenToolsSheet("drawer");
                   }}
                 >
                   <Text style={[styles.navFootBtnTxt, { color: theme.textMuted }]}>Tools ⌄</Text>

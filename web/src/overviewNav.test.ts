@@ -93,4 +93,14 @@ describe("overviewNav 2D spatial navigation", () => {
     expect(stepOverviewSelection(singleRow, "x1", "down", null)?.key).toBe("x1");
     expect(stepOverviewSelection(singleRow, "x1", "up", null)?.key).toBe("x1");
   });
+
+  test("rowStart (^), rowEnd ($), home (gg), end (G), and pageDown/pageUp work spatially", () => {
+    expect(stepOverviewSelection(layout, "a2", "rowStart", null)?.key).toBe("a1");
+    expect(stepOverviewSelection(layout, "a2", "rowEnd", null)?.key).toBe("a3");
+    expect(stepOverviewSelection(layout, "c2", "home", null)?.key).toBe("a1");
+    expect(stepOverviewSelection(layout, "a1", "end", null)?.key).toBe("c3");
+    // pageDown clamps at last row keeping column alignment
+    expect(stepOverviewSelection(layout, "a2", "pageDown", null)?.key).toBe("c2");
+    expect(stepOverviewSelection(layout, "c3", "pageUp", null)?.key).toBe("a3");
+  });
 });

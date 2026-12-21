@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import { authImageSource, duetApi } from "./api";
+import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { BrowserCommandResponse, DiscoveredPortItem, PairedHost } from "./types";
 import { pressStyle } from "./ui";
@@ -218,6 +219,7 @@ export function PreviewScreen({
           showsHorizontalScrollIndicator={false}
           style={s.portsStrip}
           contentContainerStyle={{ paddingHorizontal: 10, gap: 6, alignItems: "center" }}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
         >
           <Text style={s.portsLabel}>Ports:</Text>
           {ports.map((p) => (

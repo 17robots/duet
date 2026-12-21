@@ -22,18 +22,32 @@ export const TOOL_ITEMS: ReadonlyArray<{
   { id: "diff", title: "Diff & PRs", short: "Diff", sub: "Changes, Jujutsu, PR Review & Issues", badge: "diff" },
   { id: "terminal", title: "Terminal", short: "Term", sub: "Interactive workspace terminal & SSH", badge: "term" },
   { id: "preview", title: "Dev Preview", short: "Preview", sub: "Shared CDP browser, ports & console errors", badge: "web" },
-  { id: "lab", title: "Code Lab", short: "Lab", sub: "Run & check polyglot scratchpads on host", badge: "lab" },
   { id: "screen", title: "Desktop Screen", short: "Screen", sub: "View, click, type & drive desktop windows", badge: "scr" },
   { id: "devices", title: "Devices", short: "Devices", sub: "Android ADB & AVD control + Logcat", badge: "dev" },
 ];
 
-const CONTROLS_SHORTCUTS: ReadonlyArray<{ tab: ControlsTab; label: string }> = [
-  { tab: "workflows", label: "Workflows, Needs You & Schedules" },
-  { tab: "connections", label: "Import Threads, CLI Updates & MCPs" },
-  { tab: "usage", label: "Usage & 5h / 7d Rate-Limit Quotas" },
-  { tab: "diagnostics", label: "Diagnostics, Processes & Storage" },
-  { tab: "vault", label: "Secrets Vault (0600 & 1Password)" },
-  { tab: "controls", label: "Permissions, Schedules & Broadcast" },
+export const NEW_SESSION_TOOLS: ReadonlyArray<{
+  id: ToolId;
+  title: string;
+  short: string;
+  sub: string;
+  badge: string;
+}> = TOOL_ITEMS.filter((t) => t.id !== "files" && t.id !== "diff");
+
+export const INFO_INSPECT_TOOLS: ReadonlyArray<{
+  id: ToolId;
+  title: string;
+  short: string;
+  sub: string;
+  badge: string;
+}> = TOOL_ITEMS.filter((t) => t.id === "files" || t.id === "diff");
+
+const DRAWER_CONTROLS_SHORTCUTS: ReadonlyArray<{ tab: ControlsTab; label: string }> = [
+  { tab: "workflows", label: "Workflows & Schedules" },
+  { tab: "usage", label: "Usage & Quotas" },
+  { tab: "connections", label: "Import, CLIs & MCP" },
+  { tab: "diagnostics", label: "Diagnostics & Storage" },
+  { tab: "vault", label: "Secrets Vault" },
 ];
 
 const SNOOZE_PRESETS = [
@@ -44,32 +58,72 @@ const SNOOZE_PRESETS = [
 
 interface WorkspaceToolsSheetProps {
   visible: boolean;
+  mode?: "new" | "drawer";
   activeWsForTools?: string;
+  activeRun?: RunRecord | null;
   connected: boolean;
   onClose: () => void;
 }
 
 export const WorkspaceToolsSheet = memo(function WorkspaceToolsSheet({
   visible,
+  mode = "new",
   activeWsForTools,
+  activeRun,
   connected,
   onClose,
 }: WorkspaceToolsSheetProps) {
   const { theme } = useTheme();
-  const { host, selectTool, openPalette, openOverview, openControls, openConnect } =
-    useMobileActions();
+  const {
+    host,
+    selectTool,
+    startBlankChat,
+    startSideChat,
+    openControls,
+    openConnect,
+  } = useMobileActions();
+  const isNewMode = mode === "new";
+  const gridItems = isNewMode ? NEW_SESSION_TOOLS : TOOL_ITEMS;
 
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ gap: 12 }}>
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 11, paddingBottom: 6 }}>
         <View style={{ gap: 2 }}>
-          <Text style={[styles.sheetTitle, { color: theme.text }]}>Workspace Tools</Text>
+          <Text style={[styles.sheetTitle, { color: theme.text }]}>
+            {isNewMode ? "New" : "Tools"}
+          </Text>
           <Text style={[styles.sheetSub, { color: theme.textMuted }]}>
             {host.name} · {activeWsForTools ? `/${activeWsForTools}` : "Home"}
           </Text>
         </View>
+        {isNewMode && (
+          <>
+            <SheetActionRow
+              label="New Chat"
+              tone="accent"
+              highlighted
+              trailing="+"
+              haptic
+              onPress={() => {
+                onClose();
+                startBlankChat(activeWsForTools || undefined);
+              }}
+            />
+            {activeRun && (
+              <SheetActionRow
+                label="Side Chat"
+                trailing="↳"
+                haptic
+                onPress={() => {
+                  onClose();
+                  startSideChat(activeRun);
+                }}
+              />
+            )}
+          </>
+        )}
         <View style={styles.toolsGrid}>
-          {TOOL_ITEMS.map((t) => (
+          {gridItems.map((t) => (
             <Pressable
               key={t.id}
               style={({ pressed }) => [
@@ -93,45 +147,30 @@ export const WorkspaceToolsSheet = memo(function WorkspaceToolsSheet({
             </Pressable>
           ))}
         </View>
-        <SheetActionRow
-          label="Command Palette (Quick Jump & FTS Search)"
-          tone="accent"
-          highlighted
-          trailing="⌘K"
-          haptic
-          onPress={() => {
-            onClose();
-            deferModal(openPalette);
-          }}
-        />
-        <SheetActionRow
-          label="Workspace Overview (All Workspaces & Columns)"
-          haptic
-          onPress={() => {
-            onClose();
-            openOverview();
-          }}
-        />
-        {CONTROLS_SHORTCUTS.map((item) => (
-          <SheetActionRow
-            key={item.tab}
-            label={item.label}
-            haptic
-            onPress={() => {
-              onClose();
-              deferModal(() => openControls(item.tab));
-            }}
-          />
-        ))}
-        <SheetActionRow
-          label="Machines, QR Pairing & Themes"
-          leading={<PulseDot color={connected ? theme.ok : theme.warn} size={8} active={!connected} />}
-          haptic
-          onPress={() => {
-            onClose();
-            deferModal(openConnect);
-          }}
-        />
+        {!isNewMode && (
+          <>
+            {DRAWER_CONTROLS_SHORTCUTS.map((item) => (
+              <SheetActionRow
+                key={item.tab}
+                label={item.label}
+                haptic
+                onPress={() => {
+                  onClose();
+                  deferModal(() => openControls(item.tab));
+                }}
+              />
+            ))}
+            <SheetActionRow
+              label="Machines, QR Pairing & Themes"
+              leading={<PulseDot color={connected ? theme.ok : theme.warn} size={8} active={!connected} />}
+              haptic
+              onPress={() => {
+                onClose();
+                deferModal(openConnect);
+              }}
+            />
+          </>
+        )}
       </ScrollView>
     </SheetModal>
   );

@@ -12,6 +12,10 @@ export type OverviewNavDirection =
   | "right"
   | "up"
   | "down"
+  | "pageUp"
+  | "pageDown"
+  | "rowStart"
+  | "rowEnd"
   | "next"
   | "prev"
   | "home"
@@ -150,7 +154,16 @@ export function stepOverviewSelection(
     return { key: readingOrder[prevIdx].key, preferredX: null };
   }
 
-  // Vertical movement ("up" | "down")
+  if (direction === "rowStart") {
+    return { key: vRows[curRowIdx][0].key, preferredX: null };
+  }
+
+  if (direction === "rowEnd") {
+    const row = vRows[curRowIdx];
+    return { key: row[row.length - 1].key, preferredX: null };
+  }
+
+  // Vertical movement ("up" | "down" | "pageUp" | "pageDown")
   const curBox = vRows[curRowIdx][curColIdx];
   const targetX = preferredX ?? centerX(curBox);
 
@@ -161,7 +174,11 @@ export function stepOverviewSelection(
   const nextRowIdx =
     direction === "down"
       ? (curRowIdx + 1) % vRows.length
-      : (curRowIdx - 1 + vRows.length) % vRows.length;
+      : direction === "up"
+        ? (curRowIdx - 1 + vRows.length) % vRows.length
+        : direction === "pageDown"
+          ? Math.min(vRows.length - 1, curRowIdx + 4)
+          : Math.max(0, curRowIdx - 4);
   const targetRow = vRows[nextRowIdx];
 
   let best = targetRow[0];

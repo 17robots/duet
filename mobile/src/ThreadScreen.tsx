@@ -175,7 +175,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     openOverview: onOpenOverview,
     startBlankChat: onNewChat,
     openToolsSheet: onOpenTools,
-    runInLab: onRunInLab,
+    selectTool: onSelectTool,
     openRunById: onOpenRunById,
     openDiffTool: onOpenDiff,
     optimisticSteer: onOptimisticSteer,
@@ -1572,7 +1572,6 @@ export const ThreadScreen = memo(function ThreadScreen({
             onQuoteAssistant={handleQuoteAssistant}
             onEditBranch={handleEditBranchTurn}
             onSaveSnippet={handleSaveSnippet}
-            onRunInLab={onRunInLab}
             onBranchSideFromTurn={handleBranchSideFromTurn}
             onRewindCheckpoint={handleRewindCheckpoint}
             onOpenDiff={onOpenDiff}
@@ -1620,7 +1619,6 @@ export const ThreadScreen = memo(function ThreadScreen({
       handleQuoteAssistant,
       handleEditBranchTurn,
       handleSaveSnippet,
-      onRunInLab,
       handleBranchSideFromTurn,
       handleRewindCheckpoint,
       onOpenDiff,
@@ -2107,7 +2105,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       behavior={Platform.OS === "ios" ? "padding" : undefined}
       keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + (!connected ? 38 : 0) : 0}
     >
-      {/* Slim Chat-First Header: Drawer ≡ · Title (Swipe L/R to Glide Columns) · Overview ◈ · Tools ⊞ */}
+      {/* Slim Chat-First Header: Drawer ≡ · Title (Swipe L/R to Glide Columns) · Info · Overview · + · ··· */}
       <View
         style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}
         {...headerPan.panHandlers}
@@ -2218,22 +2216,6 @@ export const ThreadScreen = memo(function ThreadScreen({
               <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.35 }} />
             </View>
           </Pressable>
-          {run && (
-            <Pressable
-              style={({ pressed }) => [
-                styles.hdrIconBtn,
-                { borderColor: theme.border, backgroundColor: theme.bgCard },
-                pressStyle(pressed, 0.92),
-              ]}
-              hitSlop={6}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onNewChat();
-              }}
-            >
-              <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
-            </Pressable>
-          )}
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
@@ -2241,21 +2223,13 @@ export const ThreadScreen = memo(function ThreadScreen({
               pressStyle(pressed, 0.92),
             ]}
             hitSlop={6}
+            accessibilityLabel="New chat or session"
             onPress={() => {
               void Haptics.selectionAsync();
-              onOpenTools();
+              onOpenTools("new");
             }}
           >
-            <View style={styles.gridIconWrap}>
-              <View style={styles.gridIconRow}>
-                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
-                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
-              </View>
-              <View style={styles.gridIconRow}>
-                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
-                <View style={[styles.gridIconCell, { backgroundColor: theme.accent }]} />
-              </View>
-            </View>
+            <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
           </Pressable>
           {run && (
             <Pressable
@@ -2737,7 +2711,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                   : `Chat in /${draftWorkspace}`}
             </Text>
             <Text style={[styles.blankSub, { color: theme.textMuted }]}>
-              Swipe right from the left edge for threads &amp; issues, or tap ⊞ for Files, Diff, Shell &amp; Screen.
+              Swipe right from the left edge for threads &amp; issues, tap + for a new chat or terminal, or open Info for Files &amp; Diff.
             </Text>
           </View>
 
@@ -3052,6 +3026,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           onSelectRun={(target) => onSelectColumn(target)}
           onNewSideChat={onStartSideChat ? () => onStartSideChat(run) : undefined}
           onOpenDiff={onOpenDiff}
+          onOpenTool={onSelectTool}
           onFixCi={(prompt) => {
             composerRef.current?.setReplyAndFocus(prompt, 180);
           }}
@@ -3340,22 +3315,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     textAlign: "center",
     includeFontPadding: false,
-  },
-  gridIconWrap: {
-    width: 12,
-    height: 12,
-    gap: 2,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  gridIconRow: {
-    flexDirection: "row",
-    gap: 2,
-  },
-  gridIconCell: {
-    width: 4.5,
-    height: 4.5,
-    borderRadius: 1.2,
   },
   blankContent: { padding: 16, gap: 16, flexGrow: 1 },
   blankWsRow: { gap: 6 },

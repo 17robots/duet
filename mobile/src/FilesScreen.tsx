@@ -17,7 +17,7 @@ import {
   View,
 } from "react-native";
 import { authImageSource, duetApi } from "./api";
-import { MarkdownView } from "./MarkdownView";
+import { HORIZONTAL_SWIPE_LOCK_PROPS, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type { FileReadResponse, FileSearchHit, FileTreeEntry, PairedHost } from "./types";
 
@@ -31,7 +31,6 @@ interface FilesScreenProps {
   initialLine?: number;
   embedded?: boolean;
   onQuoteToChat?: (snippet: string) => void;
-  onRunInLab?: (lang: string, code: string) => void;
 }
 
 const CODE_LINE_HEIGHT = 20;
@@ -46,7 +45,6 @@ export function FilesScreen({
   initialLine,
   embedded = false,
   onQuoteToChat,
-  onRunInLab,
 }: FilesScreenProps) {
   const { theme } = useTheme();
   const { width: winWidth } = useWindowDimensions();
@@ -367,21 +365,6 @@ export function FilesScreen({
           `/api/files/raw?dir=${encodeURIComponent(activeDir)}&path=${encodeURIComponent(selectedPath)}`,
         )
       : null;
-    const ext = selectedPath.split(".").pop()?.toLowerCase() || "";
-    const labLangMap: Record<string, string> = {
-      ts: "ts",
-      tsx: "ts",
-      js: "ts",
-      py: "python",
-      sh: "bash",
-      dyn: "dyn",
-      go: "go",
-      rs: "rust",
-      lua: "lua",
-      c: "c",
-      zig: "zig",
-    };
-    const runnableLang = labLangMap[ext];
 
     return (
       <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
@@ -440,6 +423,7 @@ export function FilesScreen({
           showsHorizontalScrollIndicator={false}
           style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
           contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6 }}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
         >
           {Boolean(fileData && !fileData.binary && !isImage && !loadingFile) && (
             <Pressable
@@ -480,18 +464,6 @@ export function FilesScreen({
               <Text style={[styles.miniPillTxt, { color: theme.accent }]}>
                 Quote {highlightLine > 0 ? `L${highlightLine}` : "File"} →
               </Text>
-            </Pressable>
-          )}
-          {Boolean(onRunInLab && runnableLang && fileData?.content) && (
-            <Pressable
-              style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-              onPress={() => {
-                if (onRunInLab && runnableLang && fileData?.content) {
-                  onRunInLab(runnableLang, fileData.content);
-                }
-              }}
-            >
-              <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>▶ Lab</Text>
             </Pressable>
           )}
           <Pressable
@@ -607,7 +579,15 @@ export function FilesScreen({
             <MarkdownView text={fileData.content} host={host} />
           </ScrollView>
         ) : (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1 }}>
+          <ScrollView
+            horizontal
+            scrollEnabled={codeCanvasWidth > winWidth}
+            showsHorizontalScrollIndicator={false}
+            style={{ flex: 1 }}
+            onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+            onScrollEndDrag={() => lockHorizontalSwipe(false)}
+            onMomentumScrollEnd={() => lockHorizontalSwipe(false)}
+          >
             <FlatList
               data={lines}
               keyExtractor={(_, idx) => String(idx)}

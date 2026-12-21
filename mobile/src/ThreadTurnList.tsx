@@ -240,7 +240,6 @@ export interface TurnRowProps {
   onQuoteAssistant?: (text: string) => void;
   onEditBranch?: (step: StepRecord, prevStepId: string, userText: string) => void;
   onSaveSnippet?: (userText: string) => void;
-  onRunInLab?: (lang: string, code: string) => void;
   onBranchSideFromTurn?: (turnOutput: string) => void;
   onRewindCheckpoint?: (opId: string) => void;
   onOpenDiff?: () => void;
@@ -282,7 +281,6 @@ export const TurnRow = memo(function TurnRow({
   onQuoteAssistant,
   onEditBranch,
   onSaveSnippet,
-  onRunInLab,
   onBranchSideFromTurn,
   onRewindCheckpoint,
   onOpenDiff,
@@ -475,7 +473,6 @@ export const TurnRow = memo(function TurnRow({
                     host={host}
                     onOpenFile={onOpenFile}
                     onPreviewImage={onPreviewImage}
-                    onRunInLab={onRunInLab}
                   />
                 ) : (
                   <Text style={[styles.userText, { color: theme.text }]}>
@@ -774,7 +771,6 @@ export const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
-                  onRunInLab={onRunInLab}
                 />
               ) : null}
               <ProposedPlanCard
@@ -791,7 +787,6 @@ export const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
-                  onRunInLab={onRunInLab}
                 />
               ) : null}
             </>
@@ -801,7 +796,6 @@ export const TurnRow = memo(function TurnRow({
               host={host}
               onOpenFile={onOpenFile}
               onPreviewImage={onPreviewImage}
-              onRunInLab={onRunInLab}
             />
           )}
           <View style={styles.msgCopyRow}>
