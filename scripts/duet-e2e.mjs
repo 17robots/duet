@@ -1350,6 +1350,38 @@ async function run() {
       ),
       JSON.stringify({ ...ovPowCheck, newPageErrors: ovPowNewErrs }),
     );
+
+    // 23. Verify shimmer-text & shimmer-text-soft resolve real linear-gradient fills (never transparent/invisible)
+    const shimmerCheck = await cdp.eval(`
+      const probe = document.createElement("div");
+      probe.style.position = "fixed";
+      probe.style.top = "8px";
+      probe.style.left = "8px";
+      probe.innerHTML = '<span class="shimmer-text">Thinking…</span><span class="shimmer-text-soft">Reading files…</span>';
+      document.body.appendChild(probe);
+      const primary = getComputedStyle(probe.children[0]);
+      const soft = getComputedStyle(probe.children[1]);
+      const res = {
+        primaryBgImg: primary.backgroundImage,
+        primaryAnim: primary.animationName,
+        primaryDur: primary.animationDuration,
+        softBgImg: soft.backgroundImage,
+        softAnim: soft.animationName,
+        softDur: soft.animationDuration,
+      };
+      probe.remove();
+      return res;
+    `);
+    record(
+      "shimmer_text_gradient_visible",
+      Boolean(
+        shimmerCheck.primaryBgImg?.startsWith("linear-gradient(") &&
+          shimmerCheck.softBgImg?.startsWith("linear-gradient(") &&
+          shimmerCheck.primaryAnim === "t3TextSweep" &&
+          shimmerCheck.softAnim === "t3TextSweep",
+      ),
+      JSON.stringify(shimmerCheck),
+    );
   } finally {
     cdp?.close();
     try {

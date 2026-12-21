@@ -748,7 +748,7 @@ export const ThreadScreen = memo(function ThreadScreen({
   }, [detail?.prompts]);
 
   const scrollComposerToBottom = useCallback(() => {
-    isNearBottomRef.current = true;
+    if (!isNearBottomRef.current) return;
     requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
   }, []);
 

@@ -433,14 +433,11 @@ export function ThreadPane(props: ThreadPaneProps) {
     () => {
       const opt = optimisticMsg();
       if (opt) {
-        // If the optimistic bubble already played most of its 300ms pop-up animation,
-        // mark the newly arrived server step so it settles smoothly without double-bouncing.
-        const elapsed = performance.now() - opt.sentAt;
-        if (elapsed >= 220) {
-          const list = props.detail.steps;
-          const newest = list.length > 0 ? list[list.length - 1] : null;
-          if (newest) alreadyPoppedStepIds.add(newest.step_id);
-        }
+        // The optimistic bubble already slid in smoothly from the bottom; mark the
+        // newly arrived server step so replacing it never blinks or replays the animation.
+        const list = props.detail.steps;
+        const newest = list.length > 0 ? list[list.length - 1] : null;
+        if (newest) alreadyPoppedStepIds.add(newest.step_id);
         setOptimisticMsg(null);
       }
     },
@@ -1132,6 +1129,8 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
 
   let pinBottomRaf: number | null = null;
+  let pendingGlideRaf: number | null = null;
+  let lastRenderedStepCount = props.detail.steps.length;
   const cancelPinBottom = () => {
     if (pinBottomRaf !== null) {
       cancelAnimationFrame(pinBottomRaf);
@@ -1139,11 +1138,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
     programmaticScrollUntil = 0;
   };
+  const cancelPendingGlide = () => {
+    if (pendingGlideRaf !== null) {
+      cancelAnimationFrame(pendingGlideRaf);
+      pendingGlideRaf = null;
+    }
+  };
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
-    // If a followBottom spring is already smoothly gliding to the bottom, let it chase
-    // the growing scrollHeight at native refresh rate instead of snapping abruptly.
-    if (isSpringScrolling(streamRef, "top")) {
+    // If a followBottom spring glide is scheduled or running, let it smoothly chase
+    // the growing scrollHeight instead of snapping abruptly.
+    if (pendingGlideRaf !== null || isSpringScrolling(streamRef, "top")) {
       lastObservedScrollHeight = streamRef.scrollHeight;
       return;
     }
@@ -1153,28 +1158,38 @@ export function ThreadPane(props: ThreadPaneProps) {
     lastObservedScrollHeight = streamRef.scrollHeight;
   };
   const schedulePinBottom = () => {
-    if (pinBottomRaf !== null || !streamRef || isInactive() || !stickBottom()) return;
+    if (
+      pinBottomRaf !== null ||
+      pendingGlideRaf !== null ||
+      !streamRef ||
+      isInactive() ||
+      !stickBottom() ||
+      isSpringScrolling(streamRef, "top")
+    ) {
+      return;
+    }
     pinBottomRaf = requestAnimationFrame(() => {
       pinBottomRaf = null;
       pinStreamToBottom();
     });
   };
-  const glideToBottom = (omega = 34) => {
-    setStickBottom(true);
-    setHasUnreadBelow(false);
+  const glideToBottom = (omega = 20, extraDelayFrame = false) => {
     cancelPinBottom();
+    cancelPendingGlide();
+    programmaticScrollUntil = performance.now() + 550;
     const runGlide = () => {
+      pendingGlideRaf = null;
       const el = streamRef;
       if (!el || isInactive()) return;
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      programmaticScrollUntil = performance.now() + 450;
+      programmaticScrollUntil = performance.now() + 500;
       lastProgrammaticScrollTop = el.scrollTop;
       lastObservedScrollHeight = el.scrollHeight;
       springScrollTo(el, "top", target, {
         omega,
         followBottom: true,
         onFrame: (pos) => {
-          programmaticScrollUntil = performance.now() + 240;
+          programmaticScrollUntil = performance.now() + 260;
           lastProgrammaticScrollTop = pos;
           lastObservedScrollHeight = el.scrollHeight;
         },
@@ -1185,9 +1200,20 @@ export function ThreadPane(props: ThreadPaneProps) {
         },
       });
     };
-    requestAnimationFrame(runGlide);
+    // Arm pendingGlideRaf BEFORE updating stickBottom so reactive effects / ResizeObserver
+    // see the pending glide and never steal the frame with an instant scrollTop snap.
+    if (extraDelayFrame) {
+      pendingGlideRaf = requestAnimationFrame(() => {
+        pendingGlideRaf = requestAnimationFrame(runGlide);
+      });
+    } else {
+      pendingGlideRaf = requestAnimationFrame(runGlide);
+    }
+    setStickBottom(true);
+    setHasUnreadBelow(false);
   };
   const unstickForUser = (intentMs = 450) => {
+    cancelPendingGlide();
     cancelSpringScroll(streamRef, "top");
     cancelPinBottom();
     userScrollIntentUntil = performance.now() + intentMs;
@@ -1465,7 +1491,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const smoothScrollToBottom = () => {
-    glideToBottom(32);
+    glideToBottom(20);
   };
 
   const scrollToLastUserMessage = (): boolean => {
@@ -1489,6 +1515,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (initialScrollAppliedForRun !== rid) {
         initialScrollAppliedForRun = rid;
         lastStreamSig = sig;
+        lastRenderedStepCount = steps().length;
         let openAtLast = false;
         try {
           openAtLast = Boolean(loadAppearance().openAtLastMessage);
@@ -1511,11 +1538,19 @@ export function ThreadPane(props: ThreadPaneProps) {
       }
       const changed = lastStreamSig !== -1 && sig !== lastStreamSig;
       lastStreamSig = sig;
+      const curStepCount = steps().length;
+      const newStepArrived = curStepCount > lastRenderedStepCount;
+      lastRenderedStepCount = curStepCount;
       if (!stickBottom()) {
         if (changed) setHasUnreadBelow(true);
         return;
       }
       setHasUnreadBelow(false);
+      if (newStepArrived) {
+        // New turn arrived while watching the bottom — smoothly glide it into view.
+        glideToBottom(20);
+        return;
+      }
       // Coalesce into a single RAF-scheduled scroll pin per frame
       schedulePinBottom();
     },
@@ -1773,14 +1808,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   const jumpToBottom = () => {
-    setStickBottom(true);
-    setHasUnreadBelow(false);
     const trimmed = visibleTurnLimit() > 12;
     if (trimmed) {
       setVisibleTurnLimit(10);
-      requestAnimationFrame(() => glideToBottom(38));
+      glideToBottom(20, true);
     } else {
-      glideToBottom(38);
+      glideToBottom(20);
     }
   };
 
@@ -2335,7 +2368,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     recordPromptHistory(params.note);
     setGhostSuggestion("");
     if (shouldQueue) {
-      setStickBottom(true);
       props.onQueueMessage({
         text: params.note,
         tags: params.tags.length > 0 ? params.tags : undefined,
@@ -2346,13 +2378,18 @@ export function ThreadPane(props: ThreadPaneProps) {
       });
       return;
     }
+    const wasAtBottom = stickBottom();
     lastOptimisticSentAt = performance.now();
     setOptimisticMsg({
       text: params.note,
       attachments: tagsToParsedAttachments(params.tags),
       sentAt: lastOptimisticSentAt,
     });
-    smoothScrollToBottom();
+    if (wasAtBottom) {
+      smoothScrollToBottom();
+    } else {
+      setHasUnreadBelow(true);
+    }
     const handleFailure = (err: unknown) => {
       if (run().id !== targetRunId) return;
       setOptimisticMsg(null);
@@ -4163,6 +4200,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             if (e.deltaY < 0) {
               unstickForUser(600);
             } else {
+              cancelPendingGlide();
               cancelSpringScroll(streamRef, "top");
             }
           }}
@@ -4177,6 +4215,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             } else if (streamRef && streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight > 72) {
               unstickForUser(600);
             } else {
+              cancelPendingGlide();
               cancelSpringScroll(streamRef, "top");
               userScrollIntentUntil = performance.now() + 450;
             }
@@ -4289,7 +4328,13 @@ export function ThreadPane(props: ThreadPaneProps) {
                 const cur = step();
                 if (props.skipFirstTurnEntrance && cur.seq <= 1) return false;
                 if (alreadyPoppedStepIds.has(cur.step_id)) return false;
-                return !hydratedStepIds.has(cur.step_id) && cur.seq > hydratedMaxSeq;
+                const isNew = !hydratedStepIds.has(cur.step_id) && cur.seq > hydratedMaxSeq;
+                if (!isNew) return false;
+                if (!stickBottom()) {
+                  alreadyPoppedStepIds.add(cur.step_id);
+                  return false;
+                }
+                return true;
               };
               const isLiveStep = () => step().status === "running" || step().status === "pending";
 
@@ -4969,7 +5014,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           {/* Instant Optimistic User Message + Thinking Shimmer (zero perceived send lag) */}
           <Show when={optimisticMsg()}>
             {(opt) => (
-              <div class="turn-block optimistic-turn">
+              <div class={`turn-block ${stickBottom() ? "optimistic-turn" : ""}`}>
                 <UserMessageBubble
                   text={opt().text}
                   attachments={opt().attachments}
@@ -5400,13 +5445,18 @@ export function ThreadPane(props: ThreadPaneProps) {
                         title="Interrupt current turn and send immediately"
                         onClick={() => {
                           const item = msg();
+                          const wasAtBottom = stickBottom();
                           lastOptimisticSentAt = performance.now();
                           setOptimisticMsg({
                             text: item.text || queuedMessagePreview(item),
                             attachments: tagsToParsedAttachments(item.tags ?? []),
                             sentAt: lastOptimisticSentAt,
                           });
-                          smoothScrollToBottom();
+                          if (wasAtBottom) {
+                            smoothScrollToBottom();
+                          } else {
+                            setHasUnreadBelow(true);
+                          }
                           props.onSendQueuedNow(idx());
                         }}
                       >

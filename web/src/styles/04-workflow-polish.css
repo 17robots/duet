@@ -930,26 +930,22 @@
   font-weight: 600;
 }
 
-/* Optimistic Send Bubble, Pop-Up Newly Arrived Turns & Thinking Shimmer */
-@keyframes t3UserBubblePop {
+/* Optimistic Send Bubble, Smooth Slide-Up Newly Arrived Turns & Thinking Shimmer */
+@keyframes t3MessageSlideUp {
   0% {
     opacity: 0;
-    transform: translate3d(0, 22px, 0) scale(0.92);
-  }
-  65% {
-    opacity: 1;
-    transform: translate3d(0, -1.5px, 0) scale(1.012);
+    transform: translate3d(0, 14px, 0);
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes t3TurnReveal {
   0% {
     opacity: 0;
-    transform: translate3d(0, 14px, 0);
+    transform: translate3d(0, 10px, 0);
   }
   100% {
     opacity: 1;
@@ -961,15 +957,14 @@
 .optimistic-turn .msg-user-atts,
 .turn-block.turn-enter-slide .msg-user-bubble,
 .turn-block.turn-enter-slide .msg-user-atts {
-  animation: t3UserBubblePop 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  transform-origin: bottom right;
+  animation: t3MessageSlideUp 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .optimistic-turn .optimistic-think,
 .turn-block.turn-enter-slide .t3-think-inline,
 .turn-block.turn-enter-slide .activity-wrap,
 .turn-block.turn-enter-slide .msg-assistant {
-  animation: t3TurnReveal 240ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both;
+  animation: t3TurnReveal 240ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
 }
 
 .optimistic-think {

@@ -167,7 +167,7 @@ fn print_usage() {
   console.println("duet — fluid local multi-agent orchestrator (Dyn + DCF + Solid 2.0)")
   console.println("")
   console.println("Usage:")
-  console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--app | --open]")
+  console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--db path] [--app | --open]")
   console.println("  duet relay [--port 8443] [--secret TOKEN] [--web web/dist]")
   console.println("  duet mcp                                     Run built-in Duet Host MCP stdio server")
   console.println("  duet html-preview --file <f> [--width 728]   Headless PNG preview + height check")
@@ -1503,6 +1503,7 @@ fn main() i32 {
     web_explicit := false
     providers_schema: str = "schemas/providers.schema.dcf"
     workflow_schema: str = "schemas/workflow.schema.dcf"
+    db_override: str = process.environment_or("DUET_DB", "")
     port_override: u16 = 0
     launch_app := false
     launch_open := false
@@ -1519,6 +1520,9 @@ fn main() i32 {
       } else if a == "--web" && idx + 1 < args.len {
         web_dir = args[idx + 1]
         web_explicit = true
+        idx += 2
+      } else if a == "--db" && idx + 1 < args.len {
+        db_override = args[idx + 1]
         idx += 2
       } else if a == "--secret" && idx + 1 < args.len {
         relay_secret = args[idx + 1]
@@ -1586,7 +1590,7 @@ fn main() i32 {
       providers_schema,
       workflow_schema,
       web_dir,
-      "",
+      db_override,
       sub == "serve",
     ) catch err {
       console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
