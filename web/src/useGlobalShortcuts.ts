@@ -91,6 +91,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   toggleVtabsPinned: () => void;
   goHome: () => void;
   toggleLiveHome: () => void;
+  toggleHomeFeedScope: () => void;
   getSidebarJumpFn: () => ((idx1Based: number) => boolean) | null;
   focusColumn: (colId: string, ws?: string, smooth?: boolean) => void;
   goToWorkspace: (ws: string) => void;
@@ -552,6 +553,13 @@ export function attachGlobalShortcutsAndLifecycle(
       e.preventDefault();
       e.stopPropagation();
       deps.toggleLiveHome();
+      return;
+    }
+
+    if (matchAct("toggleHomeFeedScope")) {
+      e.preventDefault();
+      e.stopPropagation();
+      deps.toggleHomeFeedScope();
       return;
     }
 

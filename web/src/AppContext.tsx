@@ -192,6 +192,8 @@ export interface AppContextValue {
   jumpToRun: (run: RunRecord) => void;
   jumpToNextFlowThread: (runId: string) => void;
   goHome: () => void;
+  homeFeedScope: () => "live" | "all";
+  toggleHomeFeedScope: () => void;
   goToWorkspace: (ws: string) => void;
   switchWorkspacePalette: (ws: string) => void;
   toggleCollapseColumn: (colId: string, ws?: string) => void;

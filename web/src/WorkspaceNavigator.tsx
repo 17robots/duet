@@ -22,6 +22,7 @@ import { formatChord, type KeybindMap } from "./keybinds";
 import {
   type OverviewNavDirection,
   type OverviewTileBox,
+  resolveOverviewEscapeAction,
   stepOverviewSelection,
 } from "./overviewNav";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
@@ -69,6 +70,11 @@ export interface WorkspaceNavigatorProps {
   hoverPeek: boolean;
   /** Whether Navigator is expanded to 100% Spatial Overview (Alt+O) */
   overview: boolean;
+  /** True during the brief shrink-back animation right after closing Overview */
+  overviewClosing?: boolean;
+  /** Home strip feed scope: live-only vs all open threads across workspaces */
+  homeFeedScope?: "live" | "all";
+  onToggleHomeFeedScope?: () => void;
   /** Alt key held (reveals 0..9 workspace jump badges and peeks sidebar when hidden) */
   altPeek: boolean;
   /** Ctrl key held (reveals 1..9 item jump badges and peeks sidebar when hidden) */
@@ -281,12 +287,25 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   let ovLastGPressAt = 0;
   let toolsAnchorRef: HTMLDivElement | undefined;
 
+  const [ovSettled, setOvSettled] = createSignal(false);
+
   const isOverlayPeek = createMemo(
     () => !props.overview && !props.pinned && (props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek),
   );
-  const isNavVisible = createMemo(
-    () => props.overview || props.pinned || props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek,
+  const hasVisibleSidebar = createMemo(
+    () => props.pinned || props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek,
   );
+  const isNavVisible = createMemo(
+    () => props.overview || Boolean(props.overviewClosing) || hasVisibleSidebar(),
+  );
+  // Keep the sidebar layer mounted (zero unmount/scroll-reset flicker) during the 120ms expand morph
+  // when opening Overview from an already-visible sidebar (Ctrl+B pinned or Alt+A / peek), then unmount.
+  const showSidebarLayer = createMemo(
+    () =>
+      (!props.overview && (!props.overviewClosing || hasVisibleSidebar())) ||
+      (props.overview && !ovSettled() && hasVisibleSidebar()),
+  );
+  const showOverviewLayer = createMemo(() => props.overview || Boolean(props.overviewClosing));
 
   // Dismiss Tools popover on outside pointerdown, Escape, or when Navigator hides
   createEffect(
@@ -830,13 +849,30 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         if (ae instanceof HTMLElement && ae !== ovSearchRef) {
           ae.blur();
         }
+        // Unmount the fading-out sidebar layer once the expand cross-fade finishes.
+        if (hasVisibleSidebar()) {
+          const t = window.setTimeout(() => setOvSettled(true), 120);
+          return () => window.clearTimeout(t);
+        }
+        setOvSettled(true);
       } else {
-        setOvQuery("");
-        setOvStateFilter("all");
-        setOvKindFilter("all");
+        setOvSettled(false);
         setOvJumpRowWs(null);
         ovPreferredX = null;
         ovLastGPressAt = 0;
+      }
+    },
+  );
+
+  // Clear Overview search & filter chips only after the shrink-back animation finishes
+  // so closing Overview never flashes unfiltered items mid-shrink.
+  createEffect(
+    () => [props.overview, Boolean(props.overviewClosing)] as const,
+    ([isOv, isClosing]) => {
+      if (!isOv && !isClosing) {
+        setOvQuery("");
+        setOvStateFilter("all");
+        setOvKindFilter("all");
       }
     },
   );
@@ -942,19 +978,25 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           ovLastGPressAt = 0;
         }
 
-        // Esc: clear locked jump row -> exit search input (keeping filter for hjkl) -> clear filters -> close overview
+        // Esc: clear locked jump row -> exit search input (even if empty) -> clear filters -> close overview
         if (key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
-          if (jumpWs) {
+          const action = resolveOverviewEscapeAction({
+            hasJumpRow: Boolean(jumpWs),
+            inSearch,
+            hasActiveFilters: searchHasText || ovStateFilter() !== "all" || ovKindFilter() !== "all",
+          });
+          if (action === "clear_jump") {
             setOvJumpRowWs(null);
             return;
           }
-          if (inSearch) {
+          if (action === "blur_search") {
             ovSearchRef?.blur();
-            if (searchHasText) return;
+            if (!searchHasText && ovQuery().length > 0) setOvQuery("");
+            return;
           }
-          if (searchHasText || ovStateFilter() !== "all" || ovKindFilter() !== "all") {
+          if (action === "clear_filters") {
             setOvQuery("");
             setOvStateFilter("all");
             setOvKindFilter("all");
@@ -1299,7 +1341,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
       {/* Single Morphing Navigator Surface: Hidden | Pinned Sidebar | Expanded Overview */}
       <aside
-        class={`nav-surface ${props.overview ? "mode-overview" : props.pinned ? "mode-pinned" : isOverlayPeek() ? "mode-peek" : "mode-hidden"} ${props.altPeek ? "is-alt-peek" : ""} ${props.ctrlPeek ? "is-ctrl-peek" : ""}`}
+        class={`nav-surface ${props.overview ? "mode-overview" : props.pinned ? "mode-pinned" : isOverlayPeek() ? "mode-peek" : "mode-hidden"} ${props.overviewClosing && !props.overview ? "is-ov-closing" : ""} ${props.altPeek ? "is-alt-peek" : ""} ${props.ctrlPeek ? "is-ctrl-peek" : ""}`}
         aria-label={props.overview ? "Spatial Workspace Overview" : "Workspace Navigator"}
         onMouseEnter={() => {
           if (isOverlayPeek()) props.onHoverEnter();
@@ -1308,11 +1350,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           if (isOverlayPeek()) props.onHoverLeave();
         }}
       >
-        {/* === HEADER === */}
-        <Show
-          when={!props.overview}
-          fallback={
-            /* Expanded Overview Top Search & Filter Bar */
+        {/* === EXPANDED OVERVIEW LAYER (fixed 100vw width inside clipping morph shell — zero inner reflow) === */}
+        <Show when={showOverviewLayer()}>
+          <div class={`nav-ov-layer ${props.overviewClosing && !props.overview ? "is-ov-closing" : ""}`}>
+            {/* Expanded Overview Top Search & Filter Bar */}
             <div class="nav-ov-bar">
               <div class="nav-ov-search-row">
                 <button
@@ -1475,151 +1516,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </span>
               </div>
             </div>
-          }
-        >
-          {/* Sidebar Header (Pinned / Peek) */}
-          <div class="nav-head">
-            <div class="nav-brand">
-              <span class="brand-glyph">d</span>
-              <span class="brand-name">duet</span>
-              <Show when={!props.connected}>
-                <span class="t-dot err" title="Reconnecting to Duet server…" />
-              </Show>
-              <Show when={props.serverUpdated}>
-                <button
-                  type="button"
-                  class="nav-machine-pill"
-                  onClick={() => window.location.reload()}
-                  title="Server restarted with an update — click to reload UI"
-                >
-                  Reload
-                </button>
-              </Show>
-              <Show when={props.machineLabel}>
-                <button
-                  type="button"
-                  class="nav-machine-pill"
-                  onClick={() => props.onOpenMachineMenu?.()}
-                  title="Switch connected machine"
-                >
-                  {props.machineLabel}
-                </button>
-              </Show>
-            </div>
 
-            <div class="nav-head-actions">
-              <button
-                type="button"
-                class="nav-icon-btn"
-                title={`Command Palette (${kbdLabel(props.keybinds?.openPalette, "Mod+K")})`}
-                aria-label="Command Palette"
-                onClick={props.onOpenPalette}
-              >
-                <IconSearch size={13} />
-              </button>
-              <button
-                type="button"
-                class="nav-icon-btn"
-                title={`Expanded Spatial Overview (${kbdLabel(props.keybinds?.toggleOverview, "Alt+O")})`}
-                aria-label="Open Spatial Overview"
-                onClick={props.onToggleOverview}
-              >
-                <IconGrid size={13} />
-              </button>
-              <button
-                type="button"
-                class={`nav-icon-btn ${props.pinned ? "active" : ""}`}
-                title={
-                  props.pinned
-                    ? `Hide Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")} · hold Alt/Ctrl to peek)`
-                    : `Pin Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")})`
-                }
-                aria-label={props.pinned ? "Hide Navigator" : "Pin Navigator"}
-                onClick={props.onTogglePin}
-              >
-                <IconSidebar size={13} />
-              </button>
-            </div>
-          </div>
-
-          {/* Honest single-line triage pill + calm All / Active / Waiting scope filter */}
-          <div class="nav-triage-wrap">
-            <Show
-              when={props.waitingCount > 0}
-              fallback={
-                <div class="nav-triage-clear">
-                  <IconCheck size={12} class="nav-clear-ico" />
-                  <span>All clear</span>
-                  <Show when={props.runningCount > 0}>
-                    <span class="nav-triage-working">· {props.runningCount} working</span>
-                  </Show>
-                </div>
-              }
-            >
-              <button
-                type="button"
-                class="nav-triage-btn"
-                onClick={props.onJumpAttention}
-                title={`Jump to next thread needing attention (${kbdLabel(props.keybinds?.jumpAttention, "Alt+U")})`}
-              >
-                <span class="nav-warn-dot" aria-hidden="true" />
-                <span class="nav-triage-txt">{props.waitingCount} waiting</span>
-                <span class="spacer" />
-                <span class="nav-triage-arrow">
-                  {props.altPeek ? kbdLabel(props.keybinds?.jumpAttention, "Alt+U") : "→"}
-                </span>
-              </button>
-            </Show>
-
-            <Show when={footerBucket() === "active"}>
-              <div class="nav-scope-bar" role="tablist" aria-label="Filter threads">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={navScope() === "all" ? "true" : "false"}
-                  class={`nav-scope-btn ${navScope() === "all" ? "active" : ""}`}
-                  onClick={() => updateNavScope("all")}
-                >
-                  All
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={navScope() === "active" ? "true" : "false"}
-                  class={`nav-scope-btn ${navScope() === "active" ? "active" : ""}`}
-                  onClick={() => updateNavScope(navScope() === "active" ? "all" : "active")}
-                  title="Show only active threads (Alt+Shift+A)"
-                >
-                  Active
-                  <Show when={activeThreadCount() > 0}>
-                    <span class="nav-scope-cnt">{activeThreadCount()}</span>
-                  </Show>
-                </button>
-                <Show when={waitingThreadCount() > 0 || navScope() === "waiting"}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={navScope() === "waiting" ? "true" : "false"}
-                    class={`nav-scope-btn st-warn ${navScope() === "waiting" ? "active" : ""}`}
-                    onClick={() => updateNavScope(navScope() === "waiting" ? "all" : "waiting")}
-                    title="Show only threads waiting on you"
-                  >
-                    Waiting
-                    <Show when={waitingThreadCount() > 0}>
-                      <span class="nav-scope-cnt">{waitingThreadCount()}</span>
-                    </Show>
-                  </button>
-                </Show>
-              </div>
-            </Show>
-          </div>
-        </Show>
-
-        {/* === BODY === */}
-        <Show
-          when={!props.overview}
-          fallback={
-            /* Expanded Dense Spatial Matrix */
+            {/* Expanded Dense Spatial Matrix */}
             <div
               class="nav-ov-matrix"
               ref={(el) => {
@@ -1734,6 +1632,23 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           >
                             <IconPlus size={11} />
                           </button>
+                          <Show when={isHome() && props.onToggleHomeFeedScope}>
+                            <button
+                              type="button"
+                              class={`nav-home-scope-pill ${props.homeFeedScope === "all" ? "is-all" : ""}`}
+                              title={
+                                props.homeFeedScope === "all"
+                                  ? `Home strip showing All Open threads across workspaces · click or ${kbdLabel(props.keybinds?.toggleHomeFeedScope, "Alt+Shift+0")} for Live only`
+                                  : `Home strip showing Live threads only · click or ${kbdLabel(props.keybinds?.toggleHomeFeedScope, "Alt+Shift+0")} to show All Open threads together`
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onToggleHomeFeedScope?.();
+                              }}
+                            >
+                              {props.homeFeedScope === "all" ? "All" : "Live"}
+                            </button>
+                          </Show>
                           <Show when={hasDone()}>
                             <button
                               type="button"
@@ -1884,9 +1799,152 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </button>
               </div>
             </div>
-          }
-        >
-          {/* Sidebar Body: Active Workspaces OR Footer Bucket (Settled / Snoozed / Parked) */}
+          </div>
+        </Show>
+
+        {/* === SIDEBAR LAYER (Pinned / Peek — fixed sidebar width, cross-fades during morph) === */}
+        <Show when={showSidebarLayer()}>
+          <div
+            class={`nav-sidebar-layer ${props.overview ? "is-fading-out" : ""} ${props.overviewClosing && !props.overview ? "is-fading-in" : ""}`}
+          >
+            {/* Sidebar Header (Pinned / Peek) */}
+            <div class="nav-head">
+              <div class="nav-brand">
+                <span class="brand-glyph">d</span>
+                <span class="brand-name">duet</span>
+                <Show when={!props.connected}>
+                  <span class="t-dot err" title="Reconnecting to Duet server…" />
+                </Show>
+                <Show when={props.serverUpdated}>
+                  <button
+                    type="button"
+                    class="nav-machine-pill"
+                    onClick={() => window.location.reload()}
+                    title="Server restarted with an update — click to reload UI"
+                  >
+                    Reload
+                  </button>
+                </Show>
+                <Show when={props.machineLabel}>
+                  <button
+                    type="button"
+                    class="nav-machine-pill"
+                    onClick={() => props.onOpenMachineMenu?.()}
+                    title="Switch connected machine"
+                  >
+                    {props.machineLabel}
+                  </button>
+                </Show>
+              </div>
+
+              <div class="nav-head-actions">
+                <button
+                  type="button"
+                  class="nav-icon-btn"
+                  title={`Command Palette (${kbdLabel(props.keybinds?.openPalette, "Mod+K")})`}
+                  aria-label="Command Palette"
+                  onClick={props.onOpenPalette}
+                >
+                  <IconSearch size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="nav-icon-btn"
+                  title={`Expanded Spatial Overview (${kbdLabel(props.keybinds?.toggleOverview, "Alt+O")})`}
+                  aria-label="Open Spatial Overview"
+                  onClick={props.onToggleOverview}
+                >
+                  <IconGrid size={13} />
+                </button>
+                <button
+                  type="button"
+                  class={`nav-icon-btn ${props.pinned ? "active" : ""}`}
+                  title={
+                    props.pinned
+                      ? `Hide Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")} · hold Alt/Ctrl to peek)`
+                      : `Pin Navigator (${kbdLabel(props.keybinds?.toggleVerticalTabs, "Mod+B")})`
+                  }
+                  aria-label={props.pinned ? "Hide Navigator" : "Pin Navigator"}
+                  onClick={props.onTogglePin}
+                >
+                  <IconSidebar size={13} />
+                </button>
+              </div>
+            </div>
+
+            {/* Honest single-line triage pill + calm All / Active / Waiting scope filter */}
+            <div class="nav-triage-wrap">
+              <Show
+                when={props.waitingCount > 0}
+                fallback={
+                  <div class="nav-triage-clear">
+                    <IconCheck size={12} class="nav-clear-ico" />
+                    <span>All clear</span>
+                    <Show when={props.runningCount > 0}>
+                      <span class="nav-triage-working">· {props.runningCount} working</span>
+                    </Show>
+                  </div>
+                }
+              >
+                <button
+                  type="button"
+                  class="nav-triage-btn"
+                  onClick={props.onJumpAttention}
+                  title={`Jump to next thread needing attention (${kbdLabel(props.keybinds?.jumpAttention, "Alt+U")})`}
+                >
+                  <span class="nav-warn-dot" aria-hidden="true" />
+                  <span class="nav-triage-txt">{props.waitingCount} waiting</span>
+                  <span class="spacer" />
+                  <span class="nav-triage-arrow">
+                    {props.altPeek ? kbdLabel(props.keybinds?.jumpAttention, "Alt+U") : "→"}
+                  </span>
+                </button>
+              </Show>
+
+              <Show when={footerBucket() === "active"}>
+                <div class="nav-scope-bar" role="tablist" aria-label="Filter threads">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={navScope() === "all" ? "true" : "false"}
+                    class={`nav-scope-btn ${navScope() === "all" ? "active" : ""}`}
+                    onClick={() => updateNavScope("all")}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={navScope() === "active" ? "true" : "false"}
+                    class={`nav-scope-btn ${navScope() === "active" ? "active" : ""}`}
+                    onClick={() => updateNavScope(navScope() === "active" ? "all" : "active")}
+                    title="Show only active threads (Alt+Shift+A)"
+                  >
+                    Active
+                    <Show when={activeThreadCount() > 0}>
+                      <span class="nav-scope-cnt">{activeThreadCount()}</span>
+                    </Show>
+                  </button>
+                  <Show when={waitingThreadCount() > 0 || navScope() === "waiting"}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={navScope() === "waiting" ? "true" : "false"}
+                      class={`nav-scope-btn st-warn ${navScope() === "waiting" ? "active" : ""}`}
+                      onClick={() => updateNavScope(navScope() === "waiting" ? "all" : "waiting")}
+                      title="Show only threads waiting on you"
+                    >
+                      Waiting
+                      <Show when={waitingThreadCount() > 0}>
+                        <span class="nav-scope-cnt">{waitingThreadCount()}</span>
+                      </Show>
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
+
+            {/* Sidebar Body: Active Workspaces OR Footer Bucket (Settled / Snoozed / Parked) */}
           <Show
             when={footerBucket() === "active"}
             fallback={
@@ -2071,6 +2129,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           </Show>
                         </button>
 
+                        <Show when={isHome() && props.onToggleHomeFeedScope}>
+                          <button
+                            type="button"
+                            class={`nav-home-scope-pill ${props.homeFeedScope === "all" ? "is-all" : ""}`}
+                            title={
+                              props.homeFeedScope === "all"
+                                ? `Home strip showing All Open threads across workspaces · click or ${kbdLabel(props.keybinds?.toggleHomeFeedScope, "Alt+Shift+0")} for Live only`
+                                : `Home strip showing Live threads only · click or ${kbdLabel(props.keybinds?.toggleHomeFeedScope, "Alt+Shift+0")} to show All Open threads together`
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onToggleHomeFeedScope?.();
+                            }}
+                          >
+                            {props.homeFeedScope === "all" ? "All" : "Live"}
+                          </button>
+                        </Show>
+
                         <Show when={hasDone()}>
                           <button
                             type="button"
@@ -2206,10 +2282,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               </Show>
             </div>
           </Show>
-        </Show>
 
-        {/* === QUIET FOOTER (Sidebar Mode) === */}
-        <Show when={!props.overview}>
+          {/* === QUIET FOOTER (Sidebar Mode) === */}
           <div class="nav-foot">
             <div class="nav-foot-left">
               <button
@@ -2347,6 +2421,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 <IconSettings size={13} />
               </button>
             </div>
+          </div>
           </div>
         </Show>
       </aside>

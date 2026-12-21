@@ -143,6 +143,8 @@ export interface CommandPaletteProps {
   onSettleAll?: () => void;
   onSnoozeFocused?: () => void;
   onGoHome?: () => void;
+  homeFeedScope?: "live" | "all";
+  onToggleHomeFeedScope?: () => void;
   onToggleCollapse?: () => void;
   onMinimizeToDock?: () => void;
   onQuickLaunch?: () => void;
@@ -506,11 +508,32 @@ export function CommandPalette(props: CommandPaletteProps) {
               id: "act-go-home",
               group: "Actions",
               title: "Jump to Home Row (No Project)",
-              sub: "Project-free scratchpad & general chats at top of stack",
+              sub: "Project-free scratchpad & combined cross-repo strip",
               shortcut: kbHint("goHome"),
               run: () => {
                 props.onClose();
                 props.onGoHome?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleHomeFeedScope
+        ? [
+            {
+              id: "act-toggle-home-feed-scope",
+              group: "Actions",
+              title:
+                props.homeFeedScope === "all"
+                  ? "Home Strip: Switch to Live Threads Only"
+                  : "Home Strip: Show All Open Threads Together",
+              sub:
+                props.homeFeedScope === "all"
+                  ? "Show only active, waiting, failed & unread threads on Home"
+                  : "See every non-settled open thread across all workspaces on one strip (even done)",
+              shortcut: kbHint("toggleHomeFeedScope"),
+              run: () => {
+                props.onClose();
+                props.onToggleHomeFeedScope?.();
               },
             },
           ]

@@ -47,6 +47,11 @@ import {
 } from "./queuedMessages";
 import { shallowRecordEquals } from "./streamMerge";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
+import {
+  HOME_FEED_SCOPE_STORAGE_KEY,
+  type HomeFeedScope,
+  computeHomeMirrorRuns,
+} from "./homeFeed";
 import { isRunSettled } from "./triageModel";
 import {
   BASE_WORKSPACES,
@@ -1029,7 +1034,7 @@ function AppMain() {
   // Modes: Normal Workspace Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
   const [, setOverviewMounted] = createSignal(false);
-  const [, setOverviewClosing] = createSignal(false);
+  const [overviewClosing, setOverviewClosing] = createSignal(false);
   const [overviewAnim, setOverviewAnim] = createSignal(false);
   const [overviewSettled, setOverviewSettled] = createSignal(false);
   const [, setOvExitOrigin] = createSignal<string>("");
@@ -1045,6 +1050,36 @@ function AppMain() {
   const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
     safeStorageGet("duet.home.mode") === "default" ? "default" : "conductor",
   );
+  const [homeFeedScope, setHomeFeedScope] = createSignal<HomeFeedScope>(
+    safeStorageGet(HOME_FEED_SCOPE_STORAGE_KEY) === "all" ? "all" : "live",
+  );
+  const setHomeFeedScopeValue = (next: HomeFeedScope, announce = false) => {
+    setHomeFeedScope(next);
+    try {
+      localStorage.setItem(HOME_FEED_SCOPE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+    if (announce) {
+      const counts = liveRunEntries();
+      showToast(
+        next === "all"
+          ? `Home: All Open threads (${counts.allOpenCount})`
+          : `Home: Live threads only (${counts.liveCount})`,
+      );
+    }
+  };
+  const toggleHomeFeedScope = () => {
+    if (!isHomeWorkspace(activeWorkspace())) {
+      setHomeFeedScopeValue("all", false);
+      goToWorkspace(HOME_WS);
+      const counts = liveRunEntries();
+      showToast(`Home: All Open threads (${counts.allOpenCount})`);
+      return;
+    }
+    const next: HomeFeedScope = homeFeedScope() === "all" ? "live" : "all";
+    setHomeFeedScopeValue(next, true);
+  };
   const [autoTileWorkers, setAutoTileWorkers] = createSignal<boolean>(
     safeStorageGet("duet.conductor.autoTile") === "1",
   );
@@ -1463,17 +1498,8 @@ function AppMain() {
       .catch(() => {});
   };
 
-  // Dynamic workspace list: always ensures one empty workspace at the bottom
-  const visibleWorkspaces = createMemo(() => {
-    const list = [...workspaces()];
-    const last = list[list.length - 1];
-    if (!last || (columnsByWs()[last] ?? []).length > 0) {
-      let n = list.length + 1;
-      while (list.includes(`ws-${n}`)) n += 1;
-      list.push(`ws-${n}`);
-    }
-    return list;
-  });
+  // Explicit project workspaces (no phantom trailing ws-N rows — use Home or "+ Add workspace")
+  const visibleWorkspaces = createMemo(() => workspaces());
 
   const runsById = createMemo(() => {
     const map = new Map<string, RunRecord>();
@@ -1557,35 +1583,23 @@ function AppMain() {
   const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
-  // Cross-project Live threads surfaced directly inside the ⌂ Home row:
-  // every running, waiting_input, waiting_approval, rate_limited, failed, or unread thread
-  // across all repos appears right on Home (alongside native Home Conductor threads).
+  // Cross-project mirror threads surfaced directly inside the ⌂ Home row:
+  // - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
+  // - "all": every open (non-settled, non-snoozed, non-parked) thread across all workspaces, even done
   const liveRunEntries = createMemo(() => {
-    const unread = unreadRunIdSet();
-    const stMap = liveStatusById();
-    const urgent: Array<{ run: RunRecord; prio: number }> = [];
-    for (const r of runs()) {
-      if (r.archived || r.thread_kind === "subagent") continue;
-      const st = stMap[r.id] ?? r.status;
-      if (st === "waiting_approval" || st === "waiting_input") {
-        urgent.push({ run: r, prio: 0 });
-      } else if (st === "running") {
-        urgent.push({ run: r, prio: 1 });
-      } else if (st === "rate_limited" || st === "failed") {
-        urgent.push({ run: r, prio: 2 });
-      } else if (unread.has(r.id)) {
-        urgent.push({ run: r, prio: 3 });
-      }
-    }
-    // Stable tie-breaker (created_at, then id) so two running threads don't swap columns
-    // on every 400ms updated_at tick and cause WebKitGTK scroll/repaint flicker.
-    urgent.sort(
-      (a, b) =>
-        a.prio - b.prio ||
-        (b.run.created_at || 0) - (a.run.created_at || 0) ||
-        a.run.id.localeCompare(b.run.id),
-    );
-    return { runs: urgent.map((u) => u.run), activeCount: urgent.length };
+    const res = computeHomeMirrorRuns({
+      runs: runs(),
+      scope: homeFeedScope(),
+      unreadRunIds: unreadRunIdSet(),
+      parkedRunIds: parkedRunIdSet(),
+      liveStatusById: liveStatusById(),
+    });
+    return {
+      runs: res.runs,
+      activeCount: res.liveCount,
+      liveCount: res.liveCount,
+      allOpenCount: res.allOpenCount,
+    };
   });
 
   const homeCombinedColumns = createMemo<StripColumn[]>(() => {
@@ -2101,7 +2115,7 @@ function AppMain() {
             setOverviewAnim(false);
             setOverviewSettled(true);
             overviewSettleTimer = null;
-          }, 190);
+          }, 225);
         }
       } else if (prevOv) {
         setOverviewSettled(false);
@@ -2122,7 +2136,7 @@ function AppMain() {
             setOverviewMounted(false);
             setOvExitOrigin("");
             overviewCloseTimer = null;
-          }, 185);
+          }, 220);
         }
       }
     },
@@ -5444,6 +5458,7 @@ function AppMain() {
         toggleVtabsPinned,
         goHome,
         toggleLiveHome,
+        toggleHomeFeedScope,
         getSidebarJumpFn: () => sidebarJumpFn,
         focusColumn,
         goToWorkspace,
@@ -6430,6 +6445,23 @@ function AppMain() {
       setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, archived: true } : r)));
     }
     setColumnsByWs((prev) => {
+      if (colId.startsWith("live-")) {
+        // Also remove the closed/archived run from its home project workspace strip so no ghost column remains
+        let changed = false;
+        const next: Record<string, StripColumn[]> = { ...prev };
+        for (const [k, cols] of Object.entries(prev)) {
+          const filtered = cols
+            .map((c) => {
+              if (!c.runIds.includes(runId)) return c;
+              changed = true;
+              const rem = c.runIds.filter((id) => id !== runId);
+              return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
+            })
+            .filter((c): c is StripColumn => c !== null);
+          if (changed) next[k] = filtered;
+        }
+        return changed ? next : prev;
+      }
       const list = [...(prev[ws] ?? [])];
       const idx = list.findIndex((c) => c.id === colId);
       if (idx < 0) return prev;
@@ -8645,7 +8677,7 @@ function AppMain() {
     ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
     workspaceDirOf, rememberWsModelPref, executeSlashCommand,
     selectQuickLaunchWs, toggleComparePreset, submitQuickLaunch,
-    jumpToRun, jumpToNextFlowThread, goHome, goToWorkspace,
+    jumpToRun, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, goToWorkspace,
     switchWorkspacePalette: (ws) => {
       ensureWorkspaceRegistered(ws);
       setActiveWorkspace(ws);
@@ -8715,7 +8747,7 @@ function AppMain() {
     >
       {/* Main Workspace Canvas */}
       <main
-        class={`strip-stage ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
+        class={`strip-stage ${vtabsPinned() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
           if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
@@ -8771,6 +8803,9 @@ function AppMain() {
           transientOpen={settledDrawerOpen() && !vtabsPinned()}
           hoverPeek={vtabsHoverPeek() && !settledDrawerOpen() && !vtabsPinned()}
           overview={overviewMode()}
+          overviewClosing={overviewClosing()}
+          homeFeedScope={homeFeedScope()}
+          onToggleHomeFeedScope={toggleHomeFeedScope}
           altPeek={altPeek()}
           ctrlPeek={ctrlPeek()}
           connected={connected()}
@@ -9203,6 +9238,23 @@ function AppMain() {
                           </div>
                         </div>
 
+                        <Show when={homeFeedScope() === "live" && liveRunEntries().allOpenCount > 0}>
+                          <div class="home-lp-all-open-bar">
+                            <span>
+                              All quiet in Live —{" "}
+                              <strong>{liveRunEntries().allOpenCount}</strong> open{" "}
+                              {liveRunEntries().allOpenCount === 1 ? "thread" : "threads"} across your workspaces
+                            </span>
+                            <button
+                              type="button"
+                              class="home-lp-link"
+                              onClick={() => setHomeFeedScopeValue("all", true)}
+                            >
+                              Show All Open ({formatChord(keybinds().toggleHomeFeedScope)}) →
+                            </button>
+                          </div>
+                        </Show>
+
                         <form
                           class="home-lp-form"
                           onSubmit={(e) => {
@@ -9558,56 +9610,95 @@ function AppMain() {
             </div>
             </div>
 
-            {/* Whisper-quiet Floating Pill Minimap with always-visible column position counter (e.g. 2 / 4) */}
-            <Show when={!overviewMode() && !zenFocusMode() && activeColumns().length > 1}>
+            {/* Whisper-quiet Floating Pill Minimap with Home Live|All Open toggle & column position counter */}
+            <Show
+              when={
+                !overviewMode() &&
+                !zenFocusMode() &&
+                (activeColumns().length > 1 ||
+                  (isHomeWorkspace(activeWorkspace()) &&
+                    (activeColumns().length > 0 || liveRunEntries().allOpenCount > 0)))
+              }
+            >
               <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
-                <button
-                  type="button"
-                  class="mini-counter-pill"
-                  title={`Column position in this row · click for Spatial Overview (${formatChord(keybinds().toggleOverview)})`}
-                  onClick={() => {
-                    setZenFocusMode(false);
-                    setOverviewMode(true);
-                  }}
-                >
-                  {minimapSlice().focusedPos + 1}/{minimapSlice().total}
-                </button>
-                <For each={minimapSlice().cols} keyed={(c) => c.id}>
-                  {(col) => {
-                    const firstId = () => col().runIds[0];
-                    const run = () => runsById().get(firstId());
-                    const status = () => columnPrimaryStatus(col());
-                    const title = () => {
-                      const id = firstId();
-                      if (id?.startsWith("files-")) return "Files";
-                      if (id?.startsWith("diff-")) return "PR & Diff";
-                      if (id?.startsWith("preview-")) return "Preview";
-                      if (id?.startsWith("term-")) return "Terminal";
+                <Show when={isHomeWorkspace(activeWorkspace())}>
+                  <div class="mini-home-scope" role="group" aria-label="Home strip threads">
+                    <button
+                      type="button"
+                      class={`mini-scope-btn ${homeFeedScope() === "live" ? "active" : ""}`}
+                      title={`Show only live, waiting & unread threads on Home (${formatChord(keybinds().toggleHomeFeedScope)})`}
+                      onClick={() => setHomeFeedScopeValue("live")}
+                    >
+                      Live
+                    </button>
+                    <button
+                      type="button"
+                      class={`mini-scope-btn ${homeFeedScope() === "all" ? "active" : ""}`}
+                      title={`Show all open threads across all workspaces together, even when done (${formatChord(keybinds().toggleHomeFeedScope)})`}
+                      onClick={() => setHomeFeedScopeValue("all")}
+                    >
+                      All Open
+                      <Show when={liveRunEntries().allOpenCount > 0}>
+                        <span class="mini-scope-cnt">{liveRunEntries().allOpenCount}</span>
+                      </Show>
+                    </button>
+                  </div>
+                </Show>
+                <Show when={activeColumns().length > 1}>
+                  <button
+                    type="button"
+                    class="mini-counter-pill"
+                    title={`Column position in this row · click for Spatial Overview (${formatChord(keybinds().toggleOverview)})`}
+                    onClick={() => {
+                      setZenFocusMode(false);
+                      setOverviewMode(true);
+                    }}
+                  >
+                    {minimapSlice().focusedPos + 1}/{minimapSlice().total}
+                  </button>
+                  <For each={minimapSlice().cols} keyed={(c) => c.id}>
+                    {(col) => {
+                      const firstId = () => col().runIds[0];
+                      const run = () => runsById().get(firstId());
+                      const status = () => columnPrimaryStatus(col());
+                      const title = () => {
+                        const id = firstId();
+                        if (id?.startsWith("files-")) return "Files";
+                        if (id?.startsWith("diff-")) return "PR & Diff";
+                        if (id?.startsWith("preview-")) return "Preview";
+                        if (id?.startsWith("term-")) return "Terminal";
+                        return (
+                          (run()?.title || "").trim() ||
+                          cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                        );
+                      };
+                      const wsPrefix = () => {
+                        const r = run();
+                        return col().id.startsWith("live-") && r?.workspace && r.workspace !== HOME_WS
+                          ? `/${r.workspace} · `
+                          : "";
+                      };
                       return (
-                        (run()?.title || "").trim() ||
-                        cleanPromptText(run()?.prompt || "", run()?.workflow_name || "New Thread")
+                        <button
+                          type="button"
+                          data-strip-drop-col={col().id}
+                          data-strip-drop-ws={activeWorkspace()}
+                          class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
+                          title={`${wsPrefix()}${title()} · ${statusMeta(status()).label} (drag to reorder or move workspace)`}
+                          onClick={() => focusColumn(col().id, activeWorkspace(), true)}
+                          onPointerDown={(e) => {
+                            startDesktopPointerDrag(e, {
+                              kind: "strip-col",
+                              colId: col().id,
+                              fromWs: activeWorkspace(),
+                              label: title(),
+                            });
+                          }}
+                        />
                       );
-                    };
-                    return (
-                      <button
-                        type="button"
-                        data-strip-drop-col={col().id}
-                        data-strip-drop-ws={activeWorkspace()}
-                        class={`mini-bar w-${col().width} ${focusedColId() === col().id ? "focused" : ""} ${colHasUnread(col()) ? "unread" : ""} st-${status()}`}
-                        title={`${title()} · ${statusMeta(status()).label} (drag to reorder or move workspace)`}
-                        onClick={() => focusColumn(col().id, activeWorkspace(), true)}
-                        onPointerDown={(e) => {
-                          startDesktopPointerDrag(e, {
-                            kind: "strip-col",
-                            colId: col().id,
-                            fromWs: activeWorkspace(),
-                            label: title(),
-                          });
-                        }}
-                      />
-                    );
-                  }}
-                </For>
+                    }}
+                  </For>
+                </Show>
               </div>
             </Show>
         </div>

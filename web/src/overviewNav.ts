@@ -201,3 +201,25 @@ export function stepOverviewSelection(
 
   return { key: best.key, preferredX: targetX };
 }
+
+export type OverviewEscapeAction = "clear_jump" | "blur_search" | "clear_filters" | "close";
+
+export interface OverviewEscapeState {
+  hasJumpRow: boolean;
+  inSearch: boolean;
+  hasActiveFilters: boolean;
+}
+
+/**
+ * Staged Escape progression in Expanded Overview:
+ * 1. Cancel locked workspace jump row
+ * 2. Exit `/` search input back to Normal mode (even when query is empty)
+ * 3. Clear active search text or state/kind filters
+ * 4. Close Overview
+ */
+export function resolveOverviewEscapeAction(state: OverviewEscapeState): OverviewEscapeAction {
+  if (state.hasJumpRow) return "clear_jump";
+  if (state.inSearch) return "blur_search";
+  if (state.hasActiveFilters) return "clear_filters";
+  return "close";
+}
