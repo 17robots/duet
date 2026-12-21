@@ -3615,6 +3615,10 @@ fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
     testing.expect(mmap_sz == 0, "PRAGMA mmap_size must be 0")
 
     testing.expect(fs.exists(shm_path), "WAL -shm file should exist while engine is open")
+    db_meta := fs.metadata(db_path) catch fs.Metadata{}
+    shm_meta := fs.metadata(shm_path) catch fs.Metadata{}
+    testing.expect((db_meta.mode & 0o777) == 0o600, "DB file must have 0600 permissions")
+    testing.expect((shm_meta.mode & 0o777) == 0o600, "WAL -shm file must inherit 0600 permissions")
 
     // If sqlite3 CLI is available, opening & closing the DB from a separate process
     // MUST NOT unlink -shm/-wal (which happens if chmod_file_0600 drops POSIX fcntl locks).
