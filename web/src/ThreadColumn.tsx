@@ -46,7 +46,7 @@ import { savePromptSnippet } from "./snippets";
 import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring";
 import { evaluateStreamScroll } from "./streamScroll";
 import { SubagentCard } from "./SubagentCard";
-import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
+import { TaskProgressCard, type TaskStepItem, selectActiveTasks } from "./TaskProgressCard";
 import { loadAppearance } from "./themes";
 import { UserMessageBubble, buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
 import { VoiceInputButton, speakAssistantReply, speakTextRich } from "./VoiceInput";
@@ -1951,16 +1951,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   const latestTasks = createMemo<TaskStepItem[]>(
-    () => {
-      const evs = events();
-      for (let i = evs.length - 1; i >= 0; i--) {
-        if (evs[i].kind === "tasks" && evs[i].text) {
-          const parsed = parseTaskStepsJson(evs[i].text);
-          if (parsed.length > 0) return parsed;
-        }
-      }
-      return [];
-    },
+    () => selectActiveTasks(events(), run().status, steps()),
     {
       equals: (a, b) => {
         if (a.length !== b.length) return false;
@@ -3346,11 +3337,11 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
-            {/* Unified Thread Info Badge (replaces PR / Side Chat / Subagent header badges — Alt+I) */}
+            {/* Unified Thread Info Badge — quiet on hover unless PRs, side chats, subagents, or pending actions exist (Alt+I) */}
             <Show when={props.onToggleInfoDrawer}>
               <button
                 type="button"
-                class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""}`}
+                class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""} ${!props.infoDrawerOpen && threadInfoPendingActions().length === 0 && allInfoPrs().length === 0 && (props.sideChats?.length ?? 0) === 0 && subagents().length === 0 ? "tp-hover-only" : ""}`}
                 title={`Thread Info: PRs, side chats, subagents & actions (${formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")})`}
                 onClick={(e) => {
                   e.stopPropagation();

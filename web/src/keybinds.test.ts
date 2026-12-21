@@ -23,10 +23,13 @@ describe("keybinds", () => {
     expect(matchChord(fakeKeyEvent({ key: "b", code: "KeyB", ctrlKey: true }), "Mod+B")).toBe(true);
   });
 
-  test("matchesAction recognizes default toggleOverview and toggleVerticalTabs", () => {
+  test("matchesAction recognizes default toggleOverview, toggleVerticalTabs (sole sidebar toggle), and Alt+A active filter", () => {
     const map = defaultKeybinds();
     expect(matchesAction(fakeKeyEvent({ key: "o", code: "KeyO", altKey: true }), "toggleOverview", map)).toBe(true);
     expect(matchesAction(fakeKeyEvent({ key: "b", code: "KeyB", ctrlKey: true }), "toggleVerticalTabs", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "b", code: "KeyB", altKey: true }), "toggleVerticalTabs", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "a", code: "KeyA", altKey: true }), "toggleInbox", map)).toBe(true);
+    expect("toggleRail" in map).toBe(false);
   });
 
   test("formatChord returns clean readable chord label", () => {

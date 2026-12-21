@@ -328,24 +328,58 @@ export const ThreadScreen = memo(function ThreadScreen({
   }, [detail?.steps, visibleTurnCount]);
 
   const activeTasks = useMemo(() => {
+    const runStatus = detail?.run?.status;
+    if (runStatus === "cancelled" || runStatus === "failed" || runStatus === "rejected") {
+      return [] as Array<{ text: string; status: string }>;
+    }
+    const stoppedStepIds = new Set<string>();
+    for (const s of detail?.steps ?? []) {
+      if (s.status === "cancelled" || s.status === "failed" || s.status === "rejected") {
+        stoppedStepIds.add(s.step_id);
+      }
+    }
     const evs = detail?.events ?? [];
     for (let i = evs.length - 1; i >= 0; i--) {
-      if (evs[i].kind === "tasks" && evs[i].text) {
+      const ev = evs[i];
+      if (
+        ev.kind === "run_cancelled" ||
+        ev.kind === "step_cancelled" ||
+        ev.kind === "run_failed" ||
+        ev.kind === "step_failed"
+      ) {
+        return [] as Array<{ text: string; status: string }>;
+      }
+      if (ev.kind === "tasks") {
+        if (ev.step_id && stoppedStepIds.has(ev.step_id)) {
+          return [] as Array<{ text: string; status: string }>;
+        }
+        if (!ev.text) return [] as Array<{ text: string; status: string }>;
         try {
-          const arr = JSON.parse(evs[i].text) as Array<{ text?: string; title?: string; status?: string }>;
-          if (Array.isArray(arr) && arr.length > 0) {
-            return arr
-              .map((t) => ({
-                text: String(t.text ?? t.title ?? "").trim(),
-                status: String(t.status ?? "pending").toLowerCase(),
-              }))
-              .filter((t) => t.text.length > 0);
-          }
-        } catch {}
+          const parsed = JSON.parse(ev.text) as unknown;
+          const arr = Array.isArray(parsed)
+            ? parsed
+            : parsed && typeof parsed === "object" && Array.isArray((parsed as { steps?: unknown }).steps)
+              ? ((parsed as { steps: unknown[] }).steps)
+              : parsed && typeof parsed === "object" && Array.isArray((parsed as { todos?: unknown }).todos)
+                ? ((parsed as { todos: unknown[] }).todos)
+                : [];
+          return arr
+            .filter(
+              (t): t is { text?: string; title?: string; content?: string; activeForm?: string; status?: string } =>
+                Boolean(t && typeof t === "object"),
+            )
+            .map((t) => ({
+              text: String(t.text ?? t.title ?? t.content ?? t.activeForm ?? "").trim(),
+              status: String(t.status ?? "pending").toLowerCase(),
+            }))
+            .filter((t) => t.text.length > 0);
+        } catch {
+          return [] as Array<{ text: string; status: string }>;
+        }
       }
     }
     return [] as Array<{ text: string; status: string }>;
-  }, [detail?.events]);
+  }, [detail?.events, detail?.run?.status, detail?.steps]);
 
 
   // Bulletproof keyboard handling across iOS (KeyboardAvoidingView + insets.top) and
@@ -1778,9 +1812,9 @@ export const ThreadScreen = memo(function ThreadScreen({
       <>
         {/* Live Tasks Progress Card */}
         {tasks.length > 0 && doneCnt < tasks.length && (() => {
-          const hasActiveTask = tasks.some(
-            (t) => t.status === "in_progress" || t.status === "running",
-          );
+          const hasActiveTask =
+            isRunning &&
+            tasks.some((t) => t.status === "in_progress" || t.status === "running");
           return (
           <View style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard, gap: 7 }]}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -1796,7 +1830,8 @@ export const ThreadScreen = memo(function ThreadScreen({
             </View>
             {tasks.map((t, i) => {
               const isDone = t.status === "done" || t.status === "completed";
-              const isRunningTask = t.status === "in_progress" || t.status === "running";
+              const isRunningTask =
+                isRunning && (t.status === "in_progress" || t.status === "running");
               if (isRunningTask) {
                 return (
                   <View key={`task-${i}`} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -2078,6 +2113,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     detailPrompts,
     detailLatestStepStartedAt,
     activeTasks,
+    isRunning,
     showEarlierSubagents,
     expandedChildren,
     childSteers,

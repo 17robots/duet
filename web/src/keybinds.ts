@@ -46,7 +46,6 @@ export type KeybindActionId =
   | "openLab"
   | "openThread"
   | "toggleVerticalTabs"
-  | "toggleRail"
   | "toggleThreadInfo"
   | "toggleFocus"
   | "toggleOverview"
@@ -111,7 +110,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
   { id: "quickLaunch", group: "Open & Views", label: "Quick spin-up chat into any row", defaultChord: "Alt+X" },
-  { id: "toggleInbox", group: "Open & Views", label: "Toggle Thread Inbox triage rail", defaultChord: "Alt+A" },
+  { id: "toggleInbox", group: "Open & Views", label: "Toggle Active threads filter (Navigator & Overview)", defaultChord: "Alt+A" },
   { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
   { id: "navBack", group: "Workspaces", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
   { id: "navForward", group: "Workspaces", label: "Navigate forward in visit history", defaultChord: "Alt+=" },
@@ -128,7 +127,6 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+Shift+E" },
   { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
   { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Workspace Navigator", defaultChord: "Mod+B" },
-  { id: "toggleRail", group: "Open & Views", label: "Pin / hide Workspace Navigator (alt)", defaultChord: "Alt+B" },
   { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Workspace Overview", defaultChord: "Alt+O" },

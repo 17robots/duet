@@ -631,10 +631,31 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       nextRun = { ...cur.run, status: "running", updated_at: ts };
     } else if (ev.kind === "run_completed") {
       nextRun = { ...cur.run, status: "completed", updated_at: ts, finished_at: ts };
+      if (cur.steps.some((s) => s.status === "running" || s.status === "pending")) {
+        nextSteps = cur.steps.map((s) =>
+          s.status === "running" || s.status === "pending"
+            ? { ...s, status: "completed", finished_at: s.finished_at || ts }
+            : s,
+        );
+      }
     } else if (ev.kind === "run_failed") {
       nextRun = { ...cur.run, status: "failed", updated_at: ts, finished_at: ts };
+      if (cur.steps.some((s) => s.status === "running" || s.status === "pending")) {
+        nextSteps = cur.steps.map((s) =>
+          s.status === "running" || s.status === "pending"
+            ? { ...s, status: "failed", finished_at: s.finished_at || ts }
+            : s,
+        );
+      }
     } else if (ev.kind === "run_cancelled") {
       nextRun = { ...cur.run, status: "cancelled", updated_at: ts, finished_at: ts };
+      if (cur.steps.some((s) => s.status === "running" || s.status === "pending")) {
+        nextSteps = cur.steps.map((s) =>
+          s.status === "running" || s.status === "pending"
+            ? { ...s, status: "cancelled", finished_at: s.finished_at || ts }
+            : s,
+        );
+      }
     } else if (ev.kind === "rate_limited") {
       nextRun = { ...cur.run, status: "rate_limited", rate_limit_msg: ev.text, updated_at: ts };
     } else if (ev.kind === "rate_limit_resumed") {

@@ -82,11 +82,11 @@ export function CheatsheetModal(props: CheatsheetModalProps) {
             </div>
             <div class="shortcuts-row">
               <span class="shortcuts-label">Filter active threads only</span>
-              <kbd class="kbd">Alt+Shift+A</kbd>
+              <kbd class="kbd">Alt+A</kbd>
             </div>
             <div class="shortcuts-row">
-              <span class="shortcuts-label">Overview: row → tile quick-jump</span>
-              <kbd class="kbd">0–9 → 1–9 / a–z</kbd>
+              <span class="shortcuts-label">Overview: jump workspace / count move</span>
+              <kbd class="kbd">: / 5j / Alt+0–9</kbd>
             </div>
             <div class="shortcuts-row">
               <span class="shortcuts-label">Overview: toggle compact ↔ cards</span>

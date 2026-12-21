@@ -468,7 +468,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               group: "Actions",
               title: "Toggle Active Threads Only Filter",
               sub: "Show only running, waiting, failed, or unread threads in Navigator & Overview",
-              shortcut: "Alt+Shift+A",
+              shortcut: kbHint("toggleInbox"),
               run: () => {
                 props.onClose();
                 props.onToggleActiveFilter?.();

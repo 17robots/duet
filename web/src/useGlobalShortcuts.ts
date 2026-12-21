@@ -531,13 +531,17 @@ export function attachGlobalShortcutsAndLifecycle(
       return;
     }
 
-    // Overview keyboard navigation (search, 0-9 row->tile quick-jump, arrows, Enter, Esc, Alt+M)
-    // is handled directly by WorkspaceNavigator. Allow Alt+O to toggle out of Overview anytime.
+    // Overview keyboard navigation (search, Alt+0-9 row jump, 5j/hjkl, :, Enter, Esc, Alt+M)
+    // is handled directly by WorkspaceNavigator. Allow Alt+O to toggle out and Alt+A to filter Active.
     if (deps.overviewMode()) {
       if (matchAct("toggleOverview")) {
         e.preventDefault();
         e.stopPropagation();
         deps.setOverviewMode(false);
+      } else if (matchAct("toggleInbox")) {
+        e.preventDefault();
+        e.stopPropagation();
+        deps.toggleInboxRail();
       }
       return;
     }
@@ -696,6 +700,7 @@ export function attachGlobalShortcutsAndLifecycle(
       deps.jumpToNextAttention();
     } else if (matchAct("toggleInbox")) {
       e.preventDefault();
+      e.stopPropagation();
       deps.toggleInboxRail();
     } else if (matchAct("settleAndNext")) {
       e.preventDefault();
@@ -740,9 +745,6 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("toggleThreadInfo")) {
       e.preventDefault();
       deps.toggleThreadInfoForRun();
-    } else if (matchAct("toggleRail")) {
-      e.preventDefault();
-      deps.toggleVtabsPinned();
     } else if (matchAct("toggleFocus")) {
       e.preventDefault();
       deps.setOverviewMode(false);
