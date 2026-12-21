@@ -1417,67 +1417,6 @@
   z-index: 60;
 }
 
-.side-item-row {
-  padding: 6px 8px;
-}
-
-.right-dock-cluster {
-  position: fixed;
-  right: 16px;
-  bottom: 14px;
-  z-index: 42;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.min-dock-anchor,
-.side-dock-anchor {
-  position: relative;
-}
-
-.min-dock-pill {
-  border-color: rgba(125, 211, 252, 0.34);
-  color: var(--text);
-}
-
-.min-dock-pill:hover,
-.min-dock-pill.open {
-  background: rgba(18, 28, 38, 0.96);
-  border-color: rgba(125, 211, 252, 0.62);
-}
-
-.side-dock-pill {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-elevated);
-  color: var(--text-soft);
-  font-size: 11.5px;
-  font-weight: 520;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
-
-.side-dock-pill:hover,
-.side-dock-pill.open {
-  background: rgba(28, 24, 42, 0.95);
-  border-color: rgba(192, 132, 252, 0.62);
-}
-
-.side-dock-popover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  width: 292px;
-  z-index: 60;
-}
-
 /* ============================================================
    INLINE DELEGATE BAR, TURN DIFFS, WORKTREE & IMAGE CHIPS
    ============================================================ */
@@ -2152,24 +2091,16 @@ button.conn-badge.clickable:hover {
   box-shadow: 0 20px 48px rgba(15, 23, 42, 0.14);
 }
 
-[data-theme="paper"] .chrome-bar {
-  background: rgba(255, 255, 255, 0.9);
-  border-bottom-color: var(--border);
-}
-
 [data-theme="paper"] .floating-minimap,
-[data-theme="paper"] .minimap-dock,
-[data-theme="paper"] .side-dock-pill {
+[data-theme="paper"] .minimap-dock {
   background: rgba(255, 255, 255, 0.92);
   color: var(--text);
   border-color: var(--border);
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.1);
 }
 
-[data-theme="paper"] .chrome-btn,
 [data-theme="paper"] .new-split-main,
 [data-theme="paper"] .new-split-caret,
-[data-theme="paper"] .ws-switcher-btn,
 [data-theme="paper"] .composer-pill {
   background: rgba(15, 23, 42, 0.045);
   border-color: var(--border);

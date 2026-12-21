@@ -187,6 +187,18 @@
   line-height: 1;
 }
 
+.nav-float-filter-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface-elevated);
+  pointer-events: none;
+}
+
 /* === SIDEBAR HEADER === */
 .nav-head {
   display: flex;

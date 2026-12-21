@@ -122,6 +122,7 @@ export interface WorkspaceNavigatorProps {
   onClosePane: (colId: string, paneId: string, ws: string) => void;
   onSweepWorkspace: (ws: string) => void;
   onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
+  onItemContextMenu?: (e: MouseEvent, item: NavItem) => void;
   onStartOverviewDrag?: (e: PointerEvent, colId: string, fromWs: string, label: string) => void;
   /** Tools menu actions */
   onOpenPrs: () => void;
@@ -136,6 +137,8 @@ export interface WorkspaceNavigatorProps {
   onRegisterToggleActiveScope?: (fn: () => NavScopeFilter) => void;
   /** Optional notification callback when scope toggles via keyboard while Navigator is hidden */
   onScopeNotify?: (scope: NavScopeFilter) => void;
+  /** Keep parent aware of current scope filter for subtle hidden-Navigator indicator */
+  onScopeChange?: (scope: NavScopeFilter) => void;
 }
 
 const TILE_JUMP_KEYS = "123456789abcdefghijklmnopqrstuvwxyz";
@@ -270,6 +273,13 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     setNavScope(next);
     safeSet(NAV_SCOPE_KEY, next);
   };
+
+  createEffect(
+    () => navScope(),
+    (scope) => {
+      props.onScopeChange?.(scope);
+    },
+  );
 
   // Overview state
   const [ovQuery, setOvQuery] = createSignal("");
@@ -1461,6 +1471,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   setOvSelectedKey(item.key);
                                   if (item.run) props.onPrefetchRun(item.run.id);
                                 }}
+                                onContextMenu={(e) => props.onItemContextMenu?.(e, item)}
                                 onClick={() => props.onSelectItem(item)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" || e.key === " ") {
@@ -1704,6 +1715,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   onMouseEnter={() => {
                                     if (item.run) props.onPrefetchRun(item.run.id);
                                   }}
+                                  onContextMenu={(e) => props.onItemContextMenu?.(e, item)}
                                   onClick={() => props.onSelectItem(item)}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter" || e.key === " ") {
