@@ -149,6 +149,8 @@ export function AppModalsDock() {
             onClose={() => app.setModalOpen(false)}
             onSelectRun={(r) => app.jumpToRun(r)}
             onGoHome={() => app.goHome()}
+            homeFeedScope={app.homeFeedScope()}
+            onToggleHomeFeedScope={() => app.toggleHomeFeedScope()}
             onToggleCollapse={() => {
               const c = app.focusedCol();
               if (c) app.toggleCollapseColumn(c.id);

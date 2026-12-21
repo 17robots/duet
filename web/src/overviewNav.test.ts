@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type OverviewTileBox,
   groupOverviewVisualRows,
+  resolveOverviewEscapeAction,
   stepOverviewSelection,
 } from "./overviewNav";
 
@@ -102,5 +103,32 @@ describe("overviewNav 2D spatial navigation", () => {
     // pageDown clamps at last row keeping column alignment
     expect(stepOverviewSelection(layout, "a2", "pageDown", null)?.key).toBe("c2");
     expect(stepOverviewSelection(layout, "c3", "pageUp", null)?.key).toBe("a3");
+  });
+
+  test("Escape exits `/` search back to Normal mode without closing Overview (even when query is empty)", () => {
+    // Locked jump row cancels first
+    expect(
+      resolveOverviewEscapeAction({ hasJumpRow: true, inSearch: true, hasActiveFilters: true }),
+    ).toBe("clear_jump");
+
+    // Pressing `/` then `Esc` with an empty query blurs search instead of closing Overview
+    expect(
+      resolveOverviewEscapeAction({ hasJumpRow: false, inSearch: true, hasActiveFilters: false }),
+    ).toBe("blur_search");
+
+    // Pressing `Esc` while typing a query blurs search (keeping filter for hjkl)
+    expect(
+      resolveOverviewEscapeAction({ hasJumpRow: false, inSearch: true, hasActiveFilters: true }),
+    ).toBe("blur_search");
+
+    // Next `Esc` in Normal mode clears active filters
+    expect(
+      resolveOverviewEscapeAction({ hasJumpRow: false, inSearch: false, hasActiveFilters: true }),
+    ).toBe("clear_filters");
+
+    // Final `Esc` in Normal mode with no filters closes Overview
+    expect(
+      resolveOverviewEscapeAction({ hasJumpRow: false, inSearch: false, hasActiveFilters: false }),
+    ).toBe("close");
   });
 });

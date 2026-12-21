@@ -1,6 +1,7 @@
 export type KeybindActionId =
   | "goHome"
   | "toggleLiveHome"
+  | "toggleHomeFeedScope"
   | "wsDown"
   | "wsUp"
   | "moveWsDown"
@@ -78,6 +79,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   // Workspaces
   { id: "goHome", group: "Workspaces", label: "Jump to Home · Live row", defaultChord: "Alt+0" },
   { id: "toggleLiveHome", group: "Workspaces", label: "Toggle Home Live strip ↔ previous repo", defaultChord: "Mod+Shift+L" },
+  { id: "toggleHomeFeedScope", group: "Workspaces", label: "Toggle Home strip: Live ↔ All Open threads", defaultChord: "Alt+Shift+0" },
   { id: "wsDown", group: "Workspaces", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
   { id: "wsUp", group: "Workspaces", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
   { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
