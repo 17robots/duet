@@ -1,8 +1,10 @@
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   Alert,
   Animated,
+  AppState,
   Easing,
   Keyboard,
   KeyboardAvoidingView,
@@ -197,6 +199,39 @@ export const ThinkingBar = memo(function ThinkingBar({
   );
 });
 
+/** Shared hook that pauses decorative animations when app is backgrounded or Reduce Motion is enabled. */
+let cachedReduceMotion = false;
+function useAnimationMotionAllowed(active: boolean): boolean {
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  const [reduceMotion, setReduceMotion] = useState(cachedReduceMotion);
+
+  useEffect(() => {
+    if (!active) return;
+    let alive = true;
+    setAppActive(AppState.currentState === "active");
+    const appSub = AppState.addEventListener("change", (next) => {
+      if (alive) setAppActive(next === "active");
+    });
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => {
+        cachedReduceMotion = Boolean(enabled);
+        if (alive) setReduceMotion(Boolean(enabled));
+      })
+      .catch(() => {});
+    const motionSub = AccessibilityInfo.addEventListener("reduceMotionChanged", (enabled) => {
+      cachedReduceMotion = Boolean(enabled);
+      if (alive) setReduceMotion(Boolean(enabled));
+    });
+    return () => {
+      alive = false;
+      appSub.remove();
+      motionSub.remove();
+    };
+  }, [active]);
+
+  return active && appActive && !reduceMotion;
+}
+
 /** Lightweight native-driver text shimmer (0.42 <-> 1.0 over 1.4s cycle) for active thinking/working verbs & live peeks. */
 export const ShimmerText = memo(function ShimmerText({
   children,
@@ -209,10 +244,11 @@ export const ShimmerText = memo(function ShimmerText({
   style?: StyleProp<TextStyle>;
   numberOfLines?: number;
 }) {
-  const sheen = useRef(new Animated.Value(active ? 0.42 : 1)).current;
+  const shouldAnimate = useAnimationMotionAllowed(active);
+  const sheen = useRef(new Animated.Value(shouldAnimate ? 0.42 : 1)).current;
 
   useEffect(() => {
-    if (!active) {
+    if (!shouldAnimate) {
       sheen.stopAnimation();
       sheen.setValue(1);
       return;
@@ -236,10 +272,10 @@ export const ShimmerText = memo(function ShimmerText({
     );
     loop.start();
     return () => loop.stop();
-  }, [active, sheen]);
+  }, [shouldAnimate, sheen]);
 
   return (
-    <Animated.Text style={[style, active ? { opacity: sheen } : undefined]} numberOfLines={numberOfLines}>
+    <Animated.Text style={[style, shouldAnimate ? { opacity: sheen } : undefined]} numberOfLines={numberOfLines}>
       {children}
     </Animated.Text>
   );

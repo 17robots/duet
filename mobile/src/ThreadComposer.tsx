@@ -32,6 +32,20 @@ import {
   View,
 } from "react-native";
 import { authImageSource, duetApi } from "./api";
+import {
+  DEFAULT_FOLLOW_UP_MODE,
+  editQueuedItem,
+  extractContextTokens,
+  formatAttachmentLines,
+  formatResolvedFileContext,
+  makeQueuedItem,
+  removeContextToken,
+  reorderQueuedItem,
+  swapComposerRunState,
+  type FollowUpMode,
+  type QueuedFollowUpItem,
+} from "./composerState";
+import { loadComposerState, saveComposerState, saveFollowUpMode } from "./composerStorage";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { useMobileActions, useThreadActions, type ThreadMode, type ToolId } from "./MobileContexts";
 import { MONO_FONT, useTheme } from "./theme";
@@ -235,7 +249,7 @@ export const ThreadComposer = memo(
     const [transcribing, setTranscribing] = useState(false);
     const [attachments, setAttachments] = useState<ParsedAttachment[]>([]);
     const [useWorktree, setUseWorktree] = useState(false);
-    const [followUpMode, setFollowUpMode] = useState<"queue" | "steer">("steer");
+    const [followUpMode, setFollowUpMode] = useState<FollowUpMode>(DEFAULT_FOLLOW_UP_MODE);
     const [selectedWorkflow, setSelectedWorkflow] = useState<string>("quick");
     const [raceMode, setRaceMode] = useState(false);
     const [raceProviders, setRaceProviders] = useState<string[]>([]);
@@ -245,14 +259,26 @@ export const ThreadComposer = memo(
     const [wsFilesCache, setWsFilesCache] = useState<FileTreeEntry[]>([]);
     const [wsSkillsCache, setWsSkillsCache] = useState<SkillInfo[]>([]);
     const [wsCommandsCache, setWsCommandsCache] = useState<CommandInfo[]>([]);
-    const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, string[]>>({});
+    const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, QueuedFollowUpItem[]>>({});
     const [suggestedPrompt, setSuggestedPrompt] = useState("");
 
     const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
     const prevReplyRef = useRef("");
+    const attachmentsRef = useRef<ParsedAttachment[]>([]);
+    attachmentsRef.current = attachments;
     const composerSelRef = useRef(0);
     const draftsByRunRef = useRef<Record<string, string>>({});
-    const lastDraftKeyRef = useRef<string>("__blank__");
+    const attachmentsByRunRef = useRef<Record<string, ParsedAttachment[]>>({});
+    const queuedMsgsByRunRef = useRef<Record<string, QueuedFollowUpItem[]>>({});
+    queuedMsgsByRunRef.current = queuedMsgsByRun;
+    const followUpModeRef = useRef<FollowUpMode>(followUpMode);
+    followUpModeRef.current = followUpMode;
+    const userToggledFollowUpRef = useRef(false);
+    const hydratedHostIdRef = useRef<string>("");
+    const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const hostIdRef = useRef(host.id);
+    hostIdRef.current = host.id;
+    const lastDraftKeyRef = useRef<string>(runId || "__blank__");
     const lastSuggestKeyRef = useRef("");
     const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -267,23 +293,56 @@ export const ThreadComposer = memo(
     const prevRunIdRef = useRef("");
     const sendingGuardRef = useRef(false);
 
+    const flushComposerStateNow = useCallback(() => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (hydratedHostIdRef.current !== hostIdRef.current) return;
+      void saveComposerState(hostIdRef.current, {
+        draftsByRun: draftsByRunRef.current,
+        attachmentsByRun: attachmentsByRunRef.current,
+        queuedMsgsByRun: queuedMsgsByRunRef.current,
+        followUpMode: followUpModeRef.current,
+      });
+    }, []);
+
+    const scheduleComposerPersist = useCallback(() => {
+      if (hydratedHostIdRef.current !== hostIdRef.current) return;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        void saveComposerState(hostIdRef.current, {
+          draftsByRun: draftsByRunRef.current,
+          attachmentsByRun: attachmentsByRunRef.current,
+          queuedMsgsByRun: queuedMsgsByRunRef.current,
+          followUpMode: followUpModeRef.current,
+        });
+      }, 400);
+    }, []);
+
     const queuedMsgs = runId ? queuedMsgsByRun[runId] ?? [] : [];
     const setQueuedMsgs = useCallback(
-      (updater: string[] | ((prev: string[]) => string[])) => {
+      (updater: QueuedFollowUpItem[] | ((prev: QueuedFollowUpItem[]) => QueuedFollowUpItem[])) => {
         if (!runId) return;
         setQueuedMsgsByRun((prev) => {
           const cur = prev[runId] ?? [];
           const next = typeof updater === "function" ? updater(cur) : updater;
+          let updated: Record<string, QueuedFollowUpItem[]>;
           if (next.length === 0) {
             if (!(runId in prev)) return prev;
             const copy = { ...prev };
             delete copy[runId];
-            return copy;
+            updated = copy;
+          } else {
+            updated = { ...prev, [runId]: next };
           }
-          return { ...prev, [runId]: next };
+          queuedMsgsByRunRef.current = updated;
+          scheduleComposerPersist();
+          return updated;
         });
       },
-      [runId],
+      [runId, scheduleComposerPersist],
     );
 
     const updateReply = useCallback((next: string) => {
@@ -347,26 +406,93 @@ export const ThreadComposer = memo(
       onConsumedDraftAppend?.();
     }, [draftAppendText, onConsumedDraftAppend, updateReply]);
 
-    // Preserve per-thread composer drafts across thread switches
+    // Hydrate persisted per-run drafts, attachments, queued follow-ups & followUpMode
+    useEffect(() => {
+      let alive = true;
+      const targetHostId = host.id;
+      void loadComposerState(targetHostId).then((loaded) => {
+        if (!alive) return;
+        hydratedHostIdRef.current = targetHostId;
+        const mergedDrafts: Record<string, string> = {
+          ...loaded.draftsByRun,
+          ...draftsByRunRef.current,
+        };
+        const mergedAttachments: Record<string, ParsedAttachment[]> = {
+          ...loaded.attachmentsByRun,
+          ...attachmentsByRunRef.current,
+        };
+        draftsByRunRef.current = mergedDrafts;
+        attachmentsByRunRef.current = mergedAttachments;
+
+        const curKey = lastDraftKeyRef.current;
+        if (!prevReplyRef.current && mergedDrafts[curKey]) {
+          const restored = mergedDrafts[curKey];
+          prevReplyRef.current = restored;
+          composerSelRef.current = restored.length;
+          setComposerSelPos(restored.length);
+          setReply(restored);
+        }
+        if (attachmentsRef.current.length === 0 && (mergedAttachments[curKey]?.length ?? 0) > 0) {
+          const restoredAtts = mergedAttachments[curKey].map((a) => ({ ...a }));
+          attachmentsRef.current = restoredAtts;
+          setAttachments(restoredAtts);
+        }
+
+        if (Object.keys(loaded.queuedMsgsByRun).length > 0) {
+          setQueuedMsgsByRun((prev) => {
+            const merged = { ...loaded.queuedMsgsByRun, ...prev };
+            queuedMsgsByRunRef.current = merged;
+            return merged;
+          });
+        }
+        if (!userToggledFollowUpRef.current) {
+          followUpModeRef.current = loaded.followUpMode;
+          setFollowUpMode(loaded.followUpMode);
+        }
+      });
+      return () => {
+        alive = false;
+      };
+    }, [host.id]);
+
+    // Preserve per-thread composer drafts AND attachments across thread switches & restarts
     useEffect(() => {
       if (isOptimisticRun) return;
       const key = runId || "__blank__";
-      draftsByRunRef.current[key] = reply;
-    }, [reply, runId, isOptimisticRun]);
+      if (lastDraftKeyRef.current !== key) return;
+      if (reply) draftsByRunRef.current[key] = reply;
+      else delete draftsByRunRef.current[key];
+      if (attachments.length > 0) {
+        attachmentsByRunRef.current[key] = attachments.map((a) => ({ ...a }));
+      } else {
+        delete attachmentsByRunRef.current[key];
+      }
+      scheduleComposerPersist();
+    }, [reply, attachments, runId, isOptimisticRun, scheduleComposerPersist]);
 
     useEffect(() => {
       if (isOptimisticRun) return;
       const nextKey = runId || "__blank__";
       if (lastDraftKeyRef.current !== nextKey) {
+        const prevKey = lastDraftKeyRef.current;
+        const swapped = swapComposerRunState(
+          prevKey,
+          nextKey,
+          prevReplyRef.current,
+          attachmentsRef.current,
+          draftsByRunRef.current,
+          attachmentsByRunRef.current,
+        );
         lastDraftKeyRef.current = nextKey;
-        const restored = draftsByRunRef.current[nextKey] ?? "";
-        prevReplyRef.current = restored;
-        composerSelRef.current = restored.length;
-        setComposerSelPos(restored.length);
-        setReply(restored);
+        prevReplyRef.current = swapped.reply;
+        composerSelRef.current = swapped.reply.length;
+        setComposerSelPos(swapped.reply.length);
+        setReply(swapped.reply);
+        attachmentsRef.current = swapped.attachments;
+        setAttachments(swapped.attachments);
+        scheduleComposerPersist();
       }
-      setFollowUpMode("steer");
-    }, [runId, isOptimisticRun]);
+    }, [runId, isOptimisticRun, scheduleComposerPersist]);
 
     // Predictive next-prompt suggestion when idle after a completed turn
     useEffect(() => {
@@ -401,9 +527,12 @@ export const ThreadComposer = memo(
       };
     }, [host, runId, runStatus, hasSteps, lastStepId, lastStepFinishedAt, lastStepHasOutput]);
 
-    // Stop active voice recording automatically when app enters background
+    // Stop active voice recording automatically & flush persisted drafts when app enters background
     useEffect(() => {
       const sub = AppState.addEventListener("change", (nextState) => {
+        if (nextState === "background" || nextState === "inactive") {
+          flushComposerStateNow();
+        }
         if (nextState === "background" && recordingRef.current) {
           if (recTimerRef.current) {
             clearInterval(recTimerRef.current);
@@ -431,11 +560,12 @@ export const ThreadComposer = memo(
         }
       });
       return () => sub.remove();
-    }, [audioRecorder]);
+    }, [audioRecorder, flushComposerStateNow]);
 
-    // Stop active voice recording, delete temp file & clear timers on unmount so microphone/storage aren't leaked
+    // Stop active voice recording, flush drafts, delete temp file & clear timers on unmount so microphone/storage aren't leaked
     useEffect(() => {
       return () => {
+        flushComposerStateNow();
         startingRecRef.current = false;
         if (recTimerRef.current) {
           clearInterval(recTimerRef.current);
@@ -468,7 +598,7 @@ export const ThreadComposer = memo(
           lastRecUriRef.current = null;
         }
       };
-    }, [audioRecorder]);
+    }, [audioRecorder, flushComposerStateNow]);
 
     const toggleRaceProvider = (id: string) => {
       setRaceProviders((prev) => {
@@ -478,22 +608,79 @@ export const ThreadComposer = memo(
       });
     };
 
+    const resolveContextMentions = useCallback(
+      async (rawText: string, ctxDir: string): Promise<string> => {
+        const tokens = extractContextTokens(rawText);
+        if (tokens.length === 0) return rawText;
+        const blocks = await Promise.all(
+          tokens.map(async (tok): Promise<string> => {
+            try {
+              if (tok.kind === "diff") {
+                const ov = await duetApi.gitOverview(host, ctxDir);
+                if (ov.diff) {
+                  return `<git_diff branch="${ov.branch}">\n${ov.diff.slice(0, 6000)}\n</git_diff>`;
+                }
+              } else if (tok.kind === "terminal") {
+                const tail = await duetApi.terminalTail(host, { dir: ctxDir });
+                if (tail.output) {
+                  return `<terminal_tail>\n${tail.output.slice(-4000)}\n</terminal_tail>`;
+                }
+              } else if (tok.kind === "pr") {
+                const prRes = await duetApi.prsList(host, ctxDir);
+                const prs = Array.isArray(prRes?.prs) ? prRes.prs.slice(0, 8) : [];
+                if (prs.length > 0) {
+                  const lines = prs.map(
+                    (p) => `#${p.number} [${p.state}] ${p.title} (${p.head_ref || p.branch || ""})`,
+                  );
+                  return `<open_prs>\n${lines.join("\n")}\n</open_prs>`;
+                }
+              } else if (tok.kind === "file" && tok.path) {
+                const f = await duetApi.filesRead(host, tok.path, ctxDir);
+                if (f && !f.binary && typeof f.content === "string" && f.content.length > 0) {
+                  return formatResolvedFileContext(tok.path, f.content);
+                }
+              }
+            } catch {
+              // Ignore unreachable mention target and continue sending
+            }
+            return "";
+          }),
+        );
+        const nonEmpty = blocks.filter(Boolean);
+        return nonEmpty.length > 0 ? `${rawText}\n\n${nonEmpty.join("\n\n")}` : rawText;
+      },
+      [host],
+    );
+
     const dispatchSteer = useCallback(
-      async (full: string): Promise<boolean> => {
+      async (item: {
+        text: string;
+        attachments?: ParsedAttachment[];
+        provider?: string;
+        model?: string;
+        effort?: string;
+        mode?: string;
+      }): Promise<boolean> => {
         if (!runId) return false;
         setSending(true);
         onSetActionErr("");
+        const attLines = formatAttachmentLines(item.attachments ?? []);
+        const optimisticBody = attLines ? `${attLines}\n\n${item.text}`.trim() : item.text;
+        const effectiveProvider = item.provider || selectedProvider || defaultProvider;
         const tempId = onOptimisticSteer
-          ? onOptimisticSteer(runId, full, selectedProvider || defaultProvider)
+          ? onOptimisticSteer(runId, optimisticBody, effectiveProvider)
           : "";
         onScrollToBottom();
         try {
+          const ctxDir = runWorktreePath || runCwd || ".";
+          const resolvedText = await resolveContextMentions(item.text, ctxDir);
+          const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
           await duetApi.steerRun(host, runId, {
             note: full,
-            provider: selectedProvider || undefined,
-            model: selectedModel.trim() || undefined,
-            effort: selectedEffort || undefined,
-            mode: selectedMode,
+            provider: item.provider || selectedProvider || undefined,
+            model: (item.model ?? selectedModel).trim() || undefined,
+            effort: (item.effort ?? selectedEffort) || undefined,
+            mode: item.mode || selectedMode,
           });
           onRefresh();
           return true;
@@ -509,12 +696,15 @@ export const ThreadComposer = memo(
       },
       [
         runId,
+        runCwd,
+        runWorktreePath,
         host,
         selectedProvider,
         defaultProvider,
         selectedModel,
         selectedEffort,
         selectedMode,
+        resolveContextMentions,
         onOptimisticSteer,
         onRollbackOptimisticSteer,
         onRefresh,
@@ -555,7 +745,7 @@ export const ThreadComposer = memo(
       void dispatchSteer(nextMsg)
         .then((ok) => {
           if (ok) {
-            setQueuedMsgs((prev) => (prev[0] === nextMsg ? prev.slice(1) : prev));
+            setQueuedMsgs((prev) => prev.filter((item) => item.id !== nextMsg.id));
           } else {
             // Pause auto-retry for this run so a failed queued message stays intact without looping
             queuePausedRunRef.current = runId;
@@ -766,64 +956,44 @@ export const ThreadComposer = memo(
       sendingGuardRef.current = true;
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       updateReply("");
+      attachmentsRef.current = [];
       setAttachments([]);
+      delete draftsByRunRef.current[origDraftKey];
+      delete attachmentsByRunRef.current[origDraftKey];
+      scheduleComposerPersist();
 
       const restoreDraftIfEmpty = () => {
         draftsByRunRef.current[origDraftKey] = rawDraft;
-        if (!prevReplyRef.current) {
-          updateReply(rawDraft);
-        }
         if (draftAttachments.length > 0) {
-          setAttachments((cur) => (cur.length === 0 ? draftAttachments : cur));
+          attachmentsByRunRef.current[origDraftKey] = draftAttachments.map((a) => ({ ...a }));
         }
+        if (lastDraftKeyRef.current === origDraftKey) {
+          if (!prevReplyRef.current) {
+            updateReply(rawDraft);
+          }
+          if (draftAttachments.length > 0) {
+            setAttachments((cur) => {
+              if (cur.length === 0) {
+                const restored = draftAttachments.map((a) => ({ ...a }));
+                attachmentsRef.current = restored;
+                return restored;
+              }
+              return cur;
+            });
+          }
+        }
+        scheduleComposerPersist();
       };
 
       try {
-        // Resolve dynamic @diff / @terminal / @pr context mentions before sending
-        let resolvedText = text;
-        const ctxDir = runWorktreePath || runCwd || ".";
-        if (/(?:^|\s)@diff\b/.test(resolvedText)) {
-          try {
-            const ov = await duetApi.gitOverview(host, ctxDir);
-            if (ov.diff) {
-              resolvedText += `\n\n<git_diff branch="${ov.branch}">\n${ov.diff.slice(0, 6000)}\n</git_diff>`;
-            }
-          } catch {}
-        }
-        if (/(?:^|\s)@terminal\b/.test(resolvedText)) {
-          try {
-            const tail = await duetApi.terminalTail(host, { dir: ctxDir });
-            if (tail.output) {
-              resolvedText += `\n\n<terminal_tail>\n${tail.output.slice(-4000)}\n</terminal_tail>`;
-            }
-          } catch {}
-        }
-        if (/(?:^|\s)@pr\b/.test(resolvedText)) {
-          try {
-            const prRes = await duetApi.prsList(host, ctxDir);
-            const prs = Array.isArray(prRes?.prs) ? prRes.prs.slice(0, 8) : [];
-            if (prs.length > 0) {
-              const lines = prs.map(
-                (p) => `#${p.number} [${p.state}] ${p.title} (${p.head_ref || p.branch || ""})`,
-              );
-              resolvedText += `\n\n<open_prs>\n${lines.join("\n")}\n</open_prs>`;
-            }
-          } catch {}
-        }
-
-        const attLines = draftAttachments
-          .map((a) =>
-            a.path
-              ? `[Attached image "${a.name}" saved at: ${a.path}]`
-              : `[Attached image: ${a.name}](${a.url})`,
-          )
-          .join("\n");
-        const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
-
         if (!hasRun) {
           setSending(true);
           onSetActionErr("");
           try {
+            const ctxDir = runWorktreePath || runCwd || ".";
+            const resolvedText = await resolveContextMentions(text, ctxDir);
+            const attLines = formatAttachmentLines(draftAttachments);
+            const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
             if (raceMode) {
               await onStartRace({
                 workspace: draftWorkspace || "home",
@@ -857,10 +1027,26 @@ export const ThreadComposer = memo(
         }
         if (isBusy && followUpMode === "queue") {
           queuePausedRunRef.current = "";
-          setQueuedMsgs((prev) => [...prev, full]);
+          const queuedItem = makeQueuedItem(text, {
+            attachments: draftAttachments,
+            provider: selectedProvider || undefined,
+            model: selectedModel.trim() || undefined,
+            effort: selectedEffort || undefined,
+            mode: selectedMode,
+          });
+          setQueuedMsgs((prev) => [...prev, queuedItem]);
           return;
         }
-        const ok = await dispatchSteer(full);
+        // Active thread immediate steer: dispatchSteer shows optimistic bubble IMMEDIATELY
+        // and resolves @file/@diff/@terminal/@pr in parallel before sending.
+        const ok = await dispatchSteer({
+          text,
+          attachments: draftAttachments,
+          provider: selectedProvider || undefined,
+          model: selectedModel.trim() || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode,
+        });
         if (!ok) {
           restoreDraftIfEmpty();
         }
@@ -882,14 +1068,46 @@ export const ThreadComposer = memo(
         } catch {}
         const ok = await dispatchSteer(msg);
         if (ok) {
-          setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx));
+          setQueuedMsgs((prev) => prev.filter((item) => item.id !== msg.id));
         }
       } finally {
         queueDispatchInFlightRef.current = false;
       }
     };
 
+    const handleEditQueued = (idx: number) => {
+      const res = editQueuedItem(
+        queuedMsgs,
+        idx,
+        prevReplyRef.current,
+        attachmentsRef.current,
+        {
+          provider: selectedProvider || undefined,
+          model: selectedModel.trim() || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode,
+        },
+      );
+      if (!res) return;
+      void Haptics.selectionAsync();
+      setQueuedMsgs(res.nextQueue);
+      updateReply(res.editedText);
+      attachmentsRef.current = res.editedAttachments;
+      setAttachments(res.editedAttachments);
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => {
+        focusTimerRef.current = null;
+        composerInputRef.current?.focus();
+      }, 60);
+    };
+
+    const handleReorderQueued = (idx: number, delta: -1 | 1) => {
+      void Haptics.selectionAsync();
+      setQueuedMsgs((prev) => reorderQueuedItem(prev, idx, delta));
+    };
+
     const uploadPickedImage = async (source: "library" | "camera") => {
+      const targetDraftKey = lastDraftKeyRef.current;
       onSetActionErr("");
       try {
         if (source === "camera") {
@@ -954,10 +1172,24 @@ export const ThreadComposer = memo(
         }
         const uploaded = await duetApi.uploadImage(host, fname, b64);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        setAttachments((prev) => [
-          ...prev,
-          { name: uploaded.name || fname, url: uploaded.url, path: uploaded.path || undefined },
-        ]);
+        const newAtt: ParsedAttachment = {
+          name: uploaded.name || fname,
+          url: uploaded.url,
+          path: uploaded.path || undefined,
+        };
+        if (lastDraftKeyRef.current === targetDraftKey) {
+          setAttachments((prev) => {
+            const next = [...prev, newAtt];
+            attachmentsRef.current = next;
+            return next;
+          });
+        } else {
+          attachmentsByRunRef.current[targetDraftKey] = [
+            ...(attachmentsByRunRef.current[targetDraftKey] ?? []),
+            newAtt,
+          ];
+          scheduleComposerPersist();
+        }
       } catch (err) {
         onSetActionErr(err instanceof Error ? err.message : "Upload failed");
       } finally {
@@ -1151,6 +1383,7 @@ export const ThreadComposer = memo(
     }, []);
 
     const draftCodeBlocks = useMemo(() => extractDraftCodeBlocks(reply), [reply]);
+    const contextTokens = useMemo(() => extractContextTokens(reply), [reply]);
 
     const indentReplyListLine = useCallback((dir: 1 | -1) => {
       const cur = prevReplyRef.current;
@@ -1348,7 +1581,7 @@ export const ThreadComposer = memo(
               </Text>
               {queuedMsgs.map((qm, idx) => (
                 <View
-                  key={`qm-${idx}`}
+                  key={qm.id}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -1362,8 +1595,41 @@ export const ThreadComposer = memo(
                   }}
                 >
                   <Text style={{ flex: 1, fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
-                    {qm}
+                    {qm.attachments?.length ? `📎${qm.attachments.length} ` : ""}
+                    {qm.text || "(Image attachment)"}
                   </Text>
+                  {queuedMsgs.length > 1 && (
+                    <>
+                      <Pressable
+                        hitSlop={6}
+                        disabled={idx === 0}
+                        onPress={() => handleReorderQueued(idx, -1)}
+                        style={{ opacity: idx === 0 ? 0.3 : 1, paddingHorizontal: 2 }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: "700", color: theme.textMuted }}>
+                          ↑
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        hitSlop={6}
+                        disabled={idx === queuedMsgs.length - 1}
+                        onPress={() => handleReorderQueued(idx, 1)}
+                        style={{
+                          opacity: idx === queuedMsgs.length - 1 ? 0.3 : 1,
+                          paddingHorizontal: 2,
+                        }}
+                      >
+                        <Text style={{ fontSize: 12, fontWeight: "700", color: theme.textMuted }}>
+                          ↓
+                        </Text>
+                      </Pressable>
+                    </>
+                  )}
+                  <Pressable hitSlop={6} onPress={() => handleEditQueued(idx)}>
+                    <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.textSoft }}>
+                      Edit
+                    </Text>
+                  </Pressable>
                   <Pressable hitSlop={8} onPress={() => void sendQueuedNow(idx)}>
                     <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
                       Interrupt &amp; Send
@@ -1371,7 +1637,7 @@ export const ThreadComposer = memo(
                   </Pressable>
                   <Pressable
                     hitSlop={8}
-                    onPress={() => setQueuedMsgs((prev) => prev.filter((_, i) => i !== idx))}
+                    onPress={() => setQueuedMsgs((prev) => prev.filter((item) => item.id !== qm.id))}
                   >
                     <Text style={{ fontSize: 13, color: theme.textMuted, paddingHorizontal: 4 }}>
                       ×
@@ -1380,6 +1646,48 @@ export const ThreadComposer = memo(
                 </View>
               ))}
             </View>
+          )}
+
+          {contextTokens.length > 0 && (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.attStrip}
+              {...HORIZONTAL_SWIPE_LOCK_PROPS}
+            >
+              {contextTokens.map((tok) => {
+                const prefix =
+                  tok.kind === "file"
+                    ? "📄 "
+                    : tok.kind === "diff"
+                      ? "± "
+                      : tok.kind === "terminal"
+                        ? ">_ "
+                        : "⎇ ";
+                return (
+                  <Pressable
+                    key={tok.token}
+                    style={[
+                      styles.ctxPill,
+                      {
+                        borderColor: theme.accentBorder,
+                        backgroundColor: theme.accentBg,
+                      },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      updateReply(removeContextToken(reply, tok.token));
+                    }}
+                  >
+                    <Text style={[styles.ctxPillTxt, { color: theme.accent }]} numberOfLines={1}>
+                      {prefix}
+                      {tok.label}
+                    </Text>
+                    <Text style={[styles.ctxPillX, { color: theme.accent }]}>×</Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
           )}
 
           {attachments.length > 0 && (
@@ -1583,7 +1891,7 @@ export const ThreadComposer = memo(
                 <ScrollView
                   horizontal
                   showsHorizontalScrollIndicator={false}
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, minWidth: 0 }}
                   contentContainerStyle={styles.composerLeft}
                   {...HORIZONTAL_SWIPE_LOCK_PROPS}
                 >
@@ -1667,6 +1975,7 @@ export const ThreadComposer = memo(
                   <Pressable
                     style={[
                       styles.provChip,
+                      styles.modelChip,
                       { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
                     ]}
                     onPress={() => {
@@ -1674,7 +1983,11 @@ export const ThreadComposer = memo(
                       setPickerOpen(true);
                     }}
                   >
-                    <Text style={[styles.provTxt, { color: theme.text }]}>
+                    <Text
+                      style={[styles.provTxt, { color: theme.text }]}
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                    >
                       {!hasRun && raceMode
                         ? `Race (${Math.max(2, raceProviders.length)})`
                         : !hasRun && selectedWorkflow !== "quick"
@@ -1691,6 +2004,7 @@ export const ThreadComposer = memo(
                     <Pressable
                       style={[
                         styles.provChip,
+                        styles.followUpChip,
                         {
                           borderColor: followUpMode === "steer" ? theme.warn : theme.border,
                           backgroundColor:
@@ -1699,7 +2013,14 @@ export const ThreadComposer = memo(
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
-                        setFollowUpMode((m) => (m === "queue" ? "steer" : "queue"));
+                        userToggledFollowUpRef.current = true;
+                        setFollowUpMode((m) => {
+                          const next: FollowUpMode = m === "queue" ? "steer" : "queue";
+                          followUpModeRef.current = next;
+                          void saveFollowUpMode(next);
+                          scheduleComposerPersist();
+                          return next;
+                        });
                       }}
                     >
                       <Text
@@ -1707,6 +2028,7 @@ export const ThreadComposer = memo(
                           styles.provTxt,
                           { color: followUpMode === "steer" ? theme.warn : theme.textMuted },
                         ]}
+                        numberOfLines={1}
                       >
                         {followUpMode === "steer" ? "⚡ Steer" : "⏳ Queue"}
                       </Text>
@@ -1734,7 +2056,7 @@ export const ThreadComposer = memo(
                   </Pressable>
                 </ScrollView>
 
-                <View style={styles.composerRight}>
+                <View style={[styles.composerRight, { borderLeftColor: theme.border }]}>
                   {keyboardVisible && (
                     <Pressable
                       accessibilityLabel="Hide keyboard"
@@ -2028,10 +2350,21 @@ const styles = StyleSheet.create({
   },
   attThumb: { width: 22, height: 22, borderRadius: 5 },
   attName: { fontSize: 11.5, maxWidth: 110 },
+  ctxPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  ctxPillTxt: { fontSize: 11, fontFamily: MONO_FONT, fontWeight: "600", maxWidth: 150 },
+  ctxPillX: { fontSize: 12.5, fontWeight: "700", lineHeight: 14 },
   composerBox: {
     borderRadius: 16,
     borderWidth: 1,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingTop: 8,
     paddingBottom: 8,
     gap: 6,
@@ -2047,46 +2380,65 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
-  composerLeft: { flexDirection: "row", alignItems: "center", gap: 6 },
-  composerRight: { flexDirection: "row", alignItems: "center", gap: 6, marginLeft: 6 },
+  composerLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingRight: 10,
+  },
+  composerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginLeft: 6,
+    paddingLeft: 6,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
   composerStopBtn: {
-    height: 30,
-    paddingHorizontal: 10,
-    borderRadius: 15,
+    height: 28,
+    paddingHorizontal: 8,
+    borderRadius: 14,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
-  composerStopTxt: { fontSize: 11.5, fontWeight: "700" },
+  composerStopTxt: { fontSize: 11, fontWeight: "700" },
   toolBtn: {
-    height: 28,
-    paddingHorizontal: 9,
+    height: 27,
+    paddingHorizontal: 7,
     borderRadius: 999,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
-  toolTxt: { fontSize: 12, fontWeight: "500" },
+  toolTxt: { fontSize: 11.5, fontWeight: "500" },
   provChip: {
-    height: 28,
-    paddingHorizontal: 9,
+    height: 27,
+    paddingHorizontal: 7,
     borderRadius: 999,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
-  provTxt: { fontSize: 11.5, fontFamily: MONO_FONT },
+  modelChip: {
+    maxWidth: 118,
+  },
+  followUpChip: {
+    flexShrink: 0,
+    paddingHorizontal: 6,
+  },
+  provTxt: { fontSize: 11, fontFamily: MONO_FONT },
   sendBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
   },
   kbDismissBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",

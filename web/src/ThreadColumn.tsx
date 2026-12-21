@@ -8,10 +8,23 @@ import {
   InlinePrCard,
   type PrReference,
   extractPrReferences,
-  openInExternalBrowser,
   parsePrUrl,
   prCacheKey,
 } from "./PrCard";
+import { WIDTH_LABELS } from "./paneWidths";
+import {
+  type QueuedMessage,
+  parseThreadDraft,
+  queuedMessagePreview,
+  serializeThreadDraft,
+} from "./queuedMessages";
+import {
+  ThreadBoardDrawer,
+  ThreadShipDrawer,
+  clearThreadBoardCaches,
+  fetchCachedBoardNotes,
+} from "./ThreadShipBoardDrawers";
+import { TurnDiffDisclosure } from "./TurnDiffDisclosure";
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
 const PrPeekDrawer = lazy(() => import("./PrPeekDrawer"), { export: "PrPeekDrawer" });
 const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
@@ -30,7 +43,7 @@ import {
 import { EffortModePicker, ModelPicker } from "./ModelPicker";
 import { ProposedPlanCard, extractProposedPlan } from "./ProposedPlanCard";
 import { savePromptSnippet } from "./snippets";
-import { cancelSpringScroll, springScrollTo } from "./spring";
+import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, parseTaskStepsJson } from "./TaskProgressCard";
 import { loadAppearance } from "./themes";
@@ -53,27 +66,16 @@ import {
   type RunPromptRecord,
   SettleInfoResponse,
   UsageSummaryResponse,
-  VcsShipStatusResponse,
-  WorkflowFileInfo,
+  type VcsShipStatusResponse,
 } from "./types";
 
 const EMPTY_ARR: never[] = [];
-
-export const MODEL_PRESETS: Record<string, string[]> = {
-  claude: ["", "sonnet", "opus", "haiku"],
-  codex: ["", "gpt-5.4", "o3"],
-  gemini: ["", "gemini-2.5-pro", "gemini-2.5-flash"],
-  antigravity: ["", "gemini-4-neon", "gemini-4-argon", "gemini-2.5-pro", "claude-sonnet-4-6", "claude-opus-4-6"],
-};
 
 const COMPOSER_STASH_KEY = "duet.composerStash.v1";
 
 // Short-lived module caches to eliminate redundant HTTP storms during rapid workspace/thread switching
 const DIFFSTAT_TTL_MS = 8000;
 const diffStatCache = new Map<string, { ts: number; data: GitDiffStatResponse | null }>();
-const BOARD_TTL_MS = 10000;
-const boardListCache = new Map<string, { ts: number; notes: BoardNoteRecord[] }>();
-const boardListInFlight = new Map<string, Promise<BoardNoteRecord[]>>();
 const suggestPromptCache = new Map<string, string>();
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number) {
@@ -88,8 +90,7 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number) {
 
 export function clearThreadColumnCaches() {
   diffStatCache.clear();
-  boardListCache.clear();
-  boardListInFlight.clear();
+  clearThreadBoardCaches();
   suggestPromptCache.clear();
 }
 
@@ -149,13 +150,6 @@ function getCachedProjectContext(dir: string): Promise<ProjectContextResponse | 
   return promise;
 }
 
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
-
 export function statusMeta(status: string): { label: string; cls: string; icon: string } {
   if (status === "running") return { label: "Running", cls: "running", icon: "" };
   if (status === "waiting_approval") return { label: "Approval", cls: "warn", icon: "" };
@@ -213,229 +207,6 @@ function formatUsageLabel(inTok: number, outTok: number, costMicros: number): st
   return tokStr;
 }
 
-interface ParsedDiffFile {
-  path: string;
-  adds: number;
-  dels: number;
-  lines: string[];
-}
-
-function parseUnifiedDiffFiles(diff: string): ParsedDiffFile[] {
-  const lines = diff.split("\n");
-  const files: ParsedDiffFile[] = [];
-  let current: ParsedDiffFile | null = null;
-
-  const ensureCurrent = (path: string): ParsedDiffFile => {
-    const clean = path.replace(/^[ab]\//, "").trim() || "changes";
-    if (!current || current.path !== clean) {
-      current = { path: clean, adds: 0, dels: 0, lines: [] };
-      files.push(current);
-    }
-    return current;
-  };
-
-  for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      const m = line.match(/diff --git a\/.+ b\/(.+)$/);
-      const cur = ensureCurrent(m ? m[1] : "changes");
-      cur.lines.push(line);
-      continue;
-    }
-    if (line.startsWith("Modified regular file ") || line.startsWith("Added regular file ") || line.startsWith("Removed regular file ")) {
-      const m = line.match(/(?:Modified|Added|Removed) regular file ([^:]+):/);
-      const cur = ensureCurrent(m ? m[1] : "changes");
-      cur.lines.push(line);
-      continue;
-    }
-    if (line.startsWith("+++ ")) {
-      const p = line.slice(4).trim();
-      const cur = current ?? ensureCurrent(p !== "/dev/null" ? p : "changes");
-      if (p !== "/dev/null" && cur.path === "changes") {
-        cur.path = p.replace(/^[ab]\//, "");
-      }
-      cur.lines.push(line);
-      continue;
-    }
-    const cur = current ?? ensureCurrent("changes");
-    cur.lines.push(line);
-    if (line.startsWith("+") && !line.startsWith("+++")) cur.adds += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) cur.dels += 1;
-  }
-  return files;
-}
-
-function TurnDiffDisclosure(props: {
-  diff: string;
-  opId?: string;
-  projectFree?: boolean;
-  onRewind: (opId?: string) => void;
-  onCommit?: () => void;
-  onOpenFile?: (path: string) => void;
-  onOpenDiff?: () => void;
-}) {
-  const [open, setOpen] = createSignal(false);
-  const [expandedFile, setExpandedFile] = createSignal<string | null>(null);
-  const parsedFiles = createMemo(() => parseUnifiedDiffFiles(props.diff));
-  const stats = createMemo(() => {
-    let adds = 0;
-    let dels = 0;
-    for (const f of parsedFiles()) {
-      adds += f.adds;
-      dels += f.dels;
-    }
-    return { adds, dels, count: parsedFiles().length };
-  });
-
-  const basenameOf = (p: string) => {
-    const clean = p.replace(/^\/+/, "");
-    const seg = clean.split("/").filter(Boolean).pop();
-    return seg || p;
-  };
-
-  return (
-    <Show when={props.diff.trim().length > 0}>
-      <div class="turn-diff-wrap">
-        <div class="turn-diff-bar">
-          <button
-            type="button"
-            class="activity-toggle"
-            onClick={() => setOpen((v) => !v)}
-          >
-            <span class={`caret ${open() ? "open" : ""}`}>▸</span>
-            <span>
-              {stats().count === 1 ? "1 file" : `${stats().count} files`}
-            </span>
-            <span class="diff-plus">+{stats().adds}</span>
-            <span class="diff-minus">−{stats().dels}</span>
-          </button>
-          <Show when={!open() && parsedFiles().length > 0 && parsedFiles()[0].path !== "changes"}>
-            <div class="turn-diff-chips">
-              <For each={parsedFiles().slice(0, 4)}>
-                {(f) => (
-                  <button
-                    type="button"
-                    class="turn-diff-chip"
-                    title={`${f.path} (+${f.adds} −${f.dels}) — click to open`}
-                    onClick={() => {
-                      if (props.onOpenFile) props.onOpenFile(f.path);
-                      else {
-                        setExpandedFile(f.path);
-                        setOpen(true);
-                      }
-                    }}
-                  >
-                    {basenameOf(f.path)}
-                  </button>
-                )}
-              </For>
-              <Show when={parsedFiles().length > 4}>
-                <span class="turn-diff-more">+{parsedFiles().length - 4}</span>
-              </Show>
-            </div>
-          </Show>
-          <div class="turn-diff-acts">
-            <Show when={!props.projectFree && props.onOpenDiff}>
-              <button
-                type="button"
-                class="turn-diff-ghost-btn"
-                title="Open Git Diff pane beside this thread"
-                onClick={() => props.onOpenDiff?.()}
-              >
-                Diff ↗
-              </button>
-            </Show>
-            <Show when={!props.projectFree && props.onCommit}>
-              <button
-                type="button"
-                class="turn-diff-ghost-btn"
-                title="Review & commit these changes"
-                onClick={() => props.onCommit?.()}
-              >
-                Commit
-              </button>
-            </Show>
-            <button
-              type="button"
-              class="turn-diff-ghost-btn"
-              title={
-                props.opId
-                  ? `Restore jj operation ${props.opId}`
-                  : "Discard working-tree edits back to HEAD"
-              }
-              onClick={() => props.onRewind(props.opId)}
-            >
-              {props.opId ? `↺ ${props.opId.slice(0, 6)}` : "↺ Rewind"}
-            </button>
-          </div>
-        </div>
-        <Show when={open()}>
-          <div class="turn-diff-files">
-            <For each={parsedFiles()}>
-              {(f) => {
-                const isOpen = () => expandedFile() === f.path || parsedFiles().length === 1;
-                return (
-                  <div class="turn-diff-file-item">
-                    <div class="turn-diff-file-row">
-                      <button
-                        type="button"
-                        class="turn-diff-file-hit"
-                        onClick={() =>
-                          setExpandedFile((cur) => (cur === f.path ? null : f.path))
-                        }
-                      >
-                        <span class={`caret ${isOpen() ? "open" : ""}`}>▸</span>
-                        <span class="turn-diff-file-path">{f.path}</span>
-                        <span class="diff-plus">+{f.adds}</span>
-                        <span class="diff-minus">−{f.dels}</span>
-                      </button>
-                      <Show when={props.onOpenFile && f.path !== "changes"}>
-                        <button
-                          type="button"
-                          class="turn-diff-open-btn"
-                          title={`Open ${f.path} in Files pane`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            props.onOpenFile?.(f.path);
-                          }}
-                        >
-                          Open
-                        </button>
-                      </Show>
-                    </div>
-                    <Show when={isOpen()}>
-                      <div class="turn-diff-box">
-                        <For each={f.lines.slice(0, 140)}>
-                          {(line) => (
-                            <div
-                              class={`diff-line ${
-                                line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
-                                  ? "dl-file"
-                                  : line.startsWith("@@")
-                                    ? "dl-hunk"
-                                    : line.startsWith("+")
-                                      ? "dl-add"
-                                      : line.startsWith("-")
-                                        ? "dl-del"
-                                        : "dl-ctx"
-                              }`}
-                            >
-                              {line || " "}
-                            </div>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
-        </Show>
-      </div>
-    </Show>
-  );
-}
-
 export interface SideChatSummaryItem {
   id: string;
   title: string;
@@ -451,7 +222,6 @@ let activeFindOwner: symbol | null = null;
 export interface ThreadPaneProps {
   detail: RunDetailResponse;
   providers: ProviderStatus[];
-  workflows: WorkflowFileInfo[];
   focused: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
@@ -469,7 +239,8 @@ export interface ThreadPaneProps {
   onToggleInfoDrawer?: () => void;
   onCloseInfoDrawer?: () => void;
   remoteConnections?: ConnectionRecord[];
-  queuedMessages?: string[];
+  queuedMessages?: QueuedMessage[];
+  skipFirstTurnEntrance?: boolean;
   usageSummary?: UsageSummaryResponse | null;
   soundEnabled?: boolean;
   keybinds?: KeybindMap;
@@ -550,7 +321,7 @@ export interface ThreadPaneProps {
   onAutoHandoff?: () => void;
   onExportRun: () => void;
   onHandoffRun: (connectionId: string) => void;
-  onQueueMessage: (text: string) => void;
+  onQueueMessage: (item: Omit<QueuedMessage, "id"> & { id?: string }) => void;
   onRemoveQueued: (index: number) => void;
   onSendQueuedNow: (index: number) => void;
   onBuiltinCommand: (cmd: BuiltinSlashCommand, arg: string) => void;
@@ -564,7 +335,6 @@ export interface ThreadPaneProps {
   threadBudgetMicros?: number;
   onOpenGuestShare?: (runId: string, title: string) => void;
   onMarkUnread?: (runId: string) => void;
-  onMoveWorkspace?: (runId: string, ws: string) => void;
   onRefreshRuns?: () => void;
   onReorderQueued?: (fromIndex: number, toIndex: number) => void;
   sendShortcut?: "enter" | "mod-enter";
@@ -573,25 +343,33 @@ export interface ThreadPaneProps {
 export function ThreadPane(props: ThreadPaneProps) {
   const draftKeyFor = (rid: string) => `duet.thread.draft.${rid}`;
   const draftStorageKey = () => draftKeyFor(props.detail.run.id);
-  const loadSavedDraft = (rid = props.detail.run.id) => {
+  const loadSavedDraft = (rid = props.detail.run.id): { text: string; tags: ContextTag[] } => {
     try {
-      return localStorage.getItem(draftKeyFor(rid)) || "";
+      return parseThreadDraft(localStorage.getItem(draftKeyFor(rid)));
     } catch {
-      return "";
+      return { text: "", tags: [] };
     }
   };
-  const [composerText, setComposerText] = createSignal(loadSavedDraft());
-  const [composerTags, setComposerTags] = createSignal<ContextTag[]>([]);
+  const initialDraft = loadSavedDraft();
+  const [composerText, setComposerText] = createSignal(initialDraft.text);
+  const [composerTags, setComposerTags] = createSignal<ContextTag[]>(initialDraft.tags);
   const [attachPulse, setAttachPulse] = createSignal(0);
   const [voiceInterim, setVoiceInterim] = createSignal("");
   const [optimisticMsg, setOptimisticMsg] = createSignal<{
     text: string;
     attachments: ParsedAttachment[];
+    sentAt: number;
   } | null>(null);
   const [sendError, setSendError] = createSignal("");
   let hydratedRunId = props.detail.run.id;
   let hydratedStepIds = new Set(props.detail.steps.map((s) => s.step_id));
   let hydratedMaxSeq = props.detail.steps.reduce((m, s) => Math.max(m, s.seq), 0);
+  let lastOptimisticSentAt = 0;
+  const alreadyPoppedStepIds = new Set<string>();
+  const [expandedActivitySteps, setExpandedActivitySteps] = createSignal<Record<string, boolean>>({});
+  const setStepActivityExpanded = (stepId: string, open: boolean) => {
+    setExpandedActivitySteps((prev) => ({ ...prev, [stepId]: open }));
+  };
   const [composerProvider, setComposerProvider] = createSignal(
     props.detail.steps[0]?.provider || props.defaultProvider,
   );
@@ -620,10 +398,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     } catch {}
   };
 
-  // Debounce unsent per-thread draft persistence (~350ms) & clear optimistic bubble once server step arrives
+  // Debounce unsent per-thread draft (text + tags) persistence (~350ms) & clear optimistic bubble once server step arrives
   createEffect(
-    () => [props.detail.run.id, composerText()] as const,
-    ([runId, txt]) => {
+    () => [props.detail.run.id, composerText(), composerTags()] as const,
+    ([runId, txt, tags]) => {
       // Ignore stale composerText() during a run.id transition until the switch effect loads runId's draft.
       if (runId !== loadedDraftRunId) return;
       const key = draftKeyFor(runId);
@@ -631,7 +409,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         flushPendingDraft();
       }
       pendingDraftKey = key;
-      pendingDraftVal = txt;
+      pendingDraftVal = serializeThreadDraft(txt, tags);
       if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
       draftSaveTimer = window.setTimeout(() => {
         flushPendingDraft();
@@ -639,9 +417,32 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
   createEffect(
+    () => true,
+    () => {
+      const onPageHide = () => flushPendingDraft();
+      window.addEventListener("pagehide", onPageHide);
+      return () => {
+        window.removeEventListener("pagehide", onPageHide);
+        flushPendingDraft();
+      };
+    },
+  );
+
+  createEffect(
     () => props.detail.steps.length,
     () => {
-      if (optimisticMsg()) setOptimisticMsg(null);
+      const opt = optimisticMsg();
+      if (opt) {
+        // If the optimistic bubble already played most of its 300ms pop-up animation,
+        // mark the newly arrived server step so it settles smoothly without double-bouncing.
+        const elapsed = performance.now() - opt.sentAt;
+        if (elapsed >= 220) {
+          const list = props.detail.steps;
+          const newest = list.length > 0 ? list[list.length - 1] : null;
+          if (newest) alreadyPoppedStepIds.add(newest.step_id);
+        }
+        setOptimisticMsg(null);
+      }
     },
   );
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
@@ -724,7 +525,8 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (prev && id !== prev) {
         flushPendingDraft();
         loadedDraftRunId = id;
-        setComposerTags([]);
+        const restored = loadSavedDraft(id);
+        setComposerTags(restored.tags);
         setOptimisticMsg(null);
         setReplyingTo(null);
         setVisibleTurnLimit(12);
@@ -732,7 +534,8 @@ export function ThreadPane(props: ThreadPaneProps) {
         setSelectionPop(null);
         setGhostSuggestion("");
         setApprovalNotes({});
-        setComposerText(loadSavedDraft(id));
+        setExpandedActivitySteps({});
+        setComposerText(restored.text);
         setComposerProvider(props.detail.steps[0]?.provider || props.defaultProvider);
         setComposerModel(props.detail.steps[0]?.model || "");
         setComposerEffort(props.detail.run.effort || "");
@@ -1067,13 +870,6 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const [shipOpen, setShipOpen] = createSignal(false);
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
-  const [shipCommitMsg, setShipCommitMsg] = createSignal("");
-  const [shipPrTitle, setShipPrTitle] = createSignal("");
-  const [shipPrBody, setShipPrBody] = createSignal("");
-  const [shipPrBase, setShipPrBase] = createSignal("");
-  const [shipPrDraft, setShipPrDraft] = createSignal(false);
-  const [shipBusy, setShipBusy] = createSignal(false);
-  const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
   const [peekingPr, setPeekingPr] = createSignal<PrReference | null>(null);
   const [peekFromInfo, setPeekFromInfo] = createSignal(false);
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
@@ -1330,6 +1126,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   let lastStreamSig = -1;
   let programmaticScrollUntil = 0;
   let lastProgrammaticScrollTop = 0;
+  let lastObservedScrollHeight = 0;
   let userScrollIntentUntil = 0;
   let touchLastY: number | null = null;
   const [hasUnreadBelow, setHasUnreadBelow] = createSignal(false);
@@ -1344,9 +1141,16 @@ export function ThreadPane(props: ThreadPaneProps) {
   };
   const pinStreamToBottom = () => {
     if (!streamRef || isInactive() || !stickBottom()) return;
-    programmaticScrollUntil = performance.now() + 180;
+    // If a followBottom spring is already smoothly gliding to the bottom, let it chase
+    // the growing scrollHeight at native refresh rate instead of snapping abruptly.
+    if (isSpringScrolling(streamRef, "top")) {
+      lastObservedScrollHeight = streamRef.scrollHeight;
+      return;
+    }
+    programmaticScrollUntil = performance.now() + 200;
     streamRef.scrollTop = streamRef.scrollHeight;
     lastProgrammaticScrollTop = streamRef.scrollTop;
+    lastObservedScrollHeight = streamRef.scrollHeight;
   };
   const schedulePinBottom = () => {
     if (pinBottomRaf !== null || !streamRef || isInactive() || !stickBottom()) return;
@@ -1354,6 +1158,34 @@ export function ThreadPane(props: ThreadPaneProps) {
       pinBottomRaf = null;
       pinStreamToBottom();
     });
+  };
+  const glideToBottom = (omega = 34) => {
+    setStickBottom(true);
+    setHasUnreadBelow(false);
+    cancelPinBottom();
+    const runGlide = () => {
+      const el = streamRef;
+      if (!el || isInactive()) return;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      programmaticScrollUntil = performance.now() + 450;
+      lastProgrammaticScrollTop = el.scrollTop;
+      lastObservedScrollHeight = el.scrollHeight;
+      springScrollTo(el, "top", target, {
+        omega,
+        followBottom: true,
+        onFrame: (pos) => {
+          programmaticScrollUntil = performance.now() + 240;
+          lastProgrammaticScrollTop = pos;
+          lastObservedScrollHeight = el.scrollHeight;
+        },
+        onComplete: () => {
+          programmaticScrollUntil = performance.now() + 140;
+          lastProgrammaticScrollTop = el.scrollTop;
+          lastObservedScrollHeight = el.scrollHeight;
+        },
+      });
+    };
+    requestAnimationFrame(runGlide);
   };
   const unstickForUser = (intentMs = 450) => {
     cancelSpringScroll(streamRef, "top");
@@ -1567,64 +1399,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     () => composerMode() === "conductor" || run().interaction_mode === "conductor",
   );
   const [boardOpen, setBoardOpen] = createSignal(false);
-  const [boardTab, setBoardTab] = createSignal<"board" | "memory">("board");
   const [boardNotes, setBoardNotes] = createSignal<BoardNoteRecord[]>([]);
-  const [boardDraft, setBoardDraft] = createSignal("");
-  const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
-  const [memoryDraft, setMemoryDraft] = createSignal("");
-  const [memoryDirty, setMemoryDirty] = createSignal(false);
-  const [memorySaving, setMemorySaving] = createSignal(false);
-  const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
 
-  const loadBoardOnly = async (rid: string) => {
-    try {
-      const notes = await api.runBoardList(rid).catch(() => [] as BoardNoteRecord[]);
-      if (run().id !== rid) return;
-      setBoundedMap(boardListCache, rid, { ts: Date.now(), notes }, 64);
-      setBoardNotes(notes);
-    } catch {}
-  };
-
-  const loadMemoryOnly = async (ws: string) => {
-    try {
-      const mem = await api.memoryGet(ws).catch(() => null);
-      if ((run().workspace || "home") !== ws) return;
-      if (mem && !memoryDirty()) setMemoryDraft(mem.content || "");
-    } catch {}
-  };
-
-  const loadBoardAndMemory = async () => {
-    await Promise.all([loadBoardOnly(run().id), loadMemoryOnly(run().workspace || "home")]);
-  };
-
-  // Load board + memory when opening drawer or switching thread/workspace (never clobber unsaved memoryDraft on SSE ticks)
-  createEffect(
-    () => (boardOpen() ? `${run().id}|${run().workspace || "home"}` : ""),
-    (key) => {
-      if (!key) return;
-      setMemoryDirty(false);
-      const sep = key.indexOf("|");
-      const rid = key.slice(0, sep);
-      const ws = key.slice(sep + 1);
-      void loadBoardOnly(rid);
-      void loadMemoryOnly(ws);
-    },
-  );
-
-  // Debounced board refresh on new events while drawer is open (does not overwrite memoryDraft)
-  createEffect(
-    () => (boardOpen() ? `${run().id}:${props.detail.events.length}` : ""),
-    (key) => {
-      if (!key) return;
-      const rid = key.slice(0, key.indexOf(":"));
-      const timer = window.setTimeout(() => {
-        if (boardOpen() && run().id === rid) void loadBoardOnly(rid);
-      }, 800);
-      return () => window.clearTimeout(timer);
-    },
-  );
-
-  // Also fetch board count quietly when in Conductor mode or subagents exist (deduped & scalar-keyed)
+  // Fetch board count quietly when in Conductor mode or subagents exist (deduped & scalar-keyed)
   createEffect(
     () => {
       if (isInactive()) return "";
@@ -1636,26 +1413,8 @@ export function ThreadPane(props: ThreadPaneProps) {
     (key) => {
       if (!key) return;
       const rid = key.slice(0, key.indexOf(":"));
-      const cached = boardListCache.get(rid);
-      if (cached && Date.now() - cached.ts < BOARD_TTL_MS) {
-        setBoardNotes(cached.notes);
-        return;
-      }
       let cancelled = false;
-      let req = boardListInFlight.get(rid);
-      if (!req) {
-        req = api
-          .runBoardList(rid)
-          .then((notes) => {
-            setBoundedMap(boardListCache, rid, { ts: Date.now(), notes }, 64);
-            return notes;
-          })
-          .finally(() => {
-            boardListInFlight.delete(rid);
-          });
-        boardListInFlight.set(rid, req);
-      }
-      void req
+      void fetchCachedBoardNotes(rid)
         .then((notes) => {
           if (!cancelled) setBoardNotes(notes);
         })
@@ -1665,42 +1424,6 @@ export function ThreadPane(props: ThreadPaneProps) {
       };
     },
   );
-
-  const submitBoardNote = async () => {
-    const text = boardDraft().trim();
-    const files = boardFilesDraft().trim();
-    if (!text && !files) return;
-    try {
-      const created = await api.runBoardPost(run().id, {
-        author: "user",
-        topic: files ? "file_claim" : "note",
-        content: text || `Claimed ${files}`,
-        files,
-      });
-      setBoardNotes((prev) => [...prev, created]);
-      setBoardDraft("");
-      setBoardFilesDraft("");
-    } catch {}
-  };
-
-  const saveProjectMemory = async () => {
-    setMemorySaving(true);
-    setMemorySavedMsg("");
-    try {
-      await api.memorySave({
-        workspace: run().workspace || "home",
-        cwd: run().cwd || "",
-        content: memoryDraft(),
-      });
-      setMemoryDirty(false);
-      setMemorySavedMsg("Saved");
-      window.setTimeout(() => setMemorySavedMsg(""), 1600);
-    } catch {
-      setMemorySavedMsg("Failed");
-    } finally {
-      setMemorySaving(false);
-    }
-  };
 
   createEffect(
     () => {
@@ -1742,13 +1465,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const smoothScrollToBottom = () => {
-    setStickBottom(true);
-    setHasUnreadBelow(false);
-    requestAnimationFrame(() => {
-      if (!streamRef) return;
-      programmaticScrollUntil = performance.now() + 360;
-      streamRef.scrollTo({ top: streamRef.scrollHeight, behavior: "smooth" });
-    });
+    glideToBottom(32);
   };
 
   const scrollToLastUserMessage = (): boolean => {
@@ -1804,6 +1521,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
+  // Re-pin to bottom whenever a warm workspace or overview becomes visible again while stickBottom is true.
+  createEffect(
+    () => !isInactive() && stickBottom(),
+    (activeAndPinned) => {
+      if (!activeAndPinned || !streamRef) return;
+      schedulePinBottom();
+    },
+  );
+
   // Keep viewport pinned to bottom whenever inner content grows OR outer stream viewport shrinks
   // (e.g. TaskProgressCard / QueueStrip appearing above composer, tall screenshots decoding,
   // or live activity peek lines expanding) while stickBottom is true.
@@ -1813,7 +1539,8 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (!visibleRid || !streamRef || !streamInnerRef || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver(() => {
         if (!streamRef || autoLoadingHistory || isInactive()) return;
-        if (performance.now() < programmaticScrollUntil) return;
+        if (performance.now() < userScrollIntentUntil) return;
+        if (isSpringScrolling(streamRef, "top")) return;
         if (stickBottom() && streamRef.clientHeight > 0) {
           schedulePinBottom();
         }
@@ -1959,16 +1686,21 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!streamRef) return;
     const now = performance.now();
     const curTop = streamRef.scrollTop;
-    const scrolledUpPastProgrammatic = curTop < lastProgrammaticScrollTop - 8;
-    const inProgrammatic = now < programmaticScrollUntil && !scrolledUpPastProgrammatic;
-    // Fast-path: ignore scroll events fired by our own pinStreamToBottom() to avoid
-    // synchronous scrollHeight/clientHeight forced layout and turn-rail scans during mount.
-    if (inProgrammatic && stickBottom() && !selectionPop()) return;
-    if (selectionPop()) setSelectionPop(null);
     const curHeight = streamRef.scrollHeight;
     const curClientH = streamRef.clientHeight;
+    const heightShrank = lastObservedScrollHeight > 0 && curHeight < lastObservedScrollHeight - 4;
+    if (heightShrank) {
+      // Passive shrink clamped scrollTop downward — never misclassify as user scrolling up.
+      lastProgrammaticScrollTop = Math.min(lastProgrammaticScrollTop, curTop);
+    }
+    lastObservedScrollHeight = curHeight;
     const dist = curHeight - curTop - curClientH;
     const atBottom = dist < 72;
+    const scrolledUpPastProgrammatic = !atBottom && !heightShrank && curTop < lastProgrammaticScrollTop - 8;
+    const inProgrammatic = now < programmaticScrollUntil && !scrolledUpPastProgrammatic;
+    // Fast-path: ignore scroll events fired by our own pinStreamToBottom() or followBottom spring.
+    if (inProgrammatic && stickBottom() && !selectionPop()) return;
+    if (selectionPop()) setSelectionPop(null);
 
     // Only unstick from the bottom when the user genuinely initiated an upward scroll
     // (wheel, touch drag, scrollbar thumb drag, or PageUp/ArrowUp/Home). Passive layout
@@ -2046,16 +1778,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     const trimmed = visibleTurnLimit() > 12;
     if (trimmed) {
       setVisibleTurnLimit(10);
-    }
-    const scrollNow = () => {
-      const el = streamRef;
-      if (!el) return;
-      springScrollTo(el, "top", Math.max(0, el.scrollHeight - el.clientHeight), { omega: 38 });
-    };
-    if (trimmed) {
-      requestAnimationFrame(() => requestAnimationFrame(scrollNow));
+      requestAnimationFrame(() => glideToBottom(38));
     } else {
-      scrollNow();
+      glideToBottom(38);
     }
   };
 
@@ -2571,89 +2296,10 @@ export function ThreadPane(props: ThreadPaneProps) {
     }
   };
 
-  const openShipDrawer = async () => {
+  const openShipDrawer = () => {
     setMoreMenuOpen(false);
     setSettleOpen(false);
-    setShipMsg(null);
     setShipOpen(true);
-    if (!shipPrTitle()) setShipPrTitle(displayTitle().slice(0, 72));
-    try {
-      const dir = run().worktree_path || run().cwd || ".";
-      const st = await api.vcsShipStatus(dir);
-      setShipStatus(st);
-    } catch {
-      setShipStatus(null);
-    }
-  };
-
-  const fillPrDescriptionFromThread = () => {
-    const lastOut = latestOutputText().trim();
-    if (!lastOut) {
-      setShipPrBody(`## Summary\n\n- ${displayTitle()}\n`);
-      return;
-    }
-    const clipped = lastOut.length > 1600 ? `${lastOut.slice(0, 1600).trimEnd()}\n…` : lastOut;
-    setShipPrBody(`## Summary\n\n${clipped}`);
-  };
-
-  const submitShipCommit = async () => {
-    const msg = shipCommitMsg().trim();
-    if (!msg) return;
-    setShipBusy(true);
-    setShipMsg(null);
-    try {
-      const dir = run().worktree_path || run().cwd || ".";
-      const res = await api.vcsCommit(dir, msg);
-      if (res.ok) {
-        setShipCommitMsg("");
-        setShipMsg({ ok: true, text: res.output || "Committed cleanly." });
-        setShipStatus(await api.vcsShipStatus(dir));
-      } else {
-        setShipMsg({ ok: false, text: res.error || "Commit failed" });
-      }
-    } catch (err) {
-      setShipMsg({ ok: false, text: err instanceof Error ? err.message : "Commit failed" });
-    } finally {
-      setShipBusy(false);
-    }
-  };
-
-  const submitShipPr = async () => {
-    const title = shipPrTitle().trim();
-    if (!title) return;
-    setShipBusy(true);
-    setShipMsg(null);
-    try {
-      const dir = run().worktree_path || run().cwd || ".";
-      const list = steps();
-      const lastStepId = list.length > 0 ? list[list.length - 1].step_id : "";
-      const res = await api.vcsPrCreate({
-        cwd: dir,
-        title,
-        body: shipPrBody().trim(),
-        draft: shipPrDraft(),
-        base: shipPrBase().trim(),
-        run_id: run().id,
-        step_id: lastStepId,
-      });
-      if (res.ok) {
-        setShipMsg({ ok: true, text: "Pull Request created", url: res.url });
-        setShipPrBody("");
-        props.onNotify?.("Pull Request created");
-        const parsed = res.url ? parsePrUrl(res.url) : null;
-        if (parsed) {
-          setShipOpen(false);
-          setPeekingPr({ ...parsed, titleHint: title, draftHint: shipPrDraft() });
-        }
-        setShipStatus(await api.vcsShipStatus(dir));
-      } else {
-        setShipMsg({ ok: false, text: res.error || "Failed creating PR" });
-      }
-    } catch (err) {
-      setShipMsg({ ok: false, text: err instanceof Error ? err.message : "Failed creating PR" });
-    } finally {
-      setShipBusy(false);
-    }
   };
 
   const focusComposerTextarea = () => {
@@ -2673,94 +2319,44 @@ export function ThreadPane(props: ThreadPaneProps) {
     return base === "queue" ? "steer" : "queue";
   };
 
-  const handleSendWithText = (rawText: string, opts?: { invertFollowUp?: boolean }) => {
-    const note = rawText.trim();
-    if (!note) return;
+  const dispatchComposerMessage = (params: {
+    note: string;
+    tags: ContextTag[];
+    invertFollowUp?: boolean;
+    restoreOnError: () => void;
+  }) => {
     const targetRunId = run().id;
-    const prevComposerText = composerText();
-    setSendError("");
-    recordPromptHistory(note);
-    setGhostSuggestion("");
-    const running = isActiveRun();
-    const mode = resolveSendMode(Boolean(opts?.invertFollowUp));
-    if (running && mode === "queue") {
-      setStickBottom(true);
-      props.onQueueMessage(note);
-      return;
-    }
-    setOptimisticMsg({ text: note, attachments: [] });
-    smoothScrollToBottom();
-    const invokeSteer = () =>
-      Promise.resolve()
-        .then(() =>
-          props.onSteer(note, composerProvider(), composerModel(), composerEffort(), composerMode()),
-        )
-        .catch((err) => {
-          if (run().id !== targetRunId) return;
-          setOptimisticMsg(null);
-          if (!composerText().trim()) {
-            setComposerText(prevComposerText || note);
-          }
-          setSendError(err instanceof Error ? err.message : "Failed to send message");
-        });
-    if (running && mode === "steer") {
-      void api
-        .cancelRun(targetRunId)
-        .catch(() => {})
-        .finally(() => {
-          if (run().id !== targetRunId) return;
-          void invokeSteer();
-        });
-    } else {
-      void invokeSteer();
-    }
-  };
-
-  const handleSend = (opts?: { invertFollowUp?: boolean }) => {
-    const prevText = composerText();
-    const prevTags = composerTags();
-    const prevReply = replyingTo();
-    const note = prevText.trim();
-    if (!note && prevTags.length === 0) return;
-    const targetRunId = run().id;
-    const effectiveNote = prevReply
-      ? `> Replying to: "${prevReply.excerpt}"\n\n${note}`
-      : note;
-    setSendError("");
-    recordPromptHistory(note);
-    setComposerText("");
-    setComposerTags([]);
-    setReplyingTo(null);
-    setGhostSuggestion("");
-    if (draftSaveTimer !== null) {
-      window.clearTimeout(draftSaveTimer);
-      draftSaveTimer = null;
-    }
-    pendingDraftKey = "";
-    pendingDraftVal = "";
-    try {
-      localStorage.removeItem(draftKeyFor(targetRunId));
-    } catch {}
     const cwd = run().cwd || ".";
     const running = isActiveRun();
-    const mode = resolveSendMode(Boolean(opts?.invertFollowUp));
+    const mode = resolveSendMode(Boolean(params.invertFollowUp));
     const shouldQueue = running && mode === "queue";
     const shouldInterruptSteer = running && mode === "steer";
-    if (!shouldQueue) {
-      setOptimisticMsg({
-        text: effectiveNote,
-        attachments: tagsToParsedAttachments(prevTags),
-      });
-      smoothScrollToBottom();
-    } else {
+    setSendError("");
+    recordPromptHistory(params.note);
+    setGhostSuggestion("");
+    if (shouldQueue) {
       setStickBottom(true);
+      props.onQueueMessage({
+        text: params.note,
+        tags: params.tags.length > 0 ? params.tags : undefined,
+        provider: composerProvider(),
+        model: composerModel(),
+        effort: composerEffort(),
+        mode: composerMode(),
+      });
+      return;
     }
-    const restoreDraftOnError = (err: unknown) => {
+    lastOptimisticSentAt = performance.now();
+    setOptimisticMsg({
+      text: params.note,
+      attachments: tagsToParsedAttachments(params.tags),
+      sentAt: lastOptimisticSentAt,
+    });
+    smoothScrollToBottom();
+    const handleFailure = (err: unknown) => {
       if (run().id !== targetRunId) return;
       setOptimisticMsg(null);
-      setComposerText(prevText);
-      setComposerTags(prevTags);
-      setReplyingTo(prevReply);
+      params.restoreOnError();
       setSendError(err instanceof Error ? err.message : "Failed to send message");
     };
     const invokeSteer = (finalText: string) =>
@@ -2774,13 +2370,15 @@ export function ThreadPane(props: ThreadPaneProps) {
             composerMode(),
           ),
         )
-        .catch(restoreDraftOnError);
-    void buildTaggedPrompt(effectiveNote, prevTags, cwd)
+        .catch(handleFailure);
+    const preparePrompt =
+      params.tags.length > 0
+        ? buildTaggedPrompt(params.note, params.tags, cwd)
+        : Promise.resolve(params.note);
+    void preparePrompt
       .then((finalText) => {
         if (run().id !== targetRunId) return;
-        if (shouldQueue) {
-          props.onQueueMessage(finalText);
-        } else if (shouldInterruptSteer) {
+        if (shouldInterruptSteer) {
           void api
             .cancelRun(targetRunId)
             .catch(() => {})
@@ -2792,7 +2390,57 @@ export function ThreadPane(props: ThreadPaneProps) {
           void invokeSteer(finalText);
         }
       })
-      .catch(restoreDraftOnError);
+      .catch(handleFailure);
+  };
+
+  const handleSendWithText = (rawText: string, opts?: { invertFollowUp?: boolean }) => {
+    const note = rawText.trim();
+    if (!note) return;
+    const prevComposerText = composerText();
+    dispatchComposerMessage({
+      note,
+      tags: [],
+      invertFollowUp: opts?.invertFollowUp,
+      restoreOnError: () => {
+        if (!composerText().trim()) {
+          setComposerText(prevComposerText || note);
+        }
+      },
+    });
+  };
+
+  const handleSend = (opts?: { invertFollowUp?: boolean }) => {
+    const prevText = composerText();
+    const prevTags = composerTags();
+    const prevReply = replyingTo();
+    const note = prevText.trim();
+    if (!note && prevTags.length === 0) return;
+    const targetRunId = run().id;
+    const effectiveNote = prevReply
+      ? `> Replying to: "${prevReply.excerpt}"\n\n${note}`
+      : note;
+    setComposerText("");
+    setComposerTags([]);
+    setReplyingTo(null);
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    pendingDraftKey = "";
+    pendingDraftVal = "";
+    try {
+      localStorage.removeItem(draftKeyFor(targetRunId));
+    } catch {}
+    dispatchComposerMessage({
+      note: effectiveNote,
+      tags: prevTags,
+      invertFollowUp: opts?.invertFollowUp,
+      restoreOnError: () => {
+        setComposerText(prevText);
+        setComposerTags(prevTags);
+        setReplyingTo(prevReply);
+      },
+    });
   };
 
   const reorderQueuedItem = (fromIdx: number, toIdx: number) => {
@@ -4340,302 +3988,35 @@ export function ThreadPane(props: ThreadPaneProps) {
 
       {/* Collapsible Shared Blackboard & Persistent Project Memory Drawer */}
       <Show when={boardOpen() && !props.overviewMode}>
-        <div class="conductor-drawer">
-          <div class="conductor-drawer-head">
-            <div class="seg-group slim">
-              <button
-                type="button"
-                class={`seg-btn ${boardTab() === "board" ? "active" : ""}`}
-                onClick={() => setBoardTab("board")}
-              >
-                Blackboard ({boardNotes().length})
-              </button>
-              <button
-                type="button"
-                class={`seg-btn ${boardTab() === "memory" ? "active" : ""}`}
-                onClick={() => {
-                  setBoardTab("memory");
-                  void loadBoardAndMemory();
-                }}
-              >
-                Project Memory (/{run().workspace || "home"})
-              </button>
-            </div>
-            <button type="button" class="icon-btn" aria-label="Close blackboard drawer" onClick={() => setBoardOpen(false)}>
-              ×
-            </button>
-          </div>
-
-          <Show when={boardTab() === "board"}>
-            <div class="conductor-board-list">
-              <Show
-                when={boardNotes().length > 0}
-                fallback={
-                  <div class="conductor-empty">
-                    No shared notes or file-ownership claims yet. The Conductor and workers post contracts and claimed files here.
-                  </div>
-                }
-              >
-                <For each={boardNotes()} keyed={(n) => n.id}>
-                  {(note) => (
-                    <div class="board-note-row">
-                      <span class={`board-topic ${note().topic === "file_claim" ? "claim" : ""}`}>
-                        {note().topic}
-                      </span>
-                      <span class="board-author">{note().author}</span>
-                      <Show when={note().files}>
-                        <span class="board-files">{note().files}</span>
-                      </Show>
-                      <span class="board-text">{note().content}</span>
-                    </div>
-                  )}
-                </For>
-              </Show>
-            </div>
-            <form
-              class="board-post-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submitBoardNote();
-              }}
-            >
-              <input
-                class="settings-path-input slim"
-                type="text"
-                placeholder="Post a shared note or contract for workers…"
-                value={boardDraft()}
-                onInput={(e) => setBoardDraft(e.currentTarget.value)}
-              />
-              <input
-                class="settings-path-input slim board-files-in"
-                type="text"
-                placeholder="Files (optional)"
-                value={boardFilesDraft()}
-                onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
-              />
-              <button
-                type="submit"
-                class="primary-btn"
-                disabled={!boardDraft().trim() && !boardFilesDraft().trim()}
-              >
-                Post
-              </button>
-            </form>
-          </Show>
-
-          <Show when={boardTab() === "memory"}>
-            <div class="memory-editor-wrap">
-              <textarea
-                class="settings-path-input memory-ta"
-                rows={4}
-                placeholder="Durable repo conventions, build/test commands, architecture notes, and recurring pitfalls (auto-injected into every agent in this workspace)…"
-                value={memoryDraft()}
-                onInput={(e) => {
-                  setMemoryDirty(true);
-                  setMemoryDraft(e.currentTarget.value);
-                }}
-              />
-              <div class="memory-foot">
-                <span class="memory-hint">
-                  Auto-injected into prompts for /{run().workspace || "home"}
-                </span>
-                <div style="display:flex;align-items:center;gap:8px;">
-                  <Show when={memorySavedMsg()}>
-                    <span class="tp-tag">{memorySavedMsg()}</span>
-                  </Show>
-                  <button
-                    type="button"
-                    class="primary-btn"
-                    disabled={memorySaving()}
-                    onClick={() => void saveProjectMemory()}
-                  >
-                    {memorySaving() ? "Saving…" : "Save Memory"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </Show>
-        </div>
+        <ThreadBoardDrawer
+          runId={run().id}
+          workspace={run().workspace || "home"}
+          cwd={run().cwd || ""}
+          eventCount={props.detail.events.length}
+          notes={boardNotes()}
+          onNotesChange={(next) => setBoardNotes(next)}
+          onClose={() => setBoardOpen(false)}
+        />
       </Show>
 
       {/* Polished T3-style Open Pull Request / Ship Panel */}
       <Show when={shipOpen() && !props.overviewMode}>
-        <div class="ship-drawer pr-create-panel" onMouseDown={(e) => e.stopPropagation()}>
-          <div class="ship-drawer-head">
-            <div class="ship-head-left">
-              <span class="pr-inline-icon compact st-open" aria-hidden="true">
-                <IconGitPr size={13} />
-              </span>
-              <strong>{shipStatus()?.pr_number ? "Pull Request" : "Open Pull Request"}</strong>
-              <Show when={shipStatus()?.branch}>
-                <span class="pr-branch-pill">
-                  <span class="pr-branch-head">{shipStatus()!.branch}</span>
-                  <span class="pr-branch-arrow">→</span>
-                  <span class="pr-branch-base">{shipPrBase().trim() || "default"}</span>
-                </span>
-              </Show>
-              <Show when={shipStatus()?.has_changes}>
-                <span class="conn-badge warn">
-                  {shipStatus()!.changed_count} uncommitted
-                </span>
-              </Show>
-            </div>
-            <div class="pr-create-head-actions">
-              <button
-                type="button"
-                class="icon-btn"
-                title="Refresh git & PR status"
-                disabled={shipBusy()}
-                onClick={() => void openShipDrawer()}
-              >
-                ↻
-              </button>
-              <button type="button" class="icon-btn" onClick={() => setShipOpen(false)}>
-                ×
-              </button>
-            </div>
-          </div>
-
-          <Show when={shipStatus()?.has_changes}>
-            <div class="ship-row pr-commit-strip">
-              <input
-                class="settings-path-input slim"
-                type="text"
-                placeholder={
-                  shipStatus()?.vcs_kind === "jj"
-                    ? "Describe jj change & start new…"
-                    : "Commit message (stages all changes before opening PR)…"
-                }
-                value={shipCommitMsg()}
-                onInput={(e) => setShipCommitMsg(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void submitShipCommit();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                class="mini-btn"
-                title="Pre-fill commit message from thread title"
-                onClick={() => setShipCommitMsg(displayTitle().slice(0, 72))}
-              >
-                Auto
-              </button>
-              <button
-                type="button"
-                class="mini-btn accent"
-                disabled={shipBusy() || !shipCommitMsg().trim()}
-                onClick={() => void submitShipCommit()}
-              >
-                {shipStatus()?.vcs_kind === "jj" ? "Describe" : "Commit"}
-              </button>
-            </div>
-          </Show>
-
-          <Show
-            when={shipStatus()?.pr_url ? parsePrUrl(shipStatus()!.pr_url) : null}
-            fallback={
-              <div class="pr-create-form">
-                <div class="pr-create-title-row">
-                  <input
-                    class="settings-path-input pr-title-input"
-                    type="text"
-                    placeholder="Pull Request title…"
-                    value={shipPrTitle()}
-                    onInput={(e) => setShipPrTitle(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                        e.preventDefault();
-                        void submitShipPr();
-                      }
-                    }}
-                  />
-                  <input
-                    class="settings-path-input pr-base-input"
-                    type="text"
-                    placeholder="Base (default)"
-                    title="Optional target base branch (defaults to repository default branch)"
-                    value={shipPrBase()}
-                    onInput={(e) => setShipPrBase(e.currentTarget.value)}
-                  />
-                </div>
-                <textarea
-                  class="pr-body-textarea"
-                  rows={3}
-                  placeholder="Optional description (Markdown supported)…"
-                  value={shipPrBody()}
-                  onInput={(e) => setShipPrBody(e.currentTarget.value)}
-                />
-                <div class="pr-create-footer">
-                  <div class="pr-create-footer-left">
-                    <button
-                      type="button"
-                      class={`pr-draft-toggle ${shipPrDraft() ? "active" : ""}`}
-                      onClick={() => setShipPrDraft((v) => !v)}
-                    >
-                      <span class="pr-draft-dot" />
-                      <span>Draft PR</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      title="Pre-fill description from this thread's latest response"
-                      onClick={fillPrDescriptionFromThread}
-                    >
-                      Fill from thread
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    class="primary-btn"
-                    disabled={shipBusy() || !shipPrTitle().trim()}
-                    onClick={() => void submitShipPr()}
-                  >
-                    <IconGitPr size={12} />
-                    <span>
-                      {shipBusy()
-                        ? "Creating PR…"
-                        : shipPrDraft()
-                          ? "Create Draft PR"
-                          : "Create Pull Request"}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            }
-          >
-            {(existingPr) => (
-              <InlinePrCard
-                pr={{ ...existingPr(), titleHint: shipStatus()?.pr_title || undefined }}
-                dir={run().worktree_path || run().cwd || "."}
-                active={Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(existingPr()))}
-                onPeek={(pr) => {
-                  setShipOpen(false);
-                  togglePeekPr(pr);
-                }}
-              />
-            )}
-          </Show>
-
-          <Show when={shipMsg()}>
-            {(m) => (
-              <div class={`ship-feedback ${m().ok ? "ok" : "err"}`}>
-                <span>{m().text}</span>
-                <Show when={m().url}>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    onClick={() => openInExternalBrowser(m().url!)}
-                  >
-                    Open in Browser ↗
-                  </button>
-                </Show>
-              </div>
-            )}
-          </Show>
-        </div>
+        <ThreadShipDrawer
+          runId={run().id}
+          dir={run().worktree_path || run().cwd || "."}
+          displayTitle={displayTitle()}
+          latestOutputText={latestOutputText()}
+          lastStepId={steps().length > 0 ? steps()[steps().length - 1].step_id : ""}
+          peekingPr={peekingPr()}
+          onClose={() => setShipOpen(false)}
+          onPeekPr={(pr) => togglePeekPr(pr)}
+          onCreatedPr={(pr) => {
+            setShipOpen(false);
+            setPeekingPr(pr);
+          }}
+          onStatusChange={(st) => setShipStatus(st)}
+          onNotify={props.onNotify}
+        />
       </Show>
 
       {/* Whisper-quiet step strip (only shown on multi-step workflows) */}
@@ -4902,11 +4283,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                   hydratedRunId = rid;
                   hydratedStepIds = new Set(list.map((x) => x.step_id));
                   hydratedMaxSeq = list.reduce((m, x) => Math.max(m, x.seq), 0);
+                  alreadyPoppedStepIds.clear();
                   return false;
                 }
                 const cur = step();
+                if (props.skipFirstTurnEntrance && cur.seq <= 1) return false;
+                if (alreadyPoppedStepIds.has(cur.step_id)) return false;
                 return !hydratedStepIds.has(cur.step_id) && cur.seq > hydratedMaxSeq;
               };
+              const isLiveStep = () => step().status === "running" || step().status === "pending";
 
               return (
                 <div
@@ -5015,18 +4400,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </Show>
 
-                  <Show when={step().status !== "running"}>
+                  <Show when={!isLiveStep()}>
                     <ActivityWindow
                       events={stepEvs()}
                       approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? EMPTY_ARR}
                       running={false}
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
+                      defaultOpen={Boolean(expandedActivitySteps()[step().step_id])}
+                      onExpandedChange={(open) => setStepActivityExpanded(step().step_id, open)}
                     />
                   </Show>
 
                   {/* Subagents spawned during this turn (slim inline rows right under the tool activity — main & side chats) */}
-                  <Show when={step().status !== "running" && (subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
+                  <Show when={!isLiveStep() && (subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                     <div class="turn-subagents-inline">
                       <For each={subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR} keyed={(s) => s.run.id}>
                         {(sub) => (
@@ -5391,8 +4778,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                     })()}
                   </Show>
 
-                  {/* While actively running, keep the live thinking/command bar pinned at the bottom of the turn */}
-                  <Show when={step().status === "running"}>
+                  {/* While actively running or pending, keep the live thinking/command bar pinned at the bottom of the turn */}
+                  <Show when={isLiveStep()}>
                     <ActivityWindow
                       events={stepEvs()}
                       approvals={promptsByStep().approvalsByStep.get(step().step_id) ?? EMPTY_ARR}
@@ -5400,6 +4787,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                       startedAt={step().started_at}
                       finishedAt={step().finished_at}
                       nowMs={props.nowMs}
+                      defaultOpen={Boolean(expandedActivitySteps()[step().step_id])}
+                      onExpandedChange={(open) => setStepActivityExpanded(step().step_id, open)}
                     />
                     <Show when={(subagentsByStep().byStep.get(step().step_id) ?? EMPTY_ARR).length > 0}>
                       <div class="turn-subagents-inline">
@@ -5749,6 +5138,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                     : undefined
                 }
                 onOpenDiffColumn={props.onOpenDiff}
+                onOpenRun={(runId) => {
+                  setPeekingPr(null);
+                  setPeekFromInfo(false);
+                  props.onOpenSubagentColumn(runId);
+                }}
                 onNotify={props.onNotify}
                 onFixCi={(prompt) => {
                   setComposerText(prompt);
@@ -5968,61 +5362,88 @@ export function ThreadPane(props: ThreadPaneProps) {
                 <span class="t-dot warn" />
                 <span>Queued ({props.queuedMessages!.length}) · sends automatically when turn finishes</span>
               </div>
-              <For each={props.queuedMessages!} keyed={false}>
-                {(msg, idx) => (
-                  <div class="queue-item">
-                    <span class="queue-item-text" title={msg()}>
-                      {msg()}
-                    </span>
-                    <Show when={(props.queuedMessages?.length ?? 0) > 1}>
+              <For each={props.queuedMessages!} keyed={(m) => m.id}>
+                {(msg, idx) => {
+                  const preview = () => queuedMessagePreview(msg());
+                  const tagCount = () => msg().tags?.length ?? 0;
+                  return (
+                    <div class="queue-item">
+                      <span class="queue-item-text" title={preview()}>
+                        {preview()}
+                        <Show when={tagCount() > 0 && msg().text.trim()}>
+                          <span class="queue-item-meta"> +{tagCount()} ctx</span>
+                        </Show>
+                      </span>
+                      <Show when={(props.queuedMessages?.length ?? 0) > 1}>
+                        <button
+                          type="button"
+                          class="conn-act-btn"
+                          disabled={idx() === 0}
+                          title="Move queued item up"
+                          onClick={() => reorderQueuedItem(idx(), idx() - 1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          class="conn-act-btn"
+                          disabled={idx() >= (props.queuedMessages?.length ?? 1) - 1}
+                          title="Move queued item down"
+                          onClick={() => reorderQueuedItem(idx(), idx() + 1)}
+                        >
+                          ↓
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class="conn-act-btn"
-                        disabled={idx === 0}
-                        title="Move queued item up"
-                        onClick={() => reorderQueuedItem(idx, idx - 1)}
+                        title="Interrupt current turn and send immediately"
+                        onClick={() => {
+                          const item = msg();
+                          lastOptimisticSentAt = performance.now();
+                          setOptimisticMsg({
+                            text: item.text || queuedMessagePreview(item),
+                            attachments: tagsToParsedAttachments(item.tags ?? []),
+                            sentAt: lastOptimisticSentAt,
+                          });
+                          smoothScrollToBottom();
+                          props.onSendQueuedNow(idx());
+                        }}
                       >
-                        ↑
+                        Send now
                       </button>
                       <button
                         type="button"
                         class="conn-act-btn"
-                        disabled={idx >= (props.queuedMessages?.length ?? 1) - 1}
-                        title="Move queued item down"
-                        onClick={() => reorderQueuedItem(idx, idx + 1)}
+                        title="Move back into composer to edit"
+                        onClick={() => {
+                          const item = msg();
+                          if (composerText().trim()) {
+                            stashCurrentDraft();
+                          }
+                          setComposerText(item.text);
+                          setComposerTags(item.tags ?? []);
+                          if (item.provider) setComposerProvider(item.provider);
+                          if (item.model !== undefined) setComposerModel(item.model);
+                          if (item.effort !== undefined) setComposerEffort(item.effort);
+                          if (item.mode) setComposerMode(item.mode);
+                          props.onRemoveQueued(idx());
+                          focusComposerTextarea();
+                        }}
                       >
-                        ↓
+                        Edit
                       </button>
-                    </Show>
-                    <button
-                      type="button"
-                      class="conn-act-btn"
-                      title="Interrupt current turn and send immediately"
-                      onClick={() => props.onSendQueuedNow(idx)}
-                    >
-                      Send now
-                    </button>
-                    <button
-                      type="button"
-                      class="conn-act-btn"
-                      title="Move back into composer to edit"
-                      onClick={() => {
-                        setComposerText(msg());
-                        props.onRemoveQueued(idx);
-                      }}
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      class="conn-del-btn"
-                      title="Cancel queued message"
-                      onClick={() => props.onRemoveQueued(idx)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                )}
+                      <button
+                        type="button"
+                        class="conn-del-btn"
+                        title="Cancel queued message"
+                        onClick={() => props.onRemoveQueued(idx())}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                }}
               </For>
             </div>
           </Show>
@@ -6197,6 +5618,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               attachPulse={attachPulse()}
               voiceInterim={voiceInterim()}
               onPreviewImage={props.onPreviewImage}
+              onOpenFileRef={props.onOpenFileRef}
               onValueChange={(val) => {
                 setComposerText(val);
                 if (sendError()) setSendError("");

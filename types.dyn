@@ -511,6 +511,8 @@ struct PrSummary {
   url: str,
   updated_at: str,
   is_draft: bool,
+  review_decision: str,
+  mergeable: str,
   checks_passed: i64,
   checks_failed: i64,
   checks_pending: i64,
@@ -1563,6 +1565,7 @@ struct PrChecksResponse {
 struct PrRerunResponse {
   ok: bool,
   message: str,
+  rerun_count: i64,
   error: str,
 }
 
@@ -1806,6 +1809,7 @@ struct PrInspectResponse {
   checks_pending: i64,
   failed_logs: str,
   diff: str,
+  diff_truncated: bool,
   error: str,
 }
 
@@ -1821,6 +1825,7 @@ struct PrActionResponse {
   ok: bool,
   message: str,
   url: str,
+  rerun_count: i64,
   error: str,
 }
 

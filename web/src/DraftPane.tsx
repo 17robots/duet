@@ -301,6 +301,7 @@ export function DraftPane(props: DraftPaneProps) {
             attachPulse={app.draftAttachPulse()[props.rid] ?? 0}
             voiceInterim={app.draftVoiceInterim()[props.rid] ?? ""}
             onPreviewImage={(url, name) => app.setLightboxImage({ url, name })}
+            onOpenFileRef={(path, line) => app.spawnFilesColumn(props.ws, rawDir() || ".", path, line)}
             onValueChange={(val) => updateDraft((prev) => ({ ...prev, prompt: val }))}
             onTagsChange={(nextTags) => updateDraft((prev) => ({ ...prev, tags: nextTags }))}
             onBuiltinCommand={(cmd, arg) =>

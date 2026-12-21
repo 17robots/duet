@@ -42,10 +42,8 @@ export interface ToastState {
   onClick?: () => void;
 }
 
-export type PointerDragSpec =
-  | { kind: "ov-col"; colId: string; runId?: string; fromWs: string; label?: string; source?: "overview" | "sidebar" }
-  | { kind: "ov-ws"; fromWs: string; label?: string; source?: "overview" | "sidebar" }
-  | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean };
+import type { PointerDragSpec } from "./pointerDrag";
+export type { PointerDragSpec };
 
 export interface AppContextValue {
   // Core reactive state
@@ -212,7 +210,7 @@ export interface AppContextValue {
   spawnDraftColumn: (wf?: string, ws?: string, prefill?: string, cwdOverride?: string) => void;
   spawnSideChatForRun: () => void;
   spawnTerminalColumn: (ws?: string, dir?: string, sshTarget?: string, initCmd?: string) => Promise<void> | void;
-  spawnFilesColumn: (ws?: string, dir?: string) => void;
+  spawnFilesColumn: (ws?: string, dir?: string, initialPath?: string, initialLine?: number) => void;
   spawnDiffColumn: (ws?: string, dir?: string) => void;
   spawnPreviewColumn: () => void;
   spawnImageColumn: (url: string, name: string) => void;

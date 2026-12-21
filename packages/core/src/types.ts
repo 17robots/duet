@@ -244,6 +244,7 @@ export interface PrChecksResponse {
 export interface PrRerunResponse {
   ok: boolean;
   message: string;
+  rerun_count?: number;
   error?: string;
 }
 
@@ -460,6 +461,8 @@ export interface PrSummary {
   checks_failed?: number;
   checks_pending?: number;
   checks_total?: number;
+  review_decision?: string;
+  mergeable?: string;
   labels?: string[];
 }
 
@@ -506,6 +509,7 @@ export interface PrInspectResponse {
   checks_pending: number;
   failed_logs: string;
   diff: string;
+  diff_truncated?: boolean;
   error: string;
 }
 
@@ -513,6 +517,7 @@ export interface PrActionResponse {
   ok: boolean;
   message: string;
   url: string;
+  rerun_count?: number;
   error: string;
 }
 

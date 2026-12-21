@@ -65,8 +65,10 @@ BUILTIN_MAP.set("subagent", "delegate");
 BUILTIN_MAP.set("pr", "diff");
 BUILTIN_MAP.set("term", "terminal");
 
+export const PROMPT_CLIP_LIMIT = 12000;
+
 export type ContextTag =
-  | { kind: "file"; key: string; path: string; label: string }
+  | { kind: "file"; key: string; path: string; label: string; size?: number }
   | { kind: "context"; key: string; source: "diff" | "terminal" | "pr"; label: string; description: string }
   | { kind: "skill"; key: string; name: string; description: string; source: string }
   | { kind: "command"; key: string; name: string; description: string; source: string }
@@ -187,7 +189,11 @@ export async function buildTaggedPrompt(
         `[Attached file "${tag.name}" (${formatByteSize(tag.size)}) saved at: ${tag.path}]`,
       );
     } else if (tag.kind === "paste") {
-      blocks.push(`<pasted_snippet lines="${tag.lines}">\n${tag.content}\n</pasted_snippet>`);
+      const pasteBody =
+        tag.content.length > PROMPT_CLIP_LIMIT
+          ? `${tag.content.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
+          : tag.content;
+      blocks.push(`<pasted_snippet lines="${tag.lines}">\n${pasteBody}\n</pasted_snippet>`);
     } else if (tag.kind === "context") {
       if (tag.source === "diff") {
         try {
@@ -227,8 +233,8 @@ export async function buildTaggedPrompt(
         const res = await api.filesRead(tag.path, dir);
         if (!res.binary) {
           const clipped =
-            res.content.length > 12000
-              ? `${res.content.slice(0, 12000)}\n... (truncated)`
+            res.content.length > PROMPT_CLIP_LIMIT
+              ? `${res.content.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
               : res.content;
           blocks.push(`<file path="${res.path}">\n${clipped}\n</file>`);
         }
@@ -470,6 +476,7 @@ export interface MentionComposerProps {
   attachPulse?: number;
   voiceInterim?: string;
   onPreviewImage?: (url: string, name: string) => void;
+  onOpenFileRef?: (path: string, line?: number) => void;
   onValueChange: (val: string) => void;
   onTagsChange: (tags: ContextTag[]) => void;
   onBuiltinCommand?: (cmd: BuiltinSlashCommand, arg: string) => void;
@@ -668,6 +675,37 @@ export function MentionComposer(props: MentionComposerProps) {
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [dragActive, setDragActive] = createSignal(false);
   const [histIdx, setHistIdx] = createSignal(-1);
+  const [previewPasteKey, setPreviewPasteKey] = createSignal<string | null>(null);
+  const [fileSizeByPath, setFileSizeByPath] = createSignal<Record<string, number>>({});
+
+  // Lazily check file sizes for tagged @file pills so >12KB files display a subtle "clipped 12KB" badge
+  createEffect(
+    () => [props.dir, props.tags.filter((t) => t.kind === "file").map((t) => (t as { path: string }).path).join("|")] as const,
+    ([dir, keyStr]) => {
+      if (!keyStr) return;
+      const paths = keyStr.split("|").filter(Boolean);
+      const known = fileSizeByPath();
+      for (const p of paths) {
+        const cacheKey = `${dir}::${p}`;
+        if (known[cacheKey] !== undefined) continue;
+        void api
+          .filesRead(p, dir)
+          .then((res) => {
+            if (!res) return;
+            const len = res.binary ? res.size : res.content.length;
+            setFileSizeByPath((prev) => (prev[cacheKey] === len ? prev : { ...prev, [cacheKey]: len }));
+          })
+          .catch(() => {});
+      }
+    },
+  );
+
+  const activePreviewPaste = createMemo(() => {
+    const k = previewPasteKey();
+    if (!k) return null;
+    const found = props.tags.find((t) => t.kind === "paste" && t.key === k);
+    return found && found.kind === "paste" ? found : null;
+  });
   const [draftBeforeHist, setDraftBeforeHist] = createSignal("");
   const [showTopProse, setShowTopProse] = createSignal(false);
   const segments = createMemo(() => parseComposerSegments(props.value));
@@ -1411,59 +1449,106 @@ export function MentionComposer(props: MentionComposerProps) {
                 }
               >
                 <span
-                  class={`ctx-chip ${tag().kind}`}
+                  class={`ctx-chip ${tag().kind}${
+                    (tag().kind === "file" && props.onOpenFileRef) || tag().kind === "paste"
+                      ? " is-clickable"
+                      : ""
+                  }${tag().kind === "paste" && previewPasteKey() === tag().key ? " is-previewing" : ""}`}
                   title={
                     tag().kind === "file"
-                      ? (tag() as { path: string }).path
+                      ? `${(tag() as { path: string }).path}${props.onOpenFileRef ? " — click to open" : ""}`
                       : tag().kind === "attachment"
                         ? (tag() as { path: string }).path
                         : tag().kind === "paste"
-                          ? (tag() as { content: string }).content.slice(0, 260)
+                          ? "Click to preview pasted text"
                           : (tag() as { description: string }).description
                   }
                 >
                   <Show
-                    when={tag().kind === "file"}
+                    when={(tag().kind === "file" && props.onOpenFileRef) || tag().kind === "paste"}
                     fallback={
-                      <Show
-                        when={tag().kind === "attachment"}
-                        fallback={
-                          <Show
-                            when={tag().kind === "paste"}
-                            fallback={
-                              <Show
-                                when={tag().kind === "command"}
-                                fallback={<IconSparkles size={11} />}
-                              >
-                                <IconCommand size={11} />
-                              </Show>
-                            }
-                          >
-                            <span class="paste-glyph">¶</span>
-                          </Show>
-                        }
-                      >
-                        <IconPaperclip size={11} />
-                      </Show>
+                      <>
+                        <Show
+                          when={tag().kind === "file"}
+                          fallback={
+                            <Show
+                              when={tag().kind === "attachment"}
+                              fallback={
+                                <Show
+                                  when={tag().kind === "command"}
+                                  fallback={<IconSparkles size={11} />}
+                                >
+                                  <IconCommand size={11} />
+                                </Show>
+                              }
+                            >
+                              <IconPaperclip size={11} />
+                            </Show>
+                          }
+                        >
+                          <IconFileCode size={11} />
+                        </Show>
+                        <span class="ctx-chip-label">
+                          {tag().kind === "file"
+                            ? (tag() as { label: string }).label
+                            : tag().kind === "context"
+                              ? (tag() as { label: string }).label
+                              : tag().kind === "attachment"
+                                ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
+                                : `/${(tag() as { name: string }).name}`}
+                        </span>
+                      </>
                     }
                   >
-                    <IconFileCode size={11} />
+                    <button
+                      type="button"
+                      class="ctx-chip-hit"
+                      style="display:inline-flex;align-items:center;gap:4px;background:none;border:none;color:inherit;font:inherit;padding:0;cursor:pointer;min-width:0;"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const t = tag();
+                        if (t.kind === "file") {
+                          props.onOpenFileRef?.(t.path);
+                        } else if (t.kind === "paste") {
+                          setPreviewPasteKey((cur) => (cur === t.key ? null : t.key));
+                        }
+                      }}
+                    >
+                      <Show when={tag().kind === "file"} fallback={<span class="paste-glyph">¶</span>}>
+                        <IconFileCode size={11} />
+                      </Show>
+                      <span class="ctx-chip-label">
+                        {tag().kind === "file"
+                          ? (tag() as { label: string }).label
+                          : (tag() as { label: string }).label}
+                      </span>
+                    </button>
                   </Show>
-                  <span class="ctx-chip-label">
-                    {tag().kind === "file"
-                      ? (tag() as { label: string }).label
-                      : tag().kind === "context"
-                        ? (tag() as { label: string }).label
-                        : tag().kind === "attachment"
-                          ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
-                          : tag().kind === "paste"
-                            ? (tag() as { label: string }).label
-                            : `/${(tag() as { name: string }).name}`}
-                  </span>
+                  <Show
+                    when={
+                      (tag().kind === "paste" &&
+                        (tag() as { content: string }).content.length > PROMPT_CLIP_LIMIT) ||
+                      (tag().kind === "file" &&
+                        ((tag() as { size?: number }).size ??
+                          fileSizeByPath()[`${props.dir}::${(tag() as { path: string }).path}`] ??
+                          0) > PROMPT_CLIP_LIMIT)
+                    }
+                  >
+                    <span
+                      class="ctx-chip-clipped"
+                      style="font-size:9.5px;padding:0 4px;border-radius:4px;background:rgba(251,191,36,0.16);color:var(--warn, #f59e0b);white-space:nowrap;"
+                      title="Content exceeds 12KB and will be clipped when injected into the prompt"
+                    >
+                      clipped 12KB
+                    </span>
+                  </Show>
                   <button
                     type="button"
                     class="ctx-chip-x"
-                    onClick={() => removeTag(tag().key)}
+                    onClick={() => {
+                      if (previewPasteKey() === tag().key) setPreviewPasteKey(null);
+                      removeTag(tag().key);
+                    }}
                     title="Remove tag"
                   >
                     ×
@@ -1473,6 +1558,47 @@ export function MentionComposer(props: MentionComposerProps) {
             )}
           </For>
         </div>
+        <Show when={activePreviewPaste()}>
+          {(paste) => (
+            <div
+              class="ctx-paste-preview"
+              style="margin-top:6px;border:1px solid var(--border);border-radius:8px;background:var(--surface);overflow:hidden;"
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              <div style="display:flex;align-items:center;gap:6px;padding:5px 8px;border-bottom:1px solid var(--border);font-size:11px;color:var(--text-dim);">
+                <span style="color:var(--text);font-weight:500;">{paste().label}</span>
+                <span>· {paste().content.length.toLocaleString()} chars</span>
+                <Show when={paste().content.length > PROMPT_CLIP_LIMIT}>
+                  <span style="color:var(--warn, #f59e0b);">· clipped at 12KB on send</span>
+                </Show>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  style="height:20px;padding:0 6px;font-size:10.5px;"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(paste().content).catch(() => {});
+                  }}
+                >
+                  Copy
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  style="width:20px;height:20px;"
+                  title="Close preview"
+                  onClick={() => setPreviewPasteKey(null)}
+                >
+                  ×
+                </button>
+              </div>
+              <pre style="margin:0;padding:8px 10px;max-height:180px;overflow:auto;font-family:var(--mono);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--text-soft);">
+                {paste().content.slice(0, PROMPT_CLIP_LIMIT)}
+                {paste().content.length > PROMPT_CLIP_LIMIT ? "\n… (preview truncated at 12KB)" : ""}
+              </pre>
+            </div>
+          )}
+        </Show>
       </Show>
 
       {/* Frosted-glass @file / /command / /skill autocomplete popover */}

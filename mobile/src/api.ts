@@ -1,5 +1,6 @@
 import { Linking } from "react-native";
 import { createHostBoundCoreApi, type CoreRequestOptions } from "@duet/core/api";
+import { createSseFrameParser, type SseFrame } from "./sseFraming";
 import type { EventRecord, MobileAppSettings, PairedHost, RunRecord } from "./types";
 
 export async function fetchWithTimeout(
@@ -309,6 +310,248 @@ export const duetApi = {
     coreBound.scheduleToggle(host, id, enabled),
 };
 
+export interface RnEventStreamControl {
+  resetRetry: () => void;
+  close: () => void;
+}
+
+export interface RnEventStreamOptions {
+  host: PairedHost;
+  path: string;
+  getLastEventId?: () => number;
+  initialRetryMs?: number;
+  maxRetryMs?: number;
+  backoffFactor?: number;
+  jitterFraction?: number;
+  rotateThresholdBytes?: number;
+  rotateReconnectMs?: number;
+  relayReconnectMs?: number;
+  relayResetRetryMs?: number;
+  sendCatchReconnectMs?: number;
+  heartbeatWatchdogMs?: number;
+  onConnectStart?: () => void;
+  /** Return `false` to halt processing further frames from this chunk. */
+  onFrame: (frame: SseFrame, ctrl: RnEventStreamControl) => boolean | void;
+  onRotate?: () => void;
+  onAuthError?: (status: number) => void;
+  /** Return `"stop"` to close the stream without scheduling a reconnect. */
+  onHttpStatus?: (status: number) => "stop" | void;
+  onDisconnect?: (status: number) => void;
+  onError?: () => void;
+  onWatchdogTimeout?: () => void;
+}
+
+/**
+ * Shared React Native incremental XMLHttpRequest SSE transport.
+ * Handles Bearer auth, Last-Event-ID resume, CRLF-safe frame parsing, 256 KB XHR rotation,
+ * Relay `once=1` burst reconnects, optional heartbeat watchdog, 401/403 halt, and backoff.
+ */
+export function openRnEventStream(opts: RnEventStreamOptions): { close: () => void } {
+  const isRelayTarget = opts.host.activeUrl.includes("/m/");
+  const initialRetryMs = opts.initialRetryMs ?? 450;
+  const maxRetryMs = opts.maxRetryMs ?? 8_000;
+  const backoffFactor = opts.backoffFactor ?? 1.7;
+  const jitterFraction = opts.jitterFraction ?? 0;
+  const rotateThresholdBytes = opts.rotateThresholdBytes ?? 262_144;
+  const rotateReconnectMs = opts.rotateReconnectMs ?? 40;
+  const relayReconnectMs = opts.relayReconnectMs ?? 90;
+  const relayResetRetryMs = opts.relayResetRetryMs ?? initialRetryMs;
+  const sendCatchReconnectMs = opts.sendCatchReconnectMs ?? 2_000;
+  const heartbeatWatchdogMs = opts.heartbeatWatchdogMs ?? 0;
+
+  let closed = false;
+  let retryDelay = initialRetryMs;
+  let xhr: XMLHttpRequest | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const clearTimers = () => {
+    clearWatchdog();
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (rotateTimer) {
+      clearTimeout(rotateTimer);
+      rotateTimer = null;
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    const cur = xhr;
+    xhr = null;
+    try {
+      cur?.abort();
+    } catch {}
+  };
+
+  const scheduleReconnect = (delayMs: number) => {
+    if (closed) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, delayMs);
+  };
+
+  const ctrl: RnEventStreamControl = {
+    resetRetry: () => {
+      retryDelay = initialRetryMs;
+    },
+    close,
+  };
+
+  const connect = () => {
+    if (closed) return;
+    clearWatchdog();
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
+    const req = new XMLHttpRequest();
+    xhr = req;
+    let offset = 0;
+    let rotating = false;
+    const parser = createSseFrameParser();
+
+    const armWatchdog = () => {
+      if (heartbeatWatchdogMs <= 0) return;
+      clearWatchdog();
+      if (closed) return;
+      watchdogTimer = setTimeout(() => {
+        if (closed || xhr !== req) return;
+        xhr = null;
+        try {
+          req.abort();
+        } catch {}
+        opts.onWatchdogTimeout?.();
+        retryDelay = 400;
+        scheduleReconnect(150);
+      }, heartbeatWatchdogMs);
+    };
+
+    const lastId = opts.getLastEventId?.() ?? 0;
+    const qs: string[] = [];
+    if (lastId > 0) qs.push(`after=${lastId}`);
+    if (isRelayTarget) qs.push("once=1");
+    const url = `${opts.host.activeUrl}${opts.path}${qs.length > 0 ? `?${qs.join("&")}` : ""}`;
+    req.open("GET", url, true);
+    req.setRequestHeader("Authorization", `Bearer ${opts.host.token}`);
+    req.setRequestHeader("Accept", "text/event-stream");
+    if (lastId > 0) {
+      req.setRequestHeader("Last-Event-ID", String(lastId));
+    }
+
+    armWatchdog();
+    opts.onConnectStart?.();
+
+    const flush = () => {
+      const text = req.responseText || "";
+      if (text.length <= offset) return;
+      armWatchdog();
+      const chunk = text.slice(offset);
+      offset = text.length;
+
+      const frames = parser.push(chunk);
+      for (const frame of frames) {
+        if (closed) return;
+        if (opts.onFrame(frame, ctrl) === false) return;
+      }
+
+      // Rotate XHR cleanly once responseText exceeds threshold so React Native doesn't copy
+      // multi-megabyte accumulated strings across the bridge on every streaming chunk.
+      if (offset > rotateThresholdBytes && !closed && !rotating && req.readyState === 3) {
+        rotating = true;
+        opts.onRotate?.();
+        const curReq = req;
+        if (rotateTimer) clearTimeout(rotateTimer);
+        rotateTimer = setTimeout(() => {
+          rotateTimer = null;
+          if (closed || xhr !== curReq) return;
+          clearWatchdog();
+          xhr = null;
+          try {
+            curReq.abort();
+          } catch {}
+          retryDelay = 200;
+          scheduleReconnect(rotateReconnectMs);
+        }, 0);
+      }
+    };
+
+    req.onprogress = () => {
+      if (xhr !== req || closed) return;
+      flush();
+    };
+
+    req.onreadystatechange = () => {
+      if (closed || xhr !== req) return;
+      if (req.readyState !== 4) return;
+      clearWatchdog();
+      flush();
+      if (closed || rotating) return;
+      xhr = null;
+
+      if (isRelayTarget && req.status === 200) {
+        retryDelay = relayResetRetryMs;
+        scheduleReconnect(relayReconnectMs);
+        return;
+      }
+      if (req.status === 401 || req.status === 403) {
+        close();
+        opts.onAuthError?.(req.status);
+        return;
+      }
+      if (opts.onHttpStatus?.(req.status) === "stop") {
+        close();
+        return;
+      }
+
+      opts.onDisconnect?.(req.status);
+      if (closed) return;
+      const jitter = jitterFraction > 0 ? Math.round(retryDelay * Math.random() * jitterFraction) : 0;
+      const wait = retryDelay + jitter;
+      retryDelay = Math.min(maxRetryMs, Math.round(retryDelay * backoffFactor));
+      scheduleReconnect(wait);
+    };
+
+    req.onerror = () => {
+      if (closed || xhr !== req || rotating) return;
+      clearWatchdog();
+      opts.onError?.();
+    };
+
+    try {
+      req.send();
+    } catch {
+      clearWatchdog();
+      xhr = null;
+      opts.onError?.();
+      if (!closed) {
+        scheduleReconnect(sendCatchReconnectMs);
+      }
+    }
+  };
+
+  connect();
+  return { close };
+}
+
 export interface TerminalStreamHandle {
   close: () => void;
   nudge: () => void;
@@ -342,20 +585,12 @@ export function subscribeTerminalStream(
   let pollRunning = false;
   const POLL_BACKOFF_STEPS = [180, 500, 1500, 3000, 6000];
   let pollFailCount = 0;
-  let retryDelay = 450;
-  let xhr: XMLHttpRequest | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let sseWatchdog: ReturnType<typeof setTimeout> | null = null;
-  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
   let nudgeTimer: ReturnType<typeof setTimeout> | null = null;
-  const isRelayTarget = host.activeUrl.includes("/m/");
+  let streamHandle: { close: () => void } | null = null;
 
-  const clearAllTimers = () => {
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
+  const clearAuxTimers = () => {
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -363,10 +598,6 @@ export function subscribeTerminalStream(
     if (sseWatchdog) {
       clearTimeout(sseWatchdog);
       sseWatchdog = null;
-    }
-    if (rotateTimer) {
-      clearTimeout(rotateTimer);
-      rotateTimer = null;
     }
     if (nudgeTimer) {
       clearTimeout(nudgeTimer);
@@ -378,10 +609,8 @@ export function subscribeTerminalStream(
     if (exited || closed) return;
     exited = true;
     closed = true;
-    clearAllTimers();
-    try {
-      xhr?.abort();
-    } catch {}
+    clearAuxTimers();
+    streamHandle?.close();
     handlers.onExit(code);
   };
 
@@ -389,9 +618,7 @@ export function subscribeTerminalStream(
     if (!unindexedTail || !incoming) return incoming;
     if (unindexedTail.endsWith(incoming)) return "";
     const idx = incoming.lastIndexOf(unindexedTail);
-    if (idx >= 0) {
-      return incoming.slice(idx + unindexedTail.length);
-    }
+    if (idx >= 0) return incoming.slice(idx + unindexedTail.length);
     const maxLen = Math.min(unindexedTail.length, incoming.length);
     for (let len = maxLen; len > 0; len -= 1) {
       if (unindexedTail.endsWith(incoming.slice(0, len))) {
@@ -444,7 +671,8 @@ export function subscribeTerminalStream(
       if (/HTTP 401|HTTP 403|unauthorized|forbidden/i.test(msg)) {
         closed = true;
         readUnsupported = true;
-        clearAllTimers();
+        clearAuxTimers();
+        streamHandle?.close();
         handlers.onError?.("Authentication rejected (401/403). Please re-pair this host.");
         handlers.onAuthError?.(msg.includes("403") ? 403 : 401);
         return false;
@@ -492,173 +720,80 @@ export function subscribeTerminalStream(
     }, delayMs);
   };
 
-  const connect = () => {
-    if (closed || exited) return;
-    if (sseWatchdog) clearTimeout(sseWatchdog);
-    const req = new XMLHttpRequest();
-    xhr = req;
-    let offset = 0;
-    let buffer = "";
-    let rotating = false;
-
-    const qsParts: string[] = [];
-    if (cursor > 0) qsParts.push(`after=${cursor}`);
-    if (isRelayTarget) qsParts.push("once=1");
-    const url = `${host.activeUrl}/api/terminals/${encodeURIComponent(termId)}/stream${
-      qsParts.length > 0 ? `?${qsParts.join("&")}` : ""
-    }`;
-    req.open("GET", url, true);
-    req.setRequestHeader("Authorization", `Bearer ${host.token}`);
-    req.setRequestHeader("Accept", "text/event-stream");
-    if (cursor > 0) {
-      req.setRequestHeader("Last-Event-ID", String(cursor));
-    }
-
-    // If SSE takes >350ms to yield a ready frame (e.g. buffered HTTPS proxy / iOS HTTP/2 / Relay),
-    // activate incremental JSON delta polling immediately on the same byte cursor so prompts never stall.
-    sseWatchdog = setTimeout(() => {
-      if (!closed && !exited && !sseLive) {
-        schedulePoll(0);
-      }
-    }, 350);
-
-    const flush = () => {
-      const text = req.responseText || "";
-      if (text.length <= offset) return;
-      const chunk = text.slice(offset);
-      offset = text.length;
-      buffer = (buffer + chunk).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
-
-      if (offset > 262_144 && !rotating && !closed && !exited && req.readyState === 3) {
-        rotating = true;
-        const curReq = req;
-        if (rotateTimer) clearTimeout(rotateTimer);
-        rotateTimer = setTimeout(() => {
-          rotateTimer = null;
-          if (closed || exited || xhr !== curReq) return;
-          xhr = null;
-          try {
-            curReq.abort();
-          } catch {}
-          retryDelay = 200;
-          if (retryTimer) clearTimeout(retryTimer);
-          retryTimer = setTimeout(connect, 80);
-        }, 0);
-      }
-
-      let sep = buffer.indexOf("\n\n");
-      while (sep >= 0) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        sep = buffer.indexOf("\n\n");
-
-        let evName = "message";
-        let evId = "";
-        const dataLines: string[] = [];
-        for (const rawLine of block.split("\n")) {
-          const line = rawLine.replace(/\r$/, "");
-          if (!line || line.startsWith(":")) continue;
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("id:")) evId = line.slice(3).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  handlers.onStatus?.("connecting");
+  const onStreamDrop = () => {
+    sseLive = false;
+    handlers.onStatus?.(readUnsupported || pollFailCount > 0 ? "reconnecting" : "polling");
+    schedulePoll(pollFailCount > 0 ? nextPollDelay() : 0);
+  };
+  streamHandle = openRnEventStream({
+    host,
+    path: `/api/terminals/${encodeURIComponent(termId)}/stream`,
+    initialRetryMs: 450,
+    maxRetryMs: 6_000,
+    rotateReconnectMs: 80,
+    relayReconnectMs: 120,
+    relayResetRetryMs: 300,
+    sendCatchReconnectMs: 1_500,
+    getLastEventId: () => cursor,
+    onConnectStart: () => {
+      if (sseWatchdog) clearTimeout(sseWatchdog);
+      sseWatchdog = setTimeout(() => {
+        if (!closed && !exited && !sseLive) schedulePoll(0);
+      }, 350);
+    },
+    onFrame: (frame, ctrl) => {
+      if (frame.event === "ready") {
+        sseLive = true;
+        pollFailCount = 0;
+        ctrl.resetRetry();
+        if (sseWatchdog) {
+          clearTimeout(sseWatchdog);
+          sseWatchdog = null;
         }
-        if (evName === "ready") {
+        handlers.onStatus?.("connected");
+        return;
+      }
+      if (!frame.data) return;
+      try {
+        const parsed = JSON.parse(frame.data);
+        if ((frame.event === "chunk" || frame.event === "data") && typeof parsed.data === "string") {
           sseLive = true;
           pollFailCount = 0;
-          retryDelay = 450;
-          if (sseWatchdog) {
-            clearTimeout(sseWatchdog);
-            sseWatchdog = null;
-          }
-          handlers.onStatus?.("connected");
-          continue;
+          ctrl.resetRetry();
+          const parsedId = frame.id ? Number(frame.id) : Number(parsed.cursor ?? 0);
+          applyDelta(parsed.data, Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0);
+        } else if (frame.event === "exit") {
+          finishExit(Number(parsed.code ?? 0));
+          return false;
         }
-        if (dataLines.length === 0) continue;
-        try {
-          const parsed = JSON.parse(dataLines.join("\n"));
-          if ((evName === "chunk" || evName === "data") && typeof parsed.data === "string") {
-            sseLive = true;
-            pollFailCount = 0;
-            retryDelay = 450;
-            const parsedId = evId ? Number(evId) : Number(parsed.cursor ?? 0);
-            applyDelta(parsed.data, Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0);
-          } else if (evName === "exit") {
-            finishExit(Number(parsed.code ?? 0));
-            return;
-          }
-        } catch {
-          // ignore malformed frame
-        }
-      }
-    };
-
-    req.onprogress = () => {
-      if (xhr !== req) return;
-      if (!closed && !exited) flush();
-    };
-    req.onreadystatechange = () => {
-      if (closed || exited || xhr !== req) return;
-      if (req.readyState === 4) {
-        flush();
-        if (closed || exited || rotating) return;
-        if (isRelayTarget && req.status === 200) {
-          retryDelay = 300;
-          if (retryTimer) clearTimeout(retryTimer);
-          retryTimer = setTimeout(connect, 120);
-          return;
-        }
-        if (req.status === 401 || req.status === 403) {
-          closed = true;
-          sseLive = false;
-          clearAllTimers();
-          handlers.onError?.(`Authentication failed (HTTP ${req.status}). Please re-pair this host.`);
-          handlers.onAuthError?.(req.status);
-          return;
-        }
-        if (req.status === 404) {
-          finishExit(0);
-          return;
-        }
-        sseLive = false;
-        if (req.status >= 400) {
-          handlers.onError?.(`Terminal stream HTTP ${req.status}`);
-        }
-        handlers.onStatus?.(readUnsupported || pollFailCount > 0 ? "reconnecting" : "polling");
-        schedulePoll(pollFailCount > 0 ? nextPollDelay() : 0);
-        const wait = retryDelay;
-        retryDelay = Math.min(6000, Math.round(retryDelay * 1.7));
-        if (retryTimer) clearTimeout(retryTimer);
-        retryTimer = setTimeout(connect, wait);
-      }
-    };
-    req.onerror = () => {
-      if (closed || exited || xhr !== req || rotating) return;
+      } catch {}
+    },
+    onAuthError: (status) => {
+      closed = true;
       sseLive = false;
-      handlers.onStatus?.(readUnsupported || pollFailCount > 0 ? "reconnecting" : "polling");
-      schedulePoll(pollFailCount > 0 ? nextPollDelay() : 0);
-    };
-
-    try {
-      req.send();
-    } catch {
-      sseLive = false;
-      schedulePoll(0);
-      if (!closed && !exited) {
-        retryTimer = setTimeout(connect, 1500);
+      clearAuxTimers();
+      handlers.onError?.(`Authentication failed (HTTP ${status}). Please re-pair this host.`);
+      handlers.onAuthError?.(status);
+    },
+    onHttpStatus: (status) => {
+      if (status === 404) {
+        finishExit(0);
+        return "stop";
       }
-    }
-  };
-
-  handlers.onStatus?.("connecting");
-  connect();
+    },
+    onDisconnect: (status) => {
+      if (status >= 400) handlers.onError?.(`Terminal stream HTTP ${status}`);
+      onStreamDrop();
+    },
+    onError: onStreamDrop,
+  });
 
   return {
     close: () => {
       closed = true;
-      clearAllTimers();
-      try {
-        xhr?.abort();
-      } catch {}
+      clearAuxTimers();
+      streamHandle?.close();
     },
     nudge: () => {
       if (closed || exited || readUnsupported) return;
@@ -689,7 +824,7 @@ export interface DuetStreamReadyInfo {
 /**
  * Native React Native SSE subscriber using incremental XMLHttpRequest progress.
  * Authenticates via Bearer token, supports Relay once=1 bursts, auto-recovers
- * zombie mobile sockets via a 35s heartbeat watchdog, and reconnects with Last-Event-ID.
+ * zombie mobile sockets via a heartbeat watchdog, and reconnects with Last-Event-ID.
  */
 export function subscribeDuetStream(
   host: PairedHost,
@@ -702,271 +837,103 @@ export function subscribeDuetStream(
     initialLastEventId?: number;
   },
 ): () => void {
-  let closed = false;
   let lastId =
     typeof handlers.initialLastEventId === "number" && handlers.initialLastEventId > 0
       ? handlers.initialLastEventId
       : 0;
   let seenBootId = 0;
-  let retryDelay = 450;
-  let xhr: XMLHttpRequest | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
-  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
   let readyCount = 0;
   let wasDisconnected = false;
   let wasRotating = false;
   const isRelayTarget = host.activeUrl.includes("/m/");
-  const WATCHDOG_MS = isRelayTarget ? 18_000 : 25_000;
 
-  const clearWatchdog = () => {
-    if (watchdogTimer) {
-      clearTimeout(watchdogTimer);
-      watchdogTimer = null;
-    }
+  const markOffline = (notifyDisconnect = false) => {
+    wasDisconnected = true;
+    wasRotating = false;
+    handlers.onStatus(false);
+    if (notifyDisconnect) handlers.onDisconnect?.();
   };
 
-  const scheduleReconnect = (delayMs: number) => {
-    if (closed) return;
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      connect();
-    }, delayMs);
-  };
-
-  const connect = () => {
-    if (closed) return;
-    clearWatchdog();
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    const req = new XMLHttpRequest();
-    xhr = req;
-    let offset = 0;
-    let buffer = "";
-    let rotating = false;
-
-    const armWatchdog = () => {
-      clearWatchdog();
-      if (closed) return;
-      watchdogTimer = setTimeout(() => {
-        if (closed || xhr !== req) return;
-        wasDisconnected = true;
-        wasRotating = false;
-        xhr = null;
-        try {
-          req.abort();
-        } catch {}
-        handlers.onStatus(false);
-        handlers.onDisconnect?.();
-        retryDelay = 400;
-        scheduleReconnect(150);
-      }, WATCHDOG_MS);
-    };
-
-    const qsParts: string[] = [];
-    if (lastId > 0) qsParts.push(`after=${lastId}`);
-    if (isRelayTarget) qsParts.push("once=1");
-    const url = `${host.activeUrl}/api/stream${qsParts.length > 0 ? `?${qsParts.join("&")}` : ""}`;
-
-    req.open("GET", url, true);
-    req.setRequestHeader("Authorization", `Bearer ${host.token}`);
-    req.setRequestHeader("Accept", "text/event-stream");
-    if (lastId > 0) {
-      req.setRequestHeader("Last-Event-ID", String(lastId));
-    }
-
-    armWatchdog();
-
-    const flushFrames = () => {
-      const text = req.responseText || "";
-      if (text.length <= offset) return;
-      armWatchdog();
-      const chunk = text.slice(offset);
-      offset = text.length;
-      buffer = (buffer + chunk).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
-
-      let sep = buffer.indexOf("\n\n");
-      while (sep >= 0) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        sep = buffer.indexOf("\n\n");
-
-        let evName = "message";
-        let evId = "";
-        const dataLines: string[] = [];
-        for (const rawLine of block.split("\n")) {
-          const line = rawLine.replace(/\r$/, "");
-          if (!line || line.startsWith(":")) continue;
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("id:")) evId = line.slice(3).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-        }
-        if (evId) {
-          const parsedId = Number(evId);
-          if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
-        }
-        if (evName === "ready") {
-          retryDelay = 450;
-          handlers.onStatus(true);
-          readyCount += 1;
-          let info: DuetStreamReadyInfo = {};
-          let gapDetected = false;
-          let bootChanged = false;
-          if (dataLines.length > 0) {
-            try {
-              info = JSON.parse(dataLines.join("\n")) as DuetStreamReadyInfo;
-              if (typeof info.boot_id === "number" && info.boot_id > 0) {
-                if (seenBootId > 0 && info.boot_id !== seenBootId) {
-                  bootChanged = true;
-                  gapDetected = true;
-                }
-                seenBootId = info.boot_id;
-              }
-              if (info.resync) {
+  const handle = openRnEventStream({
+    host,
+    path: "/api/stream",
+    initialRetryMs: 450,
+    maxRetryMs: 8_000,
+    jitterFraction: 0.25,
+    rotateReconnectMs: 40,
+    relayReconnectMs: 90,
+    relayResetRetryMs: 450,
+    sendCatchReconnectMs: 2_000,
+    heartbeatWatchdogMs: isRelayTarget ? 18_000 : 25_000,
+    getLastEventId: () => lastId,
+    onRotate: () => {
+      wasRotating = true;
+    },
+    onFrame: (frame, ctrl) => {
+      if (frame.id) {
+        const parsedId = Number(frame.id);
+        if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
+      }
+      if (frame.event === "ready") {
+        ctrl.resetRetry();
+        handlers.onStatus(true);
+        readyCount += 1;
+        let info: DuetStreamReadyInfo = {};
+        let gapDetected = false;
+        let bootChanged = false;
+        if (frame.data) {
+          try {
+            info = JSON.parse(frame.data) as DuetStreamReadyInfo;
+            if (typeof info.boot_id === "number" && info.boot_id > 0) {
+              if (seenBootId > 0 && info.boot_id !== seenBootId) {
+                bootChanged = true;
                 gapDetected = true;
               }
-              if (typeof info.last_event_id === "number") {
-                if (bootChanged || (lastId > 0 && info.last_event_id < lastId)) {
-                  // Server restarted or cursor is ahead of server head — reset cursor cleanly
-                  lastId = Math.max(0, info.last_event_id);
-                  gapDetected = true;
-                } else if (lastId === 0 && info.last_event_id > 0) {
-                  lastId = info.last_event_id;
-                } else if (lastId > 0 && info.last_event_id > lastId + 500) {
-                  // Far behind (e.g. long sleep/relay gap) — jump cursor to head and trigger one clean snapshot sync
-                  lastId = info.last_event_id;
-                  gapDetected = true;
-                }
+              seenBootId = info.boot_id;
+            }
+            if (info.resync) gapDetected = true;
+            if (typeof info.last_event_id === "number") {
+              if (bootChanged || (lastId > 0 && info.last_event_id < lastId)) {
+                lastId = Math.max(0, info.last_event_id);
+                gapDetected = true;
+              } else if (lastId === 0 && info.last_event_id > 0) {
+                lastId = info.last_event_id;
+              } else if (lastId > 0 && info.last_event_id > lastId + 500) {
+                lastId = info.last_event_id;
+                gapDetected = true;
               }
-            } catch {}
-          }
-          // Normal 256 KB XHR rotation preserves `after=lastId` with zero missed events — don't treat it as a disconnect.
-          const isReconnect =
-            wasDisconnected ||
-            gapDetected ||
-            bootChanged ||
-            (!isRelayTarget && !wasRotating && readyCount > 1);
-          wasDisconnected = false;
-          wasRotating = false;
-          handlers.onReady?.(info, isReconnect);
-        } else if (evName === "ping") {
-          retryDelay = 450;
-          handlers.onStatus(true);
-        } else if (evName === "duet" && dataLines.length > 0) {
-          retryDelay = 450;
-          handlers.onStatus(true);
-          try {
-            const parsed = JSON.parse(dataLines.join("\n")) as EventRecord;
-            if (parsed.id > lastId) lastId = parsed.id;
-            handlers.onEvent(parsed);
-          } catch {
-            // ignore malformed frame
-          }
-        }
-      }
-
-      // Rotate XHR cleanly once responseText grows past 256 KB so React Native doesn't copy
-      // multi-megabyte accumulated strings over the bridge on every streaming chunk.
-      if (offset > 262_144 && !closed && !rotating && req.readyState === 3) {
-        rotating = true;
-        wasRotating = true;
-        const curReq = req;
-        if (rotateTimer) clearTimeout(rotateTimer);
-        rotateTimer = setTimeout(() => {
-          rotateTimer = null;
-          if (closed || xhr !== curReq) return;
-          clearWatchdog();
-          xhr = null;
-          try {
-            curReq.abort();
+            }
           } catch {}
-          retryDelay = 200;
-          scheduleReconnect(40);
-        }, 0);
-      }
-    };
-
-    req.onprogress = () => {
-      if (xhr !== req) return;
-      if (!closed) flushFrames();
-    };
-    req.onreadystatechange = () => {
-      if (closed || xhr !== req) return;
-      if (req.readyState === 4) {
-        clearWatchdog();
-        flushFrames();
-        if (rotating) return;
-        xhr = null;
-        // Clean relay once=1 burst completion: reconnect immediately without flashing offline
-        if (isRelayTarget && req.status === 200) {
-          retryDelay = 450;
-          scheduleReconnect(90);
-          return;
         }
-        // Stop infinite retry loop on rejected credentials (401/403)
-        if (req.status === 401 || req.status === 403) {
-          closed = true;
-          wasDisconnected = true;
-          wasRotating = false;
-          handlers.onStatus(false);
-          handlers.onAuthError?.(req.status);
-          return;
-        }
-        wasDisconnected = true;
+        const isReconnect =
+          wasDisconnected ||
+          gapDetected ||
+          bootChanged ||
+          (!isRelayTarget && !wasRotating && readyCount > 1);
+        wasDisconnected = false;
         wasRotating = false;
-        handlers.onStatus(false);
-        handlers.onDisconnect?.();
-        const jitter = Math.round(retryDelay * (Math.random() * 0.25));
-        const wait = retryDelay + jitter;
-        retryDelay = Math.min(8_000, Math.round(retryDelay * 1.7));
-        scheduleReconnect(wait);
+        handlers.onReady?.(info, isReconnect);
+      } else if (frame.event === "ping") {
+        ctrl.resetRetry();
+        handlers.onStatus(true);
+      } else if (frame.event === "duet" && frame.data) {
+        ctrl.resetRetry();
+        handlers.onStatus(true);
+        try {
+          const parsed = JSON.parse(frame.data) as EventRecord;
+          if (parsed.id > lastId) lastId = parsed.id;
+          handlers.onEvent(parsed);
+        } catch {}
       }
-    };
-    req.onerror = () => {
-      if (closed || xhr !== req || rotating) return;
-      clearWatchdog();
-      wasDisconnected = true;
-      wasRotating = false;
-      handlers.onStatus(false);
-    };
+    },
+    onAuthError: (status) => {
+      markOffline(false);
+      handlers.onAuthError?.(status);
+    },
+    onDisconnect: () => markOffline(true),
+    onError: () => markOffline(false),
+    onWatchdogTimeout: () => markOffline(true),
+  });
 
-    try {
-      req.send();
-    } catch {
-      clearWatchdog();
-      xhr = null;
-      wasDisconnected = true;
-      wasRotating = false;
-      handlers.onStatus(false);
-      scheduleReconnect(2000);
-    }
-  };
-
-  connect();
-
-  return () => {
-    closed = true;
-    clearWatchdog();
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    if (rotateTimer) {
-      clearTimeout(rotateTimer);
-      rotateTimer = null;
-    }
-    if (xhr) {
-      try {
-        xhr.abort();
-      } catch {
-        // ignore
-      }
-    }
-  };
+  return handle.close;
 }

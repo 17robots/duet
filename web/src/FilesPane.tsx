@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
 import { api, downloadAuthorizedAsset } from "./api";
+import { WIDTH_LABELS } from "./paneWidths";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import {
   RichFilePreview,
@@ -31,13 +32,6 @@ function ensureFilesHighlighter() {
   }
   return filesHlPromise;
 }
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 const EXT_TO_LAB: Record<string, string> = {
   dyn: "dyn",

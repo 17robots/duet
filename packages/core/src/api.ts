@@ -727,8 +727,19 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
     }) => post<RaceAdoptResponse>("/api/race/adopt", payload),
 
     // Pull Requests & Issues
-    prsList: (dir = ".", force = false) =>
-      get<PrListResponse>(`/api/prs?dir=${enc(dir)}${force ? "&force=1" : ""}`),
+    prsList: (
+      dir = ".",
+      force = false,
+      opts?: { state?: "open" | "closed" | "merged" | "all"; limit?: number },
+    ) => {
+      const qs = buildQuery([
+        ["dir", dir],
+        ["force", force ? "1" : ""],
+        ["state", opts?.state && opts.state !== "open" ? opts.state : ""],
+        ["limit", opts?.limit ? String(opts.limit) : ""],
+      ]);
+      return get<PrListResponse>(`/api/prs${qs}`);
+    },
     prDetail: (number: string, dir = ".") =>
       get<PrDetailResponse>(`/api/prs/${enc(number)}?dir=${enc(dir)}`),
     prViewedGet: (number: string, dir = ".") =>
@@ -808,8 +819,12 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         comment_id?: string;
         reaction?: string;
         resolved?: boolean;
+        remove?: boolean;
         path?: string;
         line?: number;
+        side?: "RIGHT" | "LEFT";
+        start_line?: number;
+        start_side?: "RIGHT" | "LEFT";
       },
     ) =>
       post<{ ok: boolean; output?: string; error?: string }>(`/api/prs/${enc(number)}/${mode}`, {
@@ -820,8 +835,12 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         comment_id: payload.comment_id || "",
         reaction: payload.reaction || "THUMBS_UP",
         resolved: payload.resolved ?? true,
+        remove: payload.remove ?? false,
         path: payload.path || "",
         line: payload.line || 0,
+        side: payload.side || "",
+        start_line: payload.start_line || 0,
+        start_side: payload.start_side || "",
       }),
     prMutate: (
       number: string,
@@ -829,6 +848,9 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         dir?: string;
         action: string;
         value?: string;
+        title?: string;
+        body?: string;
+        base?: string;
         comment?: string;
         method?: string;
         strip_agent_credits?: boolean;
@@ -839,6 +861,9 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         dir: payload.dir || ".",
         action: payload.action,
         value: payload.value || "",
+        title: payload.title || "",
+        body: payload.body || "",
+        base: payload.base || "",
         comment: payload.comment || "",
         method: payload.method || "squash",
         strip_agent_credits: payload.strip_agent_credits ?? false,

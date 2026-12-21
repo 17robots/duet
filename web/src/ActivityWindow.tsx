@@ -5,6 +5,7 @@ import {
   filterTimelineByVisibility,
   filterTimelineItems,
   formatClockTime,
+  formatFriendlyToolSummary,
   groupConsecutiveToolRuns,
   normalizeTimeline,
   summarizeActivityNatural,
@@ -89,6 +90,7 @@ export interface ActivityWindowProps {
   finishedAt?: number;
   nowMs?: number;
   defaultOpen?: boolean;
+  onExpandedChange?: (open: boolean) => void;
   compact?: boolean;
   toolVisibility?: ToolVisibilityMode;
   onToolVisibilityChange?: (mode: ToolVisibilityMode) => void;
@@ -96,7 +98,7 @@ export interface ActivityWindowProps {
 
 export function ActivityWindow(props: ActivityWindowProps) {
   const [expanded, setExpanded] = createSignal(Boolean(props.defaultOpen));
-  const [userToggled, setUserToggled] = createSignal(false);
+  const [userToggled, setUserToggled] = createSignal(Boolean(props.defaultOpen));
   const [taller, setTaller] = createSignal(false);
   const [filter, setFilter] = createSignal<ActivityCategoryFilter>("all");
   const [expandedRowKeys, setExpandedRowKeys] = createSignal<Record<string, boolean>>({});
@@ -224,7 +226,8 @@ export function ActivityWindow(props: ActivityWindowProps) {
         return `Running ${clean.length > 44 ? `${clean.slice(0, 44)}…` : clean}`;
       }
       if (last?.category === "tool") {
-        return last.summary.length > 52 ? `${last.summary.slice(0, 52)}…` : last.summary;
+        const clean = formatFriendlyToolSummary(last.summary);
+        return clean.length > 52 ? `${clean.slice(0, 52)}…` : clean;
       }
       if (last?.category === "thought" && last.summary) {
         const snip = last.summary.length > 56 ? `${last.summary.slice(0, 56)}…` : last.summary;
@@ -259,7 +262,11 @@ export function ActivityWindow(props: ActivityWindowProps) {
 
   const toggleOpen = () => {
     setUserToggled(true);
-    setExpanded((v) => !v);
+    setExpanded((v) => {
+      const next = !v;
+      props.onExpandedChange?.(next);
+      return next;
+    });
   };
 
   const toggleRowExpanded = (key: string) => {
@@ -385,7 +392,9 @@ export function ActivityWindow(props: ActivityWindowProps) {
                       </span>
                     </Show>
                     <span class={isLatest() ? "shimmer-text-soft" : ""}>
-                      {item().summary.replace(/^\$\s*/, "")}
+                      {item().category === "tool"
+                        ? formatFriendlyToolSummary(item().summary)
+                        : item().summary.replace(/^\$\s*/, "")}
                     </span>
                   </div>
                 );
@@ -558,7 +567,9 @@ export function ActivityWindow(props: ActivityWindowProps) {
                                   when={entry().category === "command" || entry().category === "approval"}
                                   fallback={
                                     <span class="t3-step-text" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                                      {entry().summary}
+                                      {entry().category === "tool"
+                                        ? formatFriendlyToolSummary(entry().summary)
+                                        : entry().summary}
                                     </span>
                                   }
                                 >

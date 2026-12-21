@@ -1,13 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
+import { WIDTH_LABELS } from "./paneWidths";
 import type { ColumnWidthPreset, DeviceInfo } from "./types";
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 interface GestureFeedback {
   kind: "tap" | "swipe";

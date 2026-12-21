@@ -930,11 +930,46 @@
   font-weight: 600;
 }
 
-/* Optimistic Send Bubble, Slide-In Newly Arrived Turns & Thinking Shimmer */
-.optimistic-turn,
-.turn-block.turn-enter-slide {
-  animation: t3MsgSlideIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  will-change: transform, opacity;
+/* Optimistic Send Bubble, Pop-Up Newly Arrived Turns & Thinking Shimmer */
+@keyframes t3UserBubblePop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.92);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -1.5px, 0) scale(1.012);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes t3TurnReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.optimistic-turn .msg-user-bubble,
+.optimistic-turn .msg-user-atts,
+.turn-block.turn-enter-slide .msg-user-bubble,
+.turn-block.turn-enter-slide .msg-user-atts {
+  animation: t3UserBubblePop 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: bottom right;
+}
+
+.optimistic-turn .optimistic-think,
+.turn-block.turn-enter-slide .t3-think-inline,
+.turn-block.turn-enter-slide .activity-wrap,
+.turn-block.turn-enter-slide .msg-assistant {
+  animation: t3TurnReveal 240ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both;
 }
 
 .optimistic-think {
@@ -975,13 +1010,29 @@
 
 [data-motion="reduced"] .strip-col,
 [data-motion="reduced"] .optimistic-turn,
-[data-motion="reduced"] .turn-block.turn-enter-slide {
+[data-motion="reduced"] .optimistic-turn .msg-user-bubble,
+[data-motion="reduced"] .optimistic-turn .msg-user-atts,
+[data-motion="reduced"] .optimistic-turn .optimistic-think,
+[data-motion="reduced"] .turn-block.turn-enter-slide,
+[data-motion="reduced"] .turn-block.turn-enter-slide .msg-user-bubble,
+[data-motion="reduced"] .turn-block.turn-enter-slide .msg-user-atts,
+[data-motion="reduced"] .turn-block.turn-enter-slide .t3-think-inline,
+[data-motion="reduced"] .turn-block.turn-enter-slide .activity-wrap,
+[data-motion="reduced"] .turn-block.turn-enter-slide .msg-assistant {
   animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .optimistic-turn,
-  .turn-block.turn-enter-slide {
+  .optimistic-turn .msg-user-bubble,
+  .optimistic-turn .msg-user-atts,
+  .optimistic-turn .optimistic-think,
+  .turn-block.turn-enter-slide,
+  .turn-block.turn-enter-slide .msg-user-bubble,
+  .turn-block.turn-enter-slide .msg-user-atts,
+  .turn-block.turn-enter-slide .t3-think-inline,
+  .turn-block.turn-enter-slide .activity-wrap,
+  .turn-block.turn-enter-slide .msg-assistant {
     animation: none;
   }
 }

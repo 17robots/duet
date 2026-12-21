@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { WIDTH_LABELS } from "./paneWidths";
 import {
   api,
   fetchAuthorizedBlobUrl,
@@ -92,13 +93,6 @@ interface MarqueeBox {
 type AnnotationItem = DrawStroke | MarqueeBox;
 
 const ANNOT_COLORS = ["#f43f5e", "#f59e0b", "#38bdf8", "#34d399", "#a855f7"];
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 const QUICK_URLS = [
   { label: ":5173", url: "http://127.0.0.1:5173" },

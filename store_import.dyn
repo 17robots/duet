@@ -1,0 +1,754 @@
+// Import deduplication and incremental step/activity synchronization helpers.
+
+use "core/io"
+use "heap/strings"
+use "std/sync"
+use "vendor/sqlite"
+
+// ============================================================
+// IMPORT DEDUPLICATION & INSERTION HELPERS
+// ============================================================
+fn has_imported_external_ref_db(eng: *Engine, ext_ref: str, session_id: str) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  if ext_ref.len > 0 {
+    prep := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+      return false
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, ext_ref) catch {
+      return false
+    }
+    defer sqlite.done(&stmt)
+    if sqlite.next(&stmt) catch false { return true }
+  }
+  if session_id.len > 0 {
+    prep := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE session_id = ?1 LIMIT 1") catch {
+      return false
+    }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.query(&stmt, session_id) catch {
+      return false
+    }
+    defer sqlite.done(&stmt)
+    if sqlite.next(&stmt) catch false { return true }
+  }
+  return false
+}
+
+fn find_run_id_by_external_ref_db(eng: *Engine, ext_ref: str) str in region {
+  if ext_ref.len == 0 { return "" }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT id FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, ext_ref) catch false {
+    return sq_text(&stmt, 0)
+  }
+  return ""
+}
+
+fn find_run_sync_state_by_external_ref_db(
+  eng: *Engine,
+  ext_ref: str,
+  out_archived: *bool,
+  out_workspace: *str,
+  out_cwd: *str,
+  out_status: *str,
+  out_updated_at: *i64,
+) str in region {
+  out_archived.* = false
+  out_workspace.* = ""
+  out_cwd.* = "."
+  out_status.* = ""
+  out_updated_at.* = 0
+  if ext_ref.len == 0 { return "" }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT id, archived, COALESCE(workspace, 'main'), COALESCE(cwd, '.'), COALESCE(status, ''), updated_at FROM runs WHERE external_ref = ?1 LIMIT 1",
+  ) catch { return "" }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, ext_ref) catch false {
+    id := sq_text(&stmt, 0)
+    out_archived.* = sqlite.integer(&stmt, 1) != 0
+    out_workspace.* = sq_text(&stmt, 2)
+    out_cwd.* = sq_text(&stmt, 3)
+    out_status.* = sq_text(&stmt, 4)
+    out_updated_at.* = sqlite.integer(&stmt, 5)
+    return id
+  }
+  return ""
+}
+
+fn count_child_runs_db(eng: *Engine, parent_id: str) i64 {
+  if parent_id.len == 0 { return 0 }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT COUNT(*) FROM runs WHERE parent_run_id = ?1 AND thread_kind = 'subagent'") catch {
+    return 0
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_id) catch { return 0 }
+  defer sqlite.done(&stmt)
+  if sqlite.next(&stmt) catch false { return sqlite.integer(&stmt, 0) }
+  return 0
+}
+
+fn ensure_subagent_parent_db(eng: *Engine, child_id: str, parent_id: str) {
+  if child_id.len == 0 || parent_id.len == 0 { return }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "UPDATE runs SET parent_run_id = ?1, thread_kind = 'subagent' WHERE id = ?2 AND (parent_run_id != ?1 OR thread_kind != 'subagent')",
+  ) catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, parent_id, child_id) catch {}
+}
+
+fn get_imported_activity_events_db(eng: *Engine, run_id: str) []EventRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep_cnt := sq_prepare(
+    eng.db,
+    `SELECT COUNT(*) FROM events
+     WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')`,
+  ) catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt_cnt := prep_cnt.statement
+  total: usize = 0
+  if sqlite.first(&stmt_cnt, run_id) catch false {
+    total = #cast(usize, sqlite.integer(&stmt_cnt, 0))
+  }
+  sqlite.finalize(&stmt_cnt)
+  if total == 0 {
+    empty: []EventRecord
+    return empty
+  }
+  rows := #alloc([]EventRecord, total)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, kind, text, ts
+     FROM events
+     WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')
+     ORDER BY id ASC`,
+  ) catch { return rows[..0] }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return rows[..0] }
+  defer sqlite.done(&stmt)
+  idx: usize = 0
+  for (sqlite.next(&stmt) catch false) && idx < rows.len {
+    rows[idx] = read_event_row(&stmt)
+    idx += 1
+  }
+  return rows[..idx]
+}
+
+fn clip_utf8_preview(text: str, max_bytes: usize) str in region {
+  if text.len <= max_bytes { return text }
+  cut := max_bytes
+  for cut > 0 && (text[cut] & 0xC0) == 0x80 {
+    cut -= 1
+  }
+  if cut == 0 { return "" }
+  return strings.format("{}…", text[..cut])
+}
+
+fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT step_id, title, kind, provider, model, SUBSTR(prompt, 1, 240), status, SUBSTR(output, 1, 380), SUBSTR(error, 1, 220), started_at, finished_at, seq
+     FROM run_steps
+     WHERE run_id = ?1
+     ORDER BY seq DESC
+     LIMIT 1`,
+  ) catch {
+    empty: []StepRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt, run_id) catch false) {
+    empty: []StepRecord
+    return empty
+  }
+  empty_needs: []str
+  out := #alloc([]StepRecord, 1)
+  out[0] = StepRecord{
+    run_id: run_id,
+    step_id: sq_text(&stmt, 0),
+    title: sq_text(&stmt, 1),
+    kind: sq_text(&stmt, 2),
+    provider: sq_text(&stmt, 3),
+    model: sq_text(&stmt, 4),
+    needs: empty_needs,
+    prompt: clip_utf8_preview(sq_text(&stmt, 5), 220),
+    status: sq_text(&stmt, 6),
+    output: clip_utf8_preview(sq_text(&stmt, 7), 360),
+    error: clip_utf8_preview(sq_text(&stmt, 8), 200),
+    started_at: sqlite.integer(&stmt, 9),
+    finished_at: sqlite.integer(&stmt, 10),
+    seq: sqlite.integer(&stmt, 11),
+  }
+  return out
+}
+
+fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, kind, SUBSTR(text, 1, 240), ts
+     FROM events
+     WHERE run_id = ?1 AND kind IN ('command', 'tool', 'thought', 'info')
+     ORDER BY id DESC
+     LIMIT 1`,
+  ) catch {
+    empty: []EventRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt, run_id) catch false) {
+    empty: []EventRecord
+    return empty
+  }
+  out := #alloc([]EventRecord, 1)
+  out[0] = read_event_row(&stmt)
+  out[0].text = clip_utf8_preview(out[0].text, 220)
+  return out
+}
+
+fn has_mcp_connection_name_db(eng: *Engine, name: str) bool {
+  if name.len == 0 { return false }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT 1 FROM connections WHERE kind = 'mcp' AND lower(name) = lower(?1) LIMIT 1") catch {
+    return false
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, name) catch {
+    return false
+  }
+  defer sqlite.done(&stmt)
+  return sqlite.next(&stmt) catch false
+}
+
+fn insert_imported_run_db(
+  eng: *Engine,
+  run: RunRecord,
+  steps: []StepRecord,
+  activities: []EventRecord,
+  external_ref: str,
+) !io.IoErr {
+  try insert_run(eng, run, steps)
+  if run.session_id.len > 0 || external_ref.len > 0 || run.archived || activities.len > 0 {
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    if run.session_id.len > 0 || external_ref.len > 0 || run.archived {
+      arch_val: i64 = 0
+      if run.archived { arch_val = 1 }
+      prep := try sq_prepare(
+        eng.db,
+        "UPDATE runs SET session_id = ?1, external_ref = ?2, archived = ?3, settled_at = ?4, settle_note = ?5 WHERE id = ?6",
+      )
+      stmt := prep.statement
+      defer sqlite.finalize(&stmt)
+      try sqlite.run(&stmt, run.session_id, external_ref, arch_val, run.settled_at, run.settle_note, run.id)
+    }
+    if activities.len > 0 {
+      prep_ev := sq_prepare(
+        eng.db,
+        "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+      ) catch { return }
+      stmt_ev := prep_ev.statement
+      defer sqlite.finalize(&stmt_ev)
+      for ev in activities {
+        ev_id := next_event_id(eng)
+        sqlite.run(&stmt_ev, ev_id, run.id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+      }
+    }
+  }
+}
+
+struct SyncCandidateRun {
+  id: str,
+  workspace: str,
+  title: str,
+  cwd: str,
+  session_id: str,
+  external_ref: str,
+  status: str,
+  updated_at: i64,
+  archived: bool,
+}
+
+fn list_active_imported_runs_db(eng: *Engine, max_count: usize) []SyncCandidateRun in region {
+  cap := max_count
+  if cap == 0 { cap = 1 }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, workspace, COALESCE(title, ''), COALESCE(cwd, '.'), COALESCE(session_id, ''),
+            COALESCE(external_ref, ''), COALESCE(status, ''), updated_at, archived
+     FROM runs
+     WHERE archived = 0 AND external_ref != '' AND thread_kind != 'subagent'
+     ORDER BY updated_at DESC
+     LIMIT ?1`,
+  ) catch {
+    empty: []SyncCandidateRun
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, #cast(i64, cap)) catch {
+    empty: []SyncCandidateRun
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  out := #alloc([]SyncCandidateRun, cap)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < cap {
+    out[cnt] = SyncCandidateRun{
+      id: sq_text(&stmt, 0),
+      workspace: sq_text(&stmt, 1),
+      title: sq_text(&stmt, 2),
+      cwd: sq_text(&stmt, 3),
+      session_id: sq_text(&stmt, 4),
+      external_ref: sq_text(&stmt, 5),
+      status: sq_text(&stmt, 6),
+      updated_at: sqlite.integer(&stmt, 7),
+      archived: sqlite.integer(&stmt, 8) != 0,
+    }
+    cnt += 1
+  }
+  return out[..cnt]
+}
+
+fn replace_imported_steps_db(
+  eng: *Engine,
+  run_id: str,
+  title: str,
+  prompt: str,
+  session_id: str,
+  run_status: str,
+  updated_at: i64,
+  steps: []StepRecord,
+  activities: []EventRecord,
+) !io.IoErr {
+  region {
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+
+    tx_buf: [64]u8
+    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch err { fail err }
+
+    // 1. Incremental step diff: keep unchanged historical step-% rows untouched in SQLite.
+    old_steps_total: usize = 0
+    {
+      prep_oc := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'step-%'") catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_oc := prep_oc.statement
+      if sqlite.first(&stmt_oc, run_id) catch false {
+        old_steps_total = #cast(usize, sqlite.integer(&stmt_oc, 0))
+      }
+      sqlite.finalize(&stmt_oc)
+    }
+    old_steps_buf: []StepRecord
+    old_steps_cnt: usize = 0
+    if old_steps_total > 0 {
+      old_steps_buf = #alloc([]StepRecord, old_steps_total)
+      prep_os := sq_prepare(
+        eng.db,
+        `SELECT step_id, title, kind, provider, model, prompt, status, output, error, started_at, finished_at, seq
+         FROM run_steps
+         WHERE run_id = ?1 AND step_id LIKE 'step-%'
+         ORDER BY seq ASC`,
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_os := prep_os.statement
+      q_ok := true
+      sqlite.query(&stmt_os, run_id) catch { q_ok = false }
+      if q_ok {
+        empty_needs: []str
+        for (sqlite.next(&stmt_os) catch false) && old_steps_cnt < old_steps_buf.len {
+          old_steps_buf[old_steps_cnt] = StepRecord{
+            run_id: run_id,
+            step_id: sq_text(&stmt_os, 0),
+            title: sq_text(&stmt_os, 1),
+            kind: sq_text(&stmt_os, 2),
+            provider: sq_text(&stmt_os, 3),
+            model: sq_text(&stmt_os, 4),
+            needs: empty_needs,
+            prompt: sq_text(&stmt_os, 5),
+            status: sq_text(&stmt_os, 6),
+            output: sq_text(&stmt_os, 7),
+            error: sq_text(&stmt_os, 8),
+            started_at: sqlite.integer(&stmt_os, 9),
+            finished_at: sqlite.integer(&stmt_os, 10),
+            seq: sqlite.integer(&stmt_os, 11),
+          }
+          old_steps_cnt += 1
+        }
+        sqlite.done(&stmt_os)
+      }
+      sqlite.finalize(&stmt_os)
+    }
+    old_steps := old_steps_buf[..old_steps_cnt]
+
+    // Delete any removed step-% rows
+    for os in old_steps {
+      still_present := false
+      for ns in steps {
+        if os.step_id == ns.step_id {
+          still_present = true
+          break
+        }
+      }
+      if !still_present {
+        prep_ds := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2") catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_ds := prep_ds.statement
+        sqlite.run(&stmt_ds, run_id, os.step_id) catch {}
+        sqlite.finalize(&stmt_ds)
+      }
+    }
+
+    // Upsert only new or modified steps
+    prep_step_ins := sq_prepare(
+      eng.db,
+      `INSERT INTO run_steps(
+        run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+        command, status, approval_required, approved, retry_max, attempt, output, error,
+        started_at, finished_at, seq
+      ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)`,
+    ) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_step_ins := prep_step_ins.statement
+    defer sqlite.finalize(&stmt_step_ins)
+
+    prep_step_upd := sq_prepare(
+      eng.db,
+      `UPDATE run_steps
+       SET title = ?1, kind = ?2, provider = ?3, model = ?4, prompt = ?5, status = ?6,
+           output = ?7, error = ?8, started_at = ?9, finished_at = ?10, seq = ?11
+       WHERE run_id = ?12 AND step_id = ?13`,
+    ) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_step_upd := prep_step_upd.statement
+    defer sqlite.finalize(&stmt_step_upd)
+
+    ins_ok := true
+    for step in steps {
+      found_idx: isize = -1
+      for os, oi in old_steps {
+        if os.step_id == step.step_id {
+          found_idx = #cast(isize, oi)
+          break
+        }
+      }
+      if found_idx >= 0 {
+        os := old_steps[#cast(usize, found_idx)]
+        if os.title == step.title &&
+          os.kind == step.kind &&
+          os.provider == step.provider &&
+          os.model == step.model &&
+          os.prompt == step.prompt &&
+          os.status == step.status &&
+          os.output == step.output &&
+          os.error == step.error &&
+          os.started_at == step.started_at &&
+          os.finished_at == step.finished_at &&
+          os.seq == step.seq {
+          continue
+        }
+        sqlite.run(
+          &stmt_step_upd,
+          step.title,
+          step.kind,
+          step.provider,
+          step.model,
+          step.prompt,
+          step.status,
+          step.output,
+          step.error,
+          step.started_at,
+          step.finished_at,
+          step.seq,
+          step.run_id,
+          step.step_id,
+        ) catch {
+          ins_ok = false
+          break
+        }
+      } else {
+        sqlite.run(
+          &stmt_step_ins,
+          step.run_id,
+          step.step_id,
+          step.title,
+          step.kind,
+          step.provider,
+          step.model,
+          "[]",
+          step.prompt,
+          step.system,
+          step.command,
+          step.status,
+          #cast(i64, 0),
+          #cast(i64, 0),
+          #cast(i64, step.retry_max),
+          #cast(i64, step.attempt),
+          step.output,
+          step.error,
+          step.started_at,
+          step.finished_at,
+          step.seq,
+        ) catch {
+          ins_ok = false
+          break
+        }
+      }
+    }
+    if !ins_ok {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail .InvalidInput
+    }
+
+    // 2. Read existing activity events and align with sliding-window diff.
+    old_ev_total: usize = 0
+    {
+      prep_oec := sq_prepare(
+        eng.db,
+        `SELECT COUNT(*) FROM events
+         WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')`,
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_oec := prep_oec.statement
+      if sqlite.first(&stmt_oec, run_id) catch false {
+        old_ev_total = #cast(usize, sqlite.integer(&stmt_oec, 0))
+      }
+      sqlite.finalize(&stmt_oec)
+    }
+    old_evs_buf: []EventRecord
+    old_ev_cnt: usize = 0
+    if old_ev_total > 0 {
+      old_evs_buf = #alloc([]EventRecord, old_ev_total)
+      prep_oe := sq_prepare(
+        eng.db,
+        `SELECT id, step_id, kind, text, ts
+         FROM events
+         WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')
+         ORDER BY id ASC`,
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_oe := prep_oe.statement
+      q_ok := true
+      sqlite.query(&stmt_oe, run_id) catch { q_ok = false }
+      if q_ok {
+        for (sqlite.next(&stmt_oe) catch false) && old_ev_cnt < old_evs_buf.len {
+          k_raw := sqlite.bytes(&stmt_oe, 2)
+          k_static := intern_event_kind(#cast(str, k_raw))
+          k_str := if k_static.len > 0 { k_static } else { #clone(#cast(str, k_raw)) }
+          old_evs_buf[old_ev_cnt] = EventRecord{
+            id: sqlite.integer(&stmt_oe, 0),
+            run_id: run_id,
+            step_id: sq_text(&stmt_oe, 1),
+            kind: k_str,
+            text: sq_text(&stmt_oe, 3),
+            ts: sqlite.integer(&stmt_oe, 4),
+          }
+          old_ev_cnt += 1
+        }
+        sqlite.done(&stmt_oe)
+      }
+      sqlite.finalize(&stmt_oe)
+    }
+    old_evs := old_evs_buf[..old_ev_cnt]
+
+    // Sliding-window alignment: handles both normal tail append (best_shift = 0)
+    // AND 600-item sliding-window shifts (best_shift = 1..K) where older items roll off the front.
+    // Keeps 599/600 rows untouched with their exact SQLite events.id!
+    best_shift: usize = 0
+    best_matched: usize = 0
+    if old_evs.len > 0 && activities.len > 0 {
+      for s in 0..old_evs.len {
+        if old_evs.len - s <= best_matched { break }
+        oe0 := old_evs[s]
+        ne0 := activities[0]
+        if oe0.step_id != ne0.step_id || oe0.kind != ne0.kind || oe0.text != ne0.text { continue }
+        max_m := old_evs.len - s
+        if activities.len < max_m { max_m = activities.len }
+        m: usize = 1
+        for m < max_m {
+          oe := old_evs[s + m]
+          ne := activities[m]
+          if oe.step_id != ne.step_id || oe.kind != ne.kind || oe.text != ne.text { break }
+          m += 1
+        }
+        if m > best_matched {
+          best_matched = m
+          best_shift = s
+          if m == max_m { break }
+        }
+      }
+    }
+
+    if best_matched == 0 {
+      if old_evs.len > 0 {
+        prep_ev_del := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_ev_del := prep_ev_del.statement
+        sqlite.run(&stmt_ev_del, run_id) catch {}
+        sqlite.finalize(&stmt_ev_del)
+      }
+    } else {
+      if best_shift > 0 {
+        front_cutoff := old_evs[best_shift].id
+        prep_del_front := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND id < ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_del_front := prep_del_front.statement
+        sqlite.run(&stmt_del_front, run_id, front_cutoff) catch {}
+        sqlite.finalize(&stmt_del_front)
+      }
+      if best_shift + best_matched < old_evs.len {
+        tail_cutoff := old_evs[best_shift + best_matched].id
+        prep_del_tail := sq_prepare(
+          eng.db,
+          "DELETE FROM events WHERE run_id = ?1 AND id >= ?2 AND step_id LIKE 'step-%' AND kind IN ('thought', 'command', 'tool', 'html_render', 'tasks', 'pr_linked')",
+        ) catch err {
+          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+          fail err
+        }
+        stmt_del_tail := prep_del_tail.statement
+        sqlite.run(&stmt_del_tail, run_id, tail_cutoff) catch {}
+        sqlite.finalize(&stmt_del_tail)
+      }
+    }
+
+    // Re-verify under db_gate that no local steer/coordinator started while external source was being read.
+    if has_local_running_child(eng, run_id) || has_active_coordinator(eng, run_id) {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return
+    }
+    has_active_steer := false
+    p_st := sq_prepare(
+      eng.db,
+      "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'steer_%' AND status IN ('pending', 'running') LIMIT 1",
+    ) catch { break sqlite.Prepared{} }
+    if p_st.statement.handle != nil {
+      s_st := p_st.statement
+      has_active_steer = sqlite.first(&s_st, run_id) catch false
+      sqlite.finalize(&s_st)
+    }
+    if has_active_steer {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return
+    }
+
+    pushed_ids: []i64
+    pushed_count: usize = 0
+    if best_matched < activities.len {
+      pushed_ids = #alloc([]i64, activities.len - best_matched)
+      prep_ev_ins := sq_prepare(
+        eng.db,
+        "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+      ) catch err {
+        sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+        fail err
+      }
+      stmt_ev_ins := prep_ev_ins.statement
+      for i in best_matched..activities.len {
+        ev := activities[i]
+        ev_id := next_event_id(eng)
+        sqlite.run(&stmt_ev_ins, ev_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+        pushed_ids[pushed_count] = ev_id
+        pushed_count += 1
+      }
+      sqlite.finalize(&stmt_ev_ins)
+    }
+
+    finished_val := updated_at
+    if run_status == "running" { finished_val = 0 }
+
+    prep_upd := sq_prepare(
+      eng.db,
+      `UPDATE runs
+       SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+           role = CASE WHEN thread_kind = 'subagent' AND ?1 != '' THEN ?1 ELSE role END,
+           prompt = CASE WHEN ?2 != '' THEN ?2 ELSE prompt END,
+           session_id = CASE WHEN ?3 != '' THEN ?3 ELSE session_id END,
+           status = CASE WHEN ?4 != '' THEN ?4 ELSE status END,
+           updated_at = MAX(updated_at, ?5),
+           finished_at = ?6
+       WHERE id = ?7`,
+    ) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    stmt_upd := prep_upd.statement
+    upd_ok := true
+    sqlite.run(&stmt_upd, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
+    sqlite.finalize(&stmt_upd)
+    if !upd_ok {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail .InvalidInput
+    }
+
+    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch err {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      fail err
+    }
+    // Mirror newly committed imported activity events into the live SSE ring buffer so SSE fast-path never skips them.
+    if pushed_count > 0 {
+      sync.lock(&eng.lock)
+      for j in 0..pushed_count {
+        ev := activities[best_matched + j]
+        push_event_ring_locked(eng, pushed_ids[j], run_id, ev.step_id, ev.kind, ev.text, ev.ts)
+      }
+      sync.condition_broadcast(&eng.event_cond)
+      sync.unlock(&eng.lock)
+    }
+  }
+}

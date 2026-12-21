@@ -179,7 +179,7 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
     .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
     // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
     .replace(
-      /<(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
+      /<(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
       "",
     )
     .replace(/<\/?USER_REQUEST>/gi, "")
@@ -204,5 +204,16 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
   }
   return result;
 }
+
+/**
+ * Wrap inline pill text (such as clickable file links) with non-breaking spaces
+ * so iOS TextKit never splits the leading padding onto the previous line as an
+ * orphan highlighted rectangle when the filename wraps.
+ */
+export function formatInlinePillText(text: string): string {
+  return `\u00A0${(text || "").replace(/ /g, "\u00A0")}\u00A0`;
+}
+
+
 
 

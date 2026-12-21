@@ -32,19 +32,30 @@ import {
   applyToggleColumnTabbed,
   normalizeWorkspaceSlug,
 } from "./stripLayoutOps";
+import { createDesktopPointerDrag } from "./pointerDrag";
+import {
+  type QueuedByRunMap,
+  type QueuedMessage,
+  createQueuedMessage,
+  expandQueuedMessagePrompt,
+  loadQueuedByRun,
+  queuedStorageKeyFor,
+  reorderQueuedList,
+  saveQueuedByRun,
+} from "./queuedMessages";
 import { shallowRecordEquals } from "./streamMerge";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import { isRunSettled } from "./triageModel";
 import {
   BASE_WORKSPACES,
   type ClosedPaneEntry,
-  DRAFTS_STORAGE_KEY,
   type DraftState,
   type DragPayload,
   HOME_WS,
   LAYOUT_STORAGE_KEY,
   WS_MODEL_PREFS_KEY,
   type WsModelPref,
+  draftsStorageKeyFor,
   ensureHomeAtTop,
   isVirtualPaneId,
   loadSavedDrafts,
@@ -1198,7 +1209,10 @@ function AppMain() {
   const [usageSummary, setUsageSummary] = createSignal<UsageSummaryResponse | null>(null);
   const [remoteConnections, setRemoteConnections] = createSignal<ConnectionRecord[]>([]);
   const [workspacePresets, setWorkspacePresets] = createSignal<Record<string, WorkspacePreset>>({});
-  const [queuedByRun, setQueuedByRun] = createSignal<Record<string, string[]>>({});
+  const [queuedByRun, setQueuedByRun] = createSignal<QueuedByRunMap>(loadQueuedByRun());
+  const [justLaunchedRunIds, setJustLaunchedRunIds] = createSignal<Set<string>>(new Set());
+  const drainingQueuedRunIds = new Set<string>();
+  const idleDrainTimers = new Map<string, number>();
 
   const colElementRefs = new Map<string, HTMLElement>();
   const ovRibbonRefs = new Map<string, HTMLElement>();
@@ -4934,8 +4948,18 @@ function AppMain() {
     void launchHomeQuickChat(prompt, true);
   };
 
-  // Debounced Workspace layout persistence so focusing/spawning/gliding never blocks a paint frame.
+  // Persist queued follow-ups per active machine
+  createEffect(
+    () => [queuedByRun(), activeRemote()?.id ?? "local"] as const,
+    ([map, machineId]) => {
+      saveQueuedByRun(map, queuedStorageKeyFor(machineId));
+    },
+  );
+
+  // Debounced Workspace layout & DraftPane persistence so focusing/spawning/gliding never blocks a paint frame.
+  // DraftPane drafts persist per machine/remote ID (never skipped when activeRemote() is set).
   let layoutPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushLayoutPersistNow: (() => void) | null = null;
   createEffect(
     () => ({
       workspaces: workspaces(),
@@ -4948,19 +4972,21 @@ function AppMain() {
       minimizedThreadIds: minimizedThreadIds(),
       removedWorkspaces: removedWorkspaces(),
       drafts: drafts(),
+      machineId: activeRemote()?.id ?? "local",
     }),
     (state) => {
-      if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
-      layoutPersistTimer = setTimeout(() => {
+      const doPersist = () => {
         layoutPersistTimer = null;
-        if (activeRemote()) return;
+        flushLayoutPersistNow = null;
         try {
           const draftMap = state.drafts;
           const persistedDrafts: Record<string, DraftState> = {};
           for (const [id, d] of Object.entries(draftMap)) {
             persistedDrafts[id] = { ...d, launching: false };
           }
-          localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(persistedDrafts));
+          localStorage.setItem(draftsStorageKeyFor(state.machineId), JSON.stringify(persistedDrafts));
+
+          if (state.machineId !== "local") return;
 
           const sanitizedCols: Record<string, StripColumn[]> = {};
           for (const [ws, cols] of Object.entries(state.columnsByWs)) {
@@ -4989,9 +5015,23 @@ function AppMain() {
         } catch {
           // Ignore storage quota / private mode errors
         }
-      }, 280);
+      };
+      flushLayoutPersistNow = doPersist;
+      if (layoutPersistTimer) clearTimeout(layoutPersistTimer);
+      layoutPersistTimer = setTimeout(doPersist, 280);
     },
   );
+  if (typeof window !== "undefined") {
+    const onPageHidePersist = () => {
+      if (layoutPersistTimer) {
+        clearTimeout(layoutPersistTimer);
+        layoutPersistTimer = null;
+      }
+      flushLayoutPersistNow?.();
+    };
+    window.addEventListener("pagehide", onPageHidePersist);
+    onCleanup(() => window.removeEventListener("pagehide", onPageHidePersist));
+  }
 
   let machineSwitchSeq = 0;
   // BUG-2: Hoisted outside streamEpoch effect so SSE reconnects don't lose dedup high-water marks; cleared only on switchActiveMachine()
@@ -5163,8 +5203,12 @@ function AppMain() {
       setLiveActivityHints({});
       clearThreadColumnCaches();
       // Reset per-machine transient state & virtual pane maps so zero data leaks across machines
-      setQueuedByRun({});
-      setDrafts({});
+      flushLayoutPersistNow?.();
+      for (const t of idleDrainTimers.values()) clearTimeout(t);
+      idleDrainTimers.clear();
+      drainingQueuedRunIds.clear();
+      setQueuedByRun(loadQueuedByRun(queuedStorageKeyFor(hostId ?? "local")));
+      setDrafts(loadSavedDrafts(hostId ?? "local"));
       setSideMeta({});
       setMinimizedSideIds([]);
       setMinimizedThreadIds([]);
@@ -5285,9 +5329,7 @@ function AppMain() {
         soundEnabled,
         notifyEnabled,
         appearance,
-        queuedByRun,
-        setQueuedByRun,
-        setOfflineSteerQueue,
+        drainNextQueuedForRun: (runId) => drainNextQueuedForRun(runId),
         setUsageSummary,
         refreshRunsAndUsage,
         refreshBudgetStatus,
@@ -6279,259 +6321,26 @@ function AppMain() {
     return paneSummary(activeId).label || "Thread";
   };
 
-  const startDesktopPointerDrag = (
-    e: PointerEvent,
-    spec:
-      | { kind: "ov-col"; colId: string; runId?: string; fromWs: string; label?: string; source?: "overview" | "sidebar" }
-      | { kind: "ov-ws"; fromWs: string; label?: string; source?: "overview" | "sidebar" }
-      | { kind: "strip-col"; colId: string; fromWs: string; label?: string; immediate?: boolean },
-  ) => {
-    if (e.button !== 0) return;
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const threshold = spec.kind === "ov-ws" || (spec.kind === "strip-col" && spec.immediate) ? 4 : 6;
-    let activated = false;
-    let finished = false;
-    let autoScrollRaf: number | null = null;
-    let lastClientX = startX;
-    let lastClientY = startY;
-
-    const label =
-      spec.label ||
-      (spec.kind === "ov-col" || spec.kind === "strip-col"
-        ? spec.colId
-          ? columnDragLabel(spec.colId, spec.fromWs)
-          : "Thread"
-        : spec.fromWs === HOME_WS
-          ? "Home"
-          : `/${spec.fromWs}`);
-
-    const findEl = (els: Element[], attr: string): Element | null => {
-      for (const el of els) {
-        const hit = el.closest?.(`[${attr}]`);
-        if (hit) return hit;
-      }
-      return null;
-    };
-
-    const clearAllDragIndicators = () => {
-      setPointerDrag(null);
-      setDragging(null);
-      setDraggingWs(null);
-      setDropTargetWs("");
-      setDropTargetCol("");
-      setDropWsTarget(null);
-      setStripDragColId(null);
-      setStripDropTargetId(null);
-      document.body.classList.remove("is-pointer-dragging");
-    };
-
-    const evaluateHit = (cx: number, cy: number) => {
-      const els = document.elementsFromPoint(cx, cy);
-      let targetLabel = "";
-
-      if (spec.kind === "ov-col") {
-        const colEl = findEl(els, "data-nav-drop-col") || findEl(els, "data-ov-drop-col");
-        const wsEl =
-          findEl(els, "data-nav-drop-ws") ||
-          findEl(els, "data-ov-drop-ws") ||
-          findEl(els, "data-vtabs-drop-ws");
-        const colId =
-          colEl?.getAttribute("data-nav-drop-col") || colEl?.getAttribute("data-ov-drop-col") || "";
-        const colWs =
-          colEl?.getAttribute("data-nav-drop-col-ws") ||
-          colEl?.getAttribute("data-ov-drop-col-ws") ||
-          "";
-        const wsName =
-          colWs ||
-          wsEl?.getAttribute("data-nav-drop-ws") ||
-          wsEl?.getAttribute("data-ov-drop-ws") ||
-          wsEl?.getAttribute("data-vtabs-drop-ws") ||
-          "";
-        const validCol = spec.colId && colId && colId !== spec.colId ? colId : "";
-        setDropTargetWs(wsName);
-        setDropTargetCol(validCol);
-        if (wsName && wsName !== spec.fromWs) {
-          targetLabel = wsName === HOME_WS ? "→ Home" : `→ /${wsName}`;
-        } else if (validCol) {
-          targetLabel = "Reorder";
-        }
-        return { wsName, validCol, targetLabel };
-      }
-
-      if (spec.kind === "ov-ws") {
-        const wsEl =
-          findEl(els, "data-nav-drop-ws") ||
-          findEl(els, "data-ov-drop-ws") ||
-          findEl(els, "data-vtabs-drop-ws");
-        const wsName =
-          wsEl?.getAttribute("data-nav-drop-ws") ||
-          wsEl?.getAttribute("data-ov-drop-ws") ||
-          wsEl?.getAttribute("data-vtabs-drop-ws") ||
-          "";
-        if (wsEl && wsName && wsName !== spec.fromWs) {
-          const rect = wsEl.getBoundingClientRect();
-          const pos: "before" | "after" =
-            wsName === HOME_WS ? "after" : cy < rect.top + rect.height / 2 ? "before" : "after";
-          setDropWsTarget({ ws: wsName, pos });
-          targetLabel = `${pos === "before" ? "Above" : "Below"} ${wsName === HOME_WS ? "Home" : `/${wsName}`}`;
-          return { wsName, pos, targetLabel };
-        }
-        setDropWsTarget(null);
-        return { wsName: "", pos: "after" as const, targetLabel };
-      }
-
-      // strip-col
-      if (cx <= 140 || findEl(els, "data-nav-drop-ws") || findEl(els, "data-vtabs-drop-ws")) {
-        openVtabsHoverPeek();
-      }
-      const vtabEl = findEl(els, "data-nav-drop-ws") || findEl(els, "data-vtabs-drop-ws");
-      const vtabWs =
-        vtabEl?.getAttribute("data-nav-drop-ws") || vtabEl?.getAttribute("data-vtabs-drop-ws") || "";
-      if (vtabWs && vtabWs !== spec.fromWs) {
-        setDropTargetWs(vtabWs);
-        setStripDropTargetId(null);
-        targetLabel = vtabWs === HOME_WS ? "→ Home" : `→ /${vtabWs}`;
-        return { vtabWs, stripCol: "", targetLabel };
-      }
-      setDropTargetWs("");
-      const colEl = findEl(els, "data-strip-drop-col");
-      const stripCol = colEl?.getAttribute("data-strip-drop-col") || "";
-      const stripWs = colEl?.getAttribute("data-strip-drop-ws") || "";
-      if (stripCol && stripCol !== spec.colId && stripWs === spec.fromWs) {
-        setStripDropTargetId(stripCol);
-        targetLabel = "Reorder";
-        return { vtabWs: "", stripCol, targetLabel };
-      }
-      setStripDropTargetId(null);
-      return { vtabWs: "", stripCol: "", targetLabel };
-    };
-
-    const tickAutoScroll = () => {
-      if (finished || !activated) return;
-      const scrollEl =
-        spec.kind === "ov-col" || spec.kind === "ov-ws"
-          ? spec.source === "sidebar"
-            ? sidebarScrollRef
-            : ovContainerRef
-          : undefined;
-      if (scrollEl) {
-        const rect = scrollEl.getBoundingClientRect();
-        const edge = 56;
-        let dy = 0;
-        if (lastClientY < rect.top + edge) {
-          dy = -Math.max(4, Math.round(((rect.top + edge - lastClientY) / edge) * 14));
-        } else if (lastClientY > rect.bottom - edge) {
-          dy = Math.max(4, Math.round(((lastClientY - (rect.bottom - edge)) / edge) * 14));
-        }
-        if (dy !== 0) {
-          scrollEl.scrollTop += dy;
-          const res = evaluateHit(lastClientX, lastClientY);
-          setPointerDrag((cur) => (cur ? { ...cur, targetLabel: res.targetLabel } : cur));
-        }
-      }
-      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
-    };
-
-    const onMove = (ev: PointerEvent) => {
-      if (finished) return;
-      lastClientX = ev.clientX;
-      lastClientY = ev.clientY;
-      if (!activated) {
-        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < threshold) return;
-        activated = true;
-        window.getSelection()?.removeAllRanges();
-        document.body.classList.add("is-pointer-dragging");
-        if (spec.kind === "ov-col") {
-          setDragging({ colId: spec.colId || spec.runId || "", fromWs: spec.fromWs });
-        } else if (spec.kind === "ov-ws") {
-          setDraggingWs(spec.fromWs);
-        } else if (spec.kind === "strip-col") {
-          setStripDragColId(spec.colId);
-        }
-        autoScrollRaf = requestAnimationFrame(tickAutoScroll);
-      }
-      ev.preventDefault();
-      const hit = evaluateHit(ev.clientX, ev.clientY);
-      setPointerDrag({
-        kind: spec.kind,
-        label,
-        fromWs: spec.fromWs,
-        targetLabel: hit.targetLabel,
-        x: ev.clientX,
-        y: ev.clientY,
-      });
-    };
-
-    const cleanup = (commit: boolean, cx: number, cy: number) => {
-      if (finished) return;
-      finished = true;
-      if (autoScrollRaf !== null) cancelAnimationFrame(autoScrollRaf);
-      window.removeEventListener("pointermove", onMove, true);
-      window.removeEventListener("pointerup", onUp, true);
-      window.removeEventListener("pointercancel", onCancel, true);
-      window.removeEventListener("keydown", onKey, true);
-
-      if (!activated) return;
-
-      // Suppress the synthetic trailing click event after releasing a drag
-      const swallowClick = (ce: MouseEvent) => {
-        ce.preventDefault();
-        ce.stopPropagation();
-      };
-      window.addEventListener("click", swallowClick, { capture: true, once: true });
-      window.setTimeout(() => window.removeEventListener("click", swallowClick, true), 250);
-
-      const finalHit = commit ? evaluateHit(cx, cy) : null;
-      clearAllDragIndicators();
-      if (spec.kind === "strip-col") {
-        setVtabsHoverPeek(false);
-      }
-      if (!commit || !finalHit) return;
-
-      if (spec.kind === "ov-col") {
-        const h = finalHit as { wsName: string; validCol: string };
-        if (h.wsName) {
-          if (spec.colId) {
-            dropColumnInto(
-              h.wsName,
-              h.validCol || undefined,
-              { colId: spec.colId, fromWs: spec.fromWs },
-              spec.source !== "sidebar",
-            );
-          } else if (spec.runId && h.wsName !== spec.fromWs) {
-            moveRunToWorkspaceAction(spec.runId, "", spec.fromWs, h.wsName);
-          }
-        }
-      } else if (spec.kind === "ov-ws") {
-        const h = finalHit as { wsName: string; pos: "before" | "after" };
-        if (h.wsName && h.wsName !== spec.fromWs) {
-          moveWorkspaceTo(spec.fromWs, h.wsName, h.pos);
-        }
-      } else if (spec.kind === "strip-col") {
-        const h = finalHit as { vtabWs: string; stripCol: string };
-        if (h.vtabWs && h.vtabWs !== spec.fromWs) {
-          dropColumnInto(h.vtabWs, undefined, { colId: spec.colId, fromWs: spec.fromWs }, false);
-        } else if (h.stripCol && h.stripCol !== spec.colId) {
-          reorderColumnByDrop(spec.colId, h.stripCol, spec.fromWs);
-        }
-      }
-    };
-
-    const onUp = (ev: PointerEvent) => cleanup(true, ev.clientX, ev.clientY);
-    const onCancel = () => cleanup(false, lastClientX, lastClientY);
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        cleanup(false, lastClientX, lastClientY);
-      }
-    };
-
-    window.addEventListener("pointermove", onMove, true);
-    window.addEventListener("pointerup", onUp, true);
-    window.addEventListener("pointercancel", onCancel, true);
-    window.addEventListener("keydown", onKey, true);
-  };
+  const startDesktopPointerDrag = createDesktopPointerDrag({
+    homeWs: HOME_WS,
+    columnDragLabel,
+    getSidebarScrollEl: () => sidebarScrollRef,
+    getOverviewScrollEl: () => ovContainerRef,
+    openVtabsHoverPeek,
+    setVtabsHoverPeek,
+    setPointerDrag,
+    setDragging,
+    setDraggingWs,
+    setDropTargetWs,
+    setDropTargetCol,
+    setDropWsTarget,
+    setStripDragColId,
+    setStripDropTargetId,
+    dropColumnInto,
+    moveRunToWorkspaceAction,
+    moveWorkspaceTo,
+    reorderColumnByDrop,
+  });
 
   const closePane = (colId: string, runId: string, ws = activeWorkspace()) => {
     const wsCols = columnsByWs()[ws] ?? [];
@@ -6681,6 +6490,19 @@ function AppMain() {
         mode: draft.mode,
       });
       const newRunId = detail.run.id;
+      setJustLaunchedRunIds((prev) => {
+        const next = new Set(prev);
+        next.add(newRunId);
+        return next;
+      });
+      window.setTimeout(() => {
+        setJustLaunchedRunIds((prev) => {
+          if (!prev.has(newRunId)) return prev;
+          const next = new Set(prev);
+          next.delete(newRunId);
+          return next;
+        });
+      }, 3000);
       if (draft.sideOf) {
         setSideMeta((prev) => ({
           ...prev,
@@ -6988,40 +6810,72 @@ function AppMain() {
     }
   };
 
-  const enqueueMessage = (runId: string, text: string) => {
-    setQueuedByRun((prev) => ({ ...prev, [runId]: [...(prev[runId] ?? []), text] }));
+  const enqueueMessage = (
+    runId: string,
+    input: Omit<QueuedMessage, "id"> & { id?: string },
+  ) => {
+    const item = createQueuedMessage(input);
+    setQueuedByRun((prev) => ({ ...prev, [runId]: [...(prev[runId] ?? []), item] }));
   };
 
   const removeQueuedMessage = (runId: string, index: number) => {
-    setQueuedByRun((prev) => ({
-      ...prev,
-      [runId]: (prev[runId] ?? []).filter((_, i) => i !== index),
-    }));
+    setQueuedByRun((prev) => {
+      const nextList = (prev[runId] ?? []).filter((_, i) => i !== index);
+      if (nextList.length === 0) {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      }
+      return { ...prev, [runId]: nextList };
+    });
   };
 
-  const sendQueuedMessageNow = async (runId: string, index: number) => {
-    const list = queuedByRun()[runId] ?? [];
-    const msg = list[index];
-    if (!msg) return;
-    removeQueuedMessage(runId, index);
+  const reorderQueuedMessage = (runId: string, fromIdx: number, toIdx: number) => {
+    setQueuedByRun((prev) => {
+      const cur = prev[runId] ?? [];
+      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= cur.length || toIdx >= cur.length) {
+        return prev;
+      }
+      return { ...prev, [runId]: reorderQueuedList(cur, fromIdx, toIdx) };
+    });
+  };
+
+  const dispatchQueuedMessage = async (
+    runId: string,
+    msg: QueuedMessage,
+    opts?: { cancelActive?: boolean },
+  ) => {
+    if (drainingQueuedRunIds.has(runId)) return;
+    drainingQueuedRunIds.add(runId);
+    const pendingTimer = idleDrainTimers.get(runId);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      idleDrainTimers.delete(runId);
+    }
     const detail = detailsCache.get(runId);
-    const prov = detail?.steps[0]?.provider || defaultProvider();
-    const mod = detail?.steps[0]?.model || "";
-    const eff = detail?.run.effort || "";
-    const mode = detail?.run.interaction_mode || "";
+    const prov = msg.provider || detail?.steps[0]?.provider || defaultProvider();
+    const mod = msg.model ?? detail?.steps[0]?.model ?? "";
+    const eff = msg.effort ?? detail?.run.effort ?? "";
+    const mode = msg.mode ?? detail?.run.interaction_mode ?? "";
+    const cwd = detail?.run.worktree_path || detail?.run.cwd || ".";
     const reqMachineId = activeRemote()?.id ?? "local";
     try {
-      if (detail?.run.status === "running" || detail?.run.status === "waiting_input") {
+      const expandedNote = await expandQueuedMessagePrompt(msg, cwd);
+      if (
+        opts?.cancelActive &&
+        (detail?.run.status === "running" || detail?.run.status === "waiting_input")
+      ) {
         await api.cancelRun(runId).catch(() => {});
       }
-      await api.steerRun(runId, msg, prov, mod, eff, mode);
+      await api.steerRun(runId, expandedNote, prov, mod, eff, mode);
       await ensureRunDetail(runId, true);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "Failed sending queued message";
       if (!connected() || /failed to fetch|networkerror|load failed|fetch|aborted|offline/i.test(errMsg)) {
+        const fallbackNote = await expandQueuedMessagePrompt(msg, cwd).catch(() => msg.text);
         setOfflineSteerQueue((q) => [
           ...q,
-          { machineId: reqMachineId, runId, note: msg, prov, model: mod, effort: eff, mode },
+          { machineId: reqMachineId, runId, note: fallbackNote, prov, model: mod, effort: eff, mode },
         ]);
         showToast("Server offline — queued message will auto-send on reconnect");
       } else {
@@ -7031,8 +6885,79 @@ function AppMain() {
         }));
         showError(errMsg);
       }
+    } finally {
+      drainingQueuedRunIds.delete(runId);
     }
   };
+
+  const drainNextQueuedForRun = (runId: string) => {
+    if (drainingQueuedRunIds.has(runId)) return;
+    const list = queuedByRun()[runId];
+    if (!list || list.length === 0) return;
+    const [nextMsg, ...rest] = list;
+    setQueuedByRun((prev) => {
+      if (rest.length === 0) {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      }
+      return { ...prev, [runId]: rest };
+    });
+    void dispatchQueuedMessage(runId, nextMsg);
+  };
+
+  const sendQueuedMessageNow = async (runId: string, index: number) => {
+    const list = queuedByRun()[runId] ?? [];
+    const msg = list[index];
+    if (!msg) return;
+    removeQueuedMessage(runId, index);
+    await dispatchQueuedMessage(runId, msg, { cancelActive: true });
+  };
+
+  // Idle-state drain fallback: if a run is completed/idle (never cancelled/failed/rejected)
+  // while queued messages remain (e.g., missed SSE or reconnect), drain safely with a dedup guard.
+  createEffect(
+    () => {
+      if (!connected()) return [] as string[];
+      const map = queuedByRun();
+      const byId = runsById();
+      const ready: string[] = [];
+      for (const [runId, list] of Object.entries(map)) {
+        if (!list || list.length === 0) continue;
+        if (drainingQueuedRunIds.has(runId)) continue;
+        const r = detailsCache.get(runId)?.run ?? byId.get(runId);
+        if (r && r.status === "completed") {
+          ready.push(runId);
+        }
+      }
+      return ready;
+    },
+    (readyIds) => {
+      const readySet = new Set(readyIds);
+      for (const [rid, t] of idleDrainTimers.entries()) {
+        if (!readySet.has(rid)) {
+          clearTimeout(t);
+          idleDrainTimers.delete(rid);
+        }
+      }
+      for (const runId of readyIds) {
+        if (idleDrainTimers.has(runId)) continue;
+        const timer = window.setTimeout(() => {
+          idleDrainTimers.delete(runId);
+          if (!connected() || drainingQueuedRunIds.has(runId)) return;
+          const cur = detailsCache.get(runId)?.run ?? runsById().get(runId);
+          if (cur && cur.status === "completed" && (queuedByRun()[runId]?.length ?? 0) > 0) {
+            drainNextQueuedForRun(runId);
+          }
+        }, 450);
+        idleDrainTimers.set(runId, timer);
+      }
+    },
+  );
+  onCleanup(() => {
+    for (const t of idleDrainTimers.values()) clearTimeout(t);
+    idleDrainTimers.clear();
+  });
 
   const activeMachineOfflineSteerCount = createMemo(() => {
     const curId = activeRemote()?.id ?? "local";
@@ -7482,6 +7407,18 @@ function AppMain() {
                                       .catch(() => spawnDraftColumn("quick", ws(), prompt));
                                   } else {
                                     spawnDraftColumn("quick", ws(), prompt);
+                                  }
+                                }}
+                                onOpenRun={(targetRunId) => {
+                                  setZenFocusMode(false);
+                                  const existing = runsById().get(targetRunId);
+                                  if (existing) {
+                                    jumpToRun(existing);
+                                  } else {
+                                    void ensureRunDetail(targetRunId, true).then(() => {
+                                      const loaded = getRunDetail(targetRunId)?.run ?? runsById().get(targetRunId);
+                                      if (loaded) jumpToRun(loaded);
+                                    });
                                   }
                                 }}
                                 onNotify={(msg) => showToast(msg)}
@@ -7945,10 +7882,8 @@ function AppMain() {
                     sendShortcut={appearance().sendShortcut}
                     onOpenGuestShare={(runId, title) => setGuestShareTarget({ runId, title })}
                     onMarkUnread={(runId) => markRunUnread(runId)}
-                    onMoveWorkspace={(runId, targetWs) => moveRunToWorkspaceAction(runId, col().id, ws(), targetWs)}
                     onRefreshRuns={() => void refreshRunsAndUsage()}
                     providers={pickerProviders()}
-                    workflows={workflows()}
                     focused={isFocusedPane() && isVisibleWs() && (isZen() || !zenFocusMode())}
                     zenFocused={isZen()}
                     overviewMode={false}
@@ -7989,6 +7924,7 @@ function AppMain() {
                     }
                     remoteConnections={remoteConnections()}
                     queuedMessages={queuedByRun()[rid()] ?? []}
+                    skipFirstTurnEntrance={justLaunchedRunIds().has(rid())}
                     usageSummary={usageSummary()}
                     soundEnabled={soundEnabled()}
                     keybinds={keybinds()}
@@ -8356,8 +8292,9 @@ function AppMain() {
                     onExportRun={() => void exportRunAction(rid())}
                     threadBudgetMicros={threadBudgetMicros()}
                     onHandoffRun={(connId) => void handoffRunAction(rid(), connId, ws())}
-                    onQueueMessage={(txt) => enqueueMessage(rid(), txt)}
+                    onQueueMessage={(item) => enqueueMessage(rid(), item)}
                     onRemoveQueued={(idx) => removeQueuedMessage(rid(), idx)}
+                    onReorderQueued={(from, to) => reorderQueuedMessage(rid(), from, to)}
                     onSendQueuedNow={(idx) => sendQueuedMessageNow(rid(), idx)}
                     onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, rid(), ws())}
                     onClosePane={() => {

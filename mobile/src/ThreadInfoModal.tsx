@@ -1,3 +1,4 @@
+import { formatFriendlyToolSummary } from "@duet/core/activity";
 import * as Haptics from "expo-haptics";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -93,7 +94,8 @@ function subagentPreview(item: MobileThreadInfoSubagentItem): string {
       const txt = (e.text || "").replace(/\s+/g, " ").trim();
       if (txt) {
         const pre = e.kind === "command" ? "$ " : "";
-        return `${pre}${txt.slice(0, 70)}`;
+        const formatted = e.kind === "tool" ? formatFriendlyToolSummary(txt) : txt;
+        return `${pre}${formatted.slice(0, 70)}`;
       }
     }
   }
@@ -150,6 +152,8 @@ export function ThreadInfoModal({
   const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
   const [confirmMerge, setConfirmMerge] = useState(false);
+  const [deleteBranchOnMerge, setDeleteBranchOnMerge] = useState(true);
+  const [stripAiCredits, setStripAiCredits] = useState(false);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
 
   useEffect(() => {
@@ -425,16 +429,34 @@ export function ThreadInfoModal({
     setActionMsg(null);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     try {
-      const res = await duetApi.prMerge(host, {
-        url: selectedPrInfo?.url || selectedPr.url,
-        number: selectedPr.number,
-        dir,
-        method: mergeMethod,
-        delete_branch: false,
-      });
+      let ok = false;
+      let msg = "";
+      if (stripAiCredits) {
+        const res = await duetApi.prMutate(host, selectedPr.number, {
+          dir,
+          action: "merge_clean",
+          method: mergeMethod,
+          delete_branch: deleteBranchOnMerge,
+          strip_agent_credits: true,
+        });
+        ok = res.ok;
+        msg = res.ok
+          ? res.output?.trim() || "Pull request merged."
+          : res.error || "Merge failed.";
+      } else {
+        const res = await duetApi.prMerge(host, {
+          url: selectedPrInfo?.url || selectedPr.url,
+          number: selectedPr.number,
+          dir,
+          method: mergeMethod,
+          delete_branch: deleteBranchOnMerge,
+        });
+        ok = res.ok;
+        msg = res.ok ? res.message || "Pull request merged." : res.error || "Merge failed.";
+      }
       if (!mountedRef.current) return;
-      setActionMsg({ ok: res.ok, text: res.ok ? res.message || "Pull request merged." : res.error || "Merge failed." });
-      if (res.ok) await loadSelectedPr(selectedPr, true);
+      setActionMsg({ ok, text: msg });
+      if (ok) await loadSelectedPr(selectedPr, true);
     } catch (e) {
       if (mountedRef.current) {
         setActionMsg({ ok: false, text: e instanceof Error ? e.message : "Merge failed" });
@@ -639,6 +661,7 @@ export function ThreadInfoModal({
                 prNumber={selectedPr.number}
                 prTitleHint={selectedPrInfo?.title || selectedPr.titleHint}
                 prUrlHint={selectedPrInfo?.url || selectedPr.url}
+                compactReviewOnly
               />
             ) : (
             <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollInner}>
@@ -834,6 +857,40 @@ export function ThreadInfoModal({
                               </Pressable>
                             ))}
                           </View>
+                          <View style={styles.mergeOptsRow}>
+                            <Pressable
+                              onPress={() => setDeleteBranchOnMerge((v) => !v)}
+                              style={[
+                                styles.mergeOptChip,
+                                { borderColor: deleteBranchOnMerge ? theme.accent : theme.border },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.mergeOptTxt,
+                                  { color: deleteBranchOnMerge ? theme.accent : theme.textMuted },
+                                ]}
+                              >
+                                {deleteBranchOnMerge ? "☑" : "☐"} Delete branch
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => setStripAiCredits((v) => !v)}
+                              style={[
+                                styles.mergeOptChip,
+                                { borderColor: stripAiCredits ? theme.accent : theme.border },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.mergeOptTxt,
+                                  { color: stripAiCredits ? theme.accent : theme.textMuted },
+                                ]}
+                              >
+                                {stripAiCredits ? "☑" : "☐"} Strip AI credits
+                              </Text>
+                            </Pressable>
+                          </View>
                           <View style={{ flexDirection: "row", gap: 8 }}>
                             <Pressable
                               style={[
@@ -885,6 +942,23 @@ export function ThreadInfoModal({
                     >
                       <Text style={[styles.actionBtnTxt, { color: theme.accent }]}>Open Full Diff Tool →</Text>
                     </Pressable>
+                  )}
+                  {selectedPrInfo?.diff_truncated && (
+                    <View
+                      style={[
+                        styles.banner,
+                        {
+                          marginHorizontal: 0,
+                          marginTop: 0,
+                          backgroundColor: theme.warnBg,
+                          borderColor: theme.warn,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: theme.warn, fontSize: 12 }}>
+                        Large PR diff truncated — open Full Diff Tool or GitHub to inspect all changes.
+                      </Text>
+                    </View>
                   )}
                   {diffLoading ? (
                     <View style={styles.centerEmpty}>
@@ -1377,6 +1451,14 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  mergeOptsRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  mergeOptChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  mergeOptTxt: { fontSize: 11.5, fontWeight: "600" },
   primaryBtn: {
     alignItems: "center",
     paddingVertical: 10,

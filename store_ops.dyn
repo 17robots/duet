@@ -1,0 +1,873 @@
+// Full-text search (FTS5), run fork, context compaction, markdown export, and usage summaries.
+
+use "core/io"
+use "heap/strings"
+use "vendor/sqlite"
+
+// ============================================================
+// FULL-TEXT SEARCH, FORK, COMPACT, EXPORT & USAGE ANALYTICS
+// ============================================================
+fn make_snippet(text: str, q_lower: str) str in region {
+  clean := strings.trim(text)
+  if clean.len == 0 { return "" }
+  // Lowercase scan up to first 4KB
+  scan_len := clean.len
+  if scan_len > 4096 { scan_len = 4096 }
+  low := #alloc([]u8, scan_len)
+  for i in 0..scan_len {
+    c := clean[i]
+    if c >= 'A' && c <= 'Z' { low[i] = c + 32 } else { low[i] = c }
+  }
+  pos := strings.find(strings.from_bytes(low), q_lower) catch 0
+  start: usize = 0
+  if pos > 32 { start = pos - 32 }
+  for start > 0 && start < clean.len && (clean[start] & 0xC0) == 0x80 {
+    start -= 1
+  }
+  end := start + 140
+  if end > clean.len { end = clean.len }
+  for end > start && end < clean.len && (clean[end] & 0xC0) == 0x80 {
+    end -= 1
+  }
+  sub := #alloc([]u8, end - start)
+  for i in 0..(end - start) {
+    ch := clean[start + i]
+    if ch == '\n' || ch == '\r' || ch == '\t' { sub[i] = ' ' } else { sub[i] = ch }
+  }
+  prefix: str = ""
+  suffix: str = ""
+  if start > 0 { prefix = "…" }
+  if end < clean.len { suffix = "…" }
+  return strings.format("{}{}{}", prefix, strings.trim(strings.from_bytes(sub)), suffix)
+}
+
+fn build_fts5_query(raw: str) str in region {
+  b := strings.make_builder(raw.len * 2 + 16)
+  i: usize = 0
+  tok_cnt: usize = 0
+  for i < raw.len && tok_cnt < 12 {
+    c := raw[i]
+    is_word := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+    if !is_word {
+      i += 1
+      continue
+    }
+    start := i
+    for i < raw.len {
+      ch := raw[i]
+      w := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 0x80
+      if !w { break }
+      i += 1
+    }
+    if tok_cnt > 0 { strings.push_byte(&b, ' ') }
+    strings.push_byte(&b, '"')
+    strings.push(&b, raw[start..i])
+    strings.push(&b, `"*`)
+    tok_cnt += 1
+  }
+  return strings.text(&b)
+}
+
+fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in region out_reg {
+  q := strings.trim(raw_query)
+  if q.len == 0 {
+    empty: []RunSearchHit
+    return empty
+  }
+  q_low := #alloc([]u8, q.len)
+  for i in 0..q.len {
+    c := q[i]
+    if c >= 'A' && c <= 'Z' { q_low[i] = c + 32 } else { q_low[i] = c }
+  }
+  pattern := strings.format("%{}%", q)
+  fts_q := build_fts5_query(q)
+
+  max_hits := limit
+  if max_hits == 0 || max_hits > 40 { max_hits = 25 }
+  hits := #alloc([]RunSearchHit, max_hits)
+  matched_steps := #alloc([]str, max_hits)
+  hit_cnt: usize = 0
+  fts_used := false
+
+  sqlite.checkout(&eng.db_gate)
+  if fts_q.len > 0 {
+    fts_ok := true
+    fprep := sq_prepare(
+      eng.db,
+      `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
+              r.pinned, r.settled_at, r.settle_note,
+              r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
+              r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
+              r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
+              COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''), COALESCE(r.context_tokens, 0),
+              COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
+              COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
+              COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
+              COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?2 OR s.prompt LIKE ?2) LIMIT 1), '') AS matched_step
+       FROM runs r
+       WHERE r.thread_kind != 'subagent'
+         AND r.id IN (
+           SELECT run_id FROM messages_fts WHERE messages_fts MATCH ?1
+           UNION
+           SELECT run_id FROM run_steps_fts WHERE run_steps_fts MATCH ?1
+         )
+       ORDER BY r.pinned DESC, r.updated_at DESC
+       LIMIT ?3`,
+    ) catch {
+      fts_ok = false
+      break sqlite.Prepared{}
+    }
+    if fts_ok {
+      fstmt := fprep.statement
+      fq_ok := true
+      sqlite.query(&fstmt, fts_q, pattern, #cast(i64, max_hits)) catch { fq_ok = false }
+      if fq_ok {
+        fts_used = true
+        for (sqlite.next(&fstmt) catch false) && hit_cnt < max_hits {
+          hits[hit_cnt] = RunSearchHit{
+            run: read_run_row(&fstmt),
+            snippet: "",
+            match_source: "prompt",
+          }
+          matched_steps[hit_cnt] = sq_text(&fstmt, 41)
+          hit_cnt += 1
+        }
+        sqlite.done(&fstmt)
+      }
+      sqlite.finalize(&fstmt)
+    }
+  }
+
+  if !fts_used {
+    prep := sq_prepare(
+      eng.db,
+      `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
+              r.pinned, r.settled_at, r.settle_note,
+              r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
+              r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
+              r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
+              COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''), COALESCE(r.context_tokens, 0),
+              COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
+              COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
+              COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
+              COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1) LIMIT 1), '') AS matched_step
+       FROM runs r
+       WHERE r.thread_kind != 'subagent'
+         AND (r.title LIKE ?1 OR r.prompt LIKE ?1 OR r.settle_note LIKE ?1
+              OR EXISTS(SELECT 1 FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?1 OR s.prompt LIKE ?1)))
+       ORDER BY r.pinned DESC, r.updated_at DESC
+       LIMIT ?2`,
+    ) catch {
+      sqlite.checkin(&eng.db_gate)
+      empty: []RunSearchHit
+      return empty
+    }
+    stmt := prep.statement
+    q_ok := true
+    sqlite.query(&stmt, pattern, #cast(i64, max_hits)) catch { q_ok = false }
+    if q_ok {
+      for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
+        hits[hit_cnt] = RunSearchHit{
+          run: read_run_row(&stmt),
+          snippet: "",
+          match_source: "prompt",
+        }
+        matched_steps[hit_cnt] = sq_text(&stmt, 41)
+        hit_cnt += 1
+      }
+      sqlite.done(&stmt)
+    }
+    sqlite.finalize(&stmt)
+  }
+  sqlite.checkin(&eng.db_gate)
+
+  q_low_str := strings.from_bytes(q_low)
+  for i in 0..hit_cnt {
+    region scratch {
+      src: str = "prompt"
+      snip := make_snippet(hits[i].run.prompt, q_low_str)
+      if matched_steps[i].len > 0 {
+        src = "transcript"
+        snip = make_snippet(matched_steps[i], q_low_str)
+      } else if hits[i].run.settle_note.len > 0 {
+        note_snip := make_snippet(hits[i].run.settle_note, q_low_str)
+        if note_snip.len > 0 {
+          src = "settle_note"
+          snip = note_snip
+        }
+      }
+      in out_reg {
+        hits[i].snippet = #clone(snip)
+        hits[i].match_source = src
+      }
+    }
+  }
+  return hits[..hit_cnt]
+}
+
+fn fork_run_db(eng: *Engine, src_run_id: str, up_to_step_id: str, target_ws: str) str!io.IoErr in region {
+  src_run := try get_run(eng, src_run_id)
+  src_steps := get_run_steps(eng, src_run_id)
+
+  // Determine how many steps to carry over
+  keep_count: usize = src_steps.len
+  if up_to_step_id.len > 0 {
+    for st, i in src_steps {
+      if st.step_id == up_to_step_id {
+        keep_count = i + 1
+        break
+      }
+    }
+  }
+
+  new_id := next_run_id(eng)
+  now := unix_ms()
+  ws := target_ws
+  if ws.len == 0 { ws = src_run.workspace }
+  base_title := src_run.title
+  if base_title.len == 0 { base_title = derive_auto_title(src_run.prompt, src_run.workflow_name) }
+  fork_title := strings.format("Fork: {}", base_title)
+
+  cloned_steps := #alloc([]StepRecord, keep_count)
+  for i in 0..keep_count {
+    st := src_steps[i]
+    st.run_id = new_id
+    if st.status == "running" || st.status == "pending" {
+      st.status = "completed"
+    }
+    cloned_steps[i] = st
+  }
+
+  new_run := RunRecord{
+    id: new_id,
+    workspace: ws,
+    workflow_name: src_run.workflow_name,
+    title: fork_title,
+    prompt: src_run.prompt,
+    status: "completed",
+    cwd: src_run.cwd,
+    session_id: "",
+    archived: false,
+    pinned: false,
+    settled_at: 0,
+    settle_note: "",
+    parent_run_id: src_run.id,
+    thread_kind: "main",
+    role: "",
+    worktree_path: "",
+    worktree_branch: "",
+    vcs_kind: src_run.vcs_kind,
+    effort: src_run.effort,
+    interaction_mode: src_run.interaction_mode,
+    created_at: now,
+    updated_at: now,
+    finished_at: now,
+    error: "",
+  }
+  try insert_run(eng, new_run, cloned_steps[..])
+  emit_event(eng, new_id, "", "info", strings.format("Forked from {} ({} turns)", base_title, keep_count))
+  return new_id
+}
+
+// T3 Code-aligned effective compaction window per provider/model.
+// Models with 1M nominal windows trigger quality/harness compaction earlier (e.g. 512k on Antigravity, 400k on Claude 1M).
+fn effective_context_window(provider: str, model: str) i64 {
+  if contains_ascii_ci(provider, "antigravity") || contains_ascii_ci(provider, "gemini") || contains_ascii_ci(model, "gemini") {
+    return 512000
+  }
+  if (contains_ascii_ci(provider, "claude") || contains_ascii_ci(model, "claude")) && contains_ascii_ci(model, "1m") {
+    return 400000
+  }
+  if contains_ascii_ci(provider, "claude") || contains_ascii_ci(provider, "codex") || contains_ascii_ci(model, "claude") || contains_ascii_ci(model, "gpt-5") || contains_ascii_ci(model, "o3") {
+    return 200000
+  }
+  return 128000
+}
+
+fn find_last_compact_idx(steps: []const StepRecord) i64 {
+  found: i64 = -1
+  for st, i in steps {
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") {
+      found = #cast(i64, i)
+    }
+  }
+  return found
+}
+
+fn count_completed_turns_since_compact(steps: []const StepRecord) usize {
+  last_c := find_last_compact_idx(steps)
+  start: usize = 0
+  if last_c >= 0 { start = #cast(usize, last_c + 1) }
+  cnt: usize = 0
+  for i in start..steps.len {
+    st := steps[i]
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") { continue }
+    if st.status == "completed" { cnt += 1 }
+  }
+  return cnt
+}
+
+fn estimate_active_context_tokens(run: *const RunRecord, steps: []const StepRecord) i64 {
+  last_c := find_last_compact_idx(steps)
+  start: usize = 0
+  if last_c >= 0 { start = #cast(usize, last_c) }
+  total_bytes: usize = 0
+  for i in start..steps.len {
+    st := steps[i]
+    total_bytes += st.prompt.len + st.output.len
+  }
+  est_from_text: i64 = #cast(i64, (total_bytes + 3) / 4)
+  if run.context_tokens > 0 {
+    if run.context_tokens > est_from_text { return run.context_tokens }
+    return est_from_text
+  }
+  // Legacy rows without context_tokens: only fall back to input_tokens if no compact boundary exists.
+  if last_c < 0 && run.input_tokens > est_from_text {
+    return run.input_tokens
+  }
+  return est_from_text
+}
+
+// Evaluates T3 Code-style pre-send auto-compaction triggers.
+// Returns an empty string when compaction is not needed, or a concise trigger reason.
+fn should_auto_compact_run(
+  eng: *Engine,
+  run: *const RunRecord,
+  steps: []const StepRecord,
+  provider: str,
+  model: str,
+  now_ms: i64,
+) str in region {
+  settings := load_app_settings_fast(eng)
+  if !settings.auto_compact_enabled && !settings.auto_compact_idle {
+    return ""
+  }
+  // Never compact brand-new or already-freshly-compacted threads (< 3 completed turns since last compact).
+  turns_since := count_completed_turns_since_compact(steps)
+  if turns_since < 3 {
+    return ""
+  }
+  used_tok := estimate_active_context_tokens(run, steps)
+  eff_win := effective_context_window(provider, model)
+  if eff_win <= 0 { eff_win = 200000 }
+  pct := (used_tok * 100) / eff_win
+
+  // Trigger 1: Effective context window threshold (default 80%).
+  if settings.auto_compact_enabled {
+    thresh := settings.auto_compact_pct
+    if thresh < 50 || thresh > 95 { thresh = 80 }
+    if pct >= thresh {
+      return strings.format("context reached {}% of {}k window", pct, eff_win / 1000)
+    }
+  }
+
+  // Trigger 2 (opt-in, T3 Code cache-TTL behavior): stale thread >100k tokens idle >1 hour.
+  if settings.auto_compact_idle && used_tok >= 100000 {
+    last_activity: i64 = run.updated_at
+    for st in steps {
+      if st.status == "completed" && st.finished_at > last_activity {
+        last_activity = st.finished_at
+      }
+    }
+    idle_ms := now_ms - last_activity
+    if last_activity > 0 && idle_ms >= 3600000 {
+      return strings.format("stale thread idle >1h at {}k tokens", used_tok / 1000)
+    }
+  }
+  return ""
+}
+
+fn build_deterministic_compact_summary(
+  run: *const RunRecord,
+  steps: []const StepRecord,
+  start_idx: usize,
+  prior_summary: str,
+  focus: str,
+) str in region {
+  b := strings.make_builder(8192)
+  strings.push(&b, "## Compacted Context Handoff\n\n")
+  if run.title.len > 0 {
+    strings.push_format(&b, "**Thread:** {}\n", run.title)
+  }
+  if run.cwd.len > 0 && run.cwd != "." {
+    strings.push_format(&b, "**Working Directory:** `{}`\n", run.cwd)
+  }
+  if run.worktree_branch.len > 0 {
+    strings.push_format(&b, "**Branch:** `{}`\n", run.worktree_branch)
+  }
+  if focus.len > 0 {
+    strings.push_format(&b, "**Compaction Focus:** {}\n", focus)
+  }
+  strings.push(&b, "\n")
+
+  if prior_summary.len > 0 {
+    strings.push(&b, "### Prior Compacted Context\n")
+    strings.push(&b, clip_utf8_preview(prior_summary, 4500))
+    strings.push(&b, "\n\n")
+  } else if strings.trim(run.prompt).len > 0 {
+    strings.push(&b, "### Initial Goal\n")
+    strings.push(&b, clip_utf8_preview(strings.trim(run.prompt), 900))
+    strings.push(&b, "\n\n")
+  }
+
+  // Count completed non-compact turns in range [start_idx..steps.len)
+  turn_count: usize = 0
+  for i in start_idx..steps.len {
+    st := steps[i]
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") { continue }
+    if st.status == "completed" || st.output.len > 0 {
+      turn_count += 1
+    }
+  }
+
+  recent_keep: usize = 3
+  if turn_count > recent_keep {
+    strings.push(&b, "### Earlier Progress\n")
+  }
+  seen: usize = 0
+  recent_started := false
+  for i in start_idx..steps.len {
+    st := steps[i]
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") { continue }
+    if st.status != "completed" && st.output.len == 0 { continue }
+    seen += 1
+    is_recent := turn_count <= recent_keep || seen > turn_count - recent_keep
+    if is_recent && !recent_started {
+      recent_started = true
+      strings.push(&b, "\n### Recent Working Context (Preserved)\n")
+    }
+    p_lim: usize = 260
+    o_lim: usize = 650
+    if is_recent {
+      p_lim = 700
+      o_lim = 2400
+    }
+    p_clean := strings.trim(st.prompt)
+    if p_clean.len == 0 && i == 0 { p_clean = strings.trim(run.prompt) }
+    o_clean := strings.trim(st.output)
+    strings.push_format(&b, "\n**Turn {} ({})**\n", seen, st.title)
+    if p_clean.len > 0 {
+      strings.push(&b, "- **User:** ")
+      strings.push(&b, clip_utf8_preview(p_clean, p_lim))
+      strings.push(&b, "\n")
+    }
+    if o_clean.len > 0 {
+      strings.push(&b, "- **Outcome:** ")
+      strings.push(&b, clip_utf8_preview(o_clean, o_lim))
+      strings.push(&b, "\n")
+    }
+    if st.diff_snapshot.len > 0 {
+      strings.push(&b, "- **Files/Diff touched:** ")
+      strings.push(&b, clip_utf8_preview(strings.trim(st.diff_snapshot), 320))
+      strings.push(&b, "\n")
+    }
+  }
+  return strings.text(&b)
+}
+
+fn build_compaction_transcript_for_ai(
+  run: *const RunRecord,
+  steps: []const StepRecord,
+  start_idx: usize,
+  prior_summary: str,
+) str in region {
+  b := strings.make_builder(16384)
+  if run.title.len > 0 {
+    strings.push_format(&b, "Thread title: {}\n", run.title)
+  }
+  if run.cwd.len > 0 && run.cwd != "." {
+    strings.push_format(&b, "Working directory: {}\n", run.cwd)
+  }
+  if prior_summary.len > 0 {
+    strings.push(&b, "\n[Previous compacted summary]:\n")
+    strings.push(&b, clip_utf8_preview(prior_summary, 6000))
+    strings.push(&b, "\n")
+  }
+  max_total: usize = 42000
+  turn_num: usize = 0
+  for i in start_idx..steps.len {
+    st := steps[i]
+    if st.kind == "compact" || strings.starts_with(st.step_id, "compact_") { continue }
+    if st.status != "completed" && st.output.len == 0 { continue }
+    turn_num += 1
+    is_tail := i + 4 >= steps.len
+    p_lim: usize = 500
+    o_lim: usize = 1600
+    if is_tail {
+      p_lim = 1400
+      o_lim = 4000
+    }
+    if strings.len(&b) > max_total {
+      strings.push(&b, "\n[...earlier transcript truncated for budget...]\n")
+      break
+    }
+    p_txt := strings.trim(st.prompt)
+    if p_txt.len == 0 && i == 0 { p_txt = strings.trim(run.prompt) }
+    strings.push_format(&b, "\n--- Turn {} ---\n", turn_num)
+    if p_txt.len > 0 {
+      strings.push(&b, "USER:\n")
+      strings.push(&b, clip_utf8_preview(p_txt, p_lim))
+      strings.push(&b, "\n")
+    }
+    if strings.trim(st.output).len > 0 {
+      strings.push(&b, "ASSISTANT:\n")
+      strings.push(&b, clip_utf8_preview(strings.trim(st.output), o_lim))
+      strings.push(&b, "\n")
+    }
+  }
+  return strings.text(&b)
+}
+
+fn compact_run_db(
+  eng: *Engine,
+  run_id: str,
+  focus: str,
+  is_auto: bool,
+  use_ai: bool,
+) CompactRunResponse!io.IoErr in region {
+  run := try get_run(eng, run_id)
+  steps := get_run_steps(eng, run_id)
+
+  last_c := find_last_compact_idx(steps)
+  start_idx: usize = 0
+  prior_summary: str = ""
+  if last_c >= 0 {
+    prior_summary = strings.trim(steps[#cast(usize, last_c)].output)
+    start_idx = #cast(usize, last_c + 1)
+  }
+
+  compacted_turns: usize = 0
+  prov := eng_default_provider(eng)
+  model: str = ""
+  max_seq: i64 = 0
+  for st, i in steps {
+    if st.seq > max_seq { max_seq = st.seq }
+    if st.provider.len > 0 && st.kind != "compact" {
+      prov = st.provider
+      if st.model.len > 0 { model = st.model }
+    }
+    if i >= start_idx && st.kind != "compact" && !strings.starts_with(st.step_id, "compact_") {
+      if st.status == "completed" || st.output.len > 0 {
+        compacted_turns += 1
+      }
+    }
+  }
+
+  clean_focus := strings.trim(focus)
+  summary: str = ""
+  ai_used := false
+
+  if use_ai && compacted_turns > 0 {
+    transcript := build_compaction_transcript_for_ai(&run, steps, start_idx, prior_summary)
+    focus_clause: str = ""
+    if clean_focus.len > 0 {
+      focus_clause = strings.format("\nSpecial user focus to preserve carefully: {}\n", clean_focus)
+    }
+    compact_prompt := strings.format(
+      "Produce a high-signal compaction handoff summary of the conversation below so an agent resuming in a fresh context window can continue seamlessly with ZERO loss of critical working context.{}\n\nStructure the summary with concise Markdown sections:\n1. ## Goal & Active Task\n2. ## Key Decisions & Architecture\n3. ## Files Modified & Important Locations (exact paths, symbols, commits)\n4. ## Current State & Verification (what works, tests/checks, exact remaining errors)\n5. ## Next Steps & Open Items\n\nPreserve exact file paths, symbol names, commands, user preferences, and the most recent turns accurately. Do NOT run tools or edit files; output ONLY the summary.\n\n<conversation>\n{}\n</conversation>",
+      focus_clause,
+      transcript,
+    )
+    sum_prov := pick_audit_provider(eng, "", prov)
+    if sum_prov.id.len > 0 && sum_prov.kind != "mock" {
+      sum_step := StepRecord{
+        step_id: "compact_summarize",
+        title: "Compact Context",
+        kind: "agent",
+        provider: sum_prov.id,
+        model: sum_prov.model,
+        prompt: compact_prompt,
+        system: "You are a context compactor. Output ONLY the clean structured Markdown handoff summary. Never edit files or run commands.",
+      }
+      sum_dir := run.worktree_path
+      if sum_dir.len == 0 { sum_dir = run.cwd }
+      if sum_dir.len == 0 { sum_dir = "." }
+      out := execute_step_adapter(eng, "", "", "low", "plan", &sum_step, compact_prompt, "", sum_dir)
+      cand := strings.trim(out.output)
+      if out.ok && cand.len >= 80 && !strings.starts_with(cand, "[mock]") {
+        summary = cand
+        ai_used = true
+      }
+    }
+  }
+
+  if summary.len == 0 {
+    summary = build_deterministic_compact_summary(&run, steps, start_idx, prior_summary, clean_focus)
+  }
+
+  // Non-destructive compaction checkpoint: preserve ALL prior turns in run_steps so visible
+  // conversation history is NEVER wiped. Insert a `compact_<seq>` boundary step and reset
+  // session_id + input_tokens so the next turn starts a fresh session seeded with the handoff.
+  // When triggered pre-send (is_auto), place the checkpoint right before any trailing pending steer step.
+  now := unix_ms()
+  insert_seq := max_seq + 1
+  if insert_seq <= #cast(i64, steps.len) { insert_seq = #cast(i64, steps.len) + 1 }
+  bump_pending_step_id: str = ""
+  compact_ts: i64 = now
+  if is_auto && steps.len > 0 {
+    tail := steps[steps.len - 1]
+    if (tail.status == "pending" || tail.status == "running") && strings.starts_with(tail.step_id, "steer_") {
+      insert_seq = tail.seq
+      bump_pending_step_id = tail.step_id
+      // Order compact checkpoint strictly BEFORE the triggering steer turn (ORDER BY started_at ASC, seq ASC)
+      if tail.started_at > 1 {
+        compact_ts = tail.started_at - 1
+      }
+    }
+  }
+  c_step_id := strings.format("compact_{}", insert_seq)
+  c_title: str = "Compacted Context"
+  c_prompt: str = "/compact"
+  if is_auto {
+    c_title = "Auto-Compacted Context"
+    c_prompt = "[Auto-Compacted]"
+  } else if clean_focus.len > 0 {
+    c_prompt = strings.format("/compact {}", clean_focus)
+  }
+  est_tok: i64 = #cast(i64, (summary.len + 3) / 4)
+
+  sqlite.checkout(&eng.db_gate)
+  tx_buf: [256]u8
+  sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
+  if bump_pending_step_id.len > 0 {
+    p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch {
+      break sqlite.Prepared{}
+    }
+    if p_bump.statement.handle != nil {
+      s_bump := p_bump.statement
+      sqlite.run(&s_bump, run_id, bump_pending_step_id) catch {}
+      sqlite.finalize(&s_bump)
+    }
+  }
+  p_ins := sq_prepare(
+    eng.db,
+    `INSERT INTO run_steps(
+      run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+      command, status, approval_required, approved, retry_max, attempt, output, error,
+      started_at, finished_at, seq
+    ) VALUES(?1, ?2, ?3, 'compact', ?4, ?5, '[]', ?6, '', '', 'completed', 0, 1, 0, 1, ?7, '', ?8, ?8, ?9)`,
+  ) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
+  s_ins := p_ins.statement
+  ins_ok := true
+  sqlite.run(&s_ins, run_id, c_step_id, c_title, prov, model, c_prompt, summary, compact_ts, insert_seq) catch {
+    ins_ok = false
+  }
+  sqlite.finalize(&s_ins)
+  if !ins_ok {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
+
+  p_upd := sq_prepare(
+    eng.db,
+    "UPDATE runs SET session_id = '', context_tokens = ?1, status = CASE WHEN status = 'failed' THEN 'completed' ELSE status END, error = CASE WHEN status = 'failed' THEN '' ELSE error END, updated_at = ?2 WHERE id = ?3",
+  ) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
+  s_upd := p_upd.statement
+  sqlite.run(&s_upd, est_tok, now, run_id) catch {}
+  sqlite.finalize(&s_upd)
+  sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+    sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+    sqlite.checkin(&eng.db_gate)
+    fail .InvalidInput
+  }
+  sqlite.checkin(&eng.db_gate)
+  notify_events(eng)
+
+  mode_lbl: str = "AI summary"
+  if !ai_used { mode_lbl = "structured summary" }
+  emit_event(
+    eng,
+    run_id,
+    c_step_id,
+    "info",
+    strings.format("Compacted {} turns into a fresh context checkpoint ({} · ~{} tok)", compacted_turns, mode_lbl, est_tok),
+  )
+  return CompactRunResponse{
+    ok: true,
+    run_id: run_id,
+    step_id: c_step_id,
+    summary: summary,
+    compacted_turns: compacted_turns,
+    estimated_tokens: est_tok,
+    ai_summarized: ai_used,
+  }
+}
+
+fn build_run_markdown_export(eng: *Engine, run_id: str) RunExportResponse!io.IoErr in region {
+  run := try get_run(eng, run_id)
+  steps := get_run_steps(eng, run_id)
+
+  title := run.title
+  if title.len == 0 { title = derive_auto_title(run.prompt, run.workflow_name) }
+
+  b := strings.make_builder(4096)
+  strings.push(&b, "# ")
+  strings.push(&b, title)
+  strings.push(&b, "\n\n")
+  strings.push_format(&b, "- **Workspace:** `/{}`\n", run.workspace)
+  strings.push_format(&b, "- **Status:** `{}`\n", run.status)
+  if run.cwd.len > 0 {
+    strings.push_format(&b, "- **Directory:** `{}`\n", run.cwd)
+  }
+  if run.worktree_branch.len > 0 {
+    strings.push_format(&b, "- **Branch / Workspace:** `{}`\n", run.worktree_branch)
+  }
+  if run.settle_note.len > 0 {
+    strings.push_format(&b, "- **Settle Note:** {}\n", run.settle_note)
+  }
+  if run.input_tokens + run.output_tokens > 0 {
+    strings.push_format(&b, "- **Tokens:** {} in / {} out\n", run.input_tokens, run.output_tokens)
+  }
+  strings.push(&b, "\n---\n\n")
+
+  for st, i in steps {
+    strings.push_format(&b, "## Turn {} — {}\n\n", i + 1, st.title)
+    if st.prompt.len > 0 {
+      strings.push(&b, "### Prompt\n\n")
+      strings.push(&b, st.prompt)
+      strings.push(&b, "\n\n")
+    }
+    if st.output.len > 0 {
+      strings.push(&b, "### Response\n\n")
+      strings.push(&b, st.output)
+      strings.push(&b, "\n\n")
+    }
+    if st.diff_snapshot.len > 0 {
+      strings.push(&b, "<details><summary>Turn Diff</summary>\n\n```diff\n")
+      strings.push(&b, st.diff_snapshot)
+      strings.push(&b, "\n```\n</details>\n\n")
+    }
+  }
+
+  // Build safe filename slug
+  slug := #alloc([]u8, 40)
+  slen: usize = 0
+  for i in 0..title.len {
+    if slen >= 36 { break }
+    c := title[i]
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+      slug[slen] = c
+      slen += 1
+    } else if c >= 'A' && c <= 'Z' {
+      slug[slen] = c + 32
+      slen += 1
+    } else if slen > 0 && slug[slen - 1] != '-' {
+      slug[slen] = '-'
+      slen += 1
+    }
+  }
+  if slen == 0 {
+    return RunExportResponse{ filename: "duet-thread.md", markdown: strings.text(&b) }
+  }
+  return RunExportResponse{
+    filename: strings.format("{}.md", slug[..slen]),
+    markdown: strings.text(&b),
+  }
+}
+
+fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+
+  res := UsageSummaryResponse{}
+
+  // Overall totals
+  p_tot := sq_prepare(
+    eng.db,
+    `SELECT COUNT(*),
+            SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END),
+            SUM(CASE WHEN archived = 1 THEN 1 ELSE 0 END),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(cost_micros), 0)
+     FROM runs WHERE thread_kind != 'subagent'`,
+  ) catch { return res }
+  s_tot := p_tot.statement
+  if sqlite.first(&s_tot) catch false {
+    res.total_runs = sqlite.integer(&s_tot, 0)
+    res.active_runs = sqlite.integer(&s_tot, 1)
+    res.settled_runs = sqlite.integer(&s_tot, 2)
+    res.input_tokens = sqlite.integer(&s_tot, 3)
+    res.output_tokens = sqlite.integer(&s_tot, 4)
+    res.cost_micros = sqlite.integer(&s_tot, 5)
+  }
+  sqlite.finalize(&s_tot)
+
+  // By workspace
+  ws_buf := #alloc([]UsageBucket, 32)
+  ws_cnt: usize = 0
+  p_ws := sq_prepare(
+    eng.db,
+    `SELECT workspace, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_micros), 0)
+     FROM runs WHERE thread_kind != 'subagent'
+     GROUP BY workspace
+     ORDER BY COALESCE(SUM(cost_micros), 0) DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, COUNT(*) DESC
+     LIMIT 32`,
+  ) catch {
+    res.by_workspace = ws_buf[..0]
+    return res
+  }
+  s_ws := p_ws.statement
+  sqlite.query(&s_ws) catch {}
+  for (sqlite.next(&s_ws) catch false) && ws_cnt < 32 {
+    ws_buf[ws_cnt] = UsageBucket{
+      key: sq_text(&s_ws, 0),
+      runs: sqlite.integer(&s_ws, 1),
+      input_tokens: sqlite.integer(&s_ws, 2),
+      output_tokens: sqlite.integer(&s_ws, 3),
+      cost_micros: sqlite.integer(&s_ws, 4),
+    }
+    ws_cnt += 1
+  }
+  sqlite.done(&s_ws)
+  sqlite.finalize(&s_ws)
+  res.by_workspace = ws_buf[..ws_cnt]
+
+  // By provider (using first step's provider per run)
+  prov_buf := #alloc([]UsageBucket, 32)
+  prov_cnt: usize = 0
+  p_pr := sq_prepare(
+    eng.db,
+    `SELECT COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown') AS prov,
+            COUNT(*),
+            COALESCE(SUM(r.input_tokens), 0),
+            COALESCE(SUM(r.output_tokens), 0),
+            COALESCE(SUM(r.cost_micros), 0)
+     FROM runs r WHERE r.thread_kind != 'subagent'
+     GROUP BY prov
+     ORDER BY COALESCE(SUM(r.cost_micros), 0) DESC, (COALESCE(SUM(r.input_tokens), 0) + COALESCE(SUM(r.output_tokens), 0)) DESC, COUNT(*) DESC
+     LIMIT 32`,
+  ) catch {
+    res.by_provider = prov_buf[..0]
+    return res
+  }
+  s_pr := p_pr.statement
+  sqlite.query(&s_pr) catch {}
+  for (sqlite.next(&s_pr) catch false) && prov_cnt < 32 {
+    prov_buf[prov_cnt] = UsageBucket{
+      key: sq_text(&s_pr, 0),
+      runs: sqlite.integer(&s_pr, 1),
+      input_tokens: sqlite.integer(&s_pr, 2),
+      output_tokens: sqlite.integer(&s_pr, 3),
+      cost_micros: sqlite.integer(&s_pr, 4),
+    }
+    prov_cnt += 1
+  }
+  sqlite.done(&s_pr)
+  sqlite.finalize(&s_pr)
+  res.by_provider = prov_buf[..prov_cnt]
+
+  return res
+}

@@ -66,9 +66,15 @@ export interface DragPayload {
 export const OVERVIEW_SCALE = 0.56;
 export const OVERVIEW_BASE_HEIGHT = 620;
 
-export function loadSavedDrafts(): Record<string, DraftState> {
+export function draftsStorageKeyFor(machineId?: string | null): string {
+  const id = (machineId || "").trim();
+  if (!id || id === "local") return DRAFTS_STORAGE_KEY;
+  return `${DRAFTS_STORAGE_KEY}.${id}`;
+}
+
+export function loadSavedDrafts(machineId?: string | null): Record<string, DraftState> {
   try {
-    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    const raw = localStorage.getItem(draftsStorageKeyFor(machineId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, DraftState>;
     if (!parsed || typeof parsed !== "object") return {};

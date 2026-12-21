@@ -335,15 +335,15 @@ describe("@duet/core api", () => {
     expect(calls[3].path).toContain("logs=1");
     expect(calls[3].path).toContain("force=1");
 
-    await api.prsList("/tmp/repo", true);
-    expect(calls[4].path).toContain("/api/prs?dir=%2Ftmp%2Frepo&force=1");
+    await api.prsList("/tmp/repo", true, { state: "merged", limit: 30 });
+    expect(calls[4].path).toContain("/api/prs?dir=%2Ftmp%2Frepo&force=1&state=merged&limit=30");
 
     await api.prFull("21", "/tmp/repo", { skipStack: true });
     expect(calls[5].path).toContain("/api/prs/21/full?dir=%2Ftmp%2Frepo&skip_stack=1");
   });
 
-  test("summarizeActivityNatural and formatClockTime format T3 work summaries", async () => {
-    const { summarizeActivityNatural, formatClockTime } = await import("./activity");
+  test("summarizeActivityNatural, formatFriendlyToolSummary, and formatClockTime format T3 work summaries", async () => {
+    const { summarizeActivityNatural, formatFriendlyToolSummary, formatClockTime } = await import("./activity");
     expect(
       summarizeActivityNatural([
         { category: "tool", summary: "Read pull request #21", text: "" },
@@ -354,10 +354,20 @@ describe("@duet/core api", () => {
     ).toBe("Read 1 pull request, ran 1 command, and performed 2 other actions");
     expect(
       summarizeActivityNatural([
+        { category: "tool", summary: "invoke_subagent", text: "" },
+        { category: "tool", summary: "invoke_subagent", text: "" },
+        { category: "tool", summary: "Read App.tsx", text: "" },
+      ]),
+    ).toBe("Delegated 2 subagents and read 1 file");
+    expect(
+      summarizeActivityNatural([
         { category: "tool", summary: "Read App.tsx", text: "" },
         { category: "tool", summary: "Edit App.tsx", text: "" },
       ]),
     ).toBe("Read 1 file and edited 1 file");
+    expect(formatFriendlyToolSummary("invoke_subagent")).toBe("Delegated subagent");
+    expect(formatFriendlyToolSummary("read_file App.tsx")).toBe("Read file · App.tsx");
+    expect(formatFriendlyToolSummary("Custom message")).toBe("Custom message");
     expect(formatClockTime(0)).toBe("");
     expect(formatClockTime(new Date(2026, 0, 1, 0, 26).getTime())).toBe("12:26 AM");
   });

@@ -1,0 +1,1074 @@
+// Static file/compression/ETag/CSP server, Host/Origin/CORS/session policy,
+// and HTTP/1.1 chunked connection loop & worker pool.
+
+use "core/io"
+use "core/parse"
+use "core/slice"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/socket"
+use "std/process"
+use "std/sync"
+use "std/time"
+
+struct ConnSlot {
+  active: bool,
+  starting: bool,
+  needs_join: bool,
+  app: *ServerApp,
+  conn: net.Connection,
+  tmem: ThreadMem,
+}
+
+struct CorsWriterState {
+  inner: io.Writer,
+  origin: str,
+  injected: bool,
+  hdr_match_state: u8,
+}
+
+struct ConnContext {
+  app: *ServerApp,
+  peer: PeerInfo,
+  fd: isize,
+  cors_state: CorsWriterState,
+}
+
+const IndexHtmlCsp: str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' ws: wss: http: https:; media-src 'self' blob: data:; frame-src 'self' blob: http: https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+fn static_content_type(path: str) str {
+  if strings.ends_with(path, ".html") { return "text/html; charset=utf-8" }
+  if strings.ends_with(path, ".js") || strings.ends_with(path, ".mjs") { return "application/javascript; charset=utf-8" }
+  if strings.ends_with(path, ".css") { return "text/css; charset=utf-8" }
+  if strings.ends_with(path, ".svg") { return "image/svg+xml" }
+  if strings.ends_with(path, ".png") { return "image/png" }
+  if strings.ends_with(path, ".webp") { return "image/webp" }
+  if strings.ends_with(path, ".avif") { return "image/avif" }
+  if strings.ends_with(path, ".ico") { return "image/x-icon" }
+  if strings.ends_with(path, ".webmanifest") { return "application/manifest+json; charset=utf-8" }
+  if strings.ends_with(path, ".json") { return "application/json; charset=utf-8" }
+  if strings.ends_with(path, ".woff2") { return "font/woff2" }
+  if strings.ends_with(path, ".woff") { return "font/woff" }
+  if strings.ends_with(path, ".ttf") { return "font/ttf" }
+  if strings.ends_with(path, ".otf") { return "font/otf" }
+  return "application/octet-stream"
+}
+
+fn q_param_is_zero(params: str) bool {
+  pos: usize = 0
+  for pos < params.len {
+    semi := strings.find_byte(params[pos..], ';') catch (params.len - pos)
+    seg := strings.trim(params[pos..pos + semi])
+    eq_found := true
+    eq := strings.find_byte(seg, '=') catch {
+      eq_found = false
+      break 0
+    }
+    if eq_found && strings.trim(seg[..eq]) == "q" {
+      val := strings.trim(seg[eq + 1..])
+      has_zero := false
+      has_nonzero := false
+      for i in 0..val.len {
+        ch := val[i]
+        if ch == '0' {
+          has_zero = true
+        } else if ch >= '1' && ch <= '9' {
+          has_nonzero = true
+        } else if ch != '.' {
+          break
+        }
+      }
+      if has_zero && !has_nonzero { return true }
+    }
+    if pos + semi >= params.len { break }
+    pos += semi + 1
+  }
+  return false
+}
+
+fn accept_encoding_allows(header_lower: str, encoding: str) bool {
+  if header_lower.len == 0 || encoding.len == 0 { return false }
+  pos: usize = 0
+  for pos < header_lower.len {
+    comma := strings.find_byte(header_lower[pos..], ',') catch (header_lower.len - pos)
+    item := strings.trim(header_lower[pos..pos + comma])
+    if item.len >= encoding.len {
+      semi := strings.find_byte(item, ';') catch item.len
+      tok := strings.trim(item[..semi])
+      if tok == encoding {
+        if semi < item.len && q_param_is_zero(item[semi + 1..]) {
+          return false
+        }
+        return true
+      }
+    }
+    if pos + comma >= header_lower.len { break }
+    pos += comma + 1
+  }
+  return false
+}
+
+fn etag_matches_if_none_match(inm: str, etag: str) bool {
+  t := strings.trim(inm)
+  if t.len == 0 || etag.len == 0 { return false }
+  if t == "*" || t == etag { return true }
+  pos: usize = 0
+  for pos < t.len {
+    comma := strings.find_byte(t[pos..], ',') catch (t.len - pos)
+    cand := strings.trim(t[pos..pos + comma])
+    if cand == etag { return true }
+    if pos + comma >= t.len { break }
+    pos += comma + 1
+  }
+  return false
+}
+
+fn should_mint_local_ui_cookie(request: *const http.Request, app: *ServerApp) bool in region {
+  if app.ui_session_len == 0 { return false }
+  ctx := #cast(*ConnContext, request.context)
+  if !ctx.peer.is_loopback || is_proxied_request(request) { return false }
+  sfs := strings.trim(http.request_header(request, "Sec-Fetch-Site") catch "")
+  if eq_ascii_ci(sfs, "cross-site") || eq_ascii_ci(sfs, "same-site") { return false }
+  sfd := strings.trim(http.request_header(request, "Sec-Fetch-Dest") catch "")
+  sfm := strings.trim(http.request_header(request, "Sec-Fetch-Mode") catch "")
+  if eq_ascii_ci(sfd, "document") || eq_ascii_ci(sfm, "navigate") { return true }
+  // Fallback for WebKitGTK / clients that omit Sec-Fetch-* on top-level HTML loads (never curl/python/wget/go).
+  accept := strings.ascii_lower(http.request_header(request, "Accept") catch "")
+  ua := strings.ascii_lower(http.request_header(request, "User-Agent") catch "")
+  if strings.contains(accept, "text/html") &&
+    !strings.starts_with(ua, "curl/") &&
+    !strings.starts_with(ua, "wget/") &&
+    !strings.starts_with(ua, "python") &&
+    !strings.starts_with(ua, "go-http") &&
+    !strings.starts_with(ua, "node") &&
+    !strings.starts_with(ua, "bun")
+  {
+    return true
+  }
+  return false
+}
+
+fn local_ui_session_cookie_header(app: *ServerApp) str in region {
+  tok := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
+  return strings.format("duet_ui_session={}; HttpOnly; SameSite=Strict; Path=/", tok)
+}
+
+fn serve_static_fallback(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  if strings.starts_with(request.path, "/api/") {
+    try send_api_error(response, 404, "API route not found")
+    return
+  }
+  if !app.has_assets {
+    fb_hdrs: [4]http.Header = [
+      http.Header{ name: "X-Frame-Options", value: "DENY" },
+      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+      http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp },
+    ]
+    try http.respond(
+      response,
+      `<!doctype html><html><body style="font-family:system-ui;background:#0c0c0d;color:#e6edf3;padding:3rem"><h1>duet server is running</h1><p>Build the Solid 2.0 frontend with <code>deck run build-web</code> (or run <code>cd web && bun run dev</code>).</p></body></html>`,
+      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: fb_hdrs[..] },
+    )
+    return
+  }
+  region {
+    rel := strings.strip_prefix(request.path, "/")
+    if rel.len == 0 { rel = "index.html" }
+    if !is_safe_rel_path(rel) {
+      try http.text(response, 404, "not found\n")
+      return
+    }
+    target_rel := rel
+    full_path := strings.format("{}/{}", app.eng.web_dir, target_rel)
+    if !fs.exists(full_path) {
+      if strings.starts_with(rel, "assets/") {
+        try http.text(response, 404, "not found\n")
+        return
+      }
+      target_rel = "index.html"
+      full_path = strings.format("{}/index.html", app.eng.web_dir)
+    }
+    is_hashed := strings.starts_with(target_rel, "assets/")
+    is_index := target_rel == "index.html"
+    cache: str = if is_hashed { "public, max-age=31536000, immutable" } else { "no-cache" }
+
+    // Negotiate precompressed representation: prefer Brotli (.br) before gzip (.gz).
+    accept_enc := strings.ascii_lower(http.request_header(request, "Accept-Encoding") catch "")
+    chosen_path := full_path
+    chosen_enc: str = ""
+    if accept_encoding_allows(accept_enc, "br") {
+      br_path := strings.format("{}.br", full_path)
+      if fs.exists(br_path) {
+        chosen_path = br_path
+        chosen_enc = "br"
+      }
+    }
+    if chosen_enc.len == 0 && accept_encoding_allows(accept_enc, "gzip") {
+      gz_path := strings.format("{}.gz", full_path)
+      if fs.exists(gz_path) {
+        chosen_path = gz_path
+        chosen_enc = "gzip"
+      }
+    }
+
+    // Compute ETag and support conditional 304 Not Modified on non-hashed static files.
+    etag: str = ""
+    if !is_hashed {
+      meta_ok := true
+      meta := fs.metadata(chosen_path) catch {
+        meta_ok = false
+        break fs.Metadata{}
+      }
+      if meta_ok {
+        enc_tag := if chosen_enc.len > 0 { chosen_enc } else { "raw" }
+        etag = strings.format(`W/"{}-{}-{}-{}"`, meta.size, meta.modified_seconds, meta.modified_nanoseconds, enc_tag)
+        inm := http.request_header(request, "If-None-Match") catch ""
+        if etag_matches_if_none_match(inm, etag) {
+          h304: [8]http.Header
+          h304_n: usize = 0
+          h304[h304_n] = http.Header{ name: "Cache-Control", value: cache }
+          h304_n += 1
+          h304[h304_n] = http.Header{ name: "Vary", value: "Accept-Encoding" }
+          h304_n += 1
+          h304[h304_n] = http.Header{ name: "ETag", value: etag }
+          h304_n += 1
+          h304[h304_n] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+          h304_n += 1
+          h304[h304_n] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+          h304_n += 1
+          h304[h304_n] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+          h304_n += 1
+          if is_index {
+            h304[h304_n] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+            h304_n += 1
+            if should_mint_local_ui_cookie(request, app) {
+              h304[h304_n] = http.Header{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
+              h304_n += 1
+            }
+          }
+          try http.respond(response, "", http.ResponseOptions{ status: 304, headers: h304[..h304_n] })
+          return
+        }
+      }
+    }
+
+    empty_b: []u8
+    body := fs.read_all(chosen_path, 8 * MiB) catch empty_b
+    if body.len == 0 && chosen_enc.len > 0 {
+      // Fall back to uncompressed file if compressed sibling vanished mid-swap
+      chosen_enc = ""
+      etag = ""
+      body = fs.read_all(full_path, 8 * MiB) catch {
+        try http.text(response, 404, "not found\n")
+        return
+      }
+      if !is_hashed {
+        fb_meta_ok := true
+        fb_meta := fs.metadata(full_path) catch {
+          fb_meta_ok = false
+          break fs.Metadata{}
+        }
+        if fb_meta_ok {
+          etag = strings.format(`W/"{}-{}-{}-raw"`, fb_meta.size, fb_meta.modified_seconds, fb_meta.modified_nanoseconds)
+        }
+      }
+    } else if body.len == 0 && !fs.exists(full_path) {
+      try http.text(response, 404, "not found\n")
+      return
+    }
+
+    hdrs: [9]http.Header
+    hn: usize = 0
+    hdrs[hn] = http.Header{ name: "Cache-Control", value: cache }
+    hn += 1
+    hdrs[hn] = http.Header{ name: "Vary", value: "Accept-Encoding" }
+    hn += 1
+    if chosen_enc.len > 0 {
+      hdrs[hn] = http.Header{ name: "Content-Encoding", value: chosen_enc }
+      hn += 1
+    }
+    if etag.len > 0 {
+      hdrs[hn] = http.Header{ name: "ETag", value: etag }
+      hn += 1
+    }
+    hdrs[hn] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+    hn += 1
+    hdrs[hn] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+    hn += 1
+    hdrs[hn] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+    hn += 1
+    if is_index {
+      hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+      hn += 1
+      if should_mint_local_ui_cookie(request, app) {
+        hdrs[hn] = http.Header{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
+        hn += 1
+      }
+    }
+    try http.respond(
+      response,
+      body,
+      http.ResponseOptions{
+        status: 200,
+        content_type: static_content_type(target_rel),
+        headers: hdrs[..hn],
+      },
+    )
+  }
+}
+
+fn is_sse_token_query_allowed(path: str) bool {
+  return path == "/api/stream" ||
+    (strings.starts_with(path, "/api/terminals/") && strings.ends_with(path, "/stream"))
+}
+
+fn extract_request_device_token(request: *const http.Request, qbuf: []u8) str {
+  auth := http.request_header(request, "Authorization") catch ""
+  if strings.starts_with(auth, "Bearer ") || strings.starts_with(auth, "bearer ") {
+    return strings.trim(auth[7..])
+  }
+  hdr := http.request_header(request, "X-Duet-Token") catch ""
+  if hdr.len > 0 { return strings.trim(hdr) }
+  if is_sse_token_query_allowed(request.path) {
+    qtok := http.query_or(request, "token", qbuf, "") catch ""
+    if qtok.len > 0 { return strings.trim(qtok) }
+  }
+  ck := http.cookie(request, "duet_token") catch ""
+  if ck.len > 0 { return strings.trim(ck) }
+  return ""
+}
+
+fn is_proxied_request(request: *const http.Request) bool {
+  if (http.request_header(request, "X-Duet-Proxied") catch "").len > 0 { return true }
+  if (http.request_header(request, "X-Forwarded-For") catch "").len > 0 { return true }
+  if (http.request_header(request, "Forwarded") catch "").len > 0 { return true }
+  if (http.request_header(request, "Tailscale-User-Login") catch "").len > 0 { return true }
+  if (http.request_header(request, "CF-Connecting-IP") catch "").len > 0 { return true }
+  if (http.request_header(request, "Via") catch "").len > 0 { return true }
+  return false
+}
+
+fn is_valid_host_port(port_str: str) bool {
+  if port_str.len == 0 || port_str.len > 5 || !is_digits_only(port_str) { return false }
+  p := parse.value<u64>(port_str) catch 0
+  return p >= 1 && p <= 65535
+}
+
+fn is_allowed_local_host(host_hdr: str) bool in region {
+  h := strings.ascii_lower(strings.trim(host_hdr))
+  if h.len == 0 { return false }
+  if h == "localhost" || h == "127.0.0.1" || h == "[::1]" { return true }
+  if strings.starts_with(h, "localhost:") { return is_valid_host_port(h[10..]) }
+  if strings.starts_with(h, "127.0.0.1:") { return is_valid_host_port(h[10..]) }
+  if strings.starts_with(h, "[::1]:") { return is_valid_host_port(h[6..]) }
+  return false
+}
+
+fn origin_matches_host(origin: str, host_hdr: str) bool in region {
+  h := strings.ascii_lower(strings.trim(host_hdr))
+  o := strings.ascii_lower(strings.trim(origin))
+  if h.len == 0 || o.len == 0 { return false }
+  rest := ""
+  if strings.starts_with(o, "http://") {
+    rest = o[7..]
+  } else if strings.starts_with(o, "https://") {
+    rest = o[8..]
+  } else {
+    return false
+  }
+  return rest == h
+}
+
+fn is_valid_origin_header(origin: str) bool {
+  if origin.len < 8 || origin.len > 512 { return false }
+  if !strings.starts_with(origin, "http://") && !strings.starts_with(origin, "https://") {
+    return false
+  }
+  for i in 0..origin.len {
+    ch := origin[i]
+    if ch <= 0x20 || ch == 0x7f { return false }
+  }
+  return true
+}
+
+fn is_loopback_origin(o: str) bool {
+  rest := ""
+  if strings.starts_with(o, "http://") {
+    rest = o[7..]
+  } else if strings.starts_with(o, "https://") {
+    rest = o[8..]
+  } else {
+    return false
+  }
+  if rest == "localhost" || rest == "127.0.0.1" || rest == "[::1]" { return true }
+  if strings.starts_with(rest, "localhost:") && is_digits_only(rest[10..]) { return true }
+  if strings.starts_with(rest, "127.0.0.1:") && is_digits_only(rest[10..]) { return true }
+  if strings.starts_with(rest, "[::1]:") && is_digits_only(rest[6..]) { return true }
+  return false
+}
+
+fn is_allowed_cors_origin(origin: str, host_hdr: str, app: *ServerApp, is_remote: bool) bool in region {
+  if !is_valid_origin_header(origin) { return false }
+  o := strings.ascii_lower(trim_trailing_slash(strings.trim(origin)))
+  if o.len == 0 { return false }
+  if origin_matches_host(o, host_hdr) { return true }
+  p := app.port
+  if o == strings.format("http://127.0.0.1:{}", p) ||
+    o == strings.format("http://localhost:{}", p) ||
+    o == strings.format("http://[::1]:{}", p)
+  {
+    return true
+  }
+  if (process.environment_or("DUET_DEV_CORS", "") == "1" || process.environment_or("DUET_DEV", "") == "1") &&
+    (o == "http://localhost:5173" || o == "http://127.0.0.1:5173")
+  {
+    return true
+  }
+  pub := strings.ascii_lower(trim_trailing_slash(strings.trim(get_kv_setting_db(app.eng, "connect_public_url"))))
+  if pub.len > 0 && o == pub { return true }
+  return false
+}
+
+fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
+  st := #cast(*CorsWriterState, data)
+  if st.injected || st.origin.len == 0 {
+    return try st.inner.write(st.inner.data, buf)
+  }
+  // Withhold up to 3 trailing bytes of "\r\n\r\n" across split writes so CORS headers
+  // are ALWAYS injected before the terminating blank line, never into the response body.
+  pat := "\r\n\r\n"
+  prev_held := st.hdr_match_state
+  state := prev_held
+  for i in 0..buf.len {
+    b := buf[i]
+    if b == pat[state] {
+      state += 1
+      if state == 4 {
+        in_buf_match := #cast(usize, 4 - prev_held)
+        normal_end := (i + 1) - in_buf_match
+        if normal_end > 0 {
+          try io.write(st.inner, buf[..normal_end])
+        }
+        try io.write(st.inner, "\r\nAccess-Control-Allow-Origin: ")
+        try io.write(st.inner, st.origin)
+        try io.write(st.inner, "\r\nVary: Origin\r\n\r\n")
+        if i + 1 < buf.len {
+          try io.write(st.inner, buf[(i + 1)..])
+        }
+        st.injected = true
+        st.hdr_match_state = 0
+        return buf.len
+      }
+    } else {
+      if prev_held > 0 {
+        try io.write(st.inner, pat[..prev_held])
+        prev_held = 0
+      }
+      state = if b == '\r' { 1 } else { 0 }
+    }
+  }
+  in_buf_held := #cast(usize, state - prev_held)
+  if buf.len > in_buf_held {
+    try io.write(st.inner, buf[..(buf.len - in_buf_held)])
+  }
+  st.hdr_match_state = state
+  return buf.len
+}
+
+fn flush_cors_state(st: *CorsWriterState, orig_output: io.Writer) {
+  if !st.injected && st.hdr_match_state > 0 {
+    pat := "\r\n\r\n"
+    _ = io.write(orig_output, pat[..st.hdr_match_state]) catch {}
+    st.hdr_match_state = 0
+  }
+  st.origin = ""
+}
+
+fn is_public_cors_remote_route(path: str) bool {
+  if path == "/api/health" || path == "/api/connect/claim" {
+    return true
+  }
+  return strings.starts_with(path, "/api/guest/") &&
+    (strings.ends_with(path, "/state") || strings.ends_with(path, "/message"))
+}
+
+fn is_public_api_route(path: str) bool {
+  if path == "/api/webhooks/trigger" {
+    return true
+  }
+  return is_public_cors_remote_route(path)
+}
+
+fn is_localhost_only_api(path: str) bool {
+  if path == "/api/connect/pair" { return true }
+  if path == "/api/connect/tailscale-serve" { return true }
+  if path == "/api/connect/relay" { return true }
+  if path == "/api/connect/public-url" { return true }
+  if path == "/api/editors/open" { return true }
+  if path == "/api/open-url" { return true }
+  if path == "/api/open-dir" { return true }
+  if path == "/api/cli/install-path" { return true }
+  if path == "/api/config" { return true }
+  if path == "/api/config/open" { return true }
+  if path == "/api/providers/upsert" { return true }
+  if path == "/api/projects/create" { return true }
+  if path == "/api/projects/discover" { return true }
+  if path == "/api/git/clone" { return true }
+  if path == "/api/diagnostics/kill" { return true }
+  if strings.starts_with(path, "/api/uploads/") && strings.ends_with(path, "/open") { return true }
+  if strings.starts_with(path, "/api/connect/devices/") { return true }
+  if strings.starts_with(path, "/api/connect/remotes") { return true }
+  return false
+}
+
+fn is_localhost_only_route(method: str, path: str) bool {
+  if is_localhost_only_api(path) { return true }
+  if method != "GET" {
+    if path == "/api/connections" || strings.starts_with(path, "/api/connections/") { return true }
+    if path == "/api/workflows" || (strings.starts_with(path, "/api/workflows/") && !strings.starts_with(path, "/api/workflows/questions")) {
+      return true
+    }
+    if strings.starts_with(path, "/api/providers/") { return true }
+  }
+  return false
+}
+
+// Control-plane endpoints that must NEVER be callable by spawned AI agents or Code Lab snippets
+// using DUET_URL on loopback — requires the browser UI's HttpOnly SameSite=Strict session cookie.
+fn is_control_plane_api(method: str, path: str) bool {
+  if path == "/api/connect/pair" ||
+    path == "/api/connect/relay" ||
+    path == "/api/connect/tailscale-serve" ||
+    path == "/api/connect/public-url" ||
+    path == "/api/permissions/revoke" ||
+    path == "/api/config" ||
+    path == "/api/config/open" ||
+    path == "/api/providers/upsert" ||
+    path == "/api/cli/install-path" ||
+    path == "/api/diagnostics/kill" ||
+    strings.starts_with(path, "/api/connect/devices/") ||
+    strings.starts_with(path, "/api/connect/remotes")
+  {
+    return true
+  }
+  if method != "GET" {
+    if path == "/api/settings" ||
+      path == "/api/computer/action" ||
+      path == "/api/computer/safety" ||
+      path == "/api/secrets" ||
+      strings.starts_with(path, "/api/secrets/") ||
+      path == "/api/connections" ||
+      strings.starts_with(path, "/api/connections/") ||
+      path == "/api/workflows" ||
+      (strings.starts_with(path, "/api/workflows/") && !strings.starts_with(path, "/api/workflows/questions")) ||
+      strings.starts_with(path, "/api/providers/")
+    {
+      return true
+    }
+    // Block agents from self-approving/dismissing their own interactive prompts or step approvals
+    if strings.starts_with(path, "/api/runs/") &&
+      (strings.ends_with(path, "/answer") || strings.ends_with(path, "/dismiss") ||
+        strings.ends_with(path, "/approve") || strings.ends_with(path, "/reject"))
+    {
+      return true
+    }
+  }
+  return false
+}
+
+fn verify_local_ui_session(request: *const http.Request, app: *ServerApp) bool {
+  if app.ui_session_len == 0 { return true }
+  expected := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
+  ck := strings.trim(http.cookie(request, "duet_ui_session") catch "")
+  if ck.len > 0 && constant_time_eq(ck, expected) { return true }
+  hdr := strings.trim(http.request_header(request, "X-Duet-UI-Session") catch "")
+  if hdr.len > 0 && constant_time_eq(hdr, expected) { return true }
+  return false
+}
+
+fn handle_http_request(response: *http.Response, request: *const http.Request) !io.IoErr {
+  ctx := #cast(*ConnContext, request.context)
+  app := ctx.app
+  proxied := is_proxied_request(request)
+  is_remote := !ctx.peer.is_loopback || proxied
+  origin := strings.trim(http.request_header(request, "Origin") catch "")
+  host_hdr := strings.trim(http.request_header(request, "Host") catch "")
+
+  // Reject DNS-rebinding Host headers on direct loopback connections
+  if !is_remote {
+    host_ok := false
+    region {
+      host_ok = is_allowed_local_host(host_hdr)
+    }
+    if !host_ok {
+      try send_api_error(response, 403, "Invalid Host header for loopback connection")
+      return
+    }
+  }
+
+  // Strict CORS preflight: allow only trusted local/configured/same-host origins (no wildcard '*')
+  if request.method == "OPTIONS" {
+    region {
+      preflight_ok := false
+      if is_valid_origin_header(origin) {
+        if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
+          preflight_ok = true
+        } else if is_remote {
+          req_hdrs := strings.ascii_lower(http.request_header(request, "Access-Control-Request-Headers") catch "")
+          if strings.contains(req_hdrs, "authorization") ||
+            strings.contains(req_hdrs, "x-duet-token") ||
+            strings.contains(req_hdrs, "x-guest-token") ||
+            is_public_cors_remote_route(request.path)
+          {
+            preflight_ok = true
+          }
+        }
+      }
+      if preflight_ok {
+        cors_headers: [5]http.Header = [
+          http.Header{ name: "Access-Control-Allow-Origin", value: origin },
+          http.Header{ name: "Vary", value: "Origin" },
+          http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
+          http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, If-None-Match, Last-Event-ID" },
+          http.Header{ name: "Access-Control-Max-Age", value: "86400" },
+        ]
+        try http.respond(response, "", http.ResponseOptions{ status: 204, headers: cors_headers[..] })
+        return
+      }
+      try http.respond(response, "", http.ResponseOptions{ status: 403 })
+      return
+    }
+  }
+
+  // Block drive-by cross-origin browser requests to /api/* from untrusted web origins.
+  // For remote non-allowlisted origins: allow public remote routes (/api/health, /api/connect/claim, /api/guest/*),
+  // and for private routes NEVER reflect CORS before verifying Bearer/X-Duet-Token.
+  cors_allowed := false
+  pending_remote_cors := false
+  if origin.len > 0 {
+    region {
+      if is_allowed_cors_origin(origin, host_hdr, app, is_remote) {
+        cors_allowed = true
+      } else if is_valid_origin_header(origin) && is_remote {
+        if is_public_cors_remote_route(request.path) {
+          cors_allowed = true
+        } else {
+          auth_h := strings.trim(http.request_header(request, "Authorization") catch "")
+          xtok_h := strings.trim(http.request_header(request, "X-Duet-Token") catch "")
+          has_explicit_tok :=
+            ((strings.starts_with(auth_h, "Bearer ") || strings.starts_with(auth_h, "bearer ")) && strings.trim(auth_h[7..]).len > 0) ||
+            xtok_h.len > 0
+          if has_explicit_tok {
+            pending_remote_cors = true
+          }
+        }
+      }
+    }
+    if !cors_allowed && !pending_remote_cors && strings.starts_with(request.path, "/api/") {
+      try send_api_error(response, 403, "Cross-origin API request denied")
+      return
+    }
+  }
+
+  // Block cross-site and cross-port same-site browser requests to private /api/* routes
+  if strings.starts_with(request.path, "/api/") && !cors_allowed && !pending_remote_cors && !is_public_api_route(request.path) {
+    sec_fetch_site := strings.trim(http.request_header(request, "Sec-Fetch-Site") catch "")
+    if eq_ascii_ci(sec_fetch_site, "cross-site") ||
+      (eq_ascii_ci(sec_fetch_site, "same-site") && request.method != "GET")
+    {
+      try send_api_error(response, 403, "Cross-site API request denied")
+      return
+    }
+  }
+
+  // Enforce local UI session cookie on loopback control-plane routes so DUET_URL agent subprocesses
+  // and Code Lab snippets cannot self-approve prompts, modify security policies, or steal remote tokens.
+  if !is_remote && strings.starts_with(request.path, "/api/") && is_control_plane_api(request.method, request.path) {
+    if !verify_local_ui_session(request, app) {
+      try send_api_error(response, 403, "Control-plane UI session required — reload the Duet web app")
+      return
+    }
+  }
+
+  // Enforce paired-device auth on every remote or proxied (Relay / Tailscale Serve / Funnel) /api/* request
+  if is_remote && strings.starts_with(request.path, "/api/") {
+    is_public := is_public_api_route(request.path)
+    if is_public {
+      if pending_remote_cors && !cors_allowed {
+        try send_api_error(response, 403, "Cross-origin API request denied")
+        return
+      }
+    } else {
+      if is_localhost_only_route(request.method, request.path) {
+        try send_api_error(response, 403, "This action can only be run directly from localhost")
+        return
+      }
+      qbuf: [256]u8
+      tok := extract_request_device_token(request, qbuf[..])
+      if !verify_device_token_db(app.eng, tok, ctx.peer.ip) {
+        try send_api_error(response, 401, "Device authentication required — pair this device in duet Connect")
+        return
+      }
+      if pending_remote_cors {
+        cors_allowed = true
+      }
+    }
+  }
+
+  orig_output := response.output
+  ctx.cors_state = CorsWriterState{
+    inner: orig_output,
+    origin: if cors_allowed { origin } else { "" },
+    injected: false,
+    hdr_match_state: 0,
+  }
+  if cors_allowed {
+    response.output = io.Writer{
+      data: #cast(rawptr, &ctx.cors_state),
+      write: cors_writer_write,
+    }
+  }
+  defer {
+    flush_cors_state(&ctx.cors_state, orig_output)
+    response.output = orig_output
+  }
+
+  try http.dispatch(&app.router, response, request)
+}
+
+fn shift_buf_left(buf: []u8, used: *usize, consumed: usize) {
+  if consumed == 0 { return }
+  if consumed >= used.* {
+    used.* = 0
+    return
+  }
+  rem := used.* - consumed
+  for i in 0..rem {
+    buf[i] = buf[consumed + i]
+  }
+  used.* = rem
+}
+
+// Incrementally scans chunked-encoding boundaries in `buf[..used]` starting at `pos`
+// without re-scanning earlier chunks (O(N) total across streaming socket reads).
+// Returns: 1 = complete, 0 = need more bytes, -1 = malformed.
+fn advance_chunked_scan(buf: []const u8, used: usize, pos: *usize, in_trailers: *bool) i32 {
+  for {
+    if in_trailers.* {
+      if pos.* + 2 > used { return 0 }
+      if buf[pos.*] == '\r' && buf[pos.* + 1] == '\n' {
+        pos.* += 2
+        return 1
+      }
+      i := pos.*
+      found := false
+      for i + 1 < used {
+        if buf[i] == '\r' && buf[i + 1] == '\n' {
+          pos.* = i + 2
+          found = true
+          break
+        }
+        i += 1
+      }
+      if !found { return 0 }
+      continue
+    }
+
+    line_start := pos.*
+    i := line_start
+    found_crlf := false
+    for i + 1 < used {
+      if buf[i] == '\r' && buf[i + 1] == '\n' {
+        found_crlf = true
+        break
+      }
+      i += 1
+    }
+    if !found_crlf { return 0 }
+
+    chunk_size: usize = 0
+    digits: usize = 0
+    k := line_start
+    for k < i {
+      b := buf[k]
+      val: usize = 0
+      if b >= '0' && b <= '9' {
+        val = b - '0'
+      } else if b >= 'a' && b <= 'f' {
+        val = #cast(usize, b - 'a') + 10
+      } else if b >= 'A' && b <= 'F' {
+        val = #cast(usize, b - 'A') + 10
+      } else {
+        break
+      }
+      if chunk_size > (#max(usize) - val) / 16 { return -1 }
+      chunk_size = chunk_size * 16 + val
+      digits += 1
+      k += 1
+    }
+    if digits == 0 { return -1 }
+    if chunk_size == 0 {
+      pos.* = i + 2
+      in_trailers.* = true
+      continue
+    }
+    data_start := i + 2
+    if chunk_size > used || data_start > used - chunk_size || used - data_start - chunk_size < 2 {
+      return 0
+    }
+    if buf[data_start + chunk_size] != '\r' || buf[data_start + chunk_size + 1] != '\n' {
+      return -1
+    }
+    pos.* = data_start + chunk_size + 2
+  }
+}
+
+fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, ctx: *ConnContext) {
+  max_req_bytes: usize = 24 * MiB
+  used: usize = 0
+  ended := false
+  req_num: u64 = 0
+
+  for {
+    // Use 15s header read deadline on initial request (Slowloris defense) and 60s idle timeout between keep-alive requests
+    if ctx.fd >= 0 {
+      idle_to := if req_num == 0 { 15 * time.Second } else { 60 * time.Second }
+      socket.receive_timeout(ctx.fd, idle_to) catch {}
+    }
+    // 1. Read until complete HTTP request head is present in base_storage.
+    head_res := http.FrameResult{}
+    head_ready := false
+    head_started := used > 0
+    for !head_ready {
+      fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "malformed HTTP request") catch {}
+        return
+      }
+      if fr.status == .Ready {
+        head_res = fr
+        head_ready = true
+        break
+      }
+      if ended {
+        if used == 0 { return }
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "incomplete HTTP request") catch {}
+        return
+      }
+      if used >= base_storage.len {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 431, "request headers too large") catch {}
+        return
+      }
+      n := io.read(input, base_storage[used..]) catch { return }
+      if n == 0 {
+        ended = true
+      } else {
+        used += n
+        if !head_started && req_num > 0 && ctx.fd >= 0 {
+          head_started = true
+          socket.receive_timeout(ctx.fd, 15 * time.Second) catch {}
+        }
+      }
+    }
+    req_num += 1
+
+    if head_res.expect_continue {
+      _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
+    }
+
+    // Validate Content-Length BEFORE computing `needed` to prevent unsigned integer overflow.
+    if !head_res.chunked && (head_res.body_length > max_req_bytes || head_res.consumed > max_req_bytes - head_res.body_length) {
+      err_resp := http.Response{ output: output, closing: true }
+      send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+      return
+    }
+
+    // 2. Fast path: non-chunked request fits in 64 KiB base_storage (zero extra allocation).
+    needed := head_res.consumed + head_res.body_length
+    if !head_res.chunked && head_res.body_length <= base_storage.len && needed <= base_storage.len {
+      for used < needed {
+        if ended { return }
+        n := io.read(input, base_storage[used..]) catch { return }
+        if n == 0 {
+          ended = true
+          return
+        }
+        used += n
+      }
+      framed := http.frame_request_decoding(base_storage[..used], base_storage.len) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 400, "invalid HTTP request") catch {}
+        return
+      }
+      if framed.status != .Ready { return }
+      req := framed.request
+      req.context = ctx
+      resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+      handle_http_request(&resp, &req) catch {
+        if !resp.started {
+          resp.closing = true
+          send_api_error(&resp, 500, "internal server error") catch {}
+        }
+        return
+      }
+      shift_buf_left(base_storage, &used, framed.consumed)
+      if !req.keep_alive || resp.closing { return }
+      continue
+    }
+
+    // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
+    // allocate an on-demand arena that is released immediately after this single request.
+    big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
+    if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
+    if big_cap > max_req_bytes { big_cap = max_req_bytes }
+    keep := false
+    region {
+      buf_mem: region
+      big_buf: []u8
+      in buf_mem {
+        big_buf = #alloc([]u8, big_cap)
+      }
+      big_used := used
+      if big_used > big_cap {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+        return
+      }
+      if big_used > 0 {
+        _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
+      }
+      used = 0
+
+      if !head_res.chunked {
+        // Content-Length is known: read exact remaining bytes in O(N) and frame ONCE.
+        for big_used < needed {
+          if ended {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "incomplete request body") catch {}
+            return
+          }
+          n := io.read(input, big_buf[big_used..needed]) catch {
+            return
+          }
+          if n == 0 {
+            ended = true
+          } else {
+            big_used += n
+          }
+        }
+      } else {
+        // Chunked body: advance incremental chunk boundary cursor in O(N) total before framing ONCE.
+        chunk_pos := head_res.consumed
+        in_trailers := false
+        for {
+          scan_rc := advance_chunked_scan(big_buf, big_used, &chunk_pos, &in_trailers)
+          if scan_rc != 0 { break }
+          if ended {
+            err_resp := http.Response{ output: output, closing: true }
+            send_api_error(&err_resp, 413, "incomplete request body") catch {}
+            return
+          }
+          if big_used >= big_cap {
+            if big_cap >= max_req_bytes {
+              err_resp := http.Response{ output: output, closing: true }
+              send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
+              return
+            }
+            next_cap := big_cap * 2
+            if next_cap > max_req_bytes { next_cap = max_req_bytes }
+            next_mem: region
+            next_buf: []u8
+            in next_mem {
+              next_buf = #alloc([]u8, next_cap)
+            }
+            _ = slice.copy<u8>(next_buf[..big_used], big_buf[..big_used])
+            old_mem := #take(&buf_mem)
+            buf_mem = #take(&next_mem)
+            big_buf = next_buf
+            big_cap = next_cap
+            #clear(&old_mem)
+          }
+          n := io.read(input, big_buf[big_used..]) catch {
+            return
+          }
+          if n == 0 {
+            ended = true
+          } else {
+            big_used += n
+          }
+        }
+      }
+
+      framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "request body too large or invalid") catch {}
+        return
+      }
+      if framed_big.status != .Ready {
+        err_resp := http.Response{ output: output, closing: true }
+        send_api_error(&err_resp, 413, "incomplete request body") catch {}
+        return
+      }
+
+      req := framed_big.request
+      req.context = ctx
+      resp := http.Response{ output: output, head_only: req.method == "HEAD" }
+      handle_ok := true
+      handle_http_request(&resp, &req) catch {
+        handle_ok = false
+        if !resp.started {
+          resp.closing = true
+          send_api_error(&resp, 500, "internal server error") catch {}
+        }
+      }
+      keep = handle_ok && req.keep_alive && !resp.closing
+      if keep && framed_big.consumed < big_used {
+        rem := big_used - framed_big.consumed
+        if rem <= base_storage.len {
+          _ = slice.copy<u8>(base_storage[..rem], big_buf[framed_big.consumed..framed_big.consumed + rem])
+          used = rem
+        } else {
+          keep = false
+        }
+      }
+    }
+    if !keep { return }
+  }
+}
+
+fn conn_worker_entry(slot: *ConnSlot) {
+  conn := slot.conn
+  app := slot.app
+  defer {
+    net.connection_close(&conn)
+    sync.lock(&app.conn_lock)
+    slot.active = false
+    sync.unlock(&app.conn_lock)
+  }
+  // Disable Nagle's algorithm so keep-alive HTTP responses, terminal keystrokes, and SSE frames
+  // flush immediately instead of hitting Linux's 40ms delayed-ACK stall.
+  socket.no_delay(conn.descriptor, true) catch {}
+  // Enforce per-socket read/write timeouts (15s initial header read, 30s send) to defend against Slowloris & stalled clients
+  socket.receive_timeout(conn.descriptor, 15 * time.Second) catch {}
+  socket.send_timeout(conn.descriptor, 30 * time.Second) catch {}
+  region {
+    peer := inspect_peer_socket(conn.descriptor)
+    ctx := ConnContext{
+      app: app,
+      peer: peer,
+      fd: conn.descriptor,
+    }
+    storage := #alloc([]u8, 16 * KiB)
+    serve_dynamic_http(
+      net.connection_reader(&conn),
+      net.connection_writer(&conn),
+      storage,
+      &ctx,
+    )
+  }
+}

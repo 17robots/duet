@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   extractDraftCodeBlocks,
+  formatInlinePillText,
   isMobileToolApprovalPrompt,
   isOffsetInsideFence,
   normalizeMobileActivityTimeline,
@@ -124,6 +125,15 @@ describe("mobile threadUtils", () => {
     const truncated = parseUserTextAndImages("<duet_context>truncated without closing tag");
     expect(truncated.text).toBe("");
     expect(truncated.images).toEqual([]);
+
+    const withContextBlocks = [
+      "Check @src/app.ts and @diff",
+      '<file path="src/app.ts">\nconst a = 1;\n</file>',
+      '<git_diff branch="main">\n+const a = 1;\n</git_diff>',
+      "<terminal_tail>\n$ bun test\n</terminal_tail>",
+      "<open_prs>\n#12 [OPEN] Fix\n</open_prs>",
+    ].join("\n\n");
+    expect(parseUserTextAndImages(withContextBlocks).text).toBe("Check @src/app.ts and @diff");
   });
 
   test("isMobileToolApprovalPrompt and summarizeMobileApproval classify approval prompts", () => {
@@ -172,5 +182,11 @@ describe("mobile threadUtils", () => {
       badge: "Resolved",
       tone: "ok",
     });
+  });
+
+  test("formatInlinePillText wraps with NBSP and converts internal spaces to prevent orphan pill boxes", () => {
+    expect(formatInlinePillText("ThreadScreen.tsx")).toBe("\u00A0ThreadScreen.tsx\u00A0");
+    expect(formatInlinePillText("my file name.ts")).toBe("\u00A0my\u00A0file\u00A0name.ts\u00A0");
+    expect(formatInlinePillText("mobile/src/MarkdownView.tsx:510").includes(" ")).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createProjection, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
+import { WIDTH_LABELS } from "./paneWidths";
 import {
   IconAlertTriangle,
   IconBranch,
@@ -46,13 +47,6 @@ import type {
   PrListResponse,
   VcsShipStatusResponse,
 } from "./types";
-
-const WIDTH_LABELS: Record<ColumnWidthPreset, string> = {
-  narrow: "⅓",
-  half: "½",
-  wide: "⅔",
-  full: "1",
-};
 
 // Lazy shared highlight.js loader (matches markdown.tsx)
 let hlLoader: Promise<typeof import("./highlighter")> | null = null;

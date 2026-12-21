@@ -1,0 +1,540 @@
+// Connect pairing codes, pure-Dyn SHA-256, paired devices, cross-device sync state,
+// push tokens, and linked remote hosts.
+
+use "heap/encoding/json"
+use "heap/strings"
+use "std/sync"
+use "vendor/sqlite"
+
+// ============================================================
+// CONNECT: PAIRED DEVICES, PAIRING CODES & CROSS-DEVICE SYNC
+// ============================================================
+fn get_kv_setting_db(eng: *Engine, key: str) str in region {
+  return get_setting_raw(eng, key, "")
+}
+
+fn set_kv_setting_db(eng: *Engine, key: str, val: str) {
+  set_setting_raw(eng, key, val)
+}
+
+fn create_pairing_code_db(eng: *Engine, code: str, ttl_ms: i64) i64 {
+  now := unix_ms()
+  exp := now + ttl_ms
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  // Expire older unused codes cleanly
+  del_ok := true
+  p_del := sq_prepare(eng.db, "DELETE FROM pairing_codes WHERE expires_at < ?1 OR used = 1") catch {
+    del_ok = false
+    break sqlite.Prepared{}
+  }
+  if del_ok {
+    s_del := p_del.statement
+    sqlite.run(&s_del, now) catch {}
+    sqlite.finalize(&s_del)
+  }
+  prep := sq_prepare(
+    eng.db,
+    "INSERT OR REPLACE INTO pairing_codes(code, created_at, expires_at, used) VALUES(?1, ?2, ?3, 0)",
+  ) catch { return exp }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, code, now, exp) catch {}
+  return exp
+}
+
+fn latest_active_pairing_code_db(eng: *Engine, out_expires: *i64) str in region {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT code, expires_at FROM pairing_codes WHERE used = 0 AND expires_at > ?1 ORDER BY created_at DESC LIMIT 1",
+  ) catch { return "" }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, now) catch false {
+    c := sq_text(&stmt, 0)
+    out_expires.* = sqlite.integer(&stmt, 1)
+    return c
+  }
+  return ""
+}
+
+fn sha256_add32(a: u32, b: u32) u32 {
+  return (#cast(u64, a) + #cast(u64, b)) & 0xffffffff
+}
+
+fn sha256_rotr32(x: u32, n: u32) u32 {
+  v := #cast(u64, x)
+  return ((v >> n) | ((v << (32 - n)) & 0xffffffff)) & 0xffffffff
+}
+
+fn sha256_hex(input: str) str in region {
+  k_tab: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]
+  h: [8]u32 = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]
+  rem := (input.len + 9) % 64
+  pad_len := input.len + 9 + (if rem == 0 { 0 } else { 64 - rem })
+  msg := #alloc([]u8, pad_len)
+  for i in 0..input.len { msg[i] = input[i] }
+  msg[input.len] = 0x80
+  bit_len: u64 = #cast(u64, input.len) * 8
+  for b in 0..8 {
+    shift := #cast(u32, (7 - b) * 8)
+    msg[pad_len - 8 + b] = (bit_len >> shift) & 0xff
+  }
+
+  w: [64]u32
+  off: usize = 0
+  for off < pad_len {
+    for i in 0..16 {
+      bi := off + i * 4
+      w[i] = ((#cast(u64, msg[bi]) << 24) | (#cast(u64, msg[bi + 1]) << 16) | (#cast(u64, msg[bi + 2]) << 8) | #cast(u64, msg[bi + 3])) & 0xffffffff
+    }
+    for i in 16..64 {
+      s0 := sha256_rotr32(w[i - 15], 7) ^ sha256_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+      s1 := sha256_rotr32(w[i - 2], 17) ^ sha256_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+      w[i] = sha256_add32(sha256_add32(w[i - 16], s0), sha256_add32(w[i - 7], s1))
+    }
+    a := h[0]
+    b := h[1]
+    c := h[2]
+    d := h[3]
+    e := h[4]
+    f := h[5]
+    g := h[6]
+    hh := h[7]
+    for i in 0..64 {
+      s1 := sha256_rotr32(e, 6) ^ sha256_rotr32(e, 11) ^ sha256_rotr32(e, 25)
+      ch := (e & f) ^ ((~e) & g)
+      t1 := sha256_add32(sha256_add32(sha256_add32(hh, s1), ch), sha256_add32(k_tab[i], w[i]))
+      s0 := sha256_rotr32(a, 2) ^ sha256_rotr32(a, 13) ^ sha256_rotr32(a, 22)
+      maj := (a & b) ^ (a & c) ^ (b & c)
+      t2 := sha256_add32(s0, maj)
+      hh = g
+      g = f
+      f = e
+      e = sha256_add32(d, t1)
+      d = c
+      c = b
+      b = a
+      a = sha256_add32(t1, t2)
+    }
+    h[0] = sha256_add32(h[0], a)
+    h[1] = sha256_add32(h[1], b)
+    h[2] = sha256_add32(h[2], c)
+    h[3] = sha256_add32(h[3], d)
+    h[4] = sha256_add32(h[4], e)
+    h[5] = sha256_add32(h[5], f)
+    h[6] = sha256_add32(h[6], g)
+    h[7] = sha256_add32(h[7], hh)
+    off += 64
+  }
+
+  hex := "0123456789abcdef"
+  out := #alloc([]u8, 64)
+  for i in 0..8 {
+    v := h[i]
+    for j in 0..8 {
+      shift := #cast(u32, (7 - j) * 4)
+      out[i * 8 + j] = hex[(v >> shift) & 0x0f]
+    }
+  }
+  return strings.from_bytes(out)
+}
+
+fn hash_device_token(token: str) str in region {
+  return strings.format("sha256:{}", sha256_hex(token))
+}
+
+fn claim_pairing_code_db(
+  eng: *Engine,
+  code: str,
+  device_id: str,
+  device_name: str,
+  platform: str,
+  token: str,
+  peer_ip: str,
+) bool {
+  now := unix_ms()
+  region {
+    stored_tok := hash_device_token(token)
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+
+    prep := sq_prepare(
+      eng.db,
+      "SELECT code FROM pairing_codes WHERE upper(code) = upper(?1) AND used = 0 AND expires_at > ?2 LIMIT 1",
+    ) catch { return false }
+    stmt := prep.statement
+    sqlite.query(&stmt, code, now) catch {
+      sqlite.finalize(&stmt)
+      return false
+    }
+    found := sqlite.next(&stmt) catch false
+    sqlite.done(&stmt)
+    sqlite.finalize(&stmt)
+    if !found { return false }
+
+    p_upd := sq_prepare(eng.db, "UPDATE pairing_codes SET used = 1 WHERE upper(code) = upper(?1)") catch {
+      return false
+    }
+    s_upd := p_upd.statement
+    sqlite.run(&s_upd, code) catch {}
+    sqlite.finalize(&s_upd)
+
+    p_ins := sq_prepare(
+      eng.db,
+      `INSERT INTO paired_devices(id, name, platform, token, last_ip, created_at, last_seen_at, revoked)
+       VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)`,
+    ) catch { return false }
+    s_ins := p_ins.statement
+    defer sqlite.finalize(&s_ins)
+    sqlite.run(&s_ins, device_id, device_name, platform, stored_tok, peer_ip, now, now) catch {
+      return false
+    }
+    return true
+  }
+}
+
+fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
+  if token.len < 16 { return false }
+  now := unix_ms()
+  region {
+    hashed := hash_device_token(token)
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      "SELECT id, token, last_seen_at, COALESCE(last_ip, '') FROM paired_devices WHERE (token = ?1 OR token = ?2) AND revoked = 0 LIMIT 1",
+    ) catch { return false }
+    stmt := prep.statement
+    sqlite.query(&stmt, hashed, token) catch {
+      sqlite.finalize(&stmt)
+      return false
+    }
+    valid := false
+    dev_id: str = ""
+    last_seen: i64 = 0
+    ip_changed := false
+    if sqlite.next(&stmt) catch false {
+      stored_tok := sq_text(&stmt, 1)
+      if constant_time_eq(stored_tok, hashed) || constant_time_eq(stored_tok, token) {
+        valid = true
+        dev_id = sq_text(&stmt, 0)
+        last_seen = sqlite.integer(&stmt, 2)
+        ip_changed = sq_text(&stmt, 3) != peer_ip
+      }
+    }
+    sqlite.done(&stmt)
+    sqlite.finalize(&stmt)
+    if !valid { return false }
+
+    // Throttle last_seen_at writes to at most once per 60s (or IP change) to avoid WAL churn on read polls
+    if now - last_seen > 60000 || ip_changed {
+      p_touch := sq_prepare(
+        eng.db,
+        "UPDATE paired_devices SET last_seen_at = ?1, last_ip = ?2 WHERE id = ?3",
+      ) catch { return true }
+      s_touch := p_touch.statement
+      sqlite.run(&s_touch, now, peer_ip, dev_id) catch {}
+      sqlite.finalize(&s_touch)
+    }
+    return true
+  }
+}
+
+fn list_paired_devices_db(eng: *Engine) []PairedDeviceRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, name, platform, last_ip, created_at, last_seen_at
+     FROM paired_devices
+     WHERE revoked = 0
+     ORDER BY last_seen_at DESC
+     LIMIT 64`,
+  ) catch {
+    empty: []PairedDeviceRecord
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch {
+    empty: []PairedDeviceRecord
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  buf := #alloc([]PairedDeviceRecord, 64)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = PairedDeviceRecord{
+      id: sq_text(&stmt, 0),
+      name: sq_text(&stmt, 1),
+      platform: sq_text(&stmt, 2),
+      last_ip: sq_text(&stmt, 3),
+      created_at: sqlite.integer(&stmt, 4),
+      last_seen_at: sqlite.integer(&stmt, 5),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn revoke_paired_device_db(eng: *Engine, id: str) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "UPDATE paired_devices SET revoked = 1 WHERE id = ?1") catch {
+    return false
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id) catch { return false }
+  return true
+}
+
+fn query_sync_version_db(eng: *Engine) i64 {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch { return 0 }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt) catch false) { return 0 }
+  return sqlite.integer(&stmt, 0)
+}
+
+fn get_sync_state_db(eng: *Engine) SyncStatePayload in region {
+  out := SyncStatePayload{
+    version: 0,
+    workspaces_json: "[]",
+    workspace_dirs_json: "{}",
+    active_workspace: "home",
+    read_cursors_json: "{}",
+  }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT version, workspaces_json, workspace_dirs_json, active_workspace, read_cursors_json, updated_at FROM sync_state WHERE id = 1 LIMIT 1",
+  ) catch { return out }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if !(sqlite.first(&stmt) catch false) { return out }
+  return SyncStatePayload{
+    version: sqlite.integer(&stmt, 0),
+    workspaces_json: sq_text(&stmt, 1),
+    workspace_dirs_json: sq_text(&stmt, 2),
+    active_workspace: sq_text(&stmt, 3),
+    read_cursors_json: sq_text(&stmt, 4),
+    updated_at: sqlite.integer(&stmt, 5),
+  }
+}
+
+fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStatePayload {
+  now := unix_ms()
+  ws_json := payload.workspaces_json
+  if ws_json.len == 0 { ws_json = "[]" }
+  dirs_json := payload.workspace_dirs_json
+  if dirs_json.len == 0 { dirs_json = "{}" }
+  active_ws := payload.active_workspace
+  if active_ws.len == 0 { active_ws = "home" }
+  read_json := payload.read_cursors_json
+  if read_json.len == 0 { read_json = "{}" }
+
+  next_ver: i64 = 1
+  sqlite.checkout(&eng.db_gate)
+  cur_ok := true
+  p_cur := sq_prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch {
+    cur_ok = false
+    break sqlite.Prepared{}
+  }
+  if cur_ok {
+    s_cur := p_cur.statement
+    sqlite.query(&s_cur) catch {}
+    if sqlite.next(&s_cur) catch false {
+      next_ver = sqlite.integer(&s_cur, 0) + 1
+    }
+    sqlite.done(&s_cur)
+    sqlite.finalize(&s_cur)
+  }
+  prep := sq_prepare(
+    eng.db,
+    `INSERT INTO sync_state(id, version, workspaces_json, workspace_dirs_json, active_workspace, read_cursors_json, updated_at)
+     VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6)
+     ON CONFLICT(id) DO UPDATE SET
+       version=excluded.version,
+       workspaces_json=excluded.workspaces_json,
+       workspace_dirs_json=excluded.workspace_dirs_json,
+       active_workspace=excluded.active_workspace,
+       read_cursors_json=excluded.read_cursors_json,
+       updated_at=excluded.updated_at`,
+  ) catch {
+    sqlite.checkin(&eng.db_gate)
+    return SyncStatePayload{
+      version: next_ver,
+      workspaces_json: ws_json,
+      workspace_dirs_json: dirs_json,
+      active_workspace: active_ws,
+      read_cursors_json: read_json,
+      updated_at: now,
+    }
+  }
+  stmt := prep.statement
+  sqlite.run(&stmt, next_ver, ws_json, dirs_json, active_ws, read_json, now) catch {}
+  sqlite.finalize(&stmt)
+  sqlite.checkin(&eng.db_gate)
+
+  sync.lock(&eng.lock)
+  eng.sync_version = next_ver
+  sync.unlock(&eng.lock)
+
+  return SyncStatePayload{
+    version: next_ver,
+    workspaces_json: ws_json,
+    workspace_dirs_json: dirs_json,
+    active_workspace: active_ws,
+    read_cursors_json: read_json,
+    updated_at: now,
+  }
+}
+
+fn save_device_push_token_db(eng: *Engine, bearer_token: str, push_token: str) bool {
+  if bearer_token.len < 16 || push_token.len == 0 { return false }
+  region {
+    hashed := hash_device_token(bearer_token)
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      "UPDATE paired_devices SET push_token = ?1 WHERE (token = ?2 OR token = ?3) AND revoked = 0",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, push_token, hashed, bearer_token) catch { return false }
+    return true
+  }
+}
+
+fn has_active_push_tokens_db(eng: *Engine) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT 1 FROM paired_devices WHERE revoked = 0 AND push_token != '' LIMIT 1",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  return sqlite.first(&stmt) catch false
+}
+
+fn list_active_push_tokens_db(eng: *Engine) []str in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT DISTINCT push_token FROM paired_devices WHERE revoked = 0 AND push_token != '' LIMIT 32",
+  ) catch {
+    empty: []str
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch {
+    empty: []str
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  buf := #alloc([]str, 32)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    tok := sq_text(&stmt, 0)
+    if tok.len > 0 {
+      buf[cnt] = tok
+      cnt += 1
+    }
+  }
+  return buf[..cnt]
+}
+
+fn upsert_linked_host_db(eng: *Engine, id: str, name: str, url: str, token: str) bool {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    `INSERT INTO linked_hosts(id, name, url, token, created_at) VALUES(?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, token=excluded.token`,
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id, name, url, token, now) catch { return false }
+  return true
+}
+
+fn list_linked_hosts_db(eng: *Engine) []LinkedRemoteHost in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT id, name, url, created_at FROM linked_hosts ORDER BY created_at DESC LIMIT 32",
+  ) catch {
+    empty: []LinkedRemoteHost
+    return empty
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt) catch {
+    empty: []LinkedRemoteHost
+    return empty
+  }
+  defer sqlite.done(&stmt)
+  buf := #alloc([]LinkedRemoteHost, 32)
+  cnt: usize = 0
+  for (sqlite.next(&stmt) catch false) && cnt < buf.len {
+    buf[cnt] = LinkedRemoteHost{
+      id: sq_text(&stmt, 0),
+      name: sq_text(&stmt, 1),
+      url: sq_text(&stmt, 2),
+      created_at: sqlite.integer(&stmt, 3),
+    }
+    cnt += 1
+  }
+  return buf[..cnt]
+}
+
+fn get_linked_host_token_db(eng: *Engine, id: str, out_url: *str) str in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "SELECT url, token FROM linked_hosts WHERE id = ?1 LIMIT 1") catch {
+    return ""
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, id) catch false {
+    out_url.* = sq_text(&stmt, 0)
+    return sq_text(&stmt, 1)
+  }
+  return ""
+}
+
+fn delete_linked_host_db(eng: *Engine, id: str) bool {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "DELETE FROM linked_hosts WHERE id = ?1") catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, id) catch { return false }
+  return true
+}

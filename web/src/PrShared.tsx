@@ -98,13 +98,18 @@ export function splitDiffByFile(rawDiff: string): DiffFileChunk[] {
   return out;
 }
 
-export function classifyDiffLineKind(line: string): "file" | "hunk" | "add" | "del" | "ctx" {
-  if (line.startsWith("diff --git") || line.startsWith("+++") || line.startsWith("---")) return "file";
-  if (line.startsWith("@@")) return "hunk";
-  if (line.startsWith("+")) return "add";
-  if (line.startsWith("-")) return "del";
-  return "ctx";
-}
+import {
+  classifyDiffLineKind,
+  parseNumberedDiffLines,
+  parseUnifiedDiffLineNumbers,
+  type NumberedDiffLine,
+} from "./diffParse";
+export {
+  classifyDiffLineKind,
+  parseNumberedDiffLines,
+  parseUnifiedDiffLineNumbers,
+  type NumberedDiffLine,
+};
 
 export function windowDiffRows<T>(
   all: T[],

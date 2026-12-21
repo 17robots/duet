@@ -3826,3 +3826,102 @@ fn test_pr_speed_rollup_repo_and_cache() {
     testing.expect(pr_cache_get(insp_42, false, 205_000) == "", "invalidate_pr_cache must clear inspect entries")
   }
 }
+
+fn test_v0_1_28_pr_workflows_and_helpers() {
+  region {
+    // 1. PR list state allowlist, limit clamping, and non-colliding cache keys
+    testing.expect(normalize_pr_list_state("open") == "open", "open state allowed")
+    testing.expect(normalize_pr_list_state("closed") == "closed", "closed state allowed")
+    testing.expect(normalize_pr_list_state("merged") == "merged", "merged state allowed")
+    testing.expect(normalize_pr_list_state("all") == "all", "all state allowed")
+    testing.expect(normalize_pr_list_state("  merged ") == "merged", "trimmed state allowed")
+    testing.expect(normalize_pr_list_state("") == "open", "empty state defaults to open")
+    testing.expect(normalize_pr_list_state("--all") == "open", "flag-like state rejected to open")
+    testing.expect(normalize_pr_list_state("draft") == "open", "unknown state defaults to open")
+
+    testing.expect(normalize_pr_list_limit("") == 30, "empty limit defaults to 30")
+    testing.expect(normalize_pr_list_limit("abc") == 30, "non-numeric limit defaults to 30")
+    testing.expect(normalize_pr_list_limit("0") == 1, "limit below 1 clamps to 1")
+    testing.expect(normalize_pr_list_limit("-7") == 1, "negative limit clamps to 1")
+    testing.expect(normalize_pr_list_limit("250") == 100, "limit above 100 clamps to 100")
+    testing.expect(normalize_pr_list_limit("45") == 45, "in-range limit preserved")
+
+    k_open := pr_cache_list_key_opts(".", "open", 30)
+    k_merged := pr_cache_list_key_opts(".", "merged", 30)
+    k_open_50 := pr_cache_list_key_opts(".", "open", 50)
+    k_default := pr_cache_list_key(".")
+    testing.expect(k_open == k_default, "default cache key matches open/30")
+    testing.expect(k_open != k_merged, "merged state cache key must not collide with open")
+    testing.expect(k_open != k_open_50, "different limit cache key must not collide")
+
+    // 2. review_decision and mergeable serialized on PrSummary
+    pr_json := `[{"number":77,"title":"Ship v0.1.28","state":"OPEN","isDraft":false,"author":{"login":"alice"},"headRefName":"feat/pr","baseRefName":"main","url":"https://github.com/17robots/duet/pull/77","updatedAt":"2026-12-21T00:00:00Z","reviewDecision":"APPROVED","mergeable":"MERGEABLE","statusCheckRollup":[],"labels":[]}]`
+    parsed_list := parse_github_pr_list_json(pr_json)
+    testing.expect(parsed_list.prs.len == 1, "parsed 1 PR")
+    testing.expect(parsed_list.prs[0].review_decision == "APPROVED", "review_decision parsed")
+    testing.expect(parsed_list.prs[0].mergeable == "MERGEABLE", "mergeable parsed")
+    enc_list := json.marshal<PrListResponse>(parsed_list) catch ""
+    testing.expect(strings.contains(enc_list, `"review_decision":"APPROVED"`), "review_decision serialized")
+    testing.expect(strings.contains(enc_list, `"mergeable":"MERGEABLE"`), "mergeable serialized")
+
+    // 3. Multi-workflow failed run ID extraction & deduplication
+    checks: [5]PrCheckItem = [
+      PrCheckItem{ name: "lint", state: "SUCCESS", bucket: "pass", workflow: "Lint", link: "https://github.com/17robots/duet/actions/runs/1001/job/1" },
+      PrCheckItem{ name: "test-a", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/10" },
+      PrCheckItem{ name: "test-b", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/11" },
+      PrCheckItem{ name: "e2e", state: "FAILURE", bucket: "fail", workflow: "E2E", link: "https://github.com/17robots/duet/actions/runs/3003/job/20" },
+      PrCheckItem{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/job/99" },
+    ]
+    chk_ids := collect_failed_check_run_ids(checks[..])
+    testing.expect(chk_ids.len == 2, "should collect 2 unique failed Actions run IDs from checks")
+    testing.expect(chk_ids[0] == "2002" && chk_ids[1] == "3003", "should preserve order and deduplicate run 2002")
+
+    runs_list_json := `[{"databaseId":2002,"headSha":"abc123"},{"databaseId":4004,"headSha":"abc123"},{"databaseId":5005,"headSha":"other999"},{"databaseId":4004,"headSha":"abc123"}]`
+    sha_ids := collect_failed_workflow_run_ids_from_json(runs_list_json, "abc123")
+    testing.expect(sha_ids.len == 2, "should filter by headSha and deduplicate")
+    testing.expect(sha_ids[0] == "2002" && sha_ids[1] == "4004", "should keep only runs for headSha abc123")
+
+    api_runs_json := `{"workflow_runs":[{"id":7001,"head_sha":"deadbeef","status":"action_required","conclusion":null},{"id":7002,"head_sha":"deadbeef","status":"completed","conclusion":"success"},{"id":7003,"head_sha":"deadbeef","status":"action_required","conclusion":"action_required"}]}`
+    api_ids := collect_failed_workflow_run_ids_from_json(api_runs_json, "deadbeef")
+    testing.expect(api_ids.len == 2, "should parse workflow_runs object and skip successful runs")
+    testing.expect(api_ids[0] == "7001" && api_ids[1] == "7003", "should extract action_required run IDs")
+
+    merged_ids := merge_unique_run_ids(chk_ids, sha_ids)
+    testing.expect(merged_ids.len == 3, "merged unique run IDs should have 3 entries")
+    testing.expect(merged_ids[0] == "2002" && merged_ids[1] == "3003" && merged_ids[2] == "4004", "merged IDs deduplicated in order")
+
+    // 4. Inline PR comment side & start_line validation + revert parent counting
+    p_def := resolve_pr_inline_comment_params(42, "", 0, "")
+    testing.expect(p_def.line == 42 && p_def.side == "RIGHT" && !p_def.has_range, "empty side defaults to RIGHT single-line")
+
+    p_left := resolve_pr_inline_comment_params(15, "LEFT", 15, "")
+    testing.expect(p_left.line == 15 && p_left.side == "LEFT" && !p_left.has_range, "same start_line==line stays single-line on LEFT")
+
+    p_multi := resolve_pr_inline_comment_params(25, "LEFT", 18, "")
+    testing.expect(p_multi.has_range && p_multi.start_line == 18 && p_multi.line == 25, "multi-line range preserved")
+    testing.expect(p_multi.side == "LEFT" && p_multi.start_side == "LEFT", "omitted start_side inherits side")
+
+    p_mixed := resolve_pr_inline_comment_params(30, "RIGHT", 20, "LEFT")
+    testing.expect(p_mixed.has_range && p_mixed.start_line == 20 && p_mixed.start_side == "LEFT" && p_mixed.line == 30 && p_mixed.side == "RIGHT", "explicit mixed start_side/side preserved")
+
+    p_rev := resolve_pr_inline_comment_params(10, "LEFT", 20, "RIGHT")
+    testing.expect(p_rev.has_range && p_rev.start_line == 10 && p_rev.start_side == "LEFT" && p_rev.line == 20 && p_rev.side == "RIGHT", "reversed range normalized to start_line < line")
+
+    testing.expect(gpi_count_commit_parents("aaa111 bbb222\n") == 1, "squash commit has 1 parent")
+    testing.expect(gpi_count_commit_parents("aaa111 bbb222 ccc333\n") == 2, "merge commit has 2 parents")
+
+    // 5. diff_truncated handling & PrInspectResponse serialization
+    small_cap := cap_pr_diff_for_inspect("diff --git a/x b/x\n+hello\n", 64)
+    testing.expect(!small_cap.truncated && small_cap.diff == "diff --git a/x b/x\n+hello\n", "diff within cap is not truncated")
+
+    big_cap := cap_pr_diff_for_inspect("0123456789abcdef", 10)
+    testing.expect(big_cap.truncated && big_cap.diff == "0123456789", "diff over cap sets truncated=true and truncates cleanly")
+
+    utf8_cap := cap_pr_diff_for_inspect("abcédef", 4)
+    testing.expect(utf8_cap.truncated && utf8_cap.diff == "abc", "UTF-8 boundary preserved on diff truncation")
+
+    insp_resp := PrInspectResponse{ ok: true, number: "77", diff: big_cap.diff, diff_truncated: big_cap.truncated }
+    insp_enc := json.marshal<PrInspectResponse>(insp_resp) catch ""
+    testing.expect(strings.contains(insp_enc, `"diff_truncated":true`), "PrInspectResponse serializes diff_truncated=true")
+  }
+}
