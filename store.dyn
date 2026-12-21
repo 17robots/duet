@@ -4,8 +4,10 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
+use store_c "heap/c"
 use "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use "std/process"
 use "std/sync"
@@ -495,11 +497,17 @@ fn another_duet_serve_alive() bool {
   }
 }
 
+extern fn store_posix_chmod "chmod"(path: store_c.string, mode: u32) i32
+
+// IMPORTANT: Use path-based chmod(2) rather than fs.open()+fs.close().
+// On POSIX/Linux, closing ANY file descriptor to an inode immediately drops
+// all fcntl() advisory locks held by this process on that inode — including
+// SQLite's WAL_DMS_LOCK on -shm and locks on the main DB file!
 fn chmod_file_0600(path: str) {
   if path.len == 0 || !fs.exists(path) { return }
-  f := fs.open(path) catch { return }
-  defer fs.close(&f)
-  fs.set_permissions(&f, 0o600) catch {}
+  buf: [1024]u8
+  cpath := store_c.string_into(buf[..], strings.as_bytes(path)) catch { return }
+  _ = store_posix_chmod(cpath, 0o600)
 }
 
 fn ensure_private_db_dir(dir: str) {
@@ -562,7 +570,7 @@ fn init_engine_with_opts(
   schema_buf: [2048]u8
   try sq_execute(
     db,
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=0;",
     schema_buf[..],
   )
   if db_path != ":memory:" {
@@ -2389,7 +2397,8 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   defer sqlite.checkin(&eng.db_gate)
 
   // Compute next sequence (1-based, strictly after MAX(seq)) and step id.
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch err {
+    console.eprintln("duet: append_steer_step prepare count failed for {}: {}", run_id, err)
     return ""
   }
   stmt_cnt := prep_cnt.statement
@@ -2413,12 +2422,16 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
     ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', ?6, 0, ?7)`,
-  ) catch {
+  ) catch err {
+    console.eprintln("duet: append_steer_step prepare insert failed for {}: {}", run_id, err)
     return ""
   }
   stmt_ins := prep_ins.statement
   ins_ok := true
-  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { ins_ok = false }
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch err {
+    console.eprintln("duet: append_steer_step insert failed for {} ({}): {}", run_id, step_id, err)
+    ins_ok = false
+  }
   sqlite.finalize(&stmt_ins)
   if !ins_ok { return "" }
 
@@ -2461,7 +2474,8 @@ fn append_verify_loop_step(
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
 
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch err {
+    console.eprintln("duet: append_steer_step prepare count failed for {}: {}", run_id, err)
     return ""
   }
   stmt_cnt := prep_cnt.statement

@@ -4550,7 +4550,11 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
     update_run_options(app.eng, run_id, strings.trim(req.effort), strings.trim(req.mode))
     step_id := append_steer_step(app.eng, run_id, note, req.provider, strings.trim(req.model))
     if step_id.len == 0 {
-      try send_api_error(response, 404, "failed to append steering step")
+      _ = get_run(app.eng, run_id) catch {
+        try send_api_error(response, 404, "run not found")
+        return
+      }
+      try send_api_error(response, 500, "failed to append steering step (database write error)")
       return
     }
     emit_event(app.eng, run_id, step_id, "steer", note)
