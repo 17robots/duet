@@ -1,4 +1,12 @@
 import {
+  cleanSnippet,
+  computeRunStatusTone,
+  formatAgo,
+  isRunSettled,
+  runDisplayTitle,
+  type RunStatusTone,
+} from "@duet/core/triage";
+import {
   classifyMobileRunState,
   isMobileRunActive,
   isMobileRunWaiting,
@@ -7,6 +15,15 @@ import {
   type RunRecord,
   type WorkspacePaneItem,
 } from "./types";
+
+export {
+  cleanSnippet,
+  computeRunStatusTone,
+  formatAgo,
+  isRunSettled,
+  runDisplayTitle,
+  type RunStatusTone,
+};
 
 export type MobileTileKind =
   | "chat"
@@ -28,7 +45,6 @@ export type MobileStateFilter =
 export type DrawerBucket = "active" | "parked" | "snoozed" | "settled" | "vault";
 export type DrawerSubFilter = "all" | "active" | "waiting";
 export type DrawerSortMode = "updated" | "created";
-export type RunStatusTone = "warn" | "accent" | "err" | "ok" | "dim";
 
 export function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
   switch (k) {
@@ -47,46 +63,6 @@ export function paneKindToBadge(k: WorkspacePaneItem["kind"]): MobileTileKind {
     case "devices":
       return "dev";
   }
-}
-
-export function cleanSnippet(raw: string): string {
-  return (raw || "")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\[Attached (?:image|file):[^\]]+\]\([^)]+\)/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function formatAgo(ts: number, now = Date.now()): string {
-  if (!ts || ts <= 0) return "";
-  const sec = Math.max(0, Math.floor((now - ts) / 1000));
-  if (sec < 60) return "now";
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-  return `${Math.floor(sec / 86400)}d`;
-}
-
-export function runDisplayTitle(r: Pick<RunRecord, "title" | "prompt">, fallback = "Untitled thread"): string {
-  const t = (r.title || "").trim();
-  if (t) return t;
-  const cleaned = cleanSnippet(r.prompt || "");
-  if (cleaned) return cleaned.slice(0, 72);
-  return fallback;
-}
-
-/** Consistent settled check across Drawer, Overview, and Strip. */
-export function isRunSettled(r: RunRecord): boolean {
-  return Boolean(r.archived || (r.settled_at && r.settled_at > 0));
-}
-
-/** Unified status dot/badge tone so waiting_input, rate_limited, and woke never color green. */
-export function computeRunStatusTone(r: RunRecord): RunStatusTone {
-  const st = classifyMobileRunState(r);
-  if (st === "input" || st === "woke" || st === "limited") return "warn";
-  if (st === "working") return "accent";
-  if (st === "failed") return "err";
-  if (st === "done") return "ok";
-  return "dim";
 }
 
 export function runStatusToneColor(

@@ -9,7 +9,11 @@
     "jsxImportSource": "@solidjs/web",
     "types": ["vite/client"],
     "noEmit": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "@duet/core": ["../packages/core/src/index.ts"],
+      "@duet/core/*": ["../packages/core/src/*"]
+    }
   },
   "include": ["src"]
 }

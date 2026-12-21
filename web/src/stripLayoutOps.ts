@@ -205,11 +205,4 @@ export function applyReorderColumnByDrop(
   return { ...prev, [ws]: list };
 }
 
-export function normalizeWorkspaceSlug(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
-}
+export { normalizeWorkspaceSlug } from "@duet/core/triage";

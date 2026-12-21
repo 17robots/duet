@@ -47,10 +47,13 @@ recipes {
   }
 
   test {
-    doc = "Run Dyn backend, Solid web, and Expo mobile unit tests"
+    doc = "Run Dyn backend, shared core, Solid web, and Expo mobile unit tests"
     steps {
       backend {
         sh = "{{dyn}} test ."
+      }
+      core {
+        sh = "{{bun}} test packages/core/src"
       }
       web {
         sh = "cd web && {{bun}} test"

@@ -8,6 +8,7 @@ import {
   getCachedPr,
   normalizePrUrl,
   openInExternalBrowser,
+  prAuthorLogin,
   prCacheKey,
   prChecksSummary,
   prStateKind,
@@ -679,7 +680,7 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
 
   const generateGuideStops = async () => {
     const chunks = diffChunks();
-    const prFiles = Array.isArray(fullData()?.pr?.files) ? (fullData()!.pr.files as any[]) : [];
+    const prFiles = Array.isArray(fullData()?.pr?.files) ? (fullData()?.pr?.files as any[]) : [];
     const items: Array<{ file: string; add: number; del: number; excerpt: string }> =
       chunks.length > 0
         ? chunks.map((c) => ({
@@ -968,8 +969,8 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
           {fullData()?.pr?.title || info()?.title || props.pr.titleHint || `Pull Request #${props.pr.number}`}
         </h3>
         <div class="pr-peek-meta-row">
-          <Show when={info()?.author || fullData()?.pr?.author?.login}>
-            <span class="pr-peek-author">@{fullData()?.pr?.author?.login || info()!.author}</span>
+          <Show when={info()?.author || prAuthorLogin(fullData()?.pr?.author)}>
+            <span class="pr-peek-author">@{prAuthorLogin(fullData()?.pr?.author) || info()!.author}</span>
           </Show>
           <Show when={info()?.head_ref || fullData()?.pr?.headRefName}>
             <span

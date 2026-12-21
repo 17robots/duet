@@ -74,8 +74,9 @@ jobs:
           ./build/duet version
           ./build/duet providers
 
-      - name: Typecheck, test & build Web UI + Mobile
+      - name: Typecheck, test & build Core + Web UI + Mobile
         run: |
+          bun test packages/core/src
           cd web
           bun install --frozen-lockfile
           bun run typecheck

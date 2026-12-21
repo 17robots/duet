@@ -6,7 +6,11 @@ import {
   IconMenu,
   IconSparkles,
 } from "./icons";
-import { type PrReference, extractPrReferences, parsePrUrl, prCacheKey } from "./PrCard";
+import {
+  type PrReference,
+  extractPrsFromDetail as coreExtractPrsFromDetail,
+  prCacheKey,
+} from "./PrCard";
 import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type KeybindActionId,
@@ -3841,36 +3845,7 @@ function AppMain() {
     if (!d) return [];
     const cached = detailPrCache.get(d);
     if (cached) return cached;
-    const out: PrReference[] = [];
-    const seen = new Set<string>();
-    const push = (ref: PrReference) => {
-      const k = prCacheKey(ref);
-      if (seen.has(k)) return;
-      seen.add(k);
-      out.push(ref);
-    };
-    for (const ev of d.events ?? []) {
-      if (!ev.text) continue;
-      if (ev.kind === "pr_opened" || ev.kind === "pr_linked") {
-        let ref: PrReference | null = null;
-        try {
-          const parsed = JSON.parse(ev.text) as { url?: string; title?: string; draft?: boolean };
-          if (parsed?.url) {
-            const p = parsePrUrl(parsed.url);
-            if (p) ref = { ...p, titleHint: parsed.title || undefined, draftHint: Boolean(parsed.draft) };
-          }
-        } catch {}
-        if (!ref) ref = parsePrUrl(ev.text);
-        if (ref) push(ref);
-      } else if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") {
-        for (const r of extractPrReferences(ev.text)) push(r);
-      }
-    }
-    for (const st of d.steps ?? []) {
-      if (st.output) {
-        for (const r of extractPrReferences(st.output)) push(r);
-      }
-    }
+    const out = coreExtractPrsFromDetail(d);
     detailPrCache.set(d, out);
     return out;
   };
