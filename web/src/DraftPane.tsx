@@ -258,7 +258,7 @@ export function DraftPane(props: DraftPaneProps) {
         }
       >
         <div class="tp-stream draft-launching-stream">
-          <div class="tp-stream-inner">
+          <div class={props.isZen ? "zen-inner-col" : "stream-inner-col"}>
             <div class="turn-block optimistic-turn">
               <UserMessageBubble
                 text={props.draft.submittedPrompt || props.draft.prompt}
