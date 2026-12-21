@@ -303,14 +303,14 @@ async function run() {
       JSON.stringify(htmlStability),
     );
 
-    // 8. Open an existing thread from Vertical Tabs and verify full hydration with 0 runtime errors
+    // 8. Open an existing thread from the Unified Navigator and verify full hydration with 0 runtime errors
     const errBefore = pageErrors.length;
     const threadHydrate = await cdp.eval(`
-      const vtabBtn = [...document.querySelectorAll("header button")].find((b) => (b.textContent || "").includes("Working"));
-      if (!vtabBtn) return { skipped: true };
-      vtabBtn.click();
-      await new Promise((r) => setTimeout(r, 250));
-      const firstHit = document.querySelector(".vtab-hit");
+      if (!document.querySelector(".nav-surface.mode-pinned, .nav-surface.mode-peek")) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", ctrlKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const firstHit = document.querySelector(".nav-surface .nav-item");
       if (!firstHit) return { skipped: true };
       firstHit.click();
       await new Promise((r) => setTimeout(r, 1400));
@@ -1039,8 +1039,8 @@ async function run() {
     // 18. Multi-workspace cycling keeps 3+ workspaces warm with zero DOM rebuild on return
     const wsErrBefore = pageErrors.length;
     const wsWarmCheck = await cdp.eval(`
-      // Close sidebar if open from previous test
-      if (document.querySelector(".vtabs-sidebar")) {
+      // Unpin/close sidebar if open from previous test
+      if (document.querySelector(".nav-surface.mode-peek")) {
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
         await new Promise((r) => setTimeout(r, 120));
       }
@@ -1231,6 +1231,118 @@ async function run() {
           dupNewErrs === 0,
       ),
       JSON.stringify({ ...dupCheck, newPageErrors: dupNewErrs }),
+    );
+
+    // 21. Unified Navigator: Ctrl+B pin toggle, All/Active/Waiting scope tabs + Alt+Shift+A, Footer buckets & Tools popover
+    const navErrBefore = pageErrors.length;
+    const navCheck = await cdp.eval(`
+      const ensurePinned = async () => {
+        if (!document.querySelector(".nav-surface.mode-pinned")) {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", ctrlKey: true, bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      };
+      await ensurePinned();
+      const pinned = Boolean(document.querySelector(".nav-surface.mode-pinned"));
+      const scopeBtns = [...document.querySelectorAll(".nav-scope-btn")];
+      const hasThreeScopes = scopeBtns.length === 3;
+
+      // Toggle Active scope via Alt+Shift+A
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const activeScopeOn = Boolean(document.querySelector(".nav-scope-btn.active")?.textContent?.includes("Active"));
+
+      // Toggle back to All
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const allScopeRestored = Boolean(document.querySelector(".nav-scope-btn.active")?.textContent?.includes("All"));
+
+      // Open Settled bucket then return to Workspaces
+      const settledBtn = [...document.querySelectorAll(".nav-foot-btn")].find((b) => (b.textContent || "").includes("Settled"));
+      let bucketOpened = false;
+      if (settledBtn) {
+        settledBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        bucketOpened = Boolean(document.querySelector(".nav-bucket-view"));
+        document.querySelector(".nav-bucket-back")?.click();
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      // Open Tools popover and close via Escape
+      const toolsBtn = [...document.querySelectorAll(".nav-foot-btn")].find((b) => (b.textContent || "").includes("Tools"));
+      let toolsOpened = false;
+      let toolsClosedOnEsc = false;
+      if (toolsBtn) {
+        toolsBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        toolsOpened = Boolean(document.querySelector(".nav-tools-popover"));
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 150));
+        toolsClosedOnEsc = !document.querySelector(".nav-tools-popover");
+      }
+
+      return { pinned, hasThreeScopes, activeScopeOn, allScopeRestored, bucketOpened, toolsOpened, toolsClosedOnEsc };
+    `);
+    const navNewErrs = pageErrors.length - navErrBefore;
+    record(
+      "nav_pin_scope_and_footer_buckets",
+      Boolean(
+        navCheck.pinned &&
+          navCheck.hasThreeScopes &&
+          navCheck.activeScopeOn &&
+          navCheck.allScopeRestored &&
+          navCheck.bucketOpened &&
+          navCheck.toolsOpened &&
+          navCheck.toolsClosedOnEsc &&
+          navNewErrs === 0,
+      ),
+      JSON.stringify({ ...navCheck, newPageErrors: navNewErrs }),
+    );
+
+    // 22. Expanded Spatial Overview: / search focus, Alt+M density toggle, + Add workspace, and Esc stack
+    const ovPowErrBefore = pageErrors.length;
+    const ovPowCheck = await cdp.eval(`
+      if (!document.querySelector(".nav-surface.mode-overview")) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const inOv = Boolean(document.querySelector(".nav-surface.mode-overview"));
+      const hasAddWs = Boolean(document.querySelector(".nav-ov-add-ws"));
+
+      // Toggle density with Alt+M
+      const beforeCompact = Boolean(document.querySelector(".nav-ov-tiles.is-compact"));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "m", code: "KeyM", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const afterCompact = Boolean(document.querySelector(".nav-ov-tiles.is-compact"));
+      const densityToggled = beforeCompact !== afterCompact;
+      // Restore density
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "m", code: "KeyM", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Press '/' to focus Overview search input
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "/", code: "Slash", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 120));
+      const searchFocused = document.activeElement?.classList?.contains("nav-ov-search-input") || false;
+
+      // Press Escape to close Overview cleanly
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 200));
+      const closedOnEsc = !document.querySelector(".nav-surface.mode-overview");
+
+      return { inOv, hasAddWs, densityToggled, searchFocused, closedOnEsc };
+    `);
+    const ovPowNewErrs = pageErrors.length - ovPowErrBefore;
+    record(
+      "overview_search_density_and_add_ws",
+      Boolean(
+        ovPowCheck.inOv &&
+          ovPowCheck.hasAddWs &&
+          ovPowCheck.densityToggled &&
+          ovPowCheck.searchFocused &&
+          ovPowCheck.closedOnEsc &&
+          ovPowNewErrs === 0,
+      ),
+      JSON.stringify({ ...ovPowCheck, newPageErrors: ovPowNewErrs }),
     );
   } finally {
     cdp?.close();

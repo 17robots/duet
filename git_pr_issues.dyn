@@ -8,6 +8,7 @@ use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/time"
 use "vendor/sqlite"
 
 // ============================================================
@@ -43,6 +44,109 @@ fn normalize_pr_issue_num(raw: str) str {
   return s
 }
 
+fn gpi_combine_out_err(out: str, err: str) str in region {
+  o := strings.trim(out)
+  e := strings.trim(err)
+  if o.len == 0 { return e }
+  if e.len == 0 { return o }
+  return strings.format("{}\n{}", o, e)
+}
+
+fn gpi_err_or_out(out: str, err: str) str {
+  e := strings.trim(err)
+  if e.len > 0 { return e }
+  return strings.trim(out)
+}
+
+fn gpi_is_within(root: str, target: str) bool {
+  if root.len == 0 || target.len == 0 { return false }
+  r := trim_trailing_slash(root)
+  t := trim_trailing_slash(target)
+  if t == r { return true }
+  if t.len <= r.len { return false }
+  return strings.starts_with(t, r) && t[r.len] == '/'
+}
+
+fn gpi_is_valid_clone_url(url: str) bool {
+  if url.len == 0 || url[0] == '-' { return false }
+  if strings.starts_with(url, "https://") || strings.starts_with(url, "http://") || strings.starts_with(url, "ssh://") {
+    return true
+  }
+  // SCP-style: user@host:repo
+  at := strings.find_byte(url, '@') catch { return false }
+  if at == 0 { return false }
+  colon := strings.find_byte(url, ':') catch { return false }
+  if colon <= at + 1 || colon + 1 >= url.len { return false }
+  for i in 0..colon {
+    if i == at { continue }
+    c := url[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn gpi_derive_repo_slug(url: str) str in region {
+  s := url
+  for s.len > 0 && s[s.len - 1] == '/' { s = s[..s.len - 1] }
+  last_sep: isize = -1
+  for i in 0..s.len {
+    if s[i] == '/' || s[i] == ':' { last_sep = #cast(isize, i) }
+  }
+  tail := if last_sep >= 0 { s[#cast(usize, last_sep) + 1..] } else { s }
+  b := strings.make_builder(tail.len)
+  for i in 0..tail.len {
+    c := tail[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    strings.push_byte(&b, if ok { c } else { '_' })
+  }
+  slug := strings.text(&b)
+  if strings.ends_with(slug, ".git") && slug.len > 4 {
+    slug = slug[..slug.len - 4]
+  }
+  if slug.len == 0 || slug == "." || slug == ".." {
+    return "repo"
+  }
+  return slug
+}
+
+fn gpi_run_git(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
+  git_bin := process.find_executable("git") catch {
+    return CmdCaptured{ output: "", errors: "git not found", exit: process.Exit{ code: 127, finished: true } }
+  }
+  argv: [16]str
+  argv[0] = git_bin
+  argv[1] = "-C"
+  argv[2] = if dir.len > 0 { dir } else { "." }
+  argc: usize = 3
+  for i in 0..extra.len {
+    if argc >= 16 { break }
+    argv[argc] = extra[i]
+    argc += 1
+  }
+  return run_lab_cmd_timeout(git_bin, argv[..argc], ".", output_limit, timeout_secs) catch {
+    break CmdCaptured{ output: "", errors: "git command failed", exit: process.Exit{ code: 1, finished: true } }
+  }
+}
+
+fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
+  gh_bin := process.find_executable("gh") catch {
+    return CmdCaptured{ output: "", errors: "gh not found", exit: process.Exit{ code: 127, finished: true } }
+  }
+  argv: [24]str
+  argv[0] = gh_bin
+  argc: usize = 1
+  for i in 0..extra.len {
+    if argc >= 24 { break }
+    argv[argc] = extra[i]
+    argc += 1
+  }
+  cwd := if dir.len > 0 { dir } else { "." }
+  return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch {
+    break CmdCaptured{ output: "", errors: "gh command failed", exit: process.Exit{ code: 1, finished: true } }
+  }
+}
+
 fn api_git_sync_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
@@ -50,72 +154,146 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
+    if (process.find_executable("git") catch "").len == 0 {
       try http.json(response, 200, `{"ok":false}`)
       return
     }
-    script := `
-import sys, os, subprocess, json
-d = sys.argv[1] or "."
-def git(*args):
-    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=8)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
 
-rc, branch, _ = git("symbolic-ref", "--short", "HEAD")
-detached = (rc != 0)
-if detached:
-    _, branch, _ = git("rev-parse", "--short", "HEAD")
-_, upstream, _ = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-ahead, behind = 0, 0
-if upstream:
-    rc_ab, ab, _ = git("rev-list", "--left-right", "--count", f"HEAD...{upstream}")
-    if rc_ab == 0 and len(ab.split()) == 2:
-        ahead, behind = map(int, ab.split())
-_, def_ref, _ = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-default_branch = def_ref.split("/")[-1] if def_ref else "main"
-_, git_dir, _ = git("rev-parse", "--git-dir")
-hook_path = os.path.join(d, git_dir, "hooks", "pre-push") if git_dir else ""
-has_pre_push_hook = bool(hook_path and os.path.isfile(hook_path) and os.access(hook_path, os.X_OK))
-_, r_out, _ = git("branch", "-r", "--format=%(refname:short)")
-remote_branches = [b for b in r_out.splitlines() if b and not b.endswith("/HEAD")][:80]
-_, l_out, _ = git("branch", "--format=%(refname:short)")
-local_branches = [b for b in l_out.splitlines() if b][:80]
-_, tpl_path, _ = git("rev-parse", "--show-toplevel")
-pr_template = ""
-if tpl_path:
-    for cand in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "docs/pull_request_template.md"):
-        p = os.path.join(tpl_path, cand)
-        if os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8", errors="replace") as pf:
-                    pr_template = pf.read(4000)
-            except Exception: pass
-            break
-print(json.dumps({
-    "ok": True,
-    "branch": branch,
-    "detached_head": detached,
-    "upstream": upstream,
-    "ahead": ahead,
-    "behind": behind,
-    "diverged": ahead > 0 and behind > 0,
-    "default_branch": default_branch,
-    "is_default_branch": branch in (default_branch, "main", "master"),
-    "has_pre_push_hook": has_pre_push_hook,
-    "local_branches": local_branches,
-    "remote_branches": remote_branches,
-    "has_pr_template": bool(pr_template),
-    "pr_template": pr_template,
-}))
-`
-    argv: [4]str = [py, "-c", script, dir]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"ok":false}`)
-      return
+    a_head: [3]str = ["symbolic-ref", "--short", "HEAD"]
+    c_head := gpi_run_git(dir, a_head[..], 64 * KiB, 8)
+    detached := c_head.exit.code != 0
+    branch := strings.trim(c_head.output)
+    if detached {
+      a_rev: [3]str = ["rev-parse", "--short", "HEAD"]
+      c_rev := gpi_run_git(dir, a_rev[..], 64 * KiB, 8)
+      branch = strings.trim(c_rev.output)
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
+
+    a_up: [4]str = ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]
+    c_up := gpi_run_git(dir, a_up[..], 64 * KiB, 8)
+    upstream := if c_up.exit.code == 0 { strings.trim(c_up.output) } else { "" }
+
+    ahead: i64 = 0
+    behind: i64 = 0
+    if upstream.len > 0 {
+      a_ab: [4]str = ["rev-list", "--left-right", "--count", strings.format("HEAD...{}", upstream)]
+      c_ab := gpi_run_git(dir, a_ab[..], 64 * KiB, 8)
+      if c_ab.exit.code == 0 {
+        ab := strings.trim(c_ab.output)
+        p: usize = 0
+        t1 := diag_next_ws_token(ab, &p)
+        t2 := diag_next_ws_token(ab, &p)
+        if t1.len > 0 && t2.len > 0 {
+          ahead = parse_i64_decimal(t1)
+          behind = parse_i64_decimal(t2)
+        }
+      }
+    }
+
+    a_def: [3]str = ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+    c_def := gpi_run_git(dir, a_def[..], 64 * KiB, 8)
+    default_branch := "main"
+    if c_def.exit.code == 0 {
+      def_ref := strings.trim(c_def.output)
+      if def_ref.len > 0 {
+        sl: isize = -1
+        for i in 0..def_ref.len {
+          if def_ref[i] == '/' { sl = #cast(isize, i) }
+        }
+        default_branch = if sl >= 0 { def_ref[#cast(usize, sl) + 1..] } else { def_ref }
+      }
+    }
+
+    a_gd: [2]str = ["rev-parse", "--git-dir"]
+    c_gd := gpi_run_git(dir, a_gd[..], 64 * KiB, 8)
+    git_dir := if c_gd.exit.code == 0 { strings.trim(c_gd.output) } else { "" }
+    has_pre_push_hook := false
+    if git_dir.len > 0 {
+      hook_path := if git_dir[0] == '/' {
+        strings.format("{}/hooks/pre-push", git_dir)
+      } else {
+        strings.format("{}/{}/hooks/pre-push", dir, git_dir)
+      }
+      hm := fs.metadata(hook_path) catch fs.Metadata{}
+      if fs.is_file(hm) && (hm.mode & 0o111) != 0 {
+        has_pre_push_hook = true
+      }
+    }
+
+    a_rb: [3]str = ["branch", "-r", "--format=%(refname:short)"]
+    c_rb := gpi_run_git(dir, a_rb[..], 128 * KiB, 8)
+    a_lb: [2]str = ["branch", "--format=%(refname:short)"]
+    c_lb := gpi_run_git(dir, a_lb[..], 128 * KiB, 8)
+
+    a_top: [2]str = ["rev-parse", "--show-toplevel"]
+    c_top := gpi_run_git(dir, a_top[..], 64 * KiB, 8)
+    tpl_root := if c_top.exit.code == 0 { strings.trim(c_top.output) } else { "" }
+    pr_template := ""
+    if tpl_root.len > 0 {
+      tpl_cands: [3]str = [
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "docs/pull_request_template.md",
+      ]
+      for ti in 0..3 {
+        tp := strings.format("{}/{}", tpl_root, tpl_cands[ti])
+        tm := fs.metadata(tp) catch fs.Metadata{}
+        if fs.is_file(tm) {
+          pr_template = truncate_utf8_bytes(fs.read_text_bounded(tp, 8192) catch "", 4000)
+          break
+        }
+      }
+    }
+
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.field(&w, "ok", true)
+    json.field(&w, "branch", branch)
+    json.field(&w, "detached_head", detached)
+    json.field(&w, "upstream", upstream)
+    json.field(&w, "ahead", ahead)
+    json.field(&w, "behind", behind)
+    json.field(&w, "diverged", ahead > 0 && behind > 0)
+    json.field(&w, "default_branch", default_branch)
+    json.field(&w, "is_default_branch", branch == default_branch || branch == "main" || branch == "master")
+    json.field(&w, "has_pre_push_hook", has_pre_push_hook)
+
+    json.key(&w, "local_branches")
+    json.array_begin(&w)
+    lb_cnt: usize = 0
+    lb_pos: usize = 0
+    for lb_pos < c_lb.output.len && lb_cnt < 80 {
+      nl := lb_pos
+      for nl < c_lb.output.len && c_lb.output[nl] != '\n' { nl += 1 }
+      ln := strings.trim(c_lb.output[lb_pos..nl])
+      lb_pos = if nl < c_lb.output.len { nl + 1 } else { c_lb.output.len }
+      if ln.len > 0 {
+        json.text(&w, ln)
+        lb_cnt += 1
+      }
+    }
+    json.array_end(&w)
+
+    json.key(&w, "remote_branches")
+    json.array_begin(&w)
+    rb_cnt: usize = 0
+    rb_pos: usize = 0
+    for rb_pos < c_rb.output.len && rb_cnt < 80 {
+      nl := rb_pos
+      for nl < c_rb.output.len && c_rb.output[nl] != '\n' { nl += 1 }
+      ln := strings.trim(c_rb.output[rb_pos..nl])
+      rb_pos = if nl < c_rb.output.len { nl + 1 } else { c_rb.output.len }
+      if ln.len > 0 && !strings.ends_with(ln, "/HEAD") {
+        json.text(&w, ln)
+        rb_cnt += 1
+      }
+    }
+    json.array_end(&w)
+
+    json.field(&w, "has_pr_template", pr_template.len > 0)
+    json.field(&w, "pr_template", pr_template)
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"ok":false}`
     try http.json(response, 200, body)
   }
 }
@@ -133,60 +311,64 @@ fn api_git_sync_action(response: *http.Response, request: *const http.Request, a
     }
     action := "fetch"
     if strings.ends_with(request.path, "/push") { action = "push" } else if strings.ends_with(request.path, "/pull") { action = "pull" } else if strings.ends_with(request.path, "/rebase") { action = "rebase" }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
-      return
-    }
     remote := if req.remote.len > 0 { req.remote } else { "origin" }
     onto := if req.onto.len > 0 { req.onto } else { "origin/main" }
     if !is_safe_git_ref_arg(remote) || !is_safe_git_ref_arg(onto) || (req.new_branch.len > 0 && !is_safe_git_ref_arg(req.new_branch)) {
       try send_api_error(response, 400, "invalid git ref or branch name")
       return
     }
-    hooks_flag := if req.approve_hooks { "1" } else { "0" }
-    script := `
-import sys, subprocess, json
-d, action, new_br, remote, onto, approve_hooks = sys.argv[1:7]
-def safe_ref(val, label):
-    if not val or val.startswith("-") or any(c in val for c in ("\x00", "\n", "\r")):
-        print(json.dumps({"ok": False, "error": f"invalid {label}"}))
-        sys.exit(0)
-def run_git(*args):
-    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=45)
-    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
 
-if action == "push":
-    if new_br:
-        safe_ref(new_br, "branch")
-        rc, out = run_git("checkout", "-b", new_br)
-        if rc != 0:
-            print(json.dumps({"ok": False, "error": out}))
-            sys.exit(0)
-    safe_ref(remote, "remote")
-    args = ["push", "-u", "--", remote, "HEAD"]
-    if approve_hooks == "0":
-        args.insert(1, "--no-verify")
-    rc, out = run_git(*args)
-    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
-elif action == "pull":
-    rc, out = run_git("pull", "--rebase", "--autostash")
-    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
-elif action == "fetch":
-    rc, out = run_git("fetch", "--all", "--prune")
-    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
-elif action == "rebase":
-    safe_ref(onto, "rebase target")
-    rc, out = run_git("rebase", "--", onto)
-    print(json.dumps({"ok": rc == 0, "output": out, "error": "" if rc == 0 else out}))
-`
-    argv: [9]str = [py, "-c", script, dir, action, req.new_branch, remote, onto, hooks_flag]
-    cap := run_lab_cmd_timeout(py, argv[..], ".", 512 * KiB, 50) catch {
-      try send_api_error(response, 500, "git action failed")
-      return
+    rc: u32 = 1
+    out := ""
+    if action == "push" {
+      if req.new_branch.len > 0 {
+        a_co: [3]str = ["checkout", "-b", req.new_branch]
+        c_co := gpi_run_git(dir, a_co[..], 512 * KiB, 45)
+        if c_co.exit.code != 0 {
+          w := json.region_writer(512)
+          json.object_begin(&w)
+          json.field(&w, "ok", false)
+          json.field(&w, "error", gpi_combine_out_err(c_co.output, c_co.errors))
+          json.object_end(&w)
+          try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
+          return
+        }
+      }
+      if !req.approve_hooks {
+        a_p: [6]str = ["push", "--no-verify", "-u", "--", remote, "HEAD"]
+        c_p := gpi_run_git(dir, a_p[..], 512 * KiB, 45)
+        rc = c_p.exit.code
+        out = gpi_combine_out_err(c_p.output, c_p.errors)
+      } else {
+        a_p: [5]str = ["push", "-u", "--", remote, "HEAD"]
+        c_p := gpi_run_git(dir, a_p[..], 512 * KiB, 45)
+        rc = c_p.exit.code
+        out = gpi_combine_out_err(c_p.output, c_p.errors)
+      }
+    } else if action == "pull" {
+      a_pl: [3]str = ["pull", "--rebase", "--autostash"]
+      c_pl := gpi_run_git(dir, a_pl[..], 512 * KiB, 45)
+      rc = c_pl.exit.code
+      out = gpi_combine_out_err(c_pl.output, c_pl.errors)
+    } else if action == "fetch" {
+      a_f: [3]str = ["fetch", "--all", "--prune"]
+      c_f := gpi_run_git(dir, a_f[..], 512 * KiB, 45)
+      rc = c_f.exit.code
+      out = gpi_combine_out_err(c_f.output, c_f.errors)
+    } else if action == "rebase" {
+      a_rb: [3]str = ["rebase", "--", onto]
+      c_rb := gpi_run_git(dir, a_rb[..], 512 * KiB, 45)
+      rc = c_rb.exit.code
+      out = gpi_combine_out_err(c_rb.output, c_rb.errors)
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false,"error":"empty git response"}` }
+
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "ok", rc == 0)
+    json.field(&w, "output", out)
+    json.field(&w, "error", if rc == 0 { "" } else { out })
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"ok":false,"error":"empty git response"}`
     try http.json(response, 200, body)
   }
 }
@@ -197,75 +379,101 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    if strings.trim(req.url).len == 0 {
+    clean_clone_url := strings.trim(req.url)
+    if clean_clone_url.len == 0 {
       try send_api_error(response, 400, "url required")
       return
     }
-    clean_clone_url := strings.trim(req.url)
     if (strings.starts_with(clean_clone_url, "http://") || strings.starts_with(clean_clone_url, "https://")) &&
       !is_safe_external_tracker_url(clean_clone_url)
     {
       try send_api_error(response, 403, "clone URL targets blocked loopback/private/metadata host")
       return
     }
-    if strings.trim(req.dest_dir).len > 0 {
-      exp_dest := expand_home_path(req.dest_dir)
-      cp := canonical_parent_path(exp_dest)
+    if !gpi_is_valid_clone_url(clean_clone_url) {
+      try http.json(response, 200, `{"ok":false,"error":"clone URL must use https://, ssh://, or git@host:repo"}`)
+      return
+    }
+
+    repo_slug := gpi_derive_repo_slug(clean_clone_url)
+    ws_name := strings.trim(req.workspace_name)
+    raw_dest := strings.trim(req.dest_dir)
+    dest := ""
+    if raw_dest.len == 0 {
+      dest = expand_home_path(strings.format("~/projects/{}", repo_slug))
+    } else {
+      if raw_dest[0] == '-' {
+        try http.json(response, 200, `{"ok":false,"error":"invalid destination path"}`)
+        return
+      }
+      dest = expand_home_path(raw_dest)
+      cp := canonical_parent_path(dest)
       if cp.len == 0 || is_forbidden_system_dir(cp) {
         try send_api_error(response, 403, "destination path is not permitted")
         return
       }
+      dm := fs.metadata(dest) catch fs.Metadata{}
+      gm := fs.metadata(strings.format("{}/.git", dest)) catch fs.Metadata{}
+      if fs.is_directory(dm) && !fs.is_directory(gm) {
+        dest = strings.format("{}/{}", trim_trailing_slash(dest), repo_slug)
+      }
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
+
+    abs_dest := canonical_parent_path(dest)
+    if abs_dest.len == 0 {
+      try http.json(response, 200, `{"ok":false,"error":"invalid destination path"}`)
       return
     }
-    script := `
-import sys, os, re, subprocess, json
-url, dest, ws_name = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3].strip()
-if not url or url.startswith("-") or not (url.startswith("https://") or url.startswith("http://") or url.startswith("ssh://") or re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:", url)):
-    print(json.dumps({"ok": False, "error": "clone URL must use https://, ssh://, or git@host:repo"}))
-    sys.exit(0)
-repo_slug = re.sub(r"[^A-Za-z0-9._-]", "_", url.rstrip("/").split("/")[-1])
-if repo_slug.endswith(".git"): repo_slug = repo_slug[:-4]
-if not repo_slug or repo_slug in (".", ".."): repo_slug = "repo"
-if not dest:
-    dest = os.path.expanduser(f"~/projects/{repo_slug}")
-else:
-    if dest.startswith("-"):
-        print(json.dumps({"ok": False, "error": "invalid destination path"}))
-        sys.exit(0)
-    dest = os.path.expanduser(dest)
-    if os.path.isdir(dest) and not os.path.isdir(os.path.join(dest, ".git")):
-        dest = os.path.join(dest, repo_slug)
-abs_dest = os.path.realpath(os.path.abspath(dest))
-home_dir = os.path.realpath(os.path.expanduser("~"))
-cwd_dir = os.path.realpath(os.getcwd())
-in_home = abs_dest == home_dir or abs_dest.startswith(home_dir + os.sep)
-in_cwd = abs_dest == cwd_dir or abs_dest.startswith(cwd_dir + os.sep)
-forbidden_sub = any(abs_dest == os.path.join(home_dir, p) or abs_dest.startswith(os.path.join(home_dir, p) + os.sep) for p in (".ssh", ".gnupg", ".aws", ".config", ".local/share/duet"))
-if not (in_home or in_cwd) or forbidden_sub:
-    print(json.dumps({"ok": False, "error": "clone destination must be inside user home or workspace (outside protected dotfiles)"}))
-    sys.exit(0)
-os.makedirs(os.path.dirname(abs_dest), exist_ok=True)
-r = subprocess.run(["git", "clone", "--", url, abs_dest], capture_output=True, text=True, timeout=180)
-print(json.dumps({
-    "ok": r.returncode == 0,
-    "path": os.path.abspath(dest),
-    "workspace": ws_name or repo_slug,
-    "output": (r.stdout + "\n" + r.stderr).strip()[:2000],
-    "error": "" if r.returncode == 0 else (r.stderr or r.stdout).strip()[:1000],
-}))
-`
-    argv: [6]str = [py, "-c", script, req.url, req.dest_dir, req.workspace_name]
-    cap := run_lab_cmd_timeout(py, argv[..], ".", 512 * KiB, 190) catch {
+    home_raw := process.environment_or("HOME", "")
+    home_dir := if home_raw.len > 0 { canonical_path(home_raw) } else { "" }
+    cwd_raw := process.current_directory() catch "."
+    cwd_dir := canonical_path(cwd_raw)
+    in_home := home_dir.len > 0 && gpi_is_within(home_dir, abs_dest)
+    in_cwd := cwd_dir.len > 0 && gpi_is_within(cwd_dir, abs_dest)
+    forbidden_sub := false
+    if home_dir.len > 0 {
+      prot: [5]str = [".ssh", ".gnupg", ".aws", ".config", ".local/share/duet"]
+      for pi in 0..5 {
+        region scratch {
+          fp := strings.format("{}/{}", trim_trailing_slash(home_dir), prot[pi])
+          if gpi_is_within(fp, abs_dest) {
+            forbidden_sub = true
+          }
+        }
+        if forbidden_sub { break }
+      }
+    }
+    if (!in_home && !in_cwd) || forbidden_sub {
+      try http.json(response, 200, `{"ok":false,"error":"clone destination must be inside user home or workspace (outside protected dotfiles)"}`)
+      return
+    }
+
+    git_bin := process.find_executable("git") catch {
+      try send_api_error(response, 500, "git not found")
+      return
+    }
+    parent_dir := diag_path_dirname(abs_dest)
+    if parent_dir.len > 0 {
+      _ = fs.make_directory_all(parent_dir) catch {}
+    }
+    argv: [5]str = [git_bin, "clone", "--", clean_clone_url, abs_dest]
+    cap := run_lab_cmd_timeout(git_bin, argv[..], ".", 512 * KiB, 180) catch {
       try send_api_error(response, 500, "git clone failed")
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false,"error":"clone failed"}` }
+    combined := truncate_utf8_bytes(gpi_combine_out_err(cap.output, cap.errors), 2000)
+    err_s := if cap.exit.code == 0 { "" } else { truncate_utf8_bytes(gpi_err_or_out(cap.output, cap.errors), 1000) }
     invalidate_workspace_dir_cache()
+
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "ok", cap.exit.code == 0)
+    json.field(&w, "path", abs_dest)
+    json.field(&w, "workspace", if ws_name.len > 0 { ws_name } else { repo_slug })
+    json.field(&w, "output", combined)
+    json.field(&w, "error", err_s)
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"ok":false,"error":"clone failed"}`
     try http.json(response, 200, body)
   }
 }
@@ -277,33 +485,47 @@ fn api_git_commits(response: *http.Response, request: *const http.Request, app: 
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"commits":[]}`)
-      return
+    a_log: [4]str = ["log", "-n", "30", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar"]
+    cap := gpi_run_git(dir, a_log[..], 256 * KiB, 8)
+
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.key(&w, "commits")
+    json.array_begin(&w)
+    if cap.exit.code == 0 {
+      pos: usize = 0
+      for pos < cap.output.len {
+        nl := pos
+        for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
+        line := cap.output[pos..nl]
+        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+        parts: [5]str
+        pc: usize = 0
+        s: usize = 0
+        for i in 0..line.len + 1 {
+          if i == line.len || line[i] == 0x1f {
+            if pc < 5 {
+              parts[pc] = line[s..i]
+            }
+            pc += 1
+            s = i + 1
+          }
+        }
+        if pc == 5 {
+          json.object_begin(&w)
+          json.field(&w, "sha", parts[0])
+          json.field(&w, "short", parts[1])
+          json.field(&w, "subject", parts[2])
+          json.field(&w, "author", parts[3])
+          json.field(&w, "ago", parts[4])
+          json.object_end(&w)
+        }
+      }
     }
-    script := `
-import sys, subprocess, json
-d = sys.argv[1] or "."
-r = subprocess.run(
-    ["git", "-C", d, "log", "-n", "30", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar"],
-    capture_output=True, text=True, timeout=8,
-)
-commits = []
-if r.returncode == 0:
-    for ln in r.stdout.splitlines():
-        parts = ln.split("\x1f")
-        if len(parts) == 5:
-            commits.append({"sha": parts[0], "short": parts[1], "subject": parts[2], "author": parts[3], "ago": parts[4]})
-print(json.dumps({"commits": commits}))
-`
-    argv: [4]str = [py, "-c", script, dir]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"commits":[]}`)
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"commits":[]}` }
+    json.array_end(&w)
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"commits":[]}`
     try http.json(response, 200, body)
   }
 }
@@ -322,40 +544,56 @@ fn api_git_commit_diff(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid git ref")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"ok":false,"diff":""}`)
-      return
+
+    extra: [8]str
+    ec: usize = 0
+    if sha.len > 0 {
+      extra[ec] = "show"
+      ec += 1
+      extra[ec] = "--format="
+      ec += 1
+      extra[ec] = "--patch"
+      ec += 1
+      if ignore_ws == "1" {
+        extra[ec] = "-w"
+        ec += 1
+      }
+      extra[ec] = sha
+      ec += 1
+      extra[ec] = "--"
+      ec += 1
+    } else if base_ref.len > 0 {
+      extra[ec] = "diff"
+      ec += 1
+      if ignore_ws == "1" {
+        extra[ec] = "-w"
+        ec += 1
+      }
+      extra[ec] = strings.format("{}...HEAD", base_ref)
+      ec += 1
+      extra[ec] = "--"
+      ec += 1
+    } else {
+      extra[ec] = "diff"
+      ec += 1
+      if ignore_ws == "1" {
+        extra[ec] = "-w"
+        ec += 1
+      }
+      extra[ec] = "HEAD"
+      ec += 1
+      extra[ec] = "--"
+      ec += 1
     }
-    script := `
-import sys, subprocess, json
-d, sha, base_ref, ignore_ws = sys.argv[1:5]
-if (sha and sha.startswith("-")) or (base_ref and base_ref.startswith("-")):
-    print(json.dumps({"ok": False, "diff": "", "error": "invalid git ref"}))
-    sys.exit(0)
-args = ["git", "-C", d]
-if sha:
-    args += ["show", "--format=", "--patch"]
-    if ignore_ws == "1": args.append("-w")
-    args += [sha, "--"]
-elif base_ref:
-    args += ["diff"]
-    if ignore_ws == "1": args.append("-w")
-    args += [f"{base_ref}...HEAD", "--"]
-else:
-    args += ["diff"]
-    if ignore_ws == "1": args.append("-w")
-    args += ["HEAD", "--"]
-r = subprocess.run(args, capture_output=True, text=True, timeout=15)
-print(json.dumps({"ok": r.returncode == 0, "diff": r.stdout[:300000], "error": r.stderr[:1000]}))
-`
-    argv: [7]str = [py, "-c", script, dir, sha, base_ref, ignore_ws]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"ok":false,"diff":""}`)
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false,"diff":""}` }
+    cap := gpi_run_git(dir, extra[..ec], 512 * KiB, 15)
+
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.field(&w, "ok", cap.exit.code == 0)
+    json.field(&w, "diff", truncate_utf8_bytes(cap.output, 300_000))
+    json.field(&w, "error", truncate_utf8_bytes(cap.errors, 1000))
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"ok":false,"diff":""}`
     try http.json(response, 200, body)
   }
 }
@@ -376,40 +614,41 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "pr_number must be numeric (1..9 digits)")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
-      return
+    br := strings.format("pr-{}", raw_num)
+    w := json.region_writer(512)
+    json.object_begin(&w)
+    if req.use_worktree {
+      a_fetch: [3]str = ["fetch", "origin", strings.format("pull/{}/head:{}", raw_num, br)]
+      _ = gpi_run_git(dir, a_fetch[..], 128 * KiB, 30)
+      wt := strings.format("{}/.duet/worktrees/{}", trim_trailing_slash(dir), br)
+      _ = fs.make_directory_all(diag_path_dirname(wt)) catch {}
+      wt_meta := fs.metadata(wt) catch fs.Metadata{}
+      if !fs.is_directory(wt_meta) {
+        a_wt: [5]str = ["worktree", "add", "--", wt, br]
+        c_wt := gpi_run_git(dir, a_wt[..], 128 * KiB, 30)
+        if c_wt.exit.code != 0 {
+          json.field(&w, "ok", false)
+          json.field(&w, "error", gpi_err_or_out(c_wt.output, c_wt.errors))
+          json.object_end(&w)
+          try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
+          return
+        }
+      }
+      abs_wt := canonical_path(wt)
+      json.field(&w, "ok", true)
+      json.field(&w, "path", if abs_wt.len > 0 { abs_wt } else { wt })
+      json.field(&w, "branch", br)
+    } else {
+      a_gh: [4]str = ["pr", "checkout", "--", raw_num]
+      c_gh := gpi_run_gh(dir, a_gh[..], 128 * KiB, 30)
+      abs_d := canonical_path(dir)
+      json.field(&w, "ok", c_gh.exit.code == 0)
+      json.field(&w, "path", if abs_d.len > 0 { abs_d } else { dir })
+      json.field(&w, "branch", br)
+      json.field(&w, "error", if c_gh.exit.code == 0 { "" } else { gpi_err_or_out(c_gh.output, c_gh.errors) })
     }
-    wt_flag := if req.use_worktree { "1" } else { "0" }
-    script := `
-import sys, os, subprocess, json
-d, num, use_wt = sys.argv[1], sys.argv[2].lstrip("#"), sys.argv[3]
-if not num.isdigit():
-    print(json.dumps({"ok": False, "error": "pr_number must be numeric"}))
-    sys.exit(0)
-if use_wt == "1":
-    br = f"pr-{num}"
-    subprocess.run(["git", "-C", d, "fetch", "origin", f"pull/{num}/head:{br}"], capture_output=True, text=True, timeout=30)
-    wt = os.path.join(d, ".duet", "worktrees", br)
-    os.makedirs(os.path.dirname(wt), exist_ok=True)
-    if not os.path.isdir(wt):
-        r = subprocess.run(["git", "-C", d, "worktree", "add", "--", wt, br], capture_output=True, text=True, timeout=30)
-        if r.returncode != 0:
-            print(json.dumps({"ok": False, "error": (r.stderr or r.stdout).strip()}))
-            sys.exit(0)
-    print(json.dumps({"ok": True, "path": os.path.abspath(wt), "branch": br}))
-else:
-    r = subprocess.run(["gh", "pr", "checkout", "--", num], cwd=d, capture_output=True, text=True, timeout=30)
-    print(json.dumps({"ok": r.returncode == 0, "path": os.path.abspath(d), "branch": f"pr-{num}", "error": "" if r.returncode == 0 else (r.stderr or r.stdout).strip()}))
-`
-    argv: [6]str = [py, "-c", script, dir, raw_num, wt_flag]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "PR checkout failed")
-      return
-    }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"ok":false}`
     try http.json(response, 200, body)
   }
 }
@@ -453,6 +692,71 @@ struct PrGuideSaveRequest {
   guide_json: str,
 }
 
+fn gpi_json_bool(obj: *const json.Value, key: str) bool {
+  v := json.object_get(obj, key)
+  if v != nil && v.kind == .Bool { return v.boolean }
+  return false
+}
+
+fn gpi_json_i64(obj: *const json.Value, key: str) i64 {
+  v := json.object_get(obj, key)
+  if v != nil && v.kind == .Number { return parse_i64_decimal(v.text) }
+  return 0
+}
+
+struct StackPrNode {
+  number: i64,
+  title: str,
+  head: str,
+  base: str,
+}
+
+fn gpi_is_generated_path(fp: str) bool {
+  if strings.contains(fp, "/dist/") || strings.contains(fp, "/generated/") { return true }
+  exts: [10]str = [
+    ".lock", ".min.js", ".min.css", ".map", ".svg", ".pb.go",
+    "package-lock.json", "bun.lock", "yarn.lock", "Cargo.lock",
+  ]
+  for i in 0..10 {
+    if strings.ends_with(fp, exts[i]) { return true }
+  }
+  return false
+}
+
+fn gpi_is_ai_trailer_line(raw: str) bool {
+  s := strings.trim(raw)
+  if diag_starts_with_ci(s, 0, "co-authored-by:") {
+    after := strings.trim(s[15..])
+    agents: [8]str = ["claude", "codex", "cursor", "copilot", "opencode", "antigravity", "gemini", "grok"]
+    for i in 0..8 {
+      if diag_starts_with_ci(after, 0, agents[i]) { return true }
+    }
+  }
+  if strings.starts_with(s, "🤖") {
+    after := strings.trim(s[4..])
+    if diag_starts_with_ci(after, 0, "generated with") { return true }
+  }
+  return false
+}
+
+fn gpi_strip_ai_trailers(body: str) str in region {
+  b := strings.make_builder(body.len)
+  pos: usize = 0
+  first := true
+  for pos < body.len {
+    nl := pos
+    for nl < body.len && body[nl] != '\n' { nl += 1 }
+    line := body[pos..nl]
+    pos = if nl < body.len { nl + 1 } else { body.len }
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if gpi_is_ai_trailer_line(line) { continue }
+    if !first { strings.push_byte(&b, '\n') }
+    first = false
+    strings.push(&b, line)
+  }
+  return strings.trim(strings.text(&b))
+}
+
 fn api_prs_full(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     raw_num := try http.param(request, "number")
@@ -466,158 +770,382 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
+
+    a_view: [5]str = [
+      "pr", "view", num, "--json",
+      "number,title,body,state,isDraft,url,headRefName,baseRefName,headRefOid,author,labels,assignees,reviewRequests,reviewDecision,reviews,comments,commits,additions,deletions,changedFiles,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files",
+    ]
+    c_pr := gpi_run_gh(dir, a_view[..], 2 * MiB, 20)
+    pr_raw := strings.trim(c_pr.output)
+    if c_pr.exit.code != 0 || pr_raw.len == 0 {
+      w_err := json.region_writer(512)
+      json.object_begin(&w_err)
+      json.field(&w_err, "ok", false)
+      json.field(&w_err, "error", if strings.trim(c_pr.errors).len > 0 { strings.trim(c_pr.errors) } else { "gh pr view failed" })
+      json.object_end(&w_err)
+      try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
     }
-    script := `
-import sys, os, subprocess, json, sqlite3
-d, num, db_path = sys.argv[1] or ".", sys.argv[2].lstrip("#"), sys.argv[3]
-def gh(*args):
-    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
-
-rc, out, err = gh(
-    "pr", "view", num, "--json",
-    "number,title,body,state,isDraft,url,headRefName,baseRefName,headRefOid,author,labels,assignees,reviewRequests,reviewDecision,reviews,comments,commits,additions,deletions,changedFiles,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,files"
-)
-if rc != 0 or not out:
-    print(json.dumps({"ok": False, "error": err or "gh pr view failed"}))
-    sys.exit(0)
-pr = json.loads(out)
-
-# GraphQL review threads with outdated/resolved state + reactions
-owner_repo = ""
-rc_r, repo_out, _ = gh("repo", "view", "--json", "nameWithOwner")
-if rc_r == 0 and repo_out:
-    try: owner_repo = json.loads(repo_out).get("nameWithOwner", "")
-    except Exception: pass
-
-review_threads = []
-if "/" in owner_repo:
-    owner, repo = owner_repo.split("/", 1)
-    q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:60){nodes{id isResolved isOutdated path line originalLine comments(first:30){nodes{id databaseId body createdAt url author{login} reactionGroups{content users{totalCount}}}}}}}}"""
-    rc_g, gout, _ = gh("api", "graphql", "-f", f"query={q}", "-F", f"o={owner}", "-F", f"r={repo}", "-F", f"n={int(num)}")
-    if rc_g == 0 and gout:
-        try:
-            nodes = json.loads(gout)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-            for th in nodes:
-                review_threads.append({
-                    "id": th.get("id", ""),
-                    "is_resolved": bool(th.get("isResolved")),
-                    "is_outdated": bool(th.get("isOutdated")),
-                    "path": th.get("path", ""),
-                    "line": th.get("line") or th.get("originalLine") or 0,
-                    "comments": [{
-                        "id": c.get("id", ""),
-                        "database_id": c.get("databaseId", 0),
-                        "author": (c.get("author") or {}).get("login", "ghost"),
-                        "body": c.get("body", ""),
-                        "created_at": c.get("createdAt", ""),
-                        "url": c.get("url", ""),
-                        "reactions": {rg["content"]: rg["users"]["totalCount"] for rg in (c.get("reactionGroups") or []) if rg["users"]["totalCount"] > 0},
-                    } for c in (th.get("comments", {}).get("nodes") or [])],
-                })
-        except Exception:
-            pass
-
-# Detect stacked PRs (check if baseRefName is another open PR's headRefName, or another open PR bases on headRefName)
-stack_prs = []
-rc_s, sout, _ = gh("pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,headRefName,baseRefName,state,isDraft")
-if rc_s == 0 and sout:
-    try:
-        all_open = json.loads(sout)
-        by_head = {p["headRefName"]: p for p in all_open}
-        by_base = {}
-        for p in all_open:
-            by_base.setdefault(p["baseRefName"], []).append(p)
-        # Walk down to root
-        cur = pr
-        chain = [pr]
-        seen = {pr["number"]}
-        while cur.get("baseRefName") in by_head:
-            parent = by_head[cur["baseRefName"]]
-            if parent["number"] in seen: break
-            seen.add(parent["number"])
-            chain.insert(0, parent)
-            cur = parent
-        # Walk up
-        cur = pr
-        while cur.get("headRefName") in by_base:
-            kids = [k for k in by_base[cur["headRefName"]] if k["number"] not in seen]
-            if not kids: break
-            nxt = kids[0]
-            seen.add(nxt["number"])
-            chain.append(nxt)
-            cur = nxt
-        if len(chain) > 1:
-            for idx, p in enumerate(chain):
-                stack_prs.append({
-                    "number": p["number"],
-                    "title": p.get("title", ""),
-                    "head": p.get("headRefName", ""),
-                    "base": p.get("baseRefName", ""),
-                    "layer": idx + 1,
-                    "total": len(chain),
-                    "current": p["number"] == pr["number"],
-                })
-    except Exception:
-        pass
-
-# Check linked threads & stale viewed files in SQLite
-linked_threads = []
-viewed_files = {}
-guide_json = ""
-try:
-    from urllib.parse import quote as _url_quote
-    con = sqlite3.connect(f"file:{_url_quote(db_path, safe='/')}?mode=ro", uri=True)
-    for r in con.execute("SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?", (num,)):
-        linked_threads.append({"run_id": r[0], "title": r[1]})
-    for r in con.execute("SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?", (num,)):
-        viewed_files[r[0]] = r[1] or ""
-    row = con.execute("SELECT guide_json FROM pr_review_guides WHERE pr_number = ? ORDER BY updated_at DESC LIMIT 1", (num,)).fetchone()
-    if row: guide_json = row[0]
-    con.close()
-except Exception:
-    pass
-
-# Code vs Generated LOC breakdown
-gen_exts = (".lock", ".min.js", ".min.css", ".map", ".svg", ".pb.go", "package-lock.json", "bun.lock", "yarn.lock", "Cargo.lock")
-code_add, code_del, gen_add, gen_del = 0, 0, 0, 0
-for f in (pr.get("files") or []):
-    fp = f.get("path", "")
-    a, dl = int(f.get("additions") or 0), int(f.get("deletions") or 0)
-    if any(fp.endswith(e) for e in gen_exts) or "/dist/" in fp or "/generated/" in fp:
-        gen_add += a; gen_del += dl
-    else:
-        code_add += a; code_del += dl
-
-head_sha = pr.get("headRefOid", "")
-stale_viewed = [fp for fp, sha in viewed_files.items() if sha and head_sha and sha != head_sha]
-
-print(json.dumps({
-    "ok": True,
-    "pr": pr,
-    "owner_repo": owner_repo,
-    "review_threads": review_threads,
-    "stack": stack_prs,
-    "linked_threads": linked_threads,
-    "viewed_files": list(viewed_files.keys()),
-    "stale_viewed_files": stale_viewed,
-    "guide_json": guide_json,
-    "loc_breakdown": {"code_add": code_add, "code_del": code_del, "gen_add": gen_add, "gen_del": gen_del},
-}))
-`
-    argv: [6]str = [py, "-c", script, dir, num, db_path]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "failed to load PR details")
+    pr_node := json.parse(pr_raw) catch nil
+    if pr_node == nil || !json.is_object(pr_node) {
+      try http.json(response, 200, `{"ok":false,"error":"invalid gh pr view JSON"}`)
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false,"error":"empty PR response"}` }
-    try http.json(response, 200, body)
+
+    pr_num_i64 := gpi_json_i64(pr_node, "number")
+    pr_title := json_str(pr_node, "title")
+    pr_head := json_str(pr_node, "headRefName")
+    pr_base := json_str(pr_node, "baseRefName")
+    head_sha := json_str(pr_node, "headRefOid")
+
+    // Owner/repo for GraphQL
+    owner_repo := ""
+    a_repo: [4]str = ["repo", "view", "--json", "nameWithOwner"]
+    c_repo := gpi_run_gh(dir, a_repo[..], 64 * KiB, 20)
+    if c_repo.exit.code == 0 {
+      rn := json.parse(strings.trim(c_repo.output)) catch nil
+      if rn != nil && json.is_object(rn) {
+        owner_repo = json_str(rn, "nameWithOwner")
+      }
+    }
+
+    // Build extra fields via json.region_writer, then splice validated raw `pr` JSON
+    w := json.region_writer(8192)
+    json.object_begin(&w)
+    json.field(&w, "owner_repo", owner_repo)
+
+    // GraphQL review threads
+    json.key(&w, "review_threads")
+    json.array_begin(&w)
+    slash_idx := strings.find_byte(owner_repo, '/') catch 0
+    if slash_idx > 0 && slash_idx + 1 < owner_repo.len {
+      owner := owner_repo[..slash_idx]
+      repo := owner_repo[slash_idx + 1..]
+      gql_q := "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:60){nodes{id isResolved isOutdated path line originalLine comments(first:30){nodes{id databaseId body createdAt url author{login} reactionGroups{content users{totalCount}}}}}}}}"
+      a_gql: [10]str = [
+        "api", "graphql",
+        "-f", strings.format("query={}", gql_q),
+        "-F", strings.format("o={}", owner),
+        "-F", strings.format("r={}", repo),
+        "-F", strings.format("n={}", num),
+      ]
+      c_gql := gpi_run_gh(dir, a_gql[..], 2 * MiB, 20)
+      if c_gql.exit.code == 0 && strings.trim(c_gql.output).len > 0 {
+        gr := json.parse(strings.trim(c_gql.output)) catch nil
+        g_data := if gr != nil { json.object_get(gr, "data") } else { nil }
+        g_repo := if g_data != nil { json.object_get(g_data, "repository") } else { nil }
+        g_pr := if g_repo != nil { json.object_get(g_repo, "pullRequest") } else { nil }
+        g_rt := if g_pr != nil { json.object_get(g_pr, "reviewThreads") } else { nil }
+        g_nodes := if g_rt != nil { json.object_get(g_rt, "nodes") } else { nil }
+        if g_nodes != nil && g_nodes.kind == .Array {
+          th := g_nodes.first
+          for th != nil {
+            if json.is_object(th) {
+              line_n := gpi_json_i64(th, "line")
+              if line_n == 0 { line_n = gpi_json_i64(th, "originalLine") }
+              json.object_begin(&w)
+              json.field(&w, "id", json_str(th, "id"))
+              json.field(&w, "is_resolved", gpi_json_bool(th, "isResolved"))
+              json.field(&w, "is_outdated", gpi_json_bool(th, "isOutdated"))
+              json.field(&w, "path", json_str(th, "path"))
+              json.field(&w, "line", line_n)
+              json.key(&w, "comments")
+              json.array_begin(&w)
+              c_obj := json.object_get(th, "comments")
+              c_nodes := if c_obj != nil { json.object_get(c_obj, "nodes") } else { nil }
+              if c_nodes != nil && c_nodes.kind == .Array {
+                cn := c_nodes.first
+                for cn != nil {
+                  if json.is_object(cn) {
+                    auth_obj := json.object_get(cn, "author")
+                    auth_login := if auth_obj != nil { json_str(auth_obj, "login") } else { "" }
+                    if auth_login.len == 0 { auth_login = "ghost" }
+                    json.object_begin(&w)
+                    json.field(&w, "id", json_str(cn, "id"))
+                    json.field(&w, "database_id", gpi_json_i64(cn, "databaseId"))
+                    json.field(&w, "author", auth_login)
+                    json.field(&w, "body", json_str(cn, "body"))
+                    json.field(&w, "created_at", json_str(cn, "createdAt"))
+                    json.field(&w, "url", json_str(cn, "url"))
+                    json.key(&w, "reactions")
+                    json.object_begin(&w)
+                    rgs := json.object_get(cn, "reactionGroups")
+                    if rgs != nil && rgs.kind == .Array {
+                      rg := rgs.first
+                      for rg != nil {
+                        if json.is_object(rg) {
+                          u_obj := json.object_get(rg, "users")
+                          tc := if u_obj != nil { gpi_json_i64(u_obj, "totalCount") } else { 0 }
+                          content := json_str(rg, "content")
+                          if tc > 0 && content.len > 0 {
+                            json.field(&w, content, tc)
+                          }
+                        }
+                        rg = rg.next
+                      }
+                    }
+                    json.object_end(&w)
+                    json.object_end(&w)
+                  }
+                  cn = cn.next
+                }
+              }
+              json.array_end(&w)
+              json.object_end(&w)
+            }
+            th = th.next
+          }
+        }
+      }
+    }
+    json.array_end(&w)
+
+    // Detect stacked PRs
+    json.key(&w, "stack")
+    json.array_begin(&w)
+    a_list: [8]str = ["pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,headRefName,baseRefName,state,isDraft"]
+    c_list := gpi_run_gh(dir, a_list[..], 512 * KiB, 20)
+    if c_list.exit.code == 0 && strings.trim(c_list.output).len > 0 {
+      all_arr := json.parse(strings.trim(c_list.output)) catch nil
+      if all_arr != nil && all_arr.kind == .Array {
+        open_prs: [64]StackPrNode
+        open_cnt: usize = 0
+        it := all_arr.first
+        for it != nil && open_cnt < 64 {
+          if json.is_object(it) {
+            open_prs[open_cnt] = StackPrNode{
+              number: gpi_json_i64(it, "number"),
+              title: json_str(it, "title"),
+              head: json_str(it, "headRefName"),
+              base: json_str(it, "baseRefName"),
+            }
+            open_cnt += 1
+          }
+          it = it.next
+        }
+        // Build chain: walk ancestors first, then self, then descendants
+        ancestors: [32]StackPrNode
+        anc_cnt: usize = 0
+        seen_nums: [64]i64
+        seen_cnt: usize = 0
+        seen_nums[0] = pr_num_i64
+        seen_cnt = 1
+        cur_base := pr_base
+        for _ in 0..32 {
+          found_idx: isize = -1
+          for oi in 0..open_cnt {
+            if open_prs[oi].head.len > 0 && open_prs[oi].head == cur_base {
+              dup := false
+              for si in 0..seen_cnt {
+                if seen_nums[si] == open_prs[oi].number {
+                  dup = true
+                  break
+                }
+              }
+              if !dup {
+                found_idx = #cast(isize, oi)
+                break
+              }
+            }
+          }
+          if found_idx < 0 || anc_cnt >= 32 { break }
+          p := open_prs[#cast(usize, found_idx)]
+          ancestors[anc_cnt] = p
+          anc_cnt += 1
+          if seen_cnt < 64 {
+            seen_nums[seen_cnt] = p.number
+            seen_cnt += 1
+          }
+          cur_base = p.base
+        }
+
+        chain: [64]StackPrNode
+        chain_cnt: usize = 0
+        for ai in 0..anc_cnt {
+          chain[chain_cnt] = ancestors[anc_cnt - 1 - ai]
+          chain_cnt += 1
+        }
+        chain[chain_cnt] = StackPrNode{ number: pr_num_i64, title: pr_title, head: pr_head, base: pr_base }
+        chain_cnt += 1
+
+        cur_head := pr_head
+        for _ in 0..32 {
+          found_idx: isize = -1
+          for oi in 0..open_cnt {
+            if open_prs[oi].base.len > 0 && open_prs[oi].base == cur_head {
+              dup := false
+              for si in 0..seen_cnt {
+                if seen_nums[si] == open_prs[oi].number {
+                  dup = true
+                  break
+                }
+              }
+              if !dup {
+                found_idx = #cast(isize, oi)
+                break
+              }
+            }
+          }
+          if found_idx < 0 || chain_cnt >= 64 { break }
+          nxt := open_prs[#cast(usize, found_idx)]
+          chain[chain_cnt] = nxt
+          chain_cnt += 1
+          if seen_cnt < 64 {
+            seen_nums[seen_cnt] = nxt.number
+            seen_cnt += 1
+          }
+          cur_head = nxt.head
+        }
+
+        if chain_cnt > 1 {
+          for ci in 0..chain_cnt {
+            cp := &chain[ci]
+            json.object_begin(&w)
+            json.field(&w, "number", cp.number)
+            json.field(&w, "title", cp.title)
+            json.field(&w, "head", cp.head)
+            json.field(&w, "base", cp.base)
+            json.field(&w, "layer", #cast(i64, ci + 1))
+            json.field(&w, "total", #cast(i64, chain_cnt))
+            json.field(&w, "current", cp.number == pr_num_i64)
+            json.object_end(&w)
+          }
+        }
+      }
+    }
+    json.array_end(&w)
+
+    // Linked threads, viewed files, and review guide directly from SQLite
+    viewed_paths := #alloc([]str, 256)
+    viewed_shas := #alloc([]str, 256)
+    viewed_cnt: usize = 0
+    guide_json := ""
+
+    sqlite.checkout(&app.eng.db_gate)
+
+    json.key(&w, "linked_threads")
+    json.array_begin(&w)
+    p_links_ok := true
+    p_links := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?1") catch {
+      p_links_ok = false
+      break sqlite.Prepared{}
+    }
+    if p_links_ok {
+      st := p_links.statement
+      q_ok := true
+      sqlite.query(&st, num) catch { q_ok = false }
+      if q_ok {
+        for sqlite.next(&st) catch false {
+          json.object_begin(&w)
+          json.field(&w, "run_id", sq_text(&st, 0))
+          json.field(&w, "title", sq_text(&st, 1))
+          json.object_end(&w)
+        }
+      }
+      sqlite.finalize(&st)
+    }
+    json.array_end(&w)
+
+    p_vf_ok := true
+    p_vf := sq_prepare(app.eng.db, "SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?1") catch {
+      p_vf_ok = false
+      break sqlite.Prepared{}
+    }
+    if p_vf_ok {
+      st := p_vf.statement
+      q_ok := true
+      sqlite.query(&st, num) catch { q_ok = false }
+      if q_ok {
+        for (sqlite.next(&st) catch false) && viewed_cnt < 256 {
+          viewed_paths[viewed_cnt] = sq_text(&st, 0)
+          viewed_shas[viewed_cnt] = sq_text(&st, 1)
+          viewed_cnt += 1
+        }
+      }
+      sqlite.finalize(&st)
+    }
+
+    p_g_ok := true
+    p_g := sq_prepare(app.eng.db, "SELECT guide_json FROM pr_review_guides WHERE pr_number = ?1 ORDER BY updated_at DESC LIMIT 1") catch {
+      p_g_ok = false
+      break sqlite.Prepared{}
+    }
+    if p_g_ok {
+      st := p_g.statement
+      q_ok := true
+      sqlite.query(&st, num) catch { q_ok = false }
+      if q_ok && (sqlite.next(&st) catch false) {
+        guide_json = sq_text(&st, 0)
+      }
+      sqlite.finalize(&st)
+    }
+
+    sqlite.checkin(&app.eng.db_gate)
+
+    json.key(&w, "viewed_files")
+    json.array_begin(&w)
+    for vi in 0..viewed_cnt {
+      json.text(&w, viewed_paths[vi])
+    }
+    json.array_end(&w)
+
+    json.key(&w, "stale_viewed_files")
+    json.array_begin(&w)
+    for vi in 0..viewed_cnt {
+      if viewed_shas[vi].len > 0 && head_sha.len > 0 && viewed_shas[vi] != head_sha {
+        json.text(&w, viewed_paths[vi])
+      }
+    }
+    json.array_end(&w)
+
+    json.field(&w, "guide_json", guide_json)
+
+    // Code vs Generated LOC breakdown
+    code_add: i64 = 0
+    code_del: i64 = 0
+    gen_add: i64 = 0
+    gen_del: i64 = 0
+    files_arr := json.object_get(pr_node, "files")
+    if files_arr != nil && files_arr.kind == .Array {
+      fcur := files_arr.first
+      for fcur != nil {
+        if json.is_object(fcur) {
+          fp := json_str(fcur, "path")
+          a := gpi_json_i64(fcur, "additions")
+          dl := gpi_json_i64(fcur, "deletions")
+          if gpi_is_generated_path(fp) {
+            gen_add += a
+            gen_del += dl
+          } else {
+            code_add += a
+            code_del += dl
+          }
+        }
+        fcur = fcur.next
+      }
+    }
+
+    json.key(&w, "loc_breakdown")
+    json.object_begin(&w)
+    json.field(&w, "code_add", code_add)
+    json.field(&w, "code_del", code_del)
+    json.field(&w, "gen_add", gen_add)
+    json.field(&w, "gen_del", gen_del)
+    json.object_end(&w)
+
+    json.object_end(&w)
+    tail_obj := json.finish(&w) catch "{}"
+    // Combine `{"ok":true,"pr":<pr_raw>,<tail_obj interior>}`
+    out_b := strings.make_builder(pr_raw.len + tail_obj.len + 32)
+    strings.push(&out_b, `{"ok":true,"pr":`)
+    strings.push(&out_b, pr_raw)
+    if tail_obj.len > 2 && tail_obj[0] == '{' {
+      strings.push_byte(&out_b, ',')
+      strings.push(&out_b, tail_obj[1..])
+    } else {
+      strings.push_byte(&out_b, '}')
+    }
+    try http.json(response, 200, strings.text(&out_b))
   }
 }
 
@@ -640,77 +1168,114 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
     }
     mode := "comment"
     if strings.ends_with(request.path, "/review") { mode = "review" } else if strings.ends_with(request.path, "/reply") { mode = "reply" } else if strings.ends_with(request.path, "/resolve") { mode = "resolve" } else if strings.ends_with(request.path, "/react") { mode = "react" }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
-      return
-    }
-    res_flag := if req.resolved { "1" } else { "0" }
-    line_s := strings.format("{}", req.line)
-    script := `
-import sys, subprocess, json
-d, num, mode, body, event, tid, cid, react, res_flag, cpath, cline = sys.argv[1:12]
-def gh(*args):
-    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
-    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
 
-if mode == "comment":
-    if cpath and int(cline or "0") > 0:
-        rc_r, repo_out = gh("repo", "view", "--json", "nameWithOwner")
-        rc_p, pr_out = gh("pr", "view", num, "--json", "headRefOid")
-        owner_repo = ""
-        head_oid = ""
-        try: owner_repo = json.loads(repo_out).get("nameWithOwner", "")
-        except Exception: pass
-        try: head_oid = json.loads(pr_out).get("headRefOid", "")
-        except Exception: pass
-        if "/" in owner_repo and head_oid:
-            rc, out = gh(
-                "api", "-X", "POST", f"repos/{owner_repo}/pulls/{num}/comments",
-                "-f", f"body={body}",
-                "-f", f"commit_id={head_oid}",
-                "-f", f"path={cpath}",
-                "-F", f"line={int(cline)}",
-                "-f", "side=RIGHT",
-            )
-        else:
-            rc, out = gh("pr", "comment", num, "--body", f"{cpath}:{cline}\n\n{body}")
-    else:
-        rc, out = gh("pr", "comment", num, "--body", body)
-elif mode == "review":
-    flag = "--comment"
-    if event == "APPROVE": flag = "--approve"
-    elif event == "REQUEST_CHANGES": flag = "--request-changes"
-    args = ["pr", "review", num, flag]
-    if body: args += ["--body", body]
-    rc, out = gh(*args)
-elif mode == "reply":
-    q = "mutation($tid:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$tid,body:$body}){comment{id}}}"
-    rc, out = gh("api", "graphql", "-f", f"query={q}", "-f", f"tid={tid}", "-f", f"body={body}")
-elif mode == "resolve":
-    mut = "resolveReviewThread" if res_flag == "1" else "unresolveReviewThread"
-    q = f"mutation($tid:ID!){{{mut}(input:{{threadId:$tid}}){{thread{{id isResolved}}}}}}"
-    rc, out = gh("api", "graphql", "-f", f"query={q}", "-f", f"tid={tid}")
-elif mode == "react":
-    q = "mutation($sid:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$sid,content:$c}){reaction{content}}}"
-    rc, out = gh("api", "graphql", "-f", f"query={q}", "-f", f"sid={cid}", "-f", f"c={react or 'THUMBS_UP'}")
-else:
-    rc, out = 1, "unknown mode"
-print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
-`
-    argv: [14]str = [py, "-c", script, dir, num, mode, req.body, req.event, req.thread_id, req.comment_id, req.reaction, res_flag, req.path, line_s]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "PR review action failed")
-      return
+    rc: u32 = 1
+    out := "unknown mode"
+
+    if mode == "comment" {
+      if req.path.len > 0 && req.line > 0 {
+        owner_repo := ""
+        head_oid := ""
+        a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
+        c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
+        if c_r.exit.code == 0 {
+          rn := json.parse(strings.trim(c_r.output)) catch nil
+          if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
+        }
+        a_p: [5]str = ["pr", "view", num, "--json", "headRefOid"]
+        c_p := gpi_run_gh(dir, a_p[..], 64 * KiB, 20)
+        if c_p.exit.code == 0 {
+          pn := json.parse(strings.trim(c_p.output)) catch nil
+          if pn != nil && json.is_object(pn) { head_oid = json_str(pn, "headRefOid") }
+        }
+        if strings.contains(owner_repo, "/") && head_oid.len > 0 {
+          a_api: [14]str = [
+            "api", "-X", "POST",
+            strings.format("repos/{}/pulls/{}/comments", owner_repo, num),
+            "-f", strings.format("body={}", req.body),
+            "-f", strings.format("commit_id={}", head_oid),
+            "-f", strings.format("path={}", req.path),
+            "-F", strings.format("line={}", req.line),
+            "-f", "side=RIGHT",
+          ]
+          c_api := gpi_run_gh(dir, a_api[..], 128 * KiB, 20)
+          rc = c_api.exit.code
+          out = gpi_combine_out_err(c_api.output, c_api.errors)
+        } else {
+          a_fb: [5]str = ["pr", "comment", num, "--body", strings.format("{}:{}\n\n{}", req.path, req.line, req.body)]
+          c_fb := gpi_run_gh(dir, a_fb[..], 128 * KiB, 20)
+          rc = c_fb.exit.code
+          out = gpi_combine_out_err(c_fb.output, c_fb.errors)
+        }
+      } else {
+        a_c: [5]str = ["pr", "comment", num, "--body", req.body]
+        c_c := gpi_run_gh(dir, a_c[..], 128 * KiB, 20)
+        rc = c_c.exit.code
+        out = gpi_combine_out_err(c_c.output, c_c.errors)
+      }
+    } else if mode == "review" {
+      flag := "--comment"
+      if req.event == "APPROVE" { flag = "--approve" } else if req.event == "REQUEST_CHANGES" { flag = "--request-changes" }
+      if req.body.len > 0 {
+        a_rv: [6]str = ["pr", "review", num, flag, "--body", req.body]
+        c_rv := gpi_run_gh(dir, a_rv[..], 128 * KiB, 20)
+        rc = c_rv.exit.code
+        out = gpi_combine_out_err(c_rv.output, c_rv.errors)
+      } else {
+        a_rv: [4]str = ["pr", "review", num, flag]
+        c_rv := gpi_run_gh(dir, a_rv[..], 128 * KiB, 20)
+        rc = c_rv.exit.code
+        out = gpi_combine_out_err(c_rv.output, c_rv.errors)
+      }
+    } else if mode == "reply" {
+      q := "mutation($tid:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$tid,body:$body}){comment{id}}}"
+      a_rp: [8]str = [
+        "api", "graphql",
+        "-f", strings.format("query={}", q),
+        "-f", strings.format("tid={}", req.thread_id),
+        "-f", strings.format("body={}", req.body),
+      ]
+      c_rp := gpi_run_gh(dir, a_rp[..], 128 * KiB, 20)
+      rc = c_rp.exit.code
+      out = gpi_combine_out_err(c_rp.output, c_rp.errors)
+    } else if mode == "resolve" {
+      mut := if req.resolved { "resolveReviewThread" } else { "unresolveReviewThread" }
+      q := strings.format("mutation($tid:ID!){{{}(input:{{threadId:$tid}}){{thread{{id isResolved}}}}}}", mut)
+      a_rs: [6]str = [
+        "api", "graphql",
+        "-f", strings.format("query={}", q),
+        "-f", strings.format("tid={}", req.thread_id),
+      ]
+      c_rs := gpi_run_gh(dir, a_rs[..], 128 * KiB, 20)
+      rc = c_rs.exit.code
+      out = gpi_combine_out_err(c_rs.output, c_rs.errors)
+    } else if mode == "react" {
+      react := if req.reaction.len > 0 { req.reaction } else { "THUMBS_UP" }
+      q := "mutation($sid:ID!,$c:ReactionContent!){addReaction(input:{subjectId:$sid,content:$c}){reaction{content}}}"
+      a_rx: [8]str = [
+        "api", "graphql",
+        "-f", strings.format("query={}", q),
+        "-f", strings.format("sid={}", req.comment_id),
+        "-f", strings.format("c={}", react),
+      ]
+      c_rx := gpi_run_gh(dir, a_rx[..], 128 * KiB, 20)
+      rc = c_rx.exit.code
+      out = gpi_combine_out_err(c_rx.output, c_rx.errors)
     }
-    out_body := strings.trim(cap.output)
-    if out_body.len == 0 { out_body = `{"ok":false}` }
-    try http.json(response, 200, out_body)
+
+    trimmed_out := truncate_utf8_bytes(out, 1000)
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "ok", rc == 0)
+    json.field(&w, "output", trimmed_out)
+    json.field(&w, "error", if rc == 0 { "" } else { trimmed_out })
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
 }
 
 fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
-  region {
+  region outer {
     raw_num := try http.param(request, "number")
     num := normalize_pr_issue_num(raw_num)
     if num.len == 0 {
@@ -726,102 +1291,168 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
-      return
-    }
-    strip_f := if req.strip_agent_credits { "1" } else { "0" }
-    delete_f := if req.delete_branch { "1" } else { "0" }
-    script := `
-import sys, subprocess, json, re
-d, num, action, val, comment, method, strip_f, delete_f = sys.argv[1:9]
-def gh(*args):
-    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=30)
-    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
 
-if action == "close":
-    args = ["pr", "close", num]
-    if comment: args += ["--comment", comment]
-    rc, out = gh(*args)
-elif action == "reopen":
-    rc, out = gh("pr", "reopen", num)
-elif action == "draft":
-    rc, out = gh("pr", "ready", num, "--undo")
-elif action == "ready":
-    rc, out = gh("pr", "ready", num)
-elif action == "auto_merge":
-    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
-    rc, out = gh("pr", "merge", num, "--auto", mflag)
-elif action == "disable_auto_merge":
-    rc, out = gh("pr", "merge", num, "--disable-auto")
-elif action == "update_branch":
-    rc, out = gh("pr", "update-branch", num)
-elif action == "add_label":
-    rc, out = gh("pr", "edit", num, "--add-label", val)
-elif action == "remove_label":
-    rc, out = gh("pr", "edit", num, "--remove-label", val)
-elif action == "add_reviewer":
-    rc, out = gh("pr", "edit", num, "--add-reviewer", val)
-elif action == "remove_reviewer":
-    rc, out = gh("pr", "edit", num, "--remove-reviewer", val)
-elif action == "add_assignee":
-    rc, out = gh("pr", "edit", num, "--add-assignee", val)
-elif action == "remove_assignee":
-    rc, out = gh("pr", "edit", num, "--remove-assignee", val)
-elif action == "merge_clean":
-    # Strip recognized AI agent co-author trailers if requested
-    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
-    args = ["pr", "merge", num, mflag]
-    if delete_f == "1":
-        args.append("--delete-branch")
-    if strip_f == "1":
-        rc_b, body_j = gh("pr", "view", num, "--json", "body")
-        if rc_b == 0:
-            try:
-                b = json.loads(body_j).get("body", "")
-                lines = [l for l in b.splitlines() if not re.match(r"^\s*(Co-Authored-By:\s*(Claude|Codex|Cursor|Copilot|OpenCode|Antigravity|Gemini|Grok)|🤖\s*Generated with)", l, re.I)]
-                args += ["--body", "\n".join(lines).strip()]
-            except Exception:
-                pass
-    rc, out = gh(*args)
-elif action == "merge_stack":
-    mflag = "--squash" if method == "squash" else ("--rebase" if method == "rebase" else "--merge")
-    nums = [n.strip().lstrip("#") for n in val.split(",") if n.strip()] or [num]
-    if any(not re.fullmatch(r"[0-9]{1,9}", pn) for pn in nums):
-        print(json.dumps({"ok": False, "error": "invalid PR number in stack"}))
-        sys.exit(0)
-    outs = []
-    rc = 0
-    for pn in nums:
-        r1, o1 = gh("pr", "merge", pn, "--auto", mflag)
-        outs.append(f"#{pn}: {o1}")
-        if r1 != 0: rc = r1
-    out = "\n".join(outs)
-elif action == "rebase_stack":
-    nums = [n.strip().lstrip("#") for n in val.split(",") if n.strip()] or [num]
-    if any(not re.fullmatch(r"[0-9]{1,9}", pn) for pn in nums):
-        print(json.dumps({"ok": False, "error": "invalid PR number in stack"}))
-        sys.exit(0)
-    outs = []
-    rc = 0
-    for pn in nums:
-        r1, o1 = gh("pr", "update-branch", pn, "--rebase")
-        outs.append(f"#{pn}: {o1}")
-        if r1 != 0: rc = r1
-    out = "\n".join(outs)
-else:
-    rc, out = 1, f"unsupported action {action}"
-print(json.dumps({"ok": rc == 0, "output": out[:1500], "error": "" if rc == 0 else out[:1000]}))
-`
-    argv: [11]str = [py, "-c", script, dir, num, req.action, req.value, req.comment, req.method, strip_f, delete_f]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "PR mutation failed")
-      return
+    mflag := "--merge"
+    if req.method == "squash" { mflag = "--squash" } else if req.method == "rebase" { mflag = "--rebase" }
+
+    rc: u32 = 1
+    out := strings.format("unsupported action {}", req.action)
+
+    if req.action == "close" {
+      if req.comment.len > 0 {
+        a: [5]str = ["pr", "close", num, "--comment", req.comment]
+        c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+        rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+      } else {
+        a: [3]str = ["pr", "close", num]
+        c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+        rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+      }
+    } else if req.action == "reopen" {
+      a: [3]str = ["pr", "reopen", num]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "draft" {
+      a: [4]str = ["pr", "ready", num, "--undo"]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "ready" {
+      a: [3]str = ["pr", "ready", num]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "auto_merge" {
+      a: [5]str = ["pr", "merge", num, "--auto", mflag]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "disable_auto_merge" {
+      a: [4]str = ["pr", "merge", num, "--disable-auto"]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "update_branch" {
+      a: [3]str = ["pr", "update-branch", num]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "add_label" {
+      a: [5]str = ["pr", "edit", num, "--add-label", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "remove_label" {
+      a: [5]str = ["pr", "edit", num, "--remove-label", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "add_reviewer" {
+      a: [5]str = ["pr", "edit", num, "--add-reviewer", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "remove_reviewer" {
+      a: [5]str = ["pr", "edit", num, "--remove-reviewer", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "add_assignee" {
+      a: [5]str = ["pr", "edit", num, "--add-assignee", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "remove_assignee" {
+      a: [5]str = ["pr", "edit", num, "--remove-assignee", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "merge_clean" {
+      args: [8]str
+      ac: usize = 0
+      args[ac] = "pr"
+      ac += 1
+      args[ac] = "merge"
+      ac += 1
+      args[ac] = num
+      ac += 1
+      args[ac] = mflag
+      ac += 1
+      if req.delete_branch {
+        args[ac] = "--delete-branch"
+        ac += 1
+      }
+      if req.strip_agent_credits {
+        a_b: [5]str = ["pr", "view", num, "--json", "body"]
+        c_b := gpi_run_gh(dir, a_b[..], 256 * KiB, 20)
+        if c_b.exit.code == 0 {
+          bn := json.parse(strings.trim(c_b.output)) catch nil
+          if bn != nil && json.is_object(bn) {
+            cleaned := gpi_strip_ai_trailers(json_str(bn, "body"))
+            args[ac] = "--body"
+            ac += 1
+            args[ac] = cleaned
+            ac += 1
+          }
+        }
+      }
+      c := gpi_run_gh(dir, args[..ac], 128 * KiB, 30)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "merge_stack" || req.action == "rebase_stack" {
+      nums: [32]str
+      nc: usize = 0
+      if strings.trim(req.value).len == 0 {
+        nums[0] = num
+        nc = 1
+      } else {
+        vp: usize = 0
+        for vp < req.value.len && nc < 32 {
+          cm := vp
+          for cm < req.value.len && req.value[cm] != ',' { cm += 1 }
+          tok := normalize_pr_issue_num(req.value[vp..cm])
+          vp = if cm < req.value.len { cm + 1 } else { req.value.len }
+          if tok.len == 0 {
+            try http.json(response, 200, `{"ok":false,"error":"invalid PR number in stack"}`)
+            return
+          }
+          nums[nc] = tok
+          nc += 1
+        }
+      }
+      ob := strings.make_builder(512)
+      rc = 0
+      for ni in 0..nc {
+        pn := nums[ni]
+        region scratch {
+          c := if req.action == "merge_stack" {
+            a_m: [5]str = ["pr", "merge", pn, "--auto", mflag]
+            break gpi_run_gh(dir, a_m[..], 128 * KiB, 30)
+          } else {
+            a_r: [4]str = ["pr", "update-branch", pn, "--rebase"]
+            break gpi_run_gh(dir, a_r[..], 128 * KiB, 30)
+          }
+          line_s := strings.format("#{}: {}", pn, gpi_combine_out_err(c.output, c.errors))
+          in outer {
+            if ni > 0 { strings.push_byte(&ob, '\n') }
+            strings.push(&ob, line_s)
+          }
+          if c.exit.code != 0 { rc = c.exit.code }
+        }
+      }
+      out = strings.text(&ob)
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
-    try http.json(response, 200, body)
+
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "ok", rc == 0)
+    json.field(&w, "output", truncate_utf8_bytes(out, 1500))
+    json.field(&w, "error", if rc == 0 { "" } else { truncate_utf8_bytes(out, 1000) })
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
 }
 
@@ -906,42 +1537,70 @@ fn api_issues_detail(response: *http.Response, request: *const http.Request, app
     }
     raw_num := qparam(request, "number", "")
     num := normalize_pr_issue_num(raw_num)
-    db_path := eng_database(app.eng)
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 || num.len == 0 {
+    if num.len == 0 {
       try http.json(response, 400, `{"ok":false,"error":"valid issue number required"}`)
       return
     }
-    script := `
-import sys, subprocess, json, sqlite3
-d, num, db_path = sys.argv[1] or ".", sys.argv[2].lstrip("#"), sys.argv[3]
-r = subprocess.run(
-    ["gh", "issue", "view", num, "--json", "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt,closedAt"],
-    cwd=d, capture_output=True, text=True, timeout=15,
-)
-if r.returncode != 0 or not r.stdout.strip():
-    print(json.dumps({"ok": False, "error": r.stderr.strip() or "gh issue view failed"}))
-    sys.exit(0)
-issue = json.loads(r.stdout)
-linked_threads = []
-try:
-    from urllib.parse import quote as _url_quote
-    con = sqlite3.connect(f"file:{_url_quote(db_path, safe='/')}?mode=ro", uri=True)
-    for row in con.execute("SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?", (num,)):
-        linked_threads.append({"run_id": row[0], "title": row[1]})
-    con.close()
-except Exception:
-    pass
-print(json.dumps({"ok": True, "issue": issue, "linked_threads": linked_threads}))
-`
-    argv: [6]str = [py, "-c", script, dir, num, db_path]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"ok":false}`)
+    a_v: [5]str = [
+      "issue", "view", num, "--json",
+      "number,title,body,state,url,author,labels,assignees,comments,createdAt,updatedAt,closedAt",
+    ]
+    cap := gpi_run_gh(dir, a_v[..], 1 * MiB, 15)
+    iss_raw := strings.trim(cap.output)
+    if cap.exit.code != 0 || iss_raw.len == 0 {
+      w_err := json.region_writer(512)
+      json.object_begin(&w_err)
+      json.field(&w_err, "ok", false)
+      json.field(&w_err, "error", if strings.trim(cap.errors).len > 0 { strings.trim(cap.errors) } else { "gh issue view failed" })
+      json.object_end(&w_err)
+      try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
-    try http.json(response, 200, body)
+    iss_node := json.parse(iss_raw) catch nil
+    if iss_node == nil || !json.is_object(iss_node) {
+      try http.json(response, 200, `{"ok":false,"error":"invalid gh issue JSON"}`)
+      return
+    }
+
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.key(&w, "linked_threads")
+    json.array_begin(&w)
+    sqlite.checkout(&app.eng.db_gate)
+    p_l_ok := true
+    p_l := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?1") catch {
+      p_l_ok = false
+      break sqlite.Prepared{}
+    }
+    if p_l_ok {
+      st := p_l.statement
+      q_ok := true
+      sqlite.query(&st, num) catch { q_ok = false }
+      if q_ok {
+        for sqlite.next(&st) catch false {
+          json.object_begin(&w)
+          json.field(&w, "run_id", sq_text(&st, 0))
+          json.field(&w, "title", sq_text(&st, 1))
+          json.object_end(&w)
+        }
+      }
+      sqlite.finalize(&st)
+    }
+    sqlite.checkin(&app.eng.db_gate)
+    json.array_end(&w)
+    json.object_end(&w)
+
+    tail := json.finish(&w) catch `{"linked_threads":[]}`
+    ob := strings.make_builder(iss_raw.len + tail.len + 32)
+    strings.push(&ob, `{"ok":true,"issue":`)
+    strings.push(&ob, iss_raw)
+    if tail.len > 2 && tail[0] == '{' {
+      strings.push_byte(&ob, ',')
+      strings.push(&ob, tail[1..])
+    } else {
+      strings.push_byte(&ob, '}')
+    }
+    try http.json(response, 200, strings.text(&ob))
   }
 }
 
@@ -981,46 +1640,61 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 400, "invalid issue number (digits only)")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
-      return
-    }
-    script := `
-import sys, subprocess, json
-d, num, action, body, val = sys.argv[1:6]
-def gh(*args):
-    r = subprocess.run(["gh", *args], cwd=d, capture_output=True, text=True, timeout=20)
-    return r.returncode, (r.stdout + "\n" + r.stderr).strip()
 
-if action == "comment":
-    rc, out = gh("issue", "comment", num, "--body", body)
-elif action == "close":
-    args = ["issue", "close", num]
-    if body: args += ["--comment", body]
-    rc, out = gh(*args)
-elif action == "reopen":
-    rc, out = gh("issue", "reopen", num)
-elif action == "add_label":
-    rc, out = gh("issue", "edit", num, "--add-label", val)
-elif action == "remove_label":
-    rc, out = gh("issue", "edit", num, "--remove-label", val)
-elif action == "add_assignee":
-    rc, out = gh("issue", "edit", num, "--add-assignee", val)
-elif action == "remove_assignee":
-    rc, out = gh("issue", "edit", num, "--remove-assignee", val)
-else:
-    rc, out = 1, "unknown action"
-print(json.dumps({"ok": rc == 0, "output": out[:1000], "error": "" if rc == 0 else out[:1000]}))
-`
-    argv: [8]str = [py, "-c", script, dir, clean_num, req.action, req.body, req.value]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "issue mutation failed")
-      return
+    rc: u32 = 1
+    out := "unknown action"
+    if req.action == "comment" {
+      a: [5]str = ["issue", "comment", clean_num, "--body", req.body]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "close" {
+      if req.body.len > 0 {
+        a: [5]str = ["issue", "close", clean_num, "--comment", req.body]
+        c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+        rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+      } else {
+        a: [3]str = ["issue", "close", clean_num]
+        c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+        rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+      }
+    } else if req.action == "reopen" {
+      a: [3]str = ["issue", "reopen", clean_num]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "add_label" {
+      a: [5]str = ["issue", "edit", clean_num, "--add-label", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "remove_label" {
+      a: [5]str = ["issue", "edit", clean_num, "--remove-label", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "add_assignee" {
+      a: [5]str = ["issue", "edit", clean_num, "--add-assignee", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
+    } else if req.action == "remove_assignee" {
+      a: [5]str = ["issue", "edit", clean_num, "--remove-assignee", req.value]
+      c := gpi_run_gh(dir, a[..], 128 * KiB, 20)
+      rc = c.exit.code
+      out = gpi_combine_out_err(c.output, c.errors)
     }
-    out_body := strings.trim(cap.output)
-    if out_body.len == 0 { out_body = `{"ok":false}` }
-    try http.json(response, 200, out_body)
+
+    trimmed := truncate_utf8_bytes(out, 1000)
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    json.field(&w, "ok", rc == 0)
+    json.field(&w, "output", trimmed)
+    json.field(&w, "error", if rc == 0 { "" } else { trimmed })
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
 }
 
@@ -1035,86 +1709,229 @@ struct FileOpRequest {
   new_path: str,
 }
 
+struct TreeGitEntry {
+  path: str,
+  code: str,
+}
+
+struct TreeDirItem {
+  name: str,
+  rel: str,
+  is_dir: bool,
+  size: u64,
+  git_status: str,
+}
+
+fn gpi_cmp_ascii_ci(a: str, b: str) i32 {
+  n := if a.len < b.len { a.len } else { b.len }
+  for i in 0..n {
+    ca := diag_ascii_lower_byte(a[i])
+    cb := diag_ascii_lower_byte(b[i])
+    if ca < cb { return -1 }
+    if ca > cb { return 1 }
+  }
+  if a.len < b.len { return -1 }
+  if a.len > b.len { return 1 }
+  return 0
+}
+
 fn api_files_tree_dir(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
-    sub := qparam(request, "sub", "")
+    sub_raw := qparam(request, "sub", "")
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    if sub.len > 0 && (!is_safe_rel_path(sub) || is_sensitive_rel_path(sub)) {
+    if sub_raw.len > 0 && (!is_safe_rel_path(sub_raw) || is_sensitive_rel_path(sub_raw)) {
       try send_api_error(response, 403, "protected directory path")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"entries":[]}`)
+    root := canonical_path(if dir.len > 0 { dir } else { "." })
+    sub := strings.trim(sub_raw)
+    for sub.len > 0 && sub[0] == '/' { sub = sub[1..] }
+    for sub.len > 0 && sub[sub.len - 1] == '/' { sub = sub[..sub.len - 1] }
+    target_join := if sub.len > 0 { strings.format("{}/{}", trim_trailing_slash(root), sub) } else { root }
+    target := canonical_path(target_join)
+    tmeta := fs.metadata(target) catch fs.Metadata{}
+    if root.len == 0 || target.len == 0 || !gpi_is_within(root, target) || !fs.is_directory(tmeta) {
+      try http.json(response, 200, `{"entries":[],"error":"invalid directory"}`)
       return
     }
-    script := `
-import sys, os, subprocess, json
-root = os.path.realpath(sys.argv[1] or ".")
-sub = sys.argv[2].strip("/")
-target = os.path.realpath(os.path.join(root, sub)) if sub else root
-try:
-    inside = os.path.commonpath([root, target]) == root
-except ValueError:
-    inside = False
-if not inside or not os.path.isdir(target):
-    print(json.dumps({"entries": [], "error": "invalid directory"}))
-    sys.exit(0)
 
-# Git status map (relative to root)
-git_status = {}
-try:
-    r = subprocess.run(["git", "-C", root, "status", "--porcelain", "-uall"], capture_output=True, text=True, timeout=5)
-    if r.returncode == 0:
-        for ln in r.stdout.splitlines():
-            if len(ln) < 4: continue
-            code = ln[:2].strip()
-            fp = ln[3:].strip().strip('"')
-            if " -> " in fp: fp = fp.split(" -> ")[-1]
-            git_status[fp] = code
-            # Mark ancestor directories
-            parts = fp.split("/")
-            for i in range(1, len(parts)):
-                dp = "/".join(parts[:i])
-                if dp not in git_status:
-                    git_status[dp] = "M"
-except Exception:
-    pass
-
-skip = {".git", "node_modules", ".duet"}
-entries = []
-for name in sorted(os.listdir(target), key=lambda n: (not os.path.isdir(os.path.join(target, n)), n.lower())):
-    if name in skip: continue
-    full = os.path.join(target, name)
-    rel = os.path.relpath(full, root).replace("\\", "/")
-    is_dir = os.path.isdir(full)
-    sz = 0
-    try:
-        if not is_dir: sz = os.path.getsize(full)
-    except Exception:
-        pass
-    entries.append({
-        "name": name,
-        "path": rel,
-        "is_dir": is_dir,
-        "size": sz,
-        "git_status": git_status.get(rel, ""),
-    })
-print(json.dumps({"entries": entries, "dir": sub, "total": len(entries)}))
-`
-    argv: [5]str = [py, "-c", script, dir, sub]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"entries":[]}`)
-      return
+    // Git status map (relative to root)
+    gs_map := #alloc([]TreeGitEntry, 2048)
+    gs_cnt: usize = 0
+    a_st: [3]str = ["status", "--porcelain", "-uall"]
+    c_st := gpi_run_git(root, a_st[..], 512 * KiB, 5)
+    if c_st.exit.code == 0 {
+      pos: usize = 0
+      for pos < c_st.output.len && gs_cnt < 2048 {
+        nl := pos
+        for nl < c_st.output.len && c_st.output[nl] != '\n' { nl += 1 }
+        ln := c_st.output[pos..nl]
+        pos = if nl < c_st.output.len { nl + 1 } else { c_st.output.len }
+        if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1] }
+        if ln.len < 4 { continue }
+        code := strings.trim(ln[..2])
+        fp := strings.trim(ln[3..])
+        if fp.len >= 2 && fp[0] == '"' && fp[fp.len - 1] == '"' {
+          fp = fp[1..fp.len - 1]
+        }
+        arrow := strings.find(fp, " -> ") catch 0
+        if arrow > 0 && arrow + 4 < fp.len {
+          fp = fp[arrow + 4..]
+          if fp.len >= 2 && fp[0] == '"' && fp[fp.len - 1] == '"' {
+            fp = fp[1..fp.len - 1]
+          }
+        }
+        if fp.len == 0 { continue }
+        // Insert/overwrite exact entry
+        found_exact := false
+        for gi in 0..gs_cnt {
+          if gs_map[gi].path == fp {
+            gs_map[gi].code = code
+            found_exact = true
+            break
+          }
+        }
+        if !found_exact && gs_cnt < 2048 {
+          gs_map[gs_cnt] = TreeGitEntry{ path: fp, code: code }
+          gs_cnt += 1
+        }
+        // Mark ancestor directories as "M"
+        for ci in 0..fp.len {
+          if fp[ci] == '/' && ci > 0 {
+            dp := fp[..ci]
+            has_dp := false
+            for gi in 0..gs_cnt {
+              if gs_map[gi].path == dp {
+                has_dp = true
+                break
+              }
+            }
+            if !has_dp && gs_cnt < 2048 {
+              gs_map[gs_cnt] = TreeGitEntry{ path: dp, code: "M" }
+              gs_cnt += 1
+            }
+          }
+        }
+      }
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"entries":[]}` }
+
+    items := #alloc([]TreeDirItem, 1024)
+    item_cnt: usize = 0
+    ents := fs.list(target) catch empty_dir_entries()
+    for e in ents {
+      if item_cnt >= 1024 { break }
+      if e.name.len == 0 || e.name == "." || e.name == ".." || e.name == ".git" || e.name == "node_modules" || e.name == ".duet" {
+        continue
+      }
+      rel := if sub.len > 0 { strings.format("{}/{}", sub, e.name) } else { e.name }
+      is_dir := false
+      sz: u64 = 0
+      region stat_scratch {
+        full := strings.format("{}/{}", trim_trailing_slash(target), e.name)
+        meta := fs.metadata(full) catch fs.Metadata{}
+        is_dir = fs.is_directory(meta)
+        if !is_dir { sz = meta.size }
+      }
+      gstat := ""
+      for gi in 0..gs_cnt {
+        if gs_map[gi].path == rel {
+          gstat = gs_map[gi].code
+          break
+        }
+      }
+      items[item_cnt] = TreeDirItem{
+        name: e.name,
+        rel: rel,
+        is_dir: is_dir,
+        size: sz,
+        git_status: gstat,
+      }
+      item_cnt += 1
+    }
+
+    // Sort dirs first, then case-insensitive name
+    for i in 1..item_cnt {
+      key := items[i]
+      j := i
+      for j > 0 {
+        prev := items[j - 1]
+        swap := false
+        if key.is_dir && !prev.is_dir {
+          swap = true
+        } else if key.is_dir == prev.is_dir && gpi_cmp_ascii_ci(key.name, prev.name) < 0 {
+          swap = true
+        }
+        if !swap { break }
+        items[j] = prev
+        j -= 1
+      }
+      items[j] = key
+    }
+
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.key(&w, "entries")
+    json.array_begin(&w)
+    for i in 0..item_cnt {
+      it := &items[i]
+      json.object_begin(&w)
+      json.field(&w, "name", it.name)
+      json.field(&w, "path", it.rel)
+      json.field(&w, "is_dir", it.is_dir)
+      json.field(&w, "size", #cast(i64, it.size))
+      json.field(&w, "git_status", it.git_status)
+      json.object_end(&w)
+    }
+    json.array_end(&w)
+    json.field(&w, "dir", sub)
+    json.field(&w, "total", #cast(i64, item_cnt))
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"entries":[]}`
     try http.json(response, 200, body)
   }
+}
+
+fn gpi_has_blocked_file_op_segment(rel: str) bool {
+  if rel.len == 0 { return true }
+  start: usize = 0
+  seg_count: usize = 0
+  for i in 0..rel.len + 1 {
+    if i == rel.len || rel[i] == '/' || rel[i] == '\\' {
+      if i > start {
+        seg := rel[start..i]
+        seg_count += 1
+        if seg == ".." ||
+          (seg.len == 4 && diag_starts_with_ci(seg, 0, ".git")) ||
+          (seg.len == 3 && diag_starts_with_ci(seg, 0, ".jj")) ||
+          (seg.len == 5 && diag_starts_with_ci(seg, 0, ".duet")) ||
+          (seg.len == 8 && diag_starts_with_ci(seg, 0, "duet.dcf"))
+        {
+          return true
+        }
+      }
+      start = i + 1
+    }
+  }
+  return seg_count == 0
+}
+
+fn gpi_safe_file_op_target(root: str, raw_rel: str) str in region {
+  rel := raw_rel
+  for rel.len > 0 && rel[0] == '/' { rel = rel[1..] }
+  if gpi_has_blocked_file_op_segment(rel) { return "" }
+  joined := strings.format("{}/{}", trim_trailing_slash(root), rel)
+  real := canonical_parent_path(joined)
+  if real.len == 0 { return "" }
+  r_norm := trim_trailing_slash(root)
+  t_norm := trim_trailing_slash(real)
+  if t_norm == r_norm || !gpi_is_within(r_norm, t_norm) { return "" }
+  real_rel := t_norm[r_norm.len + 1..]
+  if gpi_has_blocked_file_op_segment(real_rel) { return "" }
+  return joined
 }
 
 fn api_files_ops(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -1136,64 +1953,73 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 400, "invalid or protected destination path")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
+    root := canonical_path(dir)
+    if root.len == 0 {
+      try http.json(response, 200, `{"ok":false,"error":"invalid workspace root"}`)
       return
     }
-    script := `
-import sys, os, shutil, json
-root = os.path.realpath(sys.argv[1] or ".")
-action, p1, p2 = sys.argv[2], sys.argv[3].lstrip("/"), sys.argv[4].lstrip("/")
-def safe_target(rel):
-    parts = [p for p in rel.replace("\\", "/").split("/") if p]
-    blocked = {".git", ".jj", ".duet", "duet.dcf"}
-    if not parts or ".." in parts or any(p.lower() in blocked for p in parts):
-        return None
-    joined = os.path.join(root, rel)
-    real = os.path.realpath(joined)
-    try:
-        if os.path.commonpath([root, real]) != root or real == root:
-            return None
-        real_parts = [p for p in os.path.relpath(real, root).replace("\\", "/").split("/") if p]
-        if any(p.lower() in blocked for p in real_parts):
-            return None
-    except ValueError:
-        return None
-    return joined
-full1 = safe_target(p1)
-if not full1:
-    print(json.dumps({"ok": False, "error": "path outside workspace"}))
-    sys.exit(0)
-try:
-    if action == "create_file":
-        os.makedirs(os.path.dirname(full1), exist_ok=True)
-        with open(full1, "a"): pass
-    elif action == "create_dir":
-        os.makedirs(full1, exist_ok=True)
-    elif action == "rename":
-        full2 = safe_target(p2)
-        if not full2:
-            print(json.dumps({"ok": False, "error": "new_path outside workspace"}))
-            sys.exit(0)
-        os.makedirs(os.path.dirname(full2), exist_ok=True)
-        os.rename(full1, full2)
-    elif action == "delete":
-        if os.path.islink(full1): os.unlink(full1)
-        elif os.path.isdir(full1): shutil.rmtree(full1)
-        elif os.path.exists(full1): os.remove(full1)
-    print(json.dumps({"ok": True}))
-except Exception as e:
-    print(json.dumps({"ok": False, "error": str(e)}))
-`
-    argv: [7]str = [py, "-c", script, dir, req.action, req.path, req.new_path]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "file op failed")
+    full1 := gpi_safe_file_op_target(root, req.path)
+    if full1.len == 0 {
+      try http.json(response, 200, `{"ok":false,"error":"path outside workspace"}`)
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
-    try http.json(response, 200, body)
+
+    ok := true
+    err_msg := ""
+    if req.action == "create_file" {
+      parent := diag_path_dirname(full1)
+      if parent.len > 0 { _ = fs.make_directory_all(parent) catch {} }
+      if !fs.exists(full1) {
+        fs.write_text(full1, "") catch {
+          ok = false
+          err_msg = "failed to create file"
+        }
+      }
+    } else if req.action == "create_dir" {
+      fs.make_directory_all(full1) catch {
+        ok = false
+        err_msg = "failed to create directory"
+      }
+    } else if req.action == "rename" {
+      full2 := gpi_safe_file_op_target(root, req.new_path)
+      if full2.len == 0 {
+        try http.json(response, 200, `{"ok":false,"error":"new_path outside workspace"}`)
+        return
+      }
+      parent2 := diag_path_dirname(full2)
+      if parent2.len > 0 { _ = fs.make_directory_all(parent2) catch {} }
+      fs.rename(full1, full2) catch {
+        ok = false
+        err_msg = "failed to rename path"
+      }
+    } else if req.action == "delete" {
+      lmeta := fs.link_metadata(full1) catch fs.Metadata{}
+      if fs.is_symbolic_link(lmeta) {
+        fs.remove(full1) catch {
+          ok = false
+          err_msg = "failed to unlink symlink"
+        }
+      } else if fs.is_directory(lmeta) {
+        remove_dir_recursive(full1, 0)
+      } else if fs.exists(full1) {
+        fs.remove(full1) catch {
+          ok = false
+          err_msg = "failed to remove file"
+        }
+      }
+    } else {
+      ok = false
+      err_msg = "unsupported file op"
+    }
+
+    w := json.region_writer(256)
+    json.object_begin(&w)
+    json.field(&w, "ok", ok)
+    if !ok && err_msg.len > 0 {
+      json.field(&w, "error", err_msg)
+    }
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
 }
 
@@ -1525,47 +2351,177 @@ struct DeviceActionRequest {
   package_id: str,
 }
 
+fn gpi_is_safe_device_serial(s: str) bool {
+  if s.len == 0 { return true }
+  if s[0] == '-' { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn gpi_is_safe_keycode(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn gpi_is_safe_avd_name(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn gpi_is_safe_pkg_id(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn gpi_is_safe_http_url_nospace(s: str) bool {
+  if !strings.starts_with(s, "http://") && !strings.starts_with(s, "https://") { return false }
+  for i in 0..s.len {
+    c := s[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return false }
+  }
+  return true
+}
+
+fn gpi_capture_binary_timeout(exe: str, argv: []str, output_limit: usize, timeout_secs: i64) process.Captured!io.IoErr in region {
+  dev_null_open := false
+  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  if fs.is_open(&dev_null) { dev_null_open = true }
+  defer {
+    if dev_null_open { fs.close(&dev_null) }
+  }
+  in_redir := process.Redirect{}
+  if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
+  env := inherit_environment()
+  return try process.capture(
+    exe,
+    argv,
+    process.Options{
+      input: in_redir,
+      environment: env,
+      directory: ".",
+      group: true,
+    },
+    process.CaptureOptions{
+      timeout: timeout_secs * time.Second,
+      output_limit: output_limit,
+      error_limit: 64 * KiB,
+    },
+  )
+}
+
 fn api_devices_list(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try http.json(response, 200, `{"devices":[],"adb_available":false}`)
-      return
+    adb := process.find_executable("adb") catch ""
+    em := process.find_executable("emulator") catch ""
+
+    w := json.region_writer(2048)
+    json.object_begin(&w)
+    json.key(&w, "devices")
+    json.array_begin(&w)
+    if adb.len > 0 {
+      argv: [3]str = [adb, "devices", "-l"]
+      cap := run_lab_cmd_timeout(adb, argv[..], ".", 64 * KiB, 5) catch { break CmdCaptured{} }
+      // Skip header line
+      pos := strings.find_byte(cap.output, '\n') catch cap.output.len
+      if pos < cap.output.len { pos += 1 }
+      for pos < cap.output.len {
+        nl := pos
+        for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
+        ln := strings.trim(cap.output[pos..nl])
+        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if ln.len == 0 { continue }
+        lp: usize = 0
+        serial := diag_next_ws_token(ln, &lp)
+        state := diag_next_ws_token(ln, &lp)
+        if serial.len == 0 || (state != "device" && state != "offline" && state != "unauthorized") { continue }
+        model := serial
+        for lp < ln.len {
+          tok := diag_next_ws_token(ln, &lp)
+          if tok.len == 0 { break }
+          if strings.starts_with(tok, "model:") && tok.len > 6 {
+            model = tok[6..]
+            break
+          }
+        }
+        region name_scratch {
+          nb := strings.make_builder(model.len)
+          for i in 0..model.len {
+            strings.push_byte(&nb, if model[i] == '_' { ' ' } else { model[i] })
+          }
+          json.object_begin(&w)
+          json.field(&w, "id", serial)
+          json.field(&w, "name", strings.text(&nb))
+          json.field(&w, "platform", "android")
+          json.field(&w, "kind", if strings.starts_with(serial, "emulator-") { "emulator" } else { "physical" })
+          json.field(&w, "state", if state == "device" { "running" } else { state })
+          json.field(&w, "source", "local")
+          json.object_end(&w)
+        }
+      }
     }
-    script := `
-import shutil, subprocess, json
-adb = shutil.which("adb")
-em = shutil.which("emulator")
-devices = []
-if adb:
-    r = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=5)
-    for ln in r.stdout.splitlines()[1:]:
-        parts = ln.split()
-        if len(parts) >= 2 and parts[1] in ("device", "offline", "unauthorized"):
-            serial, state = parts[0], parts[1]
-            model = next((p.split(":",1)[1] for p in parts[2:] if p.startswith("model:")), serial)
-            devices.append({
-                "id": serial,
-                "name": model.replace("_", " "),
-                "platform": "android",
-                "kind": "emulator" if serial.startswith("emulator-") else "physical",
-                "state": "running" if state == "device" else state,
-                "source": "local",
-            })
-avds = []
-if em:
-    r = subprocess.run([em, "-list-avds"], capture_output=True, text=True, timeout=5)
-    avds = [a.strip() for a in r.stdout.splitlines() if a.strip()]
-print(json.dumps({"devices": devices, "avds": avds, "adb_available": bool(adb), "emulator_available": bool(em)}))
-`
-    argv: [3]str = [py, "-c", script]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"devices":[],"adb_available":false}`)
-      return
+    json.array_end(&w)
+
+    json.key(&w, "avds")
+    json.array_begin(&w)
+    if em.len > 0 {
+      argv: [2]str = [em, "-list-avds"]
+      cap := run_lab_cmd_timeout(em, argv[..], ".", 64 * KiB, 5) catch { break CmdCaptured{} }
+      pos: usize = 0
+      for pos < cap.output.len {
+        nl := pos
+        for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
+        a := strings.trim(cap.output[pos..nl])
+        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if a.len > 0 { json.text(&w, a) }
+      }
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"devices":[],"adb_available":false}` }
+    json.array_end(&w)
+
+    json.field(&w, "adb_available", adb.len > 0)
+    json.field(&w, "emulator_available", em.len > 0)
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"devices":[],"adb_available":false}`
     try http.json(response, 200, body)
+  }
+}
+
+fn gpi_run_adb(adb: str, serial: str, extra: []const str, timeout_secs: i64) CmdCaptured in region {
+  argv: [16]str
+  argc: usize = 0
+  argv[argc] = adb
+  argc += 1
+  if serial.len > 0 {
+    argv[argc] = "-s"
+    argc += 1
+    argv[argc] = serial
+    argc += 1
+  }
+  for i in 0..extra.len {
+    if argc >= 16 { break }
+    argv[argc] = extra[i]
+    argc += 1
+  }
+  return run_lab_cmd_timeout(adb, argv[..argc], ".", 256 * KiB, timeout_secs) catch {
+    break CmdCaptured{ output: "", errors: "adb command failed", exit: process.Exit{ code: 1, finished: true } }
   }
 }
 
@@ -1575,94 +2531,149 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
-      try send_api_error(response, 500, "python3 not found")
+    if req.action == "boot_avd" {
+      avd_name := if req.value.len > 0 { req.value } else { req.package_id }
+      if !gpi_is_safe_avd_name(avd_name) {
+        try http.json(response, 200, `{"ok":false,"error":"invalid AVD name"}`)
+        return
+      }
+      emu := process.find_executable("emulator") catch ""
+      if emu.len == 0 {
+        try http.json(response, 200, `{"ok":false,"error":"Android emulator binary not found in PATH"}`)
+        return
+      }
+      argv: [3]str = [emu, "-avd", avd_name]
+      spawn_detached_no_zombie(emu, argv[..]) catch {
+        try http.json(response, 200, `{"ok":false,"error":"failed to start emulator"}`)
+        return
+      }
+      w := json.region_writer(256)
+      json.object_begin(&w)
+      json.field(&w, "ok", true)
+      json.field(&w, "output", strings.format("Starting emulator {}", avd_name))
+      json.object_end(&w)
+      try http.json(response, 200, json.finish(&w) catch `{"ok":true}`)
       return
     }
-    xs := strings.format("{}", req.x)
-    ys := strings.format("{}", req.y)
-    x2s := strings.format("{}", req.x2)
-    y2s := strings.format("{}", req.y2)
-    script := `
-import sys, re, shlex, shutil, subprocess, json, base64
-serial, action, x, y, x2, y2, val, pkg = sys.argv[1:9]
-adb = shutil.which("adb")
-if not adb:
-    print(json.dumps({"ok": False, "error": "adb not installed"}))
-    sys.exit(0)
-if serial and (serial.startswith("-") or not re.match(r"^[A-Za-z0-9._:-]+$", serial)):
-    print(json.dumps({"ok": False, "error": "invalid device serial"}))
-    sys.exit(0)
-base = [adb] + (["-s", serial] if serial else [])
-if action == "screenshot":
-    r = subprocess.run(base + ["exec-out", "screencap", "-p"], capture_output=True, timeout=10)
-    if r.returncode == 0 and r.stdout:
-        print(json.dumps({"ok": True, "image_b64": base64.b64encode(r.stdout).decode("ascii")}))
-    else:
-        print(json.dumps({"ok": False, "error": r.stderr.decode("utf-8", "ignore")}))
-elif action == "tap":
-    r = subprocess.run(base + ["shell", "input", "tap", str(int(x)), str(int(y))], capture_output=True, text=True, timeout=8)
-    print(json.dumps({"ok": r.returncode == 0}))
-elif action == "swipe":
-    r = subprocess.run(base + ["shell", "input", "swipe", str(int(x)), str(int(y)), str(int(x2)), str(int(y2)), "250"], capture_output=True, text=True, timeout=8)
-    print(json.dumps({"ok": r.returncode == 0}))
-elif action == "key":
-    kmap = {"home": "3", "back": "4", "recents": "187", "power": "26", "rotate": "26"}
-    kc = kmap.get(val, val or "3")
-    if not re.match(r"^[A-Z0-9_]+$", kc):
-        print(json.dumps({"ok": False, "error": "invalid keycode"}))
-        sys.exit(0)
-    r = subprocess.run(base + ["shell", "input", "keyevent", shlex.quote(kc)], capture_output=True, text=True, timeout=8)
-    print(json.dumps({"ok": r.returncode == 0}))
-elif action == "url":
-    if not re.match(r"^https?://[^\s]+$", val or ""):
-        print(json.dumps({"ok": False, "error": "url must start with http:// or https://"}))
-        sys.exit(0)
-    r = subprocess.run(base + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shlex.quote(val)], capture_output=True, text=True, timeout=10)
-    print(json.dumps({"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()}))
-elif action == "boot_avd":
-    avd_name = val or pkg
-    if not re.match(r"^[A-Za-z0-9._-]+$", avd_name or ""):
-        print(json.dumps({"ok": False, "error": "invalid AVD name"}))
-        sys.exit(0)
-    emu = shutil.which("emulator")
-    if not emu:
-        print(json.dumps({"ok": False, "error": "Android emulator binary not found in PATH"}))
-        sys.exit(0)
-    subprocess.Popen([emu, "-avd", avd_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    print(json.dumps({"ok": True, "output": f"Starting emulator {avd_name}"}))
-elif action == "launch":
-    target_pkg = pkg or val
-    if not re.match(r"^[A-Za-z0-9._]+$", target_pkg or ""):
-        print(json.dumps({"ok": False, "error": "invalid Android package id"}))
-        sys.exit(0)
-    r = subprocess.run(base + ["shell", "monkey", "-p", shlex.quote(target_pkg), "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, timeout=10)
-    print(json.dumps({"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()}))
-elif action == "stop":
-    target_pkg = pkg or val
-    if not re.match(r"^[A-Za-z0-9._]+$", target_pkg or ""):
-        print(json.dumps({"ok": False, "error": "invalid Android package id"}))
-        sys.exit(0)
-    r = subprocess.run(base + ["shell", "am", "force-stop", shlex.quote(target_pkg)], capture_output=True, text=True, timeout=10)
-    print(json.dumps({"ok": r.returncode == 0}))
-elif action in ("dark", "light"):
-    mode = "yes" if action == "dark" else "no"
-    r = subprocess.run(base + ["shell", "cmd", "uimode", "night", mode], capture_output=True, text=True, timeout=8)
-    print(json.dumps({"ok": r.returncode == 0}))
-elif action == "logcat":
-    r = subprocess.run(base + ["logcat", "-d", "-t", "80"], capture_output=True, text=True, timeout=8)
-    print(json.dumps({"ok": r.returncode == 0, "output": r.stdout[-12000:]}))
-else:
-    print(json.dumps({"ok": False, "error": f"unknown action {action}"}))
-`
-    argv: [11]str = [py, "-c", script, req.serial, req.action, xs, ys, x2s, y2s, req.value, req.package_id]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try send_api_error(response, 500, "device action failed")
+
+    adb := process.find_executable("adb") catch ""
+    if adb.len == 0 {
+      try http.json(response, 200, `{"ok":false,"error":"adb not installed"}`)
       return
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"ok":false}` }
-    try http.json(response, 200, body)
+    if !gpi_is_safe_device_serial(req.serial) {
+      try http.json(response, 200, `{"ok":false,"error":"invalid device serial"}`)
+      return
+    }
+
+    if req.action == "screenshot" {
+      argv: [6]str
+      argc: usize = 0
+      argv[argc] = adb
+      argc += 1
+      if req.serial.len > 0 {
+        argv[argc] = "-s"
+        argc += 1
+        argv[argc] = req.serial
+        argc += 1
+      }
+      argv[argc] = "exec-out"
+      argc += 1
+      argv[argc] = "screencap"
+      argc += 1
+      argv[argc] = "-p"
+      argc += 1
+      cap := gpi_capture_binary_timeout(adb, argv[..argc], 16 * MiB, 10) catch {
+        try http.json(response, 200, `{"ok":false,"error":"screencap failed"}`)
+        return
+      }
+      if cap.exit.code == 0 && cap.output.len > 0 {
+        b64 := encode_base64(strings.from_bytes(cap.output))
+        w := json.region_writer(b64.len + 64)
+        json.object_begin(&w)
+        json.field(&w, "ok", true)
+        json.field(&w, "image_b64", b64)
+        json.object_end(&w)
+        try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
+      } else {
+        w := json.region_writer(512)
+        json.object_begin(&w)
+        json.field(&w, "ok", false)
+        json.field(&w, "error", truncate_utf8_bytes(strings.from_bytes(cap.errors), 500))
+        json.object_end(&w)
+        try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
+      }
+      return
+    }
+
+    w := json.region_writer(1024)
+    json.object_begin(&w)
+    if req.action == "tap" {
+      a: [5]str = ["shell", "input", "tap", strings.format("{}", req.x), strings.format("{}", req.y)]
+      c := gpi_run_adb(adb, req.serial, a[..], 8)
+      json.field(&w, "ok", c.exit.code == 0)
+    } else if req.action == "swipe" {
+      a: [8]str = ["shell", "input", "swipe", strings.format("{}", req.x), strings.format("{}", req.y), strings.format("{}", req.x2), strings.format("{}", req.y2), "250"]
+      c := gpi_run_adb(adb, req.serial, a[..], 8)
+      json.field(&w, "ok", c.exit.code == 0)
+    } else if req.action == "key" {
+      kc := req.value
+      if kc == "home" || kc.len == 0 { kc = "3" }
+      else if kc == "back" { kc = "4" }
+      else if kc == "recents" { kc = "187" }
+      else if kc == "power" || kc == "rotate" { kc = "26" }
+      if !gpi_is_safe_keycode(kc) {
+        try http.json(response, 200, `{"ok":false,"error":"invalid keycode"}`)
+        return
+      }
+      a: [4]str = ["shell", "input", "keyevent", process.shell_quote(kc)]
+      c := gpi_run_adb(adb, req.serial, a[..], 8)
+      json.field(&w, "ok", c.exit.code == 0)
+    } else if req.action == "url" {
+      if !gpi_is_safe_http_url_nospace(req.value) {
+        try http.json(response, 200, `{"ok":false,"error":"url must start with http:// or https://"}`)
+        return
+      }
+      a: [7]str = ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", process.shell_quote(req.value)]
+      c := gpi_run_adb(adb, req.serial, a[..], 10)
+      json.field(&w, "ok", c.exit.code == 0)
+      json.field(&w, "output", gpi_combine_out_err(c.output, c.errors))
+    } else if req.action == "launch" {
+      target_pkg := if req.package_id.len > 0 { req.package_id } else { req.value }
+      if !gpi_is_safe_pkg_id(target_pkg) {
+        try http.json(response, 200, `{"ok":false,"error":"invalid Android package id"}`)
+        return
+      }
+      a: [7]str = ["shell", "monkey", "-p", process.shell_quote(target_pkg), "-c", "android.intent.category.LAUNCHER", "1"]
+      c := gpi_run_adb(adb, req.serial, a[..], 10)
+      json.field(&w, "ok", c.exit.code == 0)
+      json.field(&w, "output", gpi_combine_out_err(c.output, c.errors))
+    } else if req.action == "stop" {
+      target_pkg := if req.package_id.len > 0 { req.package_id } else { req.value }
+      if !gpi_is_safe_pkg_id(target_pkg) {
+        try http.json(response, 200, `{"ok":false,"error":"invalid Android package id"}`)
+        return
+      }
+      a: [4]str = ["shell", "am", "force-stop", process.shell_quote(target_pkg)]
+      c := gpi_run_adb(adb, req.serial, a[..], 10)
+      json.field(&w, "ok", c.exit.code == 0)
+    } else if req.action == "dark" || req.action == "light" {
+      mode := if req.action == "dark" { "yes" } else { "no" }
+      a: [5]str = ["shell", "cmd", "uimode", "night", mode]
+      c := gpi_run_adb(adb, req.serial, a[..], 8)
+      json.field(&w, "ok", c.exit.code == 0)
+    } else if req.action == "logcat" {
+      a: [4]str = ["logcat", "-d", "-t", "80"]
+      c := gpi_run_adb(adb, req.serial, a[..], 8)
+      tail := c.output
+      if tail.len > 12000 { tail = tail[tail.len - 12000..] }
+      json.field(&w, "ok", c.exit.code == 0)
+      json.field(&w, "output", tail)
+    } else {
+      json.field(&w, "ok", false)
+      json.field(&w, "error", strings.format("unknown action {}", req.action))
+    }
+    json.object_end(&w)
+    try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
 }

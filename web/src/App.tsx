@@ -22,6 +22,23 @@ import {
   saveKeybinds,
 } from "./keybinds";
 import { attachModalFocusTrap } from "./modalFocus";
+import {
+  applyConsumeOrExpelWindow,
+  applyConsumeRightColumn,
+  applyExpelPane,
+  applyMoveColumn,
+  applyMovePaneInColumn,
+  applyMoveWorkspaceOrder,
+  applyMoveWorkspaceTo,
+  applyReorderColumnByDrop,
+  applyToggleColumnTabbed,
+  normalizeWorkspaceSlug,
+} from "./stripLayoutOps";
+import {
+  LIVE_EVENTS_CAP,
+  mergeIntoEventsAndSteps as mergeStreamBatch,
+  shallowRecordEquals,
+} from "./streamMerge";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   BASE_WORKSPACES,
@@ -1499,17 +1516,6 @@ function AppMain() {
     return map;
   });
 
-  const shallowRecordEquals = (a: Record<string, string>, b: Record<string, string>) => {
-    const aKeys = Object.keys(a);
-    const bKeys = Object.keys(b);
-    if (aKeys.length !== bKeys.length) return false;
-    for (let i = 0; i < aKeys.length; i++) {
-      const k = aKeys[i];
-      if (a[k] !== b[k]) return false;
-    }
-    return true;
-  };
-
   const liveStatusById = createMemo<Record<string, string>>(
     () => {
       void runStatusVersion();
@@ -2412,6 +2418,87 @@ function AppMain() {
     } else {
       focusColumn(existing[existing.length - 1].id, name);
     }
+  };
+
+  let startNavRenameWsFn: ((ws: string) => void) | null = null;
+
+  const renameWorkspace = (oldWs: string, rawNewName: string) => {
+    if (!oldWs || oldWs === HOME_WS) {
+      showError("Home cannot be renamed.");
+      return;
+    }
+    const nextWs = normalizeWorkspaceSlug(rawNewName);
+    if (!nextWs || nextWs === HOME_WS) {
+      showError("Enter a valid workspace name.");
+      return;
+    }
+    if (nextWs === oldWs) return;
+    if (workspaces().includes(nextWs)) {
+      showError(`Workspace /${nextWs} already exists.`);
+      return;
+    }
+
+    const oldDir = workspaceDirs()[oldWs] || "";
+    const oldCols = columnsByWs()[oldWs] ?? [];
+    const oldFocus = focusedColByWs()[oldWs] ?? "";
+    const oldPreset = workspacePresets()[oldWs];
+
+    setWorkspaces((prev) => prev.map((w) => (w === oldWs ? nextWs : w)));
+    setWorkspaceDirs((prev) => {
+      const next = { ...prev };
+      if (oldDir) next[nextWs] = oldDir;
+      delete next[oldWs];
+      return next;
+    });
+    if (oldPreset) {
+      setWorkspacePresets((prev) => {
+        const next = { ...prev, [nextWs]: oldPreset };
+        delete next[oldWs];
+        return next;
+      });
+    }
+    setColumnsByWs((prev) => {
+      const next = { ...prev };
+      next[nextWs] = oldCols;
+      delete next[oldWs];
+      return next;
+    });
+    if (oldFocus) {
+      setFocusedColByWs((prev) => {
+        const next = { ...prev, [nextWs]: oldFocus };
+        delete next[oldWs];
+        return next;
+      });
+    }
+    if (activeWorkspace() === oldWs) {
+      setActiveWorkspace(nextWs);
+    }
+
+    // Retarget runs assigned to oldWs both locally and on the server
+    const affectedRunIds: string[] = [];
+    setRuns((prev) =>
+      prev.map((r) => {
+        if ((r.workspace || "main") !== oldWs) return r;
+        affectedRunIds.push(r.id);
+        return { ...r, workspace: nextWs };
+      }),
+    );
+    setDetailsMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const rid of affectedRunIds) {
+        const cur = next[rid];
+        if (cur && cur.run.workspace === oldWs) {
+          changed = true;
+          next[rid] = { ...cur, run: { ...cur.run, workspace: nextWs } };
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const rid of affectedRunIds) {
+      void api.moveWorkspace(rid, nextWs, oldDir).catch(() => {});
+    }
+    showToast(`Renamed /${oldWs} → /${nextWs}`);
   };
 
   const removeWorkspace = (ws: string) => {
@@ -5357,7 +5444,7 @@ function AppMain() {
       let flushTimer: ReturnType<typeof setTimeout> | null = null;
       // Coalesce high-frequency streaming SSE events at ~30fps (~33ms) so 120-240Hz monitors
       // do not burn CPU on redundant markdown re-parses while keeping token streaming butter-smooth.
-      const LIVE_EVENTS_CAP = 600;
+      // LIVE_EVENTS_CAP imported from ./streamMerge
       const STREAM_FLUSH_MIN_MS = 33;
       const pendingStreamByRun = new Map<string, EventRecord[]>();
       let streamFlushRaf: number | null = null;
@@ -5418,76 +5505,13 @@ function AppMain() {
           steps: RunDetailResponse["steps"],
           incoming: EventRecord[],
         ) => {
-          const lastExistingId = events.length > 0 ? events[events.length - 1].id : -1;
-          const fresh: EventRecord[] = [];
-          const chunkDeltas = new Map<string, string>();
-          let latestChunkTs = 0;
-          for (const ev of incoming) {
-            if (ev.kind === "chunk") {
-              if (ev.step_id) {
-                chunkDeltas.set(ev.step_id, (chunkDeltas.get(ev.step_id) ?? "") + ev.text);
-                if (ev.ts > latestChunkTs) latestChunkTs = ev.ts;
-              }
-              continue;
-            }
-            if (ev.id <= lastExistingId && events.some((e) => e.id === ev.id)) continue;
-            fresh.push(ev);
-          }
-          if (fresh.length === 0 && chunkDeltas.size === 0) return null;
-          // Preserve exact events[] array reference on pure token chunks so eventsByStep /
-          // htmlRendersByStep / latestTasks / ActivityWindow never re-scan on streamed tokens.
-          let nextEvents = fresh.length > 0 ? events.concat(fresh) : events;
-          if (
-            fresh.length > 0 &&
-            !fullHistoryLoaded.has(runId) &&
-            nextEvents.length > LIVE_EVENTS_CAP
-          ) {
-            nextEvents = nextEvents.slice(nextEvents.length - LIVE_EVENTS_CAP);
-          }
-          let nextSteps = steps;
-          if (chunkDeltas.size > 0) {
-            const matched = new Set<string>();
-            nextSteps = steps.map((s) => {
-              const delta = chunkDeltas.get(s.step_id);
-              if (!delta) return s;
-              matched.add(s.step_id);
-              return { ...s, output: s.output + delta };
-            });
-            // Never silently drop chunks for a newly started step not yet in cur.steps:
-            // synthesize a live placeholder step and schedule a background detail reconcile.
-            if (matched.size < chunkDeltas.size) {
-              const appended = nextSteps === steps ? steps.slice() : nextSteps;
-              const ts = latestChunkTs || Date.now();
-              for (const [sid, delta] of chunkDeltas) {
-                if (matched.has(sid)) continue;
-                appended.push({
-                  run_id: runId,
-                  step_id: sid,
-                  title: sid.startsWith("steer_") ? "Reply" : "Respond",
-                  kind: "agent",
-                  provider: steps[0]?.provider || defaultProvider(),
-                  model: steps[0]?.model || "",
-                  needs: [],
-                  prompt: "",
-                  system: "",
-                  command: "",
-                  status: "running",
-                  approval_required: false,
-                  approved: true,
-                  retry_max: 0,
-                  attempt: 1,
-                  output: delta,
-                  error: "",
-                  started_at: ts,
-                  finished_at: 0,
-                  seq: appended.length + 1,
-                });
-                missingStepRuns.add(runId);
-              }
-              nextSteps = appended;
-            }
-          }
-          return { nextEvents, nextSteps };
+          const res = mergeStreamBatch(runId, events, steps, incoming, {
+            fullHistoryLoaded: fullHistoryLoaded.has(runId),
+            defaultProvider: defaultProvider(),
+          });
+          if (!res) return null;
+          if (res.synthesizedPlaceholder) missingStepRuns.add(runId);
+          return { nextEvents: res.nextEvents, nextSteps: res.nextSteps };
         };
         const hydNow = hydratedRunIds();
         let metaChanged = false;
@@ -7268,21 +7292,7 @@ function AppMain() {
 
   /** Reorder the focused window up or down inside its stacked/overlapping column. */
   const movePaneInColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const idx = list.findIndex((c) => c.id === colId);
-      if (idx < 0) return prev;
-      const col = list[idx];
-      if (col.runIds.length <= 1) return prev;
-      const cur = Math.max(0, Math.min(col.activePane ?? 0, col.runIds.length - 1));
-      const target = cur + delta;
-      if (target < 0 || target >= col.runIds.length) return prev;
-      const nextIds = [...col.runIds];
-      const [item] = nextIds.splice(cur, 1);
-      nextIds.splice(target, 0, item);
-      list[idx] = { ...col, runIds: nextIds, activePane: target };
-      return { ...prev, [ws]: list };
-    });
+    setColumnsByWs((prev) => applyMovePaneInColumn(prev, ws, colId, delta));
   };
 
   /**
@@ -7294,48 +7304,10 @@ function AppMain() {
     let nextFocusColId = colId;
     let nextFocusPaneIdx: number | null = null;
     setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const idx = list.findIndex((c) => c.id === colId);
-      if (idx < 0) return prev;
-      const col = list[idx];
-      const curPane = Math.max(0, Math.min(col.activePane ?? 0, col.runIds.length - 1));
-
-      if (col.runIds.length === 1) {
-        const targetIdx = idx + dir;
-        if (targetIdx < 0 || targetIdx >= list.length) return prev;
-        const winId = col.runIds[0];
-        const targetCol = list[targetIdx];
-        const nextRunIds = [...targetCol.runIds, winId];
-        list[targetIdx] = {
-          ...targetCol,
-          runIds: nextRunIds,
-          activePane: nextRunIds.length - 1,
-        };
-        list.splice(idx, 1);
-        nextFocusColId = targetCol.id;
-        nextFocusPaneIdx = nextRunIds.length - 1;
-        return { ...prev, [ws]: list };
-      }
-
-      // Multi-window column: expel active window to left or right as its own column
-      const winId = col.runIds[curPane];
-      const remaining = col.runIds.filter((_, i) => i !== curPane);
-      list[idx] = {
-        ...col,
-        runIds: remaining,
-        activePane: Math.min(curPane, remaining.length - 1),
-      };
-      const newColId = makeColId();
-      const insertAt = dir < 0 ? idx : idx + 1;
-      list.splice(insertAt, 0, {
-        id: newColId,
-        runIds: [winId],
-        activePane: 0,
-        width: col.width,
-      });
-      nextFocusColId = newColId;
-      nextFocusPaneIdx = 0;
-      return { ...prev, [ws]: list };
+      const res = applyConsumeOrExpelWindow(prev, ws, colId, dir, makeColId);
+      nextFocusColId = res.focusColId;
+      nextFocusPaneIdx = res.focusPaneIdx;
+      return res.next;
     });
     if (nextFocusPaneIdx !== null) {
       focusPane(nextFocusColId, nextFocusPaneIdx, ws);
@@ -7344,26 +7316,12 @@ function AppMain() {
 
   /** Workspace toggle-column-tabbed-display (Alt+G): switch between vertical stack & overlapping tabs. */
   const toggleColumnTabbed = (colId: string, ws = activeWorkspace()) => {
-    setColumnsByWs((prev) => ({
-      ...prev,
-      [ws]: (prev[ws] ?? []).map((c) =>
-        c.id === colId ? { ...c, tabbed: !c.tabbed } : c,
-      ),
-    }));
+    setColumnsByWs((prev) => applyToggleColumnTabbed(prev, ws, colId));
   };
 
   const moveWorkspaceOrder = (ws: string, delta: -1 | 1) => {
     if (ws === HOME_WS) return;
-    setWorkspaces((prev) => {
-      const idx = prev.indexOf(ws);
-      const minTarget = prev[0] === HOME_WS ? 1 : 0;
-      const target = idx + delta;
-      if (idx < minTarget || target < minTarget || target >= prev.length) return prev;
-      const next = [...prev];
-      const [item] = next.splice(idx, 1);
-      next.splice(target, 0, item);
-      return next;
-    });
+    setWorkspaces((prev) => applyMoveWorkspaceOrder(prev, ws, delta));
     if (overviewMode()) {
       scrollOvToTarget(ws);
     }
@@ -7371,25 +7329,7 @@ function AppMain() {
 
   const moveWorkspaceTo = (sourceWs: string, targetWs: string, pos: "before" | "after") => {
     if (!sourceWs || sourceWs === HOME_WS || sourceWs === targetWs) return;
-    setWorkspaces((prev) => {
-      const fromIdx = prev.indexOf(sourceWs);
-      const minTarget = prev[0] === HOME_WS ? 1 : 0;
-      if (fromIdx < minTarget) return prev;
-      const next = [...prev];
-      const [moved] = next.splice(fromIdx, 1);
-      if (targetWs === HOME_WS) {
-        next.splice(minTarget, 0, moved);
-        return next;
-      }
-      const tgtIdx = next.indexOf(targetWs);
-      if (tgtIdx < 0) {
-        next.push(moved);
-        return next;
-      }
-      const insertAt = Math.max(minTarget, pos === "before" ? tgtIdx : tgtIdx + 1);
-      next.splice(insertAt, 0, moved);
-      return next;
-    });
+    setWorkspaces((prev) => applyMoveWorkspaceTo(prev, sourceWs, targetWs, pos));
     if (overviewMode()) {
       scrollOvToTarget(sourceWs);
     }
@@ -7584,6 +7524,27 @@ function AppMain() {
         onSelect: () => moveWorkspaceOrder(ws, 1),
       });
     }
+    if (!isHome) {
+      items.push({
+        label: `Rename /${ws}…`,
+        sep: true,
+        onSelect: () => {
+          if (startNavRenameWsFn) {
+            startNavRenameWsFn(ws);
+          } else {
+            const next = window.prompt(`Rename workspace /${ws}`, ws);
+            if (next && next.trim()) renameWorkspace(ws, next.trim());
+          }
+        },
+      });
+      if (workspaces().length > 2) {
+        items.push({
+          label: `Remove /${ws}`,
+          danger: true,
+          onSelect: () => removeWorkspace(ws),
+        });
+      }
+    }
     items.push({
       label: vtabsPinned() ? "Hide Navigator" : "Pin Navigator",
       hint: formatChord(keybinds().toggleVerticalTabs),
@@ -7743,15 +7704,7 @@ function AppMain() {
   };
 
   const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const idx = list.findIndex((c) => c.id === colId);
-      const target = idx + delta;
-      if (idx < 0 || target < 0 || target >= list.length) return prev;
-      const [item] = list.splice(idx, 1);
-      list.splice(target, 0, item);
-      return { ...prev, [ws]: list };
-    });
+    setColumnsByWs((prev) => applyMoveColumn(prev, ws, colId, delta));
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
@@ -7962,36 +7915,14 @@ function AppMain() {
   };
 
   const consumeRightColumn = (colId: string, ws = activeWorkspace()) => {
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const idx = list.findIndex((c) => c.id === colId);
-      if (idx < 0 || idx >= list.length - 1) return prev;
-      const right = list[idx + 1];
-      const [moved, ...remaining] = right.runIds;
-      if (!moved) return prev;
-      list[idx] = { ...list[idx], runIds: [...list[idx].runIds, moved] };
-      if (remaining.length === 0) list.splice(idx + 1, 1);
-      else list[idx + 1] = { ...right, runIds: remaining, activePane: 0 };
-      return { ...prev, [ws]: list };
-    });
+    setColumnsByWs((prev) => applyConsumeRightColumn(prev, ws, colId));
   };
 
   const expelPane = (colId: string, runId: string, ws = activeWorkspace()) => {
     const newColId = makeColId();
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const idx = list.findIndex((c) => c.id === colId);
-      if (idx < 0 || list[idx].runIds.length <= 1) return prev;
-      const remaining = list[idx].runIds.filter((id) => id !== runId);
-      list[idx] = { ...list[idx], runIds: remaining, activePane: 0 };
-      list.splice(idx + 1, 0, {
-        id: newColId,
-        runIds: [runId],
-        activePane: 0,
-        width: appearance().defaultChatWidth,
-      });
-      return { ...prev, [ws]: list };
-    });
+    setColumnsByWs((prev) =>
+      applyExpelPane(prev, ws, colId, runId, newColId, appearance().defaultChatWidth),
+    );
     focusColumn(newColId, ws);
   };
 
@@ -8119,15 +8050,7 @@ function AppMain() {
 
   const reorderColumnByDrop = (fromColId: string, toColId: string, ws = activeWorkspace()) => {
     if (!fromColId || !toColId || fromColId === toColId) return;
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const fromIdx = list.findIndex((c) => c.id === fromColId);
-      const toIdx = list.findIndex((c) => c.id === toColId);
-      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
-      const [moved] = list.splice(fromIdx, 1);
-      list.splice(toIdx, 0, moved);
-      return { ...prev, [ws]: list };
-    });
+    setColumnsByWs((prev) => applyReorderColumnByDrop(prev, ws, fromColId, toColId));
     focusColumn(fromColId, ws);
   };
 
@@ -11033,6 +10956,16 @@ function AppMain() {
             closePane(colId, paneId, ws);
           }}
           onSweepWorkspace={(ws) => void settleAllAction(ws)}
+          onParkRun={(rid) => {
+            const r = runsById().get(rid);
+            const ws = r?.workspace || activeWorkspace();
+            minimizeThreadToDock(rid, ws);
+          }}
+          onRenameWorkspace={(ws, nextName) => renameWorkspace(ws, nextName)}
+          onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
+          onRegisterStartRenameWs={(fn) => {
+            startNavRenameWsFn = fn;
+          }}
           onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
           onItemContextMenu={(e, item) => openNavItemContextMenu(e, item)}
           onStartItemDrag={(e, item, source) =>

@@ -3043,3 +3043,48 @@ fn test_perf_memory_optimizations() {
     testing.expect(json.is_array(by_p) && json.count(by_p) == 1, "usage dashboard should aggregate 1 provider")
   }
 }
+
+fn test_native_zero_python_helpers() {
+  region {
+    // 1. Cmdline credential redaction
+    red := diag_redact_cmdline("curl -H 'Authorization: Bearer sk-secret-123' https://api.test/?token=abc999 --secret mypass")
+    testing.expect(!strings.contains(red, "sk-secret-123"), "bearer token must be redacted")
+    testing.expect(!strings.contains(red, "abc999"), "token= query must be redacted")
+    testing.expect(!strings.contains(red, "mypass"), "--secret value must be redacted")
+    testing.expect(strings.contains(red, "[REDACTED]"), "redaction marker must be present")
+
+    // 2. Hex and float parsers
+    testing.expect(diag_parse_hex_u64("10E1") == 4321, "hex 10E1 should parse as 4321")
+    f := diag_parse_f64("12.34")
+    testing.expect(f > 12.33 && f < 12.35, "float 12.34 should parse accurately")
+
+    // 3. Git clone URL & repo slug validators
+    testing.expect(gpi_is_valid_clone_url("https://github.com/17robots/duet.git"), "https clone url valid")
+    testing.expect(gpi_is_valid_clone_url("git@github.com:17robots/duet.git"), "scp clone url valid")
+    testing.expect(!gpi_is_valid_clone_url("--upload-pack=evil"), "flag injection must be rejected")
+    testing.expect(!gpi_is_valid_clone_url("file:///etc/passwd"), "file:// clone url must be rejected")
+    testing.expect(gpi_derive_repo_slug("https://github.com/17robots/duet.git") == "duet", "slug strips .git")
+    testing.expect(gpi_derive_repo_slug("git@github.com:17robots/my-repo/") == "my-repo", "slug handles trailing slash")
+
+    // 4. AI co-author trailer stripping
+    cleaned := gpi_strip_ai_trailers("Fix bug\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n🤖 Generated with Antigravity\nSigned-off-by: Alice")
+    testing.expect(strings.contains(cleaned, "Fix bug"), "body text preserved")
+    testing.expect(strings.contains(cleaned, "Signed-off-by: Alice"), "human sign-off preserved")
+    testing.expect(!strings.contains(cleaned, "Co-Authored-By: Claude"), "AI co-author stripped")
+    testing.expect(!strings.contains(cleaned, "Generated with"), "AI generated banner stripped")
+
+    // 5. File op path containment & blocked segments
+    testing.expect(gpi_is_within("/home/user", "/home/user/proj"), "child inside root")
+    testing.expect(!gpi_is_within("/home/user", "/home/user2/proj"), "prefix mismatch rejected")
+    testing.expect(gpi_has_blocked_file_op_segment(".git/config"), ".git blocked")
+    testing.expect(gpi_has_blocked_file_op_segment("a/../b"), "traversal blocked")
+    testing.expect(gpi_has_blocked_file_op_segment("duet.dcf"), "duet.dcf blocked")
+    testing.expect(!gpi_has_blocked_file_op_segment("src/app.ts"), "normal relative path allowed")
+
+    // 6. Device validators
+    testing.expect(gpi_is_safe_device_serial("emulator-5554"), "emulator serial allowed")
+    testing.expect(!gpi_is_safe_device_serial("-s"), "flag-like serial rejected")
+    testing.expect(gpi_is_safe_pkg_id("com.example.duet"), "valid android pkg allowed")
+    testing.expect(!gpi_is_safe_pkg_id("com.example;rm -rf /"), "shell metachar in pkg rejected")
+  }
+}

@@ -1663,13 +1663,19 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   // Smooth smart auto-scroll while streaming unless the user scrolled up to read earlier messages.
+  // O(1) tail signature instead of summing every historical step on every streamed token.
   const streamSignature = createMemo(() => {
     const list = steps();
-    let total = list.length * 31;
-    for (const s of list) total += s.prompt.length + s.output.length + s.status.length;
+    const last = list.length > 0 ? list[list.length - 1] : null;
     const evs = events();
     const lastEv = evs.length > 0 ? evs[evs.length - 1] : null;
-    return total + evs.length * 7 + (lastEv?.id ?? 0) * 13 + (lastEv?.text.length ?? 0);
+    return (
+      list.length * 97 +
+      (last ? last.prompt.length + last.output.length + last.status.length * 17 : 0) +
+      evs.length * 7 +
+      (lastEv?.id ?? 0) * 13 +
+      (lastEv?.text.length ?? 0)
+    );
   });
 
   const scrollToLastUserMessage = (): boolean => {
@@ -1964,12 +1970,20 @@ export function ThreadPane(props: ThreadPaneProps) {
   const jumpToBottom = () => {
     setStickBottom(true);
     setHasUnreadBelow(false);
-    if (visibleTurnLimit() > 12) {
+    const trimmed = visibleTurnLimit() > 12;
+    if (trimmed) {
       setVisibleTurnLimit(10);
     }
-    const el = streamRef;
-    if (!el) return;
-    springScrollTo(el, "top", el.scrollHeight - el.clientHeight, { omega: 38 });
+    const scrollNow = () => {
+      const el = streamRef;
+      if (!el) return;
+      springScrollTo(el, "top", Math.max(0, el.scrollHeight - el.clientHeight), { omega: 38 });
+    };
+    if (trimmed) {
+      requestAnimationFrame(() => requestAnimationFrame(scrollNow));
+    } else {
+      scrollNow();
+    }
   };
 
   const isActiveRun = createMemo(
@@ -1980,10 +1994,11 @@ export function ThreadPane(props: ThreadPaneProps) {
       steps().some((s) => s.status === "running" || s.status === "pending"),
   );
 
+  // Calm multi-turn reading: keep normal quick/import chats free of workflow step chrome
+  // (step headers still appear for real multi-stage workflows, failures, or provider switches).
   const isWorkflow = createMemo(() => {
     const wf = run().workflow_name;
-    if (wf === "import") return false;
-    return steps().length > 1 || wf !== "quick";
+    return wf !== "quick" && wf !== "import";
   });
   const stMeta = createMemo(() => statusMeta(run().status));
 
@@ -2220,6 +2235,29 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [copiedTurnId, setCopiedTurnId] = createSignal("");
   const [copiedLinkTurnId, setCopiedLinkTurnId] = createSignal("");
   const [quoteMenuStepId, setQuoteMenuStepId] = createSignal("");
+  const [moreTurnMenuStepId, setMoreTurnMenuStepId] = createSignal("");
+  createEffect(
+    () => Boolean(moreTurnMenuStepId() || quoteMenuStepId()),
+    (open) => {
+      if (!open) return;
+      const onDown = () => {
+        setMoreTurnMenuStepId("");
+        setQuoteMenuStepId("");
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          setMoreTurnMenuStepId("");
+          setQuoteMenuStepId("");
+        }
+      };
+      window.addEventListener("mousedown", onDown);
+      window.addEventListener("keydown", onKey);
+      onCleanup(() => {
+        window.removeEventListener("mousedown", onDown);
+        window.removeEventListener("keydown", onKey);
+      });
+    },
+  );
   const [outlineBookmarkedOnly, setOutlineBookmarkedOnly] = createSignal(false);
   const loadBookmarkedTurns = (rid: string): string[] => {
     try {
@@ -4870,7 +4908,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
                   {/* Slim Pull Request strips created during this turn's activity (when URL isn't already embedded in prose) */}
                   {(() => {
-                    const turnActivityPrs = () => {
+                    const turnActivityPrs = createMemo(() => {
                       if (step().status === "running") return [];
                       const list = prsByStep().byStep.get(step().step_id) ?? [];
                       if (list.length === 0) return list;
@@ -4879,7 +4917,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       return list.filter(
                         (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
                       );
-                    };
+                    });
                     return (
                       <Show when={turnActivityPrs().length > 0}>
                         <div class="turn-pr-cards">
@@ -5049,124 +5087,165 @@ export function ThreadPane(props: ThreadPaneProps) {
                           >
                             <span>↩ Reply</span>
                           </button>
-                          <button
-                            type="button"
-                            class="turn-act-btn turn-act-secondary"
-                            title="Read this response aloud"
-                            aria-label="Read aloud"
-                            onClick={() => speakTextRich(step().output)}
-                          >
-                            <span>Read aloud</span>
-                          </button>
-                          <button
-                            type="button"
-                            class={`turn-act-btn turn-link-btn turn-act-secondary ${copiedLinkTurnId() === step().step_id ? "copied" : ""}`}
-                            title={copiedLinkTurnId() === step().step_id ? "Link copied" : "Copy link to this response"}
-                            aria-label="Copy link to response"
-                            onClick={() => {
-                              void copyTextToClipboard(buildTurnLink(run().id, step().step_id)).then((ok) => {
-                                if (!ok) return;
-                                setCopiedLinkTurnId(step().step_id);
-                                window.setTimeout(() => {
-                                  if (copiedLinkTurnId() === step().step_id) setCopiedLinkTurnId("");
-                                }, 1300);
-                              });
-                            }}
-                          >
-                            <Show when={copiedLinkTurnId() === step().step_id} fallback={<IconLink size={12} />}>
-                              <IconCheck size={12} />
-                            </Show>
-                          </button>
-                          <button
-                            type="button"
-                            class={`turn-act-btn turn-star-btn ${isTurnBookmarked(step().step_id) ? "starred" : "turn-act-secondary"}`}
-                            title={isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark this turn on the tick-rail & outline"}
-                            aria-label={isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark turn"}
-                            onClick={() => toggleBookmarkTurn(step().step_id)}
-                          >
-                            <IconStar size={11} filled={isTurnBookmarked(step().step_id)} />
-                          </button>
                           <Show when={step().status !== "running"}>
-                            <button
-                              type="button"
-                              class="turn-act-btn turn-act-secondary"
-                              title="Branch a Side Chat from this turn"
-                              onClick={() => props.onSpawnSideChat("", step().output.slice(0, 3200))}
-                            >
-                              <span>Side from here</span>
-                            </button>
                             <button
                               type="button"
                               class="turn-act-btn turn-act-secondary"
                               title="Fork an independent thread column up to this turn"
                               onClick={() => props.onForkRun(step().step_id)}
                             >
-                              <span>Fork here</span>
+                              <span>Fork</span>
                             </button>
-                            <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
-                              <div class="menu-anchor turn-act-secondary">
-                                <button
-                                  type="button"
-                                  class={`turn-act-btn ${quoteMenuStepId() === step().step_id ? "active" : ""}`}
-                                  title="Quote this response into another open column's composer"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const targets = props.quoteTargets ?? EMPTY_ARR;
-                                    if (targets.length === 1) {
-                                      props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
-                                      setQuoteMenuStepId("");
-                                    } else {
-                                      setQuoteMenuStepId((cur) => (cur === step().step_id ? "" : step().step_id));
-                                    }
-                                  }}
-                                >
-                                  <span>↪ Quote</span>
-                                </button>
-                                <Show when={quoteMenuStepId() === step().step_id}>
-                                  <div
-                                    class="glass-menu quote-target-pop"
-                                    onMouseDown={(e) => e.stopPropagation()}
+                          </Show>
+                          <Show when={isTurnBookmarked(step().step_id)}>
+                            <button
+                              type="button"
+                              class="turn-act-btn turn-star-btn starred"
+                              title="Remove bookmark"
+                              aria-label="Remove bookmark"
+                              onClick={() => toggleBookmarkTurn(step().step_id)}
+                            >
+                              <IconStar size={11} filled={true} />
+                            </button>
+                          </Show>
+                          <div class="menu-anchor turn-act-secondary">
+                            <button
+                              type="button"
+                              class={`turn-act-btn ${moreTurnMenuStepId() === step().step_id ? "active" : ""}`}
+                              title="More turn actions"
+                              aria-label="More turn actions"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setQuoteMenuStepId("");
+                                setMoreTurnMenuStepId((cur) => (cur === step().step_id ? "" : step().step_id));
+                              }}
+                            >
+                              <span>⋯</span>
+                            </button>
+                            <Show when={moreTurnMenuStepId() === step().step_id}>
+                              <div
+                                class="glass-menu turn-more-pop"
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                <div class="menu-list">
+                                  <button
+                                    type="button"
+                                    class="menu-row"
+                                    onClick={() => {
+                                      setMoreTurnMenuStepId("");
+                                      toggleBookmarkTurn(step().step_id);
+                                    }}
                                   >
-                                    <div class="menu-section-label">Send quote to column</div>
-                                    <div class="menu-list">
-                                      <For each={props.quoteTargets ?? EMPTY_ARR} keyed={(t) => t.paneId}>
-                                        {(tgt) => (
-                                          <button
-                                            type="button"
-                                            class="menu-row"
-                                            onClick={() => {
-                                              setQuoteMenuStepId("");
-                                              props.onQuoteToPane?.(tgt().paneId, tgt().ws, step().output);
-                                            }}
-                                          >
-                                            <span class="menu-row-label">{tgt().title}</span>
-                                            <span class="spacer" />
-                                            <span class="menu-row-path">/{tgt().ws}</span>
-                                          </button>
-                                        )}
-                                      </For>
-                                    </div>
-                                  </div>
-                                </Show>
+                                    <span class="menu-row-label">
+                                      {isTurnBookmarked(step().step_id) ? "Remove bookmark" : "Bookmark turn"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="menu-row"
+                                    onClick={() => {
+                                      setMoreTurnMenuStepId("");
+                                      void copyTextToClipboard(buildTurnLink(run().id, step().step_id)).then((ok) => {
+                                        if (!ok) return;
+                                        setCopiedLinkTurnId(step().step_id);
+                                        window.setTimeout(() => {
+                                          if (copiedLinkTurnId() === step().step_id) setCopiedLinkTurnId("");
+                                        }, 1300);
+                                      });
+                                    }}
+                                  >
+                                    <span class="menu-row-label">
+                                      {copiedLinkTurnId() === step().step_id ? "Link copied" : "Copy link"}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="menu-row"
+                                    onClick={() => {
+                                      setMoreTurnMenuStepId("");
+                                      speakTextRich(step().output);
+                                    }}
+                                  >
+                                    <span class="menu-row-label">Read aloud</span>
+                                  </button>
+                                  <Show when={step().status !== "running"}>
+                                    <button
+                                      type="button"
+                                      class="menu-row"
+                                      onClick={() => {
+                                        setMoreTurnMenuStepId("");
+                                        props.onSpawnSideChat("", step().output.slice(0, 3200));
+                                      }}
+                                    >
+                                      <span class="menu-row-label">Side chat from here</span>
+                                    </button>
+                                    <Show when={props.onQuoteToPane && (props.quoteTargets?.length ?? 0) > 0}>
+                                      <button
+                                        type="button"
+                                        class="menu-row"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setMoreTurnMenuStepId("");
+                                          const targets = props.quoteTargets ?? EMPTY_ARR;
+                                          if (targets.length === 1) {
+                                            props.onQuoteToPane?.(targets[0].paneId, targets[0].ws, step().output);
+                                          } else {
+                                            setQuoteMenuStepId(step().step_id);
+                                          }
+                                        }}
+                                      >
+                                        <span class="menu-row-label">↪ Quote to another column</span>
+                                      </button>
+                                    </Show>
+                                    <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
+                                      <button
+                                        type="button"
+                                        class="menu-row"
+                                        onClick={() => {
+                                          setMoreTurnMenuStepId("");
+                                          props.onSecondOpinion?.(
+                                            step().output,
+                                            step().prompt,
+                                            step().provider || composerProvider(),
+                                          );
+                                        }}
+                                      >
+                                        <span class="menu-row-label">
+                                          Second opinion ({otherAvailableProviders()[0]?.label || "model"})
+                                        </span>
+                                      </button>
+                                    </Show>
+                                  </Show>
+                                </div>
                               </div>
                             </Show>
-                            <Show when={props.onSecondOpinion && otherAvailableProviders().length > 0}>
-                              <button
-                                type="button"
-                                class="turn-act-btn turn-act-secondary"
-                                title={`Ask ${otherAvailableProviders()[0]?.label || "another model"} to critique this turn in a side chat`}
-                                onClick={() =>
-                                  props.onSecondOpinion?.(
-                                    step().output,
-                                    step().prompt,
-                                    step().provider || composerProvider(),
-                                  )
-                                }
+                            <Show when={quoteMenuStepId() === step().step_id}>
+                              <div
+                                class="glass-menu quote-target-pop"
+                                onMouseDown={(e) => e.stopPropagation()}
                               >
-                                <span>Second opinion</span>
-                              </button>
+                                <div class="menu-section-label">Send quote to column</div>
+                                <div class="menu-list">
+                                  <For each={props.quoteTargets ?? EMPTY_ARR} keyed={(t) => t.paneId}>
+                                    {(tgt) => (
+                                      <button
+                                        type="button"
+                                        class="menu-row"
+                                        onClick={() => {
+                                          setQuoteMenuStepId("");
+                                          props.onQuoteToPane?.(tgt().paneId, tgt().ws, step().output);
+                                        }}
+                                      >
+                                        <span class="menu-row-label">{tgt().title}</span>
+                                        <span class="spacer" />
+                                        <span class="menu-row-path">/{tgt().ws}</span>
+                                      </button>
+                                    )}
+                                  </For>
+                                </div>
+                              </div>
                             </Show>
-                          </Show>
+                          </div>
                         </div>
                     </div>
                       );
@@ -5200,7 +5279,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       </div>
                     </Show>
                     {(() => {
-                      const liveTurnPrs = () => {
+                      const liveTurnPrs = createMemo(() => {
                         const list = prsByStep().byStep.get(step().step_id) ?? [];
                         if (list.length === 0) return list;
                         const outLower = (step().output || "").toLowerCase();
@@ -5208,7 +5287,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         return list.filter(
                           (pr) => !outLower.includes(`${pr.repo.toLowerCase()}/pull/${pr.number}`),
                         );
-                      };
+                      });
                       return (
                         <Show when={liveTurnPrs().length > 0}>
                           <div class="turn-pr-cards">

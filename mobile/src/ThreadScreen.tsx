@@ -38,6 +38,8 @@ import { type AuthImageSource, authImageSource, duetApi, fetchWithTimeout, openS
 import { isInsecureSecretTransport } from "./hosts";
 import { isHorizontalSwipeLocked, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
+import { computeRunStatusTone } from "./runFilters";
+import { normalizeMobileActivityTimeline, parseTurnDiffFiles } from "./threadUtils";
 import {
   cycleTtsSpeed,
   getTtsState,
@@ -624,64 +626,110 @@ const TurnRow = memo(function TurnRow({
             </Text>
           </Pressable>
 
-          {(expanded || (stepRunning && acts.length > 0)) && (
-            <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
-              {(expanded ? acts.slice(-40) : acts.slice(-3)).map((ev) => (
-                <Text
-                  key={ev.id}
-                  style={[
-                    styles.activityLine,
-                    { color: ev.kind === "thought" ? theme.textMuted : theme.textSoft },
-                  ]}
-                  numberOfLines={expanded ? 4 : 2}
-                >
-                  {ev.kind === "command" ? "$ " : ev.kind === "tool" ? "› " : ""}
-                  {ev.text.trim()}
-                </Text>
-              ))}
-              {expanded &&
-                approvals.map((prm) => {
-                  const { badge, tone } = summarizeMobileApproval(prm);
-                  const badgeCol =
-                    tone === "err" ? theme.err : tone === "muted" ? theme.textMuted : theme.ok;
-                  return (
-                    <View
-                      key={`apr-${prm.id}`}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 6,
-                        paddingVertical: 2,
-                      }}
+          {(expanded || (stepRunning && acts.length > 0)) && (() => {
+            const normActs = normalizeMobileActivityTimeline(acts);
+            const shownActs = expanded ? normActs.slice(-40) : normActs.slice(-3);
+            return (
+              <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
+                {shownActs.map((item) => (
+                  <View key={item.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 5 }}>
+                    {item.groupLabel ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.accent,
+                          backgroundColor: theme.accentBg,
+                          paddingHorizontal: 5,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          overflow: "hidden",
+                        }}
+                      >
+                        {item.groupLabel}
+                      </Text>
+                    ) : null}
+                    {item.mcpServer ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "700",
+                          color: theme.accent,
+                        }}
+                      >
+                        [{item.mcpServer}]
+                      </Text>
+                    ) : null}
+                    <Text
+                      style={[
+                        styles.activityLine,
+                        {
+                          flex: 1,
+                          color: item.failed
+                            ? theme.err
+                            : item.category === "thought"
+                              ? theme.textMuted
+                              : theme.textSoft,
+                        },
+                      ]}
+                      numberOfLines={expanded ? 5 : 2}
                     >
+                      {item.category === "command" ? "$ " : item.category === "tool" && !item.groupLabel ? "› " : ""}
+                      {item.category === "thought" && expanded ? item.text.trim() : item.summary}
+                    </Text>
+                    {item.exitCode !== null && item.exitCode !== 0 ? (
+                      <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>
+                        exit {item.exitCode}
+                      </Text>
+                    ) : item.failed ? (
+                      <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>fail</Text>
+                    ) : null}
+                  </View>
+                ))}
+                {expanded &&
+                  approvals.map((prm) => {
+                    const { badge, tone } = summarizeMobileApproval(prm);
+                    const badgeCol =
+                      tone === "err" ? theme.err : tone === "muted" ? theme.textMuted : theme.ok;
+                    return (
                       <View
+                        key={`apr-${prm.id}`}
                         style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: 3,
-                          backgroundColor: badgeCol,
-                        }}
-                      />
-                      <Text
-                        style={[styles.activityLine, { color: theme.textSoft, flex: 1 }]}
-                        numberOfLines={2}
-                      >
-                        {(prm.description || prm.title || "Tool approval").trim()}
-                      </Text>
-                      <Text
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: "600",
-                          color: badgeCol,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          paddingVertical: 2,
                         }}
                       >
-                        {badge}
-                      </Text>
-                    </View>
-                  );
-                })}
-            </View>
-          )}
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: badgeCol,
+                          }}
+                        />
+                        <Text
+                          style={[styles.activityLine, { color: theme.textSoft, flex: 1 }]}
+                          numberOfLines={2}
+                        >
+                          {(prm.description || prm.title || "Tool approval").trim()}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: "600",
+                            color: badgeCol,
+                          }}
+                        >
+                          {badge}
+                        </Text>
+                      </View>
+                    );
+                  })}
+              </View>
+            );
+          })()}
         </View>
       )}
 
@@ -923,8 +971,44 @@ const TurnRow = memo(function TurnRow({
                   {diffOpen ? "Hide diff ▾" : "View diff ›"}
                 </Text>
               </Pressable>
-              {diffOpen && (
+              {diffOpen && (() => {
+                const diffFiles = parseTurnDiffFiles(step.diff_snapshot || "");
+                return (
                 <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, padding: 8, gap: 6 }}>
+                  {diffFiles.length > 0 && (
+                    <ScrollView
+                      horizontal
+                      nestedScrollEnabled
+                      showsHorizontalScrollIndicator={false}
+                      onTouchStart={() => lockHorizontalSwipe(true)}
+                      onTouchEnd={() => lockHorizontalSwipe(false)}
+                      onTouchCancel={() => lockHorizontalSwipe(false)}
+                      contentContainerStyle={{ gap: 6, paddingBottom: 2 }}
+                    >
+                      {diffFiles.map((df) => (
+                        <View
+                          key={df.path}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 6,
+                            borderWidth: StyleSheet.hairlineWidth,
+                            borderColor: theme.border,
+                            backgroundColor: theme.bgElevated,
+                          }}
+                        >
+                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.textSoft }} numberOfLines={1}>
+                            {df.path.split("/").pop() || df.path}
+                          </Text>
+                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.ok }}>+{df.added}</Text>
+                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.err }}>-{df.removed}</Text>
+                        </View>
+                      ))}
+                    </ScrollView>
+                  )}
                   <ScrollView
                     horizontal
                     nestedScrollEnabled
@@ -976,7 +1060,8 @@ const TurnRow = memo(function TurnRow({
                     ) : null}
                   </View>
                 </View>
-              )}
+                );
+              })()}
             </View>
           )}
         </View>
@@ -1451,7 +1536,10 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [selectedModel, setSelectedModel] = useState(detail?.steps[0]?.model || "");
   const [selectedEffort, setSelectedEffort] = useState<string>(detail?.run.effort || "");
   const [useWorktree, setUseWorktree] = useState(false);
-  const [followUpMode, setFollowUpMode] = useState<"queue" | "steer">("queue");
+  const [followUpMode, setFollowUpMode] = useState<"queue" | "steer">("steer");
+  const draftsByRunRef = useRef<Record<string, string>>({});
+  const lastDraftKeyRef = useRef<string>("__blank__");
+  const needsInitialPinRef = useRef(false);
   const [selectedMode, setSelectedMode] = useState<"default" | "plan" | "auto" | "conductor">(
     draftWorkspace === "home" ? "conductor" : "default",
   );
@@ -2158,15 +2246,27 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
   }, [detail?.run.id, detail?.run.verify_loop_max, defaultProvider]);
 
-  // Snap to latest message when opening/switching threads and reset jump-to-bottom visibility
+  // Preserve per-thread composer drafts across thread switches
   useEffect(() => {
+    const key = detail?.run.id || "__blank__";
+    draftsByRunRef.current[key] = reply;
+  }, [reply, detail?.run.id]);
+
+  // Snap to latest message when opening/switching threads and restore saved draft
+  useEffect(() => {
+    const nextKey = detail?.run.id || "__blank__";
+    if (lastDraftKeyRef.current !== nextKey) {
+      lastDraftKeyRef.current = nextKey;
+      setReply(draftsByRunRef.current[nextKey] ?? "");
+    }
     isNearBottomRef.current = true;
+    needsInitialPinRef.current = Boolean(detail?.run.id);
     setShowJumpBottom(false);
     setVisibleTurnCount(12);
     if (detail?.run.id) {
       const t = setTimeout(() => {
         scrollRef.current?.scrollToEnd({ animated: false });
-      }, 40);
+      }, 60);
       return () => clearTimeout(t);
     }
   }, [detail?.run.id]);
@@ -3931,10 +4031,16 @@ export const ThreadScreen = memo(function ThreadScreen({
   );
 
   const handleListContentSizeChange = useCallback(() => {
-    if (isRunning && isNearBottomRef.current) {
+    if (needsInitialPinRef.current) {
+      needsInitialPinRef.current = false;
+      scrollRef.current?.scrollToEnd({ animated: false });
+      return;
+    }
+    // Stay pinned to bottom when near bottom (even as a running turn transitions to completed/waiting_input)
+    if (isNearBottomRef.current) {
       scrollRef.current?.scrollToEnd({ animated: false });
     }
-  }, [isRunning]);
+  }, []);
 
   const detailStepsCount = detail?.steps?.length ?? 0;
   const detailHasEarlierSteps = Boolean(detail?.has_earlier_steps);
@@ -4499,16 +4605,24 @@ export const ThreadScreen = memo(function ThreadScreen({
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.stripColContent}
+            onTouchStart={() => lockHorizontalSwipe(true)}
+            onTouchEnd={() => lockHorizontalSwipe(false)}
+            onTouchCancel={() => lockHorizontalSwipe(false)}
+            onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+            onScrollEndDrag={() => lockHorizontalSwipe(false)}
           >
             {wsColumns.map((colRun) => {
               const active = run?.id === colRun.id;
-              const colLive = colRun.status === "running" || colRun.status === "waiting_approval";
+              const tone = computeRunStatusTone(colRun);
+              const colLive = tone === "accent" || tone === "warn";
               const colDot =
-                colLive
+                tone === "warn"
                   ? theme.warn
-                  : colRun.status === "failed"
+                  : tone === "err"
                     ? theme.err
-                    : theme.ok;
+                    : tone === "accent"
+                      ? theme.accent
+                      : theme.ok;
               const colLabel = wsColumnLabels[colRun.id] || "Thread";
               return (
                 <Pressable
@@ -4702,6 +4816,11 @@ export const ThreadScreen = memo(function ThreadScreen({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          onTouchStart={() => lockHorizontalSwipe(true)}
+          onTouchEnd={() => lockHorizontalSwipe(false)}
+          onTouchCancel={() => lockHorizontalSwipe(false)}
+          onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+          onScrollEndDrag={() => lockHorizontalSwipe(false)}
           style={{
             maxHeight: 38,
             borderBottomWidth: StyleSheet.hairlineWidth,
@@ -5106,8 +5225,11 @@ export const ThreadScreen = memo(function ThreadScreen({
               scrollRef.current?.scrollToEnd({ animated: true });
             }}
           >
+            {isRunning && <PulseDot color={theme.accent} size={6} active />}
             <Text style={[styles.jumpBottomArrow, { color: theme.accent }]}>↓</Text>
-            <Text style={[styles.jumpBottomTxt, { color: theme.text }]}>Latest</Text>
+            <Text style={[styles.jumpBottomTxt, { color: theme.text }]}>
+              {isRunning ? "Streaming" : "Latest"}
+            </Text>
           </Pressable>
         </Animated.View>
       )}
@@ -5570,6 +5692,11 @@ export const ThreadScreen = memo(function ThreadScreen({
                   showsHorizontalScrollIndicator={false}
                   style={{ flex: 1 }}
                   contentContainerStyle={styles.composerLeft}
+                  onTouchStart={() => lockHorizontalSwipe(true)}
+                  onTouchEnd={() => lockHorizontalSwipe(false)}
+                  onTouchCancel={() => lockHorizontalSwipe(false)}
+                  onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+                  onScrollEndDrag={() => lockHorizontalSwipe(false)}
                 >
                   {activeLineCanIndent && (
                     <>

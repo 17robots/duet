@@ -21,10 +21,21 @@ import {
 import { cleanPromptText } from "./MentionMenu";
 import { formatChord, type KeybindMap } from "./keybinds";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
+import {
+  TILE_JUMP_KEYS,
+  classifyRunState,
+  filterItemsByScope,
+  isItemActiveThread,
+  isItemWaitingThread,
+  kindBadgeLabel,
+  wsDigitForIndex,
+  type NavItemKind,
+  type NavItemState,
+  type NavScopeFilter,
+} from "./triageModel";
 import type { RunRecord, StripColumn, TerminalInfo } from "./types";
 
-export type NavItemKind = "chat" | "side" | "term" | "files" | "diff" | "web" | "screen" | "img";
-export type NavItemState = "input" | "working" | "done" | "failed" | "limited" | "woke" | "";
+export type { NavItemKind, NavItemState, NavScopeFilter };
 export type NavFooterBucket = "active" | "settled" | "snoozed" | "parked";
 
 export interface NavItem {
@@ -117,11 +128,15 @@ export interface WorkspaceNavigatorProps {
   onNewWorkspace: () => void;
   onSettleRun: (runId: string) => void;
   onSnoozeRun: (run: RunRecord) => void;
+  onParkRun?: (runId: string) => void;
   onWakeSnoozedRun: (runId: string) => void;
   onReopenRun: (run: RunRecord) => void;
   onRestoreParkedRun: (runId: string) => void;
   onClosePane: (colId: string, paneId: string, ws: string) => void;
   onSweepWorkspace: (ws: string) => void;
+  onRenameWorkspace?: (ws: string, nextName: string) => void;
+  onMoveWorkspaceOrder?: (ws: string, delta: -1 | 1) => void;
+  onRegisterStartRenameWs?: (fn: (ws: string) => void) => void;
   onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
   onItemContextMenu?: (e: MouseEvent, item: NavItem) => void;
   onStartItemDrag?: (e: PointerEvent, item: NavItem, source: "overview" | "sidebar") => void;
@@ -150,39 +165,13 @@ export interface WorkspaceNavigatorProps {
   onScopeChange?: (scope: NavScopeFilter) => void;
 }
 
-const TILE_JUMP_KEYS = "123456789abcdefghijklmnopqrstuvwxyz";
 const OVERVIEW_DENSITY_KEY = "duet.ui.ovDensity";
 const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
 const NAV_SCOPE_KEY = "duet.ui.navScopeFilter";
 
-export type NavScopeFilter = "all" | "active" | "waiting";
-
 function loadNavScope(): NavScopeFilter {
   const v = safeGet(NAV_SCOPE_KEY);
   return v === "active" || v === "waiting" ? v : "all";
-}
-
-function isItemActiveThread(item: NavItem): boolean {
-  if (item.kind !== "chat" && item.kind !== "side") return false;
-  return (
-    item.state === "working" ||
-    item.state === "input" ||
-    item.state === "woke" ||
-    item.state === "failed" ||
-    item.state === "limited" ||
-    item.unread
-  );
-}
-
-function isItemWaitingThread(item: NavItem): boolean {
-  if (item.kind !== "chat" && item.kind !== "side") return false;
-  return (
-    item.state === "input" ||
-    item.state === "woke" ||
-    item.state === "failed" ||
-    item.state === "limited" ||
-    (item.unread && item.state === "done")
-  );
 }
 
 function safeGet(key: string): string | null {
@@ -208,45 +197,6 @@ function loadCollapsedSet(): Set<string> {
   } catch {
     return new Set();
   }
-}
-
-function kindBadgeLabel(kind: NavItemKind): string {
-  switch (kind) {
-    case "side":
-      return "side";
-    case "term":
-      return "term";
-    case "files":
-      return "files";
-    case "diff":
-      return "diff";
-    case "web":
-      return "web";
-    case "screen":
-      return "scr";
-    case "img":
-      return "img";
-    default:
-      return "chat";
-  }
-}
-
-function classifyRunState(
-  run: RunRecord,
-  liveStatus: string | undefined,
-  unread: boolean,
-): NavItemState {
-  const st = (liveStatus || run.status || "").toLowerCase();
-  if (st === "waiting_approval" || st === "waiting_input" || st === "needs_input" || st === "paused") {
-    return "input";
-  }
-  if (st === "rate_limited") return "limited";
-  if (st === "error" || st === "failed") return "failed";
-  if (st === "running" || st === "starting" || st === "queued") return "working";
-  if (run.woke_from_snooze) return "woke";
-  if (unread && (st === "completed" || st === "done" || st === "idle")) return "done";
-  if (st === "completed" || st === "done") return "done";
-  return "";
 }
 
 function runDisplayTitle(r: RunRecord): string {
@@ -633,11 +583,34 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return buildItemsByWs();
   });
 
-  const filterItemsForScope = (items: NavItem[], scope: NavScopeFilter): NavItem[] => {
-    if (scope === "active") return items.filter(isItemActiveThread);
-    if (scope === "waiting") return items.filter(isItemWaitingThread);
-    return items;
+  const [renamingWs, setRenamingWs] = createSignal<string | null>(null);
+  const [renameWsDraft, setRenameWsDraft] = createSignal("");
+
+  const startRenameWs = (ws: string) => {
+    if (ws === HOME_WS || !props.onRenameWorkspace) return;
+    setRenamingWs(ws);
+    setRenameWsDraft(ws);
   };
+
+  const commitRenameWs = () => {
+    const cur = renamingWs();
+    if (!cur) return;
+    const next = renameWsDraft().trim();
+    setRenamingWs(null);
+    if (next && next !== cur) {
+      props.onRenameWorkspace?.(cur, next);
+    }
+  };
+
+  createEffect(
+    () => props.onRegisterStartRenameWs,
+    (register) => {
+      register?.(startRenameWs);
+    },
+  );
+
+  const filterItemsForScope = (items: NavItem[], scope: NavScopeFilter): NavItem[] =>
+    filterItemsByScope(items, scope);
 
   const computeJumpItems = (map: Map<string, NavItem[]>): NavItem[] => {
     const scope = navScope();
@@ -857,12 +830,60 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         const key = e.key;
         const lower = key.toLowerCase();
 
+        // Don't hijack typing while inline-renaming a workspace in Overview
+        if (renamingWs()) return;
+
         // Alt+M toggles Minimized <-> Cards inside Overview
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && lower === "m") {
           e.preventDefault();
           e.stopPropagation();
           toggleOvDensity();
           return;
+        }
+
+        // Overview keyboard triage shortcuts acting on the currently selected tile
+        if (e.altKey && !e.ctrlKey && !e.metaKey) {
+          const flat = ovFlatVisible();
+          const chosen = flat.find((x) => x.key === ovSelectedKey()) ?? flat[0];
+          if (e.shiftKey && lower === "s" && chosen?.run) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onSettleRun(chosen.run.id);
+            return;
+          }
+          if (!e.shiftKey && lower === "z" && chosen?.run) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onSnoozeRun(chosen.run);
+            return;
+          }
+          if (e.shiftKey && lower === "m" && chosen?.run && props.onParkRun) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onParkRun(chosen.run.id);
+            return;
+          }
+          if (!e.shiftKey && lower === "w" && chosen?.colId) {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onClosePane(chosen.colId, chosen.paneId, chosen.workspace);
+            return;
+          }
+          if (!e.shiftKey && lower === "n") {
+            e.preventDefault();
+            e.stopPropagation();
+            props.onNewChatInWorkspace(chosen?.workspace || props.activeWorkspace);
+            props.onCloseOverview();
+            return;
+          }
+          if (e.shiftKey && (lower === "j" || lower === "k") && chosen && props.onMoveWorkspaceOrder) {
+            if (chosen.workspace !== HOME_WS) {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onMoveWorkspaceOrder(chosen.workspace, lower === "j" ? 1 : -1);
+              return;
+            }
+          }
         }
 
         const jumpWs = ovJumpRowWs();
@@ -1008,11 +1029,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       .sort((a, b2) => (b2.updated_at || 0) - (a.updated_at || 0));
   });
 
-  const wsDigitForIndex = (idx: number): number | null => {
-    const hasHomeFirst = props.workspaces[0] === HOME_WS;
-    if (hasHomeFirst) return idx <= 9 ? idx : null;
-    return idx < 9 ? idx + 1 : null;
-  };
+  const digitForWsIdx = (idx: number): number | null =>
+    wsDigitForIndex(idx, props.workspaces[0] === HOME_WS);
 
   const renderStatePill = (state: NavItemState) => (
     <Show when={state}>
@@ -1451,7 +1469,38 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           <Show when={isHome()}>
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
-                          <span class="nav-ov-ws-name">{isHome() ? "Home" : row().ws}</span>
+                          <Show
+                            when={!isHome() && renamingWs() === row().ws}
+                            fallback={
+                              <span
+                                class="nav-ov-ws-name"
+                                onDblClick={(e) => {
+                                  if (isHome()) return;
+                                  e.stopPropagation();
+                                  startRenameWs(row().ws);
+                                }}
+                                title={isHome() ? undefined : "Double-click to rename workspace"}
+                              >
+                                {isHome() ? "Home" : row().ws}
+                              </span>
+                            }
+                          >
+                            <input
+                              type="text"
+                              class="nav-ws-rename-input"
+                              value={renameWsDraft()}
+                              onClick={(e) => e.stopPropagation()}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onInput={(e) => setRenameWsDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") commitRenameWs();
+                                if (e.key === "Escape") setRenamingWs(null);
+                              }}
+                              onBlur={commitRenameWs}
+                              ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
+                            />
+                          </Show>
                           <span class="nav-ov-ws-cnt">{row().items.length}</span>
                         </div>
                         <div class="nav-ov-ws-acts">
@@ -1599,6 +1648,19 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   );
                 }}
               </For>
+              <div class="nav-ov-footer-bar">
+                <button
+                  type="button"
+                  class="nav-add-ws nav-ov-add-ws"
+                  onClick={() => {
+                    props.onCloseOverview();
+                    props.onNewWorkspace();
+                  }}
+                >
+                  <IconPlus size={12} />
+                  <span>Add workspace</span>
+                </button>
+              </div>
             </div>
           }
         >
@@ -1688,9 +1750,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   const isActiveWs = () => ws() === props.activeWorkspace;
                   const items = () => filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope());
                   const isCollapsed = () => navScope() === "all" && collapsedWs().has(ws());
-                  const digit = () => wsDigitForIndex(idx());
+                  const digit = () => digitForWsIdx(idx());
                   const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
                   const hasWorking = () => items().some((i) => i.state === "working");
+                  const hasDone = () => items().some((i) => i.state === "done" && Boolean(i.run));
                   const isDropWs = () => props.dropTargetWs === ws();
                   const isDraggingThisWs = () => props.draggingWs === ws();
                   const dropWsPos = () =>
@@ -1742,7 +1805,37 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           <Show when={isHome()}>
                             <IconHome size={12} class="nav-ws-ico" />
                           </Show>
-                          <span class="nav-ws-name">{isHome() ? "Home" : ws()}</span>
+                          <Show
+                            when={!isHome() && renamingWs() === ws()}
+                            fallback={
+                              <span
+                                class="nav-ws-name"
+                                onDblClick={(e) => {
+                                  if (isHome()) return;
+                                  e.stopPropagation();
+                                  startRenameWs(ws());
+                                }}
+                              >
+                                {isHome() ? "Home" : ws()}
+                              </span>
+                            }
+                          >
+                            <input
+                              type="text"
+                              class="nav-ws-rename-input"
+                              value={renameWsDraft()}
+                              onClick={(e) => e.stopPropagation()}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onInput={(e) => setRenameWsDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") commitRenameWs();
+                                if (e.key === "Escape") setRenamingWs(null);
+                              }}
+                              onBlur={commitRenameWs}
+                              ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
+                            />
+                          </Show>
                           <Show when={isCollapsed() && items().length > 0}>
                             <span class="nav-ws-cnt">{items().length}</span>
                           </Show>
@@ -1753,6 +1846,21 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                             <span class="nav-ws-dot working" />
                           </Show>
                         </button>
+
+                        <Show when={hasDone()}>
+                          <button
+                            type="button"
+                            class="nav-ws-add nav-ws-sweep"
+                            title={`Settle finished threads in ${isHome() ? "Home" : `/${ws()}`}`}
+                            aria-label={`Settle finished threads in ${ws()}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onSweepWorkspace(ws());
+                            }}
+                          >
+                            <IconCheck size={11} />
+                          </button>
+                        </Show>
 
                         <button
                           type="button"

@@ -1619,54 +1619,106 @@ fn api_provider_instances_delete(response: *http.Response, request: *const http.
   }
 }
 
+fn json_node_str(node: *const json.Value) str {
+  if node == nil { return "" }
+  if node.kind == .String { return node.text }
+  return ""
+}
+
+fn json_node_args_joined(node: *const json.Value) str in region {
+  if node == nil { return "" }
+  if node.kind == .String { return node.text }
+  if node.kind == .Array {
+    b := strings.make_builder(128)
+    cur := node.first
+    first := true
+    for cur != nil {
+      if cur.kind == .String {
+        if !first { strings.push_byte(&b, ' ') }
+        first = false
+        strings.push(&b, cur.text)
+      }
+      cur = cur.next
+    }
+    return strings.text(&b)
+  }
+  return ""
+}
+
 fn api_mcp_discovered(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region {
-    py := process.find_executable("python3") catch ""
-    if py.len == 0 {
+    home := process.environment_or("HOME", "")
+    if home.len == 0 {
       try http.json(response, 200, `{"servers":[]}`)
       return
     }
-    script := `
-import os, json
-home = os.path.expanduser("~")
-sources = [
-    ("Claude Code", os.path.join(home, ".claude.json")),
-    ("Claude Code", os.path.join(home, ".claude", "settings.json")),
-    ("Cursor", os.path.join(home, ".cursor", "mcp.json")),
-    ("OpenCode", os.path.join(home, ".config", "opencode", "opencode.json")),
-]
-found = []
-seen = set()
-for src_name, path in sources:
-    if not os.path.isfile(path): continue
-    try:
-        data = json.load(open(path))
-        servers = data.get("mcpServers") or data.get("mcp") or {}
-        if isinstance(servers, dict):
-            for name, cfg in servers.items():
-                if not isinstance(cfg, dict): continue
-                key = (src_name, name)
-                if key in seen: continue
-                seen.add(key)
-                found.append({
-                    "source": src_name,
-                    "name": name,
-                    "command": cfg.get("command", ""),
-                    "args": " ".join(cfg.get("args", [])) if isinstance(cfg.get("args"), list) else str(cfg.get("args", "")),
-                    "endpoint": cfg.get("url", ""),
-                    "transport": cfg.get("type", "stdio" if cfg.get("command") else "http"),
-                })
-    except Exception:
-        pass
-print(json.dumps({"servers": found[:64]}))
-`
-    argv: [3]str = [py, "-c", script]
-    cap := run_lab_cmd(py, argv[..], ".") catch {
-      try http.json(response, 200, `{"servers":[]}`)
-      return
+    src_names: [4]str = ["Claude Code", "Claude Code", "Cursor", "OpenCode"]
+    src_paths: [4]str = [
+      strings.format("{}/.claude.json", home),
+      strings.format("{}/.claude/settings.json", home),
+      strings.format("{}/.cursor/mcp.json", home),
+      strings.format("{}/.config/opencode/opencode.json", home),
+    ]
+    seen_keys: [64]str
+    seen_cnt: usize = 0
+
+    w := json.region_writer(4096)
+    json.object_begin(&w)
+    json.key(&w, "servers")
+    json.array_begin(&w)
+
+    for si in 0..4 {
+      if seen_cnt >= 64 { break }
+      p := src_paths[si]
+      meta := fs.metadata(p) catch fs.Metadata{}
+      if !fs.is_file(meta) { continue }
+      raw := fs.read_text_bounded(p, 4 * MiB) catch ""
+      if raw.len == 0 { continue }
+      root := json.parse(raw) catch nil
+      if root == nil || !json.is_object(root) { continue }
+      servers := json.object_get(root, "mcpServers")
+      if servers == nil || !json.is_object(servers) {
+        servers = json.object_get(root, "mcp")
+      }
+      if servers == nil || !json.is_object(servers) { continue }
+      cur := servers.first
+      for cur != nil && seen_cnt < 64 {
+        if json.is_object(cur) {
+          dedup := strings.format("{}::{}", src_names[si], cur.key)
+          dup := false
+          for k in 0..seen_cnt {
+            if seen_keys[k] == dedup {
+              dup = true
+              break
+            }
+          }
+          if !dup {
+            seen_keys[seen_cnt] = dedup
+            seen_cnt += 1
+            cmd := json_node_str(json.object_get(cur, "command"))
+            args_s := json_node_args_joined(json.object_get(cur, "args"))
+            endpoint := json_node_str(json.object_get(cur, "url"))
+            transport := json_node_str(json.object_get(cur, "type"))
+            if transport.len == 0 {
+              transport = if cmd.len > 0 { "stdio" } else { "http" }
+            }
+            json.object_begin(&w)
+            json.field(&w, "source", src_names[si])
+            json.field(&w, "name", cur.key)
+            json.field(&w, "command", cmd)
+            json.field(&w, "args", args_s)
+            json.field(&w, "endpoint", endpoint)
+            json.field(&w, "transport", transport)
+            json.object_end(&w)
+          }
+        }
+        cur = cur.next
+      }
     }
-    body := strings.trim(cap.output)
-    if body.len == 0 { body = `{"servers":[]}` }
+
+    json.array_end(&w)
+    json.object_end(&w)
+    body := json.finish(&w) catch `{"servers":[]}`
     try http.json(response, 200, body)
   }
 }
