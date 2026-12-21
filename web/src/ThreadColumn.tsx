@@ -1762,7 +1762,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           // Keep focus if user is typing in a modal/menu/sidebar/topbar or another input inside THIS same pane.
           // If focus is still stuck in a DIFFERENT thread/draft column, transfer it to this focused thread's composer!
           if (
-            ae.closest(".modal-backdrop, .glass-menu, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud") ||
+            ae.closest(".modal-backdrop, .glass-menu, .nav-surface") ||
             (thisPane && thisPane.contains(ae))
           ) {
             return true;

@@ -46,7 +46,6 @@ export type KeybindActionId =
   | "openThread"
   | "toggleVerticalTabs"
   | "toggleRail"
-  | "toggleTopbar"
   | "toggleThreadInfo"
   | "toggleFocus"
   | "toggleOverview"
@@ -126,9 +125,8 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
   { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+Shift+E" },
   { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
-  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Threads Mission Rail", defaultChord: "Mod+B" },
+  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Workspace Navigator", defaultChord: "Mod+B" },
   { id: "toggleRail", group: "Open & Views", label: "Toggle Left Workspace Rail", defaultChord: "Alt+B" },
-  { id: "toggleTopbar", group: "Open & Views", label: "Toggle Top Chrome Bar", defaultChord: "Alt+Shift+B" },
   { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
   { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
   { id: "toggleOverview", group: "Open & Views", label: "Toggle Workspace Overview", defaultChord: "Alt+O" },

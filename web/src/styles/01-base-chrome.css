@@ -218,105 +218,14 @@ select {
 /* Full-Bleed Minimalist Compositor Shell */
 .compositor-shell {
   display: grid;
-  grid-template-rows: 34px 1fr;
+  grid-template-rows: 1fr;
   height: 100vh;
   width: 100vw;
   overflow: hidden;
   background: var(--canvas);
 }
 
-.compositor-shell.topbar-hidden {
-  grid-template-rows: 1fr;
-}
-
-.topbar-hover-edge {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 10px;
-  z-index: 44;
-  cursor: pointer;
-}
-
-.topbar-hover-edge::after {
-  content: "";
-  position: absolute;
-  top: 2px;
-  left: 50%;
-  width: 68px;
-  height: 3px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.22);
-  transform: translate3d(-50%, 0, 0) scaleX(0.65);
-  opacity: 0.72;
-  transition: transform 110ms var(--ease-neovide), background-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
-
-.topbar-hover-edge.st-running::after {
-  background: rgba(125, 211, 252, 0.55);
-}
-
-.topbar-hover-edge.st-warn::after {
-  background: rgba(251, 191, 36, 0.78);
-}
-
-.topbar-hover-edge:hover::after {
-  transform: translate3d(-50%, 0, 0) scaleX(1);
-  background: var(--accent);
-  opacity: 1;
-}
-
-.topbar-hover-edge.is-open::after {
-  opacity: 0;
-}
-
-/* Whisper-Quiet 34px Top Chrome */
-.chrome-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--canvas);
-  z-index: 30;
-}
-
-.chrome-bar.is-hidden {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 34px;
-  z-index: 45;
-  opacity: 0;
-  pointer-events: none;
-  transform: translate3d(0, -100%, 0);
-  transition: transform 115ms var(--ease-neovide), opacity 95ms var(--ease);
-}
-
-.chrome-bar.is-hidden.peek-open {
-  opacity: 1;
-  pointer-events: auto;
-  transform: translate3d(0, 0, 0);
-  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48);
-}
-
-.topbar-hide-btn {
-  font-size: 13px;
-  color: var(--text-dim);
-  opacity: 0.55;
-  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-
-.chrome-bar:hover .topbar-hide-btn,
-.compositor-shell.alt-peek .topbar-hide-btn,
-.topbar-hide-btn.active,
-.topbar-hide-btn:focus-visible {
-  opacity: 1;
-}
-
-/* Hold-Alt keycap hints anchored cleanly below topbar controls (zero layout shift) */
+/* Hold-Alt keycap hints (zero layout shift) */
 .has-alt-hint {
   position: relative;
 }

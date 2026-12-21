@@ -58,6 +58,8 @@ export interface WorkspaceNavigatorProps {
   ctrlPeek: boolean;
   /** Server connection indicator (only shown when disconnected) */
   connected: boolean;
+  /** True when the backend restarted with a newer build */
+  serverUpdated?: boolean;
   /** Active workspace name */
   activeWorkspace: string;
   /** Ordered workspaces to display */
@@ -128,8 +130,6 @@ export interface WorkspaceNavigatorProps {
   onOpenDevices: () => void;
   onOpenConnect: () => void;
   onOpenShortcuts: () => void;
-  onToggleLegacyTopbar: () => void;
-  legacyTopbarVisible: boolean;
   /** Register Ctrl+1..9 jump callback */
   onRegisterJumpIndex?: (fn: (idx1Based: number) => boolean) => void;
 }
@@ -239,9 +239,42 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [ovJumpRowWs, setOvJumpRowWs] = createSignal<string | null>(null);
 
   let ovSearchRef: HTMLInputElement | undefined;
+  let toolsAnchorRef: HTMLDivElement | undefined;
 
   const isOverlayPeek = createMemo(
     () => !props.overview && !props.pinned && (props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek),
+  );
+  const isNavVisible = createMemo(
+    () => props.overview || props.pinned || props.transientOpen || props.hoverPeek || props.altPeek || props.ctrlPeek,
+  );
+
+  // Dismiss Tools popover on outside pointerdown, Escape, or when Navigator hides
+  createEffect(
+    () => [toolsOpen(), isNavVisible()] as const,
+    ([open, vis]) => {
+      if (open && !vis) {
+        setToolsOpen(false);
+        return;
+      }
+      if (!open) return;
+      const onPtrDown = (e: PointerEvent) => {
+        if (e.target instanceof Node && toolsAnchorRef?.contains(e.target)) return;
+        setToolsOpen(false);
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setToolsOpen(false);
+        }
+      };
+      window.addEventListener("pointerdown", onPtrDown, true);
+      window.addEventListener("keydown", onKey, true);
+      onCleanup(() => {
+        window.removeEventListener("pointerdown", onPtrDown, true);
+        window.removeEventListener("keydown", onKey, true);
+      });
+    },
   );
 
   const runsById = createMemo(() => {
@@ -268,11 +301,30 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     });
   };
 
-  // Build unified single-source-of-truth items grouped by workspace
+  // Build unified single-source-of-truth items grouped by workspace.
+  // Gated on isNavVisible() so streaming run updates do zero work while Navigator is hidden,
+  // and pre-bucketed in a single O(R) pass instead of O(W * R).
   const itemsByWs = createMemo(() => {
+    const out = new Map<string, NavItem[]>();
+    if (!isNavVisible()) return out;
     const now = Date.now();
     const rMap = runsById();
-    const out = new Map<string, NavItem[]>();
+
+    // Pre-bucket active non-subagent runs by workspace once: O(R)
+    const activeRunsByWs = new Map<string, RunRecord[]>();
+    for (const r of props.runs) {
+      if (r.settled_at && r.settled_at > 0) continue;
+      if (r.snoozed_until && r.snoozed_until > now) continue;
+      if (props.parkedRunIds.has(r.id)) continue;
+      if (r.thread_kind === "subagent") continue;
+      const rws = r.workspace || "main";
+      let bucket = activeRunsByWs.get(rws);
+      if (!bucket) {
+        bucket = [];
+        activeRunsByWs.set(rws, bucket);
+      }
+      bucket.push(r);
+    }
 
     for (const ws of props.workspaces) {
       const list: NavItem[] = [];
@@ -440,38 +492,33 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
       // 2) Active off-strip runs belonging to this workspace (skip duplicates, settled, snoozed, parked, subagents)
       if (ws !== HOME_WS) {
-        const offStrip = props.runs
-          .filter((r) => {
-            if (seenRunIds.has(r.id)) return false;
-            if ((r.workspace || "main") !== ws) return false;
-            if (r.settled_at && r.settled_at > 0) return false;
-            if (r.snoozed_until && r.snoozed_until > now) return false;
-            if (props.parkedRunIds.has(r.id)) return false;
-            if (r.thread_kind === "subagent") return false;
-            return true;
-          })
-          .sort((a, b) => (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0));
+        const wsBucket = activeRunsByWs.get(ws);
+        if (wsBucket && wsBucket.length > 0) {
+          const offStrip = wsBucket
+            .filter((r) => !seenRunIds.has(r.id))
+            .sort((a, b) => (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0));
 
-        for (const run of offStrip) {
-          const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
-          const unread = props.unreadRunIds.has(run.id);
-          const st = classifyRunState(run, props.liveStatusById[run.id], unread);
-          const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
-          list.push({
-            key: `${ws}::${run.id}`,
-            paneId: run.id,
-            workspace: ws,
-            kind: isSide ? "side" : "chat",
-            title: runDisplayTitle(run),
-            snippet: hint,
-            state: st,
-            onStrip: false,
-            isFocused: false,
-            unread,
-            pinned: Boolean(run.pinned),
-            run,
-            updatedAt: run.updated_at || run.created_at || 0,
-          });
+          for (const run of offStrip) {
+            const isSide = Boolean(props.sideMeta[run.id]) || run.thread_kind === "side";
+            const unread = props.unreadRunIds.has(run.id);
+            const st = classifyRunState(run, props.liveStatusById[run.id], unread);
+            const hint = props.liveActivityById[run.id] || cleanPromptText(run.prompt || "", "").slice(0, 96);
+            list.push({
+              key: `${ws}::${run.id}`,
+              paneId: run.id,
+              workspace: ws,
+              kind: isSide ? "side" : "chat",
+              title: runDisplayTitle(run),
+              snippet: hint,
+              state: st,
+              onStrip: false,
+              isFocused: false,
+              unread,
+              pinned: Boolean(run.pinned),
+              run,
+              updatedAt: run.updated_at || run.created_at || 0,
+            });
+          }
         }
       }
 
@@ -600,7 +647,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return out;
   });
 
-  // Reset & auto-focus when opening Overview
+  // Reset when opening Overview; keep search unfocused initially so 0-9 quick-jump
+  // works cleanly while `/` or typing any letter jumps straight into search.
   createEffect(
     () => props.overview,
     (isOv) => {
@@ -610,9 +658,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         setOvJumpRowWs(null);
         const focused = allItemsFlat().find((x) => x.isFocused);
         setOvSelectedKey(focused?.key ?? allItemsFlat()[0]?.key ?? "");
-        requestAnimationFrame(() => {
-          ovSearchRef?.focus();
-        });
+        const ae = document.activeElement;
+        if (ae instanceof HTMLElement && ae !== ovSearchRef) {
+          ae.blur();
+        }
       } else {
         setOvQuery("");
         setOvStateFilter("all");
@@ -696,20 +745,21 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
           }
         }
 
-        // Workspace digit lock (`0`..`9`) when search is empty (or Alt+<0..9> anytime in Overview)
+        // Workspace digit lock (`0`..`9`) when NOT typing in search (or Alt+<0..9> anytime in Overview)
         const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(e.code) || /^([0-9])$/.exec(key);
         if (
           digitMatch &&
           !e.ctrlKey &&
           !e.metaKey &&
           !e.shiftKey &&
-          (e.altKey || !searchHasText)
+          (e.altKey || !inSearch)
         ) {
           const digit = Number(digitMatch[1]);
           const row = ovFilteredRows().find((r) => r.digit === digit);
           if (row) {
             e.preventDefault();
             e.stopPropagation();
+            if (inSearch) ovSearchRef?.blur();
             if (row.items.length === 0) {
               props.onSelectWorkspace(row.ws);
               props.onCloseOverview();
@@ -719,6 +769,24 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               setOvJumpRowWs(row.ws);
               setOvSelectedKey(row.items[0].key);
             }
+            return;
+          }
+        }
+
+        // `/` focuses search explicitly (allowing numbers like `12` or `0.1.17` to be typed),
+        // and any printable non-digit key when not in search starts filtering immediately.
+        if (!inSearch && !jumpWs && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (key === "/") {
+            e.preventDefault();
+            e.stopPropagation();
+            ovSearchRef?.focus();
+            return;
+          }
+          if (key.length === 1 && !/^[0-9\s]$/.test(key)) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOvQuery((prev) => prev + key);
+            ovSearchRef?.focus();
             return;
           }
         }
@@ -762,7 +830,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   // Footer buckets (Settled / Snoozed / Parked)
   const bucketRuns = createMemo(() => {
     const b = footerBucket();
-    if (b === "active") return [] as RunRecord[];
+    if (!isNavVisible() || b === "active") return [] as RunRecord[];
     const now = Date.now();
     if (b === "settled") {
       return props.runs
@@ -871,7 +939,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       setOvJumpRowWs(null);
                       setOvQuery(e.currentTarget.value);
                     }}
-                    placeholder="Filter threads, workspaces, terminals… or press 0–9 to quick-jump a row"
+                    placeholder="Type to filter (or / for numbers) · 0–9 quick-jump row"
                     aria-label="Search or filter overview"
                   />
                   <Show when={ovQuery()}>
@@ -1012,6 +1080,16 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               <span class="brand-name">duet</span>
               <Show when={!props.connected}>
                 <span class="t-dot err" title="Reconnecting to Duet server…" />
+              </Show>
+              <Show when={props.serverUpdated}>
+                <button
+                  type="button"
+                  class="nav-machine-pill"
+                  onClick={() => window.location.reload()}
+                  title="Server restarted with an update — click to reload UI"
+                >
+                  Reload
+                </button>
               </Show>
               <Show when={props.machineLabel}>
                 <button
@@ -1555,7 +1633,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             </div>
 
             <div class="nav-foot-right">
-              <div class="nav-tools-anchor">
+              <div class="nav-tools-anchor" ref={(el) => (toolsAnchorRef = el)}>
                 <button
                   type="button"
                   class={`nav-foot-btn ${toolsOpen() ? "active" : ""}`}
@@ -1631,18 +1709,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                       <span class="menu-row-label">Keyboard Shortcuts</span>
                       <span class="spacer" />
                       <span class="kbd">Alt+/</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setToolsOpen(false);
-                        props.onToggleLegacyTopbar();
-                      }}
-                    >
-                      <span class="menu-row-label">
-                        {props.legacyTopbarVisible ? "Hide Classic Top Bar" : "Show Classic Top Bar"}
-                      </span>
                     </button>
                   </div>
                 </Show>

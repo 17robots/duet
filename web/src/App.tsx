@@ -1,27 +1,13 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { api, getApiTarget, openEventStream, setApiTarget } from "./api";
 import {
-  IconActivity,
-  IconAlertTriangle,
   IconBranch,
-  IconCheck,
-  IconChevronDown,
-  IconCircleDot,
-  IconFlask,
   IconFolder,
-  IconGitPr,
-  IconGlobe,
   IconGrid,
   IconHome,
-  IconInbox,
   IconMenu,
-  IconMessage,
   IconPaperclip,
-  IconPlus,
-  IconSettings,
-  IconSmartphone,
   IconSparkles,
-  IconTerminal,
 } from "./icons";
 import { type PrReference, extractPrReferences, parsePrUrl, prCacheKey } from "./PrCard";
 import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
@@ -36,7 +22,6 @@ import {
   saveKeybinds,
 } from "./keybinds";
 import { attachModalFocusTrap } from "./modalFocus";
-import { MachineSwitcher } from "./MachineSwitcher";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   BASE_WORKSPACES,
@@ -512,18 +497,6 @@ function AppMain() {
     });
   };
 
-  const [topbarHidden, setTopbarHidden] = createSignal(
-    safeStorageGet("duet.ui.classicTopbar") !== "1",
-  );
-  const toggleTopbarHidden = () => {
-    setTopbarHidden((v) => {
-      const next = !v;
-      try {
-        localStorage.setItem("duet.ui.classicTopbar", next ? "0" : "1");
-      } catch {}
-      return next;
-    });
-  };
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
@@ -563,8 +536,6 @@ function AppMain() {
     name: string;
     url: string;
   } | null>(null);
-  const [machineMenuOpen, setMachineMenuOpen] = createSignal(false);
-  const [switchingMachine, setSwitchingMachine] = createSignal(false);
   const [streamEpoch, setStreamEpoch] = createSignal(0);
   const [sharedBrowser, setSharedBrowser] = createSignal<SharedBrowserUpdate | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
@@ -787,15 +758,11 @@ function AppMain() {
   );
 
   const openProjectCreator = (initialTab: "open" | "create" = "open") => {
-    setWsMenuOpen(false);
-    setNewMenuOpen(false);
     setProjectCreatorTab(initialTab);
     setProjectCreatorOpen(true);
   };
 
   const openImportModal = (category?: ImportCategory, source?: ImportInitialSource) => {
-    setWsMenuOpen(false);
-    setNewMenuOpen(false);
     setImportModalCategory(category);
     setImportModalSource(source);
     setImportModalOpen(true);
@@ -1129,28 +1096,6 @@ function AppMain() {
     isRateLimited?: boolean;
   } | null>(null);
 
-  // Named Workspace Switcher / Creator Popover
-  const [wsMenuOpen, setWsMenuOpen] = createSignal(false);
-  const [wsCreateOpen, setWsCreateOpen] = createSignal(false);
-  const [newWsName, setNewWsName] = createSignal("");
-  const [newWsDir, setNewWsDir] = createSignal("");
-  let wsInputRef: HTMLInputElement | undefined;
-
-  // Sleek "+ New" split dropdown menu, Tools menu, Column Layout menu, & Attention Inbox
-  const [newMenuOpen, setNewMenuOpen] = createSignal(false);
-  const [toolsMenuOpen, setToolsMenuOpen] = createSignal(false);
-  const [layoutMenuOpen, setLayoutMenuOpen] = createSignal(false);
-  const [attentionInboxOpen, setAttentionInboxOpen] = createSignal(false);
-
-  const closeTopbarPopovers = () => {
-    setWsMenuOpen(false);
-    setWsCreateOpen(false);
-    setNewMenuOpen(false);
-    setToolsMenuOpen(false);
-    setLayoutMenuOpen(false);
-    setMachineMenuOpen(false);
-    setAttentionInboxOpen(false);
-  };
   const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
     safeStorageGet("duet.home.mode") === "default" ? "default" : "conductor",
   );
@@ -1403,7 +1348,7 @@ function AppMain() {
         (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable);
       if (
         ae?.closest?.(".modal-backdrop, .glass-menu") ||
-        (aeIsEditable && ae?.closest?.(".nav-surface, .vtabs-sidebar, .chrome-bar, .ctrl-row-hud"))
+        (aeIsEditable && ae?.closest?.(".nav-surface"))
       ) {
         return;
       }
@@ -1704,8 +1649,6 @@ function AppMain() {
     return { runs: urgent.map((u) => u.run), activeCount: urgent.length };
   });
 
-  const liveActiveCount = createMemo(() => liveRunEntries().activeCount);
-
   const homeCombinedColumns = createMemo<StripColumn[]>(() => {
     const nativeCols = columnsByWs()[HOME_WS] ?? [];
     const seenIds = new Set<string>();
@@ -1977,8 +1920,6 @@ function AppMain() {
         a.firstApproval?.id === b.firstApproval?.id,
     },
   );
-
-  const activeWsPreset = createMemo(() => workspacePresets()[activeWorkspace()] ?? null);
 
   const activeWsOpenRunIds = createMemo(() => {
     const s = new Set<string>();
@@ -2472,8 +2413,6 @@ function AppMain() {
     }
     setActiveWorkspace(ws);
     recordNavVisit(ws, targetColId);
-    setWsMenuOpen(false);
-    setWsCreateOpen(false);
     setOverviewMode(false);
     setZenFocusMode(false);
     if (targetColId) {
@@ -2497,9 +2436,6 @@ function AppMain() {
       setWorkspaceDirs((prev) => ({ ...prev, [name]: cleanDir }));
     }
     setActiveWorkspace(name);
-    setWsMenuOpen(false);
-    setNewWsName("");
-    setNewWsDir("");
     setOverviewMode(false);
     setZenFocusMode(false);
     const existing = columnsByWs()[name] ?? [];
@@ -3134,7 +3070,6 @@ function AppMain() {
       setActiveWorkspace(ws);
       setOverviewMode(false);
       setZenFocusMode(false);
-      setWsMenuOpen(false);
       focusColumn(colId, ws);
       if (initCmd.trim()) {
         window.setTimeout(() => {
@@ -3227,7 +3162,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3257,7 +3191,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3308,7 +3241,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3328,7 +3260,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3363,7 +3294,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3382,7 +3312,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
   };
 
@@ -3462,7 +3391,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     focusColumn(colId, ws);
     requestAnimationFrame(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
@@ -3513,7 +3441,6 @@ function AppMain() {
       setActiveWorkspace(ws);
       setOverviewMode(false);
       setZenFocusMode(false);
-      setWsMenuOpen(false);
       requestAnimationFrame(() => {
         const el = document.querySelector(`[data-draft-input="${botId}"]`) as HTMLTextAreaElement | null;
         el?.focus();
@@ -3537,7 +3464,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     setZenFocusMode(false);
-    setWsMenuOpen(false);
     requestAnimationFrame(() => {
       const el = document.querySelector(`[data-draft-input="${draftId}"]`) as HTMLTextAreaElement | null;
       el?.focus();
@@ -5258,13 +5184,6 @@ function AppMain() {
     }
   };
 
-  createEffect(
-    () => wsMenuOpen() && wsCreateOpen(),
-    (open) => {
-      if (open) requestAnimationFrame(() => wsInputRef?.focus());
-    },
-  );
-
   const refreshLinkedRemotes = () => {
     void api
       .connectRemotesList()
@@ -5280,12 +5199,8 @@ function AppMain() {
   let hasConnectedOnce = false;
 
   const switchActiveMachine = async (hostId: string | null) => {
-    setMachineMenuOpen(false);
-    setWsMenuOpen(false);
-    setNewMenuOpen(false);
     if (hostId === (activeRemote()?.id ?? null)) return;
     const seq = ++machineSwitchSeq;
-    setSwitchingMachine(true);
     setConnected(false);
     try {
       seenBootId = 0;
@@ -5381,8 +5296,6 @@ function AppMain() {
       setStreamEpoch((n) => n + 1);
       bootstrapSyncFromServer(true);
       showError(err instanceof Error ? err.message : "Failed to switch machine");
-    } finally {
-      if (seq === machineSwitchSeq) setSwitchingMachine(false);
     }
   };
 
@@ -6855,43 +6768,6 @@ function AppMain() {
             setMinimizedDockOpen(false);
             return;
           }
-          if (attentionInboxOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setAttentionInboxOpen(false);
-            return;
-          }
-          if (toolsMenuOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setToolsMenuOpen(false);
-            return;
-          }
-          if (layoutMenuOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setLayoutMenuOpen(false);
-            return;
-          }
-          if (newMenuOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setNewMenuOpen(false);
-            return;
-          }
-          if (machineMenuOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setMachineMenuOpen(false);
-            return;
-          }
-          if (wsMenuOpen()) {
-            e.preventDefault();
-            e.stopPropagation();
-            setWsMenuOpen(false);
-            setWsCreateOpen(false);
-            return;
-          }
           if (modalOpen()) {
             e.preventDefault();
             e.stopPropagation();
@@ -6992,6 +6868,7 @@ function AppMain() {
           !connectModalOpen()
         ) {
           const n = Number(digitMatch[1]);
+          const wasCtrlPeeking = ctrlPeek();
           if (ctrlPeekTimer) {
             window.clearTimeout(ctrlPeekTimer);
             ctrlPeekTimer = null;
@@ -7010,7 +6887,7 @@ function AppMain() {
             return;
           }
           // Route Ctrl+1..9 to Navigator when it's peeking via Ctrl-hold or transient overlay
-          if ((ctrlPeek() || (inboxVisible() && !vtabsPinned())) && sidebarJumpFn) {
+          if ((wasCtrlPeeking || (inboxVisible() && !vtabsPinned())) && sidebarJumpFn) {
             if (sidebarJumpFn(n)) {
               e.preventDefault();
               e.stopPropagation();
@@ -7030,13 +6907,13 @@ function AppMain() {
           return;
         }
 
-        // Hold Ctrl (alone) briefly to peek the horizontal 1..9 row switcher HUD & badges (KB-7: 280ms delay)
+        // Hold Ctrl (alone) briefly to peek the Navigator 1..9 item jump badges (180ms delay avoids chord flicker)
         if (e.key === "Control" && !e.repeat && !e.altKey && !e.shiftKey && !e.metaKey) {
           if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
           ctrlPeekTimer = window.setTimeout(() => {
             setCtrlPeek(true);
             ctrlPeekTimer = null;
-          }, 280);
+          }, 180);
           return;
         } else if (e.key !== "Control") {
           if (ctrlPeekTimer) {
@@ -7046,7 +6923,7 @@ function AppMain() {
           if (ctrlPeek()) setCtrlPeek(false);
         }
 
-        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (KB-7: 280ms delay)
+        // Hold Alt (alone) briefly to peek the vertical 0..9 workspace sidebar & badges (180ms delay avoids chord flicker)
         if (
           e.key === "Alt" &&
           !e.repeat &&
@@ -7063,7 +6940,7 @@ function AppMain() {
           altPeekTimer = window.setTimeout(() => {
             setAltPeek(true);
             altPeekTimer = null;
-          }, 280);
+          }, 180);
           return;
         } else if (e.key !== "Alt" && !e.altKey) {
           if (altPeekTimer) {
@@ -7148,9 +7025,6 @@ function AppMain() {
           e.preventDefault();
           setZenFocusMode(false);
           setOverviewMode((v) => !v);
-        } else if (matchAct("toggleTopbar")) {
-          e.preventDefault();
-          toggleTopbarHidden();
         } else if (matchAct("toggleThreadInfo")) {
           e.preventDefault();
           toggleThreadInfoForRun();
@@ -7307,11 +7181,6 @@ function AppMain() {
           !deviceHubOpen() &&
           !lightboxImage() &&
           !ctxMenu() &&
-          !wsMenuOpen() &&
-          !toolsMenuOpen() &&
-          !layoutMenuOpen() &&
-          !newMenuOpen() &&
-          !machineMenuOpen() &&
           !document.querySelector(
             '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop, .glass-menu',
           )
@@ -7948,15 +7817,6 @@ function AppMain() {
       }
       return next;
     });
-    const cur = focusedColId();
-    if (cur) glideAfterWidthChange(cur);
-  };
-
-  const applyWorkspaceColumnsWidth = (width: ColumnWidthPreset, ws = activeWorkspace()) => {
-    setColumnsByWs((prev) => ({
-      ...prev,
-      [ws]: (prev[ws] ?? []).map((c) => ({ ...c, width, customWidthPx: undefined })),
-    }));
     const cur = focusedColId();
     if (cur) glideAfterWidthChange(cur);
   };
@@ -9276,7 +9136,6 @@ function AppMain() {
     setActiveWorkspace(ws);
     setOverviewMode(false);
     // Keep single-thread Focus / Calm Mode active when switching threads so Inbox triage stays calm
-    setWsMenuOpen(false);
     const cols = columnsByWs()[ws] ?? [];
     const existing = cols.find((c) => c.runIds.includes(run.id));
     let targetColId = "";
@@ -10974,12 +10833,6 @@ function AppMain() {
     );
   };
 
-  // Compact keycap label while holding Alt (strips leading "Alt+" since Alt is already held)
-  const altHintLabel = (chord: string): string =>
-    formatChord(chord)
-      .replace(/^Alt\+/i, "")
-      .replace(/^Shift\+/i, "⇧");
-
   const snoozedCount = createMemo(() => {
     const now = nowMs();
     return runs().filter(
@@ -11060,1166 +10913,13 @@ function AppMain() {
 
   return (
     <div
-      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${topbarHidden() ? "topbar-hidden" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${inboxVisible() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
+      class={`compositor-shell ${overviewMode() ? "in-overview" : ""} ${ctrlPeek() ? "ctrl-peek" : ""} ${altPeek() ? "alt-peek" : ""} ${inboxVisible() && !vtabsPinned() ? "vtabs-overlay-open" : ""}`}
     >
-      {/* Classic Top Chrome Bar — hidden by default in unified Navigator mode; opt-in via Tools -> Show Classic Top Bar */}
-      <Show when={!topbarHidden()}>
-      <header
-        class="chrome-bar"
-      >
-        <div class="chrome-left">
-          <div class="brand-lockup">
-            <span class="brand-glyph">d</span>
-            <span class="brand-name">duet</span>
-          </div>
-          <Show when={!connected()}>
-            <span class="t-dot err" title="Reconnecting to Duet server…" />
-          </Show>
-
-          {/* Top-Bar Machine Switcher — shown only when connected to or paired with remote machines */}
-          <Show when={Boolean(activeRemote()) || linkedRemotes().length > 0}>
-            <MachineSwitcher
-              open={machineMenuOpen()}
-              switching={switchingMachine()}
-              activeRemote={activeRemote()}
-              linkedRemotes={linkedRemotes()}
-              onToggle={() => {
-                const next = !machineMenuOpen();
-                closeTopbarPopovers();
-                setMachineMenuOpen(next);
-                if (next) refreshLinkedRemotes();
-              }}
-              onSwitchMachine={(hostId) => void switchActiveMachine(hostId)}
-              onOpenConnect={() => {
-                setMachineMenuOpen(false);
-                setConnectModalOpen(true);
-              }}
-            />
-          </Show>
-
-          {/* Interactive Workspace Switcher & Creator */}
-          <div class="ws-menu-anchor">
-            <button
-              type="button"
-              class={`ws-crumb-btn has-alt-hint ${isHomeWorkspace(activeWorkspace()) ? "is-home" : ""} ${wsMenuOpen() ? "open" : ""}`}
-              onClick={() => {
-                const next = !wsMenuOpen();
-                closeTopbarPopovers();
-                setWsMenuOpen(next);
-              }}
-              title="Switch or create a workspace (Alt+0 Home · Alt+J / Alt+K)"
-            >
-              <Show when={!isHomeWorkspace(activeWorkspace())} fallback={<IconHome size={12} class="ws-slash" />}>
-                <span class="ws-slash">/</span>
-              </Show>
-              <span class="ws-crumb-name">
-                {isHomeWorkspace(activeWorkspace()) ? "Home" : activeWorkspace()}
-              </span>
-              <Show when={isHomeWorkspace(activeWorkspace()) && liveActiveCount() > 0}>
-                <span class="ws-home-live-tag" title="Live threads across all projects">
-                  <span class="t-dot running" />
-                  <span>{liveActiveCount()}</span>
-                </span>
-              </Show>
-              <IconChevronDown size={11} class="pill-caret" />
-              <span class="alt-kbd-hint" aria-hidden="true">
-                {`${altHintLabel(keybinds().wsDown)}/${altHintLabel(keybinds().wsUp)}`}
-              </span>
-            </button>
-
-            <Show when={wsMenuOpen()}>
-              <div class="glass-menu ws-popover">
-                <div class="ws-menu-head">
-                  <span class="menu-section-label">Workspaces</span>
-                  <span class="ws-head-hint">
-                    {formatChord(keybinds().wsDown)} / {formatChord(keybinds().wsUp)}
-                  </span>
-                </div>
-                <div class="menu-list">
-                  <For each={workspaces()} keyed={(ws) => ws}>
-                    {(ws, idx) => {
-                      const isHome = () => isHomeWorkspace(ws());
-                      const st = () => workspaceStatus(ws());
-                      const cnt = () => columnsForWorkspace(ws()).length;
-                      const dir = () => (isHome() ? "Live threads across all repos + Conductor" : workspaceDirs()[ws()] || "");
-                      const isCur = () => activeWorkspace() === ws();
-                      return (
-                        <div class={`menu-row ws-row ${isCur() ? "active" : ""} ${isHome() ? "is-home" : ""}`}>
-                          <button
-                            type="button"
-                            class="ws-row-hit"
-                            onMouseEnter={() => {
-                              const cols = columnsForWorkspace(ws());
-                              const fid = focusedColByWs()[ws()] ?? cols[cols.length - 1]?.id;
-                              const fcol = cols.find((c) => c.id === fid);
-                              if (fcol) {
-                                for (const id of fcol.runIds) {
-                                  if (!isVirtualPaneId(id) && !detailsMap()[id]) {
-                                    void ensureRunDetail(id, false);
-                                  }
-                                }
-                              }
-                            }}
-                            onClick={() => goToWorkspace(ws())}
-                          >
-                            <span
-                              class={`ws-row-dot ${
-                                st() === "running"
-                                  ? "running"
-                                  : st() === "warn"
-                                    ? "warn"
-                                    : isCur()
-                                      ? "active"
-                                      : ""
-                              }`}
-                            />
-                            <span class="menu-row-stack">
-                              <span class="menu-row-label">
-                                {isHome() ? "Home" : ws()}
-                              </span>
-                              <Show
-                                when={!isHome()}
-                                fallback={<span class="menu-row-path">No project · Alt+0</span>}
-                              >
-                                <Show when={dir() && dir() !== "."}>
-                                  <span class="menu-row-path">{dir()}</span>
-                                </Show>
-                              </Show>
-                            </span>
-                            <span class="spacer" />
-                            <Show when={cnt() > 0}>
-                              <span class="ws-count-pill">{cnt()}</span>
-                            </Show>
-                          </button>
-                          <Show when={!isHome()}>
-                            <div class="ws-row-reorder">
-                              <button
-                                type="button"
-                                class="ws-ord-btn"
-                                disabled={idx() <= (workspaces()[0] === HOME_WS ? 1 : 0)}
-                                title={`Move up (${formatChord(keybinds().moveWsUp)})`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveWorkspaceOrder(ws(), -1);
-                                }}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                class="ws-ord-btn"
-                                disabled={idx() === workspaces().length - 1}
-                                title={`Move down (${formatChord(keybinds().moveWsDown)})`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  moveWorkspaceOrder(ws(), 1);
-                                }}
-                              >
-                                ↓
-                              </button>
-                              <Show when={workspaces().length > 2}>
-                                <button
-                                  type="button"
-                                  class="ws-ord-btn danger"
-                                  title={`Remove /${ws()}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    removeWorkspace(ws());
-                                  }}
-                                >
-                                  ×
-                                </button>
-                              </Show>
-                            </div>
-                          </Show>
-                          <Show when={isCur()}>
-                            <span class="menu-check-slot">
-                              <IconCheck size={12} />
-                            </span>
-                          </Show>
-                        </div>
-                      );
-                    }}
-                  </For>
-                </div>
-
-                <div class="menu-divider" />
-
-                <Show
-                  when={wsCreateOpen()}
-                  fallback={
-                    <div class="ws-menu-footer">
-                      <button
-                        type="button"
-                        class="menu-subtle-action"
-                        onClick={() => openProjectCreator("open")}
-                      >
-                        <IconPlus size={12} />
-                        <span>Open or create project…</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="ws-manage-btn"
-                        title="Configure workspaces in Settings"
-                        onClick={() => {
-                          setWsMenuOpen(false);
-                          setSettingsTab("projects");
-                          setSettingsOpen(true);
-                        }}
-                      >
-                        <IconSettings size={12} />
-                      </button>
-                    </div>
-                  }
-                >
-                  <form
-                    class="ws-create-form col"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      createAndSwitchWorkspace(newWsName(), newWsDir());
-                      setWsCreateOpen(false);
-                    }}
-                  >
-                    <div class="ws-create-row">
-                      <input
-                        ref={wsInputRef}
-                        class="ws-create-input"
-                        type="text"
-                        placeholder="Workspace name…"
-                        value={newWsName()}
-                        onInput={(e) => setNewWsName(e.currentTarget.value)}
-                      />
-                      <button type="submit" class="ws-create-btn">
-                        Create
-                      </button>
-                    </div>
-                    <input
-                      class="ws-create-input path"
-                      type="text"
-                      placeholder="Project folder (optional)"
-                      value={newWsDir()}
-                      onInput={(e) => setNewWsDir(e.currentTarget.value)}
-                    />
-                  </form>
-                </Show>
-              </div>
-            </Show>
-          </div>
-
-          {/* One-click Workspace Dev Preset Launcher (when dev_cmd or preview_url is configured) */}
-          <Show when={activeWsPreset()?.dev_cmd || activeWsPreset()?.preview_url}>
-            <button
-              type="button"
-              class="chrome-btn preset-launch-btn"
-              title={`Launch workspace preset: ${[activeWsPreset()?.dev_cmd, activeWsPreset()?.preview_url].filter(Boolean).join(" + ")}`}
-              onClick={() => {
-                const p = activeWsPreset();
-                if (p) launchWorkspacePreset(activeWorkspace(), p);
-              }}
-            >
-              ▶ Launch
-            </button>
-          </Show>
-
-          {/* Home Live shortcut — shown in strip mode when not already on Home */}
-          <Show when={!isHomeWorkspace(activeWorkspace())}>
-            <button
-              type="button"
-              class="live-strip-pill has-alt-hint"
-              title="Jump to Home — live threads across every repo (Alt+0)"
-              onClick={(e) => {
-                e.stopPropagation();
-                closeTopbarPopovers();
-                toggleLiveHome();
-              }}
-            >
-              <span
-                class={
-                  globalStatusCounts().approval > 0
-                    ? "t-dot warn"
-                    : globalStatusCounts().running > 0
-                      ? "t-dot running"
-                      : "t-dot ok"
-                }
-              />
-              <span>Live</span>
-              <Show when={liveActiveCount() > 0}>
-                <strong>{liveActiveCount()}</strong>
-              </Show>
-              <span class="alt-kbd-hint" aria-hidden="true">
-                {altHintLabel(keybinds().goHome)}
-              </span>
-            </button>
-          </Show>
-
-          {/* Single Unified Inbox Trigger + Anchored Attention Quick-Jump Popover (Alt+A) */}
-          <div class="menu-anchor">
-            <button
-              type="button"
-              class={`vtabs-top-pill has-alt-hint ${inboxVisible() ? "open" : ""} ${urgentAttentionCount() > 0 ? "has-urgent" : ""}`}
-              title={
-                urgentAttentionCount() > 0
-                  ? `${urgentAttentionCount()} waiting on you · Toggle Inbox (${formatChord(keybinds().toggleVerticalTabs)}) · Jump next (${formatChord(keybinds().jumpAttention)})`
-                  : `Toggle Inbox (${formatChord(keybinds().toggleVerticalTabs)})`
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                closeTopbarPopovers();
-                toggleInboxRail();
-              }}
-            >
-              <span class="vtabs-top-seg">
-                <Show
-                  when={urgentAttentionCount() > 0 || globalStatusCounts().running > 0}
-                  fallback={<IconInbox size={12} class="vtabs-top-ico" />}
-                >
-                  <span
-                    class={
-                      urgentAttentionCount() > 0
-                        ? "t-dot warn"
-                        : "t-dot running"
-                    }
-                  />
-                </Show>
-                <span>Inbox</span>
-                <Show when={urgentAttentionCount() > 0}>
-                  <strong class="vtabs-top-urgent">{urgentAttentionCount()}</strong>
-                </Show>
-              </span>
-              <Show when={globalStatusCounts().running > 0}>
-                <span class="vtabs-top-sep" />
-                <span class="vtabs-top-seg muted">
-                  <strong>{globalStatusCounts().running}</strong>
-                  <span>working</span>
-                </span>
-              </Show>
-              <span class="alt-kbd-hint" aria-hidden="true">
-                {altHintLabel(keybinds().toggleVerticalTabs)}
-              </span>
-            </button>
-
-            <Show when={attentionInboxOpen()}>
-              <div
-                class="glass-menu attention-inbox-pop"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <div class="ws-menu-head">
-                  <span class="menu-section-label">Needs Attention</span>
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <Show when={unreadRunIds().length > 0}>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => setUnreadRunIds([])}
-                      >
-                        Mark read
-                      </button>
-                    </Show>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      onClick={() => {
-                        setAttentionInboxOpen(false);
-                        jumpToNextAttention();
-                      }}
-                    >
-                      Next ({formatChord(keybinds().jumpAttention)})
-                    </button>
-                  </div>
-                </div>
-                <Show
-                  when={attentionRuns().length > 0}
-                  fallback={
-                    <div class="inbox-empty">All clear — nothing waiting on you.</div>
-                  }
-                >
-                  <div class="menu-list inbox-list">
-                    <For each={attentionRuns().slice(0, 12)} keyed={(x) => x.run.id}>
-                      {(item) => {
-                        const label = () =>
-                          (item().run.title || "").trim() ||
-                          cleanPromptText(item().run.prompt, "Thread");
-                        const badge = () =>
-                          item().status === "waiting_approval"
-                            ? { text: "Approval", cls: "warn" }
-                            : item().status === "waiting_input"
-                              ? { text: "Needs input", cls: "warn" }
-                              : item().status === "rate_limited"
-                                ? { text: "Limit", cls: "warn" }
-                                : item().status === "failed"
-                                  ? { text: "Failed", cls: "err" }
-                                  : item().run.woke_from_snooze
-                                    ? { text: "Woke", cls: "ok" }
-                                    : item().prio === 3
-                                      ? { text: "New reply", cls: "ok" }
-                                      : { text: "Done", cls: "muted" };
-                        return (
-                          <button
-                            type="button"
-                            class="menu-row inbox-row"
-                            onClick={() => {
-                              setAttentionInboxOpen(false);
-                              jumpToRun(item().run);
-                            }}
-                          >
-                            <span class={`t-dot ${badge().cls}`} />
-                            <span class="inbox-copy">
-                              <span class="menu-row-label">{label()}</span>
-                              <span class="menu-row-path">
-                                /{item().run.workspace || "main"} · {badge().text}
-                              </span>
-                            </span>
-                          </button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-            </Show>
-          </div>
-        </div>
-
-        <div class="chrome-right">
-          <Show when={serverUpdated()}>
-            <button
-              type="button"
-              class="status-pill st-info clickable"
-              title="Duet server restarted with a newer build — click to reload UI"
-              onClick={() => window.location.reload()}
-            >
-              <span>↻ Update ready · Reload</span>
-            </button>
-          </Show>
-          <Show when={zenFocusMode()}>
-            <button
-              type="button"
-              class="chrome-btn has-alt-hint active"
-              onClick={() => setZenFocusMode(false)}
-              title="Back to horizontal workspace strip (Alt+F / Esc)"
-            >
-              ← Strip
-              <span class="alt-kbd-hint" aria-hidden="true">
-                {altHintLabel(keybinds().toggleFocus)}
-              </span>
-            </button>
-          </Show>
-
-          {/* Sleek Split "+ New" Menu (Chat, Terminal, Files, PR/Diff, Preview, Code Lab) */}
-          <div class="menu-anchor">
-            <div class={`split-pill ${newMenuOpen() ? "open" : ""}`}>
-              <button
-                type="button"
-                class="split-pill-main"
-                onClick={() => {
-                  closeTopbarPopovers();
-                  setZenFocusMode(false);
-                  spawnDraftColumn("quick");
-                }}
-                title="New Chat (Alt+N)"
-              >
-                <IconPlus size={12} />
-                <span>New</span>
-              </button>
-              <button
-                type="button"
-                class="split-pill-caret"
-                aria-label="Open pane menu"
-                title="Open Terminal, Files, PR/Diff, Preview, or Code Lab"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const next = !newMenuOpen();
-                  closeTopbarPopovers();
-                  setNewMenuOpen(next);
-                }}
-              >
-                <IconChevronDown size={11} />
-              </button>
-            </div>
-            <span class="alt-kbd-hint" aria-hidden="true">
-              {altHintLabel(keybinds().newChat)}
-            </span>
-
-            <Show when={newMenuOpen()}>
-              <div class="glass-menu spawn-menu">
-                <div class="menu-section-label">Open Column</div>
-                <div class="menu-list">
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      triggerOpenThread("", "all");
-                    }}
-                  >
-                    <IconMessage size={13} class="menu-ico" />
-                    <span class="menu-row-label">Open Thread…</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().openThread)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      setZenFocusMode(false);
-                      spawnDraftColumn("quick");
-                    }}
-                  >
-                    <IconMessage size={13} class="menu-ico" />
-                    <span class="menu-row-label">New Chat</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().newChat)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      setZenFocusMode(false);
-                      spawnStackedDraftBelow();
-                    }}
-                  >
-                    <span class="layout-menu-sym">⊞</span>
-                    <span class="menu-row-label">Stack Chat Below</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().stackNewChat)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      openQuickLaunch(activeWorkspace());
-                    }}
-                  >
-                    <IconPlus size={13} class="menu-ico" />
-                    <span class="menu-row-label">Quick Spin-Up (Any Row)</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().quickLaunch)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      spawnSideChatForRun();
-                    }}
-                  >
-                    <IconBranch size={13} class="menu-ico" />
-                    <span class="menu-row-label">Side Chat</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().sideChat)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      void spawnTerminalColumn();
-                    }}
-                  >
-                    <IconTerminal size={13} class="menu-ico" />
-                    <span class="menu-row-label">Terminal</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().newTerminal)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      spawnFilesColumn();
-                    }}
-                  >
-                    <IconFolder size={13} class="menu-ico" />
-                    <span class="menu-row-label">Files</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().openFiles)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      spawnDiffColumn();
-                    }}
-                  >
-                    <IconGitPr size={13} class="menu-ico" />
-                    <span class="menu-row-label">PR &amp; Diff</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().openDiff)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      spawnPreviewColumn();
-                    }}
-                  >
-                    <IconGlobe size={13} class="menu-ico" />
-                    <span class="menu-row-label">Dev Preview</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().openPreview)}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      spawnComputerColumn();
-                    }}
-                  >
-                    <IconSparkles size={13} class="menu-ico" />
-                    <span class="menu-row-label">Computer Use</span>
-                    <span class="spacer" />
-                    <span class="kbd">{formatChord(keybinds().openComputerUse)}</span>
-                  </button>
-                </div>
-
-                <div class="menu-divider" />
-
-                <div class="menu-list">
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      setModalMode("lab");
-                      setModalOpen(true);
-                    }}
-                  >
-                    <IconFlask size={13} class="menu-ico" />
-                    <span class="menu-row-label">Code Lab</span>
-                    <span class="spacer" />
-                    <span class="kbd">Alt+B</span>
-                  </button>
-                </div>
-              </div>
-            </Show>
-          </div>
-
-          {/* Consolidated Tools Popover (PRs, Issues, Usage, Devices, Remote Machines) */}
-          <div class="menu-anchor">
-            <button
-              type="button"
-              class={`chrome-btn tools-menu-btn ${toolsMenuOpen() ? "active" : ""}`}
-              title="PRs, Issues, Usage, Devices & Remote Machines"
-              onClick={(e) => {
-                e.stopPropagation();
-                const next = !toolsMenuOpen();
-                closeTopbarPopovers();
-                setToolsMenuOpen(next);
-              }}
-            >
-              <span>Tools</span>
-              <IconChevronDown size={10} class="pill-caret" />
-            </button>
-            <Show when={toolsMenuOpen()}>
-              <div
-                class="glass-menu tools-popover"
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <div class="menu-section-label">Workspace Tools</div>
-                <div class="menu-list">
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setToolsMenuOpen(false);
-                      setPrInboxOpen(true);
-                    }}
-                  >
-                    <IconGitPr size={13} class="menu-ico" />
-                    <span class="menu-row-label">Pull Requests</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setToolsMenuOpen(false);
-                      setIssuesOpen(true);
-                    }}
-                  >
-                    <IconCircleDot size={13} class="menu-ico" />
-                    <span class="menu-row-label">Issues Tracker</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setToolsMenuOpen(false);
-                      setUsageDashOpen(true);
-                    }}
-                  >
-                    <IconActivity size={13} class="menu-ico" />
-                    <span class="menu-row-label">Usage &amp; Limits</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setToolsMenuOpen(false);
-                      setDeviceHubOpen(true);
-                    }}
-                  >
-                    <IconSmartphone size={13} class="menu-ico" />
-                    <span class="menu-row-label">Mobile Devices</span>
-                  </button>
-                </div>
-                <Show when={!activeRemote() && linkedRemotes().length === 0}>
-                  <div class="menu-divider" />
-                  <div class="menu-list">
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setToolsMenuOpen(false);
-                        setConnectModalOpen(true);
-                      }}
-                    >
-                      <IconGlobe size={13} class="menu-ico" />
-                      <span class="menu-row-label">Pair Remote Machine…</span>
-                    </button>
-                  </div>
-                </Show>
-              </div>
-            </Show>
-          </div>
-
-          {/* Workspace Column Layout Switcher — strip mode only */}
-          <Show when={!zenFocusMode() && focusedCol()}>
-            {(col) => {
-              const curMeta = () =>
-                ALL_WIDTH_PRESETS.find((w) => w.id === col().width) ?? ALL_WIDTH_PRESETS[0];
-              return (
-                <div class="menu-anchor">
-                  <button
-                    type="button"
-                    class={`chrome-btn layout-pill-btn has-alt-hint ${layoutMenuOpen() ? "active" : ""}`}
-                    title={`Column layout: ${curMeta().label} (${curMeta().pct}) · click to switch or Alt+R to cycle`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const next = !layoutMenuOpen();
-                      closeTopbarPopovers();
-                      setLayoutMenuOpen(next);
-                    }}
-                  >
-                    <span class="layout-sym">{curMeta().short}</span>
-                    <span>{curMeta().pct}</span>
-                    <Show when={col().runIds.length > 1 || col().tabbed}>
-                      <span class="layout-stack-badge">
-                        {col().tabbed ? `⧉${col().runIds.length}` : `⊟${col().runIds.length}`}
-                      </span>
-                    </Show>
-                    <span class="alt-kbd-hint" aria-hidden="true">
-                      {altHintLabel(keybinds().cycleWidth)}
-                    </span>
-                  </button>
-                  <Show when={layoutMenuOpen()}>
-                    <div
-                      class="glass-menu layout-popover"
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
-                      <div class="ws-menu-head">
-                        <span class="menu-section-label">Column Layout</span>
-                        <span class="ws-head-hint">{formatChord(keybinds().cycleWidth)}</span>
-                      </div>
-                      <div class="menu-list">
-                        {ALL_WIDTH_PRESETS.map((w) => {
-                          const active = () => col().width === w.id;
-                          const inCycle = () => appearance().presetWidths.includes(w.id);
-                          return (
-                            <button
-                              type="button"
-                              class={`menu-row ${active() ? "active" : ""}`}
-                              onClick={() => {
-                                setColumnWidth(col().id, w.id);
-                                setLayoutMenuOpen(false);
-                              }}
-                            >
-                              <span class="layout-menu-sym">{w.short}</span>
-                              <span class="menu-row-label">{w.label}</span>
-                              <span class="menu-row-path">{w.pct}</span>
-                              <span class="spacer" />
-                              <Show when={active()}>
-                                <IconCheck size={12} />
-                              </Show>
-                              <Show when={!active() && !inCycle()}>
-                                <span class="tp-tag">off</span>
-                              </Show>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div class="menu-divider" />
-                      <div class="menu-section-label">Pair Presets (50 / 50)</div>
-                      <div class="menu-list">
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setColumnWidth(col().id, "half");
-                            spawnDiffColumn(activeWorkspace());
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">±</span>
-                          <span class="menu-row-label">Chat + Git Diff</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setColumnWidth(col().id, "half");
-                            void spawnTerminalColumn(activeWorkspace());
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">&gt;_</span>
-                          <span class="menu-row-label">Chat + Terminal</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setColumnWidth(col().id, "half");
-                            spawnFilesColumn(activeWorkspace());
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">▤</span>
-                          <span class="menu-row-label">Chat + Files</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setColumnWidth(col().id, "half");
-                            spawnPreviewColumn(activeWorkspace());
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">◻</span>
-                          <span class="menu-row-label">Chat + Live Preview</span>
-                        </button>
-                      </div>
-                      <div class="menu-divider" />
-                      <div class="menu-section-label">Stack &amp; Overlap</div>
-                      <div class="menu-list">
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            spawnStackedDraftBelow(col().id);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">⊞</span>
-                          <span class="menu-row-label">Stack Chat Below</span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().stackNewChat)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class={`menu-row ${col().tabbed ? "active" : ""}`}
-                          onClick={() => {
-                            toggleColumnTabbed(col().id);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">⧉</span>
-                          <span class="menu-row-label">Overlapping Tabs</span>
-                          <span class="spacer" />
-                          <Show
-                            when={col().tabbed}
-                            fallback={<span class="kbd">{formatChord(keybinds().toggleTabbed)}</span>}
-                          >
-                            <IconCheck size={12} />
-                          </Show>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            consumeOrExpelWindow(col().id, -1);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">⇤</span>
-                          <span class="menu-row-label">
-                            {col().runIds.length > 1 ? "Expel Left" : "Stack Into Left"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().consumeOrExpelLeft)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            consumeOrExpelWindow(col().id, 1);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">⇥</span>
-                          <span class="menu-row-label">
-                            {col().runIds.length > 1 ? "Expel Right" : "Stack Into Right"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().consumeOrExpelRight)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            toggleCollapseColumn(col().id);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">⇥</span>
-                          <span class="menu-row-label">
-                            {col().collapsed ? "Expand Spine" : "Collapse to Spine"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().toggleCollapse)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            const paneId = col().runIds[col().activePane] ?? col().runIds[0];
-                            if (paneId) minimizeThreadToDock(paneId);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">—</span>
-                          <span class="menu-row-label">Minimize to Dock</span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().minimizeToDock)}</span>
-                        </button>
-                        <Show when={col().runIds.length > 1}>
-                          <button
-                            type="button"
-                            class="menu-row"
-                            onClick={() => {
-                              movePaneInColumn(col().id, -1);
-                              setLayoutMenuOpen(false);
-                            }}
-                          >
-                            <span class="layout-menu-sym">↑</span>
-                            <span class="menu-row-label">Move Window Up</span>
-                            <span class="spacer" />
-                            <span class="kbd">{formatChord(keybinds().movePaneUp)}</span>
-                          </button>
-                          <button
-                            type="button"
-                            class="menu-row"
-                            onClick={() => {
-                              movePaneInColumn(col().id, 1);
-                              setLayoutMenuOpen(false);
-                            }}
-                          >
-                            <span class="layout-menu-sym">↓</span>
-                            <span class="menu-row-label">Move Window Down</span>
-                            <span class="spacer" />
-                            <span class="kbd">{formatChord(keybinds().movePaneDown)}</span>
-                          </button>
-                        </Show>
-                      </div>
-                      <div class="menu-divider" />
-                      <div class="menu-section-label">Workspace Strip</div>
-                      <div class="menu-list">
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            applyWorkspaceColumnsWidth("full");
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">1</span>
-                          <span class="menu-row-label">All Full Screen</span>
-                          <span class="spacer" />
-                          <span class="menu-row-path">100%</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            applyWorkspaceColumnsWidth("half");
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">½</span>
-                          <span class="menu-row-label">Split Side-by-Side</span>
-                          <span class="spacer" />
-                          <span class="menu-row-path">50 / 50</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setSettledDrawerOpen((v) => !v);
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <IconMenu size={12} class="menu-ico" />
-                          <span class="menu-row-label">
-                            {settledDrawerOpen() ? "Hide Vertical Tabs" : "Show Vertical Tabs"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().toggleVerticalTabs)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            toggleRailHidden();
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">{railHidden() ? "⇥" : "⇤"}</span>
-                          <span class="menu-row-label">
-                            {railHidden() ? "Show Left Workspace Rail" : "Hide Left Workspace Rail"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().toggleRail)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            toggleTopbarHidden();
-                            setLayoutMenuOpen(false);
-                          }}
-                        >
-                          <span class="layout-menu-sym">{topbarHidden() ? "⌄" : "⌃"}</span>
-                          <span class="menu-row-label">
-                            {topbarHidden() ? "Pin Top Bar" : "Hide Top Bar"}
-                          </span>
-                          <span class="spacer" />
-                          <span class="kbd">{formatChord(keybinds().toggleTopbar)}</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="menu-row"
-                          onClick={() => {
-                            setLayoutMenuOpen(false);
-                            setSettingsTab("appearance");
-                            setSettingsOpen(true);
-                          }}
-                        >
-                          <IconSettings size={12} class="menu-ico" />
-                          <span class="menu-row-label">Configure Workspace defaults…</span>
-                        </button>
-                      </div>
-                    </div>
-                  </Show>
-                </div>
-              );
-            }}
-          </Show>
-
-          <button
-            type="button"
-            class={`chrome-btn icon-only has-alt-hint ${overviewMode() ? "active" : ""}`}
-            onClick={() => {
-              closeTopbarPopovers();
-              setZenFocusMode(false);
-              setOverviewMode((v) => !v);
-            }}
-            title="Expanded-out Workspace Overview (Alt+O)"
-            aria-label="Toggle Workspace Overview"
-          >
-            <IconGrid size={14} />
-            <span class="alt-kbd-hint" aria-hidden="true">
-              {altHintLabel(keybinds().toggleOverview)}
-            </span>
-          </button>
-          <Show when={budgetStatus()?.over_daily}>
-            <button
-              type="button"
-              class="chrome-btn budget-warn-pill"
-              title={`24h spend ($${budgetStatus()!.today_usd}) reached daily cap ($${budgetStatus()!.daily_limit_usd}) · Click to review Spend Guardrails`}
-              onClick={() => {
-                setSettingsTab("general");
-                setSettingsOpen(true);
-              }}
-            >
-              <IconAlertTriangle size={12} />
-              <span>
-                ${budgetStatus()!.today_usd}
-                {budgetStatus()!.daily_limit_usd ? ` / $${budgetStatus()!.daily_limit_usd}` : ""}
-              </span>
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="chrome-btn"
-            onClick={() => {
-              setNewMenuOpen(false);
-              setModalMode("palette");
-              setModalOpen(true);
-            }}
-            title="Command Palette (⌘K)"
-            aria-label="Open Command Palette"
-          >
-            <span class="kbd">⌘K</span>
-          </button>
-          <button
-            type="button"
-            class={`chrome-btn icon-only has-alt-hint ${settingsOpen() ? "active" : ""}`}
-            onClick={() => {
-              setNewMenuOpen(false);
-              if (!settingsOpen()) setSettingsTab("general");
-              setSettingsOpen((v) => !v);
-            }}
-            title="Settings (Alt+,)"
-            aria-label="Open Settings"
-          >
-            <IconSettings size={14} />
-            <span class="alt-kbd-hint" aria-hidden="true">
-              {altHintLabel(keybinds().openSettings)}
-            </span>
-          </button>
-          <button
-            type="button"
-            class={`chrome-btn icon-only topbar-hide-btn has-alt-hint ${topbarHidden() ? "active" : ""}`}
-            onClick={() => toggleTopbarHidden()}
-            title={
-              topbarHidden()
-                ? "Pin Top Bar (Alt+Shift+B)"
-                : "Hide Top Bar (Alt+Shift+B · hover top edge anytime to peek)"
-            }
-            aria-label={topbarHidden() ? "Pin top bar" : "Hide top bar"}
-          >
-            {topbarHidden() ? "⌄" : "⌃"}
-            <span class="alt-kbd-hint align-right" aria-hidden="true">
-              {altHintLabel(keybinds().toggleTopbar)}
-            </span>
-          </button>
-        </div>
-      </header>
-      </Show>
-
       {/* Main Workspace Canvas */}
       <main
         class={`strip-stage rail-hidden ${vtabsPinned() && !overviewMode() ? "nav-pinned" : ""}`}
         onMouseDown={() => {
           if (ctxMenu()) setCtxMenu(null);
-          if (machineMenuOpen()) {
-            setMachineMenuOpen(false);
-            return;
-          }
-          if (wsMenuOpen()) {
-            setWsMenuOpen(false);
-            setWsCreateOpen(false);
-          }
-          if (newMenuOpen()) setNewMenuOpen(false);
-          if (toolsMenuOpen()) setToolsMenuOpen(false);
-          if (layoutMenuOpen()) setLayoutMenuOpen(false);
-          if (attentionInboxOpen()) setAttentionInboxOpen(false);
           if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
           if (minimizedDockOpen()) setMinimizedDockOpen(false);
           if (sideDockOpen()) setSideDockOpen(false);
@@ -12271,6 +10971,7 @@ function AppMain() {
           altPeek={altPeek()}
           ctrlPeek={ctrlPeek()}
           connected={connected()}
+          serverUpdated={serverUpdated()}
           activeWorkspace={activeWorkspace()}
           workspaces={visibleWorkspaces()}
           workspaceDirs={workspaceDirs()}
@@ -12383,8 +11084,6 @@ function AppMain() {
           onOpenDevices={() => setDeviceHubOpen(true)}
           onOpenConnect={() => setConnectModalOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
-          onToggleLegacyTopbar={() => toggleTopbarHidden()}
-          legacyTopbarVisible={!topbarHidden()}
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
           }}
@@ -13506,7 +12205,6 @@ function AppMain() {
               setOverviewMode((v) => !v);
             }}
             onToggleRail={() => toggleRailHidden()}
-            onToggleTopbar={() => toggleTopbarHidden()}
             onToggleThreadInfo={() => toggleThreadInfoForRun()}
             onCycleWidth={() => {
               const id = focusedColId();
