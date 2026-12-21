@@ -212,6 +212,7 @@ export interface AppContextValue {
   spawnDraftColumn: (wf?: string, ws?: string, prefill?: string, cwdOverride?: string) => void;
   spawnSideChatForRun: () => void;
   spawnTerminalColumn: (ws?: string, dir?: string, sshTarget?: string, initCmd?: string) => Promise<void> | void;
+  toggleFocusedThreadTerminal: () => void;
   spawnFilesColumn: (ws?: string, dir?: string, initialPath?: string, initialLine?: number) => void;
   spawnDiffColumn: (ws?: string, dir?: string) => void;
   spawnPreviewColumn: () => void;

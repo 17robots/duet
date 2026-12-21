@@ -59,6 +59,7 @@ import {
   type MobileThreadInfoSideChatItem,
   type MobileThreadInfoSubagentItem,
 } from "./ThreadInfoModal";
+import { TerminalScreen } from "./TerminalScreen";
 import {
   BlackboardMemoryModal,
   ContextUsageModal,
@@ -105,6 +106,7 @@ interface ThreadScreenProps {
   workflows: WorkflowFileInfo[];
   defaultProvider: string;
   workspaces: string[];
+  workspaceDirs?: Record<string, string>;
   activeWorkspace: string;
   wsColumns: RunRecord[];
   activeWsPanes?: WorkspacePaneItem[];
@@ -141,6 +143,7 @@ export const ThreadScreen = memo(function ThreadScreen({
   workflows,
   defaultProvider,
   workspaces,
+  workspaceDirs = {},
   activeWorkspace,
   wsColumns,
   activeWsPanes = [],
@@ -204,6 +207,9 @@ export const ThreadScreen = memo(function ThreadScreen({
   );
   const [infoOpen, setInfoOpen] = useState(false);
   const [infoInitialPr, setInfoInitialPr] = useState<PrReference | null>(null);
+  const [termDrawerOpen, setTermDrawerOpen] = useState(false);
+  const [termDrawerExpanded, setTermDrawerExpanded] = useState(false);
+  const termDrawerIdByThreadRef = useRef<Record<string, string>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
@@ -2215,6 +2221,33 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Pressable>
 
         <View style={styles.headerRight}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.hdrIconBtn,
+              {
+                borderColor: termDrawerOpen ? theme.accent : theme.border,
+                backgroundColor: termDrawerOpen ? theme.accentBg : theme.bgCard,
+              },
+              pressStyle(pressed, 0.92),
+            ]}
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              Keyboard.dismiss();
+              setTermDrawerOpen((v) => !v);
+            }}
+          >
+            <Text
+              style={{
+                fontFamily: MONO_FONT,
+                fontSize: 11,
+                fontWeight: "700",
+                color: termDrawerOpen ? theme.accent : theme.textSoft,
+              }}
+            >
+              {">_"}
+            </Text>
+          </Pressable>
           {run && (
             <Pressable
               style={({ pressed }) => [
@@ -3020,11 +3053,53 @@ export const ThreadScreen = memo(function ThreadScreen({
         savedSnippets={savedSnippets}
         tts={tts}
         keyboardVisible={keyboardVisible}
-        bottomInset={insets.bottom}
+        bottomInset={termDrawerOpen ? 0 : insets.bottom}
         draftAppendText={draftAppendText}
         queuedMsgs={queuedMsgs}
         queuedMsgsByRun={queuedMsgsByRun}
       />
+
+      {/* Collapsible T3 Code-Style Bottom Terminal Drawer */}
+      {termDrawerOpen && (
+        <View
+          style={{
+            height: Math.max(
+              210,
+              Math.round(winHeight * (termDrawerExpanded ? 0.68 : 0.42)),
+            ),
+            borderTopWidth: 1,
+            borderTopColor: theme.borderStrong,
+            backgroundColor: theme.bg,
+            paddingBottom: insets.bottom,
+          }}
+        >
+          <TerminalScreen
+            key={`drawer-${host.id}-${run?.id || draftWorkspace}`}
+            host={host}
+            workspaces={workspaces}
+            workspaceDirs={workspaceDirs}
+            initialWorkspace={run?.workspace || draftWorkspace || activeWorkspace || "home"}
+            initialCwd={run?.worktree_path || run?.cwd || undefined}
+            initialTerminalId={termDrawerIdByThreadRef.current[run?.id || draftWorkspace]}
+            embedded={true}
+            mode="drawer"
+            drawerExpanded={termDrawerExpanded}
+            onToggleExpandDrawer={() => setTermDrawerExpanded((v) => !v)}
+            onCloseDrawer={() => setTermDrawerOpen(false)}
+            onPopOutToPane={() => {
+              setTermDrawerOpen(false);
+              onSelectTool("terminal");
+            }}
+            onTerminalReady={(info) => {
+              termDrawerIdByThreadRef.current[run?.id || draftWorkspace] = info.id;
+            }}
+            onSendToChat={(snippet) => {
+              composerRef.current?.appendQuote(snippet);
+              setTermDrawerOpen(false);
+            }}
+          />
+        </View>
+      )}
 
       {/* HTML Preview Modal, Overflow Actions Sheet & Image Lightbox */}
       <ThreadOverflowSheets

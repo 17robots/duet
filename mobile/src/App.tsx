@@ -4331,6 +4331,7 @@ function DuetMobileInner() {
           workflows={workflows}
           defaultProvider={defaultProvider}
           workspaces={workspaces}
+          workspaceDirs={workspaceDirs}
           activeWorkspace={activeStripWs}
           wsColumns={wsColumns}
           activeWsPanes={activeWsPanes}

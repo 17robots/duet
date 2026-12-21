@@ -1060,18 +1060,410 @@ button.msg-att-chip:hover,
   color: var(--text-muted);
 }
 
-/* Native PTY Terminal Pane */
+/* Native PTY Terminal Pane & T3 Code-Style Terminal Surface + Thread Drawer */
 .terminal-pane {
   background: var(--surface);
+}
+
+.t3-term-surface {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--surface);
+}
+
+.t3-term-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.t3-term-surface.is-drawer .t3-term-bar {
+  height: 31px;
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+}
+
+.t3-term-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.t3-term-brand-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.t3-term-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.t3-term-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.t3-term-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.t3-term-tab:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text);
+}
+
+.t3-term-tab.active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.t3-term-tab.exited {
+  opacity: 0.6;
+}
+
+.t3-term-tab-label {
+  max-width: 116px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.t3-term-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 110ms var(--ease), background-color 110ms var(--ease), color 110ms var(--ease);
+}
+
+.t3-term-tab:hover .t3-term-tab-close,
+.t3-term-tab.active .t3-term-tab-close,
+.t3-term-split-bar:hover .t3-term-tab-close {
+  opacity: 0.72;
+}
+
+.t3-term-tab-close:hover {
+  opacity: 1 !important;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.t3-term-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.t3-term-add-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.t3-term-add-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.t3-term-cwd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  opacity: 0.65;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: 4px;
+  min-width: 0;
+}
+
+.t3-term-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.t3-term-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-right: 2px;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.t3-term-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.t3-term-ico-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.t3-term-ico-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.t3-term-ico-btn.active {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.t3-term-ico-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.t3-term-more-menu {
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 196px;
+}
+
+.t3-term-err-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid rgba(251, 113, 133, 0.35);
+  background: rgba(251, 113, 133, 0.1);
+  color: var(--err);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.t3-term-confirm-bar,
+.t3-term-warn-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.t3-term-slot {
+  position: relative;
+  flex: 1 1 0%;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.t3-term-slot.active {
+  outline: 1px solid var(--focus-border);
+  outline-offset: -1px;
+}
+
+.t3-term-split-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  height: 21px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 65%, var(--surface));
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.t3-term-split-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-term-split-sash {
+  flex-shrink: 0;
+  background: var(--border);
+  transition: background-color 120ms var(--ease);
+}
+
+.t3-term-split-sash.is-col {
+  width: 5px;
+  cursor: col-resize;
+  background: linear-gradient(
+    to right,
+    transparent 2px,
+    var(--border) 2px,
+    var(--border) 3px,
+    transparent 3px
+  );
+}
+
+.t3-term-split-sash.is-row {
+  height: 5px;
+  cursor: row-resize;
+  background: linear-gradient(
+    to bottom,
+    transparent 2px,
+    var(--border) 2px,
+    var(--border) 3px,
+    transparent 3px
+  );
+}
+
+.t3-term-split-sash:hover {
+  background: var(--accent);
+}
+
+.t3-term-drawer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-height: 140px;
+  border-top: 1px solid var(--border-strong);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.t3-term-drawer-resize {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: row-resize;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.t3-term-drawer-grip {
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0;
+  transition: opacity 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.t3-term-drawer-resize:hover .t3-term-drawer-grip {
+  opacity: 0.9;
+  background: var(--accent);
+}
+
+.t3-term-drawer-empty,
+.t3-term-drawer-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 120px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.tp-term-toggle {
+  gap: 4px;
 }
 
 .term-host-wrap {
   flex: 1;
   min-height: 0;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: var(--surface);
   overflow: hidden;
   contain: strict;
+}
+
+.t3-term-surface.is-drawer .term-host-wrap {
+  padding: 6px 10px;
 }
 
 .term-host {
@@ -1085,7 +1477,7 @@ button.msg-att-chip:hover,
 
 .term-host .xterm {
   height: 100%;
-  line-height: 1;
+  line-height: 1.05;
 }
 
 .term-host .xterm-viewport {

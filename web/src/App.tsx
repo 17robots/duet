@@ -3271,6 +3271,37 @@ function AppMain() {
     }
   };
 
+  /** Promotes an existing live PTY (e.g. from a thread's Ctrl+J drawer) into a full Alt+T strip column. */
+  const adoptTerminalIntoColumn = (ws = activeWorkspace(), info: TerminalInfo) => {
+    preloadTerminalPaneAndXterm();
+    ensureWorkspaceRegistered(ws);
+    const colId = makeColId();
+    setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+    insertColumnsAfterFocused(ws, [
+      {
+        id: colId,
+        runIds: [info.id],
+        activePane: 0,
+        width: appearance().defaultToolWidth,
+      },
+    ]);
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    focusColumn(colId, ws);
+  };
+
+  /** Toggles the T3 Code-style bottom terminal drawer on the focused thread (falls back to Alt+T column if not on a thread). */
+  const toggleFocusedThreadTerminal = () => {
+    const col = focusedCol();
+    const pid = col ? col.runIds[col.activePane] ?? col.runIds[0] : "";
+    if (pid && !isVirtualPaneId(pid)) {
+      window.dispatchEvent(new CustomEvent("duet:toggle-thread-terminal", { detail: { runId: pid } }));
+      return;
+    }
+    void spawnTerminalColumn();
+  };
+
   const launchWorkspacePreset = (ws: string, preset: WorkspacePreset) => {
     ensureWorkspaceRegistered(ws);
     setActiveWorkspace(ws);
@@ -5640,6 +5671,7 @@ function AppMain() {
         spawnStackedDraftBelow,
         spawnSideChatForRun,
         spawnTerminalColumn,
+        toggleFocusedThreadTerminal,
         spawnFilesColumn,
         spawnDiffColumn,
         spawnPreviewColumn,
@@ -7996,6 +8028,11 @@ function AppMain() {
                                   setZenFocusMode(false);
                                   spawnDraftColumn("quick", ws(), block);
                                 }}
+                                onOpenFileRef={(path, line) => {
+                                  const target = resolveFileOpenTarget(path, tinfo().cwd || workspaceDirOf(ws()));
+                                  setZenFocusMode(false);
+                                  spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
+                                }}
                                 onRestart={() => {
                                   const dir = tinfo().cwd || workspaceDirOf(ws());
                                   closePane(col().id, rid(), ws());
@@ -8195,6 +8232,7 @@ function AppMain() {
                       const target = resolveFileOpenTarget(path, fallback);
                       spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
                     }}
+                    onPopOutTerminal={(info) => adoptTerminalIntoColumn(ws(), info)}
                     onOpenProjectFiles={(dir) => {
                       setZenFocusMode(false);
                       spawnFilesColumn(ws(), dir);
@@ -8863,7 +8901,7 @@ function AppMain() {
     closeOtherColumnsInWorkspace, cycleColumnWidth, closePane,
     spawnDraftColumn: (wf, ws, prefill, cwdOverride) =>
       spawnDraftColumn(wf ?? "quick", ws, prefill, undefined, cwdOverride),
-    spawnSideChatForRun, spawnTerminalColumn, spawnFilesColumn, spawnDiffColumn,
+    spawnSideChatForRun, spawnTerminalColumn, toggleFocusedThreadTerminal, spawnFilesColumn, spawnDiffColumn,
     spawnPreviewColumn, spawnImageColumn, retargetDraftWorkspace, launchDraftInPlace,
     startDesktopPointerDrag, toggleVtabsPinned,
     toggleActiveFilter: () => {
