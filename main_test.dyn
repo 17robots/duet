@@ -3583,3 +3583,87 @@ fn test_native_files_inspect_all_formats() {
     testing.expect(bomb_blocked, "zip-bomb entry exceeding uncompressed budget must be rejected")
   }
 }
+
+fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
+  region {
+    tmp_root := strings.format("/tmp/duet-wal-lock-test-{}", unix_ms())
+    _ = fs.make_directory_all(tmp_root) catch {}
+    defer {
+      _ = fs.remove_tree_in(tmp_root) catch {}
+    }
+
+    db_path := strings.format("{}/test.sqlite3", tmp_root)
+    shm_path := strings.format("{}-shm", db_path)
+    wal_path := strings.format("{}-wal", db_path)
+
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      db_path,
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed")
+      return
+    }
+    defer close_engine(eng)
+
+    // Verify mmap_size is disabled (prevents SIGBUS on concurrent truncate/checkpoint)
+    sqlite.checkout(&eng.db_gate)
+    mmap_sz := diag_sqlite_pragma_i64(eng.db, "PRAGMA mmap_size")
+    sqlite.checkin(&eng.db_gate)
+    testing.expect(mmap_sz == 0, "PRAGMA mmap_size must be 0")
+
+    testing.expect(fs.exists(shm_path), "WAL -shm file should exist while engine is open")
+    db_meta := fs.metadata(db_path) catch fs.Metadata{}
+    shm_meta := fs.metadata(shm_path) catch fs.Metadata{}
+    testing.expect((db_meta.mode & 0o777) == 0o600, "DB file must have 0600 permissions")
+    testing.expect((shm_meta.mode & 0o777) == 0o600, "WAL -shm file must inherit 0600 permissions")
+
+    // If sqlite3 CLI is available, opening & closing the DB from a separate process
+    // MUST NOT unlink -shm/-wal (which happens if chmod_file_0600 drops POSIX fcntl locks).
+    sq_exe := process.find_executable("sqlite3") catch ""
+    if sq_exe.len > 0 {
+      argv: [3]str = [sq_exe, db_path, "SELECT COUNT(*) FROM runs;"]
+      cap := run_lab_cmd_timeout(sq_exe, argv[..], tmp_root, 16 * KiB, 10) catch {
+        break CmdCaptured{}
+      }
+      testing.expect(cap.exit.code == 0, "external sqlite3 probe should succeed")
+      testing.expect(
+        fs.exists(shm_path) && fs.exists(wal_path),
+        "external sqlite3 close must not unlink -shm/-wal while engine holds WAL_DMS_LOCK",
+      )
+    }
+
+    // Engine must still cleanly create & steer a run and pass integrity_check
+    rid := start_run(
+      eng,
+      CreateRunRequest{
+        workspace: "main",
+        workflow: "quick",
+        prompt: "wal lock test",
+        provider: "mock",
+        cwd: tmp_root,
+      },
+      false,
+    ) catch ""
+    testing.expect(rid.len > 0, "start_run should succeed after external sqlite3 access")
+    sid := append_steer_step(eng, rid, "follow up", "mock", "")
+    testing.expect(sid.len > 0, "append_steer_step should succeed after external sqlite3 access")
+
+    sqlite.checkout(&eng.db_gate)
+    prep := sq_prepare(eng.db, "PRAGMA integrity_check;") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "integrity_check prepare failed")
+      return
+    }
+    stmt := prep.statement
+    ic_ok := false
+    if sqlite.first(&stmt) catch false {
+      ic_ok = sq_text(&stmt, 0) == "ok"
+    }
+    sqlite.finalize(&stmt)
+    sqlite.checkin(&eng.db_gate)
+    testing.expect(ic_ok, "PRAGMA integrity_check must return ok")
+  }
+}

@@ -6,6 +6,7 @@ use "core/slice"
 use "core/sync/atomic"
 use "heap/encoding/json"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use "std/process"
 use "std/sync"
@@ -495,11 +496,40 @@ fn another_duet_serve_alive() bool {
   }
 }
 
-fn chmod_file_0600(path: str) {
+// IMPORTANT: Must ONLY be called BEFORE sqlite opens db_path.
+// On POSIX (Linux/macOS), opening and closing ANY file descriptor for an inode
+// immediately drops all fcntl() advisory locks held by this process on that
+// inode — including SQLite's WAL_DMS_LOCK on -shm and locks on the main DB.
+fn chmod_file_0600_before_open(path: str) {
   if path.len == 0 || !fs.exists(path) { return }
+  meta := fs.metadata(path) catch { return }
+  if (meta.mode & 0o777) == 0o600 { return }
   f := fs.open(path) catch { return }
   defer fs.close(&f)
   fs.set_permissions(&f, 0o600) catch {}
+}
+
+// Pre-creates a new DB file with 0600 (so SQLite's Unix VFS inherits 0600 for
+// -wal and -shm automatically) or tightens existing DB files strictly before
+// SQLite opens them and acquires POSIX WAL locks.
+fn ensure_private_db_files_before_open(db_path: str) {
+  if db_path.len == 0 || db_path == ":memory:" { return }
+  region {
+    if !fs.exists(db_path) {
+      created := true
+      f := fs.create_private(db_path) catch {
+        created = false
+        break fs.File{}
+      }
+      if created {
+        fs.close(&f)
+        return
+      }
+    }
+    chmod_file_0600_before_open(db_path)
+    chmod_file_0600_before_open(strings.format("{}-wal", db_path))
+    chmod_file_0600_before_open(strings.format("{}-shm", db_path))
+  }
 }
 
 fn ensure_private_db_dir(dir: str) {
@@ -554,6 +584,7 @@ fn init_engine_with_opts(
     if slash < db_path.len && slash > 0 {
       ensure_private_db_dir(db_path[..slash])
     }
+    ensure_private_db_files_before_open(db_path)
   }
   backing: [512]u8
   db := try sq_open_with_options(db_path, backing[..], sqlite.OpenOptions{ caller_serialized: true })
@@ -562,14 +593,9 @@ fn init_engine_with_opts(
   schema_buf: [2048]u8
   try sq_execute(
     db,
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=67108864;",
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=0;",
     schema_buf[..],
   )
-  if db_path != ":memory:" {
-    chmod_file_0600(db_path)
-    chmod_file_0600(strings.format("{}-wal", db_path))
-    chmod_file_0600(strings.format("{}-shm", db_path))
-  }
   try sq_execute(
     db,
     `CREATE TABLE IF NOT EXISTS runs (
@@ -2389,7 +2415,8 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   defer sqlite.checkin(&eng.db_gate)
 
   // Compute next sequence (1-based, strictly after MAX(seq)) and step id.
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch err {
+    console.eprintln("duet: append_steer_step prepare count failed for {}: {}", run_id, err)
     return ""
   }
   stmt_cnt := prep_cnt.statement
@@ -2413,12 +2440,16 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
       command, status, approval_required, approved, retry_max, attempt, output, error,
       started_at, finished_at, seq
     ) VALUES(?1, ?2, 'Reply', 'agent', ?3, ?4, '[]', ?5, '', '', 'pending', 0, 1, 0, 0, '', '', ?6, 0, ?7)`,
-  ) catch {
+  ) catch err {
+    console.eprintln("duet: append_steer_step prepare insert failed for {}: {}", run_id, err)
     return ""
   }
   stmt_ins := prep_ins.statement
   ins_ok := true
-  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch { ins_ok = false }
+  sqlite.run(&stmt_ins, run_id, step_id, prov, model, note, now, next_seq) catch err {
+    console.eprintln("duet: append_steer_step insert failed for {} ({}): {}", run_id, step_id, err)
+    ins_ok = false
+  }
   sqlite.finalize(&stmt_ins)
   if !ins_ok { return "" }
 
@@ -2461,7 +2492,8 @@ fn append_verify_loop_step(
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
 
-  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch {
+  prep_cnt := sq_prepare(eng.db, "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM run_steps WHERE run_id = ?1") catch err {
+    console.eprintln("duet: append_steer_step prepare count failed for {}: {}", run_id, err)
     return ""
   }
   stmt_cnt := prep_cnt.statement
