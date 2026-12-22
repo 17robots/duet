@@ -32,7 +32,7 @@ fn tell(message: str) {
   told_len = n
 }
 
-struct LocalServer {
+nocopy struct LocalServer {
   running: bool,
   child: *process.Child,
   url: str,

@@ -394,7 +394,7 @@ fn relay_exec_local_request(
 
 const MaxRelayExecWorkers: usize = 8
 
-struct RelayExecJob {
+nocopy struct RelayExecJob {
   local_port: u16,
   relay_url: str,
   machine_id: str,
@@ -761,7 +761,7 @@ struct RelayMachineSlot {
   last_seen: i64,
 }
 
-struct RelayPendingReq {
+nocopy struct RelayPendingReq {
   active: bool,
   ready: bool,
   picked: bool,
@@ -786,7 +786,7 @@ struct RelayPendingReq {
   resp_mem: region = region(label: "relay.pending_resp", limit: 6 * MiB),
 }
 
-struct RelayConnSlot {
+nocopy struct RelayConnSlot {
   active: bool,
   starting: bool,
   needs_join: bool,

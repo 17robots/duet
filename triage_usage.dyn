@@ -1486,7 +1486,7 @@ struct ProviderInstancesListResponse {
 fn mask_provider_env_json(raw_json: str) str in region {
   t := strings.trim(raw_json)
   if t.len <= 2 || t == "{}" { return "{}" }
-  root := json.parse(t) catch nil
+  root := json.parse_borrowed(t) catch nil
   if root == nil || !json.is_object(root) { return "{}" }
   b := strings.make_builder(t.len + 16)
   strings.push_byte(&b, '{')
@@ -1553,11 +1553,11 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
 fn merge_provider_env_json(incoming_json: str, existing_json: str) str in region {
   inc_t := strings.trim(incoming_json)
   if inc_t.len <= 2 || inc_t == "{}" { return "{}" }
-  inc_root := json.parse(inc_t) catch nil
+  inc_root := json.parse_borrowed(inc_t) catch nil
   if inc_root == nil || !json.is_object(inc_root) { return inc_t }
   ext_t := strings.trim(existing_json)
   ext_root: *const json.Value = nil
-  if ext_t.len > 2 { ext_root = json.parse(ext_t) catch nil }
+  if ext_t.len > 2 { ext_root = json.parse_borrowed(ext_t) catch nil }
   b := strings.make_builder(inc_t.len + 32)
   strings.push_byte(&b, '{')
   cur := inc_root.first
@@ -1706,7 +1706,7 @@ fn api_mcp_discovered(response: *http.Response, _request: *const http.Request, _
       if !fs.is_file(meta) { continue }
       raw := fs.read_text_bounded(p, 4 * MiB) catch ""
       if raw.len == 0 { continue }
-      root := json.parse(raw) catch nil
+      root := json.parse_borrowed(raw) catch nil
       if root == nil || !json.is_object(root) { continue }
       servers := json.object_get(root, "mcpServers")
       if servers == nil || !json.is_object(servers) {

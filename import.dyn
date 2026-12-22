@@ -43,7 +43,7 @@ struct ThreadLoadMeta {
   settled_at: i64,
 }
 
-struct TurnAcc {
+nocopy struct TurnAcc {
   turns: []ImportedTurn,
   count: usize,
   user: strings.Builder,
@@ -57,7 +57,7 @@ const MaxScanProjects: usize = 256
 const MaxScanThreads: usize = 768
 const MaxScanMcps: usize = 128
 
-struct ScanBag {
+nocopy struct ScanBag {
   projects: [..]ImportProjectItem,
   proj_seen: map[str]bool,
   threads: [..]ImportThreadItem,
@@ -340,7 +340,7 @@ fn strip_t3_context_images(text: str) str in region {
 
 fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region out {
   if home.len == 0 || attachments_json.len < 4 { return "" }
-  arr := json.parse(attachments_json) catch { return "" }
+  arr := json.parse_borrowed(attachments_json) catch { return "" }
   if !json.is_array(arr) || json.count(arr) == 0 { return "" }
 
   b := strings.make_builder(256)
@@ -967,7 +967,7 @@ fn extract_mcp_servers_from_json_file(
 ) in region {
   if !fs.exists(path) { return }
   raw := read_text_capped(path, 2 * MiB) catch { return }
-  root := json.parse(raw) catch { return }
+  root := json.parse_borrowed(raw) catch { return }
   if !json.is_object(root) { return }
   extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), source, "global", out, seen, max_items)
   extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), source, "global", out, seen, max_items)
@@ -1041,7 +1041,7 @@ fn ensure_t3_db_open(db: *sqlite.Database, tried: *bool) bool in region {
 
 fn parse_t3_resume_session_id(cursor_json: str, fallback_sid: str) str in region {
   if cursor_json.len > 0 {
-    root := json.parse(cursor_json) catch { return fallback_sid }
+    root := json.parse_borrowed(cursor_json) catch { return fallback_sid }
     if json.is_object(root) {
       res := first_nonempty(first_nonempty(json_str(root, "resume"), json_str(root, "sessionId")), json_str(root, "threadId"))
       if res.len > 0 { return #clone(res) }
@@ -1052,7 +1052,7 @@ fn parse_t3_resume_session_id(cursor_json: str, fallback_sid: str) str in region
 
 fn parse_t3_model_name(model_json: str) str in region {
   if model_json.len == 0 { return "" }
-  root := json.parse(model_json) catch { return "" }
+  root := json.parse_borrowed(model_json) catch { return "" }
   if !json.is_object(root) { return "" }
   m := json_str(root, "model")
   if m.len > 0 { return #clone(m) }
@@ -1591,7 +1591,7 @@ fn load_t3_activities_with_db(
         }
       } else if item_type == "dynamic_tool" && strings.contains(p_tool, "html_render") && p_output.len > 0 {
         // Import T3 Code html_render attachments into native Duet interactive HTML cards
-        out_val := json.parse(p_output) catch nil
+        out_val := json.parse_borrowed(p_output) catch nil
         hr := json.object_get(out_val, "htmlRender")
         att_id := json_str(hr, "attachmentId")
         hr_title := first_nonempty(json_str(hr, "title"), "Interactive HTML")
@@ -1818,7 +1818,7 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
     line := next_json_line(raw, &pos)
     if line.len == 0 { break }
     region {
-      root := json.parse(line) catch { continue }
+      root := json.parse_borrowed(line) catch { continue }
       if !json.is_object(root) { continue }
       if sid.len == 0 {
         s := json_str(root, "sessionId")
@@ -1890,7 +1890,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
     extract_mcp_servers_from_json_file(eng, claude_json, "claude", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
     raw: str = read_text_capped(claude_json, 2 * MiB) catch ""
     if raw.len > 0 {
-      root := json.parse(raw) catch nil
+      root := json.parse_borrowed(raw) catch nil
       projs: *const json.Value = nil
       if root != nil { projs = json.object_get(root, "projects") }
       if json.is_object(projs) {
@@ -2037,7 +2037,7 @@ fn load_claude_thread_turns(
     line := next_json_line(raw, &pos)
     if line.len == 0 { break }
     region {
-      root := json.parse(line) catch { continue }
+      root := json.parse_borrowed(line) catch { continue }
       if !json.is_object(root) { continue }
       if cwd == "." {
         cpath := json_str(root, "cwd")
@@ -2300,7 +2300,7 @@ fn load_codex_thread_turns(
         line := next_json_line(raw, &pos)
         if line.len == 0 { break }
         region {
-          root := json.parse(line) catch { continue }
+          root := json.parse_borrowed(line) catch { continue }
           if !json.is_object(root) { continue }
           typ := json_str(root, "type")
           payload := json.object_get(root, "payload")
@@ -2416,7 +2416,8 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
   if fs.exists(cfg_path) {
     raw: str = read_text_capped(cfg_path, 512 * KiB) catch ""
     if raw.len > 0 {
-      root := json.parse(strip_jsonc_line_comments(raw)) catch nil
+      clean_json := strip_jsonc_line_comments(raw)
+      root := json.parse_borrowed(clean_json) catch nil
       if root != nil {
         extract_mcp_servers_from_object(eng, json.object_get(root, "mcp"), "opencode", "global", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
         extract_mcp_servers_from_object(eng, json.object_get(root, "mcpServers"), "opencode", "global", &bag.mcps, &bag.mcp_seen, MaxScanMcps)
@@ -2533,8 +2534,10 @@ fn load_opencode_thread_turns(
   acc := turn_acc_new(200)
   for sqlite.next(&q_stmt) catch false {
     region {
-      m_obj := json.parse(sq_text(&q_stmt, 0)) catch { continue }
-      p_obj := json.parse(sq_text(&q_stmt, 1)) catch { continue }
+      m_raw := sq_text(&q_stmt, 0)
+      p_raw := sq_text(&q_stmt, 1)
+      m_obj := json.parse_borrowed(m_raw) catch { continue }
+      p_obj := json.parse_borrowed(p_raw) catch { continue }
       ts := sqlite.integer(&q_stmt, 2)
       if json_str(p_obj, "type") != "text" { continue }
       syn := json.object_get(p_obj, "synthetic")
@@ -2922,7 +2925,8 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
   ws := default_ws(req.workspace, "")
   cwd := default_cwd(req.cwd, ".")
 
-  parsed_json := json.parse(strip_jsonc_line_comments(content)) catch nil
+  clean_json := strip_jsonc_line_comments(content)
+  parsed_json := json.parse_borrowed(clean_json) catch nil
 
   if parsed_json != nil && (req.kind == "mcp" || req.kind == "auto" || req.kind.len == 0) {
     if json.is_object(parsed_json) {
@@ -3027,7 +3031,7 @@ struct T3SigEntry {
   sig: u64,
 }
 
-struct JsonlStatEntry {
+nocopy struct JsonlStatEntry {
   used: bool,
   key_buf: [128]u8,
   key_len: usize,
@@ -3694,7 +3698,7 @@ fn parse_antigravity_subagent_transcript(
     line := next_json_line(raw, &pos)
     if line.len == 0 { break }
     region {
-      obj := json.parse(line) catch { continue }
+      obj := json.parse_borrowed(line) catch { continue }
       if !json.is_object(obj) { continue }
       typ := json_str(obj, "type")
       ts := parse_iso_ms(json_str(obj, "created_at"))

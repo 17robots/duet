@@ -279,7 +279,7 @@ fn mcp_handle_tool_call(
     )
     raw_ans := mcp_wait_prompt_answer(base_url, run_id, title, "", spec, true)
     if delivery == "file" {
-      parsed := json.parse(raw_ans) catch nil
+      parsed := json.parse_borrowed(raw_ans) catch nil
       answers_obj := json.object_get(parsed, "answers")
       sec_val := json_str(answers_obj, "secret")
       if sec_val.len == 0 { sec_val = json_str(parsed, "secret") }
@@ -349,7 +349,7 @@ fn mcp_handle_tool_call(
     }) catch { return mcp_tool_text_result("Failed encoding delegate_task", true) }
     body := mcp_http_post(strings.format("{}/api/runs/{}/delegate", base_url, run_id), req_body, 20)
     if should_wait {
-      parsed := json.parse(body) catch nil
+      parsed := json.parse_borrowed(body) catch nil
       run_obj := json.object_get(parsed, "run")
       child_id := json_str(run_obj, "id")
       if child_id.len > 0 && is_safe_relay_id(child_id, 128) {
@@ -359,7 +359,7 @@ fn mcp_handle_tool_call(
         for unix_ms() < deadline {
           region {
             st_body := mcp_http_get_with_pool(&wait_pool, strings.format("{}/api/runs/{}", base_url, child_id))
-            sr := json.parse(st_body) catch nil
+            sr := json.parse_borrowed(st_body) catch nil
             ro := json.object_get(sr, "run")
             st := json_str(ro, "status")
             if st == "completed" || st == "failed" || st == "cancelled" {
@@ -595,7 +595,7 @@ fn cmd_mcp_server() i32 in region {
       trimmed := strings.trim(line)
       if trimmed.len == 0 { continue }
 
-      req := json.parse(trimmed) catch { continue }
+      req := json.parse_borrowed(trimmed) catch { continue }
       method := json_str(req, "method")
       id_node := json.object_get(req, "id")
       has_id := id_node != nil && id_node.kind != .Missing

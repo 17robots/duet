@@ -13,7 +13,7 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-struct ConnSlot {
+nocopy struct ConnSlot {
   active: bool,
   starting: bool,
   needs_join: bool,
@@ -22,14 +22,14 @@ struct ConnSlot {
   tmem: ThreadMem,
 }
 
-struct CorsWriterState {
+nocopy struct CorsWriterState {
   inner: io.Writer,
   origin: str,
   injected: bool,
   hdr_match_state: u8,
 }
 
-struct ConnContext {
+nocopy struct ConnContext {
   app: *ServerApp,
   peer: PeerInfo,
   fd: isize,

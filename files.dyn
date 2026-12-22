@@ -277,7 +277,7 @@ fn is_path_within(root: str, target: str) bool in region {
 
 const MaxWorkspaceDirCacheRoots: usize = 256
 
-struct WorkspaceDirCache {
+nocopy struct WorkspaceDirCache {
   lock: sync.Mutex,
   updated_ms: i64,
   count: usize,
@@ -362,7 +362,7 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
   rcnt: usize = 0
   st := get_sync_state_db(eng)
   if st.workspace_dirs_json.len > 2 {
-    root := json.parse(st.workspace_dirs_json) catch nil
+    root := json.parse_borrowed(st.workspace_dirs_json) catch nil
     if root != nil && json.is_object(root) {
       cur := root.first
       for cur != nil && rcnt < MaxWorkspaceDirCacheRoots {
@@ -789,7 +789,7 @@ fn get_git_file_diff(cwd: str, path: str) str in region {
 const PrCacheCap: usize = 32
 const PrCacheTtlMs: i64 = 10_000
 
-struct PrCacheEntry {
+nocopy struct PrCacheEntry {
   used: bool,
   cached_at_ms: i64,
   key_buf: [768]u8,
@@ -1328,7 +1328,7 @@ fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
     return .{ error: strings.format("gh pr view failed: {}", err) }
   }
   if vcap.exit.code != 0 { return .{ error: strings.trim(vcap.errors) } }
-  root := json.parse(vcap.output) catch {
+  root := json.parse_borrowed(vcap.output) catch {
     return .{ error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
@@ -2571,7 +2571,7 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
   cnt: usize = 0
   has_fail := false
   if raw.len > 1 && raw[0] == '[' {
-    arr := json.parse(raw) catch nil
+    arr := json.parse_borrowed(raw) catch nil
     if json.is_array(arr) {
       n := json.count(arr)
       for i in 0..n {
@@ -2608,7 +2608,7 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
         id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
       }
-      id_arr := json.parse(strings.trim(id_cap.output)) catch nil
+      id_arr := json.parse_borrowed(strings.trim(id_cap.output)) catch nil
       if json.is_array(id_arr) && json.count(id_arr) > 0 {
         first := json.at(id_arr, 0)
         db_id := json.object_get(first, "databaseId")
@@ -2655,7 +2655,7 @@ fn resolve_pr_head_context(gh: str, pr_target: str, cwd: str) PrHeadContext in r
   v_argv: [6]str = [gh, "pr", "view", pr_target, "--json", "headRefName,headRefOid,url,statusCheckRollup"]
   v_cap := run_lab_cmd(gh, v_argv[..], cwd) catch { return res }
   if v_cap.exit.code != 0 { return res }
-  root := json.parse(strings.trim(v_cap.output)) catch nil
+  root := json.parse_borrowed(strings.trim(v_cap.output)) catch nil
   if root == nil || !json.is_object(root) { return res }
 
   href := json_str(root, "headRefName")
@@ -3020,7 +3020,7 @@ fn inspect_github_pr(
     if msg.len == 0 { msg = "Could not load pull request via gh CLI" }
     return .{ ok: false, checks: empty_checks, error: msg }
   }
-  root := json.parse(strings.trim(vcap.output)) catch {
+  root := json.parse_borrowed(strings.trim(vcap.output)) catch {
     return .{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
@@ -3095,7 +3095,7 @@ fn inspect_github_pr(
       if repo.len > 0 && is_safe_github_repo_slug(repo) {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
         id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
-        id_arr := json.parse(strings.trim(id_cap.output)) catch nil
+        id_arr := json.parse_borrowed(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }
@@ -3103,7 +3103,7 @@ fn inspect_github_pr(
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
         id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
-        id_arr := json.parse(strings.trim(id_cap.output)) catch nil
+        id_arr := json.parse_borrowed(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
           if db_id != nil && db_id.text.len > 0 && is_digits_only(db_id.text) { run_id = db_id.text }

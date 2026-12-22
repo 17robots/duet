@@ -127,7 +127,7 @@ fn run_html_preview(eng: *Engine, req: *const HtmlPreviewRequest) HtmlPreviewRes
   duet_port: u16 = 4321
   if eng != nil { duet_port = eng_port(eng) }
   raw := run_browser_script(args[..], duet_port)
-  root := json.parse(raw) catch {
+  root := json.parse_borrowed(raw) catch {
     return .{ ok: false, error: raw }
   }
   ok_v := json.object_get(root, "ok")
@@ -364,7 +364,7 @@ fn run_browser_command(eng: *Engine, req: *const BrowserCommandRequest) BrowserC
   }
 
   raw := run_browser_script(argv[..argc], duet_port)
-  root := json.parse(raw) catch {
+  root := json.parse_borrowed(raw) catch {
     return .{ ok: false, error: raw }
   }
   ok_v := json.object_get(root, "ok")

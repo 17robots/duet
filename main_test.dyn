@@ -156,14 +156,14 @@ fn test_import_parsers() {
     testing.expect(res_sid == "sess-abc-123", "T3 resume cursor should prefer resume field")
 
     // Consolidated turn / content / wrapper / TOML / T3-turn-match helper coverage
-    jmsgs := json.parse(`[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"text","text":"world"}]},{"role":"human","text":"Followup"},{"role":"model","text":"Done"}]`) catch nil
+    jmsgs := json.parse_borrowed(`[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"text","text":"world"}]},{"role":"human","text":"Followup"},{"role":"model","text":"Done"}]`) catch nil
     testing.expect(jmsgs != nil, "sample JSON messages should parse")
     jturns := parse_json_messages_array(jmsgs, "claude")
     testing.expect(jturns.len == 2, "JSON messages parser should group into 2 turns")
     testing.expect(jturns[0].user_text == "Hi" && jturns[0].assistant_text == "Hello\n\nworld", "turn 0 JSON messages mismatch")
     testing.expect(jturns[1].user_text == "Followup" && jturns[1].assistant_text == "Done", "turn 1 JSON messages mismatch")
 
-    codex_arr := json.parse(`[{"type":"input_text","text":"in"},{"type":"output_text","text":"out"}]`) catch nil
+    codex_arr := json.parse_borrowed(`[{"type":"input_text","text":"in"},{"type":"output_text","text":"out"}]`) catch nil
     testing.expect(extract_content_text(codex_arr, false) == "", "Claude content extraction should ignore input_text/output_text")
     testing.expect(extract_content_text(codex_arr, true) == "in\n\nout", "Codex content extraction should include input_text/output_text")
 
@@ -232,7 +232,7 @@ fn test_mcp_manifest_and_json_helpers() {
     testing.expect(strings.contains(manifest, `"update_tasks"`), "manifest should expose update_tasks")
     testing.expect(strings.contains(manifest, `"preview_snapshot"`), "manifest should expose preview_snapshot")
 
-    root := json.parse(`{"flag":true,"off":false,"num":42,"str":"hi"}`) catch nil
+    root := json.parse_borrowed(`{"flag":true,"off":false,"num":42,"str":"hi"}`) catch nil
     testing.expect(root != nil, "sample JSON should parse")
     testing.expect(json_value_to_string(json.object_get(root, "flag")) == "true", "bool true should serialize to 'true'")
     testing.expect(json_value_to_string(json.object_get(root, "off")) == "false", "bool false should serialize to 'false'")
@@ -1307,7 +1307,7 @@ fn test_antigravity_hooks_and_real_cwd() {
     merged := merge_antigravity_hooks_json(existing, "/opt/duet")
     testing.expect(strings.contains(merged, `"my-lint"`), "merge must preserve existing user hooks")
     testing.expect(strings.contains(merged, `/opt/duet hook-approve --antigravity`), "merge must refresh duet-approve command")
-    parsed := json.parse(merged) catch nil
+    parsed := json.parse_borrowed(merged) catch nil
     testing.expect(parsed != nil && json.is_object(parsed), "merged hooks.json must be valid JSON")
 
     // 3. cu_resolve_abs_cwd uses kernel getcwd and returns an absolute path
@@ -1334,7 +1334,7 @@ fn test_antigravity_hooks_and_real_cwd() {
     testing.expect(strings.contains(mcp_merged, `"sqlite-helper":{"command":"sqlite-mcp","args":["--db","/tmp/test.db"]}`), "mcp merge should include enabled stdio MCP connections")
     testing.expect(strings.contains(mcp_merged, `"remote-mcp":{"url":"https://mcp.example.com/mcp"}`), "mcp merge should include enabled Streamable HTTP MCP connections")
     testing.expect(!strings.contains(mcp_merged, `"disabled-mcp"`), "mcp merge should skip disabled MCP connections")
-    mcp_parsed := json.parse(mcp_merged) catch nil
+    mcp_parsed := json.parse_borrowed(mcp_merged) catch nil
     testing.expect(mcp_parsed != nil && json.is_object(mcp_parsed), "merged mcp_config.json must be valid JSON")
 
     // 5. Antigravity subagent role protobuf extraction and prompt unwrapping
@@ -3066,7 +3066,7 @@ fn test_perf_memory_optimizations() {
     // 6. Native Dyn usage dashboard JSON (zero python3 subprocess)
     add_run_usage(eng, "run-fts-inc-1", 100000, 50000, 0)
     dash_json := build_usage_dashboard_json(eng, "7d")
-    droot := json.parse(dash_json) catch {
+    droot := json.parse_borrowed(dash_json) catch {
       testing.expect(false, "usage dashboard JSON must be valid")
       return
     }
@@ -3337,7 +3337,7 @@ fn test_native_files_inspect_all_formats() {
     sqlite.close(db)
 
     sq_j := inspect_file_json(db_path, "auto", "", "", 0)
-    sq_v := json.parse(sq_j) catch nil
+    sq_v := json.parse_borrowed(sq_j) catch nil
     testing.expect(sq_v != nil && (json.get<bool>(sq_v, "ok") catch false), "sqlite inspect ok")
     testing.expect((json.get<str>(sq_v, "kind") catch "") == "sqlite", "sqlite kind")
     testing.expect((json.get<str>(sq_v, "table") catch "") == "alpha", "sqlite defaults to first table alpha")
@@ -3352,7 +3352,7 @@ fn test_native_files_inspect_all_formats() {
     testing.expect((json.as<str>(json.at(json.at(sq_rows, 1), 1)) catch "") == "NULL", "sqlite NULL formatted as NULL")
 
     sq_b := inspect_file_json(db_path, "sqlite", "", "beta", 1)
-    sq_bv := json.parse(sq_b) catch nil
+    sq_bv := json.parse_borrowed(sq_b) catch nil
     testing.expect(sq_bv != nil && (json.get<str>(sq_bv, "table") catch "") == "beta", "sqlite switches to beta")
     testing.expect((json.get<i64>(sq_bv, "offset") catch -1) == 1, "sqlite offset=1")
     sq_brows := json.object_get(sq_bv, "rows")
@@ -3363,7 +3363,7 @@ fn test_native_files_inspect_all_formats() {
     csv_content := "name,note,qty\r\n\"Smith, Alice\",\"He said \"\"hi\"\"\nline2\",42\r\nBob,plain,7\n"
     fs.write_text(csv_path, csv_content) catch {}
     csv_j := inspect_file_json(csv_path, "auto", "", "", 0)
-    csv_v := json.parse(csv_j) catch nil
+    csv_v := json.parse_borrowed(csv_j) catch nil
     testing.expect(csv_v != nil && (json.get<bool>(csv_v, "ok") catch false), "csv inspect ok")
     testing.expect((json.get<str>(csv_v, "kind") catch "") == "spreadsheet", "csv kind=spreadsheet")
     testing.expect((json.get<str>(csv_v, "sheet") catch "") == "data.csv", "csv sheet=basename")
@@ -3376,7 +3376,7 @@ fn test_native_files_inspect_all_formats() {
     tsv_path := strings.format("{}/items.tsv", tmp_root)
     fs.write_text(tsv_path, "col1\tcol2\na\tb\n") catch {}
     tsv_j := inspect_file_json(tsv_path, "auto", "", "", 0)
-    tsv_v := json.parse(tsv_j) catch nil
+    tsv_v := json.parse_borrowed(tsv_j) catch nil
     testing.expect(tsv_v != nil && (json.get<bool>(tsv_v, "ok") catch false), "tsv inspect ok")
     tsv_rows := json.object_get(tsv_v, "rows")
     testing.expect(json.count(tsv_rows) == 2 && (json.as<str>(json.at(json.at(tsv_rows, 1), 1)) catch "") == "b", "tsv cells parsed")
@@ -3386,7 +3386,7 @@ fn test_native_files_inspect_all_formats() {
     nb_json := `{"cells":[{"cell_type":"markdown","source":["# Title\n","Intro"]},{"cell_type":"code","source":"print(42)","outputs":[{"output_type":"stream","text":["42\n"]},{"output_type":"execute_result","data":{"text/plain":["result=42"]}},{"output_type":"display_data","data":{"image/png":"iVBORw0KGgo="}},{"output_type":"error","ename":"ValueError","evalue":"bad input"}]}]}`
     fs.write_text(nb_path, nb_json) catch {}
     nb_res := inspect_file_json(nb_path, "auto", "", "", 0)
-    nb_v := json.parse(nb_res) catch nil
+    nb_v := json.parse_borrowed(nb_res) catch nil
     testing.expect(nb_v != nil && (json.get<bool>(nb_v, "ok") catch false), "ipynb inspect ok")
     testing.expect((json.get<str>(nb_v, "kind") catch "") == "notebook", "ipynb kind=notebook")
     nb_cells := json.object_get(nb_v, "cells")
@@ -3408,7 +3408,7 @@ fn test_native_files_inspect_all_formats() {
     zip_path := strings.format("{}/bundle.zip", tmp_root)
     fs.write_all(zip_path, build_stored_zip_fixture(zip_entries[..])) catch {}
     zp_list := inspect_file_json(zip_path, "archive", "", "", 0)
-    zp_v := json.parse(zp_list) catch nil
+    zp_v := json.parse_borrowed(zp_list) catch nil
     testing.expect(zp_v != nil && (json.get<bool>(zp_v, "ok") catch false), "zip list ok")
     testing.expect((json.get<str>(zp_v, "kind") catch "") == "archive", "zip kind=archive")
     zp_ents := json.object_get(zp_v, "entries")
@@ -3417,7 +3417,7 @@ fn test_native_files_inspect_all_formats() {
     testing.expect((json.get<str>(json.at(zp_ents, 1), "name") catch "") == "src/hello.txt", "zip file entry name")
 
     zp_ent := inspect_file_json(zip_path, "archive", "src/hello.txt", "", 0)
-    zp_ev := json.parse(zp_ent) catch nil
+    zp_ev := json.parse_borrowed(zp_ent) catch nil
     testing.expect(zp_ev != nil && (json.get<bool>(zp_ev, "ok") catch false), "zip entry extract ok")
     testing.expect((json.get<str>(zp_ev, "kind") catch "") == "archive_entry", "zip entry kind")
     testing.expect((json.get<str>(zp_ev, "text") catch "") == "Hello from native ZIP!", "zip entry text exact")
@@ -3432,7 +3432,7 @@ fn test_native_files_inspect_all_formats() {
     docx_path := strings.format("{}/report.docx", tmp_root)
     fs.write_all(docx_path, build_stored_zip_fixture(docx_entries[..])) catch {}
     dx_res := inspect_file_json(docx_path, "auto", "", "", 0)
-    dx_v := json.parse(dx_res) catch nil
+    dx_v := json.parse_borrowed(dx_res) catch nil
     testing.expect(dx_v != nil && (json.get<bool>(dx_v, "ok") catch false), "docx inspect ok")
     testing.expect((json.get<str>(dx_v, "kind") catch "") == "document", "docx kind=document")
     dx_ps := json.object_get(dx_v, "paragraphs")
@@ -3448,7 +3448,8 @@ fn test_native_files_inspect_all_formats() {
     ]
     odt_path := strings.format("{}/notes.odt", tmp_root)
     fs.write_all(odt_path, build_stored_zip_fixture(odt_entries[..])) catch {}
-    odt_v := json.parse(inspect_file_json(odt_path, "auto", "", "", 0)) catch nil
+    odt_res := inspect_file_json(odt_path, "auto", "", "", 0)
+    odt_v := json.parse_borrowed(odt_res) catch nil
     testing.expect(odt_v != nil && (json.get<bool>(odt_v, "ok") catch false), "odt inspect ok")
     testing.expect((json.as<str>(json.at(json.object_get(odt_v, "paragraphs"), 0)) catch "") == "ODT line one", "odt paragraph extracted")
 
@@ -3460,7 +3461,8 @@ fn test_native_files_inspect_all_formats() {
     ]
     pptx_path := strings.format("{}/deck.pptx", tmp_root)
     fs.write_all(pptx_path, build_stored_zip_fixture(pptx_entries[..])) catch {}
-    px_v := json.parse(inspect_file_json(pptx_path, "auto", "", "", 0)) catch nil
+    px_res := inspect_file_json(pptx_path, "auto", "", "", 0)
+    px_v := json.parse_borrowed(px_res) catch nil
     testing.expect(px_v != nil && (json.get<bool>(px_v, "ok") catch false), "pptx inspect ok")
     testing.expect((json.get<str>(px_v, "kind") catch "") == "slides", "pptx kind=slides")
     px_slides := json.object_get(px_v, "slides")
@@ -3494,7 +3496,8 @@ fn test_native_files_inspect_all_formats() {
     ]
     xlsx_path := strings.format("{}/book.xlsx", tmp_root)
     fs.write_all(xlsx_path, build_stored_zip_fixture(xlsx_entries[..])) catch {}
-    xl_v := json.parse(inspect_file_json(xlsx_path, "auto", "", "", 0)) catch nil
+    xl_res := inspect_file_json(xlsx_path, "auto", "", "", 0)
+    xl_v := json.parse_borrowed(xl_res) catch nil
     testing.expect(xl_v != nil && (json.get<bool>(xl_v, "ok") catch false), "xlsx inspect ok")
     testing.expect((json.get<str>(xl_v, "kind") catch "") == "spreadsheet", "xlsx kind=spreadsheet")
     testing.expect((json.get<str>(xl_v, "sheet") catch "") == "Summary", "xlsx default sheet=Summary")
@@ -3505,7 +3508,8 @@ fn test_native_files_inspect_all_formats() {
     testing.expect((json.as<str>(json.at(json.at(xl_rows, 1), 0)) catch "") == "Widget & Co", "xlsx shared string entity decoded")
     testing.expect((json.as<str>(json.at(json.at(xl_rows, 1), 1)) catch "") == "99.5", "xlsx numeric cell")
 
-    xl2_v := json.parse(inspect_file_json(xlsx_path, "auto", "", "Details", 0)) catch nil
+    xl2_res := inspect_file_json(xlsx_path, "auto", "", "Details", 0)
+    xl2_v := json.parse_borrowed(xl2_res) catch nil
     testing.expect(xl2_v != nil && (json.get<str>(xl2_v, "sheet") catch "") == "Details", "xlsx switched to Details")
     testing.expect((json.as<str>(json.at(json.at(json.object_get(xl2_v, "rows"), 0), 1)) catch "") == "777", "xlsx sheet2 cell")
 
@@ -3530,7 +3534,8 @@ fn test_native_files_inspect_all_formats() {
     ]
     epub_path := strings.format("{}/book.epub", tmp_root)
     fs.write_all(epub_path, build_stored_zip_fixture(epub_entries[..])) catch {}
-    ep_v := json.parse(inspect_file_json(epub_path, "auto", "", "", 0)) catch nil
+    ep_res := inspect_file_json(epub_path, "auto", "", "", 0)
+    ep_v := json.parse_borrowed(ep_res) catch nil
     testing.expect(ep_v != nil && (json.get<bool>(ep_v, "ok") catch false), "epub inspect ok")
     testing.expect((json.get<str>(ep_v, "kind") catch "") == "epub", "epub kind=epub")
     ep_ch := json.object_get(ep_v, "chapters")
@@ -3555,10 +3560,12 @@ fn test_native_files_inspect_all_formats() {
       mk_tgz: [6]str = [tar_exe, "-czf", tgz_path, "-C", tmp_root, "tar_hello.txt"]
       mk_cap := run_lab_cmd_timeout(tar_exe, mk_tgz[..], tmp_root, 64 * KiB, 10) catch (.{})
       if mk_cap.exit.code == 0 {
-        tgz_v := json.parse(inspect_file_json(tgz_path, "archive", "", "", 0)) catch nil
+        tgz_res := inspect_file_json(tgz_path, "archive", "", "", 0)
+        tgz_v := json.parse_borrowed(tgz_res) catch nil
         testing.expect(tgz_v != nil && (json.get<bool>(tgz_v, "ok") catch false), "tar.gz list ok")
         testing.expect(json.count(json.object_get(tgz_v, "entries")) == 1, "tar.gz has 1 entry")
-        tgz_ev := json.parse(inspect_file_json(tgz_path, "archive", "tar_hello.txt", "", 0)) catch nil
+        tgz_eres := inspect_file_json(tgz_path, "archive", "tar_hello.txt", "", 0)
+        tgz_ev := json.parse_borrowed(tgz_eres) catch nil
         testing.expect(tgz_ev != nil && (json.get<str>(tgz_ev, "text") catch "") == "hello from tarball", "tar.gz entry extracted")
       }
       xz_exe := process.find_executable("xz") catch ""
@@ -3567,7 +3574,8 @@ fn test_native_files_inspect_all_formats() {
         mk_txz: [6]str = [tar_exe, "-cJf", txz_path, "-C", tmp_root, "tar_hello.txt"]
         xz_cap := run_lab_cmd_timeout(tar_exe, mk_txz[..], tmp_root, 64 * KiB, 10) catch (.{})
         if xz_cap.exit.code == 0 {
-          txz_v := json.parse(inspect_file_json(txz_path, "archive", "", "", 0)) catch nil
+          txz_res := inspect_file_json(txz_path, "archive", "", "", 0)
+          txz_v := json.parse_borrowed(txz_res) catch nil
           testing.expect(txz_v != nil && (json.get<bool>(txz_v, "ok") catch false), "tar.xz list ok")
           testing.expect(json.count(json.object_get(txz_v, "entries")) == 1, "tar.xz has 1 entry")
         }

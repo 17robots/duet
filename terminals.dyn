@@ -15,7 +15,7 @@ use "std/time"
 const MaxTerminals: usize = 24
 const TermRingSize: usize = 65536
 
-struct TerminalSlot {
+nocopy struct TerminalSlot {
   active: bool,
   starting: bool,
   closing: bool,
