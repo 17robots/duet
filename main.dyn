@@ -584,7 +584,7 @@ fn cmd_ask(args: []str) i32 in region out {
     spec_json = build_shorthand_ask_spec(question, qtype, options_csv, placeholder)
   }
   if title.len == 0 {
-    parsed := json.parse(spec_json) catch nil
+    parsed := json.parse_borrowed(spec_json) catch nil
     if parsed != nil && json.is_object(parsed) {
       t := json_str(parsed, "title")
       if t.len > 0 { title = t }
@@ -639,7 +639,7 @@ fn cmd_ask(args: []str) i32 in region out {
         }
         if cur.status == "answered" {
           if is_secret && delivery == "file" {
-            parsed := json.parse(cur.response_json) catch nil
+            parsed := json.parse_borrowed(cur.response_json) catch nil
             ans_obj := json.object_get(parsed, "answers")
             sec_val := json_str(ans_obj, "q1")
             if sec_val.len == 0 { sec_val = json_str(ans_obj, "secret") }
@@ -1147,7 +1147,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     return 0
   }
 
-  parsed := json.parse(raw_in) catch nil
+  parsed := json.parse_borrowed(raw_in) catch nil
   if parsed == nil || !json.is_object(parsed) {
     if run_id.len > 0 {
       print_hook_decision(is_antigravity, "deny", "Malformed hook payload")
@@ -1374,7 +1374,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
           continue
         }
         if cur.status == "answered" {
-          ans_root := json.parse(cur.response_json) catch nil
+          ans_root := json.parse_borrowed(cur.response_json) catch nil
           ans_obj := json.object_get(ans_root, "answers")
           choice := json_str(ans_obj, "decision")
           if choice == allow_thread_opt {

@@ -314,7 +314,7 @@ fn detect_connect_network() ConnectNetworkInfo in region {
       return info
     }
     if cap.exit.code == 0 && cap.output.len > 0 {
-      root := json.parse(cap.output) catch nil
+      root := json.parse_borrowed(cap.output) catch nil
       if root != nil && json.is_object(root) {
         self_node := json.object_get(root, "Self")
         if json.is_object(self_node) {
@@ -921,7 +921,7 @@ fn launch_on_remote_host(
   if cap.exit.code != 0 || cap.output.len == 0 {
     return .{ ok: false, error: "Remote launch request failed" }
   }
-  root := json.parse(cap.output) catch nil
+  root := json.parse_borrowed(cap.output) catch nil
   if root == nil || !json.is_object(root) {
     return .{ ok: false, error: "Unexpected response from remote host" }
   }

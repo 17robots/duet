@@ -809,7 +809,7 @@ fn fi_inspect_notebook(full: str) str in region {
   raw := fs.read_all(full, FiMaxNotebookBytes) catch {
     return fi_err_json("failed to read notebook")
   }
-  root := json.parse_bytes(raw) catch {
+  root := json.parse_borrowed_bytes(raw) catch {
     return fi_err_json("invalid notebook JSON")
   }
   if json.kind(root) != .Object { return fi_err_json("invalid notebook root object") }

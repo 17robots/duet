@@ -13,7 +13,7 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-struct CuBinCacheEntry {
+nocopy struct CuBinCacheEntry {
   name_buf: [32]u8,
   name_len: usize,
   path_buf: [256]u8,
@@ -21,7 +21,7 @@ struct CuBinCacheEntry {
   checked_ms: i64,
 }
 
-struct CuBinCache {
+nocopy struct CuBinCache {
   lock: sync.Mutex,
   count: usize,
   entries: [16]CuBinCacheEntry,
@@ -169,7 +169,7 @@ fn cu_list_niri_outputs() []ComputerOutputInfo in region {
   argv: [4]str = [niri, "msg", "--json", "outputs"]
   cap := run_lab_cmd(niri, argv[..], ".") catch { return empty }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty }
-  root := json.parse(cap.output) catch { return empty }
+  root := json.parse_borrowed(cap.output) catch { return empty }
   if !json.is_object(root) { return empty }
   out := #alloc([]ComputerOutputInfo, 8)
   cnt: usize = 0
@@ -204,7 +204,7 @@ fn cu_list_niri_windows() []ComputerWindowInfo in region {
   argv: [4]str = [niri, "msg", "--json", "windows"]
   cap := run_lab_cmd(niri, argv[..], ".") catch { return empty }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty }
-  root := json.parse(cap.output) catch { return empty }
+  root := json.parse_borrowed(cap.output) catch { return empty }
   if !json.is_array(root) { return empty }
   n := json.count(root)
   if n == 0 { return empty }

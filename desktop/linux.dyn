@@ -36,7 +36,7 @@ struct GError {
   message: cstr,
 }
 
-struct ChildWindowSlot {
+nocopy struct ChildWindowSlot {
   active: bool,
   is_guest: bool,
   window: rawptr,
@@ -49,7 +49,7 @@ struct ChildWindowSlot {
   url_len: usize,
 }
 
-struct DesktopWindowState {
+nocopy struct DesktopWindowState {
   window: rawptr,
   view: rawptr,
   zoom_pct: i32,

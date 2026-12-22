@@ -54,7 +54,7 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
   trimmed := strings.trim(line)
   if trimmed.len == 0 { return }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       emit_event(eng, run_id, step_id, "log", trimmed)
       return
     }
@@ -154,7 +154,7 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
   trimmed := strings.trim(line)
   if trimmed.len == 0 { return }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       emit_event(eng, run_id, step_id, "log", trimmed)
       return
     }
@@ -260,7 +260,7 @@ fn handle_gemini_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
   trimmed := strings.trim(line)
   if trimmed.len == 0 { return }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       if trimmed[0] == '{' {
         emit_event(eng, run_id, step_id, "log", trimmed)
         return
@@ -314,7 +314,7 @@ struct AntigravityResultEvent {
   result: AntigravityResultWrap,
 }
 
-struct AntigravityStreamState {
+nocopy struct AntigravityStreamState {
   conv_id: [128]u8,
   conv_id_len: usize,
   transcript_offset: usize,
@@ -424,7 +424,7 @@ fn sync_antigravity_live_thoughts(
       consumed = pos
       if line.len == 0 || line[0] != '{' { continue }
       region scratch {
-        obj := json.parse(line) catch { continue }
+        obj := json.parse_borrowed(line) catch { continue }
         if !json.is_object(obj) { continue }
         if json_str(obj, "type") != "PLANNER_RESPONSE" { continue }
         th := strings.trim(json_str(obj, "thinking"))
@@ -457,7 +457,7 @@ fn handle_antigravity_line_with_state(
   trimmed := strings.trim(line)
   if trimmed.len == 0 { return }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       if strings.contains(trimmed, "waiting for") || strings.contains(trimmed, "background task") {
         emit_event(eng, run_id, step_id, "info", trimmed)
       } else {
@@ -735,7 +735,7 @@ fn handle_opencode_line(eng: *Engine, run_id: str, step_id: str, line: str, out:
     return
   }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       emit_event(eng, run_id, step_id, "log", trimmed)
       return
     }
@@ -806,7 +806,7 @@ fn handle_pi_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *stri
     return
   }
   region {
-    root := json.parse(trimmed) catch {
+    root := json.parse_borrowed(trimmed) catch {
       emit_event(eng, run_id, step_id, "log", trimmed)
       return
     }
@@ -994,7 +994,7 @@ fn detect_terminal_stream_event(parser: StreamParser, line: str) StreamTerminalK
   trimmed := strings.trim(line)
   if trimmed.len < 2 || trimmed[0] != '{' || trimmed[trimmed.len - 1] != '}' { return .None }
   region {
-    root := json.parse(trimmed) catch { return .None }
+    root := json.parse_borrowed(trimmed) catch { return .None }
     if !json.is_object(root) { return .None }
 
     case parser {
@@ -1404,7 +1404,7 @@ fn resolve_provider_perm(eng: *Engine, prov_id: str, thread_mode: str) ResolvedP
   }
   if out.policy.len == 0 { out.policy = "accept_edits" }
   if app_set.provider_permissions_json.len > 2 {
-    root := json.parse(app_set.provider_permissions_json) catch nil
+    root := json.parse_borrowed(app_set.provider_permissions_json) catch nil
     if root != nil && json.is_object(root) {
       ov := json.object_get(root, prov_id)
       if ov != nil && json.is_object(ov) {
@@ -1495,7 +1495,7 @@ fn merge_antigravity_hooks_json(existing: str, duet_bin: str) str in region {
   first := true
   trimmed := strings.trim(existing)
   if trimmed.len > 0 {
-    root := json.parse(trimmed) catch nil
+    root := json.parse_borrowed(trimmed) catch nil
     if root != nil && json.is_object(root) {
       cur := root.first
       for cur != nil {
@@ -1557,7 +1557,7 @@ fn merge_antigravity_mcp_json(
   existing_servers: *const json.Value = nil
   trimmed := strings.trim(existing)
   if trimmed.len > 0 {
-    root := json.parse(trimmed) catch nil
+    root := json.parse_borrowed(trimmed) catch nil
     if root != nil && json.is_object(root) {
       cur := root.first
       for cur != nil {
@@ -2287,7 +2287,7 @@ fn run_openai_http_adapter(
       payload := strings.trim(line[5..])
       if payload.len == 0 || payload == "[DONE]" { continue }
       region {
-        frame := json.parse(payload) catch { continue }
+        frame := json.parse_borrowed(payload) catch { continue }
         ch_arr := json.object_get(frame, "choices")
         if !json.is_array(ch_arr) || json.count(ch_arr) == 0 { continue }
         c0 := json.at(ch_arr, 0)
@@ -2307,7 +2307,7 @@ fn run_openai_http_adapter(
     if full.len > 0 { return .{ ok: true, output: full } }
   }
 
-  root := json.parse(resp_text) catch {
+  root := json.parse_borrowed(resp_text) catch {
     return .{ ok: false, error: "invalid JSON response from provider" }
   }
   choices := json.object_get(root, "choices")

@@ -24,7 +24,7 @@ const MaxThoughtBufs: usize = 32
 const ThoughtFlushMs: i64 = 350
 const ThoughtFlushBytes: usize = 4096
 
-struct ThoughtBufSlot {
+nocopy struct ThoughtBufSlot {
   active: bool,
   run_id_buf: [64]u8,
   run_id_len: usize,
@@ -45,7 +45,7 @@ struct FlushedThought {
   ts: i64,
 }
 
-struct ActiveChild {
+nocopy struct ActiveChild {
   active: bool,
   run_id_buf: [64]u8,
   run_id_len: usize,
@@ -54,12 +54,12 @@ struct ActiveChild {
   child: *process.Child,
 }
 
-struct ThreadMem {
+nocopy struct ThreadMem {
   thread: *posix.Thread,
   mem: region = region(label: "engine.thread_handle"),
 }
 
-struct ActiveCoordinator {
+nocopy struct ActiveCoordinator {
   active: bool,
   starting: bool,
   done: bool,
@@ -70,7 +70,7 @@ struct ActiveCoordinator {
   tmem: ThreadMem,
 }
 
-struct StepWorkerSlot {
+nocopy struct StepWorkerSlot {
   active: bool,
   starting: bool,
   done: bool,
@@ -85,7 +85,7 @@ struct StepWorkerSlot {
   tmem: ThreadMem,
 }
 
-struct PushWorkerSlot {
+nocopy struct PushWorkerSlot {
   active: bool,
   starting: bool,
   done: bool,
@@ -95,7 +95,7 @@ struct PushWorkerSlot {
   tmem: ThreadMem,
 }
 
-struct NotifyWorkerSlot {
+nocopy struct NotifyWorkerSlot {
   active: bool,
   starting: bool,
   done: bool,
@@ -112,7 +112,7 @@ struct NotifyWorkerSlot {
   tmem: ThreadMem,
 }
 
-struct ConfigBox {
+nocopy struct ConfigBox {
   value: DuetConfig,
   text_bytes: usize,
   prov_cnt: usize,
@@ -120,12 +120,12 @@ struct ConfigBox {
   mem: region = region(label: "engine.config"),
 }
 
-struct JsonCache {
+nocopy struct JsonCache {
   json: str,
   mem: region,
 }
 
-struct EventRingHalfBox {
+nocopy struct EventRingHalfBox {
   items: [EventRingHalf]EventRecord,
   buf: []u8,
   buf_pos: usize,
@@ -1336,7 +1336,7 @@ fn unregister_coordinator(eng: *Engine, run_id: str) {
 fn has_local_running_child(eng: *Engine, run_id: str) bool {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
-  for slot in eng.children[..] {
+  for *slot in eng.children[..] {
     if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
       return true
     }
@@ -2597,7 +2597,7 @@ fn resolve_workspace_cwd(eng: *Engine, workspace: str, requested_cwd: str) str i
   sync_st := get_sync_state_db(eng)
   dirs_raw := strings.trim(sync_st.workspace_dirs_json)
   if dirs_raw.len > 2 {
-    root := json.parse(dirs_raw) catch nil
+    root := json.parse_borrowed(dirs_raw) catch nil
     if root != nil && json.is_object(root) {
       node := json.object_get(root, ws)
       if node != nil && node.kind == .String {

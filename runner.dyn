@@ -1055,7 +1055,7 @@ fn hash_bytes_fnv(data: str) u64 {
   return h
 }
 
-struct ConfigWatchState {
+nocopy struct ConfigWatchState {
   last_hash: u64,
   last_mtime_s: i64,
   last_mtime_ns: u64,
@@ -1327,7 +1327,7 @@ fn poll_discord_bridge(eng: *Engine) in region {
   cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
-  arr := json.parse(strings.trim(cap.output)) catch nil
+  arr := json.parse_borrowed(strings.trim(cap.output)) catch nil
   if !json.is_array(arr) { return }
   cnt := json.count(arr)
   if cnt == 0 { return }
@@ -1380,7 +1380,7 @@ struct ParsedWebhookTrigger {
 }
 
 fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhookTrigger in region {
-  root := json.parse(strings.trim(raw_body)) catch nil
+  root := json.parse_borrowed(strings.trim(raw_body)) catch nil
   if !json.is_object(root) { return .{ should_dispatch: false, detail: "Invalid JSON payload" } }
   wanted := strings.trim(trigger_label)
   if wanted.len == 0 { wanted = "duet" }
@@ -1390,7 +1390,7 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
   if direct_p.len > 0 {
     return .{
       should_dispatch: true,
-      prompt: direct_p,
+      prompt: #clone(direct_p),
       detail: "Dispatched direct webhook trigger to Home Conductor",
     }
   }
@@ -1516,7 +1516,7 @@ fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
   cap := run_lab_cmd(curl, argv[..], ".") catch { return }
   if cap.exit.code != 0 || cap.output.len == 0 { return }
 
-  root := json.parse(cap.output) catch nil
+  root := json.parse_borrowed(cap.output) catch nil
   res_arr := json.object_get(root, "result")
   if !json.is_array(res_arr) { return }
   cnt := json.count(res_arr)

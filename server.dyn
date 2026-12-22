@@ -2361,7 +2361,7 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
     }
     ws_json := strings.trim(req.workspace_dirs_json)
     if ws_json.len > 0 {
-      ws_root := json.parse(ws_json) catch nil
+      ws_root := json.parse_borrowed(ws_json) catch nil
       if ws_root == nil || !json.is_object(ws_root) {
         try send_api_error(response, 400, "workspace_dirs_json must be a valid JSON object")
         return
@@ -2372,7 +2372,7 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
         cur_state := get_sync_state_db(app.eng)
         cur_root: *const json.Value = nil
         if strings.trim(cur_state.workspace_dirs_json).len > 2 {
-          cur_root = json.parse(cur_state.workspace_dirs_json) catch nil
+          cur_root = json.parse_borrowed(cur_state.workspace_dirs_json) catch nil
         }
         cur := ws_root.first
         for cur != nil {
@@ -2451,7 +2451,7 @@ fn api_run_queue_save(response: *http.Response, request: *const http.Request, ap
       }
       valid_obj := false
       region scratch {
-        parsed := json.parse(it.item_json) catch nil
+        parsed := json.parse_borrowed(it.item_json) catch nil
         if parsed != nil && json.is_object(parsed) {
           valid_obj = true
         }

@@ -10,7 +10,7 @@ use "std/process"
 use "std/sync"
 use "std/time"
 
-struct AgyAuthCache {
+nocopy struct AgyAuthCache {
   valid: bool,
   logged_in: bool,
   checked_at_ms: i64,
@@ -308,7 +308,7 @@ fn fetch_npm_latest(pkg: str) str in region {
   hdrs: [1]http.Header = [.{ name: "Accept", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "GET", hdrs[..], "", 1) catch { return "" }
   if resp.status < 200 || resp.status >= 300 { return "" }
-  root := json.parse_bytes(resp.body) catch { return "" }
+  root := json.parse_borrowed_bytes(resp.body) catch { return "" }
   return json_str(root, "version")
 }
 
@@ -322,7 +322,7 @@ fn fetch_github_release_latest(repo: str) str in region {
   ]
   resp := http.client_fetch(&pool, url, "GET", hdrs[..], "", 1) catch { return "" }
   if resp.status < 200 || resp.status >= 300 { return "" }
-  root := json.parse_bytes(resp.body) catch { return "" }
+  root := json.parse_borrowed_bytes(resp.body) catch { return "" }
   tag := json_str(root, "tag_name")
   return extract_semver(tag)
 }

@@ -1130,7 +1130,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
     }
-    pr_node := json.parse(pr_raw) catch nil
+    pr_node := json.parse_borrowed(pr_raw) catch nil
     if pr_node == nil || !json.is_object(pr_node) {
       try http.json(response, 200, `{"ok":false,"error":"invalid gh pr view JSON"}`)
       return
@@ -1149,7 +1149,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       a_repo: [4]str = ["repo", "view", "--json", "nameWithOwner"]
       c_repo := gpi_run_gh(dir, a_repo[..], 64 * KiB, 20)
       if c_repo.exit.code == 0 {
-        rn := json.parse(strings.trim(c_repo.output)) catch nil
+        rn := json.parse_borrowed(strings.trim(c_repo.output)) catch nil
         if rn != nil && json.is_object(rn) {
           owner_repo = json_str(rn, "nameWithOwner")
         }
@@ -1178,7 +1178,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       ]
       c_gql := gpi_run_gh(dir, a_gql[..], 2 * MiB, 20)
       if c_gql.exit.code == 0 && strings.trim(c_gql.output).len > 0 {
-        gr := json.parse(strings.trim(c_gql.output)) catch nil
+        gr := json.parse_borrowed(strings.trim(c_gql.output)) catch nil
         g_data: *const json.Value = nil
         if gr != nil { g_data = json.object_get(gr, "data") }
         g_repo: *const json.Value = nil
@@ -1282,7 +1282,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
         }
       }
       if stack_raw.len > 0 {
-        all_arr := json.parse(stack_raw) catch nil
+        all_arr := json.parse_borrowed(stack_raw) catch nil
         if all_arr != nil && all_arr.kind == .Array {
           open_prs: [64]StackPrNode
           open_cnt: usize = 0
@@ -1576,7 +1576,7 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
         a_p: [5]str = ["pr", "view", num, "--json", "headRefOid,url"]
         c_p := gpi_run_gh(dir, a_p[..], 64 * KiB, 20)
         if c_p.exit.code == 0 {
-          pn := json.parse(strings.trim(c_p.output)) catch nil
+          pn := json.parse_borrowed(strings.trim(c_p.output)) catch nil
           if pn != nil && json.is_object(pn) {
             head_oid = json_str(pn, "headRefOid")
             owner_repo = pr_owner_repo_from_url(json_str(pn, "url"))
@@ -1586,7 +1586,7 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
           a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
           c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
           if c_r.exit.code == 0 {
-            rn := json.parse(strings.trim(c_r.output)) catch nil
+            rn := json.parse_borrowed(strings.trim(c_r.output)) catch nil
             if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
           }
         }
@@ -1879,7 +1879,7 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       a_p: [5]str = ["pr", "view", num, "--json", "headRefOid,url"]
       c_p := gpi_run_gh(dir, a_p[..], 64 * KiB, 20)
       if c_p.exit.code == 0 {
-        pn := json.parse(strings.trim(c_p.output)) catch nil
+        pn := json.parse_borrowed(strings.trim(c_p.output)) catch nil
         if pn != nil && json.is_object(pn) {
           head_oid = json_str(pn, "headRefOid")
           owner_repo = pr_owner_repo_from_url(json_str(pn, "url"))
@@ -1889,7 +1889,7 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
         a_r: [4]str = ["repo", "view", "--json", "nameWithOwner"]
         c_r := gpi_run_gh(dir, a_r[..], 64 * KiB, 20)
         if c_r.exit.code == 0 {
-          rn := json.parse(strings.trim(c_r.output)) catch nil
+          rn := json.parse_borrowed(strings.trim(c_r.output)) catch nil
           if rn != nil && json.is_object(rn) { owner_repo = json_str(rn, "nameWithOwner") }
         }
       }
@@ -1952,7 +1952,7 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
         rc = c_v.exit.code
         out = gpi_combine_out_err(c_v.output, c_v.errors)
       } else {
-        pn := json.parse(strings.trim(c_v.output)) catch nil
+        pn := json.parse_borrowed(strings.trim(c_v.output)) catch nil
         pr_state := ""
         if pn != nil {
           pr_state = json_str(pn, "state")
@@ -2125,7 +2125,7 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
         a_b: [5]str = ["pr", "view", num, "--json", "body"]
         c_b := gpi_run_gh(dir, a_b[..], 256 * KiB, 20)
         if c_b.exit.code == 0 {
-          bn := json.parse(strings.trim(c_b.output)) catch nil
+          bn := json.parse_borrowed(strings.trim(c_b.output)) catch nil
           if bn != nil && json.is_object(bn) {
             cleaned := gpi_strip_ai_trailers(json_str(bn, "body"))
             args[ac] = "--body"
@@ -2321,7 +2321,7 @@ fn api_issues_detail(response: *http.Response, request: *const http.Request, app
       try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
     }
-    iss_node := json.parse(iss_raw) catch nil
+    iss_node := json.parse_borrowed(iss_raw) catch nil
     if iss_node == nil || !json.is_object(iss_node) {
       try http.json(response, 200, `{"ok":false,"error":"invalid gh issue JSON"}`)
       return
