@@ -13,6 +13,7 @@ import type {
   EventRecord,
   ProviderStatus,
   RunDetailResponse,
+  RunPromptRecord,
   RunRecord,
   StepRecord,
   StripColumn,
@@ -532,7 +533,14 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
     }, 80);
   };
 
-  const applyInstantLifecycle = <T extends { run: RunRecord; steps: StepRecord[]; events: EventRecord[] }>(
+  const applyInstantLifecycle = <
+    T extends {
+      run: RunRecord;
+      steps: StepRecord[];
+      events: EventRecord[];
+      prompts?: RunPromptRecord[];
+    },
+  >(
     cur: T,
     ev: EventRecord,
   ): T | null => {
@@ -548,6 +556,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
     }
 
     let nextRun = cur.run;
+    let nextPrompts = cur.prompts;
     let nextSteps = cur.steps;
     const ts = ev.ts || Date.now();
 
@@ -663,6 +672,26 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       nextRun = { ...cur.run, status: "waiting_approval", updated_at: ts };
     } else if (ev.kind === "prompt_needed") {
       nextRun = { ...cur.run, status: "waiting_input", updated_at: ts };
+    } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
+      const resolvedStatus = ev.kind === "prompt_answered" ? "answered" : "dismissed";
+      const targetId = (ev.text || "").trim();
+      if (nextPrompts && nextPrompts.length > 0 && targetId) {
+        let changedPrompt = false;
+        const mapped = nextPrompts.map((p) => {
+          if (p.id === targetId && p.status !== resolvedStatus) {
+            changedPrompt = true;
+            return { ...p, status: resolvedStatus, answered_at: p.answered_at || ts };
+          }
+          return p;
+        });
+        if (changedPrompt) nextPrompts = mapped;
+      }
+      const stillPending = Boolean(
+        nextPrompts && nextPrompts.some((p) => (p.status || "").toLowerCase() === "pending"),
+      );
+      if (!stillPending && cur.run.status === "waiting_input") {
+        nextRun = { ...cur.run, status: "running", updated_at: ts };
+      }
     } else if (ev.kind === "run_settled") {
       nextRun = {
         ...cur.run,
@@ -700,10 +729,21 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       nextRun = { ...cur.run, title: nextTitle, pinned: nextPinned, updated_at: ts };
     }
 
-    if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps) {
+    if (
+      nextEvents === cur.events &&
+      nextRun === cur.run &&
+      nextSteps === cur.steps &&
+      nextPrompts === cur.prompts
+    ) {
       return null;
     }
-    return { ...cur, run: nextRun, steps: nextSteps, events: nextEvents };
+    return {
+      ...cur,
+      run: nextRun,
+      steps: nextSteps,
+      events: nextEvents,
+      ...(nextPrompts !== cur.prompts ? { prompts: nextPrompts } : {}),
+    };
   };
 
   onDuetEvent = (rawData: string) => {
@@ -1041,6 +1081,10 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             upd = { ...cur, status: "waiting_approval", updated_at: ts };
           } else if (ev.kind === "prompt_needed") {
             upd = { ...cur, status: "waiting_input", updated_at: ts };
+          } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
+            if (cur.status === "waiting_input") {
+              upd = { ...cur, status: "running", updated_at: ts };
+            }
           } else if (ev.kind === "run_settled") {
             upd = {
               ...cur,

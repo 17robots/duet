@@ -1,10 +1,11 @@
 import * as Haptics from "expo-haptics";
-import React, { memo } from "react";
+import React, { memo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
 import type { ControlsTab } from "./ControlsModal";
 import { useMobileActions, type ToolId } from "./MobileContexts";
 import { cleanSnippet, isRunSettled } from "./runFilters";
+import { RenameThreadModal } from "./ThreadExtrasModals";
 import { MONO_FONT, useTheme } from "./theme";
 import type { RunRecord } from "./types";
 import { ChipPill, deferModal, pressStyle, PulseDot, SheetActionRow, SheetModal } from "./ui";
@@ -205,8 +206,10 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
     showHud,
   } = useMobileActions();
   const settled = run ? isRunSettled(run) : false;
+  const [renameTarget, setRenameTarget] = useState<RunRecord | null>(null);
 
   return (
+    <>
     <SheetModal visible={Boolean(run)} onClose={onClose}>
       {run && (
         <ScrollView
@@ -310,6 +313,15 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
             />
           )}
           <SheetActionRow
+            label="Rename Thread"
+            trailing="✎"
+            onPress={() => {
+              const r = run;
+              onClose();
+              deferModal(() => setRenameTarget(r));
+            }}
+          />
+          <SheetActionRow
             label="Regenerate Title"
             trailing="✨"
             onPress={() => {
@@ -353,6 +365,17 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
         </ScrollView>
       )}
     </SheetModal>
+    <RenameThreadModal
+      visible={Boolean(renameTarget)}
+      host={host}
+      run={renameTarget}
+      onClose={() => setRenameTarget(null)}
+      onRenamed={() => {
+        showHud("Title updated", 1500);
+        void syncAfterMutation();
+      }}
+    />
+    </>
   );
 });
 

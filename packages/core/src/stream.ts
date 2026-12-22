@@ -1,4 +1,11 @@
-import type { EventRecord, RunDetailResponse, RunRecord, StepRecord } from "./types";
+import { isPromptPending } from "./prompts";
+import type {
+  EventRecord,
+  RunDetailResponse,
+  RunPromptRecord,
+  RunRecord,
+  StepRecord,
+} from "./types";
 
 export const LIVE_EVENTS_CAP = 600;
 export const DETAILS_CACHE_MAX = 4;
@@ -9,6 +16,7 @@ export interface StreamPatchDetail {
   run: RunRecord;
   steps: StepRecord[];
   events: EventRecord[];
+  prompts?: RunPromptRecord[];
 }
 
 export interface StreamPatchResult<T extends StreamPatchDetail> {
@@ -239,6 +247,7 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
 
   let nextRun = cur.run;
   let nextSteps = cur.steps;
+  let nextPrompts = cur.prompts;
   let stepsCopied = false;
   let clonedStepIndices: Set<number> | null = null;
   let missingStep = false;
@@ -378,6 +387,27 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
       nextRun = { ...nextRun, status: "waiting_approval", updated_at: ts };
     } else if (ev.kind === "prompt_needed") {
       nextRun = { ...nextRun, status: "waiting_input", updated_at: ts };
+    } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
+      const resolvedStatus = ev.kind === "prompt_answered" ? "answered" : "dismissed";
+      const targetId = (ev.text || "").trim();
+      if (nextPrompts && nextPrompts.length > 0) {
+        let changedPrompt = false;
+        const updatedPrompts = nextPrompts.map((p) => {
+          if (targetId && p.id === targetId) {
+            if (p.status === resolvedStatus) return p;
+            changedPrompt = true;
+            return { ...p, status: resolvedStatus, answered_at: p.answered_at || ts };
+          }
+          return p;
+        });
+        if (changedPrompt) {
+          nextPrompts = updatedPrompts;
+        }
+      }
+      const stillPending = Boolean(nextPrompts && nextPrompts.some((p) => isPromptPending(p)));
+      if (!stillPending && nextRun.status === "waiting_input") {
+        nextRun = { ...nextRun, status: "running", updated_at: ts };
+      }
     } else if (ev.kind === "run_settled") {
       nextRun = { ...nextRun, archived: true, settled_at: ts, updated_at: ts };
     } else if (ev.kind === "run_restored") {
@@ -429,15 +459,26 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
     }
   }
 
-  if (nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps && !missingStep) {
+  const changed =
+    nextEvents !== cur.events ||
+    nextRun !== cur.run ||
+    nextSteps !== cur.steps ||
+    nextPrompts !== cur.prompts;
+
+  if (!changed && !missingStep) {
     return null;
   }
 
   return {
-    next:
-      nextEvents === cur.events && nextRun === cur.run && nextSteps === cur.steps
-        ? cur
-        : { ...cur, run: nextRun, steps: nextSteps, events: nextEvents },
+    next: !changed
+      ? cur
+      : {
+          ...cur,
+          run: nextRun,
+          steps: nextSteps,
+          events: nextEvents,
+          ...(nextPrompts !== cur.prompts ? { prompts: nextPrompts } : {}),
+        },
     missingStep,
     synthesizedPlaceholder,
   };

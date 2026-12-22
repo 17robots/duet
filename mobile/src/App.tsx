@@ -28,6 +28,7 @@ import {
   type ToolId,
 } from "./AppSheets";
 import { CommandPaletteModal, type PaletteActionItem } from "./CommandPaletteModal";
+import { ConnectionHealthMachine, type ConnectionHealthSnapshot } from "./connectionState";
 import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
 import { ControlsModal, type ControlsTab } from "./ControlsModal";
@@ -397,7 +398,9 @@ function DuetMobileInner() {
   const [overviewCompactMode, setOverviewCompactMode] = useState(true);
   const readCursorsRef = useRef<Record<string, number>>({});
   const syncStateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wasDisconnectedRef = useRef(false);
+  const connHealthRef = useRef<ConnectionHealthMachine>(
+    new ConnectionHealthMachine({ reconnectedToastCooldownMs: 15_000 }),
+  );
   const offlineGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openRunByIdRef = useRef<(runId: string) => void>(() => {});
   const [recentRunIds, setRecentRunIds] = useState<string[]>([]);
@@ -1637,40 +1640,56 @@ function DuetMobileInner() {
     }
   }, []);
 
-  const markConnectionOnline = useCallback(() => {
-    clearOfflineGraceTimer();
-    if (!connectedRef.current && wasDisconnectedRef.current) {
-      wasDisconnectedRef.current = false;
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      showBriefHudRef.current("Reconnected", 1600);
-    }
-    connectedRef.current = true;
-    setConnected(true);
-    setOfflineBannerVisible(false);
-  }, [clearOfflineGraceTimer]);
-
-  const scheduleConnectionOffline = useCallback(
-    (immediate = false) => {
-      if (immediate) {
+  const applyConnectionSnapshot = useCallback(
+    (snap: ConnectionHealthSnapshot) => {
+      if (snap.shouldClearGrace) {
         clearOfflineGraceTimer();
-        wasDisconnectedRef.current = true;
-        connectedRef.current = false;
-        setConnected(false);
-        setOfflineBannerVisible(true);
-        return;
       }
-      if (!connectedRef.current || offlineGraceTimerRef.current) return;
-      // Grace period before flashing the Offline banner so transient Wi-Fi/5G/XHR
-      // reconnects or LAN<->Tailscale failovers recover silently without layout jumps.
-      offlineGraceTimerRef.current = setTimeout(() => {
-        offlineGraceTimerRef.current = null;
-        wasDisconnectedRef.current = true;
-        connectedRef.current = false;
-        setConnected(false);
-        setOfflineBannerVisible(true);
-      }, 4_500);
+      if (snap.shouldStartGrace && !offlineGraceTimerRef.current) {
+        // Grace period before flashing the Offline banner so transient Wi-Fi/5G/XHR
+        // reconnects or LAN<->Tailscale failovers recover silently without layout jumps.
+        offlineGraceTimerRef.current = setTimeout(() => {
+          offlineGraceTimerRef.current = null;
+          const next = connHealthRef.current.onGraceTimerElapsed();
+          connectedRef.current = next.connected;
+          setConnected(next.connected);
+          setOfflineBannerVisible(next.offlineBannerVisible);
+        }, 4_500);
+      }
+      if (snap.showReconnectedToast) {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        showBriefHudRef.current("Reconnected", 1600);
+      }
+      connectedRef.current = snap.connected;
+      setConnected(snap.connected);
+      setOfflineBannerVisible(snap.offlineBannerVisible);
     },
     [clearOfflineGraceTimer],
+  );
+
+  const markConnectionOnline = useCallback(
+    (source: "sse" | "http") => {
+      const now = Date.now();
+      const snap =
+        source === "sse"
+          ? connHealthRef.current.onSseUp(now)
+          : connHealthRef.current.onHttpUp(now);
+      applyConnectionSnapshot(snap);
+    },
+    [applyConnectionSnapshot],
+  );
+
+  const scheduleConnectionOffline = useCallback(
+    (source: "sse" | "http" | "auth", immediate = false) => {
+      const snap =
+        source === "auth"
+          ? connHealthRef.current.onAuthError()
+          : source === "sse"
+            ? connHealthRef.current.onSseDown()
+            : connHealthRef.current.onHttpDown(immediate);
+      applyConnectionSnapshot(snap);
+    },
+    [applyConnectionSnapshot],
   );
 
   useEffect(() => () => clearOfflineGraceTimer(), [clearOfflineGraceTimer]);
@@ -1733,7 +1752,7 @@ function DuetMobileInner() {
           setProviders(boot.providers ?? []);
           if (boot.workflows) setWorkflows(boot.workflows);
           setDefaultProvider(boot.default_provider || "claude");
-          markConnectionOnline();
+          markConnectionOnline("http");
           void syncHostTerminalsRef.current(host);
           const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
           applyRunsSnapshot(host, freshRuns, reqStartedAt, wantOpenDetail);
@@ -1764,7 +1783,7 @@ function DuetMobileInner() {
 
           consecutivePollFailuresRef.current = 0;
           lastRunsRefreshAtRef.current = Date.now();
-          markConnectionOnline();
+          markConnectionOnline("http");
           if (force) void syncHostTerminalsRef.current(host);
           const wantOpenDetail = Boolean(openRun && openRunIdRef.current);
           if (!res.notModified && res.runs) {
@@ -1783,6 +1802,7 @@ function DuetMobileInner() {
             const fallback = await pickReachableUrl(host.urls, {
               currentUrl: host.activeUrl,
               expectedHostId: host.hostId,
+              preferCurrentUrl: true,
             });
             if (
               fallback &&
@@ -1800,7 +1820,7 @@ function DuetMobileInner() {
               setHosts(nextHosts);
               persistHosts(nextHosts, host.id);
             } else {
-              scheduleConnectionOffline(true);
+              scheduleConnectionOffline("http", true);
             }
           }
         }
@@ -1859,13 +1879,16 @@ function DuetMobileInner() {
   useEffect(() => {
     if (!activeHost || !mobileActions) {
       clearOfflineGraceTimer();
+      connHealthRef.current.reset(false);
       connectedRef.current = false;
       setConnected(false);
       setOfflineBannerVisible(false);
       return;
     }
     clearOfflineGraceTimer();
-    wasDisconnectedRef.current = false;
+    connHealthRef.current.reset(true);
+    connectedRef.current = true;
+    setConnected(true);
     setOfflineBannerVisible(false);
     seenBootIdRef.current = 0;
     seenSyncVersionRef.current = -1;
@@ -1940,19 +1963,20 @@ function DuetMobileInner() {
         const silentMs = now - lastEvAt;
         const lastDetailAt = lastDetailFetchAtRef.current[curOpenId] ?? 0;
         const detailCooldownOk = now - lastDetailAt >= 4_500;
-        if (
-          detailCooldownOk &&
-          (!cached ||
-            hasStaleStep ||
-            (hasPendingOpt && silentMs > 2_000) ||
-            (isLive && silentMs > (connectedRef.current ? 8_000 : 3_500)) ||
-            (!connectedRef.current && silentMs > 4_000))
-        ) {
-          openNeedsRefresh = true;
-        }
+      const sseHealthy = connHealthRef.current.isSseHealthy;
+      if (
+        detailCooldownOk &&
+        (!cached ||
+          hasStaleStep ||
+          (hasPendingOpt && silentMs > 2_000) ||
+          (isLive && silentMs > (sseHealthy ? 8_000 : 3_500)) ||
+          (!sseHealthy && silentMs > 4_000))
+      ) {
+        openNeedsRefresh = true;
       }
-      // Relax /api/runs polling to 30s when SSE is connected & healthy; fast-poll only when disconnected
-      const runsIntervalMs = connectedRef.current ? 30_000 : 4_500;
+      }
+      // Relax /api/runs polling to 30s when SSE is connected & healthy; fast-poll when SSE is degraded/offline
+      const runsIntervalMs = connHealthRef.current.isSseHealthy ? 30_000 : 4_500;
       if (now - lastRunsRefreshAtRef.current >= runsIntervalMs) {
         void syncHost(activeHost, { full: false, force: false, openRun: openNeedsRefresh });
       } else if (openNeedsRefresh && curOpenId) {
@@ -1966,6 +1990,7 @@ function DuetMobileInner() {
   useEffect(() => {
     if (!activeHost || !mobileActions) {
       clearOfflineGraceTimer();
+      connHealthRef.current.reset(false);
       connectedRef.current = false;
       setConnected(false);
       setOfflineBannerVisible(false);
@@ -2036,9 +2061,9 @@ function DuetMobileInner() {
       initialLastEventId: lastEventIdRef.current,
       onStatus: (ok) => {
         if (ok) {
-          markConnectionOnline();
+          markConnectionOnline("sse");
         } else {
-          scheduleConnectionOffline(false);
+          scheduleConnectionOffline("sse", false);
         }
       },
       onReady: (info, isReconnect) => {
@@ -2069,7 +2094,7 @@ function DuetMobileInner() {
         }
       },
       onAuthError: () => {
-        scheduleConnectionOffline(true);
+        scheduleConnectionOffline("auth", true);
         showBriefHudRef.current("Auth expired — tap machine to re-pair", 3200);
       },
       onDisconnect: () => {
@@ -2080,6 +2105,7 @@ function DuetMobileInner() {
         void pickReachableUrl(activeHost.urls, {
           currentUrl: activeHost.activeUrl,
           expectedHostId: activeHost.hostId,
+          preferCurrentUrl: true,
         }).then((best) => {
           if (
             best &&
@@ -2257,6 +2283,10 @@ function DuetMobileInner() {
                 upd = { ...cur, status: "waiting_approval", updated_at: ts };
               } else if (ev.kind === "prompt_needed") {
                 upd = { ...cur, status: "waiting_input", updated_at: ts };
+              } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
+                if (cur.status === "waiting_input") {
+                  upd = { ...cur, status: "running", updated_at: ts };
+                }
               } else if (ev.kind === "run_settled") {
                 upd = { ...cur, archived: true, settled_at: ts, updated_at: ts };
               } else if (ev.kind === "run_restored") {
@@ -2392,7 +2422,7 @@ function DuetMobileInner() {
     setGuestShareRun(null);
     setDraftParentRun(null);
     clearOfflineGraceTimer();
-    wasDisconnectedRef.current = false;
+    connHealthRef.current.reset(true);
     connectedRef.current = true;
     setConnected(true);
     setOfflineBannerVisible(false);

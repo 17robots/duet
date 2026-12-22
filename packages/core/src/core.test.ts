@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyBatchToDetail,
+  buildCompactAnswerSummary,
   classifyRunState,
   cleanSnippet,
   computeRunStatusTone,
@@ -12,14 +13,17 @@ import {
   filterTimelineByVisibility,
   filterTimelineItems,
   formatAgo,
+  formatAnswersMarkdown,
   groupConsecutiveToolRuns,
   importSourceLabel,
+  isPromptPending,
   isRunActive,
   isRunActiveOnStage,
   isRunSettled,
   isRunWaiting,
   isT3SyncedRun,
   isToolApprovalPrompt,
+  lookupPromptAnswerValue,
   mergeStreamBatch,
   normalizeFlatActivityTimeline,
   normalizePrUrl,
@@ -27,14 +31,18 @@ import {
   normalizeTimeline,
   normalizeWorkspaceSlug,
   parseMobileSnippets,
+  parsePromptResponseAnswers,
   parsePromptSnippets,
+  parsePromptSpec,
   parsePrUrl,
+  partitionResolvedPromptsByStep,
   prAuthorLogin,
   prCacheKey,
   prChecksSummary,
   prStateKind,
   prStateLabel,
   pruneDetailsMap,
+  resolveAnswerDisplay,
   runDisplayTitle,
   shallowRecordEquals,
   summarizeApprovalPrompt,
@@ -399,5 +407,182 @@ describe("@duet/core api", () => {
       { host: "host-a", path: "/api/runs/run%2F1/wake" },
       { host: "host-b", path: "/api/runs/run%2F2/wake" },
     ]);
+  });
+});
+
+describe("@duet/core prompts", () => {
+  test("parsePromptSpec normalizes shapes, aliases, options, and recommended badges", () => {
+    const multiSpec = parsePromptSpec(
+      JSON.stringify({
+        title: "Deploy Options",
+        description: "Pick target",
+        questions: [
+          {
+            id: "targets",
+            header: "Targets",
+            prompt: "Which platforms?",
+            is_multi_select: true,
+            options: [
+              "(Recommended) iOS",
+              { value: "android", label: "(Recommended) Android", description: "Play Store build" },
+            ],
+          },
+          {
+            id: "confirm_ship",
+            type: "yesno",
+            question: "Ship immediately?",
+            yesLabel: "Ship it",
+            noLabel: "Hold",
+          },
+          {
+            id: "notes",
+            type: "multiline",
+            label: "Release notes",
+          },
+        ],
+      }),
+    );
+    expect(multiSpec).not.toBeNull();
+    expect(multiSpec?.title).toBe("Deploy Options");
+    expect(multiSpec?.description).toBe("Pick target");
+    expect(multiSpec?.questions).toHaveLength(3);
+    expect(multiSpec?.questions[0].type).toBe("multi");
+    expect(multiSpec?.questions[0].question).toBe("Which platforms?");
+    expect(multiSpec?.questions[0].options).toEqual([
+      { value: "iOS", label: "iOS", recommended: true },
+      { value: "android", label: "Android", description: "Play Store build", recommended: true },
+    ]);
+    expect(multiSpec?.questions[1].type).toBe("confirm");
+    expect(multiSpec?.questions[2].type).toBe("textarea");
+
+    // Bare array and single-question object shapes
+    const bareArr = parsePromptSpec(JSON.stringify([{ question: "Continue?", type: "boolean" }]), "Fallback");
+    expect(bareArr?.title).toBe("Fallback");
+    expect(bareArr?.questions[0].type).toBe("confirm");
+
+    const singleObj = parsePromptSpec(
+      JSON.stringify({ prompt: "Pick DB", type: "select", options: ["SQLite", "Postgres"], allow_other: false }),
+    );
+    expect(singleObj?.questions[0].type).toBe("single");
+    expect(singleObj?.questions[0].allowOther).toBe(false);
+  });
+
+  test("resolves and formats answers across booleans, notes, option labels, question-text keys, and Codex objects", () => {
+    const spec = parsePromptSpec(
+      JSON.stringify({
+        questions: [
+          {
+            id: "q1",
+            header: "Ship",
+            question: "Ship now?",
+            options: [{ label: "Yes, ship", value: "1" }, { label: "Not yet", value: "2" }],
+          },
+          {
+            id: "q2",
+            type: "confirm",
+            question: "Run migrations?",
+            yesLabel: "Migrate",
+            noLabel: "Skip",
+          },
+        ],
+      }),
+    )!;
+
+    const parsedResp = parsePromptResponseAnswers(
+      JSON.stringify({ answers: { q1: "1", q2: true, q2_note: "backup first" } }),
+    );
+    expect(resolveAnswerDisplay(spec.questions[0], lookupPromptAnswerValue(spec.questions[0], parsedResp, 2))).toBe(
+      "Yes, ship",
+    );
+    expect(
+      resolveAnswerDisplay(spec.questions[1], lookupPromptAnswerValue(spec.questions[1], parsedResp, 2), parsedResp.q2_note),
+    ).toBe("Migrate — backup first");
+
+    expect(formatAnswersMarkdown(spec.questions, parsedResp, false)).toBe(
+      "- **Ship**: Yes, ship\n- **Run migrations?**: Migrate — backup first",
+    );
+    expect(formatAnswersMarkdown(spec.questions, parsedResp, true)).toBe("[Secret submitted securely]");
+
+    // Question-text keyed answer (Claude AskUserQuestion) & Codex { answers: [...] } shape
+    const claudeSpec = parsePromptSpec(
+      JSON.stringify({ questions: [{ id: "q1", question: "Preferred theme?", options: ["Light", "Dark"] }] }),
+    )!;
+    const claudeAns = parsePromptResponseAnswers(
+      JSON.stringify({ answers: { "Preferred theme?": { answers: ["Dark"] } } }),
+    );
+    expect(
+      resolveAnswerDisplay(claudeSpec.questions[0], lookupPromptAnswerValue(claudeSpec.questions[0], claudeAns, 1)),
+    ).toBe("Dark");
+
+    // Compact summary badges
+    expect(buildCompactAnswerSummary(spec, "answered", parsedResp, false)).toEqual({
+      label: "Yes, ship · Migrate — backup first",
+      tone: "answered",
+    });
+    expect(buildCompactAnswerSummary(spec, "dismissed", {}, false)).toEqual({
+      label: "Skipped",
+      tone: "dismissed",
+    });
+    expect(buildCompactAnswerSummary(spec, "answered", { secret: "x" }, true)).toEqual({
+      label: "Delivered",
+      tone: "answered",
+    });
+  });
+
+  test("partitionResolvedPromptsByStep attaches Q&A prompts to owning turns and respects tail windows", () => {
+    const steps = [
+      mkStep({ step_id: "s2", started_at: 2000, finished_at: 3000 }),
+      mkStep({ step_id: "s3", started_at: 4000, finished_at: 5000 }),
+    ];
+    const mkPrompt = (over: Partial<RunPromptRecord>): RunPromptRecord => ({
+      id: "p1",
+      run_id: "r1",
+      step_id: "",
+      title: "Question",
+      description: "",
+      spec_json: JSON.stringify({ questions: [{ id: "q1", question: "Pick one?", options: ["A", "B"] }] }),
+      status: "answered",
+      response_json: JSON.stringify({ answers: { q1: "A" } }),
+      is_secret: false,
+      created_at: 2500,
+      answered_at: 2600,
+      ...over,
+    });
+
+    const prompts: RunPromptRecord[] = [
+      // Pending prompt (including empty status) should be excluded from resolved partition
+      mkPrompt({ id: "p-pending", status: "pending", step_id: "s3" }),
+      mkPrompt({ id: "p-empty", status: "", step_id: "s3" }),
+      // Resolved non-tool prompt pinned to s2
+      mkPrompt({ id: "p-qa-s2", step_id: "s2" }),
+      // Resolved non-tool prompt matched by timestamp to s3
+      mkPrompt({ id: "p-qa-s3", step_id: "", created_at: 4200, status: "dismissed" }),
+      // Resolved tool approval pinned to s2
+      mkPrompt({
+        id: "p-apr",
+        step_id: "s2",
+        title: "Approve bash",
+        spec_json: JSON.stringify({ questions: [{ id: "decision", options: ["Allow once", "Deny"] }] }),
+      }),
+      // Earlier unloaded step prompt when tail-windowed
+      mkPrompt({ id: "p-old", step_id: "s1", created_at: 500 }),
+    ];
+
+    expect(isPromptPending(prompts[0])).toBe(true);
+    expect(isPromptPending(prompts[1])).toBe(true);
+    expect(isPromptPending(prompts[2])).toBe(false);
+
+    const part = partitionResolvedPromptsByStep(prompts, steps, { hasEarlierSteps: true });
+    expect(part.promptsByStep.s2.map((p) => p.id)).toEqual(["p-qa-s2"]);
+    expect(part.promptsByStep.s3.map((p) => p.id)).toEqual(["p-qa-s3"]);
+    expect(part.approvalsByStep.s2.map((p) => p.id)).toEqual(["p-apr"]);
+    expect(part.orphanPrompts).toEqual([]);
+    // Unloaded s1 prompt must NOT leak onto s3
+    expect(part.promptsByStep.s3.some((p) => p.id === "p-old")).toBe(false);
+
+    // When no steps exist, resolved prompts go to orphans
+    const orphanPart = partitionResolvedPromptsByStep([prompts[2], prompts[4]], []);
+    expect(orphanPart.orphanPrompts.map((p) => p.id)).toEqual(["p-qa-s2"]);
+    expect(orphanPart.orphanApprovals.map((p) => p.id)).toEqual(["p-apr"]);
   });
 });

@@ -178,6 +178,7 @@ export interface AppContextValue {
   toggleThreadInfoForRun: () => void;
   settleAllAction: (ws: string) => Promise<void> | void;
   snoozeFocusedThread: () => void;
+  renameFocusedThread: () => void;
   refreshRunsAndUsage: () => Promise<void> | void;
   refreshBudgetStatus: () => void;
   refreshLinkedRemotes: () => void;

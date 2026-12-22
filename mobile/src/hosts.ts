@@ -532,6 +532,8 @@ export interface PickReachableUrlOptions {
   allowCleartextDowngrade?: boolean;
   currentUrl?: string;
   expectedHostId?: string;
+  /** Keep `currentUrl` when it is reachable at the same security rank instead of flapping to another URL that answered 1ms faster. */
+  preferCurrentUrl?: boolean;
 }
 
 /**
@@ -575,12 +577,20 @@ export async function pickReachableUrl(
   const ok = checks.filter((x): x is ReachableCandidate => x !== null);
   if (ok.length === 0) return null;
   // Prefer TLS (https://) over loopback over other http://
+  const rankOf = (u: string) => (u.startsWith("https://") ? 0 : isLoopbackUrl(u) ? 1 : 2);
   ok.sort((a, b) => {
-    const aRank = a.url.startsWith("https://") ? 0 : isLoopbackUrl(a.url) ? 1 : 2;
-    const bRank = b.url.startsWith("https://") ? 0 : isLoopbackUrl(b.url) ? 1 : 2;
+    const aRank = rankOf(a.url);
+    const bRank = rankOf(b.url);
     if (aRank !== bRank) return aRank - bRank;
     return a.latencyMs - b.latencyMs;
   });
+  if (opts?.preferCurrentUrl && opts.currentUrl) {
+    const cleanCur = opts.currentUrl.trim().replace(/\/+$/, "");
+    const curMatch = ok.find((c) => c.url === cleanCur);
+    if (curMatch && rankOf(curMatch.url) === rankOf(ok[0].url)) {
+      return curMatch;
+    }
+  }
   return ok[0];
 }
 

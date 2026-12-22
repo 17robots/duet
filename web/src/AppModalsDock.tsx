@@ -146,6 +146,7 @@ export function AppModalsDock() {
             }}
             onSettleAll={() => void app.settleAllAction(app.activeWorkspace())}
             onSnoozeFocused={() => app.snoozeFocusedThread()}
+            onRenameFocused={() => app.renameFocusedThread()}
           />
         </Loading>
       </Show>

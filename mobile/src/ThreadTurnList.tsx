@@ -7,9 +7,7 @@ import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   Animated,
-  AppState,
   Easing,
   FlatList,
   Image,
@@ -20,12 +18,11 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
 import { type AuthImageSource, authImageSource } from "./api";
-import { isInsecureSecretTransport } from "./hosts";
 import { lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
+import { MobilePromptCard } from "./MobilePromptCard";
 import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
 import {
   type PrReference,
@@ -50,6 +47,7 @@ import {
 } from "./threadUtils";
 export {
   isMobileToolApprovalPrompt,
+  MobilePromptCard,
   parseUserTextAndImages,
   summarizeMobileApproval,
   type ParsedAttachment,
@@ -101,6 +99,7 @@ export function formatDuration(startMs: number, endMs: number): string {
 
 const EMPTY_NORM_ACTS: MobileActivityItem[] = [];
 const EMPTY_DIFF_FILES: MobileTurnDiffFile[] = [];
+const EMPTY_PROMPTS: RunPromptRecord[] = [];
 
 const InlinePrCard = memo(function InlinePrCard({
   host,
@@ -215,6 +214,7 @@ export interface TurnRowProps {
   workflowName?: string;
   acts: EventRecord[];
   approvals: RunPromptRecord[];
+  prompts?: RunPromptRecord[];
   htmlRenders: HtmlRenderCardItem[];
   prs: PrReference[];
   expanded: boolean;
@@ -228,6 +228,7 @@ export interface TurnRowProps {
   onCopy: (key: string, text: string) => void;
   onSpeak: (stepId: string, text: string) => void;
   onImplementPlan: (planContent: string) => void;
+  onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
   onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
   onRetry: (stepId: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
@@ -256,6 +257,7 @@ export const TurnRow = memo(function TurnRow({
   workflowName = "",
   acts,
   approvals,
+  prompts = EMPTY_PROMPTS,
   htmlRenders,
   prs,
   expanded,
@@ -269,6 +271,7 @@ export const TurnRow = memo(function TurnRow({
   onCopy,
   onSpeak,
   onImplementPlan,
+  onSubmitInlinePrompt,
   onApprove,
   onRetry,
   onOpenFile,
@@ -771,6 +774,7 @@ export const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
+                  onSubmitInlinePrompt={onSubmitInlinePrompt}
                 />
               ) : null}
               <ProposedPlanCard
@@ -787,6 +791,7 @@ export const TurnRow = memo(function TurnRow({
                   host={host}
                   onOpenFile={onOpenFile}
                   onPreviewImage={onPreviewImage}
+                  onSubmitInlinePrompt={onSubmitInlinePrompt}
                 />
               ) : null}
             </>
@@ -796,6 +801,7 @@ export const TurnRow = memo(function TurnRow({
               host={host}
               onOpenFile={onOpenFile}
               onPreviewImage={onPreviewImage}
+              onSubmitInlinePrompt={onSubmitInlinePrompt}
             />
           )}
           <View style={styles.msgCopyRow}>
@@ -1000,6 +1006,19 @@ export const TurnRow = memo(function TurnRow({
         </View>
       ) : null}
 
+      {/* Resolved Prompt Cards (answered / dismissed questions) attached to this turn */}
+      {prompts.length > 0 && (
+        <View style={{ gap: 4 }}>
+          {prompts.map((prm) => (
+            <MobilePromptCard
+              key={prm.id}
+              prompt={prm}
+              hostUrl={host.activeUrl}
+            />
+          ))}
+        </View>
+      )}
+
       {/* Step Error + Retry */}
       {step.error ? (
         <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
@@ -1017,283 +1036,6 @@ export const TurnRow = memo(function TurnRow({
     </Animated.View>
   );
 });
-
-export function MobilePromptCard({
-  prompt,
-  hostUrl,
-  onSubmit,
-  onDismiss,
-}: {
-  prompt: RunPromptRecord;
-  hostUrl: string;
-  onSubmit: (answers: Record<string, unknown>) => Promise<void>;
-  onDismiss: () => Promise<void>;
-}) {
-  const { theme } = useTheme();
-  const parsed = useMemo(() => {
-    try {
-      const obj = JSON.parse(prompt.spec_json) as {
-        questions?: Array<{
-          id?: string;
-          type?: string;
-          question?: string;
-          options?: Array<string | { value?: string; label?: string }>;
-          placeholder?: string;
-          yesLabel?: string;
-          noLabel?: string;
-        }>;
-      };
-      return Array.isArray(obj?.questions) ? obj.questions : [];
-    } catch {
-      return [];
-    }
-  }, [prompt.spec_json]);
-
-  const [answers, setAnswers] = useState<Record<string, unknown>>({});
-  const [busy, setBusy] = useState(false);
-
-  const hasSecretField = useMemo(
-    () =>
-      Boolean(prompt.is_secret) ||
-      parsed.some((q) => (q.type || "").toLowerCase() === "secret"),
-    [prompt.is_secret, parsed],
-  );
-  const insecureSecretHost = hasSecretField && isInsecureSecretTransport(hostUrl);
-
-  // Clear secret prompt input state on background or unmount
-  useEffect(() => {
-    if (!hasSecretField) return;
-    const sub = AppState.addEventListener("change", (st) => {
-      if (st !== "active") setAnswers({});
-    });
-    return () => {
-      sub.remove();
-      setAnswers({});
-    };
-  }, [hasSecretField]);
-
-  const isT3Synced = prompt.id.startsWith("t3prm_");
-  const resolvedAnswers = useMemo<Record<string, unknown>>(() => {
-    if (!prompt.response_json) return {};
-    try {
-      const obj = JSON.parse(prompt.response_json) as Record<string, unknown>;
-      if (obj && typeof obj === "object" && obj.answers && typeof obj.answers === "object") {
-        return obj.answers as Record<string, unknown>;
-      }
-      return obj && typeof obj === "object" ? obj : {};
-    } catch {
-      return {};
-    }
-  }, [prompt.response_json]);
-
-  if (prompt.status !== "pending") {
-    return (
-      <View
-        style={[
-          styles.promptCard,
-          { borderColor: theme.border, backgroundColor: theme.bgCard },
-        ]}
-      >
-        <Text style={[styles.promptTitle, { color: theme.textMuted }]}>
-          {prompt.status === "answered" ? "✓ Answered · " : "Dismissed · "}
-          {prompt.title}
-          {isT3Synced ? " · T3 Code" : ""}
-        </Text>
-        {prompt.status === "answered" && !prompt.is_secret && parsed.map((q, idx) => {
-          if ((q.type || "").toLowerCase() === "secret") return null;
-          const qid = q.id || `q${idx + 1}`;
-          const raw = resolvedAnswers[qid];
-          if (raw === undefined || raw === null || raw === "") return null;
-          const opts = (q.options ?? []).map((o) =>
-            typeof o === "string"
-              ? { value: o.replace(/^\(recommended\)\s*/i, ""), label: o.replace(/^\(recommended\)\s*/i, "") }
-              : { value: o.value || o.label || "", label: (o.label || o.value || "").replace(/^\(recommended\)\s*/i, "") },
-          );
-          const lookup = (v: string) => opts.find((o) => o.value === v || o.label === v)?.label || v;
-          const disp = Array.isArray(raw) ? raw.map((x) => lookup(String(x))).join(", ") : lookup(String(raw));
-          return (
-            <Text key={qid} style={{ fontSize: 12, color: theme.textMuted, marginTop: 2 }}>
-              {q.question}: <Text style={{ color: theme.text }}>{disp}</Text>
-            </Text>
-          );
-        })}
-      </View>
-    );
-  }
-
-  return (
-    <View
-      style={[
-        styles.promptCard,
-        {
-          borderColor: prompt.is_secret ? theme.warn : theme.accent,
-          backgroundColor: theme.bgCard,
-        },
-      ]}
-    >
-      <Text style={[styles.promptTitle, { color: theme.text }]}>
-        {prompt.is_secret ? "Secret · " : ""}
-        {prompt.title || "Question"}
-      </Text>
-      {insecureSecretHost ? (
-        <Text style={{ fontSize: 11.5, color: theme.warn, fontWeight: "600" }}>
-          Warning: {hostUrl} uses an unencrypted HTTP connection.
-        </Text>
-      ) : null}
-      {parsed.map((q, idx) => {
-        const qid = q.id || `q${idx + 1}`;
-        const opts = (q.options ?? []).map((o) =>
-          typeof o === "string"
-            ? { value: o.replace(/^\(recommended\)\s*/i, ""), label: o.replace(/^\(recommended\)\s*/i, "") }
-            : { value: o.value || o.label || "", label: o.label || o.value || "" },
-        );
-        const qtype = (q.type || (opts.length > 0 ? "single" : "text")).toLowerCase();
-        return (
-          <View key={qid} style={{ gap: 6 }}>
-            <Text style={[styles.promptQ, { color: theme.text }]}>{q.question}</Text>
-            {qtype === "single" || qtype === "multi" ? (
-              <View style={{ gap: 6 }}>
-                {opts.map((opt) => {
-                  const cur = answers[qid];
-                  const selected =
-                    qtype === "multi"
-                      ? Array.isArray(cur) && cur.includes(opt.value)
-                      : cur === opt.value;
-                  return (
-                    <Pressable
-                      key={opt.value}
-                      style={[
-                        styles.promptOpt,
-                        {
-                          borderColor: selected ? theme.accent : theme.border,
-                          backgroundColor: selected ? theme.accentBg : theme.bgInput,
-                        },
-                      ]}
-                      onPress={() => {
-                        if (qtype === "multi") {
-                          const arr = Array.isArray(cur) ? [...(cur as string[])] : [];
-                          const i = arr.indexOf(opt.value);
-                          if (i >= 0) arr.splice(i, 1);
-                          else arr.push(opt.value);
-                          setAnswers((p) => ({ ...p, [qid]: arr }));
-                        } else {
-                          setAnswers((p) => ({ ...p, [qid]: opt.value }));
-                        }
-                      }}
-                    >
-                      <Text style={{ color: theme.text, fontSize: 13 }}>{opt.label}</Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : qtype === "confirm" ? (
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Pressable
-                  style={[
-                    styles.promptOpt,
-                    {
-                      flex: 1,
-                      alignItems: "center",
-                      borderColor: answers[qid] === true ? theme.ok : theme.border,
-                      backgroundColor: answers[qid] === true ? theme.okBg : theme.bgInput,
-                    },
-                  ]}
-                  onPress={() => setAnswers((p) => ({ ...p, [qid]: true }))}
-                >
-                  <Text style={{ color: theme.text, fontWeight: "600" }}>
-                    {q.yesLabel || "Yes"}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[
-                    styles.promptOpt,
-                    {
-                      flex: 1,
-                      alignItems: "center",
-                      borderColor: answers[qid] === false ? theme.err : theme.border,
-                      backgroundColor: answers[qid] === false ? theme.errBg : theme.bgInput,
-                    },
-                  ]}
-                  onPress={() => setAnswers((p) => ({ ...p, [qid]: false }))}
-                >
-                  <Text style={{ color: theme.text, fontWeight: "600" }}>
-                    {q.noLabel || "No"}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : (
-              <TextInput
-                style={[
-                  styles.promptInput,
-                  { borderColor: theme.borderStrong, backgroundColor: theme.bgInput, color: theme.text },
-                ]}
-                secureTextEntry={qtype === "secret" || prompt.is_secret}
-                autoCorrect={!(qtype === "secret" || prompt.is_secret)}
-                autoCapitalize={qtype === "secret" || prompt.is_secret ? "none" : "sentences"}
-                spellCheck={!(qtype === "secret" || prompt.is_secret)}
-                autoComplete={qtype === "secret" || prompt.is_secret ? "off" : undefined}
-                textContentType={qtype === "secret" || prompt.is_secret ? "none" : undefined}
-                keyboardType={qtype === "number" ? "numeric" : "default"}
-                placeholder={q.placeholder || "Type answer…"}
-                placeholderTextColor={theme.textDim}
-                value={String(answers[qid] ?? "")}
-                onChangeText={(txt) => setAnswers((p) => ({ ...p, [qid]: txt }))}
-              />
-            )}
-          </View>
-        );
-      })}
-      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-        {!isT3Synced && (
-          <Pressable
-            style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
-            disabled={busy}
-            onPress={() => {
-              setBusy(true);
-              void onDismiss()
-                .catch(() => {})
-                .finally(() => setBusy(false));
-            }}
-          >
-            <Text style={[styles.retryTxt, { color: theme.textMuted }]}>Dismiss</Text>
-          </Pressable>
-        )}
-        <Pressable
-          style={[styles.approveBtn, { backgroundColor: theme.accent }]}
-          disabled={busy}
-          onPress={() => {
-            const runSubmit = () => {
-              setBusy(true);
-              const payload = answers;
-              void onSubmit(payload)
-                .then(() => {
-                  if (hasSecretField) setAnswers({});
-                })
-                .catch(() => {})
-                .finally(() => setBusy(false));
-            };
-            if (insecureSecretHost) {
-              Alert.alert(
-                "Unencrypted HTTP Connection",
-                `This host (${hostUrl}) uses an unencrypted HTTP connection. Sending a secret without HTTPS exposes it to interception.`,
-                [
-                  { text: "Cancel", style: "cancel" },
-                  { text: "Send Anyway", style: "destructive", onPress: runSubmit },
-                ],
-              );
-              return;
-            }
-            runSubmit();
-          }}
-        >
-          <Text style={[styles.approveTxt, { color: theme.accentText }]}>
-            {busy ? "Sending…" : isT3Synced ? "Reply in Duet" : "Submit"}
-          </Text>
-        </Pressable>
-      </View>
-    </View>
-  );
-}
 
 export interface MemoizedTurnListProps {
   listRef: React.RefObject<FlatList<StepRecord> | null>;
@@ -1532,23 +1274,6 @@ const styles = StyleSheet.create({
   promptTitle: {
     fontSize: 14,
     fontWeight: "600",
-  },
-  promptQ: {
-    fontSize: 13.5,
-    fontWeight: "500",
-  },
-  promptOpt: {
-    borderRadius: 9,
-    borderWidth: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-  },
-  promptInput: {
-    borderRadius: 8,
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 13.5,
   },
   inlinePrRow: {
     flexDirection: "row",

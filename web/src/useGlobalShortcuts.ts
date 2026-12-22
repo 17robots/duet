@@ -91,6 +91,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   toggleInboxRail: () => void;
   settleFocusedThread: (andNext: boolean) => Promise<void> | void;
   snoozeFocusedThread: () => void;
+  renameFocusedThread: () => void;
   spawnDraftColumn: (
     wf?: string,
     ws?: string,
@@ -367,6 +368,10 @@ export function attachGlobalShortcutsAndLifecycle(
       if (document.querySelector('[data-recording-keybind="true"]')) {
         return;
       }
+      // Let inline rename inputs handle Escape first so blur never commits cancelled edits
+      if (targetEl?.closest(".tp-title-input, .nav-run-rename-input, .nav-ws-rename-input")) {
+        return;
+      }
       if (deps.ctxMenu()) {
         e.preventDefault();
         e.stopPropagation();
@@ -630,6 +635,9 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("snoozeFocused")) {
       e.preventDefault();
       deps.snoozeFocusedThread();
+    } else if (matchAct("renameThread")) {
+      e.preventDefault();
+      deps.renameFocusedThread();
     } else if (matchAct("newWorktreeChat")) {
       e.preventDefault();
       deps.setOverviewMode(false);

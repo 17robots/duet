@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { computeHomeMirrorRuns } from "./homeFeed";
-import type { RunRecord } from "./types";
+import {
+  applyMoveHomeColumn,
+  applyReorderHomeColumns,
+  computeHomeMirrorRuns,
+  orderHomeColumns,
+} from "./homeFeed";
+import type { RunRecord, StripColumn } from "./types";
 
 function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
   return {
@@ -16,6 +21,10 @@ function makeRun(id: string, overrides: Partial<RunRecord> = {}): RunRecord {
     error: "",
     ...overrides,
   };
+}
+
+function makeCol(id: string, runId = id): StripColumn {
+  return { id, runIds: [runId], activePane: 0, width: "half" };
 }
 
 describe("computeHomeMirrorRuns", () => {
@@ -34,7 +43,7 @@ describe("computeHomeMirrorRuns", () => {
     makeRun("woke-1", { workspace: "beta", status: "completed", snoozed_until: now - 1000, created_at: 1800 }),
   ];
 
-  test("live scope surfaces only waiting, running, failed/limited, and unread threads in priority order", () => {
+  test("live scope surfaces only waiting, running, failed/limited, and unread threads in fixed creation order", () => {
     const res = computeHomeMirrorRuns({
       runs: fixture,
       scope: "live",
@@ -53,7 +62,7 @@ describe("computeHomeMirrorRuns", () => {
     expect(res.allOpenCount).toBe(7);
   });
 
-  test("all scope surfaces every open non-settled, non-snoozed thread across workspaces", () => {
+  test("all scope surfaces every open non-settled, non-snoozed thread in fixed creation order regardless of status", () => {
     const res = computeHomeMirrorRuns({
       runs: fixture,
       scope: "all",
@@ -64,12 +73,12 @@ describe("computeHomeMirrorRuns", () => {
 
     expect(res.runs.map((r) => r.id)).toEqual([
       "waiting-1",
+      "done-old",
       "running-1",
       "failed-1",
       "unread-done",
-      "done-new",
       "woke-1",
-      "done-old",
+      "done-new",
     ]);
     expect(res.liveCount).toBe(4);
     expect(res.allOpenCount).toBe(7);
@@ -77,7 +86,10 @@ describe("computeHomeMirrorRuns", () => {
 
   test("respects liveStatusById overrides over stale run.status", () => {
     const res = computeHomeMirrorRuns({
-      runs: [makeRun("r1", { status: "completed" }), makeRun("r2", { status: "completed" })],
+      runs: [
+        makeRun("r1", { status: "completed", created_at: 1000 }),
+        makeRun("r2", { status: "completed", created_at: 2000 }),
+      ],
       scope: "live",
       unreadRunIds: new Set(),
       liveStatusById: { r2: "running" },
@@ -89,74 +101,122 @@ describe("computeHomeMirrorRuns", () => {
     expect(res.allOpenCount).toBe(2);
   });
 
-  test("preserves exact column order across status/unread changes when previousOrder is provided (no shuffling)", () => {
-    const initial = computeHomeMirrorRuns({
-      runs: fixture,
-      scope: "all",
-      unreadRunIds: new Set(["unread-done"]),
-      liveStatusById: {},
-      nowMs: now,
-    });
-    const order = initial.runs.map((r) => r.id);
-    expect(order).toEqual([
+  test("never reorganizes columns on status/unread changes, scope toggles, or reloads", () => {
+    const expectedAllOrder = [
       "waiting-1",
+      "done-old",
       "running-1",
       "failed-1",
       "unread-done",
-      "done-new",
       "woke-1",
-      "done-old",
-    ]);
+      "done-new",
+    ];
 
-    // User sends a message in `done-old` (completed -> running), clears unread on `unread-done`,
-    // and `running-1` finishes (running -> completed) — EVERY column must keep its exact slot!
-    const afterSend = computeHomeMirrorRuns({
+    // Even when the newest completed thread becomes waiting_approval and an older waiting thread finishes,
+    // every column stays in its exact fixed slot.
+    const afterTransitions = computeHomeMirrorRuns({
       runs: fixture,
       scope: "all",
-      unreadRunIds: new Set(),
+      unreadRunIds: new Set(["done-new"]),
       liveStatusById: {
+        "waiting-1": "completed",
         "done-old": "running",
         "running-1": "completed",
+        "done-new": "waiting_approval",
       },
-      previousOrder: order,
       nowMs: now,
     });
-    expect(afterSend.runs.map((r) => r.id)).toEqual(order);
+    expect(afterTransitions.runs.map((r) => r.id)).toEqual(expectedAllOrder);
 
-    // A brand-new thread appends at the end without shifting existing columns
-    const withNew = computeHomeMirrorRuns({
-      runs: [...fixture, makeRun("brand-new", { status: "running", created_at: 9999 })],
-      scope: "all",
-      unreadRunIds: new Set(),
-      liveStatusById: { "done-old": "running", "running-1": "completed" },
-      previousOrder: order,
-      nowMs: now,
-    });
-    expect(withNew.runs.map((r) => r.id)).toEqual([...order, "brand-new"]);
-  });
-
-  test("keeps pinned focused run in place in live mode even after unread clears or run completes", () => {
-    const initial = computeHomeMirrorRuns({
+    // In live mode, the same relative order holds even after a thread leaves and re-enters live.
+    const liveSubset = computeHomeMirrorRuns({
       runs: fixture,
       scope: "live",
-      unreadRunIds: new Set(["unread-done"]),
+      unreadRunIds: new Set(["done-new"]),
+      liveStatusById: {
+        "waiting-1": "completed",
+        "done-old": "running",
+        "running-1": "completed",
+        "done-new": "waiting_approval",
+      },
+      nowMs: now,
+    });
+    expect(liveSubset.runs.map((r) => r.id)).toEqual(["done-old", "failed-1", "done-new"]);
+
+    // A brand-new thread naturally appends at the right end without shifting existing columns.
+    const withNew = computeHomeMirrorRuns({
+      runs: [...fixture, makeRun("brand-new", { status: "waiting_input", created_at: 9999 })],
+      scope: "all",
+      unreadRunIds: new Set(),
       liveStatusById: {},
       nowMs: now,
     });
-    const order = initial.runs.map((r) => r.id);
-    expect(order).toEqual(["waiting-1", "running-1", "failed-1", "unread-done"]);
+    expect(withNew.runs.map((r) => r.id)).toEqual([...expectedAllOrder, "brand-new"]);
+  });
 
-    // User clicks `unread-done` -> markRunRead clears unread, while `unread-done` is pinned as focused
+  test("keeps pinned focused run in its fixed slot in live mode even after unread clears or run completes", () => {
     const afterClick = computeHomeMirrorRuns({
       runs: fixture,
       scope: "live",
       unreadRunIds: new Set(),
       liveStatusById: {},
-      previousOrder: order,
       pinnedRunIds: new Set(["unread-done"]),
       nowMs: now,
     });
-    expect(afterClick.runs.map((r) => r.id)).toEqual(["waiting-1", "running-1", "failed-1", "unread-done"]);
+    expect(afterClick.runs.map((r) => r.id)).toEqual([
+      "waiting-1",
+      "running-1",
+      "failed-1",
+      "unread-done",
+    ]);
     expect(afterClick.liveCount).toBe(3);
+  });
+});
+
+describe("Home strip custom column ordering", () => {
+  const nativeCols = [makeCol("col-h1", "h1")];
+  const liveCols = [makeCol("live-r1", "r1"), makeCol("live-r2", "r2"), makeCol("live-r3", "r3")];
+
+  test("preserves default native-then-live order when no custom order is set", () => {
+    const ordered = orderHomeColumns(nativeCols, liveCols, []);
+    expect(ordered.map((c) => c.id)).toEqual(["col-h1", "live-r1", "live-r2", "live-r3"]);
+  });
+
+  test("applies saved custom order and appends newly created columns at the right", () => {
+    const custom = ["live-r2", "col-h1", "live-r1"];
+    const ordered = orderHomeColumns(nativeCols, liveCols, custom);
+    expect(ordered.map((c) => c.id)).toEqual(["live-r2", "col-h1", "live-r1", "live-r3"]);
+  });
+
+  test("applyMoveHomeColumn moves left/right while preserving hidden Live-filtered slots", () => {
+    // live-r0 was previously ordered between col-h1 and live-r1, currently hidden in Live scope
+    const prevCustom = ["col-h1", "live-r0", "live-r1", "live-r2"];
+    const visible = ["col-h1", "live-r1", "live-r2"];
+
+    const movedLeft = applyMoveHomeColumn(visible, prevCustom, "live-r1", -1);
+    expect(movedLeft).toEqual(["live-r1", "col-h1", "live-r0", "live-r2"]);
+
+    const movedRight = applyMoveHomeColumn(visible, prevCustom, "col-h1", 1);
+    expect(movedRight).toEqual(["live-r0", "live-r1", "col-h1", "live-r2"]);
+  });
+
+  test("applyReorderHomeColumns reorders drag targets cleanly in both directions", () => {
+    const visible = ["col-h1", "live-r1", "live-r2", "live-r3"];
+
+    // Drag rightward: col-h1 onto live-r2 places col-h1 after live-r2
+    expect(applyReorderHomeColumns(visible, [], "col-h1", "live-r2")).toEqual([
+      "live-r1",
+      "live-r2",
+      "col-h1",
+      "live-r3",
+    ]);
+
+    // Drag leftward: live-r3 onto live-r1 places live-r3 before live-r1
+    expect(applyReorderHomeColumns(visible, [], "live-r3", "live-r1")).toEqual([
+      "col-h1",
+      "live-r3",
+      "live-r1",
+      "live-r2",
+    ]);
   });
 });

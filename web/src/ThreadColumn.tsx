@@ -303,6 +303,7 @@ export interface ThreadPaneProps {
   onSettleRun: (payload: { note: string; cleanupWorktree: boolean; commitMessage: string }) => Promise<void>;
   onSnoozeRun?: () => void;
   onUpdateMeta: (patch: { title?: string; pinned?: boolean }) => void;
+  renameTrigger?: number;
   onForkRun: (stepId?: string) => void;
   onEditRewind?: (payload: {
     stepId: string;
@@ -853,6 +854,34 @@ export function ThreadPane(props: ThreadPaneProps) {
   // Thread Title inline rename, More menu, Settle popover & Ship drawer
   const [editingTitle, setEditingTitle] = createSignal(false);
   const [titleDraft, setTitleDraft] = createSignal("");
+  let titleRenameCancelled = false;
+  const startEditingTitle = () => {
+    titleRenameCancelled = false;
+    setTitleDraft(displayTitle());
+    setEditingTitle(true);
+  };
+  const commitTitleRename = (overrideValue?: string) => {
+    if (titleRenameCancelled) {
+      titleRenameCancelled = false;
+      setEditingTitle(false);
+      return;
+    }
+    const next = (overrideValue ?? titleDraft()).trim();
+    if (next && next !== displayTitle()) {
+      props.onUpdateMeta({ title: next });
+    }
+    setEditingTitle(false);
+  };
+  let lastRenameTrigger = props.renameTrigger ?? 0;
+  createEffect(
+    () => props.renameTrigger ?? 0,
+    (seq) => {
+      if (seq > 0 && seq !== lastRenameTrigger) {
+        lastRenameTrigger = seq;
+        startEditingTitle();
+      }
+    },
+  );
   const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
   const [settleOpen, setSettleOpen] = createSignal(false);
   const [settleInfo, setSettleInfo] = createSignal<SettleInfoResponse | null>(null);
@@ -2918,25 +2947,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                 class="tp-title-input"
                 type="text"
                 value={titleDraft()}
-                autofocus
+                ref={(el) =>
+                  requestAnimationFrame(() => {
+                    if (!el.isConnected) return;
+                    el.focus();
+                    el.select();
+                  })
+                }
                 onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
                 onInput={(e) => setTitleDraft(e.currentTarget.value)}
-                onBlur={() => {
-                  const next = titleDraft().trim();
-                  if (next && next !== displayTitle()) {
-                    props.onUpdateMeta({ title: next });
-                  }
-                  setEditingTitle(false);
-                }}
+                onBlur={(e) => commitTitleRename(e.currentTarget.value)}
                 onKeyDown={(e) => {
+                  e.stopPropagation();
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    const next = titleDraft().trim();
-                    if (next && next !== displayTitle()) {
-                      props.onUpdateMeta({ title: next });
-                    }
-                    setEditingTitle(false);
+                    commitTitleRename(e.currentTarget.value);
                   } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    titleRenameCancelled = true;
                     setEditingTitle(false);
                   }
                 }}
@@ -2945,11 +2974,10 @@ export function ThreadPane(props: ThreadPaneProps) {
           >
             <span
               class="tp-title"
-              title={`${displayTitle()} (double-click to rename)`}
+              title={`${displayTitle()} (double-click or F2 to rename)`}
               onDblClick={(e) => {
                 e.stopPropagation();
-                setTitleDraft(displayTitle());
-                setEditingTitle(true);
+                startEditingTitle();
               }}
             >
               {run().role ? `${run().role}: ` : ""}
@@ -3670,8 +3698,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     class="menu-row"
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      setTitleDraft(displayTitle());
-                      setEditingTitle(true);
+                      startEditingTitle();
                     }}
                   >
                     <IconEdit size={13} />
