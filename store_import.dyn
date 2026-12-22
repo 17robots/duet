@@ -1,7 +1,7 @@
 // Import deduplication and incremental step/activity synchronization helpers.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/sync"
 use "vendor/sqlite"
 
@@ -167,7 +167,7 @@ fn get_compact_child_steps_db(eng: *Engine, run_id: str) []StepRecord in region 
   }
   empty_needs: []str
   out := #alloc([]StepRecord, 1)
-  out[0] = StepRecord{
+  out[0] = .{
     run_id: run_id,
     step_id: sq_text(&stmt, 0),
     title: sq_text(&stmt, 1),
@@ -304,7 +304,7 @@ fn list_active_imported_runs_db(eng: *Engine, max_count: usize) []SyncCandidateR
   out := #alloc([]SyncCandidateRun, cap)
   cnt: usize = 0
   for (sqlite.next(&stmt) catch false) && cnt < cap {
-    out[cnt] = SyncCandidateRun{
+    out[cnt] = .{
       id: sq_text(&stmt, 0),
       workspace: sq_text(&stmt, 1),
       title: sq_text(&stmt, 2),
@@ -432,12 +432,8 @@ fn replace_imported_steps_db(
 
     ins_ok := true
     for step in steps {
-      found_old := true
-      oi := old_step_idx[step.step_id] catch {
-        found_old = false
-        break 0
-      }
-      if found_old {
+      oi := old_step_idx[step.step_id] catch old_steps.len
+      if oi < old_steps.len {
         os := old_steps[oi]
         if os.title == step.title &&
           os.kind == step.kind &&
@@ -525,8 +521,11 @@ fn replace_imported_steps_db(
         for sqlite.next(&stmt_oe) catch false {
           k_raw := sqlite.bytes(&stmt_oe, 2)
           k_static := intern_event_kind(#cast(str, k_raw))
-          k_str := if k_static.len > 0 { k_static } else { #clone(#cast(str, k_raw)) }
-          #push(&old_evs_list, EventRecord{
+          k_str := k_static
+          if !(k_static.len > 0) {
+            k_str = #clone(#cast(str, k_raw))
+          }
+          #push(&old_evs_list, .{
             id: sqlite.integer(&stmt_oe, 0),
             run_id: run_id,
             step_id: sq_text(&stmt_oe, 1),
@@ -620,7 +619,7 @@ fn replace_imported_steps_db(
     p_st := sq_prepare(
       eng.db,
       "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'steer_%' AND status IN ('pending', 'running') LIMIT 1",
-    ) catch { break sqlite.Prepared{} }
+    ) catch (.{})
     if p_st.statement.handle != nil {
       s_st := p_st.statement
       has_active_steer = sqlite.first(&s_st, run_id) catch false

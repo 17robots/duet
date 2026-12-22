@@ -4,8 +4,8 @@
 
 use "core/fmt"
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -63,7 +63,7 @@ fn detect_vcs_tools() VcsToolsStatus in region {
   gh_v := detect_tool_version("gh")
   ssh_bin := process.find_executable("ssh") catch ""
   ts_bin := process.find_executable("tailscale") catch ""
-  return VcsToolsStatus{
+  return .{
     jj_available: jj_v.len > 0,
     jj_version: jj_v,
     git_available: git_v.len > 0,
@@ -114,13 +114,9 @@ fn capture_jj_op_id(cwd: str) str in region {
 }
 
 fn create_jj_workspace(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo in region {
-  if !is_safe_relay_id(run_id, 128) {
-    return WorktreeInfo{ ok: false, vcs: "jj", error: "invalid run_id" }
-  }
+  if !is_safe_relay_id(run_id, 128) { return .{ ok: false, vcs: "jj", error: "invalid run_id" } }
   root := detect_jj_root(repo_dir)
-  if root.len == 0 {
-    return WorktreeInfo{ ok: false, vcs: "jj", error: "not inside a jj repository" }
-  }
+  if root.len == 0 { return .{ ok: false, vcs: "jj", error: "not inside a jj repository" } }
   ws_base := strings.format("{}/.duet/workspaces", root)
   fs.make_directory_all(ws_base) catch {}
 
@@ -131,33 +127,31 @@ fn create_jj_workspace(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
 
   bref := strings.trim(base_ref)
   if bref.len > 0 {
-    if !is_safe_jj_arg(bref) {
-      return WorktreeInfo{ ok: false, vcs: "jj", error: "invalid base_ref" }
-    }
+    if !is_safe_jj_arg(bref) { return .{ ok: false, vcs: "jj", error: "invalid base_ref" } }
     args: [7]str = ["workspace", "add", ws_path, "--name", ws_name, "-r", bref]
     cap := run_jj_raw(root, args[..]) catch err {
-      return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
+      return .{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
     }
     if cap.exit.code != 0 {
       msg := strings.trim(cap.errors)
       if msg.len == 0 { msg = strings.trim(cap.output) }
-      return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
+      return .{ ok: false, vcs: "jj", error: msg }
     }
     copy_worktree_env_files(root, ws_path)
-    return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
+    return .{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
   }
 
   args: [5]str = ["workspace", "add", ws_path, "--name", ws_name]
   cap := run_jj_raw(root, args[..]) catch err {
-    return WorktreeInfo{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
+    return .{ ok: false, vcs: "jj", error: strings.format("jj workspace add failed: {}", err) }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = strings.trim(cap.output) }
-    return WorktreeInfo{ ok: false, vcs: "jj", error: msg }
+    return .{ ok: false, vcs: "jj", error: msg }
   }
   copy_worktree_env_files(root, ws_path)
-  return WorktreeInfo{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
+  return .{ ok: true, vcs: "jj", path: ws_path, branch: ws_name }
 }
 
 // Unified isolation creator: prefers jj workspace when .jj is present (unless vcs_preferred == "git"),
@@ -172,11 +166,11 @@ fn create_isolated_workspace(
     root := detect_jj_root(repo_dir)
     if root.len > 0 { return create_jj_workspace(root, run_id, base_ref) }
     if vcs_preferred == "jj" {
-      return WorktreeInfo{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
+      return .{ ok: false, vcs: "jj", error: "VCS preference is jj, but no .jj repository was found" }
     }
   }
   wt := create_git_worktree(repo_dir, run_id, base_ref)
-  return WorktreeInfo{
+  return .{
     ok: wt.ok,
     vcs: "git",
     path: wt.path,
@@ -241,7 +235,7 @@ fn get_jj_status_checked(eng: *Engine, cwd: str, rev: str) JjStatusResponse in r
   if !is_allowed_workspace_dir(eng, dir) {
     empty_c: []JjChangeInfo
     empty_w: []JjWorkspaceInfo
-    return JjStatusResponse{
+    return .{
       is_jj: false,
       is_git: false,
       changes: empty_c,
@@ -257,7 +251,7 @@ fn get_jj_status(cwd: str, rev: str) JjStatusResponse in region {
   if !is_allowed_workspace_dir_cached(dir) {
     empty_c: []JjChangeInfo
     empty_w: []JjWorkspaceInfo
-    return JjStatusResponse{
+    return .{
       is_jj: false,
       is_git: false,
       changes: empty_c,
@@ -277,7 +271,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
   if root.len == 0 {
     empty_c: []JjChangeInfo
     empty_w: []JjWorkspaceInfo
-    return JjStatusResponse{
+    return .{
       is_jj: false,
       is_git: is_git,
       jj_version: jj_v,
@@ -320,7 +314,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
     is_wc := wc_s == "true"
     if is_wc { cur_change_id = cid }
 
-    changes_buf[change_cnt] = JjChangeInfo{
+    changes_buf[change_cnt] = .{
       change_id: cid,
       commit_id: commit,
       bookmarks: strings.trim(bm),
@@ -352,7 +346,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
     wcid := next_tab_field(line, &fpos)
     wdesc := ""
     if fpos < line.len { wdesc = strings.trim(line[fpos..]) }
-    ws_buf[ws_cnt] = JjWorkspaceInfo{ name: wname, change_id: wcid, description: wdesc }
+    ws_buf[ws_cnt] = .{ name: wname, change_id: wcid, description: wdesc }
     ws_cnt += 1
   }
 
@@ -365,7 +359,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
     diff = strings.format("{}\n... (diff truncated)", diff[..65536])
   }
 
-  return JjStatusResponse{
+  return .{
     is_jj: true,
     is_git: is_git,
     root: root,
@@ -384,7 +378,7 @@ fn run_jj_action_checked(eng: *Engine, req: *const JjActionRequest) JjActionResp
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   if !is_allowed_workspace_dir(eng, dir) {
-    return JjActionResponse{ ok: false, error: "directory outside registered workspaces" }
+    return .{ ok: false, error: "directory outside registered workspaces" }
   }
   return run_jj_action_impl(req, dir)
 }
@@ -393,7 +387,7 @@ fn run_jj_action(req: *const JjActionRequest) JjActionResponse in region {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   if !is_allowed_workspace_dir_cached(dir) {
-    return JjActionResponse{ ok: false, error: "directory outside registered workspaces" }
+    return .{ ok: false, error: "directory outside registered workspaces" }
   }
   return run_jj_action_impl(req, dir)
 }
@@ -401,55 +395,51 @@ fn run_jj_action(req: *const JjActionRequest) JjActionResponse in region {
 fn run_jj_action_impl(req: *const JjActionRequest, dir: str) JjActionResponse in region {
   if req.action == "new" {
     if req.rev.len > 0 {
-      if !is_safe_jj_arg(req.rev) {
-        return JjActionResponse{ ok: false, error: "Invalid jj revision argument" }
-      }
+      if !is_safe_jj_arg(req.rev) { return .{ ok: false, error: "Invalid jj revision argument" } }
       args: [3]str = ["new", "--", req.rev]
       cap := run_jj_raw(dir, args[..]) catch err {
-        return JjActionResponse{ ok: false, error: strings.format("jj new failed: {}", err) }
+        return .{ ok: false, error: strings.format("jj new failed: {}", err) }
       }
-      return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+      return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
     }
     args: [1]str = ["new"]
     cap := run_jj_raw(dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format("jj new failed: {}", err) }
+      return .{ ok: false, error: strings.format("jj new failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+    return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "describe" {
     rev := req.rev
     if rev.len == 0 { rev = "@" }
-    if !is_safe_jj_arg(rev) {
-      return JjActionResponse{ ok: false, error: "Invalid jj revision argument" }
-    }
+    if !is_safe_jj_arg(rev) { return .{ ok: false, error: "Invalid jj revision argument" } }
     args: [5]str = ["describe", "-r", rev, "-m", req.message]
     cap := run_jj_raw(dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format("jj describe failed: {}", err) }
+      return .{ ok: false, error: strings.format("jj describe failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+    return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "squash" {
     args: [1]str = ["squash"]
     cap := run_jj_raw(dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format("jj squash failed: {}", err) }
+      return .{ ok: false, error: strings.format("jj squash failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+    return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "undo" {
     args: [1]str = ["undo"]
     cap := run_jj_raw(dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format("jj undo failed: {}", err) }
+      return .{ ok: false, error: strings.format("jj undo failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+    return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
   if req.action == "git_push" {
     args: [2]str = ["git", "push"]
     cap := run_jj_raw(dir, args[..]) catch err {
-      return JjActionResponse{ ok: false, error: strings.format("jj git push failed: {}", err) }
+      return .{ ok: false, error: strings.format("jj git push failed: {}", err) }
     }
-    return JjActionResponse{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
+    return .{ ok: cap.exit.code == 0, output: strings.trim(cap.output), error: strings.trim(cap.errors) }
   }
-  return JjActionResponse{ ok: false, error: "unknown jj action" }
+  return .{ ok: false, error: "unknown jj action" }
 }
 
 // ============================================================
@@ -535,10 +525,8 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
     if conn.command.len > 0 {
       ver := detect_tool_version(conn.command)
       dt := unix_ms() - t0
-      if ver.len > 0 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: ver, latency_ms: dt }
-      }
-      return ConnectionTestResponse{
+      if ver.len > 0 { return .{ ok: true, status: "connected", detail: ver, latency_ms: dt } }
+      return .{
         ok: false,
         status: "error",
         detail: strings.format("command '{}' not found on PATH", conn.command),
@@ -552,7 +540,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
         probe_url = strings.format("{}/models", probe_url[..probe_url.len - "/chat/completions".len])
       }
       if !is_safe_probe_endpoint_url(probe_url) {
-        return ConnectionTestResponse{
+        return .{
           ok: false,
           status: "error",
           detail: "blocked unsafe or metadata endpoint URL",
@@ -563,7 +551,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       hdr_cnt: usize = 0
       if conn.api_key_env.len > 0 {
         if !is_allowed_provider_api_key_env(conn.api_key_env) {
-          return ConnectionTestResponse{
+          return .{
             ok: false,
             status: "error",
             detail: "api_key_env must be an allowed provider *_API_KEY variable",
@@ -572,7 +560,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
         }
         key := process.environment_or(conn.api_key_env, "")
         if key.len > 0 {
-          hdrs[0] = http.Header{ name: "Authorization", value: strings.format("Bearer {}", key) }
+          hdrs[0] = .{ name: "Authorization", value: strings.format("Bearer {}", key) }
           hdr_cnt = 1
         }
       }
@@ -581,7 +569,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       // Always disable redirects on live probes so URL validation cannot be bypassed via 30x redirects
       resp := http.client_fetch(&pool, probe_url, "GET", hdrs[..hdr_cnt], "", 0) catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{
+        return .{
           ok: false,
           status: "error",
           detail: strings.format("unreachable: {}", err),
@@ -590,21 +578,21 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       }
       dt := unix_ms() - t0
       if resp.status >= 200 && resp.status < 400 {
-        return ConnectionTestResponse{
+        return .{
           ok: true,
           status: "connected",
           detail: strings.format("HTTP {} ({}ms)", resp.status, dt),
           latency_ms: dt,
         }
       }
-      return ConnectionTestResponse{
+      return .{
         ok: false,
         status: "error",
         detail: strings.format("HTTP {} from {}", resp.status, probe_url),
         latency_ms: dt,
       }
     }
-    return ConnectionTestResponse{ ok: false, status: "error", detail: "no command or endpoint configured", latency_ms: 0 }
+    return .{ ok: false, status: "error", detail: "no command or endpoint configured", latency_ms: 0 }
   }
 
   if conn.kind == "mcp" {
@@ -612,9 +600,9 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       found := process.find_executable(conn.command) catch ""
       dt := unix_ms() - t0
       if found.len > 0 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("stdio binary: {}", found), latency_ms: dt }
+        return .{ ok: true, status: "connected", detail: strings.format("stdio binary: {}", found), latency_ms: dt }
       }
-      return ConnectionTestResponse{
+      return .{
         ok: false,
         status: "error",
         detail: strings.format("MCP command '{}' not on PATH", conn.command),
@@ -623,7 +611,7 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
     }
     if conn.endpoint.len > 0 {
       if !is_safe_probe_endpoint_url(conn.endpoint) {
-        return ConnectionTestResponse{
+        return .{
           ok: false,
           status: "error",
           detail: "blocked unsafe or metadata MCP endpoint URL",
@@ -635,46 +623,46 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       empty_h: []http.Header
       resp := http.client_fetch(&pool, conn.endpoint, "GET", empty_h, "", 0) catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("HTTP MCP unreachable: {}", err), latency_ms: dt }
+        return .{ ok: false, status: "error", detail: strings.format("HTTP MCP unreachable: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       st: str = "error"
       if resp.status < 500 { st = "connected" }
-      return ConnectionTestResponse{
+      return .{
         ok: resp.status < 500,
         status: st,
         detail: strings.format("HTTP {} ({}ms)", resp.status, dt),
         latency_ms: dt,
       }
     }
-    return ConnectionTestResponse{ ok: false, status: "error", detail: "configure stdio command or HTTP URL", latency_ms: 0 }
+    return .{ ok: false, status: "error", detail: "configure stdio command or HTTP URL", latency_ms: 0 }
   }
 
   if conn.kind == "remote" {
     if conn.target.len > 0 {
       if !is_safe_ssh_target(conn.target) {
-        return ConnectionTestResponse{ ok: false, status: "error", detail: "invalid SSH target", latency_ms: 0 }
+        return .{ ok: false, status: "error", detail: "invalid SSH target", latency_ms: 0 }
       }
       ssh_bin := process.find_executable("ssh") catch ""
       if ssh_bin.len == 0 {
-        return ConnectionTestResponse{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
+        return .{ ok: false, status: "error", detail: "ssh binary not found", latency_ms: 0 }
       }
       argv: [8]str = [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", conn.target, "true"]
       cap := run_lab_cmd(ssh_bin, argv[..], ".") catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("ssh error: {}", err), latency_ms: dt }
+        return .{ ok: false, status: "error", detail: strings.format("ssh error: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       if cap.exit.code == 0 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("SSH OK ({}ms)", dt), latency_ms: dt }
+        return .{ ok: true, status: "connected", detail: strings.format("SSH OK ({}ms)", dt), latency_ms: dt }
       }
       msg := first_line_trimmed(cap.errors)
       if msg.len == 0 { msg = "SSH auth/connect failed" }
-      return ConnectionTestResponse{ ok: false, status: "error", detail: msg, latency_ms: dt }
+      return .{ ok: false, status: "error", detail: msg, latency_ms: dt }
     }
     if conn.endpoint.len > 0 {
       if !is_safe_probe_endpoint_url(conn.endpoint) {
-        return ConnectionTestResponse{
+        return .{
           ok: false,
           status: "error",
           detail: "blocked unsafe or metadata peer endpoint URL",
@@ -694,22 +682,22 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       empty_h: []http.Header
       resp := http.client_fetch(&pool, health_url, "GET", empty_h, "", 0) catch err {
         dt := unix_ms() - t0
-        return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("peer unreachable: {}", err), latency_ms: dt }
+        return .{ ok: false, status: "error", detail: strings.format("peer unreachable: {}", err), latency_ms: dt }
       }
       dt := unix_ms() - t0
       if resp.status >= 200 && resp.status < 300 {
-        return ConnectionTestResponse{ ok: true, status: "connected", detail: strings.format("duet peer online ({}ms)", dt), latency_ms: dt }
+        return .{ ok: true, status: "connected", detail: strings.format("duet peer online ({}ms)", dt), latency_ms: dt }
       }
-      return ConnectionTestResponse{ ok: false, status: "error", detail: strings.format("HTTP {}", resp.status), latency_ms: dt }
+      return .{ ok: false, status: "error", detail: strings.format("HTTP {}", resp.status), latency_ms: dt }
     }
-    return ConnectionTestResponse{ ok: false, status: "error", detail: "no SSH target or peer URL", latency_ms: 0 }
+    return .{ ok: false, status: "error", detail: "no SSH target or peer URL", latency_ms: 0 }
   }
 
   // Webhook check
   if is_safe_probe_endpoint_url(conn.endpoint) {
-    return ConnectionTestResponse{ ok: true, status: "ready", detail: "webhook URL valid", latency_ms: unix_ms() - t0 }
+    return .{ ok: true, status: "ready", detail: "webhook URL valid", latency_ms: unix_ms() - t0 }
   }
-  return ConnectionTestResponse{ ok: false, status: "error", detail: "webhook URL must be a safe http:// or https:// URL", latency_ms: 0 }
+  return .{ ok: false, status: "error", detail: "webhook URL must be a safe http:// or https:// URL", latency_ms: 0 }
 }
 
 fn marshal_json_str(s: str, fallback: str) str in region {
@@ -749,8 +737,8 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   }
   if mcp_count == 0 { return "" }
 
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_all(".duet") catch {}
   }
   w := json.region_writer(1024)
   json.object_begin(&w)
@@ -793,7 +781,12 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   json.object_end(&w)
   json.object_end(&w)
   encoded := json.finish(&w) catch { return "" }
-  ws_tag := if workspace.len > 0 { sanitize_mcp_key(workspace) } else { "default" }
+  ws_tag := ""
+  if workspace.len > 0 {
+    ws_tag = sanitize_mcp_key(workspace)
+  } else {
+    ws_tag = "default"
+  }
   if ws_tag.len == 0 { ws_tag = "default" }
   if ws_tag.len > 48 { ws_tag = ws_tag[..48] }
   path := strings.format(".duet/mcp-runtime-{}.json", ws_tag)
@@ -806,9 +799,13 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
 
 fn find_provider_any(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
   has_cfg := true
-  found := eng_find_provider(eng, id) catch {
-    has_cfg = false
-    break ProviderConfig{}
+  found := ProviderConfig{}
+  for {
+    found = eng_find_provider(eng, id) catch {
+      has_cfg = false
+      break
+    }
+    break
   }
   if has_cfg { return found }
   conns := list_connections(eng)
@@ -820,7 +817,7 @@ fn find_provider_any(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
         if strings.contains(c.command, "claude") { pkind = "claude-cli" } else if strings.contains(c.command, "codex") { pkind = "codex-cli" } else if strings.contains(c.command, "gemini") { pkind = "gemini-cli" } else if strings.contains(c.command, "agy") || strings.contains(c.command, "antigravity") { pkind = "antigravity-cli" }
       }
       empty_args: []str
-      return ProviderConfig{
+      return .{
         id: c.id,
         label: c.name,
         kind: pkind,
@@ -862,7 +859,7 @@ fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
     if c.status == "error" { avail = false }
     auth_st: str = "not_logged_in"
     if avail { auth_st = "ready" }
-    out[idx] = ProviderStatus{
+    out[idx] = .{
       id: c.id,
       label: c.name,
       kind: pkind,
@@ -1013,7 +1010,7 @@ fn get_vcs_ship_status(cwd: str) VcsShipStatusResponse in region {
             if cname.len == 0 { cname = item.context }
             cst := item.status
             if cst.len == 0 { cst = item.state }
-            chk_out[i] = VcsShipCheck{
+            chk_out[i] = .{
               name: cname,
               status: cst,
               conclusion: item.conclusion,
@@ -1031,56 +1028,52 @@ fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   msg := strings.trim(message)
-  if msg.len == 0 { return VcsCommitResponse{ ok: false, error: "Commit message is required" } }
+  if msg.len == 0 { return .{ ok: false, error: "Commit message is required" } }
 
   jj_root := detect_jj_root(dir)
   if jj_root.len > 0 {
     d_args: [3]str = ["describe", "-m", msg]
     cap := run_jj_raw(dir, d_args[..]) catch err {
-      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: strings.format("jj describe failed: {}", err) }
+      return .{ ok: false, vcs_kind: "jj", error: strings.format("jj describe failed: {}", err) }
     }
     if cap.exit.code != 0 {
       err_s := strings.trim(cap.errors)
       if err_s.len == 0 { err_s = strings.trim(cap.output) }
-      return VcsCommitResponse{ ok: false, vcs_kind: "jj", error: err_s }
+      return .{ ok: false, vcs_kind: "jj", error: err_s }
     }
     n_args: [1]str = ["new"]
-    _ = run_jj_raw(dir, n_args[..]) catch { break CmdCaptured{} }
+    _ = run_jj_raw(dir, n_args[..]) catch (.{})
     out := strings.trim(cap.errors)
     if out.len == 0 { out = "Described change and started new working copy." }
-    return VcsCommitResponse{ ok: true, vcs_kind: "jj", output: out }
+    return .{ ok: true, vcs_kind: "jj", output: out }
   }
 
   git_bin := process.find_executable("git") catch ""
-  if git_bin.len == 0 {
-    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: "git not found on PATH" }
-  }
+  if git_bin.len == 0 { return .{ ok: false, vcs_kind: "git", error: "git not found on PATH" } }
   add_argv: [3]str = [git_bin, "add", "-A"]
-  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch { break CmdCaptured{} }
+  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch (.{})
 
   cm_argv: [4]str = [git_bin, "commit", "-m", msg]
   cap := run_lab_cmd(git_bin, cm_argv[..], dir) catch err {
-    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: strings.format("git commit failed: {}", err) }
+    return .{ ok: false, vcs_kind: "git", error: strings.format("git commit failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
     if err_s.len == 0 { err_s = strings.trim(cap.output) }
-    return VcsCommitResponse{ ok: false, vcs_kind: "git", error: err_s }
+    return .{ ok: false, vcs_kind: "git", error: err_s }
   }
   out := first_line_trimmed(cap.output)
   if out.len == 0 { out = "Committed changes cleanly." }
-  return VcsCommitResponse{ ok: true, vcs_kind: "git", output: out }
+  return .{ ok: true, vcs_kind: "git", output: out }
 }
 
 fn run_vcs_pr_create(req: *const VcsPrCreateRequest) VcsPrCreateResponse in region {
   dir := req.cwd
   if dir.len == 0 { dir = "." }
   title := strings.trim(req.title)
-  if title.len == 0 { return VcsPrCreateResponse{ ok: false, error: "PR title is required" } }
+  if title.len == 0 { return .{ ok: false, error: "PR title is required" } }
   gh_bin := process.find_executable("gh") catch ""
-  if gh_bin.len == 0 {
-    return VcsPrCreateResponse{ ok: false, error: "GitHub CLI (gh) not found on PATH" }
-  }
+  if gh_bin.len == 0 { return .{ ok: false, error: "GitHub CLI (gh) not found on PATH" } }
 
   argv: [10]str
   n: usize = 0
@@ -1104,9 +1097,7 @@ fn run_vcs_pr_create(req: *const VcsPrCreateRequest) VcsPrCreateResponse in regi
   }
   base_ref := strings.trim(req.base)
   if base_ref.len > 0 {
-    if !is_safe_jj_arg(base_ref) {
-      return VcsPrCreateResponse{ ok: false, error: "Invalid base branch name" }
-    }
+    if !is_safe_jj_arg(base_ref) { return .{ ok: false, error: "Invalid base branch name" } }
     argv[n] = "--base"
     n += 1
     argv[n] = base_ref
@@ -1114,12 +1105,12 @@ fn run_vcs_pr_create(req: *const VcsPrCreateRequest) VcsPrCreateResponse in regi
   }
 
   cap := run_lab_cmd(gh_bin, argv[..n], dir) catch err {
-    return VcsPrCreateResponse{ ok: false, error: strings.format("gh pr create failed: {}", err) }
+    return .{ ok: false, error: strings.format("gh pr create failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
     if err_s.len == 0 { err_s = strings.trim(cap.output) }
-    return VcsPrCreateResponse{ ok: false, error: err_s }
+    return .{ ok: false, error: err_s }
   }
   out := strings.trim(cap.output)
   url := first_line_trimmed(out)
@@ -1135,7 +1126,7 @@ fn run_vcs_pr_create(req: *const VcsPrCreateRequest) VcsPrCreateResponse in regi
     p += nl
     if p < out.len && out[p] == '\n' { p += 1 }
   }
-  return VcsPrCreateResponse{ ok: true, url: url, output: out }
+  return .{ ok: true, url: url, output: out }
 }
 
 // ============================================================
@@ -1172,7 +1163,7 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
 
   if conn.endpoint.len > 0 {
     if !is_safe_probe_endpoint_url(conn.endpoint) {
-      return HandoffRunResponse{ ok: false, mode: "peer", error: "Blocked unsafe remote peer URL" }
+      return .{ ok: false, mode: "peer", error: "Blocked unsafe remote peer URL" }
     }
     base := strings.trim(conn.endpoint)
     if strings.ends_with(base, "/") { base = base[..base.len - 1] }
@@ -1190,30 +1181,28 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
       mode: run.interaction_mode,
     }
     body := json.marshal<CreateRunRequest>(payload) catch ""
-    hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+    hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 10 * time.Second }
     defer http.pool_close(&pool)
     resp := http.client_fetch(&pool, post_url, "POST", hdrs[..], body, 0) catch err {
-      return HandoffRunResponse{
+      return .{
         ok: false,
         mode: "peer",
         error: strings.format("Remote peer request failed: {}", err),
       }
     }
     if resp.status < 200 || resp.status >= 300 {
-      return HandoffRunResponse{
+      return .{
         ok: false,
         mode: "peer",
         error: strings.format("Remote peer returned HTTP {}", resp.status),
       }
     }
-    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(resp.body) catch {
-      break RemoteRunCreatedResp{}
-    }
+    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(resp.body) catch (.{})
     rem_id := parsed.run.id
     if rem_id.len == 0 { rem_id = parsed.run_id }
     emit_event(eng, run.id, "", "info", strings.format("Handed off thread to remote peer {} ({})", conn.name, base))
-    return HandoffRunResponse{
+    return .{
       ok: true,
       mode: "peer",
       remote_run_id: rem_id,
@@ -1223,9 +1212,7 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
   }
 
   if conn.target.len > 0 {
-    if !is_safe_ssh_target(conn.target) {
-      return HandoffRunResponse{ ok: false, error: "Invalid SSH target" }
-    }
+    if !is_safe_ssh_target(conn.target) { return .{ ok: false, error: "Invalid SSH target" } }
     rem_cwd := conn.scope
     if rem_cwd.len == 0 || rem_cwd == "global" { rem_cwd = "~" }
     // POSIX single-quote remote cwd to prevent remote shell injection
@@ -1239,9 +1226,14 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
       }
     }
     strings.push_byte(&qb, '\'')
-    quoted_cwd := if rem_cwd == "~" { "~" } else { strings.text(&qb) }
+    quoted_cwd := ""
+    if rem_cwd == "~" {
+      quoted_cwd = "~"
+    } else {
+      quoted_cwd = strings.text(&qb)
+    }
     emit_event(eng, run.id, "", "info", strings.format("Opened SSH handoff to {} ({})", conn.name, conn.target))
-    return HandoffRunResponse{
+    return .{
       ok: true,
       mode: "ssh",
       ssh_target: conn.target,
@@ -1251,5 +1243,5 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
     }
   }
 
-  return HandoffRunResponse{ ok: false, error: "Remote connection has neither an endpoint URL nor an SSH target" }
+  return .{ ok: false, error: "Remote connection has neither an endpoint URL nor an SSH target" }
 }

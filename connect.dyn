@@ -2,8 +2,8 @@
 // bearer token device auth, and cross-device live sync.
 
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/socket"
 use "std/process"
@@ -14,11 +14,29 @@ use "std/time"
 
 fn constant_time_eq(a: str, b: str) bool {
   if a.len == 0 || b.len == 0 { return false }
-  max_len := if a.len > b.len { a.len } else { b.len }
-  diff: u8 = if a.len == b.len { 0 } else { 1 }
+  max_len := b.len
+  if a.len > b.len {
+    max_len = a.len
+  }
+  diff: u8
+  if a.len == b.len {
+    diff = 0
+  } else {
+    diff = 1
+  }
   for i in 0..max_len {
-    ab: u8 = if i < a.len { a[i] } else { 0 }
-    bb: u8 = if i < b.len { b[i] } else { 0 }
+    ab: u8
+    if i < a.len {
+      ab = a[i]
+    } else {
+      ab = 0
+    }
+    bb: u8
+    if i < b.len {
+      bb = b[i]
+    } else {
+      bb = 0
+    }
     diff |= ab ^ bb
   }
   return diff == 0
@@ -150,12 +168,12 @@ struct PeerInfo {
 fn inspect_peer_socket(fd: isize) PeerInfo in region {
   addr := socket.Address{}
   socket.peer_address(fd, &addr) catch {
-    return PeerInfo{ is_loopback: false, ip: "unknown" }
+    return .{ is_loopback: false, ip: "unknown" }
   }
   ip := socket.address_ip(&addr)
   if ip.length == 4 {
     ip_str := strings.format("{}.{}.{}.{}", ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3])
-    return PeerInfo{
+    return .{
       is_loopback: ip.bytes[0] == 127,
       ip: ip_str,
     }
@@ -165,7 +183,7 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
     for i in 0..15 {
       if ip.bytes[i] != 0 { is_v6_lo = false }
     }
-    if is_v6_lo && ip.bytes[15] == 1 { return PeerInfo{ is_loopback: true, ip: "::1" } }
+    if is_v6_lo && ip.bytes[15] == 1 { return .{ is_loopback: true, ip: "::1" } }
     // IPv4-mapped IPv6 ::ffff:127.x.x.x (bytes 0..10 must all be 0)
     is_v4_mapped := true
     for i in 0..10 {
@@ -173,14 +191,14 @@ fn inspect_peer_socket(fd: isize) PeerInfo in region {
     }
     if is_v4_mapped && ip.bytes[10] == 0xff && ip.bytes[11] == 0xff && ip.bytes[12] == 127 {
       ip_str := strings.format("{}.{}.{}.{}", ip.bytes[12], ip.bytes[13], ip.bytes[14], ip.bytes[15])
-      return PeerInfo{ is_loopback: true, ip: ip_str }
+      return .{ is_loopback: true, ip: ip_str }
     }
     txt_buf: [64]u8
     txt := socket.ip_text(txt_buf[..], ip)
-    if txt.len > 0 { return PeerInfo{ is_loopback: false, ip: #clone(txt) } }
-    return PeerInfo{ is_loopback: false, ip: "ipv6" }
+    if txt.len > 0 { return .{ is_loopback: false, ip: #clone(txt) } }
+    return .{ is_loopback: false, ip: "ipv6" }
   }
-  return PeerInfo{ is_loopback: false, ip: "unknown" }
+  return .{ is_loopback: false, ip: "unknown" }
 }
 
 fn read_random_bytes(dest: []u8) bool {
@@ -222,7 +240,10 @@ fn generate_pairing_code() str in region {
     if !read_random_bytes(buf[..]) { return "" }
     for b in buf {
       if b >= limit { continue }
-      dst_idx := if pos < 4 { pos } else { pos + 1 }
+      dst_idx := pos + 1
+      if pos < 4 {
+        dst_idx = pos
+      }
       out[dst_idx] = alphabet[#cast(usize, b) % alphabet.len]
       pos += 1
       if pos >= 8 { break }
@@ -390,7 +411,7 @@ fn build_active_pairing(
   code: str,
   expires_at: i64,
 ) ActivePairingCode in region {
-  if code.len == 0 { return ActivePairingCode{} }
+  if code.len == 0 { return .{} }
   qr_obj := QrPairPayload{
     v: 1,
     app: "duet",
@@ -407,7 +428,7 @@ fn build_active_pairing(
     url_encode_component(primary),
     url_encode_component(host_name),
   )
-  return ActivePairingCode{
+  return .{
     code: code,
     expires_at: expires_at,
     qr_payload: qr_json,
@@ -434,7 +455,7 @@ fn build_connect_status(eng: *Engine, port: u16, bind_all: bool) ConnectStatusRe
   bind_mode: str = "localhost"
   if bind_all { bind_mode = "network" }
 
-  return ConnectStatusResponse{
+  return .{
     host_name: net_info.host_name,
     port: port,
     bind_mode: bind_mode,
@@ -459,7 +480,7 @@ fn generate_new_pairing(eng: *Engine, port: u16) ActivePairingCode in region {
   }
   urls := build_connect_urls(&net_info, port, public_url)
   code := generate_pairing_code()
-  if code.len == 0 { return ActivePairingCode{} }
+  if code.len == 0 { return .{} }
   exp := create_pairing_code_db(eng, code, 10 * 60 * 1000)
   return build_active_pairing(net_info.host_name, urls, code, exp)
 }
@@ -471,10 +492,10 @@ fn claim_pairing(
   peer_ip: str,
 ) ClaimPairingResponse in region {
   if pair_claim_rate_limited(peer_ip) {
-    return ClaimPairingResponse{ ok: false, error: "Too many failed pairing attempts — try again in a minute" }
+    return .{ ok: false, error: "Too many failed pairing attempts — try again in a minute" }
   }
   code := strings.trim(req.code)
-  if code.len == 0 { return ClaimPairingResponse{ ok: false, error: "Pairing code is required" } }
+  if code.len == 0 { return .{ ok: false, error: "Pairing code is required" } }
   dev_name := strings.trim(req.device_name)
   if dev_name.len == 0 { dev_name = "Phone" }
   platform := strings.trim(req.platform)
@@ -483,12 +504,12 @@ fn claim_pairing(
   dev_hex := generate_random_hex(8)
   token := generate_random_hex(32)
   if dev_hex.len == 0 || token.len == 0 {
-    return ClaimPairingResponse{ ok: false, error: "System cryptographic RNG unavailable" }
+    return .{ ok: false, error: "System cryptographic RNG unavailable" }
   }
   dev_id := strings.format("dev-{}", dev_hex)
   if !claim_pairing_code_db(eng, code, dev_id, dev_name, platform, token, peer_ip) {
     pair_claim_record_failure(peer_ip)
-    return ClaimPairingResponse{ ok: false, error: "Invalid, expired, or already-used pairing code" }
+    return .{ ok: false, error: "Invalid, expired, or already-used pairing code" }
   }
 
   net_info := detect_connect_network()
@@ -499,7 +520,7 @@ fn claim_pairing(
 
   emit_event(eng, "", "", "device_paired", strings.format("{} ({})", dev_name, platform))
 
-  return ClaimPairingResponse{
+  return .{
     ok: true,
     device_id: dev_id,
     token: token,
@@ -523,7 +544,7 @@ struct ExpoPushMessage {
 fn push_worker_entry(slot: *PushWorkerSlot) {
   eng := slot.eng
   defer {
-    slot.payload = JsonCache{}
+    slot.payload = .{}
     sync.lock(&eng.worker_lock)
     slot.done = true
     slot.active = false
@@ -539,7 +560,7 @@ fn push_worker_entry(slot: *PushWorkerSlot) {
     body_tmp := strings.format(".duet/tmp/push-{}-{}.json", next_unique_seq(), rand_tag)
     if !write_private_text(body_tmp, payload) { return }
     defer {
-      _ = fs.remove(body_tmp) catch {}
+      fs.remove(body_tmp) catch {}
     }
     argv: [15]str = [
       curl,
@@ -568,12 +589,13 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     tokens := list_active_push_tokens_db(eng)
     if tokens.len == 0 { return }
 
-    title := case event_kind {
-      "completed" => "duet · Thread finished"
-      "failed" => "duet · Thread failed"
-      "approval" => "duet · Approval needed"
-      "rate_limited" => "duet · Rate limited"
-      _ => "duet"
+    title := "duet"
+    case event_kind {
+      "completed" => { title = "duet · Thread finished" }
+      "failed" => { title = "duet · Thread failed" }
+      "approval" => { title = "duet · Approval needed" }
+      "rate_limited" => { title = "duet · Rate limited" }
+      _ => {}
     }
 
     label := run.title
@@ -585,7 +607,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
 
     msgs := #alloc([]ExpoPushMessage, tokens.len)
     for tok, i in tokens {
-      msgs[i] = ExpoPushMessage{
+      msgs[i] = .{
         to: tok,
         title: title,
         body: body_txt,
@@ -634,13 +656,16 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     #clear(&slot.tmem.mem)
     spawn_ok := true
     in slot.tmem.mem {
-      slot.tmem.thread = posix.spawn<PushWorkerSlot>(push_worker_entry, slot, thread.SpawnOptions{}) catch {
-        spawn_ok = false
-        break nil
+      for {
+        slot.tmem.thread = posix.spawn<PushWorkerSlot>(push_worker_entry, slot, .{}) catch {
+          spawn_ok = false
+          break
+        }
+        break
       }
     }
     if !spawn_ok {
-      slot.payload = JsonCache{}
+      slot.payload = .{}
       sync.lock(&eng.worker_lock)
       slot.active = false
       slot.starting = false
@@ -666,7 +691,7 @@ fn toggle_tailscale_serve(
 ) TailscaleServeResponse in region {
   ts_bin := process.find_executable("tailscale") catch ""
   if ts_bin.len == 0 {
-    return TailscaleServeResponse{
+    return .{
       ok: false,
       mode: mode,
       error: "tailscale CLI not found on PATH",
@@ -679,7 +704,7 @@ fn toggle_tailscale_serve(
   if mode == "off" {
     argv: [3]str = [ts_bin, "serve", "reset"]
     cap := run_lab_cmd(ts_bin, argv[..], ".") catch {
-      return TailscaleServeResponse{
+      return .{
         ok: false,
         mode: mode,
         error: "Failed running `tailscale serve reset`",
@@ -687,7 +712,7 @@ fn toggle_tailscale_serve(
       }
     }
     set_kv_setting_db(eng, "connect_public_url", "")
-    return TailscaleServeResponse{
+    return .{
       ok: cap.exit.code == 0,
       mode: "off",
       url: "",
@@ -701,7 +726,7 @@ fn toggle_tailscale_serve(
   if mode == "funnel" { subcmd = "funnel" }
   argv: [5]str = [ts_bin, subcmd, "--bg", "--https=443", target]
   cap := run_lab_cmd(ts_bin, argv[..], ".") catch {
-    return TailscaleServeResponse{
+    return .{
       ok: false,
       mode: subcmd,
       error: strings.format("Failed running `tailscale {}`", subcmd),
@@ -712,7 +737,7 @@ fn toggle_tailscale_serve(
     err_msg := strings.trim(cap.errors)
     if err_msg.len == 0 { err_msg = strings.trim(cap.output) }
     if err_msg.len == 0 { err_msg = "Tailscale serve returned non-zero exit code" }
-    return TailscaleServeResponse{
+    return .{
       ok: false,
       mode: subcmd,
       output: strings.trim(cap.output),
@@ -726,7 +751,7 @@ fn toggle_tailscale_serve(
     https_url = strings.format("https://{}", net_info.tailscale_dns)
     set_kv_setting_db(eng, "connect_public_url", https_url)
   }
-  return TailscaleServeResponse{
+  return .{
     ok: true,
     mode: subcmd,
     url: https_url,
@@ -745,15 +770,15 @@ fn pair_remote_duet_host(
   url := trim_trailing_slash(strings.trim(req.url))
   code := strings.trim(req.code)
   if url.len == 0 || code.len == 0 {
-    return PairRemoteHostResponse{ ok: false, error: "Remote URL and pairing code are required" }
+    return .{ ok: false, error: "Remote URL and pairing code are required" }
   }
   if !is_safe_probe_endpoint_url(url) {
-    return PairRemoteHostResponse{ ok: false, error: "Remote URL must be a valid http:// or https:// host (non-metadata)" }
+    return .{ ok: false, error: "Remote URL must be a valid http:// or https:// host (non-metadata)" }
   }
   curl := process.find_executable("curl") catch ""
-  if curl.len == 0 { return PairRemoteHostResponse{ ok: false, error: "curl not found on PATH" } }
+  if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }
   my_name := read_hostname()
-  claim_body := json.marshal<ClaimPairingRequest>(ClaimPairingRequest{
+  claim_body := json.marshal<ClaimPairingRequest>(.{
     code: code,
     device_name: my_name,
     platform: "desktop",
@@ -761,15 +786,13 @@ fn pair_remote_duet_host(
 
   _ = ensure_private_tmp_dir()
   body_rand := generate_random_hex(8)
-  if body_rand.len == 0 {
-    return PairRemoteHostResponse{ ok: false, error: "System cryptographic RNG unavailable" }
-  }
+  if body_rand.len == 0 { return .{ ok: false, error: "System cryptographic RNG unavailable" } }
   body_tmp := strings.format(".duet/tmp/pair-{}-{}.json", next_unique_seq(), body_rand)
   if !write_private_text(body_tmp, claim_body) {
-    return PairRemoteHostResponse{ ok: false, error: "Failed writing private pairing request" }
+    return .{ ok: false, error: "Failed writing private pairing request" }
   }
   defer {
-    _ = fs.remove(body_tmp) catch {}
+    fs.remove(body_tmp) catch {}
   }
 
   endpoint := strings.format("{}/api/connect/claim", url)
@@ -791,18 +814,18 @@ fn pair_remote_duet_host(
     endpoint,
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch {
-    return PairRemoteHostResponse{ ok: false, error: "Could not reach remote duet host" }
+    return .{ ok: false, error: "Could not reach remote duet host" }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
-    return PairRemoteHostResponse{ ok: false, error: "Connection to remote duet host failed" }
+    return .{ ok: false, error: "Connection to remote duet host failed" }
   }
   claimed := json.unmarshal<ClaimPairingResponse>(cap.output) catch {
-    return PairRemoteHostResponse{ ok: false, error: "Invalid response from remote duet host" }
+    return .{ ok: false, error: "Invalid response from remote duet host" }
   }
   if !claimed.ok || claimed.token.len == 0 {
     err := claimed.error
     if err.len == 0 { err = "Remote pairing code rejected" }
-    return PairRemoteHostResponse{ ok: false, error: err }
+    return .{ ok: false, error: err }
   }
 
   host_name := strings.trim(req.name)
@@ -810,7 +833,7 @@ fn pair_remote_duet_host(
   if host_name.len == 0 { host_name = url }
   host_id := strings.format("remote-{}", generate_random_hex(6))
   if !upsert_linked_host_db(eng, host_id, host_name, url, claimed.token) {
-    return PairRemoteHostResponse{ ok: false, error: "Failed saving linked host" }
+    return .{ ok: false, error: "Failed saving linked host" }
   }
 
   // Also register in Connections (kind=remote) so Handoff works seamlessly
@@ -821,13 +844,11 @@ fn pair_remote_duet_host(
     endpoint: url,
     scope: "global",
   }
-  _ = upsert_connection_db(eng, &conn_req) catch {
-    break ConnectionRecord{}
-  }
+  _ = upsert_connection_db(eng, &conn_req) catch (.{})
 
-  return PairRemoteHostResponse{
+  return .{
     ok: true,
-    host: LinkedRemoteHost{
+    host: .{
       id: host_id,
       name: host_name,
       url: url,
@@ -843,17 +864,15 @@ fn launch_on_remote_host(
 ) RemoteLaunchResponse in region {
   url: str = ""
   tok := get_linked_host_token_db(eng, host_id, &url)
-  if tok.len == 0 || url.len == 0 {
-    return RemoteLaunchResponse{ ok: false, error: "Linked remote host not found" }
-  }
+  if tok.len == 0 || url.len == 0 { return .{ ok: false, error: "Linked remote host not found" } }
   if !is_safe_probe_endpoint_url(url) {
-    return RemoteLaunchResponse{ ok: false, error: "Invalid or blocked linked host URL" }
+    return .{ ok: false, error: "Invalid or blocked linked host URL" }
   }
   curl := process.find_executable("curl") catch ""
-  if curl.len == 0 { return RemoteLaunchResponse{ ok: false, error: "curl not found on PATH" } }
+  if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }
   ws := strings.trim(req.workspace)
   if ws.len == 0 { ws = "home" }
-  body := json.marshal<CreateRunRequest>(CreateRunRequest{
+  body := json.marshal<CreateRunRequest>(.{
     workspace: ws,
     workflow: "quick",
     prompt: req.prompt,
@@ -869,18 +888,14 @@ fn launch_on_remote_host(
     "header = \"Content-Type: application/json\"\nheader = \"Authorization: Bearer {}\"\n",
     curl_escape_cfg_val(tok),
   ))
-  if cfg_path.len == 0 {
-    return RemoteLaunchResponse{ ok: false, error: "Failed preparing secure request config" }
-  }
+  if cfg_path.len == 0 { return .{ ok: false, error: "Failed preparing secure request config" } }
   defer fs.remove(cfg_path) catch {}
   _ = ensure_private_tmp_dir()
   body_rand := generate_random_hex(8)
-  if body_rand.len == 0 {
-    return RemoteLaunchResponse{ ok: false, error: "System cryptographic RNG unavailable" }
-  }
+  if body_rand.len == 0 { return .{ ok: false, error: "System cryptographic RNG unavailable" } }
   body_tmp := strings.format(".duet/tmp/launch-{}-{}.json", next_unique_seq(), body_rand)
   if !write_private_text(body_tmp, body) {
-    return RemoteLaunchResponse{ ok: false, error: "Failed preparing private request body" }
+    return .{ ok: false, error: "Failed preparing private request body" }
   }
   defer fs.remove(body_tmp) catch {}
   argv: [15]str = [
@@ -901,20 +916,20 @@ fn launch_on_remote_host(
     endpoint,
   ]
   cap := run_lab_cmd(curl, argv[..], ".") catch {
-    return RemoteLaunchResponse{ ok: false, error: "Failed connecting to remote host" }
+    return .{ ok: false, error: "Failed connecting to remote host" }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
-    return RemoteLaunchResponse{ ok: false, error: "Remote launch request failed" }
+    return .{ ok: false, error: "Remote launch request failed" }
   }
   root := json.parse(cap.output) catch nil
   if root == nil || !json.is_object(root) {
-    return RemoteLaunchResponse{ ok: false, error: "Unexpected response from remote host" }
+    return .{ ok: false, error: "Unexpected response from remote host" }
   }
   err_str := json_str(root, "error")
-  if err_str.len > 0 { return RemoteLaunchResponse{ ok: false, error: err_str } }
+  if err_str.len > 0 { return .{ ok: false, error: err_str } }
   run_obj := json.object_get(root, "run")
   rid := json_str(run_obj, "id")
-  return RemoteLaunchResponse{
+  return .{
     ok: rid.len > 0,
     remote_run_id: rid,
     remote_url: url,

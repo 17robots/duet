@@ -2,8 +2,8 @@
 // rate-limit / usage-exhaustion parsing, webhook dispatch, and isolated workspace cleanup.
 
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -155,42 +155,42 @@ struct AuthProbe {
 }
 
 fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
-  if !found { return AuthProbe{ status: "not_installed", detail: "Binary not found" } }
+  if !found { return .{ status: "not_installed", detail: "Binary not found" } }
   home := process.environment_or("HOME", "")
 
   if id == "claude" {
     if home.len > 0 && (fs.exists(strings.format("{}/.claude/.credentials.json", home)) || fs.exists(strings.format("{}/.claude.json", home))) {
-      return AuthProbe{ status: "logged_in", detail: "Claude subscription session detected" }
+      return .{ status: "logged_in", detail: "Claude subscription session detected" }
     }
     if process.environment_or("ANTHROPIC_API_KEY", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Using $ANTHROPIC_API_KEY" }
+      return .{ status: "api_key", detail: "Using $ANTHROPIC_API_KEY" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `claude login` or set ANTHROPIC_API_KEY" }
+    return .{ status: "not_logged_in", detail: "Run `claude login` or set ANTHROPIC_API_KEY" }
   }
 
   if id == "codex" {
     if home.len > 0 && fs.exists(strings.format("{}/.codex/auth.json", home)) {
-      return AuthProbe{ status: "logged_in", detail: "ChatGPT / Codex session detected" }
+      return .{ status: "logged_in", detail: "ChatGPT / Codex session detected" }
     }
     if process.environment_or("OPENAI_API_KEY", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Using $OPENAI_API_KEY" }
+      return .{ status: "api_key", detail: "Using $OPENAI_API_KEY" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `codex login` or set OPENAI_API_KEY" }
+    return .{ status: "not_logged_in", detail: "Run `codex login` or set OPENAI_API_KEY" }
   }
 
   if id == "gemini" {
     if home.len > 0 && fs.exists(strings.format("{}/.gemini/oauth_creds.json", home)) {
-      return AuthProbe{ status: "logged_in", detail: "Google OAuth session detected" }
+      return .{ status: "logged_in", detail: "Google OAuth session detected" }
     }
     if process.environment_or("GEMINI_API_KEY", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Using $GEMINI_API_KEY" }
+      return .{ status: "api_key", detail: "Using $GEMINI_API_KEY" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `gemini` to sign in or set GEMINI_API_KEY" }
+    return .{ status: "not_logged_in", detail: "Run `gemini` to sign in or set GEMINI_API_KEY" }
   }
 
   if id == "antigravity" {
     if process.environment_or("AGY_ADC_AUTH", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
+      return .{ status: "api_key", detail: "Using Google Cloud ADC ($AGY_ADC_AUTH)" }
     }
     if bin_path.len > 0 {
       now_ms := unix_ms()
@@ -208,15 +208,13 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       sync.unlock(&g_agy_auth_lock)
       if cached_hit {
         if cached_logged {
-          return AuthProbe{ status: "logged_in", detail: "Antigravity Google session active" }
+          return .{ status: "logged_in", detail: "Antigravity Google session active" }
         }
-        return AuthProbe{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
+        return .{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
       }
 
       argv: [3]str = [bin_path, "login", "--status"]
-      cap := run_lab_cmd(bin_path, argv[..], ".") catch {
-        break CmdCaptured{}
-      }
+      cap := run_lab_cmd(bin_path, argv[..], ".") catch (.{})
       ok_login := cap.exit.code == 0
       sync.lock(&g_agy_auth_lock)
       g_agy_auth_cache.valid = true
@@ -239,44 +237,42 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
         g_agy_auth_cache.ttl_ms = ttl
       }
       sync.unlock(&g_agy_auth_lock)
-      if ok_login {
-        return AuthProbe{ status: "logged_in", detail: "Antigravity Google session active" }
-      }
+      if ok_login { return .{ status: "logged_in", detail: "Antigravity Google session active" } }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
+    return .{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
   }
 
   if id == "opencode" {
     if home.len > 0 && fs.exists(strings.format("{}/.local/share/opencode/auth.json", home)) {
-      return AuthProbe{ status: "logged_in", detail: "OpenCode credentials detected" }
+      return .{ status: "logged_in", detail: "OpenCode credentials detected" }
     }
     if process.environment_or("ANTHROPIC_API_KEY", "").len > 0 || process.environment_or("OPENAI_API_KEY", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Provider API key set" }
+      return .{ status: "api_key", detail: "Provider API key set" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `opencode auth login`" }
+    return .{ status: "not_logged_in", detail: "Run `opencode auth login`" }
   }
 
   if id == "pi" {
     if home.len > 0 && fs.exists(strings.format("{}/.pi/agent/auth.json", home)) {
-      return AuthProbe{ status: "logged_in", detail: "Pi session detected" }
+      return .{ status: "logged_in", detail: "Pi session detected" }
     }
     if process.environment_or("ANTHROPIC_API_KEY", "").len > 0 || process.environment_or("OPENAI_API_KEY", "").len > 0 {
-      return AuthProbe{ status: "api_key", detail: "Provider API key set" }
+      return .{ status: "api_key", detail: "Provider API key set" }
     }
-    return AuthProbe{ status: "logged_in", detail: "Ready (local CLI)" }
+    return .{ status: "logged_in", detail: "Ready (local CLI)" }
   }
 
   if id == "ollama" {
     if probe_http_endpoint("http://127.0.0.1:11434/api/tags") {
-      return AuthProbe{ status: "local", detail: "Local Ollama daemon listening on :11434" }
+      return .{ status: "local", detail: "Local Ollama daemon listening on :11434" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Start daemon with `ollama serve`" }
+    return .{ status: "not_logged_in", detail: "Start daemon with `ollama serve`" }
   }
 
   if id == "gh" {
     argv: [3]str = [bin_path, "auth", "status"]
     cap := run_lab_cmd(bin_path, argv[..], ".") catch {
-      return AuthProbe{ status: "not_logged_in", detail: "Run `gh auth login`" }
+      return .{ status: "not_logged_in", detail: "Run `gh auth login`" }
     }
     if cap.exit.code == 0 {
       combined := cap.output
@@ -293,23 +289,23 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
           if nl < end { end = nl }
           user := strings.trim(rest[..end])
           if user.len > 0 {
-            return AuthProbe{ status: "logged_in", detail: strings.format("Signed in as @{}", user) }
+            return .{ status: "logged_in", detail: strings.format("Signed in as @{}", user) }
           }
         }
       }
-      return AuthProbe{ status: "logged_in", detail: "Authenticated with GitHub" }
+      return .{ status: "logged_in", detail: "Authenticated with GitHub" }
     }
-    return AuthProbe{ status: "not_logged_in", detail: "Run `gh auth login`" }
+    return .{ status: "not_logged_in", detail: "Run `gh auth login`" }
   }
 
-  return AuthProbe{ status: "local", detail: "Local tool ready" }
+  return .{ status: "local", detail: "Local tool ready" }
 }
 
 fn fetch_npm_latest(pkg: str) str in region {
   url := strings.format("https://registry.npmjs.org/{}/latest", pkg)
   pool := http.ClientPool{ timeout_ns: 4 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Accept", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Accept", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "GET", hdrs[..], "", 1) catch { return "" }
   if resp.status < 200 || resp.status >= 300 { return "" }
   root := json.parse_bytes(resp.body) catch { return "" }
@@ -321,8 +317,8 @@ fn fetch_github_release_latest(repo: str) str in region {
   pool := http.ClientPool{ timeout_ns: 4 * time.Second }
   defer http.pool_close(&pool)
   hdrs: [2]http.Header = [
-    http.Header{ name: "Accept", value: "application/vnd.github+json" },
-    http.Header{ name: "User-Agent", value: "duet-orchestrator" },
+    .{ name: "Accept", value: "application/vnd.github+json" },
+    .{ name: "User-Agent", value: "duet-orchestrator" },
   ]
   resp := http.client_fetch(&pool, url, "GET", hdrs[..], "", 1) catch { return "" }
   if resp.status < 200 || resp.status >= 300 { return "" }
@@ -353,7 +349,7 @@ fn push_cat(
   mise_name: str,
 ) {
   if idx.* >= arr.len { return }
-  arr[idx.*] = ToolCatalogItem{
+  arr[idx.*] = .{
     id: id,
     name: name,
     category: category,
@@ -442,13 +438,13 @@ fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region 
       cap := CmdCaptured{}
       if item.id == "go" || item.id == "zig" || item.id == "tailscale" {
         argv_v: [2]str = [path, "version"]
-        cap = run_lab_cmd(path, argv_v[..], ".") catch { break CmdCaptured{} }
+        cap = run_lab_cmd(path, argv_v[..], ".") catch (.{})
       } else if item.id == "kubectl" {
         argv_k: [3]str = [path, "version", "--client"]
-        cap = run_lab_cmd(path, argv_k[..], ".") catch { break CmdCaptured{} }
+        cap = run_lab_cmd(path, argv_k[..], ".") catch (.{})
       } else {
         argv: [2]str = [path, "--version"]
-        cap = run_lab_cmd(path, argv[..], ".") catch { break CmdCaptured{} }
+        cap = run_lab_cmd(path, argv[..], ".") catch (.{})
       }
       ver_raw = first_line_trimmed(cap.output)
       if ver_raw.len == 0 && cap.exit.code == 0 { ver_raw = first_line_trimmed(cap.errors) }
@@ -473,7 +469,7 @@ fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region 
     }
 
     upd_avail := found && is_semver_older(ver, latest)
-    out[i] = DiscoveredTool{
+    out[i] = .{
       id: item.id,
       name: item.name,
       category: item.category,
@@ -505,7 +501,7 @@ fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region 
     checked_at = ts_val
   }
 
-  return DiscoveryResponse{
+  return .{
     tools: out,
     checked_updates_at: checked_at,
   }
@@ -519,25 +515,25 @@ fn run_tool_update(eng: *Engine, id: str) UpdateToolResponse in region out {
       path := discover_binary(item.binary)
       cmd := suggest_update_cmd(item, path)
       if cmd.len == 0 {
-        return UpdateToolResponse{ ok: false, error: "No automated updater configured for this tool" }
+        return .{ ok: false, error: "No automated updater configured for this tool" }
       }
       sh_found := process.find_executable("sh") catch ""
       sh_bin: str = sh_found
       if sh_bin.len == 0 { sh_bin = "/bin/sh" }
       argv: [3]str = [sh_bin, "-c", cmd]
       cap := run_lab_cmd(sh_bin, argv[..], ".") catch err {
-        in out { return UpdateToolResponse{ ok: false, error: strings.format("update failed: {}", err) } }
+        in out { return .{ ok: false, error: strings.format("update failed: {}", err) } }
       }
       if cap.exit.code == 0 {
         _ = run_discovery(eng, true)
-        in out { return UpdateToolResponse{ ok: true, output: #clone(strings.trim(cap.output)) } }
+        in out { return .{ ok: true, output: #clone(strings.trim(cap.output)) } }
       }
       msg := strings.trim(cap.errors)
       if msg.len == 0 { msg = strings.trim(cap.output) }
-      in out { return UpdateToolResponse{ ok: false, error: #clone(msg) } }
+      in out { return .{ ok: false, error: #clone(msg) } }
     }
   }
-  return UpdateToolResponse{ ok: false, error: "Unknown tool id" }
+  return .{ ok: false, error: "Unknown tool id" }
 }
 
 // ============================================================
@@ -579,7 +575,7 @@ fn parse_duration_ms_from_text(lower: str) i64 {
 }
 
 fn detect_rate_limit(text: str, now_ms: i64) RateLimitHit in region {
-  if text.len == 0 { return RateLimitHit{ limited: false } }
+  if text.len == 0 { return .{ limited: false } }
   low := ascii_lower(text)
   matched := strings.contains(low, "rate limit") ||
     strings.contains(low, "rate_limit") ||
@@ -592,14 +588,14 @@ fn detect_rate_limit(text: str, now_ms: i64) RateLimitHit in region {
     strings.contains(low, "overloaded_error") ||
     strings.contains(low, "resets in ") ||
     strings.contains(low, "try again in ")
-  if !matched { return RateLimitHit{ limited: false } }
+  if !matched { return .{ limited: false } }
   delta := parse_duration_ms_from_text(low)
   if delta <= 0 {
     // Sensible default: 15 minutes
     delta = 15 * 60 * 1000
   }
   clean := truncate_utf8_bytes(first_line_trimmed(text), 220)
-  return RateLimitHit{
+  return .{
     limited: true,
     resume_at: now_ms + delta,
     message: clean,
@@ -623,7 +619,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
   region {
     conns := list_connections(eng)
     body := json.marshal<WebhookPayload>(
-      WebhookPayload{
+      .{
         event: event_name,
         run_id: run.id,
         workspace: run.workspace,
@@ -633,7 +629,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
       },
     ) catch { return }
 
-    hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+    hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 4 * time.Second }
     defer http.pool_close(&pool)
 
@@ -668,18 +664,18 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
   repo_dir := resolve_worktree_repo_dir(run)
   if run.vcs_kind == "jj" && run.worktree_branch.len > 0 {
     args: [3]str = ["workspace", "forget", run.worktree_branch]
-    _ = run_jj_raw(repo_dir, args[..]) catch { break CmdCaptured{} }
+    _ = run_jj_raw(repo_dir, args[..]) catch (.{})
   } else {
     git_b := process.find_executable("git") catch ""
     if git_b.len > 0 {
       argv: [5]str = [git_b, "worktree", "remove", "--force", run.worktree_path]
-      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch { break CmdCaptured{} }
+      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch (.{})
       prune_argv: [3]str = [git_b, "worktree", "prune"]
-      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch { break CmdCaptured{} }
+      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch (.{})
       // Safe branch cleanup (-d only deletes merged/empty branches, never destroying unmerged commits)
       if run.worktree_branch.len > 0 && strings.starts_with(run.worktree_branch, "duet/") {
         br_argv: [4]str = [git_b, "branch", "-d", run.worktree_branch]
-        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch { break CmdCaptured{} }
+        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch (.{})
       }
     }
   }
@@ -692,7 +688,7 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
     rm_bin := process.find_executable("rm") catch ""
     if rm_bin.len > 0 {
       rm_argv: [4]str = [rm_bin, "-rf", "--", canon_wt]
-      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch { break CmdCaptured{} }
+      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch (.{})
     }
   }
 }

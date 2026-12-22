@@ -2,8 +2,8 @@
 #target(kernel: linux)
 
 use "core/parse"
-use "heap/c"
-use "heap/strings"
+use "core/c"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -149,11 +149,11 @@ fn ensure_duet_data_dir() str in region {
   home := trimmed_slashes(process.environment_or("HOME", ""))
   if home.len == 0 { return "" }
   share_dir := strings.format("{}/.local/share", home)
-  _ = fs.make_directory_all(share_dir) catch {}
+  fs.make_directory_all(share_dir) catch {}
   dir := strings.format("{}/duet", share_dir)
   if !fs.exists(dir) {
-    _ = fs.make_directory_mode(dir, 0o700) catch {
-      _ = fs.make_directory_all(dir) catch {}
+    fs.make_directory_mode(dir, 0o700) catch {
+      fs.make_directory_all(dir) catch {}
     }
   } else {
     d := fs.open(dir) catch { return dir }
@@ -165,11 +165,11 @@ fn ensure_duet_data_dir() str in region {
 
 fn write_private_text(path: str, text: str) {
   if path.len == 0 { return }
-  _ = fs.remove(path) catch {}
+  fs.remove(path) catch {}
   f := fs.create_private(path) catch { return }
   defer fs.close(&f)
   fs.set_permissions(&f, 0o600) catch {}
-  _ = fs.write(&f, strings.as_bytes(text)) catch {}
+  fs.write(&f, strings.as_bytes(text)) catch {}
 }
 
 fn platform_server_log_path() str in region {
@@ -232,7 +232,7 @@ fn parse_hex_rgba(hex: str) GdkRGBA {
     g := hex_nibble(hex[3]) * 16 + hex_nibble(hex[4])
     b := hex_nibble(hex[5]) * 16 + hex_nibble(hex[6])
     if r >= 0 && g >= 0 && b >= 0 {
-      return GdkRGBA{
+      return .{
         red: #cast(f64, r) / 255.0,
         green: #cast(f64, g) / 255.0,
         blue: #cast(f64, b) / 255.0,
@@ -240,7 +240,7 @@ fn parse_hex_rgba(hex: str) GdkRGBA {
       }
     }
   }
-  return GdkRGBA{ red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0 }
+  return .{ red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0 }
 }
 
 fn save_window_size(w: c.int, h: c.int) {
@@ -451,7 +451,7 @@ fn on_raise_poll(user_data: rawptr) c.int {
       }
     }
     if st.raise_path.len > 0 && fs.exists(st.raise_path) {
-      _ = fs.remove(st.raise_path) catch {}
+      fs.remove(st.raise_path) catch {}
       window_present(st.window)
     }
   }
@@ -488,10 +488,9 @@ fn sanitize_download_name(raw: str) str in region {
 
 fn parse_xdg_user_dirs_download(home: str) str in region {
   cfg_home := trimmed_slashes(process.environment_or("XDG_CONFIG_HOME", ""))
-  cfg_path := if cfg_home.len > 0 {
-    strings.format("{}/user-dirs.dirs", cfg_home)
-  } else {
-    strings.format("{}/.config/user-dirs.dirs", home)
+  cfg_path := strings.format("{}/.config/user-dirs.dirs", home)
+  if cfg_home.len > 0 {
+    cfg_path = strings.format("{}/user-dirs.dirs", cfg_home)
   }
   raw := fs.read_text(cfg_path) catch ""
   if raw.len == 0 { return "" }
@@ -566,7 +565,7 @@ fn on_download_decide_dest(download: rawptr, suggested: cstr, user_data: rawptr)
     fname := sanitize_download_name(raw_name)
     dl_dir := resolve_downloads_dir()
     if dl_dir.len > 0 {
-      _ = fs.make_directory_all(dl_dir) catch {}
+      fs.make_directory_all(dl_dir) catch {}
     }
 
     parent_win: rawptr = nil
@@ -627,15 +626,18 @@ fn on_download_finished(download: rawptr, user_data: rawptr) {
   if download == nil { return }
   region {
     raw_dest := download_get_destination(download)
-    dest := if raw_dest != nil { c.str_from_cstr(raw_dest, 4096) catch "" } else { "" }
+    dest := ""
+    if raw_dest != nil { dest = c.str_from_cstr(raw_dest, 4096) catch "" }
     name := basename_of_uri(dest)
     if dest.len > 0 {
       console.println("duet-desktop: download saved to {}", dest)
     }
-    st: *DesktopWindowState = if user_data != nil { #cast(*DesktopWindowState, user_data) } else { nil }
+    st: *DesktopWindowState = nil
+    if user_data != nil { st = #cast(*DesktopWindowState, user_data) }
     target := download_target_view(download, st)
     if target != nil {
-      toast_msg := if name.len > 0 { strings.format("Saved {}", name) } else { "Download saved" }
+      toast_msg := "Download saved"
+      if name.len > 0 { toast_msg = strings.format("Saved {}", name) }
       show_in_page_toast(target, toast_msg, 3000)
     }
   }
@@ -655,10 +657,12 @@ fn on_download_failed(download: rawptr, err: *const GError, user_data: rawptr) {
     } else {
       console.eprintln("duet-desktop: download failed")
     }
-    st: *DesktopWindowState = if user_data != nil { #cast(*DesktopWindowState, user_data) } else { nil }
+    st: *DesktopWindowState = nil
+    if user_data != nil { st = #cast(*DesktopWindowState, user_data) }
     target := download_target_view(download, st)
     if target != nil {
-      toast_msg := if err_msg.len > 0 { strings.format("Download failed: {}", err_msg) } else { "Download failed" }
+      toast_msg := "Download failed"
+      if err_msg.len > 0 { toast_msg = strings.format("Download failed: {}", err_msg) }
       show_in_page_toast(target, toast_msg, 3500)
     }
   }
@@ -1109,10 +1113,9 @@ fn server_exited_page(exit_code: u32, exit_signal: u32, log_path: str, url: str)
   if tail.len > 0 {
     log_block = strings.format("<pre>{}</pre>", escape_html_text(tail))
   }
-  log_hint := if log_path.len > 0 {
-    strings.format("Inspect logs at <code>{}</code> or run <code>duet serve</code> in a terminal.", escape_html_text(log_path))
-  } else {
-    "Run <code>duet serve</code> in a terminal or check <code>journalctl --user -u duet.service</code> for details."
+  log_hint := "Run <code>duet serve</code> in a terminal or check <code>journalctl --user -u duet.service</code> for details."
+  if log_path.len > 0 {
+    log_hint = strings.format("Inspect logs at <code>{}</code> or run <code>duet serve</code> in a terminal.", escape_html_text(log_path))
   }
   reload_btn := ""
   if is_http_or_https_url(url) {
@@ -1174,7 +1177,8 @@ fn on_web_process_terminated(view: rawptr, reason: c.int, user_data: rawptr) {
   }
 
   region {
-    target_url := if is_main { st.start_url } else { "" }
+    target_url := ""
+    if is_main { target_url = st.start_url }
     if !is_main {
       for i in 0..st.children.len {
         if st.children[i].active && st.children[i].view == view {
@@ -1237,7 +1241,9 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     return nil
   }
   region {
-    set_window_title_safe(child_win, if guest_popup { "duet (guest)" } else { "duet" })
+    child_title := "duet"
+    if guest_popup { child_title = "duet (guest)" }
+    set_window_title_safe(child_win, child_title)
     set_window_icon_safe(child_win, "duet")
     window_set_default_size(child_win, 920, 840)
 
@@ -1268,7 +1274,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
 
     for i in 0..st.children.len {
       if !st.children[i].active {
-        st.children[i] = ChildWindowSlot{
+        st.children[i] = .{
           active: true,
           is_guest: guest_popup,
           window: child_win,
@@ -1420,6 +1426,8 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     settings_developer_extras(settings, 1)
   }
 
+  raise_path := ""
+  if register_instance { raise_path = state_file_path("desktop.raise") }
   state := DesktopWindowState{
     window: window,
     view: view,
@@ -1427,7 +1435,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     fullscreen: false,
     base_host: url_origin(url),
     start_url: url,
-    raise_path: if register_instance { state_file_path("desktop.raise") } else { "" },
+    raise_path: raise_path,
     media_enabled: media_enabled,
     last_quit_press_ms: 0,
     last_crash_ms: 0,
@@ -1455,7 +1463,8 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   } else {
     load_uri_safe(view, url)
   }
-  pid_path := if register_instance { state_file_path("desktop.pid") } else { "" }
+  pid_path := ""
+  if register_instance { pid_path = state_file_path("desktop.pid") }
   if pid_path.len > 0 {
     self_pid := strings.trim(fs.read_link("/proc/self") catch "")
     if self_pid.len > 0 {
@@ -1464,7 +1473,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   }
   defer {
     if pid_path.len > 0 {
-      _ = fs.remove(pid_path) catch {}
+      fs.remove(pid_path) catch {}
     }
   }
   state.raise_timeout_id = timeout_add(1000, #cast(rawptr, on_raise_poll), &state)
@@ -1506,5 +1515,6 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   }
   save_window_maximized(state.was_max)
   save_window_size(state.last_w, state.last_h)
-  return if server_died { 1 } else { 0 }
+  if server_died { return 1 }
+  return 0
 }

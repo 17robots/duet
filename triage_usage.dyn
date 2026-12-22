@@ -4,8 +4,8 @@
 // Rich Schedules/Webhook Deliveries, and Workflow Decision Queue.
 
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -93,16 +93,22 @@ struct PlanSaveFileRequest {
 fn api_run_snooze(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
-    req := json.unmarshal_bytes<SnoozeRequest>(request.body) catch {
-      break SnoozeRequest{ duration_mins: 60 }
-    }
+    req := json.unmarshal_bytes<SnoozeRequest>(request.body) catch (.{ duration_mins: 60 })
     now := unix_ms()
     until := req.until_ms
     if until <= now {
-      mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
+      mins: i64 = 60
+      if req.duration_mins > 0 {
+        mins = req.duration_mins
+      }
       until = now + mins * 60000
     }
-    auto_res: i64 = if req.limit_auto_resume { 1 } else { 0 }
+    auto_res: i64
+    if req.limit_auto_resume {
+      auto_res = 1
+    } else {
+      auto_res = 0
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -117,7 +123,7 @@ fn api_run_snooze(response: *http.Response, request: *const http.Request, app: *
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     emit_event(app.eng, id, "", "run_snoozed", strings.format("{}", until))
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
   }
 }
 
@@ -139,7 +145,7 @@ fn api_run_wake(response: *http.Response, request: *const http.Request, app: *Se
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     emit_event(app.eng, id, "", "run_woke", id)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
   }
 }
 
@@ -148,8 +154,18 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
     id := try http.param(request, "id")
     unarchive := strings.ends_with(request.path, "/vault-unarchive")
     now := unix_ms()
-    v_at: i64 = if unarchive { 0 } else { now }
-    arch_i: i64 = if unarchive { 0 } else { 1 }
+    v_at: i64
+    if unarchive {
+      v_at = 0
+    } else {
+      v_at = now
+    }
+    arch_i: i64
+    if unarchive {
+      arch_i = 0
+    } else {
+      arch_i = 1
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -168,7 +184,7 @@ fn api_run_vault_archive(response: *http.Response, request: *const http.Request,
     } else {
       emit_event(app.eng, id, "", "run_vault_archived", id)
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
   }
 }
 
@@ -208,7 +224,11 @@ fn api_vault_archived_list(response: *http.Response, request: *const http.Reques
           s_at := sqlite.integer(&stmt, 8)
           wt_branch := sq_text(&stmt, 9)
           if v_at == 0 {
-            v_at = if s_at > 0 { s_at } else { updated_at }
+            if s_at > 0 {
+              v_at = s_at
+            } else {
+              v_at = updated_at
+            }
           }
           prompt_snip := prompt_full
           if prompt_snip.len > 200 {
@@ -260,9 +280,13 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
       for rid in req.run_ids {
         if rid.len == 0 { continue }
         run_found := true
-        run_rec := get_run(app.eng, rid) catch {
-          run_found = false
-          break RunRecord{}
+        run_rec := RunRecord{}
+        for {
+          run_rec = get_run(app.eng, rid) catch {
+            run_found = false
+            break
+          }
+          break
         }
         if delete_run_db(app.eng, rid) {
           if run_found && run_rec.worktree_path.len > 0 {
@@ -280,7 +304,10 @@ fn api_runs_bulk(response: *http.Response, request: *const http.Request, app: *S
     if req.action == "snooze" {
       snooze_until_applied = req.snooze_until_ms
       if snooze_until_applied <= now {
-        mins := if req.duration_mins > 0 { req.duration_mins } else { 60 }
+        mins: i64 = 60
+        if req.duration_mins > 0 {
+          mins = req.duration_mins
+        }
         snooze_until_applied = now + mins * 60000
       }
     }
@@ -369,7 +396,7 @@ fn api_run_regenerate_title(response: *http.Response, request: *const http.Reque
   region {
     id := try http.param(request, "id")
     run := get_run(app.eng, id) catch {
-      try send_json_value<ApiOk>(response, 404, ApiOk{ ok: false, run_id: id })
+      try send_json_value<ApiOk>(response, 404, .{ ok: false, run_id: id })
       return
     }
     steps := get_run_steps(app.eng, id)
@@ -383,7 +410,11 @@ fn api_run_regenerate_title(response: *http.Response, request: *const http.Reque
     }
     new_title := derive_auto_title(source_txt, run.workflow_name)
     if new_title.len == 0 {
-      new_title = if run.title.len > 0 { run.title } else { "Thread" }
+      if run.title.len > 0 {
+        new_title = run.title
+      } else {
+        new_title = "Thread"
+      }
     }
     now := unix_ms()
     sqlite.checkout(&app.eng.db_gate)
@@ -491,7 +522,14 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       try send_api_error(response, 404, "run not found")
       return
     }
-    cwd := if run.worktree_path.len > 0 { run.worktree_path } else if run.cwd.len > 0 { run.cwd } else { "." }
+    cwd := ""
+    if run.worktree_path.len > 0 {
+      cwd = run.worktree_path
+    } else if run.cwd.len > 0 {
+      cwd = run.cwd
+    } else {
+      cwd = "."
+    }
     if !is_allowed_workspace_dir(app.eng, cwd) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -506,7 +544,7 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       try send_api_error(response, 400, "path resolves outside workspace")
       return
     }
-    link_info := fs.link_metadata(full) catch fs.Metadata{}
+    link_info := fs.link_metadata(full) catch (.{})
     if fs.is_symbolic_link(link_info) {
       try send_api_error(response, 400, "refusing to overwrite symbolic link")
       return
@@ -524,7 +562,7 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       try send_api_error(response, 500, "failed to save plan file")
       return
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: full })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: full })
   }
 }
 
@@ -556,7 +594,7 @@ fn api_thread_groups_list(response: *http.Response, _request: *const http.Reques
     }
     stmt := prep.statement
     for (sqlite.next(&stmt) catch false) && rows.len < 512 {
-      #push(&rows, ThreadGroupItem{
+      #push(&rows, .{
         id: sq_text(&stmt, 0),
         name: sq_text(&stmt, 1),
         icon: sq_text(&stmt, 2),
@@ -567,7 +605,7 @@ fn api_thread_groups_list(response: *http.Response, _request: *const http.Reques
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ThreadGroupsListResponse>(response, 200, ThreadGroupsListResponse{ groups: rows[..] })
+    try send_json_value<ThreadGroupsListResponse>(response, 200, .{ groups: rows[..] })
   }
 }
 
@@ -582,8 +620,18 @@ fn api_thread_groups_upsert(response: *http.Response, request: *const http.Reque
       return
     }
     now := unix_ms()
-    gid := if req.id.len > 0 { req.id } else { strings.format("grp_{}", now) }
-    tint_i: i64 = if req.tint { 1 } else { 0 }
+    gid := ""
+    if req.id.len > 0 {
+      gid = req.id
+    } else {
+      gid = strings.format("grp_{}", now)
+    }
+    tint_i: i64
+    if req.tint {
+      tint_i = 1
+    } else {
+      tint_i = 0
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -598,7 +646,7 @@ fn api_thread_groups_upsert(response: *http.Response, request: *const http.Reque
     sqlite.run(&stmt, gid, strings.trim(req.name), req.icon, req.color, tint_i, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: gid })
   }
 }
 
@@ -623,7 +671,7 @@ fn api_thread_groups_delete(response: *http.Response, request: *const http.Reque
     sqlite.run(&s2, gid) catch {}
     sqlite.finalize(&s2)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: gid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: gid })
   }
 }
 
@@ -643,10 +691,9 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
   region req(label: "api.saved_views", limit: 2 * MiB) {
     kind := qparam(request, "kind", "")
     rows: [..]SavedViewItem
-    sql := if kind.len > 0 {
-      "SELECT id, kind, name, filters_json, updated_at FROM saved_views WHERE kind = ?1 ORDER BY updated_at DESC"
-    } else {
-      "SELECT id, kind, name, filters_json, updated_at FROM saved_views ORDER BY updated_at DESC"
+    sql := "SELECT id, kind, name, filters_json, updated_at FROM saved_views ORDER BY updated_at DESC"
+    if kind.len > 0 {
+      sql = "SELECT id, kind, name, filters_json, updated_at FROM saved_views WHERE kind = ?1 ORDER BY updated_at DESC"
     }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(app.eng.db, sql) catch {
@@ -661,7 +708,7 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
     }
     if query_ok {
       for (sqlite.next(&stmt) catch false) && rows.len < 512 {
-        #push(&rows, SavedViewItem{
+        #push(&rows, .{
           id: sq_text(&stmt, 0),
           kind: sq_text(&stmt, 1),
           name: sq_text(&stmt, 2),
@@ -672,7 +719,7 @@ fn api_saved_views_list(response: *http.Response, request: *const http.Request, 
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<SavedViewsListResponse>(response, 200, SavedViewsListResponse{ views: rows[..] })
+    try send_json_value<SavedViewsListResponse>(response, 200, .{ views: rows[..] })
   }
 }
 
@@ -683,7 +730,12 @@ fn api_saved_views_upsert(response: *http.Response, request: *const http.Request
       return
     }
     now := unix_ms()
-    vid := if req.id.len > 0 { req.id } else { strings.format("view_{}", now) }
+    vid := ""
+    if req.id.len > 0 {
+      vid = req.id
+    } else {
+      vid = strings.format("view_{}", now)
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -698,7 +750,7 @@ fn api_saved_views_upsert(response: *http.Response, request: *const http.Request
     sqlite.run(&stmt, vid, req.kind, req.name, req.filters_json, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: vid })
   }
 }
 
@@ -715,7 +767,7 @@ fn api_saved_views_delete(response: *http.Response, request: *const http.Request
     sqlite.run(&stmt, vid) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: vid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: vid })
   }
 }
 
@@ -747,7 +799,7 @@ fn api_project_meta_list(response: *http.Response, _request: *const http.Request
     }
     stmt := prep.statement
     for (sqlite.next(&stmt) catch false) && rows.len < 512 {
-      #push(&rows, ProjectMetaItem{
+      #push(&rows, .{
         workspace: sq_text(&stmt, 0),
         icon: sq_text(&stmt, 1),
         color: sq_text(&stmt, 2),
@@ -762,7 +814,7 @@ fn api_project_meta_list(response: *http.Response, _request: *const http.Request
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ProjectMetaListResponse>(response, 200, ProjectMetaListResponse{ projects: rows[..] })
+    try send_json_value<ProjectMetaListResponse>(response, 200, .{ projects: rows[..] })
   }
 }
 
@@ -777,8 +829,18 @@ fn api_project_meta_upsert(response: *http.Response, request: *const http.Reques
       return
     }
     now := unix_ms()
-    pin_i: i64 = if req.pinned { 1 } else { 0 }
-    arch_i: i64 = if req.archived { 1 } else { 0 }
+    pin_i: i64
+    if req.pinned {
+      pin_i = 1
+    } else {
+      pin_i = 0
+    }
+    arch_i: i64
+    if req.archived {
+      arch_i = 1
+    } else {
+      arch_i = 0
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
@@ -798,7 +860,7 @@ fn api_project_meta_upsert(response: *http.Response, request: *const http.Reques
     sqlite.run(&stmt, req.workspace, req.icon, req.color, req.favicon, pin_i, arch_i, req.custom_title, req.scripts_json, req.defaults_json, req.worktree_root, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.workspace })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.workspace })
   }
 }
 
@@ -882,12 +944,16 @@ fn sq_float_col(stmt: *sqlite.Statement, idx: usize) f64 {
 }
 
 fn usage_round1(v: f64) f64 {
-  scaled := v * 10.0 + if v >= 0.0 { 0.5 } else { -0.5 }
+  bias := -0.5
+  if v >= 0.0 { bias = 0.5 }
+  scaled := v * 10.0 + bias
   return #cast(f64, #cast(i64, scaled)) / 10.0
 }
 
 fn usage_round4(v: f64) f64 {
-  scaled := v * 10000.0 + if v >= 0.0 { 0.5 } else { -0.5 }
+  bias := -0.5
+  if v >= 0.0 { bias = 0.5 }
+  scaled := v * 10000.0 + bias
   return #cast(f64, #cast(i64, scaled)) / 10000.0
 }
 
@@ -903,32 +969,38 @@ fn usage_rate_for(model: str, provider: str, custom_prices: []const UsageCustomP
           }
         }
       }
-      cr := if eff.cr_per_m >= 0.0 { eff.cr_per_m } else { eff.in_per_m * 0.1 }
-      cw := if eff.cw_per_m >= 0.0 { eff.cw_per_m } else { eff.in_per_m * 1.25 }
-      return UsageRateRes{ in_r: eff.in_per_m, out_r: eff.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
+      cr := eff.in_per_m * 0.1
+      if eff.cr_per_m >= 0.0 {
+        cr = eff.cr_per_m
+      }
+      cw := eff.in_per_m * 1.25
+      if eff.cw_per_m >= 0.0 {
+        cw = eff.cw_per_m
+      }
+      return .{ in_r: eff.in_per_m, out_r: eff.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
     }
   }
   ml := ascii_lower(model)
   pl := ascii_lower(provider)
   if strings.contains(ml, "opus") || strings.contains(pl, "opus") {
-    return UsageRateRes{ in_r: 15.0, out_r: 75.0, cr_r: 1.5, cw_r: 18.75, known: true, is_custom: false }
+    return .{ in_r: 15.0, out_r: 75.0, cr_r: 1.5, cw_r: 18.75, known: true, is_custom: false }
   }
   if strings.contains(ml, "sonnet") || strings.contains(pl, "sonnet") {
-    return UsageRateRes{ in_r: 3.0, out_r: 15.0, cr_r: 0.3, cw_r: 3.75, known: true, is_custom: false }
+    return .{ in_r: 3.0, out_r: 15.0, cr_r: 0.3, cw_r: 3.75, known: true, is_custom: false }
   }
   if strings.contains(ml, "haiku") || strings.contains(pl, "haiku") {
-    return UsageRateRes{ in_r: 0.8, out_r: 4.0, cr_r: 0.08, cw_r: 1.0, known: true, is_custom: false }
+    return .{ in_r: 0.8, out_r: 4.0, cr_r: 0.08, cw_r: 1.0, known: true, is_custom: false }
   }
   if strings.contains(ml, "gpt-5") || strings.contains(pl, "gpt-5") || strings.contains(ml, "codex") || strings.contains(pl, "codex") {
-    return UsageRateRes{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: true, is_custom: false }
+    return .{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: true, is_custom: false }
   }
   if strings.contains(ml, "gemini") || strings.contains(pl, "gemini") || strings.contains(ml, "antigravity") || strings.contains(pl, "antigravity") {
-    return UsageRateRes{ in_r: 1.25, out_r: 5.0, cr_r: 0.125, cw_r: 1.25, known: true, is_custom: false }
+    return .{ in_r: 1.25, out_r: 5.0, cr_r: 0.125, cw_r: 1.25, known: true, is_custom: false }
   }
   if strings.contains(ml, "flash") || strings.contains(pl, "flash") {
-    return UsageRateRes{ in_r: 0.3, out_r: 1.2, cr_r: 0.03, cw_r: 0.3, known: true, is_custom: false }
+    return .{ in_r: 0.3, out_r: 1.2, cr_r: 0.03, cw_r: 0.3, known: true, is_custom: false }
   }
-  return UsageRateRes{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: false, is_custom: false }
+  return .{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: false, is_custom: false }
 }
 
 fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
@@ -985,14 +1057,14 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
     p_cp := sq_prepare(
       eng.db,
       "SELECT model_id, map_to, input_per_m, output_per_m, cache_read_per_m, cache_write_per_m FROM model_pricing",
-    ) catch { break sqlite.Prepared{} }
+    ) catch (.{})
     if p_cp.statement.handle != nil {
       s_cp := p_cp.statement
       q_cp_ok := true
       sqlite.query(&s_cp) catch { q_cp_ok = false }
       if q_cp_ok {
         for (sqlite.next(&s_cp) catch false) && custom_prices.len < 64 {
-          #push(&custom_prices, UsageCustomPrice{
+          #push(&custom_prices, .{
             model_id: sq_text(&s_cp, 0),
             map_to: sq_text(&s_cp, 1),
             in_per_m: sq_float_col(&s_cp, 2),
@@ -1034,17 +1106,13 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       rl_msg := sq_text(&s_runs, 10)
 
       if res_at > now_ms {
-        rl_found := true
-        ri := rl_idx[prov] catch {
-          rl_found = false
-          break 0
-        }
-        if rl_found {
+        ri := rl_idx[prov] catch rl_list.len
+        if ri < rl_list.len {
           rl_list[ri].resets_at = res_at
           rl_list[ri].message = rl_msg
         } else if rl_list.len < 32 {
           rl_idx[prov] = rl_list.len
-          #push(&rl_list, UsageRateLimitInfo{ provider: prov, resets_at: res_at, message: rl_msg })
+          #push(&rl_list, .{ provider: prov, resets_at: res_at, message: rl_msg })
         }
       }
 
@@ -1083,15 +1151,12 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       tot_cache_savings += savings
 
       bkey := (created / bucket_ms) * bucket_ms
-      b_found := true
-      bi := bucket_idx[bkey] catch {
-        b_found = false
-        break 0
-      }
+      bi := bucket_idx[bkey] catch buckets.len
+      b_found := bi < buckets.len
       if !b_found && buckets.len < 64 {
         bi = buckets.len
         bucket_idx[bkey] = bi
-        #push(&buckets, UsageDashBucket{ ts: bkey })
+        #push(&buckets, .{ ts: bkey })
         b_found = true
       }
       if b_found {
@@ -1107,20 +1172,17 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
           }
         }
         if !p_found && b.prov_cnt < b.provs.len {
-          b.provs[b.prov_cnt] = UsageBucketProv{ provider: prov, cost: cost }
+          b.provs[b.prov_cnt] = .{ provider: prov, cost: cost }
           b.prov_cnt += 1
         }
       }
 
-      bp_found := true
-      bpi := prov_idx[prov] catch {
-        bp_found = false
-        break 0
-      }
+      bpi := prov_idx[prov] catch by_prov.len
+      bp_found := bpi < by_prov.len
       if !bp_found && by_prov.len < 32 {
         bpi = by_prov.len
         prov_idx[prov] = bpi
-        #push(&by_prov, UsageProviderAgg{ provider: prov })
+        #push(&by_prov, .{ provider: prov })
         bp_found = true
       }
       if bp_found {
@@ -1136,15 +1198,12 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
       mk := model
       if mk.len == 0 { mk = prov }
       if mk.len == 0 { mk = "default" }
-      bm_found := true
-      bmi := model_idx[mk] catch {
-        bm_found = false
-        break 0
-      }
+      bmi := model_idx[mk] catch by_model.len
+      bm_found := bmi < by_model.len
       if !bm_found && by_model.len < 128 {
         bmi = by_model.len
         model_idx[mk] = bmi
-        #push(&by_model, UsageModelAgg{ model: mk, provider: prov, priced: rates.known })
+        #push(&by_model, .{ model: mk, provider: prov, priced: rates.known })
         bm_found = true
       }
       if bm_found {
@@ -1268,12 +1327,13 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
   json.array_end(&w)
 
   home := process.environment_or("HOME", "")
-  quota_dirs: [4]str = [
-    if home.len > 0 { strings.format("{}/.claude", home) } else { "" },
-    if home.len > 0 { strings.format("{}/.codex", home) } else { "" },
-    if home.len > 0 { strings.format("{}/.gemini", home) } else { "" },
-    if home.len > 0 { strings.format("{}/.config/opencode", home) } else { "" },
-  ]
+  quota_dirs: [4]str = ["", "", "", ""]
+  if home.len > 0 {
+    quota_dirs[0] = strings.format("{}/.claude", home)
+    quota_dirs[1] = strings.format("{}/.codex", home)
+    quota_dirs[2] = strings.format("{}/.gemini", home)
+    quota_dirs[3] = strings.format("{}/.config/opencode", home)
+  }
   day_elapsed_pct := usage_round1((#cast(f64, now_ms % w5h_ms) / #cast(f64, w5h_ms)) * 100.0)
   week_elapsed_pct := usage_round1((#cast(f64, now_ms % week_ms) / #cast(f64, week_ms)) * 100.0)
 
@@ -1293,12 +1353,8 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
     rl_hit := false
     rl_resets: i64 = (now_ms / w5h_ms + 1) * w5h_ms
     rl_msg: str = ""
-    rl_ok := true
-    rli := rl_idx[pid] catch {
-      rl_ok = false
-      break 0
-    }
-    if rl_ok {
+    rli := rl_idx[pid] catch rl_list.len
+    if rli < rl_list.len {
       rl_hit = true
       pct5 = 100.0
       rl_resets = rl_list[rli].resets_at
@@ -1390,7 +1446,7 @@ fn api_usage_pricing_save(response: *http.Response, request: *const http.Request
     sqlite.run(&stmt, strings.trim(req.model_id), req.map_to, req.input_per_m, req.output_per_m, req.cache_read_per_m, req.cache_write_per_m, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.model_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.model_id })
   }
 }
 
@@ -1475,7 +1531,7 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
     }
     stmt := prep.statement
     for (sqlite.next(&stmt) catch false) && rows.len < 512 {
-      #push(&rows, ProviderInstanceItem{
+      #push(&rows, .{
         id: sq_text(&stmt, 0),
         driver: sq_text(&stmt, 1),
         display_name: sq_text(&stmt, 2),
@@ -1490,7 +1546,7 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ProviderInstancesListResponse>(response, 200, ProviderInstancesListResponse{ instances: rows[..] })
+    try send_json_value<ProviderInstancesListResponse>(response, 200, .{ instances: rows[..] })
   }
 }
 
@@ -1500,7 +1556,8 @@ fn merge_provider_env_json(incoming_json: str, existing_json: str) str in region
   inc_root := json.parse(inc_t) catch nil
   if inc_root == nil || !json.is_object(inc_root) { return inc_t }
   ext_t := strings.trim(existing_json)
-  ext_root := if ext_t.len > 2 { json.parse(ext_t) catch nil } else { nil }
+  ext_root: *const json.Value = nil
+  if ext_t.len > 2 { ext_root = json.parse(ext_t) catch nil }
   b := strings.make_builder(inc_t.len + 32)
   strings.push_byte(&b, '{')
   cur := inc_root.first
@@ -1539,12 +1596,15 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
       return
     }
     now := unix_ms()
-    iid := if req.id.len > 0 { req.id } else { strings.format("{}-{}", req.driver, now % 10000) }
+    iid := ""
+    if req.id.len > 0 {
+      iid = req.id
+    } else {
+      iid = strings.format("{}-{}", req.driver, now % 10000)
+    }
     sqlite.checkout(&app.eng.db_gate)
     existing_env: str = ""
-    p_ext := sq_prepare(app.eng.db, "SELECT env_json FROM provider_instances WHERE id = ?1 LIMIT 1") catch {
-      break sqlite.Prepared{}
-    }
+    p_ext := sq_prepare(app.eng.db, "SELECT env_json FROM provider_instances WHERE id = ?1 LIMIT 1") catch (.{})
     if p_ext.statement.handle != nil {
       s_ext := p_ext.statement
       if sqlite.first(&s_ext, iid) catch false {
@@ -1570,7 +1630,7 @@ fn api_provider_instances_upsert(response: *http.Response, request: *const http.
     sqlite.run(&stmt, iid, req.driver, req.display_name, req.instance_label, req.accent_color, req.shadow_home, req.cli_args, merged_env, req.model, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: iid })
   }
 }
 
@@ -1587,7 +1647,7 @@ fn api_provider_instances_delete(response: *http.Response, request: *const http.
     sqlite.run(&stmt, iid) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: iid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: iid })
   }
 }
 
@@ -1642,7 +1702,7 @@ fn api_mcp_discovered(response: *http.Response, _request: *const http.Request, _
     for si in 0..4 {
       if seen_cnt >= 64 { break }
       p := src_paths[si]
-      meta := fs.metadata(p) catch fs.Metadata{}
+      meta := fs.metadata(p) catch (.{})
       if !fs.is_file(meta) { continue }
       raw := fs.read_text_bounded(p, 4 * MiB) catch ""
       if raw.len == 0 { continue }
@@ -1672,7 +1732,11 @@ fn api_mcp_discovered(response: *http.Response, _request: *const http.Request, _
             endpoint := json_node_str(json.object_get(cur, "url"))
             transport := json_node_str(json.object_get(cur, "type"))
             if transport.len == 0 {
-              transport = if cmd.len > 0 { "stdio" } else { "http" }
+              if cmd.len > 0 {
+                transport = "stdio"
+              } else {
+                transport = "http"
+              }
             }
             json.object_begin(&w)
             json.field(&w, "source", src_names[si])
@@ -1727,11 +1791,34 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    mins := if req.interval_mins > 0 { req.interval_mins } else { 60 }
-    stype := if req.schedule_type.len > 0 { req.schedule_type } else { "interval" }
-    tmode := if req.thread_mode.len > 0 { req.thread_mode } else { "new" }
-    wmode := if req.workspace_mode.len > 0 { req.workspace_mode } else { "checkout" }
-    wf := if req.workflow.len > 0 { req.workflow } else { "quick" }
+    mins: i64 = 60
+    if req.interval_mins > 0 {
+      mins = req.interval_mins
+    }
+    stype := ""
+    if req.schedule_type.len > 0 {
+      stype = req.schedule_type
+    } else {
+      stype = "interval"
+    }
+    tmode := ""
+    if req.thread_mode.len > 0 {
+      tmode = req.thread_mode
+    } else {
+      tmode = "new"
+    }
+    wmode := ""
+    if req.workspace_mode.len > 0 {
+      wmode = req.workspace_mode
+    } else {
+      wmode = "checkout"
+    }
+    wf := ""
+    if req.workflow.len > 0 {
+      wf = req.workflow
+    } else {
+      wf = "quick"
+    }
     next_at := unix_ms() + mins * 60_000
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
@@ -1751,7 +1838,7 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
     sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, next_at, id) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
   }
 }
 
@@ -1784,7 +1871,7 @@ fn api_schedules_deliveries(response: *http.Response, request: *const http.Reque
     sqlite.query(&stmt, id) catch { query_ok = false }
     if query_ok {
       for (sqlite.next(&stmt) catch false) && rows.len < 32 {
-        #push(&rows, ScheduleDeliveryItem{
+        #push(&rows, .{
           id: sqlite.integer(&stmt, 0),
           status: sq_text(&stmt, 1),
           signature_ok: sqlite.integer(&stmt, 2) != 0,
@@ -1797,7 +1884,7 @@ fn api_schedules_deliveries(response: *http.Response, request: *const http.Reque
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ScheduleDeliveriesResponse>(response, 200, ScheduleDeliveriesResponse{ deliveries: rows[..] })
+    try send_json_value<ScheduleDeliveriesResponse>(response, 200, .{ deliveries: rows[..] })
   }
 }
 
@@ -1839,7 +1926,7 @@ fn api_workflow_questions_list(response: *http.Response, _request: *const http.R
     }
     stmt := prep.statement
     for (sqlite.next(&stmt) catch false) && rows.len < 64 {
-      #push(&rows, WorkflowQuestionItem{
+      #push(&rows, .{
         id: sq_text(&stmt, 0),
         run_id: sq_text(&stmt, 1),
         workflow_name: sq_text(&stmt, 2),
@@ -1855,7 +1942,7 @@ fn api_workflow_questions_list(response: *http.Response, _request: *const http.R
     }
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<WorkflowQuestionsListResponse>(response, 200, WorkflowQuestionsListResponse{ questions: rows[..] })
+    try send_json_value<WorkflowQuestionsListResponse>(response, 200, .{ questions: rows[..] })
   }
 }
 
@@ -1877,6 +1964,6 @@ fn api_workflow_question_answer(response: *http.Response, request: *const http.R
     sqlite.run(&stmt, req.choice, req.reason, now, qid) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: qid })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: qid })
   }
 }

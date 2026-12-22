@@ -3,8 +3,8 @@
 
 use "core/fmt"
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -26,47 +26,39 @@ fn api_git_overview(response: *http.Response, request: *const http.Request, app:
 fn parse_diff_audit_output(raw_text: str) DiffAuditJsonPayload in region {
   trimmed := strings.trim(raw_text)
   empty_findings: []DiffAuditFinding
-  if trimmed.len == 0 {
-    return DiffAuditJsonPayload{ summary: "No findings reported.", findings: empty_findings }
-  }
+  if trimmed.len == 0 { return .{ summary: "No findings reported.", findings: empty_findings } }
   // Extract outer JSON object `{ ... }` if model wrapped it in markdown fences or prose
-  has_obj := true
-  s_obj := strings.find_byte(trimmed, '{') catch {
-    has_obj = false
-    break 0
-  }
-  e_obj := strings.find_last_byte(trimmed, '}') catch {
-    has_obj = false
-    break 0
-  }
-  if has_obj && e_obj > s_obj {
+  s_obj := strings.find_byte(trimmed, '{') catch trimmed.len
+  e_obj := strings.find_last_byte(trimmed, '}') catch 0
+  if s_obj < trimmed.len && e_obj > s_obj {
     cand := trimmed[s_obj..e_obj + 1]
     parsed_ok := true
-    parsed := json.unmarshal<DiffAuditJsonPayload>(cand) catch {
-      parsed_ok = false
-      break DiffAuditJsonPayload{}
+    parsed := DiffAuditJsonPayload{}
+    for {
+      parsed = json.unmarshal<DiffAuditJsonPayload>(cand) catch {
+        parsed_ok = false
+        break
+      }
+      break
     }
     if parsed_ok && (parsed.summary.len > 0 || parsed.findings.len > 0) { return parsed }
   }
   // Also accept raw JSON array `[ ... ]`
-  has_arr := true
-  s_arr := strings.find_byte(trimmed, '[') catch {
-    has_arr = false
-    break 0
-  }
-  e_arr := strings.find_last_byte(trimmed, ']') catch {
-    has_arr = false
-    break 0
-  }
-  if has_arr && e_arr > s_arr {
+  s_arr := strings.find_byte(trimmed, '[') catch trimmed.len
+  e_arr := strings.find_last_byte(trimmed, ']') catch 0
+  if s_arr < trimmed.len && e_arr > s_arr {
     cand := trimmed[s_arr..e_arr + 1]
     parsed_ok := true
-    items := json.unmarshal<[]DiffAuditFinding>(cand) catch {
-      parsed_ok = false
-      break empty_findings
+    items := empty_findings
+    for {
+      items = json.unmarshal<[]DiffAuditFinding>(cand) catch {
+        parsed_ok = false
+        break
+      }
+      break
     }
     if parsed_ok {
-      return DiffAuditJsonPayload{
+      return .{
         summary: strings.format("Found {} review item(s).", items.len),
         findings: items,
       }
@@ -75,7 +67,7 @@ fn parse_diff_audit_output(raw_text: str) DiffAuditJsonPayload in region {
   // Fallback: return clipped prose as summary
   clipped := trimmed
   if clipped.len > 420 { clipped = clipped[..420] }
-  return DiffAuditJsonPayload{ summary: clipped, findings: empty_findings }
+  return .{ summary: clipped, findings: empty_findings }
 }
 
 fn pick_audit_provider(
@@ -101,7 +93,7 @@ fn pick_audit_provider(
   for p in all {
     if p.available { return p }
   }
-  return ProviderStatus{ id: eng_default_provider(eng), model: "" }
+  return .{ id: eng_default_provider(eng), model: "" }
 }
 
 fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -123,7 +115,7 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
     }
     empty_findings: []DiffAuditFinding
     if diff.len == 0 {
-      try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+      try send_json_value<DiffAuditResponse>(response, 200, .{
         ok: true,
         reviewer_provider: "",
         reviewer_model: "",
@@ -154,7 +146,7 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
     if !res.ok {
       err_msg := res.error
       if err_msg.len == 0 { err_msg = "audit provider failed" }
-      try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+      try send_json_value<DiffAuditResponse>(response, 200, .{
         ok: false,
         reviewer_provider: reviewer.id,
         reviewer_model: reviewer.model,
@@ -165,7 +157,7 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
       return
     }
     parsed := parse_diff_audit_output(res.output)
-    try send_json_value<DiffAuditResponse>(response, 200, DiffAuditResponse{
+    try send_json_value<DiffAuditResponse>(response, 200, .{
       ok: true,
       reviewer_provider: reviewer.id,
       reviewer_model: reviewer.model,
@@ -187,7 +179,7 @@ fn api_git_file_diff(response: *http.Response, request: *const http.Request, app
       return
     }
     diff := get_git_file_diff(dir, rel)
-    try send_json_value<FileDiffResponse>(response, 200, FileDiffResponse{ path: rel, diff: diff })
+    try send_json_value<FileDiffResponse>(response, 200, .{ path: rel, diff: diff })
   }
 }
 
@@ -254,7 +246,7 @@ fn api_prs_viewed_get(response: *http.Response, request: *const http.Request, ap
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     number := try http.param(request, "number")
     files := list_pr_viewed_files_db(app.eng, dir, number)
-    try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+    try send_json_value<PrViewedFilesResponse>(response, 200, .{
       pr_number: number,
       files: files,
     })
@@ -274,7 +266,7 @@ fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, ap
       set_pr_file_viewed_db(app.eng, dir, number, req.path, req.viewed)
     }
     files := list_pr_viewed_files_db(app.eng, dir, number)
-    try send_json_value<PrViewedFilesResponse>(response, 200, PrViewedFilesResponse{
+    try send_json_value<PrViewedFilesResponse>(response, 200, .{
       pr_number: number,
       files: files,
     })
@@ -336,7 +328,12 @@ fn api_prs_inspect(response: *http.Response, request: *const http.Request, app: 
     include_diff := diff_q == "1" || diff_q == "true"
     include_logs := logs_q == "1" || logs_q == "true"
     cacheable := !include_diff && !include_logs && target.len > 0
-    cache_key := if cacheable { pr_cache_inspect_key(dir, target) } else { "" }
+    cache_key := ""
+    if cacheable {
+      cache_key = pr_cache_inspect_key(dir, target)
+    } else {
+      cache_key = ""
+    }
     if cacheable {
       cached := pr_cache_get_now(cache_key, force)
       if cached.len > 0 {
@@ -516,7 +513,7 @@ fn api_issues_list(response: *http.Response, request: *const http.Request, app: 
 
     err_out: str = ""
     if total == 0 { err_out = last_err }
-    try send_json_value<IssuesListResponse>(response, 200, IssuesListResponse{
+    try send_json_value<IssuesListResponse>(response, 200, .{
       available: any_avail,
       items: all_buf[..total],
       error: err_out,
@@ -549,12 +546,8 @@ fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry i
   for i in 0..active_wts.len {
     for f in active_wts[i].files {
       if f.len == 0 { continue }
-      found := true
-      ti := file_idx[f] catch {
-        found = false
-        break 0
-      }
-      if !found {
+      ti := file_idx[f] catch tracks.len
+      if ti >= tracks.len {
         file_idx[f] = tracks.len
         tr := ConflictFileTrack{ file: f, last_wt: i }
         #push(&tr.wts, i)
@@ -569,7 +562,9 @@ fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry i
     }
   }
 
-  #reserve(&overlaps, if tracks.len < 64 { tracks.len } else { 64 })
+  ov_cap: usize = 64
+  if tracks.len < 64 { ov_cap = tracks.len }
+  #reserve(&overlaps, ov_cap)
   for *tr in tracks {
     if overlaps.len >= 64 { break }
     if tr.wts.len < 2 { continue }
@@ -582,7 +577,7 @@ fn compute_vcs_conflicts(active_wts: []WorktreeThreadItem) []ConflictFileEntry i
       brs[hi] = active_wts[wt_i].branch
       tits[hi] = active_wts[wt_i].title
     }
-    #push(&overlaps, ConflictFileEntry{
+    #push(&overlaps, .{
       file: tr.file,
       run_ids: rids,
       branches: brs,
@@ -612,7 +607,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
       ds := get_git_diffstat(r.worktree_path)
       title := strings.trim(r.title)
       if title.len == 0 { title = r.id }
-      wt_items[wt_cnt] = WorktreeThreadItem{
+      wt_items[wt_cnt] = .{
         run_id: r.id,
         title: title,
         status: r.status,
@@ -630,7 +625,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
     // Detect any file modified by >= 2 distinct active worktrees in O(W * F) time.
     overlaps := compute_vcs_conflicts(active_wts)
 
-    try send_json_value<ConflictRadarResponse>(response, 200, ConflictRadarResponse{
+    try send_json_value<ConflictRadarResponse>(response, 200, .{
       dir: dir,
       worktrees: active_wts,
       overlaps: overlaps,
@@ -650,7 +645,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     }
     empty_cf: []str
     if run.worktree_path.len == 0 {
-      try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+      try send_json_value<MergeWorktreeResponse>(response, 200, .{
         ok: false,
         conflict_files: empty_cf,
         error: "Run is not using an isolated worktree",
@@ -665,7 +660,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     }
     mres := apply_worktree_to_base(run.worktree_path, run.worktree_branch, base)
     if !mres.ok {
-      try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+      try send_json_value<MergeWorktreeResponse>(response, 200, .{
         ok: false,
         merged: false,
         verified: false,
@@ -689,7 +684,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     }
     ver_err: str = ""
     if !verified { ver_err = "Merged, but post-merge verify command failed" }
-    try send_json_value<MergeWorktreeResponse>(response, 200, MergeWorktreeResponse{
+    try send_json_value<MergeWorktreeResponse>(response, 200, .{
       ok: verified,
       merged: true,
       verified: verified,
@@ -709,9 +704,7 @@ fn get_cached_vcs_tools(eng: *Engine, force: bool) VcsToolsStatus in region {
     if ts > 0 && now - ts < 300000 {
       raw := get_setting_raw(eng, "vcs_tools_cache_json", "")
       if raw.len > 2 {
-        parsed := json.unmarshal<VcsToolsStatus>(raw) catch {
-          break VcsToolsStatus{}
-        }
+        parsed := json.unmarshal<VcsToolsStatus>(raw) catch (.{})
         if parsed.git_available || parsed.jj_available || parsed.ssh_available || parsed.gh_available {
           return parsed
         }
@@ -742,35 +735,35 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, a
     fpath := strings.trim(req.path)
     action := strings.trim(req.action)
     if fpath.len == 0 || strings.starts_with(fpath, "/") || strings.contains(fpath, "..") {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid file path" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "invalid file path" })
       return
     }
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "git not found" })
       return
     }
     res := CmdCaptured{}
     if action == "stage" {
       argv: [4]str = [git_exe, "add", "--", fpath]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git add failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git add failed" })
     } else if action == "unstage" {
       argv: [5]str = [git_exe, "restore", "--staged", "--", fpath]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git restore failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git restore failed" })
     } else if action == "discard" {
       argv: [4]str = [git_exe, "checkout", "--", fpath]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git checkout failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git checkout failed" })
     } else {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown action (use stage, unstage, or discard)" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown action (use stage, unstage, or discard)" })
       return
     }
     if res.exit.code != 0 {
       err_txt := strings.trim(res.output)
       if err_txt.len == 0 { err_txt = "git command failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
     }
-    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
   }
 }
 
@@ -787,7 +780,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
     empty_b: []GitBranchInfo
     empty_s: []GitStashItem
     if git_exe.len == 0 {
-      try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+      try send_json_value<GitBranchesResponse>(response, 200, .{
         current: "",
         branches: empty_b,
         stashes: empty_s,
@@ -796,9 +789,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
       return
     }
     argv_b: [4]str = [git_exe, "branch", "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(contents:subject)", "--sort=-committerdate"]
-    res_b := run_lab_cmd(git_exe, argv_b[..], dir) catch {
-      break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
-    }
+    res_b := run_lab_cmd(git_exe, argv_b[..], dir) catch (.{ exit: .{ code: 1 }, output: "" })
     b_list := #alloc([]GitBranchInfo, 64)
     b_count: usize = 0
     cur_branch := ""
@@ -818,7 +809,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
         up := strings.trim(next_tab_field(raw, &pos))
         subj := strings.trim(next_tab_field(raw, &pos))
         if is_cur { cur_branch = bname }
-        b_list[b_count] = GitBranchInfo{
+        b_list[b_count] = .{
           name: bname,
           current: is_cur,
           upstream: up,
@@ -828,9 +819,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
       }
     }
     argv_s: [4]str = [git_exe, "stash", "list", "--format=%gd\t%gs"]
-    res_s := run_lab_cmd(git_exe, argv_s[..], dir) catch {
-      break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "" }
-    }
+    res_s := run_lab_cmd(git_exe, argv_s[..], dir) catch (.{ exit: .{ code: 1 }, output: "" })
     s_list := #alloc([]GitStashItem, 24)
     s_count: usize = 0
     if res_s.exit.code == 0 {
@@ -840,14 +829,14 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
         if strings.trim(raw).len == 0 { continue }
         cols := strings.split(raw, "\t")
         if cols.len < 2 { continue }
-        s_list[s_count] = GitStashItem{
+        s_list[s_count] = .{
           ref_name: strings.trim(cols[0]),
           message: strings.trim(cols[1]),
         }
         s_count += 1
       }
     }
-    try send_json_value<GitBranchesResponse>(response, 200, GitBranchesResponse{
+    try send_json_value<GitBranchesResponse>(response, 200, .{
       current: cur_branch,
       branches: b_list[..b_count],
       stashes: s_list[..s_count],
@@ -871,29 +860,29 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
     branch := strings.trim(req.branch)
     action := strings.trim(req.action)
     if branch.len == 0 || strings.starts_with(branch, "-") || strings.contains(branch, "..") || strings.contains(branch, " ") {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "invalid branch name" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "invalid branch name" })
       return
     }
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "git not found" })
       return
     }
     res := CmdCaptured{}
     if action == "create" {
       argv: [4]str = [git_exe, "switch", "-c", branch]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch -c failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git switch -c failed" })
     } else {
       argv: [3]str = [git_exe, "switch", branch]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git switch failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git switch failed" })
     }
     if res.exit.code != 0 {
       err_txt := strings.trim(res.output)
       if err_txt.len == 0 { err_txt = "git switch failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
     }
-    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
   }
 }
 
@@ -912,7 +901,7 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
     action := strings.trim(req.action)
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "git not found" })
       return
     }
     res := CmdCaptured{}
@@ -920,27 +909,27 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
       msg := strings.trim(req.message)
       if msg.len == 0 { msg = "duet stash" }
       argv: [6]str = [git_exe, "stash", "push", "-u", "-m", msg]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash push failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git stash push failed" })
     } else if action == "pop" {
       ref_n := strings.trim(req.ref_name)
       if ref_n.len > 0 && !strings.starts_with(ref_n, "-") {
         argv: [4]str = [git_exe, "stash", "pop", ref_n]
-        res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+        res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git stash pop failed" })
       } else {
         argv: [3]str = [git_exe, "stash", "pop"]
-        res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git stash pop failed" } }
+        res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git stash pop failed" })
       }
     } else {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown stash action (use push or pop)" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown stash action (use push or pop)" })
       return
     }
     if res.exit.code != 0 {
       err_txt := strings.trim(res.output)
       if err_txt.len == 0 { err_txt = "git stash failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
     }
-    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
   }
 }
 
@@ -1024,7 +1013,7 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
     action := strings.trim(req.action)
     patch := req.patch
     if patch.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "empty patch" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "empty patch" })
       return
     }
     if !validate_git_hunk_patch(patch) {
@@ -1036,15 +1025,15 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
     }
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "git not found" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "git not found" })
       return
     }
-    _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
-      _ = fs.make_directory_all(".duet/tmp") catch {}
+    fs.make_directory_mode(".duet/tmp", 0o700) catch {
+      fs.make_directory_all(".duet/tmp") catch {}
     }
     rand_hex := generate_random_hex(12)
     if rand_hex.len == 0 {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "system cryptographic RNG unavailable" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "system cryptographic RNG unavailable" })
       return
     }
     tmp_path := strings.format(".duet/tmp/hunk-{}.patch", rand_hex)
@@ -1054,31 +1043,31 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
       abs_tmp_path = strings.format("{}/{}", trim_trailing_slash(proc_cwd), tmp_path)
     }
     if !write_private_text(abs_tmp_path, patch) {
-      try send_json_value<GitFileActionResponse>(response, 500, GitFileActionResponse{ ok: false, error: "failed writing patch file" })
+      try send_json_value<GitFileActionResponse>(response, 500, .{ ok: false, error: "failed writing patch file" })
       return
     }
     defer {
-      _ = fs.remove(abs_tmp_path) catch {}
+      fs.remove(abs_tmp_path) catch {}
     }
 
     res := CmdCaptured{}
     if action == "stage" {
       argv: [5]str = [git_exe, "apply", "--cached", "--unidiff-zero", abs_tmp_path]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply --cached failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git apply --cached failed" })
     } else if action == "discard" {
       argv: [5]str = [git_exe, "apply", "-R", "--unidiff-zero", abs_tmp_path]
-      res = run_lab_cmd(git_exe, argv[..], dir) catch { break CmdCaptured{ exit: process.Exit{ code: 1 }, output: "git apply -R failed" } }
+      res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git apply -R failed" })
     } else {
-      try send_json_value<GitFileActionResponse>(response, 400, GitFileActionResponse{ ok: false, error: "unknown hunk action (use stage or discard)" })
+      try send_json_value<GitFileActionResponse>(response, 400, .{ ok: false, error: "unknown hunk action (use stage or discard)" })
       return
     }
     if res.exit.code != 0 {
       err_txt := strings.trim(res.output)
       if err_txt.len == 0 { err_txt = "git apply failed" }
-      try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: false, error: err_txt })
+      try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
     }
-    try send_json_value<GitFileActionResponse>(response, 200, GitFileActionResponse{ ok: true, error: "" })
+    try send_json_value<GitFileActionResponse>(response, 200, .{ ok: true, error: "" })
   }
 }
 
@@ -1096,32 +1085,32 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
     }
     git_exe := process.find_executable("git") catch ""
     if git_exe.len == 0 {
-      try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "git not found" })
+      try send_json_value<GitCommitMsgResponse>(response, 200, .{ ok: false, error: "git not found" })
       return
     }
     // Prefer staged diff; fallback to unstaged diff
     argv_st: [4]str = [git_exe, "diff", "--cached", "--stat"]
-    stat_res := run_lab_cmd(git_exe, argv_st[..], dir) catch { break CmdCaptured{} }
+    stat_res := run_lab_cmd(git_exe, argv_st[..], dir) catch (.{})
     diff_txt := ""
     if strings.trim(stat_res.output).len > 0 {
       argv_d: [3]str = [git_exe, "diff", "--cached"]
-      d_res := run_lab_cmd(git_exe, argv_d[..], dir) catch { break CmdCaptured{} }
+      d_res := run_lab_cmd(git_exe, argv_d[..], dir) catch (.{})
       diff_txt = d_res.output
     } else {
       argv_d2: [2]str = [git_exe, "diff"]
-      d_res := run_lab_cmd(git_exe, argv_d2[..], dir) catch { break CmdCaptured{} }
+      d_res := run_lab_cmd(git_exe, argv_d2[..], dir) catch (.{})
       diff_txt = d_res.output
     }
     if strings.trim(diff_txt).len == 0 {
       ov := get_git_overview(dir)
       if ov.changed.len == 0 {
-        try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: false, error: "no changes to summarize" })
+        try send_json_value<GitCommitMsgResponse>(response, 200, .{ ok: false, error: "no changes to summarize" })
         return
       }
       first_f := ov.changed[0].path
       msg := strings.format("Update {} ({} files)", first_f, ov.changed.len)
       if ov.changed.len == 1 { msg = strings.format("Update {}", first_f) }
-      try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{ ok: true, message: msg, provider: "fallback" })
+      try send_json_value<GitCommitMsgResponse>(response, 200, .{ ok: true, message: msg, provider: "fallback" })
       return
     }
     if diff_txt.len > 12000 { diff_txt = diff_txt[..12000] }
@@ -1162,7 +1151,7 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
       }
     }
     if cleaned.len > 90 { cleaned = cleaned[..90] }
-    try send_json_value<GitCommitMsgResponse>(response, 200, GitCommitMsgResponse{
+    try send_json_value<GitCommitMsgResponse>(response, 200, .{
       ok: true,
       message: cleaned,
       provider: prov.id,

@@ -3,8 +3,8 @@
 // and Mobile Device Hub (ADB/Emulators/Simulators).
 
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -95,7 +95,7 @@ fn gpi_resolve_new_target_path_depth(path: str, depth: usize) str in region {
   tails: [64]str
   tail_cnt: usize = 0
   for cur.len > 1 {
-    linfo := fs.link_metadata(cur) catch fs.Metadata{}
+    linfo := fs.link_metadata(cur) catch (.{})
     if fs.is_symbolic_link(linfo) {
       target := fs.read_link(cur) catch { return "" }
       if target.len == 0 { return "" }
@@ -129,7 +129,12 @@ fn gpi_resolve_new_target_path_depth(path: str, depth: usize) str in region {
       tails[tail_cnt] = seg
       tail_cnt += 1
     }
-    parent := if idx == 0 { "/" } else { trim_trailing_slash(cur[..#cast(usize, idx)]) }
+    parent := ""
+    if idx == 0 {
+      parent = "/"
+    } else {
+      parent = trim_trailing_slash(cur[..#cast(usize, idx)])
+    }
     anc := canonical_path(parent)
     if anc.len > 0 {
       if tail_cnt == 0 { return anc }
@@ -181,12 +186,8 @@ fn gpi_is_valid_clone_url(url: str) bool {
     auth := rest[..auth_end]
     if auth.len == 0 { return false }
     host_port := auth
-    at_found := true
-    at_idx := strings.find_byte(auth, '@') catch {
-      at_found = false
-      break 0
-    }
-    if at_found {
+    at_idx := strings.find_byte(auth, '@') catch auth.len
+    if at_idx < auth.len {
       if !is_ssh || at_idx == 0 || at_idx + 1 >= auth.len { return false }
       user := auth[..at_idx]
       if user[0] == '-' { return false }
@@ -196,12 +197,7 @@ fn gpi_is_valid_clone_url(url: str) bool {
         if !ok { return false }
       }
       host_port = auth[at_idx + 1..]
-      has_second_at := true
-      _ = strings.find_byte(host_port, '@') catch {
-        has_second_at = false
-        break 0
-      }
-      if has_second_at { return false }
+      if (strings.find_byte(host_port, '@') catch host_port.len) < host_port.len { return false }
     }
     if host_port.len == 0 { return false }
     host := host_port
@@ -254,13 +250,11 @@ fn gpi_is_safe_clone_target_url(url: str) bool in region {
     auth := rest[..auth_end]
     tail := rest[auth_end..]
     host_port := auth
-    at_found := true
-    at_idx := strings.find_byte(auth, '@') catch {
-      at_found = false
-      break 0
-    }
-    if at_found { host_port = auth[at_idx + 1..] }
-    check_url := strings.format("https://{}{}", host_port, if tail.len > 0 { tail } else { "/" })
+    at_idx := strings.find_byte(auth, '@') catch auth.len
+    if at_idx < auth.len { host_port = auth[at_idx + 1..] }
+    check_tail := "/"
+    if tail.len > 0 { check_tail = tail }
+    check_url := strings.format("https://{}{}", host_port, check_tail)
     return is_safe_external_tracker_url(check_url)
   }
   // SCP-style: user@host:repo — validate host against SSRF rules too.
@@ -278,12 +272,17 @@ fn gpi_derive_repo_slug(url: str) str in region {
   for i in 0..s.len {
     if s[i] == '/' || s[i] == ':' { last_sep = #cast(isize, i) }
   }
-  tail := if last_sep >= 0 { s[#cast(usize, last_sep) + 1..] } else { s }
+  tail := s
+  if last_sep >= 0 {
+    tail = s[#cast(usize, last_sep) + 1..]
+  }
   b := strings.make_builder(tail.len)
   for i in 0..tail.len {
     c := tail[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
-    strings.push_byte(&b, if ok { c } else { '_' })
+    ch_out: u8 = '_'
+    if ok { ch_out = c }
+    strings.push_byte(&b, ch_out)
   }
   slug := strings.text(&b)
   if strings.ends_with(slug, ".git") && slug.len > 4 {
@@ -295,26 +294,28 @@ fn gpi_derive_repo_slug(url: str) str in region {
 
 fn gpi_run_git(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
   git_bin := process.find_executable("git") catch {
-    return CmdCaptured{ output: "", errors: "git not found", exit: process.Exit{ code: 127, finished: true } }
+    return .{ output: "", errors: "git not found", exit: .{ code: 127, finished: true } }
   }
   argv: [16]str
   argv[0] = git_bin
   argv[1] = "-C"
-  argv[2] = if dir.len > 0 { dir } else { "." }
+  if dir.len > 0 {
+    argv[2] = dir
+  } else {
+    argv[2] = "."
+  }
   argc: usize = 3
   for i in 0..extra.len {
     if argc >= 16 { break }
     argv[argc] = extra[i]
     argc += 1
   }
-  return run_lab_cmd_timeout(git_bin, argv[..argc], ".", output_limit, timeout_secs) catch {
-    break CmdCaptured{ output: "", errors: "git command failed", exit: process.Exit{ code: 1, finished: true } }
-  }
+  return run_lab_cmd_timeout(git_bin, argv[..argc], ".", output_limit, timeout_secs) catch (.{ output: "", errors: "git command failed", exit: .{ code: 1, finished: true } })
 }
 
 fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
   gh_bin := process.find_executable("gh") catch {
-    return CmdCaptured{ output: "", errors: "gh not found", exit: process.Exit{ code: 127, finished: true } }
+    return .{ output: "", errors: "gh not found", exit: .{ code: 127, finished: true } }
   }
   argv: [24]str
   argv[0] = gh_bin
@@ -324,10 +325,13 @@ fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i
     argv[argc] = extra[i]
     argc += 1
   }
-  cwd := if dir.len > 0 { dir } else { "." }
-  return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch {
-    break CmdCaptured{ output: "", errors: "gh command failed", exit: process.Exit{ code: 1, finished: true } }
+  cwd := ""
+  if dir.len > 0 {
+    cwd = dir
+  } else {
+    cwd = "."
   }
+  return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch (.{ output: "", errors: "gh command failed", exit: .{ code: 1, finished: true } })
 }
 
 fn api_git_sync_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -354,7 +358,12 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
 
     a_up: [4]str = ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]
     c_up := gpi_run_git(dir, a_up[..], 64 * KiB, 8)
-    upstream := if c_up.exit.code == 0 { strings.trim(c_up.output) } else { "" }
+    upstream := ""
+    if c_up.exit.code == 0 {
+      upstream = strings.trim(c_up.output)
+    } else {
+      upstream = ""
+    }
 
     ahead: i64 = 0
     behind: i64 = 0
@@ -383,21 +392,31 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
         for i in 0..def_ref.len {
           if def_ref[i] == '/' { sl = #cast(isize, i) }
         }
-        default_branch = if sl >= 0 { def_ref[#cast(usize, sl) + 1..] } else { def_ref }
+        if sl >= 0 {
+          default_branch = def_ref[#cast(usize, sl) + 1..]
+        } else {
+          default_branch = def_ref
+        }
       }
     }
 
     a_gd: [2]str = ["rev-parse", "--git-dir"]
     c_gd := gpi_run_git(dir, a_gd[..], 64 * KiB, 8)
-    git_dir := if c_gd.exit.code == 0 { strings.trim(c_gd.output) } else { "" }
+    git_dir := ""
+    if c_gd.exit.code == 0 {
+      git_dir = strings.trim(c_gd.output)
+    } else {
+      git_dir = ""
+    }
     has_pre_push_hook := false
     if git_dir.len > 0 {
-      hook_path := if git_dir[0] == '/' {
-        strings.format("{}/hooks/pre-push", git_dir)
+      hook_path := ""
+      if git_dir[0] == '/' {
+        hook_path = strings.format("{}/hooks/pre-push", git_dir)
       } else {
-        strings.format("{}/{}/hooks/pre-push", dir, git_dir)
+        hook_path = strings.format("{}/{}/hooks/pre-push", dir, git_dir)
       }
-      hm := fs.metadata(hook_path) catch fs.Metadata{}
+      hm := fs.metadata(hook_path) catch (.{})
       if fs.is_file(hm) && (hm.mode & 0o111) != 0 {
         has_pre_push_hook = true
       }
@@ -410,7 +429,12 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
 
     a_top: [2]str = ["rev-parse", "--show-toplevel"]
     c_top := gpi_run_git(dir, a_top[..], 64 * KiB, 8)
-    tpl_root := if c_top.exit.code == 0 { strings.trim(c_top.output) } else { "" }
+    tpl_root := ""
+    if c_top.exit.code == 0 {
+      tpl_root = strings.trim(c_top.output)
+    } else {
+      tpl_root = ""
+    }
     pr_template := ""
     if tpl_root.len > 0 {
       tpl_cands: [3]str = [
@@ -420,7 +444,7 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       ]
       for ti in 0..3 {
         tp := strings.format("{}/{}", tpl_root, tpl_cands[ti])
-        tm := fs.metadata(tp) catch fs.Metadata{}
+        tm := fs.metadata(tp) catch (.{})
         if fs.is_file(tm) {
           pr_template = truncate_utf8_bytes(fs.read_text_bounded(tp, 8192) catch "", 4000)
           break
@@ -449,7 +473,11 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       nl := lb_pos
       for nl < c_lb.output.len && c_lb.output[nl] != '\n' { nl += 1 }
       ln := strings.trim(c_lb.output[lb_pos..nl])
-      lb_pos = if nl < c_lb.output.len { nl + 1 } else { c_lb.output.len }
+      if nl < c_lb.output.len {
+        lb_pos = nl + 1
+      } else {
+        lb_pos = c_lb.output.len
+      }
       if ln.len > 0 {
         json.text(&w, ln)
         lb_cnt += 1
@@ -465,7 +493,11 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       nl := rb_pos
       for nl < c_rb.output.len && c_rb.output[nl] != '\n' { nl += 1 }
       ln := strings.trim(c_rb.output[rb_pos..nl])
-      rb_pos = if nl < c_rb.output.len { nl + 1 } else { c_rb.output.len }
+      if nl < c_rb.output.len {
+        rb_pos = nl + 1
+      } else {
+        rb_pos = c_rb.output.len
+      }
       if ln.len > 0 && !strings.ends_with(ln, "/HEAD") {
         json.text(&w, ln)
         rb_cnt += 1
@@ -487,15 +519,30 @@ fn api_git_sync_action(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
     action := "fetch"
     if strings.ends_with(request.path, "/push") { action = "push" } else if strings.ends_with(request.path, "/pull") { action = "pull" } else if strings.ends_with(request.path, "/rebase") { action = "rebase" }
-    remote := if req.remote.len > 0 { req.remote } else { "origin" }
-    onto := if req.onto.len > 0 { req.onto } else { "origin/main" }
+    remote := ""
+    if req.remote.len > 0 {
+      remote = req.remote
+    } else {
+      remote = "origin"
+    }
+    onto := ""
+    if req.onto.len > 0 {
+      onto = req.onto
+    } else {
+      onto = "origin/main"
+    }
     if !is_safe_git_ref_arg(remote) || !is_safe_git_ref_arg(onto) || (req.new_branch.len > 0 && !is_safe_git_ref_arg(req.new_branch)) {
       try send_api_error(response, 400, "invalid git ref or branch name")
       return
@@ -549,7 +596,9 @@ fn api_git_sync_action(response: *http.Response, request: *const http.Request, a
     json.object_begin(&w)
     json.field(&w, "ok", rc == 0)
     json.field(&w, "output", out)
-    json.field(&w, "error", if rc == 0 { "" } else { out })
+    err_out := ""
+    if rc != 0 { err_out = out }
+    json.field(&w, "error", err_out)
     json.object_end(&w)
     body := json.finish(&w) catch `{"ok":false,"error":"empty git response"}`
     try http.json(response, 200, body)
@@ -593,8 +642,8 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
         try send_api_error(response, 403, "destination path is not permitted")
         return
       }
-      dm := fs.metadata(dest) catch fs.Metadata{}
-      gm := fs.metadata(strings.format("{}/.git", dest)) catch fs.Metadata{}
+      dm := fs.metadata(dest) catch (.{})
+      gm := fs.metadata(strings.format("{}/.git", dest)) catch (.{})
       if fs.is_directory(dm) && !fs.is_directory(gm) {
         dest = strings.format("{}/{}", trim_trailing_slash(dest), repo_slug)
       }
@@ -606,7 +655,12 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       return
     }
     home_raw := process.environment_or("HOME", "")
-    home_dir := if home_raw.len > 0 { canonical_path(home_raw) } else { "" }
+    home_dir := ""
+    if home_raw.len > 0 {
+      home_dir = canonical_path(home_raw)
+    } else {
+      home_dir = ""
+    }
     cwd_raw := process.current_directory() catch "."
     cwd_dir := canonical_path(cwd_raw)
     in_home := home_dir.len > 0 && gpi_is_within(home_dir, abs_dest)
@@ -635,7 +689,7 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
     }
     parent_dir := diag_path_dirname(abs_dest)
     if parent_dir.len > 0 {
-      _ = fs.make_directory_all(parent_dir) catch {}
+      fs.make_directory_all(parent_dir) catch {}
     }
     argv: [5]str = [git_bin, "clone", "--", clean_clone_url, abs_dest]
     cap := run_lab_cmd_timeout(git_bin, argv[..], ".", 512 * KiB, 180) catch {
@@ -643,14 +697,21 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       return
     }
     combined := truncate_utf8_bytes(gpi_combine_out_err(cap.output, cap.errors), 2000)
-    err_s := if cap.exit.code == 0 { "" } else { truncate_utf8_bytes(gpi_err_or_out(cap.output, cap.errors), 1000) }
+    err_s := ""
+    if cap.exit.code == 0 {
+      err_s = ""
+    } else {
+      err_s = truncate_utf8_bytes(gpi_err_or_out(cap.output, cap.errors), 1000)
+    }
     invalidate_workspace_dir_cache()
 
     w := json.region_writer(1024)
     json.object_begin(&w)
     json.field(&w, "ok", cap.exit.code == 0)
     json.field(&w, "path", abs_dest)
-    json.field(&w, "workspace", if ws_name.len > 0 { ws_name } else { repo_slug })
+    ws_out := repo_slug
+    if ws_name.len > 0 { ws_out = ws_name }
+    json.field(&w, "workspace", ws_out)
     json.field(&w, "output", combined)
     json.field(&w, "error", err_s)
     json.object_end(&w)
@@ -679,7 +740,11 @@ fn api_git_commits(response: *http.Response, request: *const http.Request, app: 
         nl := pos
         for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
         line := cap.output[pos..nl]
-        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if nl < cap.output.len {
+          pos = nl + 1
+        } else {
+          pos = cap.output.len
+        }
         if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
         parts: [5]str
         pc: usize = 0
@@ -785,7 +850,12 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside allowed workspaces")
       return
@@ -802,8 +872,8 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
       a_fetch: [3]str = ["fetch", "origin", strings.format("pull/{}/head:{}", raw_num, br)]
       _ = gpi_run_git(dir, a_fetch[..], 128 * KiB, 30)
       wt := strings.format("{}/.duet/worktrees/{}", trim_trailing_slash(dir), br)
-      _ = fs.make_directory_all(diag_path_dirname(wt)) catch {}
-      wt_meta := fs.metadata(wt) catch fs.Metadata{}
+      fs.make_directory_all(diag_path_dirname(wt)) catch {}
+      wt_meta := fs.metadata(wt) catch (.{})
       if !fs.is_directory(wt_meta) {
         a_wt: [5]str = ["worktree", "add", "--", wt, br]
         c_wt := gpi_run_git(dir, a_wt[..], 128 * KiB, 30)
@@ -816,17 +886,23 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
         }
       }
       abs_wt := canonical_path(wt)
+      wt_out := wt
+      if abs_wt.len > 0 { wt_out = abs_wt }
       json.field(&w, "ok", true)
-      json.field(&w, "path", if abs_wt.len > 0 { abs_wt } else { wt })
+      json.field(&w, "path", wt_out)
       json.field(&w, "branch", br)
     } else {
       a_gh: [4]str = ["pr", "checkout", "--", raw_num]
       c_gh := gpi_run_gh(dir, a_gh[..], 128 * KiB, 30)
       abs_d := canonical_path(dir)
+      d_out := dir
+      if abs_d.len > 0 { d_out = abs_d }
+      gh_err := ""
+      if c_gh.exit.code != 0 { gh_err = gpi_err_or_out(c_gh.output, c_gh.errors) }
       json.field(&w, "ok", c_gh.exit.code == 0)
-      json.field(&w, "path", if abs_d.len > 0 { abs_d } else { dir })
+      json.field(&w, "path", d_out)
       json.field(&w, "branch", br)
-      json.field(&w, "error", if c_gh.exit.code == 0 { "" } else { gpi_err_or_out(c_gh.output, c_gh.errors) })
+      json.field(&w, "error", gh_err)
     }
     json.object_end(&w)
     body := json.finish(&w) catch `{"ok":false}`
@@ -882,7 +958,7 @@ fn resolve_pr_inline_comment_params(
 ) PrInlineCommentParams {
   end_side := normalize_pr_comment_side(raw_side)
   if start_line <= 0 || start_line == line {
-    return PrInlineCommentParams{
+    return .{
       line: line,
       side: end_side,
       has_range: false,
@@ -892,7 +968,7 @@ fn resolve_pr_inline_comment_params(
   }
   s_side := normalize_pr_comment_start_side(raw_start_side, end_side)
   if start_line > line {
-    return PrInlineCommentParams{
+    return .{
       line: start_line,
       side: s_side,
       has_range: true,
@@ -900,7 +976,7 @@ fn resolve_pr_inline_comment_params(
       start_side: end_side,
     }
   }
-  return PrInlineCommentParams{
+  return .{
     line: line,
     side: end_side,
     has_range: true,
@@ -1009,7 +1085,11 @@ fn gpi_strip_ai_trailers(body: str) str in region {
     nl := pos
     for nl < body.len && body[nl] != '\n' { nl += 1 }
     line := body[pos..nl]
-    pos = if nl < body.len { nl + 1 } else { body.len }
+    if nl < body.len {
+      pos = nl + 1
+    } else {
+      pos = body.len
+    }
     if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
     if gpi_is_ai_trailer_line(line) { continue }
     if !first { strings.push_byte(&b, '\n') }
@@ -1043,7 +1123,9 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       w_err := json.region_writer(512)
       json.object_begin(&w_err)
       json.field(&w_err, "ok", false)
-      json.field(&w_err, "error", if strings.trim(c_pr.errors).len > 0 { strings.trim(c_pr.errors) } else { "gh pr view failed" })
+      pr_err := strings.trim(c_pr.errors)
+      if pr_err.len == 0 { pr_err = "gh pr view failed" }
+      json.field(&w_err, "error", pr_err)
       json.object_end(&w_err)
       try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
@@ -1097,11 +1179,16 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
       c_gql := gpi_run_gh(dir, a_gql[..], 2 * MiB, 20)
       if c_gql.exit.code == 0 && strings.trim(c_gql.output).len > 0 {
         gr := json.parse(strings.trim(c_gql.output)) catch nil
-        g_data := if gr != nil { json.object_get(gr, "data") } else { nil }
-        g_repo := if g_data != nil { json.object_get(g_data, "repository") } else { nil }
-        g_pr := if g_repo != nil { json.object_get(g_repo, "pullRequest") } else { nil }
-        g_rt := if g_pr != nil { json.object_get(g_pr, "reviewThreads") } else { nil }
-        g_nodes := if g_rt != nil { json.object_get(g_rt, "nodes") } else { nil }
+        g_data: *const json.Value = nil
+        if gr != nil { g_data = json.object_get(gr, "data") }
+        g_repo: *const json.Value = nil
+        if g_data != nil { g_repo = json.object_get(g_data, "repository") }
+        g_pr: *const json.Value = nil
+        if g_repo != nil { g_pr = json.object_get(g_repo, "pullRequest") }
+        g_rt: *const json.Value = nil
+        if g_pr != nil { g_rt = json.object_get(g_pr, "reviewThreads") }
+        g_nodes: *const json.Value = nil
+        if g_rt != nil { g_nodes = json.object_get(g_rt, "nodes") }
         if g_nodes != nil && g_nodes.kind == .Array {
           th := g_nodes.first
           for th != nil {
@@ -1117,13 +1204,19 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
               json.key(&w, "comments")
               json.array_begin(&w)
               c_obj := json.object_get(th, "comments")
-              c_nodes := if c_obj != nil { json.object_get(c_obj, "nodes") } else { nil }
+              c_nodes: *const json.Value = nil
+              if c_obj != nil { c_nodes = json.object_get(c_obj, "nodes") }
               if c_nodes != nil && c_nodes.kind == .Array {
                 cn := c_nodes.first
                 for cn != nil {
                   if json.is_object(cn) {
                     auth_obj := json.object_get(cn, "author")
-                    auth_login := if auth_obj != nil { json_str(auth_obj, "login") } else { "" }
+                    auth_login := ""
+                    if auth_obj != nil {
+                      auth_login = json_str(auth_obj, "login")
+                    } else {
+                      auth_login = ""
+                    }
                     if auth_login.len == 0 { auth_login = "ghost" }
                     json.object_begin(&w)
                     json.field(&w, "id", json_str(cn, "id"))
@@ -1140,7 +1233,10 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
                       for rg != nil {
                         if json.is_object(rg) {
                           u_obj := json.object_get(rg, "users")
-                          tc := if u_obj != nil { gpi_json_i64(u_obj, "totalCount") } else { 0 }
+                          tc: i64 = 0
+                          if u_obj != nil {
+                            tc = gpi_json_i64(u_obj, "totalCount")
+                          }
                           content := json_str(rg, "content")
                           if tc > 0 && content.len > 0 {
                             json.field(&w, content, tc)
@@ -1193,7 +1289,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
           it := all_arr.first
           for it != nil && open_cnt < 64 {
             if json.is_object(it) {
-              open_prs[open_cnt] = StackPrNode{
+              open_prs[open_cnt] = .{
                 number: gpi_json_i64(it, "number"),
                 title: json_str(it, "title"),
                 head: json_str(it, "headRefName"),
@@ -1245,7 +1341,7 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
             chain[chain_cnt] = ancestors[anc_cnt - 1 - ai]
             chain_cnt += 1
           }
-          chain[chain_cnt] = StackPrNode{ number: pr_num_i64, title: pr_title, head: pr_head, base: pr_base }
+          chain[chain_cnt] = .{ number: pr_num_i64, title: pr_title, head: pr_head, base: pr_base }
           chain_cnt += 1
 
           cur_head := pr_head
@@ -1310,9 +1406,13 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     json.key(&w, "linked_threads")
     json.array_begin(&w)
     p_links_ok := true
-    p_links := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
-      p_links_ok = false
-      break sqlite.Prepared{}
+    p_links := sqlite.Prepared{}
+    for {
+      p_links = sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_pr_links WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
+        p_links_ok = false
+        break
+      }
+      break
     }
     if p_links_ok {
       st := p_links.statement
@@ -1331,9 +1431,13 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     json.array_end(&w)
 
     p_vf_ok := true
-    p_vf := sq_prepare(app.eng.db, "SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
-      p_vf_ok = false
-      break sqlite.Prepared{}
+    p_vf := sqlite.Prepared{}
+    for {
+      p_vf = sq_prepare(app.eng.db, "SELECT file_path, head_sha FROM pr_files_viewed WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3)") catch {
+        p_vf_ok = false
+        break
+      }
+      break
     }
     if p_vf_ok {
       st := p_vf.statement
@@ -1350,9 +1454,13 @@ fn api_prs_full(response: *http.Response, request: *const http.Request, app: *Se
     }
 
     p_g_ok := true
-    p_g := sq_prepare(app.eng.db, "SELECT guide_json FROM pr_review_guides WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3) ORDER BY updated_at DESC LIMIT 1") catch {
-      p_g_ok = false
-      break sqlite.Prepared{}
+    p_g := sqlite.Prepared{}
+    for {
+      p_g = sq_prepare(app.eng.db, "SELECT guide_json FROM pr_review_guides WHERE pr_number = ?1 AND (repo_dir = ?2 OR repo_dir = ?3) ORDER BY updated_at DESC LIMIT 1") catch {
+        p_g_ok = false
+        break
+      }
+      break
     }
     if p_g_ok {
       st := p_g.statement
@@ -1445,7 +1553,12 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -1560,7 +1673,12 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       rc = c_rp.exit.code
       out = gpi_combine_out_err(c_rp.output, c_rp.errors)
     } else if mode == "resolve" {
-      mut := if req.resolved { "resolveReviewThread" } else { "unresolveReviewThread" }
+      mut := ""
+      if req.resolved {
+        mut = "resolveReviewThread"
+      } else {
+        mut = "unresolveReviewThread"
+      }
       q := strings.format("mutation($tid:ID!){{{}(input:{{threadId:$tid}}){{thread{{id isResolved}}}}}}", mut)
       a_rs: [6]str = [
         "api", "graphql",
@@ -1571,8 +1689,18 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
       rc = c_rs.exit.code
       out = gpi_combine_out_err(c_rs.output, c_rs.errors)
     } else if mode == "react" {
-      react := if req.reaction.len > 0 { req.reaction } else { "THUMBS_UP" }
-      mut_op := if req.remove { "removeReaction" } else { "addReaction" }
+      react := ""
+      if req.reaction.len > 0 {
+        react = req.reaction
+      } else {
+        react = "THUMBS_UP"
+      }
+      mut_op := ""
+      if req.remove {
+        mut_op = "removeReaction"
+      } else {
+        mut_op = "addReaction"
+      }
       q := strings.format(
         "mutation($sid:ID!,$c:ReactionContent!){{{}(input:{{subjectId:$sid,content:$c}}){{reaction{{content}}}}}}",
         mut_op,
@@ -1595,7 +1723,9 @@ fn api_prs_review_action(response: *http.Response, request: *const http.Request,
     json.object_begin(&w)
     json.field(&w, "ok", rc == 0)
     json.field(&w, "output", trimmed_out)
-    json.field(&w, "error", if rc == 0 { "" } else { trimmed_out })
+    err_field := ""
+    if rc != 0 { err_field = trimmed_out }
+    json.field(&w, "error", err_field)
     json.object_end(&w)
     try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
@@ -1613,7 +1743,12 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -1792,16 +1927,20 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
             }
             if approved_cnt > 0 {
               rc = 0
-              out = if approved_cnt == 1 && failed_cnt == 0 {
-                "Approved 1 pending workflow run"
+              if approved_cnt == 1 && failed_cnt == 0 {
+                out = "Approved 1 pending workflow run"
               } else if failed_cnt == 0 {
-                strings.format("Approved {} pending workflow runs", approved_cnt)
+                out = strings.format("Approved {} pending workflow runs", approved_cnt)
               } else {
-                strings.format("Approved {} pending workflow runs ({} failed)", approved_cnt, failed_cnt)
+                out = strings.format("Approved {} pending workflow runs ({} failed)", approved_cnt, failed_cnt)
               }
             } else {
               rc = 1
-              out = if last_err.len > 0 { last_err } else { "failed approving pending workflow runs" }
+              if last_err.len > 0 {
+                out = last_err
+              } else {
+                out = "failed approving pending workflow runs"
+              }
             }
           }
         }
@@ -1814,17 +1953,40 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
         out = gpi_combine_out_err(c_v.output, c_v.errors)
       } else {
         pn := json.parse(strings.trim(c_v.output)) catch nil
-        pr_state := if pn != nil { json_str(pn, "state") } else { "" }
-        pr_title := if pn != nil { json_str(pn, "title") } else { "" }
-        base_ref := if pn != nil { json_str(pn, "baseRefName") } else { "" }
-        mc_obj := if pn != nil { json.object_get(pn, "mergeCommit") } else { nil }
-        merge_oid := if mc_obj != nil { json_str(mc_obj, "oid") } else { "" }
+        pr_state := ""
+        if pn != nil {
+          pr_state = json_str(pn, "state")
+        } else {
+          pr_state = ""
+        }
+        pr_title := ""
+        if pn != nil {
+          pr_title = json_str(pn, "title")
+        } else {
+          pr_title = ""
+        }
+        base_ref := ""
+        if pn != nil {
+          base_ref = json_str(pn, "baseRefName")
+        } else {
+          base_ref = ""
+        }
+        mc_obj: *const json.Value = nil
+        if pn != nil { mc_obj = json.object_get(pn, "mergeCommit") }
+        merge_oid := ""
+        if mc_obj != nil {
+          merge_oid = json_str(mc_obj, "oid")
+        } else {
+          merge_oid = ""
+        }
         if pr_state != "MERGED" {
           rc = 1
+          state_disp := "UNKNOWN"
+          if pr_state.len > 0 { state_disp = pr_state }
           out = strings.format(
             "PR #{} is not merged (state: {}); only merged PRs can be reverted",
             num,
-            if pr_state.len > 0 { pr_state } else { "UNKNOWN" },
+            state_disp,
           )
         } else if merge_oid.len == 0 || !is_safe_git_ref_arg(merge_oid) {
           rc = 1
@@ -1872,12 +2034,13 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
               a_par: [5]str = ["rev-list", "--parents", "-n", "1", merge_oid]
               c_par := gpi_run_git(wt_path, a_par[..], 8 * KiB, 15)
               parent_cnt := gpi_count_commit_parents(c_par.output)
-              c_rev := if parent_cnt >= 2 {
+              c_rev: CmdCaptured
+              if parent_cnt >= 2 {
                 a_r2: [5]str = ["revert", "--no-edit", "-m", "1", merge_oid]
-                break gpi_run_git(wt_path, a_r2[..], 128 * KiB, 30)
+                c_rev = gpi_run_git(wt_path, a_r2[..], 128 * KiB, 30)
               } else {
                 a_r1: [3]str = ["revert", "--no-edit", merge_oid]
-                break gpi_run_git(wt_path, a_r1[..], 128 * KiB, 30)
+                c_rev = gpi_run_git(wt_path, a_r1[..], 128 * KiB, 30)
               }
               if c_rev.exit.code != 0 {
                 a_ab: [2]str = ["revert", "--abort"]
@@ -1906,10 +2069,9 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
                     gpi_err_or_out(c_push.output, c_push.errors),
                   )
                 } else {
-                  rev_title := if pr_title.len > 0 {
-                    strings.format("Revert \"{}\"", pr_title)
-                  } else {
-                    strings.format("Revert PR #{}", num)
+                  rev_title := strings.format("Revert PR #{}", num)
+                  if pr_title.len > 0 {
+                    rev_title = strings.format("Revert \"{}\"", pr_title)
                   }
                   rev_body := strings.format("Reverts #{} (commit {}).", num, merge_oid)
                   a_pr: [10]str = [
@@ -1925,7 +2087,11 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
                   if c_pr.exit.code == 0 {
                     rc = 0
                     pr_res := gpi_combine_out_err(c_pr.output, c_pr.errors)
-                    out = if pr_res.len > 0 { pr_res } else { strings.format("Opened revert PR from branch {}", rev_branch) }
+                    if pr_res.len > 0 {
+                      out = pr_res
+                    } else {
+                      out = strings.format("Opened revert PR from branch {}", rev_branch)
+                    }
                   } else {
                     rc = 0
                     out = strings.format(
@@ -1984,7 +2150,11 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
           cm := vp
           for cm < req.value.len && req.value[cm] != ',' { cm += 1 }
           tok := normalize_pr_issue_num(req.value[vp..cm])
-          vp = if cm < req.value.len { cm + 1 } else { req.value.len }
+          if cm < req.value.len {
+            vp = cm + 1
+          } else {
+            vp = req.value.len
+          }
           if tok.len == 0 {
             try http.json(response, 200, `{"ok":false,"error":"invalid PR number in stack"}`)
             return
@@ -1998,12 +2168,13 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
       for ni in 0..nc {
         pn := nums[ni]
         region scratch {
-          c := if req.action == "merge_stack" {
+          c: CmdCaptured
+          if req.action == "merge_stack" {
             a_m: [5]str = ["pr", "merge", pn, "--auto", mflag]
-            break gpi_run_gh(dir, a_m[..], 128 * KiB, 30)
+            c = gpi_run_gh(dir, a_m[..], 128 * KiB, 30)
           } else {
             a_r: [4]str = ["pr", "update-branch", pn, "--rebase"]
-            break gpi_run_gh(dir, a_r[..], 128 * KiB, 30)
+            c = gpi_run_gh(dir, a_r[..], 128 * KiB, 30)
           }
           line_s := strings.format("#{}: {}", pn, gpi_combine_out_err(c.output, c.errors))
           in outer {
@@ -2022,7 +2193,9 @@ fn api_prs_mutate(response: *http.Response, request: *const http.Request, app: *
     json.object_begin(&w)
     json.field(&w, "ok", rc == 0)
     json.field(&w, "output", truncate_utf8_bytes(out, 1500))
-    json.field(&w, "error", if rc == 0 { "" } else { truncate_utf8_bytes(out, 1000) })
+    err_msg := ""
+    if rc != 0 { err_msg = truncate_utf8_bytes(out, 1000) }
+    json.field(&w, "error", err_msg)
     json.object_end(&w)
     try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
@@ -2061,7 +2234,7 @@ fn api_prs_link(response: *http.Response, request: *const http.Request, app: *Se
     sqlite.run(&stmt, req.run_id, pr_num, req.pr_url, repo_dir, req.title, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.run_id })
   }
 }
 
@@ -2099,7 +2272,7 @@ fn api_prs_guide_save(response: *http.Response, request: *const http.Request, ap
     sqlite.run(&stmt, repo_dir, num, req.guide_json, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: num })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: num })
   }
 }
 
@@ -2141,7 +2314,9 @@ fn api_issues_detail(response: *http.Response, request: *const http.Request, app
       w_err := json.region_writer(512)
       json.object_begin(&w_err)
       json.field(&w_err, "ok", false)
-      json.field(&w_err, "error", if strings.trim(cap.errors).len > 0 { strings.trim(cap.errors) } else { "gh issue view failed" })
+      iss_err := strings.trim(cap.errors)
+      if iss_err.len == 0 { iss_err = "gh issue view failed" }
+      json.field(&w_err, "error", iss_err)
       json.object_end(&w_err)
       try http.json(response, 200, json.finish(&w_err) catch `{"ok":false}`)
       return
@@ -2158,9 +2333,13 @@ fn api_issues_detail(response: *http.Response, request: *const http.Request, app
     json.array_begin(&w)
     sqlite.checkout(&app.eng.db_gate)
     p_l_ok := true
-    p_l := sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?1") catch {
-      p_l_ok = false
-      break sqlite.Prepared{}
+    p_l := sqlite.Prepared{}
+    for {
+      p_l = sq_prepare(app.eng.db, "SELECT run_id, title FROM thread_issue_links WHERE issue_key = ?1") catch {
+        p_l_ok = false
+        break
+      }
+      break
     }
     if p_l_ok {
       st := p_l.statement
@@ -2217,10 +2396,15 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
       sqlite.run(&stmt, req.run_id, req.number, req.url, req.title, now) catch {}
       sqlite.finalize(&stmt)
       sqlite.checkin(&app.eng.db_gate)
-      try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: req.run_id })
+      try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.run_id })
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -2282,7 +2466,9 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
     json.object_begin(&w)
     json.field(&w, "ok", rc == 0)
     json.field(&w, "output", trimmed)
-    json.field(&w, "error", if rc == 0 { "" } else { trimmed })
+    err_s := ""
+    if rc != 0 { err_s = trimmed }
+    json.field(&w, "error", err_s)
     json.object_end(&w)
     try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
   }
@@ -2313,7 +2499,10 @@ struct TreeDirItem {
 }
 
 fn gpi_cmp_ascii_ci(a: str, b: str) i32 {
-  n := if a.len < b.len { a.len } else { b.len }
+  n := b.len
+  if a.len < b.len {
+    n = a.len
+  }
   for i in 0..n {
     ca := diag_ascii_lower_byte(a[i])
     cb := diag_ascii_lower_byte(b[i])
@@ -2337,17 +2526,24 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 403, "protected directory path")
       return
     }
-    root := canonical_path(if dir.len > 0 { dir } else { "." })
+    dir_arg := "."
+    if dir.len > 0 { dir_arg = dir }
+    root := canonical_path(dir_arg)
     sub := strings.trim(sub_raw)
     for sub.len > 0 && sub[0] == '/' { sub = sub[1..] }
     for sub.len > 0 && sub[sub.len - 1] == '/' { sub = sub[..sub.len - 1] }
-    target_join := if sub.len > 0 { strings.format("{}/{}", trim_trailing_slash(root), sub) } else { root }
+    target_join := ""
+    if sub.len > 0 {
+      target_join = strings.format("{}/{}", trim_trailing_slash(root), sub)
+    } else {
+      target_join = root
+    }
     target := canonical_path(target_join)
     if target.len > 0 && is_sensitive_canon_path(target) {
       try send_api_error(response, 403, "protected directory path")
       return
     }
-    tmeta := fs.metadata(target) catch fs.Metadata{}
+    tmeta := fs.metadata(target) catch (.{})
     if root.len == 0 || target.len == 0 || !gpi_is_within(root, target) || !fs.is_directory(tmeta) {
       try http.json(response, 200, `{"entries":[],"error":"invalid directory"}`)
       return
@@ -2364,7 +2560,11 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
         nl := pos
         for nl < c_st.output.len && c_st.output[nl] != '\n' { nl += 1 }
         ln := c_st.output[pos..nl]
-        pos = if nl < c_st.output.len { nl + 1 } else { c_st.output.len }
+        if nl < c_st.output.len {
+          pos = nl + 1
+        } else {
+          pos = c_st.output.len
+        }
         if ln.len > 0 && ln[ln.len - 1] == '\r' { ln = ln[..ln.len - 1] }
         if ln.len < 4 { continue }
         code := strings.trim(ln[..2])
@@ -2390,7 +2590,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
           }
         }
         if !found_exact && gs_cnt < 2048 {
-          gs_map[gs_cnt] = TreeGitEntry{ path: fp, code: code }
+          gs_map[gs_cnt] = .{ path: fp, code: code }
           gs_cnt += 1
         }
         // Mark ancestor directories as "M"
@@ -2405,7 +2605,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
               }
             }
             if !has_dp && gs_cnt < 2048 {
-              gs_map[gs_cnt] = TreeGitEntry{ path: dp, code: "M" }
+              gs_map[gs_cnt] = .{ path: dp, code: "M" }
               gs_cnt += 1
             }
           }
@@ -2421,12 +2621,17 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
       if e.name.len == 0 || e.name == "." || e.name == ".." || e.name == ".git" || e.name == ".jj" || e.name == "node_modules" || e.name == ".duet" {
         continue
       }
-      rel := if sub.len > 0 { strings.format("{}/{}", sub, e.name) } else { e.name }
+      rel := ""
+      if sub.len > 0 {
+        rel = strings.format("{}/{}", sub, e.name)
+      } else {
+        rel = e.name
+      }
       is_dir := false
       sz: u64 = 0
       region stat_scratch {
         full := strings.format("{}/{}", trim_trailing_slash(target), e.name)
-        meta := fs.metadata(full) catch fs.Metadata{}
+        meta := fs.metadata(full) catch (.{})
         is_dir = fs.is_directory(meta)
         if !is_dir { sz = meta.size }
       }
@@ -2437,7 +2642,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
           break
         }
       }
-      items[item_cnt] = TreeDirItem{
+      items[item_cnt] = .{
         name: e.name,
         rel: rel,
         is_dir: is_dir,
@@ -2540,7 +2745,12 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 400, "invalid JSON")
       return
     }
-    dir := if req.dir.len > 0 { req.dir } else { "." }
+    dir := ""
+    if req.dir.len > 0 {
+      dir = req.dir
+    } else {
+      dir = "."
+    }
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -2569,7 +2779,7 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
     if req.action == "create_file" {
       parent := diag_path_dirname(full1)
       if parent.len > 0 {
-        _ = fs.make_directory_all(parent) catch {}
+        fs.make_directory_all(parent) catch {}
       }
       if !fs.exists(full1) {
         fs.write_text(full1, "") catch {
@@ -2590,14 +2800,14 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
       }
       parent2 := diag_path_dirname(full2)
       if parent2.len > 0 {
-        _ = fs.make_directory_all(parent2) catch {}
+        fs.make_directory_all(parent2) catch {}
       }
       fs.rename(full1, full2) catch {
         ok = false
         err_msg = "failed to rename path"
       }
     } else if req.action == "delete" {
-      lmeta := fs.link_metadata(full1) catch fs.Metadata{}
+      lmeta := fs.link_metadata(full1) catch (.{})
       if fs.is_symbolic_link(lmeta) {
         fs.remove(full1) catch {
           ok = false
@@ -2688,22 +2898,21 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
     is_svg := strings.ends_with(lower_rel, ".svg")
     is_html := strings.ends_with(lower_rel, ".html") || strings.ends_with(lower_rel, ".htm")
     if is_svg || is_html {
-      csp_val := if is_svg {
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
-      } else {
-        "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; sandbox allow-scripts"
+      csp_val := "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; sandbox allow-scripts"
+      if is_svg {
+        csp_val = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
       }
       headers_sb: [5]http.Header = [
-        http.Header{ name: "Cache-Control", value: "no-store" },
-        http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-        http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-        http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
-        http.Header{ name: "Content-Security-Policy", value: csp_val },
+        .{ name: "Cache-Control", value: "no-store" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+        .{ name: "Content-Security-Policy", value: csp_val },
       ]
       try http.respond(
         response,
         strings.from_bytes(raw),
-        http.ResponseOptions{
+        .{
           status: 200,
           content_type: mime,
           headers: headers_sb[..],
@@ -2712,15 +2921,15 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
       return
     }
     headers: [4]http.Header = [
-      http.Header{ name: "Cache-Control", value: "no-store" },
-      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-      http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+      .{ name: "Cache-Control", value: "no-store" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "X-Frame-Options", value: "SAMEORIGIN" },
     ]
     try http.respond(
       response,
       strings.from_bytes(raw),
-      http.ResponseOptions{
+      .{
         status: 200,
         content_type: mime,
         headers: headers[..],
@@ -2798,7 +3007,7 @@ fn gpi_is_safe_http_url_nospace(s: str) bool {
 
 fn gpi_capture_binary_timeout(exe: str, argv: []str, output_limit: usize, timeout_secs: i64) process.Captured!io.IoErr in region {
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  dev_null := fs.open("/dev/null") catch (.{})
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -2809,13 +3018,13 @@ fn gpi_capture_binary_timeout(exe: str, argv: []str, output_limit: usize, timeou
   return try process.capture(
     exe,
     argv,
-    process.Options{
+    .{
       input: in_redir,
       environment: env,
       directory: ".",
       group: true,
     },
-    process.CaptureOptions{
+    .{
       timeout: timeout_secs * time.Second,
       output_limit: output_limit,
       error_limit: 64 * KiB,
@@ -2834,7 +3043,7 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
     json.array_begin(&w)
     if adb.len > 0 {
       argv: [3]str = [adb, "devices", "-l"]
-      cap := run_lab_cmd_timeout(adb, argv[..], ".", 64 * KiB, 5) catch { break CmdCaptured{} }
+      cap := run_lab_cmd_timeout(adb, argv[..], ".", 64 * KiB, 5) catch (.{})
       // Skip header line
       pos := strings.find_byte(cap.output, '\n') catch cap.output.len
       if pos < cap.output.len { pos += 1 }
@@ -2842,7 +3051,11 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
         nl := pos
         for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
         ln := strings.trim(cap.output[pos..nl])
-        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if nl < cap.output.len {
+          pos = nl + 1
+        } else {
+          pos = cap.output.len
+        }
         if ln.len == 0 { continue }
         lp: usize = 0
         serial := diag_next_ws_token(ln, &lp)
@@ -2860,14 +3073,20 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
         region name_scratch {
           nb := strings.make_builder(model.len)
           for i in 0..model.len {
-            strings.push_byte(&nb, if model[i] == '_' { ' ' } else { model[i] })
+            mb := model[i]
+            if mb == '_' { mb = ' ' }
+            strings.push_byte(&nb, mb)
           }
+          dev_kind := "physical"
+          if strings.starts_with(serial, "emulator-") { dev_kind = "emulator" }
+          dev_state := state
+          if state == "device" { dev_state = "running" }
           json.object_begin(&w)
           json.field(&w, "id", serial)
           json.field(&w, "name", strings.text(&nb))
           json.field(&w, "platform", "android")
-          json.field(&w, "kind", if strings.starts_with(serial, "emulator-") { "emulator" } else { "physical" })
-          json.field(&w, "state", if state == "device" { "running" } else { state })
+          json.field(&w, "kind", dev_kind)
+          json.field(&w, "state", dev_state)
           json.field(&w, "source", "local")
           json.object_end(&w)
         }
@@ -2879,13 +3098,17 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
     json.array_begin(&w)
     if em.len > 0 {
       argv: [2]str = [em, "-list-avds"]
-      cap := run_lab_cmd_timeout(em, argv[..], ".", 64 * KiB, 5) catch { break CmdCaptured{} }
+      cap := run_lab_cmd_timeout(em, argv[..], ".", 64 * KiB, 5) catch (.{})
       pos: usize = 0
       for pos < cap.output.len {
         nl := pos
         for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
         a := strings.trim(cap.output[pos..nl])
-        pos = if nl < cap.output.len { nl + 1 } else { cap.output.len }
+        if nl < cap.output.len {
+          pos = nl + 1
+        } else {
+          pos = cap.output.len
+        }
         if a.len > 0 { json.text(&w, a) }
       }
     }
@@ -2915,9 +3138,7 @@ fn gpi_run_adb(adb: str, serial: str, extra: []const str, timeout_secs: i64) Cmd
     argv[argc] = extra[i]
     argc += 1
   }
-  return run_lab_cmd_timeout(adb, argv[..argc], ".", 256 * KiB, timeout_secs) catch {
-    break CmdCaptured{ output: "", errors: "adb command failed", exit: process.Exit{ code: 1, finished: true } }
-  }
+  return run_lab_cmd_timeout(adb, argv[..argc], ".", 256 * KiB, timeout_secs) catch (.{ output: "", errors: "adb command failed", exit: .{ code: 1, finished: true } })
 }
 
 fn api_devices_action(response: *http.Response, request: *const http.Request, _app: *ServerApp) !io.IoErr {
@@ -2927,7 +3148,8 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       return
     }
     if req.action == "boot_avd" {
-      avd_name := if req.value.len > 0 { req.value } else { req.package_id }
+      avd_name := req.package_id
+      if req.value.len > 0 { avd_name = req.value }
       if !gpi_is_safe_avd_name(avd_name) {
         try http.json(response, 200, `{"ok":false,"error":"invalid AVD name"}`)
         return
@@ -3031,7 +3253,8 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       json.field(&w, "ok", c.exit.code == 0)
       json.field(&w, "output", gpi_combine_out_err(c.output, c.errors))
     } else if req.action == "launch" {
-      target_pkg := if req.package_id.len > 0 { req.package_id } else { req.value }
+      target_pkg := req.value
+      if req.package_id.len > 0 { target_pkg = req.package_id }
       if !gpi_is_safe_pkg_id(target_pkg) {
         try http.json(response, 200, `{"ok":false,"error":"invalid Android package id"}`)
         return
@@ -3041,7 +3264,8 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       json.field(&w, "ok", c.exit.code == 0)
       json.field(&w, "output", gpi_combine_out_err(c.output, c.errors))
     } else if req.action == "stop" {
-      target_pkg := if req.package_id.len > 0 { req.package_id } else { req.value }
+      target_pkg := req.value
+      if req.package_id.len > 0 { target_pkg = req.package_id }
       if !gpi_is_safe_pkg_id(target_pkg) {
         try http.json(response, 200, `{"ok":false,"error":"invalid Android package id"}`)
         return
@@ -3050,7 +3274,12 @@ fn api_devices_action(response: *http.Response, request: *const http.Request, _a
       c := gpi_run_adb(adb, req.serial, a[..], 10)
       json.field(&w, "ok", c.exit.code == 0)
     } else if req.action == "dark" || req.action == "light" {
-      mode := if req.action == "dark" { "yes" } else { "no" }
+      mode := ""
+      if req.action == "dark" {
+        mode = "yes"
+      } else {
+        mode = "no"
+      }
       a: [5]str = ["shell", "cmd", "uimode", "night", mode]
       c := gpi_run_adb(adb, req.serial, a[..], 8)
       json.field(&w, "ok", c.exit.code == 0)

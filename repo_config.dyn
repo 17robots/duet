@@ -1,7 +1,7 @@
 use "std/fs"
 use "std/process"
 use "vendor/sqlite"
-use "heap/strings"
+use "core/strings"
 
 fn strip_dcf_quotes(raw: str) str {
   s := strings.trim(raw)
@@ -108,12 +108,16 @@ fn compute_budget_status(eng: *Engine) BudgetStatusResponse in region {
   today_micros: i64 = 0
   sqlite.checkout(&eng.db_gate)
   p_ok := true
-  prep := sq_prepare(
-    eng.db,
-    "SELECT COALESCE(SUM(cost_micros), 0) FROM runs WHERE updated_at >= ?1",
-  ) catch {
-    p_ok = false
-    break sqlite.Prepared{}
+  prep: sqlite.Prepared
+  for {
+    prep = sq_prepare(
+      eng.db,
+      "SELECT COALESCE(SUM(cost_micros), 0) FROM runs WHERE updated_at >= ?1",
+    ) catch {
+      p_ok = false
+      break
+    }
+    break
   }
   if p_ok {
     stmt := prep.statement
@@ -126,7 +130,7 @@ fn compute_budget_status(eng: *Engine) BudgetStatusResponse in region {
 
   daily_limit_micros := parse_usd_to_micros(s.daily_budget_usd)
   over_daily := daily_limit_micros > 0 && today_micros >= daily_limit_micros
-  return BudgetStatusResponse{
+  return .{
     today_micros: today_micros,
     today_usd: format_micros_usd(today_micros),
     daily_limit_usd: strings.trim(s.daily_budget_usd),

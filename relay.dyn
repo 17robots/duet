@@ -4,8 +4,8 @@
 use "core/io"
 use "core/parse"
 use "core/slice"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use "std/console"
 use "std/fs"
@@ -66,17 +66,17 @@ fn next_unique_seq() u64 {
 }
 
 fn ensure_private_tmp_dir() bool {
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
+  fs.make_directory_mode(".duet", 0o700) catch {
     if !fs.exists(".duet") { return false }
   }
-  _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
+  fs.make_directory_mode(".duet/tmp", 0o700) catch {
     if !fs.exists(".duet/tmp") { return false }
   }
   return true
 }
 
 fn write_private_bytes(path: str, data: []const u8) bool {
-  _ = fs.remove(path) catch {}
+  fs.remove(path) catch {}
   f := fs.create_private(path) catch { return false }
   defer fs.close(&f)
   fs.set_permissions(&f, 0o600) catch {}
@@ -229,7 +229,7 @@ fn load_relay_status(eng: *Engine) RelayStatusResponse in region {
   sync.unlock(&g_relay_rt.lock)
   err_copy := #clone(strings.from_bytes(err_tmp[..err_n]))
 
-  return RelayStatusResponse{
+  return .{
     enabled: enabled,
     connected: enabled && conn,
     url: url,
@@ -316,7 +316,7 @@ fn relay_exec_local_request(
     has_crlf_or_nul(poll.auth_header) ||
     has_crlf_or_nul(poll.guest_token)
   {
-    return RelayRespondRequest{
+    return .{
       req_id: poll.req_id,
       status: 400,
       content_type: "application/json",
@@ -336,35 +336,38 @@ fn relay_exec_local_request(
 
   hdrs_buf: [4]http.Header
   hc: usize = 0
-  hdrs_buf[hc] = http.Header{ name: "X-Duet-Proxied", value: "1" }
+  hdrs_buf[hc] = .{ name: "X-Duet-Proxied", value: "1" }
   hc += 1
   if poll.content_type.len > 0 {
-    hdrs_buf[hc] = http.Header{ name: "Content-Type", value: poll.content_type }
+    hdrs_buf[hc] = .{ name: "Content-Type", value: poll.content_type }
     hc += 1
   }
   if poll.auth_header.len > 0 {
-    hdrs_buf[hc] = http.Header{ name: "Authorization", value: poll.auth_header }
+    hdrs_buf[hc] = .{ name: "Authorization", value: poll.auth_header }
     hc += 1
   }
   if poll.guest_token.len > 0 {
-    hdrs_buf[hc] = http.Header{ name: "X-Guest-Token", value: poll.guest_token }
+    hdrs_buf[hc] = .{ name: "X-Guest-Token", value: poll.guest_token }
     hc += 1
   }
 
   empty_in: []u8
-  raw_in := if poll.body_b64.len > 0 { decode_base64(poll.body_b64) } else { empty_in }
+  raw_in := empty_in
+  if poll.body_b64.len > 0 {
+    raw_in = decode_base64(poll.body_b64)
+  }
   local_pool.timeout_ns = 20 * time.Second
   local_pool.max_response_bytes = MaxRelayLocalRespBytes
   resp := http.client_fetch(local_pool, local_url, poll.method, hdrs_buf[..hc], raw_in, 0) catch err {
     if err == .Capacity {
-      return RelayRespondRequest{
+      return .{
         req_id: poll.req_id,
         status: 413,
         content_type: "application/json",
         body_b64: encode_base64(`{"error":"local response exceeds relay 2 MiB limit"}`),
       }
     }
-    return RelayRespondRequest{
+    return .{
       req_id: poll.req_id,
       status: 502,
       content_type: "application/json",
@@ -372,7 +375,7 @@ fn relay_exec_local_request(
     }
   }
   if resp.body.len > MaxRelayLocalRespBytes {
-    return RelayRespondRequest{
+    return .{
       req_id: poll.req_id,
       status: 413,
       content_type: "application/json",
@@ -381,7 +384,7 @@ fn relay_exec_local_request(
   }
   ct := http.client_header(&resp, "Content-Type") catch ""
   if ct.len == 0 { ct = "application/json" }
-  return RelayRespondRequest{
+  return .{
     req_id: poll.req_id,
     status: resp.status,
     content_type: ct,
@@ -449,13 +452,13 @@ fn relay_execute_and_respond(
     resp_json := json.marshal<RelayRespondRequest>(resp) catch ""
     rsp_hdrs: [3]http.Header
     rshc: usize = 0
-    rsp_hdrs[rshc] = http.Header{ name: "Content-Type", value: "application/json" }
+    rsp_hdrs[rshc] = .{ name: "Content-Type", value: "application/json" }
     rshc += 1
     if secret.len > 0 {
-      rsp_hdrs[rshc] = http.Header{ name: "X-Relay-Secret", value: secret }
+      rsp_hdrs[rshc] = .{ name: "X-Relay-Secret", value: secret }
       rshc += 1
     }
-    rsp_hdrs[rshc] = http.Header{ name: "X-Machine-Token", value: cur_mtok }
+    rsp_hdrs[rshc] = .{ name: "X-Machine-Token", value: cur_mtok }
     rshc += 1
     resp_url := strings.format("{}/api/relay/respond", relay_url)
     resp_pool.timeout_ns = 15 * time.Second
@@ -520,7 +523,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
     defer http.pool_close(&inline_local_pool)
     inline_resp_pool := http.ClientPool{ timeout_ns: 15 * time.Second, max_response_bytes: 64 * KiB }
     defer http.pool_close(&inline_resp_pool)
-    _ = http.pool_load_system_roots(&poll_pool) catch {}
+    http.pool_load_system_roots(&poll_pool) catch {}
     reg_pool.tls_anchors = poll_pool.tls_anchors
     inline_resp_pool.tls_anchors = poll_pool.tls_anchors
     reg_pool_warm := false
@@ -585,33 +588,37 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
             reg_ok := true
             if need_reg {
               // 1. Register / heartbeat machine via native Dyn HTTP client (persistent keep-alive pool, no redirects)
-              reg_body := json.marshal<RelayRegisterRequest>(RelayRegisterRequest{
+              reg_body := json.marshal<RelayRegisterRequest>(.{
                 machine_id: st.machine_id,
                 name: st.machine_name,
                 secret: "",
               }) catch ""
               reg_hdrs: [3]http.Header
               rhc: usize = 0
-              reg_hdrs[rhc] = http.Header{ name: "Content-Type", value: "application/json" }
+              reg_hdrs[rhc] = .{ name: "Content-Type", value: "application/json" }
               rhc += 1
               if secret.len > 0 {
-                reg_hdrs[rhc] = http.Header{ name: "X-Relay-Secret", value: secret }
+                reg_hdrs[rhc] = .{ name: "X-Relay-Secret", value: secret }
                 rhc += 1
               }
               if mtok_len > 0 {
-                reg_hdrs[rhc] = http.Header{ name: "X-Machine-Token", value: strings.from_bytes(mtok_buf[..mtok_len]) }
+                reg_hdrs[rhc] = .{ name: "X-Machine-Token", value: strings.from_bytes(mtok_buf[..mtok_len]) }
                 rhc += 1
               }
               reg_url := strings.format("{}/api/relay/register", st.url)
-              reg_http := relay_post_idempotent_pooled(&reg_pool, &reg_pool_warm, reg_url, reg_hdrs[..rhc], #cast([]const u8, reg_body)) catch {
-                relay_rt_set_state(false, "Cannot reach relay server")
-                reg_ok = false
-                mtok_len = 0
-                last_reg_ms = 0
-                sleep_secs = backoff_secs
-                if backoff_secs < 30 { backoff_secs *= 2 }
-                if backoff_secs > 30 { backoff_secs = 30 }
-                break http.ClientResponse{}
+              reg_http: http.ClientResponse
+              for {
+                reg_http = relay_post_idempotent_pooled(&reg_pool, &reg_pool_warm, reg_url, reg_hdrs[..rhc], #cast([]const u8, reg_body)) catch {
+                  relay_rt_set_state(false, "Cannot reach relay server")
+                  reg_ok = false
+                  mtok_len = 0
+                  last_reg_ms = 0
+                  sleep_secs = backoff_secs
+                  if backoff_secs < 30 { backoff_secs *= 2 }
+                  if backoff_secs > 30 { backoff_secs = 30 }
+                  break
+                }
+                break
               }
               if reg_ok {
                 if reg_http.status < 200 || reg_http.status >= 300 {
@@ -623,9 +630,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                   if backoff_secs < 30 { backoff_secs *= 2 }
                   if backoff_secs > 30 { backoff_secs = 30 }
                 } else {
-                  reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch {
-                    break RelayRegisterResponse{}
-                  }
+                  reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch (.{})
                   if !reg_resp.ok || reg_resp.machine_token.len == 0 {
                     relay_rt_set_state(false, "Invalid relay registration response")
                     reg_ok = false
@@ -650,22 +655,26 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
               poll_hdrs: [2]http.Header
               phc: usize = 0
               if secret.len > 0 {
-                poll_hdrs[phc] = http.Header{ name: "X-Relay-Secret", value: secret }
+                poll_hdrs[phc] = .{ name: "X-Relay-Secret", value: secret }
                 phc += 1
               }
-              poll_hdrs[phc] = http.Header{ name: "X-Machine-Token", value: cur_mtok }
+              poll_hdrs[phc] = .{ name: "X-Machine-Token", value: cur_mtok }
               phc += 1
               poll_url := strings.format("{}/api/relay/poll?machine_id={}", st.url, st.machine_id)
               poll_ok := true
-              poll_http := http.client_fetch(&poll_pool, poll_url, "GET", poll_hdrs[..phc], "", 0) catch {
-                relay_rt_set_state(false, "Relay poll connection dropped")
-                poll_ok = false
-                mtok_len = 0
-                last_reg_ms = 0
-                sleep_secs = backoff_secs
-                if backoff_secs < 30 { backoff_secs *= 2 }
-                if backoff_secs > 30 { backoff_secs = 30 }
-                break http.ClientResponse{}
+              poll_http: http.ClientResponse
+              for {
+                poll_http = http.client_fetch(&poll_pool, poll_url, "GET", poll_hdrs[..phc], "", 0) catch {
+                  relay_rt_set_state(false, "Relay poll connection dropped")
+                  poll_ok = false
+                  mtok_len = 0
+                  last_reg_ms = 0
+                  sleep_secs = backoff_secs
+                  if backoff_secs < 30 { backoff_secs *= 2 }
+                  if backoff_secs > 30 { backoff_secs = 30 }
+                  break
+                }
+                break
               }
               if poll_ok {
                 if poll_http.status < 200 || poll_http.status >= 300 {
@@ -686,9 +695,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                       mem: region(label: "relay.exec_job", limit: 8 * MiB),
                     }
                     in job.mem {
-                      job.poll = json.unmarshal<RelayPollResponse>(poll_body) catch {
-                        break RelayPollResponse{}
-                      }
+                      job.poll = json.unmarshal<RelayPollResponse>(poll_body) catch (.{})
                     }
                     if job.poll.has_request && is_safe_relay_id(job.poll.req_id, 64) {
                       in job.mem {
@@ -700,9 +707,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                       queued := sync.try_send(jobs, #take(&job)) catch false
                       if !queued {
                         // All worker slots + queue full: run inline rather than dropping the request.
-                        parsed := json.unmarshal<RelayPollResponse>(poll_body) catch {
-                          break RelayPollResponse{}
-                        }
+                        parsed := json.unmarshal<RelayPollResponse>(poll_body) catch (.{})
                         if parsed.has_request {
                           relay_execute_and_respond(
                             &inline_local_pool,
@@ -734,8 +739,8 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
 
 fn start_relay_tunnel(eng: *Engine, local_port: u16) in region {
   args := #alloc(RelayTunnelArgs)
-  args.* = RelayTunnelArgs{ eng: eng, local_port: local_port }
-  _ = posix.spawn<RelayTunnelArgs>(relay_tunnel_entry, args, thread.SpawnOptions{}) catch {
+  args.* = .{ eng: eng, local_port: local_port }
+  _ = posix.spawn<RelayTunnelArgs>(relay_tunnel_entry, args, .{}) catch {
     return
   }
 }
@@ -833,23 +838,23 @@ fn relay_is_allowed_origin(request: *const http.Request, origin: str) bool {
 
 fn relay_build_headers(request: *const http.Request, dst: []http.Header) usize {
   n: usize = 0
-  dst[n] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+  dst[n] = .{ name: "X-Content-Type-Options", value: "nosniff" }
   n += 1
-  dst[n] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+  dst[n] = .{ name: "Referrer-Policy", value: "no-referrer" }
   n += 1
-  dst[n] = http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" }
+  dst[n] = .{ name: "X-Frame-Options", value: "SAMEORIGIN" }
   n += 1
   origin := strings.trim(http.request_header(request, "Origin") catch "")
   if relay_is_allowed_origin(request, origin) {
-    dst[n] = http.Header{ name: "Access-Control-Allow-Origin", value: origin }
+    dst[n] = .{ name: "Access-Control-Allow-Origin", value: origin }
     n += 1
-    dst[n] = http.Header{ name: "Vary", value: "Origin" }
+    dst[n] = .{ name: "Vary", value: "Origin" }
     n += 1
-    dst[n] = http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" }
+    dst[n] = .{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" }
     n += 1
-    dst[n] = http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, X-Relay-Secret, X-Machine-Token, If-None-Match, Last-Event-ID" }
+    dst[n] = .{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, X-Relay-Secret, X-Machine-Token, If-None-Match, Last-Event-ID" }
     n += 1
-    dst[n] = http.Header{ name: "Access-Control-Max-Age", value: "86400" }
+    dst[n] = .{ name: "Access-Control-Max-Age", value: "86400" }
     n += 1
   }
   return n
@@ -885,7 +890,7 @@ fn relay_api_health(response: *http.Response, request: *const http.Request, app:
   try http.respond(
     response,
     `{"ok":true,"service":"duet-relay"}`,
-    http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] },
+    .{ status: 200, content_type: "application/json", headers: hdrs[..hn] },
   )
 }
 
@@ -994,11 +999,11 @@ fn relay_api_register(response: *http.Response, request: *const http.Request, ap
 
     hdrs: [8]http.Header
     hn := relay_build_headers(request, hdrs[..])
-    body := json.marshal<RelayRegisterResponse>(RelayRegisterResponse{
+    body := json.marshal<RelayRegisterResponse>(.{
       ok: true,
       machine_token: issued_token,
     }) catch `{"ok":true,"machine_token":""}`
-    try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
+    try http.respond(response, body, .{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
@@ -1030,7 +1035,7 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
       id_s := #clone(strings.from_bytes(snap[i].id[..snap[i].id_len]))
       nm_s := #clone(strings.from_bytes(snap[i].name[..snap[i].name_len]))
       online := (now - snap[i].last_seen) < 45000
-      list[i] = RelayMachineInfo{
+      list[i] = .{
         id: id_s,
         name: nm_s,
         online: online,
@@ -1041,12 +1046,12 @@ fn relay_api_machines(response: *http.Response, request: *const http.Request, ap
 
     hdrs: [8]http.Header
     hn := relay_build_headers(request, hdrs[..])
-    body := json.marshal<RelayMachinesResponse>(RelayMachinesResponse{
+    body := json.marshal<RelayMachinesResponse>(.{
       service: "duet-relay",
       machines: list[..cnt],
     }) catch ""
     if body.len == 0 { body = `{"service":"duet-relay","machines":[]}` }
-    try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
+    try http.respond(response, body, .{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
@@ -1131,10 +1136,10 @@ fn relay_api_poll(response: *http.Response, request: *const http.Request, app: *
       sync.condition_broadcast(&app.cond)
       sync.unlock(&app.lock)
       body := json.marshal<RelayPollResponse>(out) catch `{"has_request":false}`
-      try http.respond(response, body, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
+      try http.respond(response, body, .{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
       return
     }
-    try http.respond(response, `{"has_request":false}`, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
+    try http.respond(response, `{"has_request":false}`, .{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
@@ -1220,7 +1225,7 @@ fn relay_api_respond(response: *http.Response, request: *const http.Request, app
     }
     hdrs: [8]http.Header
     hn := relay_build_headers(request, hdrs[..])
-    try http.respond(response, `{"ok":true}`, http.ResponseOptions{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
+    try http.respond(response, `{"ok":true}`, .{ status: 200, content_type: "application/json", headers: hdrs[..hn] })
   }
 }
 
@@ -1393,7 +1398,7 @@ fn relay_proxy_machine_request(
       try http.respond(
         response,
         `{"error":"machine tunnel timed out — ensure duet serve is connected to relay"}`,
-        http.ResponseOptions{ status: 504, content_type: "application/json", headers: hdrs[..hn] },
+        .{ status: 504, content_type: "application/json", headers: hdrs[..hn] },
       )
       return
     }
@@ -1410,22 +1415,18 @@ fn relay_proxy_machine_request(
       strings.contains(rct_low, "svg") ||
       strings.contains(rct_low, "xml")
     if needs_sandbox && hn < hdrs.len {
-      hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: "sandbox" }
+      hdrs[hn] = .{ name: "Content-Security-Policy", value: "sandbox" }
       hn += 1
     }
-    try http.respond(response, raw_out, http.ResponseOptions{ status: st, content_type: rct, headers: hdrs[..hn] })
+    try http.respond(response, raw_out, .{ status: st, content_type: rct, headers: hdrs[..hn] })
   }
 }
 
 fn relay_fallback(response: *http.Response, request: *const http.Request, app: *RelayServerApp) !io.IoErr {
   if strings.starts_with(request.path, "/m/") {
     rest := request.path[3..]
-    slash_ok := true
-    slash := strings.find_byte(rest, '/') catch {
-      slash_ok = false
-      break 0
-    }
-    if slash_ok && slash > 0 {
+    slash := strings.find_byte(rest, '/') catch rest.len
+    if slash < rest.len && slash > 0 {
       mid := rest[..slash]
       sub := rest[slash..]
       try relay_proxy_machine_request(response, request, app, mid, sub)
@@ -1442,7 +1443,7 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
     try http.respond(
       response,
       `<!doctype html><html><body style="font-family:system-ui;background:#0c0c0d;color:#f2f2f3;padding:3rem"><h1>duet online relay</h1><p>Relay is active. Build web UI with <code>deck run build-web</code>.</p></body></html>`,
-      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..hn] },
+      .{ status: 200, content_type: "text/html; charset=utf-8", headers: hdrs[..hn] },
     )
     return
   }
@@ -1460,22 +1461,22 @@ fn relay_fallback(response: *http.Response, request: *const http.Request, app: *
   }
   hdrs: [6]http.Header
   hn: usize = 0
-  hdrs[hn] = http.Header{ name: "Cache-Control", value: cache }
+  hdrs[hn] = .{ name: "Cache-Control", value: cache }
   hn += 1
-  hdrs[hn] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+  hdrs[hn] = .{ name: "X-Content-Type-Options", value: "nosniff" }
   hn += 1
-  hdrs[hn] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+  hdrs[hn] = .{ name: "Referrer-Policy", value: "no-referrer" }
   hn += 1
-  hdrs[hn] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+  hdrs[hn] = .{ name: "X-Frame-Options", value: "DENY" }
   hn += 1
   if asset.path == "index.html" {
-    hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+    hdrs[hn] = .{ name: "Content-Security-Policy", value: IndexHtmlCsp }
     hn += 1
   }
   try http.respond(
     response,
     asset.body,
-    http.ResponseOptions{
+    .{
       status: 200,
       content_type: static_content_type(asset.path),
       headers: hdrs[..hn],
@@ -1488,7 +1489,7 @@ fn relay_handle_request(response: *http.Response, request: *const http.Request) 
   if request.method == "OPTIONS" {
     hdrs: [8]http.Header
     hn := relay_build_headers(request, hdrs[..])
-    try http.respond(response, "", http.ResponseOptions{ status: 204, headers: hdrs[..hn] })
+    try http.respond(response, "", .{ status: 204, headers: hdrs[..hn] })
     return
   }
   try http.dispatch<RelayServerApp>(&app.router, response, request)
@@ -1533,7 +1534,7 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
     }
 
     if head_res.expect_continue {
-      _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
+      io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
     }
 
     if !head_res.chunked && (head_res.body_length > max_req_bytes || head_res.consumed > max_req_bytes - head_res.body_length) {
@@ -1574,7 +1575,12 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
       continue
     }
 
-    big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
+    big_cap: usize
+    if head_res.chunked {
+      big_cap = 256 * KiB
+    } else {
+      big_cap = needed
+    }
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
@@ -1638,7 +1644,10 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
             return
           }
           avail := max_req_bytes - chunk_buf.len
-          want := if avail < rd_tmp.len { avail } else { rd_tmp.len }
+          want := rd_tmp.len
+          if avail < rd_tmp.len {
+            want = avail
+          }
           n := io.read(input, rd_tmp[..want]) catch {
             return
           }
@@ -1693,7 +1702,7 @@ fn relay_serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: [
 }
 
 fn relay_conn_worker(slot: *RelayConnSlot) {
-  conn := slot.conn
+  conn := #take(&slot.conn)
   app := slot.app
   defer {
     net.connection_close(&conn)
@@ -1723,7 +1732,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
   assets := http.Assets{}
   has_assets := false
   if web_dir.len > 0 && fs.exists(web_dir) {
-    loaded := http.load_directory(web_dir, asset_storage, 64 * MiB) catch http.Assets{}
+    loaded := http.load_directory(web_dir, asset_storage, 64 * MiB) catch (.{})
     if loaded.count > 0 {
       assets = loaded
       has_assets = true
@@ -1816,18 +1825,18 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     slot.starting = true
     slot.peer_ip_len = copy_fixed(slot.peer_ip[..], peer_ip_str)
     slot.app = app
-    slot.conn = conn
+    slot.conn = #take(&conn)
     slot.tmem.thread = nil
     sync.unlock(&app.conn_lock)
     #clear(&slot.tmem.mem)
     in slot.tmem.mem {
-      slot.tmem.thread = posix.spawn<RelayConnSlot>(relay_conn_worker, slot, thread.SpawnOptions{}) catch {
+      slot.tmem.thread = posix.spawn<RelayConnSlot>(relay_conn_worker, slot, .{}) catch {
+        net.connection_close(&slot.conn)
         sync.lock(&app.conn_lock)
         slot.active = false
         slot.starting = false
         slot.needs_join = false
         sync.unlock(&app.conn_lock)
-        net.connection_close(&conn)
         continue
       }
     }

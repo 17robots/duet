@@ -4,8 +4,8 @@ use "core/fmt"
 use "core/io"
 use "core/slice"
 use "core/sync/atomic"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -367,7 +367,7 @@ fn eng_config_clone(eng: *Engine) DuetConfig in region {
           args_flat[ai] = tb_str(&tb, arg)
           ai += 1
         }
-        provs[i] = ProviderConfig{
+        provs[i] = .{
           id: tb_str(&tb, p.id),
           label: tb_str(&tb, p.label),
           kind: tb_str(&tb, p.kind),
@@ -384,7 +384,13 @@ fn eng_config_clone(eng: *Engine) DuetConfig in region {
     sync.unlock(&eng.config_lock)
     if ok { return out }
   }
-  return DuetConfig{}
+  return .{}
+}
+
+fn config_str_field(cfg: *const DuetConfig, field_idx: u8) str {
+  if field_idx == 0 { return cfg.default_provider }
+  if field_idx == 1 { return cfg.workflows_dir }
+  return cfg.database
 }
 
 fn eng_copy_config_str(eng: *Engine, field_idx: u8) str in region {
@@ -392,17 +398,13 @@ fn eng_copy_config_str(eng: *Engine, field_idx: u8) str in region {
   n: usize = 0
   need: usize = 0
   sync.lock(&eng.config_lock)
-  src := if field_idx == 0 {
-    eng.config_box.value.default_provider
-  } else if field_idx == 1 {
-    eng.config_box.value.workflows_dir
-  } else {
-    eng.config_box.value.database
-  }
-  if src.len <= stack_buf.len {
-    n = slice.copy<u8>(stack_buf[..src.len], src)
-  } else {
-    need = src.len
+  in eng.config_box.mem {
+    src := config_str_field(&eng.config_box.value, field_idx)
+    if src.len <= stack_buf.len {
+      n = slice.copy<u8>(stack_buf[..src.len], src)
+    } else {
+      need = src.len
+    }
   }
   sync.unlock(&eng.config_lock)
   if need == 0 {
@@ -415,17 +417,13 @@ fn eng_copy_config_str(eng: *Engine, field_idx: u8) str in region {
     got: usize = 0
     retry_need: usize = 0
     sync.lock(&eng.config_lock)
-    s2 := if field_idx == 0 {
-      eng.config_box.value.default_provider
-    } else if field_idx == 1 {
-      eng.config_box.value.workflows_dir
-    } else {
-      eng.config_box.value.database
-    }
-    if s2.len <= buf.len {
-      got = slice.copy<u8>(buf[..s2.len], s2)
-    } else {
-      retry_need = s2.len
+    in eng.config_box.mem {
+      s2 := config_str_field(&eng.config_box.value, field_idx)
+      if s2.len <= buf.len {
+        got = slice.copy<u8>(buf[..s2.len], s2)
+      } else {
+        retry_need = s2.len
+      }
     }
     sync.unlock(&eng.config_lock)
     if retry_need == 0 { return #cast(str, buf[..got]) }
@@ -508,9 +506,13 @@ fn ensure_private_db_files_before_open(db_path: str) {
   region {
     if !fs.exists(db_path) {
       created := true
-      f := fs.create_private(db_path) catch {
-        created = false
-        break fs.File{}
+      f := fs.File{}
+      for {
+        f = fs.create_private(db_path) catch {
+          created = false
+          break
+        }
+        break
       }
       if created {
         fs.close(&f)
@@ -578,7 +580,7 @@ fn init_engine_with_opts(
     ensure_private_db_files_before_open(db_path)
   }
   backing: [512]u8
-  db := try sq_open_with_options(db_path, backing[..], sqlite.OpenOptions{ caller_serialized: true })
+  db := try sq_open_with_options(db_path, backing[..], .{ caller_serialized: true })
   errdefer sqlite.close(db)
 
   schema_buf: [2048]u8
@@ -1207,7 +1209,7 @@ fn close_engine(eng: *Engine) {
       sync.lock(&eng.lock)
       c.tmem.thread = nil
     }
-    c.* = ActiveCoordinator{}
+    c.* = .{}
   }
   sync.unlock(&eng.lock)
   sync.lock(&eng.worker_lock)
@@ -1219,7 +1221,7 @@ fn close_engine(eng: *Engine) {
       sync.lock(&eng.worker_lock)
       s.tmem.thread = nil
     }
-    s.* = StepWorkerSlot{}
+    s.* = .{}
   }
   for *p in eng.push_workers[..] {
     if p.needs_join && p.tmem.thread != nil {
@@ -1229,7 +1231,7 @@ fn close_engine(eng: *Engine) {
       sync.lock(&eng.worker_lock)
       p.tmem.thread = nil
     }
-    p.* = PushWorkerSlot{}
+    p.* = .{}
   }
   for *nw in eng.notify_workers[..] {
     if !nw.active && nw.needs_join && nw.tmem.thread != nil {
@@ -1240,25 +1242,25 @@ fn close_engine(eng: *Engine) {
       nw.tmem.thread = nil
     }
     if !nw.active {
-      nw.* = NotifyWorkerSlot{}
+      nw.* = .{}
     }
   }
   sync.unlock(&eng.worker_lock)
   flush_pending_thoughts(eng, "")
   sync.lock(&eng.thought_lock)
   for *tb in eng.thought_bufs[..] {
-    tb.* = ThoughtBufSlot{}
+    tb.* = .{}
   }
   atomic.store_u64(&eng.pending_thought_count, 0, atomic.Release)
   sync.unlock(&eng.thought_lock)
-  eng.config_box = ConfigBox{}
-  eng.providers_cache = JsonCache{}
-  eng.workflows_cache = JsonCache{}
-  eng.ring_halves[0] = EventRingHalfBox{}
-  eng.ring_halves[1] = EventRingHalfBox{}
+  eng.config_box = .{}
+  eng.providers_cache = .{}
+  eng.workflows_cache = .{}
+  eng.ring_halves[0] = .{}
+  eng.ring_halves[1] = .{}
   shutdown_all_terminals(eng)
   for *ts in eng.terminals[..] {
-    ts.* = TerminalSlot{}
+    ts.* = .{}
   }
   sqlite.close(eng.db)
 }
@@ -1479,7 +1481,7 @@ struct TextBuf {
 }
 
 fn tb_init(buf: []u8) TextBuf {
-  return TextBuf{ buf: buf, pos: 0, need: 0 }
+  return .{ buf: buf, pos: 0, need: 0 }
 }
 
 fn tb_copy(tb: *TextBuf, src: []const u8) str {
@@ -1515,23 +1517,33 @@ fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind
     }
   }
   static_kind := intern_event_kind(kind)
-  kind_copy_len: usize = if static_kind.len > 0 { 0 } else { kind.len }
+  kind_copy_len: usize
+  if static_kind.len > 0 {
+    kind_copy_len = 0
+  } else {
+    kind_copy_len = kind.len
+  }
   total_len := run_id.len + step_id.len + kind_copy_len + text.len
   if total_len == 0 {
-    rh.items[slot] = EventRecord{ id: id, run_id: "", step_id: "", kind: static_kind, text: "", ts: ts }
+    rh.items[slot] = .{ id: id, run_id: "", step_id: "", kind: static_kind, text: "", ts: ts }
   } else {
     in rh.mem {
       if rh.buf_pos + total_len > rh.buf.len {
-        need := if total_len > 8192 { total_len } else { 8192 }
+        need: usize = 8192
+        if total_len > 8192 {
+          need = total_len
+        }
         rh.buf = #alloc([]u8, need)
         rh.buf_pos = 0
       }
       tb := TextBuf{ buf: rh.buf, pos: rh.buf_pos, need: 0 }
-      rh.items[slot] = EventRecord{
+      ev_kind := static_kind
+      if ev_kind.len == 0 { ev_kind = tb_str(&tb, kind) }
+      rh.items[slot] = .{
         id: id,
         run_id: tb_str(&tb, run_id),
         step_id: tb_str(&tb, step_id),
-        kind: if static_kind.len > 0 { static_kind } else { tb_str(&tb, kind) },
+        kind: ev_kind,
         text: tb_str(&tb, text),
         ts: ts,
       }
@@ -1619,7 +1631,12 @@ fn flush_pending_thoughts_with_db(eng: *Engine, run_id: str, max_age_ms: i64, no
   if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return }
   region {
     // Pre-allocate scratch outside the mutex so the critical section is strictly allocation-free.
-    max_slots: usize = if run_id.len > 0 { 4 } else { MaxThoughtBufs }
+    max_slots: usize
+    if run_id.len > 0 {
+      max_slots = 4
+    } else {
+      max_slots = MaxThoughtBufs
+    }
     tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
     tb := tb_init(tbuf)
     flushed: [MaxThoughtBufs]FlushedThought
@@ -1649,7 +1666,12 @@ fn flush_pending_thoughts_with_db(eng: *Engine, run_id: str, max_age_ms: i64, no
 fn flush_pending_thoughts(eng: *Engine, run_id: str) {
   if atomic.load_u64(&eng.pending_thought_count, atomic.Acquire) == 0 { return }
   region {
-    max_slots: usize = if run_id.len > 0 { 4 } else { MaxThoughtBufs }
+    max_slots: usize
+    if run_id.len > 0 {
+      max_slots = 4
+    } else {
+      max_slots = MaxThoughtBufs
+    }
     tbuf := #alloc([]u8, max_slots * (ThoughtFlushBytes + 128))
     tb := tb_init(tbuf)
     flushed: [MaxThoughtBufs]FlushedThought
@@ -1729,7 +1751,7 @@ fn discard_pending_thoughts_for_run(eng: *Engine, run_id: str) {
 
 fn buffer_thought_delta(eng: *Engine, id: i64, run_id: str, step_id: str, text: str, ts: i64) {
   if run_id.len == 0 || run_id.len > 64 || step_id.len > 64 {
-    item: [1]FlushedThought = [FlushedThought{ id: id, run_id: run_id, step_id: step_id, text: text, ts: ts }]
+    item: [1]FlushedThought = [.{ id: id, run_id: run_id, step_id: step_id, text: text, ts: ts }]
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
     write_flushed_thoughts_db_locked(eng, item[..])
@@ -1778,7 +1800,7 @@ fn buffer_thought_delta(eng: *Engine, id: i64, run_id: str, step_id: str, text: 
           tb.pos += text.len
         }
         comb_str := #cast(str, tb.buf[start..tb.pos])
-        to_write[wc] = FlushedThought{
+        to_write[wc] = .{
           id: id,
           run_id: tb_str(&tb, run_id),
           step_id: tb_str(&tb, step_id),
@@ -1798,7 +1820,7 @@ fn buffer_thought_delta(eng: *Engine, id: i64, run_id: str, step_id: str, text: 
         slot.last_ts = ts
       }
     } else if text.len >= ThoughtFlushBytes {
-      to_write[wc] = FlushedThought{
+      to_write[wc] = .{
         id: id,
         run_id: tb_str(&tb, run_id),
         step_id: tb_str(&tb, step_id),
@@ -1884,21 +1906,21 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
 
   // Keep at most 1 row for high-frequency sync notifications so SQLite never accumulates noise rows.
   if kind == "run_synced" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch { break sqlite.Prepared{} }
+    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch (.{})
     if p_del.statement.handle != nil {
       s_del := p_del.statement
       sqlite.run(&s_del, run_id) catch {}
       sqlite.finalize(&s_del)
     }
   } else if kind == "sync_state" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE kind = 'sync_state'") catch { break sqlite.Prepared{} }
+    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE kind = 'sync_state'") catch (.{})
     if p_del.statement.handle != nil {
       s_del := p_del.statement
       sqlite.run(&s_del) catch {}
       sqlite.finalize(&s_del)
     }
   } else if kind == "queued_updated" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch { break sqlite.Prepared{} }
+    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch (.{})
     if p_del.statement.handle != nil {
       s_del := p_del.statement
       sqlite.run(&s_del, run_id) catch {}
@@ -2344,14 +2366,13 @@ fn settle_all_finished_db(eng: *Engine, workspace: str, note: str) []str in regi
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
 
-  sql := if workspace.len > 0 {
-    `SELECT id FROM runs
+  sql := `SELECT id FROM runs
+     WHERE archived = 0 AND pinned = 0 AND thread_kind != 'subagent'
+       AND status IN ('completed', 'failed', 'cancelled', 'rejected')`
+  if workspace.len > 0 {
+    sql = `SELECT id FROM runs
      WHERE archived = 0 AND pinned = 0 AND thread_kind != 'subagent'
        AND workspace = ?1
-       AND status IN ('completed', 'failed', 'cancelled', 'rejected')`
-  } else {
-    `SELECT id FROM runs
-     WHERE archived = 0 AND pinned = 0 AND thread_kind != 'subagent'
        AND status IN ('completed', 'failed', 'cancelled', 'rejected')`
   }
   prep_sel := sq_prepare(eng.db, sql) catch {
@@ -2476,7 +2497,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   prep_clr := sq_prepare(
     eng.db,
     "UPDATE run_steps SET status = 'completed', finished_at = ?1 WHERE run_id = ?2 AND step_id LIKE 'step-t%' AND status = 'running'",
-  ) catch { break sqlite.Prepared{} }
+  ) catch (.{})
   if prep_clr.statement.handle != nil {
     stmt_clr := prep_clr.statement
     sqlite.run(&stmt_clr, now, run_id) catch {}
@@ -2486,7 +2507,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   prep_upd := sq_prepare(
     eng.db,
     "UPDATE runs SET status = 'running', archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
-  ) catch { break sqlite.Prepared{} }
+  ) catch (.{})
   if prep_upd.statement.handle != nil {
     stmt_upd := prep_upd.statement
     sqlite.run(&stmt_upd, now, run_id) catch {}
@@ -2679,7 +2700,7 @@ fn delete_run_db(eng: *Engine, run_id: str) bool {
 }
 
 fn read_run_row(stmt: *sqlite.Statement) RunRecord in region {
-  return RunRecord{
+  return .{
     id: sq_text(stmt, 0),
     workspace: sq_text(stmt, 1),
     workflow_name: sq_text(stmt, 2),
@@ -2727,12 +2748,11 @@ fn read_run_row(stmt: *sqlite.Statement) RunRecord in region {
 fn read_step_row(stmt: *sqlite.Statement) StepRecord in region {
   empty_needs: []str
   needs_raw := sqlite.bytes(stmt, 6)
-  needs := if needs_raw.len > 2 {
-    json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
-  } else {
-    empty_needs
+  needs := empty_needs
+  if needs_raw.len > 2 {
+    needs = json.unmarshal_bytes<[]str>(needs_raw) catch empty_needs
   }
-  return StepRecord{
+  return .{
     run_id: sq_text(stmt, 0),
     step_id: sq_text(stmt, 1),
     title: sq_text(stmt, 2),
@@ -2761,8 +2781,11 @@ fn read_step_row(stmt: *sqlite.Statement) StepRecord in region {
 fn read_event_row(stmt: *sqlite.Statement) EventRecord in region {
   k_raw := sqlite.bytes(stmt, 3)
   k_static := intern_event_kind(#cast(str, k_raw))
-  k_str := if k_static.len > 0 { k_static } else { #clone(#cast(str, k_raw)) }
-  return EventRecord{
+  k_str := k_static
+  if !(k_static.len > 0) {
+    k_str = #clone(#cast(str, k_raw))
+  }
+  return .{
     id: sqlite.integer(stmt, 0),
     run_id: sq_text(stmt, 1),
     step_id: sq_text(stmt, 2),
@@ -2868,8 +2891,14 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   rows: [..]StepRecord
-  sql := if tail_limit > 0 {
-    `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+  sql := `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
+            command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
+            started_at, finished_at, seq
+     FROM run_steps
+     WHERE run_id = ?1
+     ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`
+  if tail_limit > 0 {
+    sql = `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
             command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
             started_at, finished_at, seq
      FROM (
@@ -2882,13 +2911,6 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
        LIMIT ?2
      )
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, _rid ASC`
-  } else {
-    `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
-            command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
-            started_at, finished_at, seq
-     FROM run_steps
-     WHERE run_id = ?1
-     ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`
   }
   prep := sq_prepare(eng.db, sql) catch { return rows[..] }
   stmt := prep.statement
@@ -2936,16 +2958,15 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   max_take := #cast(usize, limit)
   if max_take > 4096 { max_take = 4096 }
   rows: [..]EventRecord
-  sql := if after_id == 0 {
-    `SELECT id, run_id, step_id, kind, text, ts FROM (
+  sql := "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
+  if after_id == 0 {
+    sql = `SELECT id, run_id, step_id, kind, text, ts FROM (
        SELECT id, run_id, step_id, kind, text, ts
        FROM events
        WHERE run_id = ?1 AND kind NOT IN ('chunk', 'run_synced', 'queued_updated')
        ORDER BY id DESC
        LIMIT ?2
      ) ORDER BY id ASC`
-  } else {
-    "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
   }
   prep := sq_prepare(eng.db, sql) catch { return rows[..] }
   stmt := prep.statement
@@ -3018,7 +3039,10 @@ fn ring_read_after_into_locked(
     if item.id > after_id {
       seen += 1
       k_static := intern_event_kind(item.kind)
-      k_str := if k_static.len > 0 { k_static } else { tb_str(tb, item.kind) }
+      k_str := k_static
+      if !(k_static.len > 0) {
+        k_str = tb_str(tb, item.kind)
+      }
       ev := EventRecord{
         id: item.id,
         run_id: tb_str(tb, item.run_id),
@@ -3109,24 +3133,42 @@ fn ring_read_after_checked(
     return res1
   }
   if total == 0 || (total <= rcap && need <= tcap) { return res1 }
-  rcap2 := if total > rcap { total + 8 } else { rcap }
-  tcap2 := if need > tcap { need + 2048 } else { tcap }
+  rcap2 := rcap
+  if total > rcap {
+    rcap2 = total + 8
+  }
+  tcap2 := tcap
+  if need > tcap {
+    tcap2 = need + 2048
+  }
   res2 := ring_read_after_attempt(eng, after_id, limit, rcap2, tcap2, false, check_wrap, &total, &need, &wrapped)
   if wrapped {
     out_fallback.* = true
     return res2
   }
   if total == 0 || (total <= rcap2 && need <= tcap2) { return res2 }
-  rcap3 := if total > rcap2 { total + 16 } else { rcap2 }
-  tcap3 := if need > tcap2 { need + 8192 } else { tcap2 }
+  rcap3 := rcap2
+  if total > rcap2 {
+    rcap3 = total + 16
+  }
+  tcap3 := tcap2
+  if need > tcap2 {
+    tcap3 = need + 8192
+  }
   res3 := ring_read_after_attempt(eng, after_id, limit, rcap3, tcap3, false, check_wrap, &total, &need, &wrapped)
   if wrapped {
     out_fallback.* = true
     return res3
   }
   if total == 0 || (total <= rcap3 && need <= tcap3) { return res3 }
-  rcap4 := if total > rcap3 { total + 32 } else { rcap3 }
-  tcap4 := if need > tcap3 { need + 32768 } else { tcap3 }
+  rcap4 := rcap3
+  if total > rcap3 {
+    rcap4 = total + 32
+  }
+  tcap4 := tcap3
+  if need > tcap3 {
+    tcap4 = need + 32768
+  }
   res4 := ring_read_after_attempt(eng, after_id, limit, rcap4, tcap4, true, check_wrap, &total, &need, &wrapped)
   if wrapped || (total > 0 && res4.len == 0) {
     out_fallback.* = true
@@ -3219,7 +3261,7 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
   sqlite.query(&stmt) catch { return rows[..] }
   defer sqlite.done(&stmt)
   for sqlite.next(&stmt) catch false {
-    #push(&rows, ScheduleRecord{
+    #push(&rows, .{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       workspace: sq_text(&stmt, 2),
@@ -3271,7 +3313,7 @@ fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleR
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   try sqlite.run(&stmt, id, name, ws, wf, prov, req.model, req.prompt, cwd, mins, next_at, now)
-  return ScheduleRecord{
+  return .{
     id: id,
     name: name,
     workspace: ws,
@@ -3306,7 +3348,12 @@ fn set_schedule_enabled_db(eng: *Engine, id: str, enabled: bool) bool {
   now := unix_ms()
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  en_int: i64 = if enabled { 1 } else { 0 }
+  en_int: i64
+  if enabled {
+    en_int = 1
+  } else {
+    en_int = 0
+  }
   prep := sq_prepare(
     eng.db,
     "UPDATE schedules SET enabled = ?1, next_run_at = CASE WHEN ?1 = 1 THEN ?2 + interval_mins * 60000 ELSE next_run_at END WHERE id = ?3",
@@ -3369,7 +3416,7 @@ fn set_step_op_id(eng: *Engine, run_id: str, step_id: str, op_id: str) {
 // CONNECTIONS STORE (Providers, MCP Servers, Remote Machines, Webhooks)
 // ============================================================
 fn read_connection_row(stmt: *sqlite.Statement) ConnectionRecord in region {
-  return ConnectionRecord{
+  return .{
     id: sq_text(stmt, 0),
     kind: sq_text(stmt, 1),
     name: sq_text(stmt, 2),
@@ -3494,7 +3541,7 @@ fn upsert_connection_db(eng: *Engine, req: *const UpsertConnectionRequest) Conne
     now,
     now,
   )
-  return ConnectionRecord{
+  return .{
     id: id,
     kind: kind,
     name: name,
@@ -3596,7 +3643,7 @@ fn secret_raw_or_fallback(key: str, fallback: str) str in region {
 }
 
 fn default_app_settings() AppSettings {
-  return AppSettings{
+  return .{
     vcs_preferred: "auto",
     vcs_auto_cleanup: true,
     default_mode: "default",
@@ -3623,9 +3670,7 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
     0,
   )
   if cached_json.len > 0 {
-    parsed := json.unmarshal<AppSettings>(cached_json) catch {
-      break AppSettings{}
-    }
+    parsed := json.unmarshal<AppSettings>(cached_json) catch (.{})
     if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 { return parsed }
   }
   out := default_app_settings()
@@ -3699,10 +3744,7 @@ fn load_app_settings_impl(eng: *Engine, resolve_op: bool) AppSettings in region 
      WHERE key IN ('telegram_bot_token','discord_webhook_url','github_token','linear_api_key',
                    'gitlab_token','jira_token','discord_bot_token','webhook_trigger_secret')
        AND value != ''`,
-  ) catch {
-    sqlite.checkin(&eng.db_gate)
-    break sqlite.Prepared{}
-  }
+  ) catch (.{})
   if prep.statement.handle != nil {
     stmt := prep.statement
     for sqlite.next(&stmt) catch false {
@@ -3720,8 +3762,8 @@ fn load_app_settings_impl(eng: *Engine, resolve_op: bool) AppSettings in region 
       }
     }
     sqlite.finalize(&stmt)
-    sqlite.checkin(&eng.db_gate)
   }
+  sqlite.checkin(&eng.db_gate)
 
   if resolve_op {
     out.telegram_bot_token = secret_resolve("telegram_bot_token", fb_tg)
@@ -3789,13 +3831,13 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   pct_str := fmt.format_to(pct_buf[..], "{}", pct) catch "80"
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  _ = sqlite.execute(eng.db, "BEGIN IMMEDIATE") catch { return }
+  sqlite.execute(eng.db, "BEGIN IMMEDIATE") catch { return }
   prep := sq_prepare(
     eng.db,
     `INSERT INTO app_settings(key, value, updated_at) VALUES(?1, ?2, ?3)
      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
   ) catch {
-    _ = sqlite.execute(eng.db, "ROLLBACK") catch {}
+    sqlite.execute(eng.db, "ROLLBACK") catch {}
     return
   }
   stmt := prep.statement
@@ -3846,8 +3888,8 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "auto_compact_enabled", bool_str(s.auto_compact_enabled), now) catch {}
   sqlite.run(&stmt, "auto_compact_pct", pct_str, now) catch {}
   sqlite.run(&stmt, "auto_compact_idle", bool_str(s.auto_compact_idle), now) catch {}
-  _ = sqlite.execute(eng.db, "COMMIT") catch {
-    _ = sqlite.execute(eng.db, "ROLLBACK") catch {}
+  sqlite.execute(eng.db, "COMMIT") catch {
+    sqlite.execute(eng.db, "ROLLBACK") catch {}
   }
   invalidate_app_settings_cache(eng)
 }
@@ -3943,7 +3985,7 @@ fn wake_due_snoozed_runs(eng: *Engine, now_ms: i64) []DueSnoozeRun in region {
     return out[..]
   }
   for sqlite.next(&stmt) catch false {
-    #push(&out, DueSnoozeRun{
+    #push(&out, .{
       id: sq_text(&stmt, 0),
       status: sq_text(&stmt, 1),
       auto_resume: sqlite.integer(&stmt, 2) != 0,
@@ -3995,23 +4037,19 @@ fn create_run_prompt_db(eng: *Engine, run_id: str, req: *const CreatePromptReque
   if req.is_secret { sec_int = 1 }
 
   sqlite.checkout(&eng.db_gate)
-  prep_ok := true
   prep := sq_prepare(
     eng.db,
     `INSERT INTO run_prompts (id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '', ?7, ?8, 0)`,
-  ) catch {
-    prep_ok = false
-    break sqlite.Prepared{}
-  }
-  if prep_ok {
+  ) catch (.{})
+  if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, pid, run_id, req.step_id, title, req.description, spec, sec_int, now) catch {}
     sqlite.finalize(&stmt)
   }
   sqlite.checkin(&eng.db_gate)
 
-  return RunPromptRecord{
+  return .{
     id: pid,
     run_id: run_id,
     step_id: req.step_id,
@@ -4033,11 +4071,11 @@ fn get_run_prompt_db(eng: *Engine, run_id: str, prompt_id: str) RunPromptRecord 
     eng.db,
     `SELECT id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at
      FROM run_prompts WHERE id = ?1 AND run_id = ?2 LIMIT 1`,
-  ) catch { return RunPromptRecord{} }
+  ) catch { return .{} }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
-  if !(sqlite.first(&stmt, prompt_id, run_id) catch false) { return RunPromptRecord{} }
-  return RunPromptRecord{
+  if !(sqlite.first(&stmt, prompt_id, run_id) catch false) { return .{} }
+  return .{
     id: sq_text(&stmt, 0),
     run_id: sq_text(&stmt, 1),
     step_id: sq_text(&stmt, 2),
@@ -4086,8 +4124,13 @@ fn list_run_prompts_db(eng: *Engine, run_id: str) []RunPromptRecord in region {
   for (sqlite.next(&stmt) catch false) && rows.len < 64 {
     is_sec := sqlite.integer(&stmt, 8) != 0
     st := sq_text(&stmt, 6)
-    resp := if is_sec && st == "answered" { `{"redacted":true}` } else { sq_text(&stmt, 7) }
-    #push(&rows, RunPromptRecord{
+    resp := ""
+    if is_sec && st == "answered" {
+      resp = `{"redacted":true}`
+    } else {
+      resp = sq_text(&stmt, 7)
+    }
+    #push(&rows, .{
       id: sq_text(&stmt, 0),
       run_id: sq_text(&stmt, 1),
       step_id: sq_text(&stmt, 2),
@@ -4113,16 +4156,12 @@ fn answer_run_prompt_db(
 ) RunPromptRecord in region {
   now := unix_ms()
   sqlite.checkout(&eng.db_gate)
-  prep_ok := true
   prep := sq_prepare(
     eng.db,
     `UPDATE run_prompts SET status = ?1, response_json = ?2, answered_at = ?3
      WHERE id = ?4 AND run_id = ?5 AND status = 'pending'`,
-  ) catch {
-    prep_ok = false
-    break sqlite.Prepared{}
-  }
-  if prep_ok {
+  ) catch (.{})
+  if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, status, response_json, now, prompt_id, run_id) catch {}
     sqlite.finalize(&stmt)
@@ -4213,11 +4252,11 @@ fn sync_imported_prompts_db(
   same := existing.len == prompts.len
   if same {
     for p in prompts {
-      ex_idx := ex_by_id[p.id] catch {
+      ex_idx := ex_by_id[p.id] catch existing.len
+      if ex_idx >= existing.len {
         same = false
-        break 0
+        break
       }
-      if !same { break }
       ex := existing[ex_idx]
       if !(ex.step_id == p.step_id &&
           ex.title == p.title &&
@@ -4333,31 +4372,23 @@ fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path:
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   if viewed {
-    prep_ok := true
     prep := sq_prepare(
       eng.db,
       `INSERT INTO pr_files_viewed (repo_dir, pr_number, file_path, viewed_at)
        VALUES (?1, ?2, ?3, ?4)
        ON CONFLICT(repo_dir, pr_number, file_path) DO UPDATE SET viewed_at = excluded.viewed_at`,
-    ) catch {
-      prep_ok = false
-      break sqlite.Prepared{}
-    }
-    if prep_ok {
+    ) catch (.{})
+    if prep.statement.handle != nil {
       stmt := prep.statement
       sqlite.run(&stmt, repo_dir, pr_number, file_path, unix_ms()) catch {}
       sqlite.finalize(&stmt)
     }
   } else {
-    prep_ok := true
     prep := sq_prepare(
       eng.db,
       "DELETE FROM pr_files_viewed WHERE repo_dir = ?1 AND pr_number = ?2 AND file_path = ?3",
-    ) catch {
-      prep_ok = false
-      break sqlite.Prepared{}
-    }
-    if prep_ok {
+    ) catch (.{})
+    if prep.statement.handle != nil {
       stmt := prep.statement
       sqlite.run(&stmt, repo_dir, pr_number, file_path) catch {}
       sqlite.finalize(&stmt)
@@ -4387,7 +4418,7 @@ fn list_board_notes_db(eng: *Engine, run_id: str) []BoardNoteRecord in region {
   defer sqlite.done(&stmt)
   rows: [..]BoardNoteRecord
   for (sqlite.next(&stmt) catch false) && rows.len < 128 {
-    #push(&rows, BoardNoteRecord{
+    #push(&rows, .{
       id: sqlite.integer(&stmt, 0),
       run_id: sq_text(&stmt, 1),
       author: sq_text(&stmt, 2),
@@ -4414,22 +4445,18 @@ fn add_board_note_db(
   t := strings.trim(topic)
   if t.len == 0 { t = "note" }
   sqlite.checkout(&eng.db_gate)
-  prep_ok := true
   prep := sq_prepare(
     eng.db,
     "INSERT INTO board_notes (run_id, author, topic, content, files, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-  ) catch {
-    prep_ok = false
-    break sqlite.Prepared{}
-  }
-  if prep_ok {
+  ) catch (.{})
+  if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, run_id, a, t, content, files, now) catch {}
     sqlite.finalize(&stmt)
   }
   sqlite.checkin(&eng.db_gate)
   emit_event(eng, run_id, "", "board_updated", strings.format("{}: {}", t, a))
-  return BoardNoteRecord{
+  return .{
     id: now,
     run_id: run_id,
     author: a,
@@ -4453,7 +4480,7 @@ fn get_project_memory_db(eng: *Engine, workspace: str) ProjectMemoryRecord in re
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if !(sqlite.first(&stmt, ws) catch false) { return out }
-  return ProjectMemoryRecord{
+  return .{
     workspace: sq_text(&stmt, 0),
     cwd: sq_text(&stmt, 1),
     content: sq_text(&stmt, 2),
@@ -4471,7 +4498,6 @@ fn upsert_project_memory_db(
   if ws.len == 0 { ws = "home" }
   now := unix_ms()
   sqlite.checkout(&eng.db_gate)
-  prep_ok := true
   prep := sq_prepare(
     eng.db,
     `INSERT INTO project_memory (workspace, cwd, content, updated_at)
@@ -4480,17 +4506,14 @@ fn upsert_project_memory_db(
        cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE project_memory.cwd END,
        content = excluded.content,
        updated_at = excluded.updated_at`,
-  ) catch {
-    prep_ok = false
-    break sqlite.Prepared{}
-  }
-  if prep_ok {
+  ) catch (.{})
+  if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, ws, cwd, content, now) catch {}
     sqlite.finalize(&stmt)
   }
   sqlite.checkin(&eng.db_gate)
-  return ProjectMemoryRecord{
+  return .{
     workspace: ws,
     cwd: cwd,
     content: content,
@@ -4540,7 +4563,7 @@ fn list_workspace_summaries_db(eng: *Engine) []WorkspaceSummaryItem in region {
   defer sqlite.done(&stmt)
   rows: [..]WorkspaceSummaryItem
   for (sqlite.next(&stmt) catch false) && rows.len < 64 {
-    #push(&rows, WorkspaceSummaryItem{
+    #push(&rows, .{
       workspace: sq_text(&stmt, 0),
       cwd: sq_text(&stmt, 1),
       active_runs: #cast(u64, sqlite.integer(&stmt, 2)),
@@ -4561,7 +4584,6 @@ fn promote_run_to_project_db(
   ws := strings.trim(target_ws)
   cwd := strings.trim(target_cwd)
   sqlite.checkout(&eng.db_gate)
-  prep_ok := true
   prep := sq_prepare(
     eng.db,
     `UPDATE runs
@@ -4571,11 +4593,8 @@ fn promote_run_to_project_db(
          cwd = CASE WHEN ?2 != '' THEN ?2 ELSE cwd END,
          updated_at = ?3
      WHERE id = ?4`,
-  ) catch {
-    prep_ok = false
-    break sqlite.Prepared{}
-  }
-  if prep_ok {
+  ) catch (.{})
+  if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, ws, cwd, now, run_id) catch {}
     sqlite.finalize(&stmt)
@@ -4644,7 +4663,7 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
      LIMIT 32`,
   ) catch {
     sqlite.checkin(&eng.db_gate)
-    return AnalyticsResponse{
+    return .{
       total_runs: 0,
       total_cost_micros: usage.cost_micros,
       total_input_tokens: usage.input_tokens,
@@ -4658,7 +4677,7 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
   for (sqlite.next(&stmt) catch false) && pbuf.len < 32 {
     tot := #cast(u64, sqlite.integer(&stmt, 1))
     total_runs += tot
-    #push(&pbuf, ProviderMetricItem{
+    #push(&pbuf, .{
       provider: sq_text(&stmt, 0),
       total_runs: tot,
       completed_runs: #cast(u64, sqlite.integer(&stmt, 2)),
@@ -4673,7 +4692,7 @@ fn get_analytics_db(eng: *Engine) AnalyticsResponse in region {
   sqlite.finalize(&stmt)
   sqlite.checkin(&eng.db_gate)
 
-  return AnalyticsResponse{
+  return .{
     total_runs: total_runs,
     total_cost_micros: usage.cost_micros,
     total_input_tokens: usage.input_tokens,

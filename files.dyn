@@ -2,8 +2,8 @@
 
 use "core/io"
 use "core/slice"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/sync"
@@ -45,7 +45,12 @@ fn canonical_path(path: str) str in region {
     end := start
     for end < pending.len && pending[end] != '/' { end += 1 }
     seg := pending[start..end]
-    rest := if end < pending.len { pending[(end + 1)..] } else { "" }
+    rest := ""
+    if end < pending.len {
+      rest = pending[(end + 1)..]
+    } else {
+      rest = ""
+    }
 
     if seg == "." {
       pending = rest
@@ -81,10 +86,10 @@ fn canonical_path(path: str) str in region {
       } else {
         cur_len = prev_len
       }
-      pending = if rest.len > 0 {
-        strings.format("{}/{}", target, rest)
+      if rest.len > 0 {
+        pending = strings.format("{}/{}", target, rest)
       } else {
-        target
+        pending = target
       }
       continue
     }
@@ -121,7 +126,7 @@ fn canonical_parent_path_depth(path: str, depth: usize) str in region {
     cur = strings.format("{}/{}", trim_trailing_slash(cwd), cur)
   }
   for cur.len > 1 {
-    linfo := fs.link_metadata(cur) catch fs.Metadata{}
+    linfo := fs.link_metadata(cur) catch (.{})
     if fs.is_symbolic_link(linfo) {
       target := fs.read_link(cur) catch { return "" }
       if target.len == 0 { return "" }
@@ -140,7 +145,12 @@ fn canonical_parent_path_depth(path: str, depth: usize) str in region {
     if idx < 0 { break }
     tail := cur[(#cast(usize, idx) + 1)..]
     if tail == ".." { return "" }
-    parent := if idx == 0 { "/" } else { cur[..#cast(usize, idx)] }
+    parent := ""
+    if idx == 0 {
+      parent = "/"
+    } else {
+      parent = cur[..#cast(usize, idx)]
+    }
     resolved := canonical_path(parent)
     if resolved.len > 0 { return resolved }
     cur = parent
@@ -469,7 +479,7 @@ fn collect_tree_recursive(
       if rel_prefix.len > 0 {
         rel = strings.format("{}/{}", rel_prefix, entry.name)
       }
-      out[count.*] = FileTreeEntry{
+      out[count.*] = .{
         path: rel,
         name: entry.name,
         is_dir: is_dir,
@@ -506,7 +516,7 @@ fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in regi
   if check_len > 512 { check_len = 512 }
   for i in 0..check_len {
     if raw[i] == 0 {
-      return FileReadResponse{
+      return .{
         path: rel_path,
         size: raw.len,
         binary: true,
@@ -514,7 +524,7 @@ fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in regi
       }
     }
   }
-  return FileReadResponse{
+  return .{
     path: rel_path,
     size: raw.len,
     binary: false,
@@ -528,32 +538,32 @@ fn write_project_file(
   content: str,
 ) FileWriteResponse in region {
   if !is_safe_rel_path(rel_path) || is_sensitive_rel_path(rel_path) {
-    return FileWriteResponse{ ok: false, path: rel_path, error: "Invalid or protected relative file path" }
+    return .{ ok: false, path: rel_path, error: "Invalid or protected relative file path" }
   }
   base := root
   if base.len == 0 { base = "." }
   full := strings.format("{}/{}", base, rel_path)
   if !is_path_within(base, full) {
-    return FileWriteResponse{ ok: false, path: rel_path, error: "Path resolves outside workspace root" }
+    return .{ ok: false, path: rel_path, error: "Path resolves outside workspace root" }
   }
   canon_parent := canonical_parent_path(full)
   if is_sensitive_canon_path(canon_parent) {
-    return FileWriteResponse{ ok: false, path: rel_path, error: "Refusing to write to protected path" }
+    return .{ ok: false, path: rel_path, error: "Refusing to write to protected path" }
   }
   // Reject writing directly through an existing symlink
-  linfo := fs.link_metadata(full) catch fs.Metadata{}
+  linfo := fs.link_metadata(full) catch (.{})
   if fs.is_symbolic_link(linfo) {
-    return FileWriteResponse{ ok: false, path: rel_path, error: "Refusing to write through symbolic link" }
+    return .{ ok: false, path: rel_path, error: "Refusing to write through symbolic link" }
   }
   tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
   fs.write_atomic_text(full, tmp_full, content) catch err {
-    return FileWriteResponse{
+    return .{
       ok: false,
       path: rel_path,
       error: strings.format("Failed writing file: {}", err),
     }
   }
-  return FileWriteResponse{
+  return .{
     ok: true,
     path: rel_path,
     size: content.len,
@@ -563,7 +573,7 @@ fn write_project_file(
 
 fn search_project_files(root: str, query: str) FileSearchResponse in region {
   q := strings.trim(query)
-  if q.len == 0 { return FileSearchResponse{ query: "", truncated: false } }
+  if q.len == 0 { return .{ query: "", truncated: false } }
   dir := root
   if dir.len == 0 { dir = "." }
 
@@ -583,7 +593,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
       q,
       ".",
     ]
-    cap := run_lab_cmd(rg_exe, argv[..], dir) catch { break CmdCaptured{} }
+    cap := run_lab_cmd(rg_exe, argv[..], dir) catch (.{})
     raw_out = cap.output
   } else {
     grep_exe := process.find_executable("grep") catch ""
@@ -599,7 +609,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
         q,
         ".",
       ]
-      cap := run_lab_cmd(grep_exe, argv[..], dir) catch { break CmdCaptured{} }
+      cap := run_lab_cmd(grep_exe, argv[..], dir) catch (.{})
       raw_out = cap.output
     }
   }
@@ -628,7 +638,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
     ln := parse_u64_simple(ln_str)
     snippet := strings.trim(rest[second_colon + 1..])
     if snippet.len > 220 { snippet = snippet[..220] }
-    hits_buf[hit_count] = FileSearchHit{
+    hits_buf[hit_count] = .{
       path: rel,
       line: ln,
       text: snippet,
@@ -636,7 +646,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
     hit_count += 1
   }
 
-  return FileSearchResponse{
+  return .{
     query: q,
     hits: hits_buf[..hit_count],
     truncated: truncated,
@@ -657,7 +667,7 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   if dir.len == 0 { dir = "." }
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
   branch := strings.trim(run_git_capture(dir, branch_args[..]))
-  if branch.len == 0 { return GitDiffStatResponse{ is_repo: false } }
+  if branch.len == 0 { return .{ is_repo: false } }
   num_args: [3]str = ["diff", "HEAD", "--numstat"]
   num_raw := run_git_capture(dir, num_args[..])
   files: u64 = 0
@@ -676,7 +686,7 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
       }
     }
   }
-  return GitDiffStatResponse{
+  return .{
     is_repo: true,
     branch: branch,
     files: files,
@@ -708,7 +718,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
 
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
   branch := strings.trim(run_git_capture(dir, branch_args[..]))
-  if branch.len == 0 { return GitOverviewResponse{ is_repo: false, branch: "", diff: "" } }
+  if branch.len == 0 { return .{ is_repo: false, branch: "", diff: "" } }
 
   status_args: [2]str = ["status", "--porcelain=v1"]
   status_raw := run_git_capture(dir, status_args[..])
@@ -721,7 +731,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
     code := strings.trim(line[..2])
     path := strings.trim(line[3..])
     if path.len == 0 { continue }
-    changed_buf[changed_cnt] = GitChangedFile{ status: code, path: path }
+    changed_buf[changed_cnt] = .{ status: code, path: path }
     changed_cnt += 1
   }
 
@@ -745,7 +755,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
     if line.len == 0 || commit_cnt >= commit_buf.len { continue }
     parts := strings.split(line, "\t")
     if parts.len >= 4 {
-      commit_buf[commit_cnt] = GitCommitInfo{
+      commit_buf[commit_cnt] = .{
         hash: parts[0],
         subject: parts[1],
         when: parts[2],
@@ -755,7 +765,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
     }
   }
 
-  return GitOverviewResponse{
+  return .{
     is_repo: true,
     branch: branch,
     diff_label: diff_label,
@@ -819,7 +829,12 @@ fn normalize_pr_list_limit(raw: str) i64 {
 
 fn pr_cache_list_key_opts(raw_dir: str, state: str, limit: i64) str in region {
   st := normalize_pr_list_state(state)
-  lim := if limit < 1 { 1 } else if limit > 100 { 100 } else { limit }
+  lim := limit
+  if limit < 1 {
+    lim = 1
+  } else if limit > 100 {
+    lim = 100
+  }
   return strings.format("list:{}\t{}\t{}", pr_cache_canon_dir(raw_dir), st, lim)
 }
 
@@ -952,9 +967,9 @@ fn invalidate_pr_cache() {
 
 fn parse_github_pr_list_json(raw: str) PrListResponse in region {
   root := json.parse(raw) catch {
-    return PrListResponse{ available: true, error: "Failed to parse gh pr list JSON" }
+    return .{ available: true, error: "Failed to parse gh pr list JSON" }
   }
-  if !json.is_array(root) { return PrListResponse{ available: true } }
+  if !json.is_array(root) { return .{ available: true } }
   n := json.count(root)
   items := #alloc([]PrSummary, n)
   for i in 0..n {
@@ -962,7 +977,12 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
     author_obj := json.object_get(item, "author")
     num_val := json.object_get(item, "number")
     draft_val := json.object_get(item, "isDraft")
-    num_txt := if num_val != nil { num_val.text } else { "" }
+    num_txt := ""
+    if num_val != nil {
+      num_txt = num_val.text
+    } else {
+      num_txt = ""
+    }
 
     rollup := json.object_get(item, "statusCheckRollup")
     pass_cnt: i64 = 0
@@ -989,7 +1009,7 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
 
     lbls := parse_issue_labels(json.object_get(item, "labels"), "name")
 
-    items[i] = PrSummary{
+    items[i] = .{
       number: num_txt,
       title: json_str(item, "title"),
       state: json_str(item, "state"),
@@ -1008,18 +1028,21 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
       labels: lbls,
     }
   }
-  return PrListResponse{ available: true, prs: items }
+  return .{ available: true, prs: items }
 }
 
 fn list_github_prs_opts(cwd: str, raw_state: str, raw_limit: i64) PrListResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   gh_b := process.find_executable("gh") catch ""
-  if gh_b.len == 0 {
-    return PrListResponse{ available: false, error: "`gh` CLI not found on PATH" }
-  }
+  if gh_b.len == 0 { return .{ available: false, error: "`gh` CLI not found on PATH" } }
   st := normalize_pr_list_state(raw_state)
-  lim := if raw_limit < 1 { 1 } else if raw_limit > 100 { 100 } else { raw_limit }
+  lim := raw_limit
+  if raw_limit < 1 {
+    lim = 1
+  } else if raw_limit > 100 {
+    lim = 100
+  }
   lim_str := strings.format("{}", lim)
   argv: [9]str = [
     gh_b,
@@ -1033,12 +1056,12 @@ fn list_github_prs_opts(cwd: str, raw_state: str, raw_limit: i64) PrListResponse
     "number,title,state,author,headRefName,baseRefName,url,updatedAt,isDraft,statusCheckRollup,labels,reviewDecision,mergeable",
   ]
   cap := run_lab_cmd(gh_b, argv[..], dir) catch err {
-    return PrListResponse{ available: false, error: strings.format("gh failed: {}", err) }
+    return .{ available: false, error: strings.format("gh failed: {}", err) }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
-    return PrListResponse{ available: true, error: msg }
+    return .{ available: true, error: msg }
   }
   return parse_github_pr_list_json(cap.output)
 }
@@ -1249,9 +1272,9 @@ fn curl_escape_cfg_val(v: str) str in region {
 }
 
 fn write_private_curl_cfg(cfg_text: str) str in region {
-  _ = fs.make_directory_all(".duet") catch {}
-  _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
-    _ = fs.make_directory_all(".duet/tmp") catch {}
+  fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet/tmp", 0o700) catch {
+    fs.make_directory_all(".duet/tmp") catch {}
   }
   path := strings.format(".duet/tmp/curl-{}.cfg", generate_random_hex(12))
   if !write_private_text(path, cfg_text) { return "" }
@@ -1277,12 +1300,12 @@ fn spawn_detached_no_zombie(exe: str, argv: []str) !io.IoErr {
     child := try process.spawn(
       sh_bin,
       sh_argv[..(argv.len + 4)],
-      process.Options{
+      .{
         environment: env,
         group: true,
       },
     )
-    _ = process.wait(child, false) catch process.Exit{}
+    _ = process.wait(child, false) catch (.{})
     process.close(child)
   }
 }
@@ -1290,9 +1313,9 @@ fn spawn_detached_no_zombie(exe: str, argv: []str) !io.IoErr {
 fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  if !is_safe_pr_target(number) { return PrDetailResponse{ error: "Invalid PR number or URL" } }
+  if !is_safe_pr_target(number) { return .{ error: "Invalid PR number or URL" } }
   gh_b := process.find_executable("gh") catch ""
-  if gh_b.len == 0 { return PrDetailResponse{ error: "`gh` CLI not found on PATH" } }
+  if gh_b.len == 0 { return .{ error: "`gh` CLI not found on PATH" } }
   view_argv6: [6]str = [
     gh_b,
     "pr",
@@ -1302,18 +1325,21 @@ fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
     "number,title,body,state,headRefName,baseRefName,url,additions,deletions,changedFiles,author",
   ]
   vcap := run_lab_cmd(gh_b, view_argv6[..], dir) catch err {
-    return PrDetailResponse{ error: strings.format("gh pr view failed: {}", err) }
+    return .{ error: strings.format("gh pr view failed: {}", err) }
   }
-  if vcap.exit.code != 0 { return PrDetailResponse{ error: strings.trim(vcap.errors) } }
+  if vcap.exit.code != 0 { return .{ error: strings.trim(vcap.errors) } }
   root := json.parse(vcap.output) catch {
-    return PrDetailResponse{ error: "Failed to parse gh pr view JSON" }
+    return .{ error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
   diff_argv: [4]str = [gh_b, "pr", "diff", number]
-  dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch { break CmdCaptured{} }
+  dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch (.{})
   num_node := json.object_get(root, "number")
-  num_out := if num_node != nil { num_node.text } else { number }
-  return PrDetailResponse{
+  num_out := number
+  if num_node != nil {
+    num_out = num_node.text
+  }
+  return .{
     number: num_out,
     title: json_str(root, "title"),
     body: json_str(root, "body"),
@@ -1339,7 +1365,7 @@ fn strip_quotes(val: str) str {
 fn parse_skill_frontmatter(raw: str, fallback_name: str) SkillInfo {
   name := fallback_name
   desc: str = ""
-  if !strings.starts_with(raw, "---") { return SkillInfo{ name: name, description: desc } }
+  if !strings.starts_with(raw, "---") { return .{ name: name, description: desc } }
   // Scan lines inside frontmatter block.
   pos: usize = 0
   seen_open := false
@@ -1363,7 +1389,7 @@ fn parse_skill_frontmatter(raw: str, fallback_name: str) SkillInfo {
       if v.len > 0 { desc = v }
     }
   }
-  return SkillInfo{ name: name, description: desc }
+  return .{ name: name, description: desc }
 }
 
 fn skill_already_present(items: []SkillInfo, count: usize, name: str) bool {
@@ -1381,7 +1407,12 @@ fn scan_skills_dir(
   count: *usize,
 ) in region {
   entries := fs.list(base_dir) catch { return }
-  canon_base := if restrict_to_base { canonical_path(base_dir) } else { "" }
+  canon_base := ""
+  if restrict_to_base {
+    canon_base = canonical_path(base_dir)
+  } else {
+    canon_base = ""
+  }
   if restrict_to_base && canon_base.len == 0 { return }
   for entry in entries {
     if count.* >= out.len { return }
@@ -1401,7 +1432,7 @@ fn scan_skills_dir(
     raw := read_text_capped(skill_md, 128 * KiB) catch { continue }
     parsed := parse_skill_frontmatter(raw, entry.name)
     if skill_already_present(out, count.*, parsed.name) { continue }
-    out[count.*] = SkillInfo{
+    out[count.*] = .{
       name: #clone(parsed.name),
       description: #clone(parsed.description),
       source: source_label,
@@ -1437,7 +1468,7 @@ fn read_skill_by_name(cwd: str, name: str) SkillReadResponse!io.IoErr in region 
   for s in skills {
     if s.name == name {
       raw := try read_text_capped(s.path, 256 * KiB)
-      return SkillReadResponse{
+      return .{
         name: s.name,
         description: s.description,
         source: s.source,
@@ -1487,7 +1518,12 @@ fn scan_commands_dir(
   count: *usize,
 ) in region {
   entries := fs.list(base_dir) catch { return }
-  canon_base := if restrict_to_base { canonical_path(base_dir) } else { "" }
+  canon_base := ""
+  if restrict_to_base {
+    canon_base = canonical_path(base_dir)
+  } else {
+    canon_base = ""
+  }
   if restrict_to_base && canon_base.len == 0 { return }
   for entry in entries {
     if count.* >= out.len { return }
@@ -1511,7 +1547,7 @@ fn scan_commands_dir(
     desc := parsed.description
     if desc.len == 0 { desc = first_meaningful_line(raw) }
     if command_already_present(out, count.*, parsed.name) { continue }
-    out[count.*] = CommandInfo{
+    out[count.*] = .{
       name: #clone(parsed.name),
       description: #clone(desc),
       source: source_label,
@@ -1544,7 +1580,7 @@ fn read_custom_command_by_name(cwd: str, name: str) CommandReadResponse!io.IoErr
   for c in cmds {
     if c.name == name {
       raw := try read_text_capped(c.path, 256 * KiB)
-      return CommandReadResponse{
+      return .{
         name: c.name,
         description: c.description,
         source: c.source,
@@ -1597,27 +1633,23 @@ fn copy_worktree_env_files(repo_root: str, wt_path: str) {
 }
 
 fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo in region {
-  if !is_safe_relay_id(run_id, 128) {
-    return WorktreeInfo{ ok: false, error: "Invalid run_id for worktree" }
-  }
+  if !is_safe_relay_id(run_id, 128) { return .{ ok: false, error: "Invalid run_id for worktree" } }
   dir := repo_dir
   if dir.len == 0 { dir = "." }
   git_b := process.find_executable("git") catch ""
-  if git_b.len == 0 { return WorktreeInfo{ ok: false, error: "git not found on PATH" } }
+  if git_b.len == 0 { return .{ ok: false, error: "git not found on PATH" } }
   // Ensure repo root exists.
   top_argv: [3]str = [git_b, "rev-parse", "--show-toplevel"]
   top_cap := run_lab_cmd(git_b, top_argv[..], dir) catch {
-    return WorktreeInfo{ ok: false, error: "not inside a git repository" }
+    return .{ ok: false, error: "not inside a git repository" }
   }
-  if top_cap.exit.code != 0 {
-    return WorktreeInfo{ ok: false, error: "not inside a git repository" }
-  }
+  if top_cap.exit.code != 0 { return .{ ok: false, error: "not inside a git repository" } }
   repo_root := strings.trim(top_cap.output)
   ensure_duet_git_exclude(git_b, repo_root)
 
   // Prune any stale worktree registrations so parallel thread creation never hits stale locks
   prune_argv: [3]str = [git_b, "worktree", "prune"]
-  _ = run_lab_cmd(git_b, prune_argv[..], repo_root) catch { break CmdCaptured{} }
+  _ = run_lab_cmd(git_b, prune_argv[..], repo_root) catch (.{})
 
   wt_base := strings.format("{}/.duet/worktrees", repo_root)
   fs.make_directory_all(wt_base) catch {}
@@ -1627,7 +1659,7 @@ fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
   branch := strings.format("duet/{}", short)
   // Avoid collision if a previous run reused the same short suffix
   chk_argv: [4]str = [git_b, "rev-parse", "--verify", strings.format("refs/heads/{}", branch)]
-  chk_cap := run_lab_cmd(git_b, chk_argv[..], repo_root) catch { break CmdCaptured{} }
+  chk_cap := run_lab_cmd(git_b, chk_argv[..], repo_root) catch (.{})
   if chk_cap.exit.code == 0 {
     branch = strings.format("duet/{}-{}", short, unix_ms() % 10000)
   }
@@ -1636,26 +1668,24 @@ fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
   bref := strings.trim(base_ref)
   cap := CmdCaptured{}
   if bref.len > 0 {
-    if !is_safe_git_ref_arg(bref) {
-      return WorktreeInfo{ ok: false, error: "Invalid base git ref" }
-    }
+    if !is_safe_git_ref_arg(bref) { return .{ ok: false, error: "Invalid base git ref" } }
     argv8: [8]str = [git_b, "worktree", "add", "-b", branch, "--", wt_path, bref]
     cap = run_lab_cmd(git_b, argv8[..], repo_root) catch err {
-      return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
+      return .{ ok: false, error: strings.format("git worktree add failed: {}", err) }
     }
   } else {
     argv7: [7]str = [git_b, "worktree", "add", "-b", branch, "--", wt_path]
     cap = run_lab_cmd(git_b, argv7[..], repo_root) catch err {
-      return WorktreeInfo{ ok: false, error: strings.format("git worktree add failed: {}", err) }
+      return .{ ok: false, error: strings.format("git worktree add failed: {}", err) }
     }
   }
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = strings.trim(cap.output) }
-    return WorktreeInfo{ ok: false, error: msg }
+    return .{ ok: false, error: msg }
   }
   copy_worktree_env_files(repo_root, wt_path)
-  return WorktreeInfo{ ok: true, path: wt_path, branch: branch }
+  return .{ ok: true, path: wt_path, branch: branch }
 }
 
 fn capture_git_diff_snapshot(cwd: str) str in region {
@@ -1740,16 +1770,14 @@ struct OpenAiWhisperJson {
 
 fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeResponse in region {
   decoded := decode_base64(req.data_base64)
-  if decoded.len == 0 {
-    return VoiceTranscribeResponse{ ok: false, error: "Empty audio recording" }
-  }
+  if decoded.len == 0 { return .{ ok: false, error: "Empty audio recording" } }
   fs.make_directory_all(".duet/uploads") catch {}
   ext: str = "webm"
   if strings.contains(req.mime_type, "wav") { ext = "wav" } else if strings.contains(req.mime_type, "ogg") { ext = "ogg" } else if strings.contains(req.mime_type, "mp4") || strings.contains(req.mime_type, "m4a") { ext = "m4a" } else if strings.contains(req.mime_type, "mpeg") || strings.contains(req.mime_type, "mp3") { ext = "mp3" }
 
   tmp_path := strings.format(".duet/uploads/voice-{}.{}", unix_ms(), ext)
   fs.write_all(tmp_path, decoded) catch err {
-    return VoiceTranscribeResponse{ ok: false, error: strings.format("Failed saving audio: {}", err) }
+    return .{ ok: false, error: strings.format("Failed saving audio: {}", err) }
   }
   defer fs.remove(tmp_path) catch {}
 
@@ -1777,13 +1805,11 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
           "-F", "model=whisper-1",
           "--", "https://api.openai.com/v1/audio/transcriptions",
         ]
-        cap := run_lab_cmd(curl_bin, argv15[..], ".") catch { break CmdCaptured{} }
+        cap := run_lab_cmd(curl_bin, argv15[..], ".") catch (.{})
         if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-          parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch {
-            break OpenAiWhisperJson{}
-          }
+          parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch (.{})
           if strings.trim(parsed.text).len > 0 {
-            return VoiceTranscribeResponse{
+            return .{
               ok: true,
               text: strings.trim(parsed.text),
               engine: "openai-whisper",
@@ -1798,9 +1824,9 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   whisper_cli := process.find_executable("whisper-cli") catch ""
   if whisper_cli.len > 0 {
     argv: [3]str = [whisper_cli, "-nt", tmp_path]
-    cap := run_lab_cmd(whisper_cli, argv[..], ".") catch { break CmdCaptured{} }
+    cap := run_lab_cmd(whisper_cli, argv[..], ".") catch (.{})
     if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-      return VoiceTranscribeResponse{
+      return .{
         ok: true,
         text: strings.trim(cap.output),
         engine: "whisper-cli",
@@ -1811,11 +1837,11 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   whisper_py := process.find_executable("whisper") catch ""
   if whisper_py.len > 0 {
     argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
-    cap := run_lab_cmd(whisper_py, argv[..], ".") catch { break CmdCaptured{} }
+    cap := run_lab_cmd(whisper_py, argv[..], ".") catch (.{})
     if cap.exit.code == 0 {
       out_trim := strings.trim(cap.output)
       if out_trim.len > 0 {
-        return VoiceTranscribeResponse{
+        return .{
           ok: true,
           text: out_trim,
           engine: "whisper",
@@ -1824,7 +1850,7 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
     }
   }
 
-  return VoiceTranscribeResponse{
+  return .{
     ok: false,
     error: "No server transcription engine available (set OPENAI_API_KEY or install whisper-cli). Browser live SpeechRecognition works automatically in Chromium/Chrome.",
   }
@@ -1875,11 +1901,11 @@ fn is_allowed_upload_magic(name: str, data: []const u8) bool in region {
 }
 
 fn save_uploaded_image(name: str, data_b64: str) UploadResponse!io.IoErr in region {
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_all(".duet") catch {}
   }
-  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch {
-    _ = fs.make_directory_all(".duet/uploads") catch {}
+  fs.make_directory_mode(".duet/uploads", 0o700) catch {
+    fs.make_directory_all(".duet/uploads") catch {}
   }
   safe := sanitize_upload_name(name)
   fname := strings.format("{}-{}", unix_ms(), safe)
@@ -1893,7 +1919,7 @@ fn save_uploaded_image(name: str, data_b64: str) UploadResponse!io.IoErr in regi
   if cwd.len > 0 && strings.starts_with(cwd, "/") {
     abs_path = strings.format("{}/{}", cwd, rel_path)
   }
-  return UploadResponse{
+  return .{
     name: fname,
     path: abs_path,
     url: strings.format("/api/uploads/{}", fname),
@@ -1945,7 +1971,7 @@ fn open_file_in_editor(rel_or_abs: str) OpenConfigResponse in region out {
     }
   }
   if chosen_exe.len == 0 {
-    return OpenConfigResponse{
+    return .{
       ok: false,
       path: target,
       error: "no desktop text editor or xdg-open found on PATH",
@@ -1954,14 +1980,14 @@ fn open_file_in_editor(rel_or_abs: str) OpenConfigResponse in region out {
 
   argv: [2]str = [chosen_exe, target]
   spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
-    return OpenConfigResponse{
+    return .{
       ok: false,
       editor: chosen_name,
       path: target,
       error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
-  return OpenConfigResponse{
+  return .{
     ok: true,
     editor: chosen_name,
     path: target,
@@ -1988,7 +2014,7 @@ fn open_file_external(rel_or_abs: str) OpenConfigResponse in region out {
     }
   }
   if chosen_exe.len == 0 {
-    return OpenConfigResponse{
+    return .{
       ok: false,
       path: target,
       error: "no desktop opener (xdg-open/open) found on PATH",
@@ -1996,14 +2022,14 @@ fn open_file_external(rel_or_abs: str) OpenConfigResponse in region out {
   }
   argv: [2]str = [chosen_exe, target]
   spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
-    return OpenConfigResponse{
+    return .{
       ok: false,
       editor: chosen_name,
       path: target,
       error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
-  return OpenConfigResponse{
+  return .{
     ok: true,
     editor: chosen_name,
     path: target,
@@ -2106,7 +2132,7 @@ fn push_unique_project(
   for i in 0..count.* {
     if out[i].path == path { return }
   }
-  out[count.*] = DiscoveredProject{
+  out[count.*] = .{
     name: name,
     path: path,
     vcs: vcs,
@@ -2170,7 +2196,7 @@ fn discover_projects(raw_query: str) ProjectDiscoverResponse in region {
         }
       }
     }
-    return ProjectDiscoverResponse{
+    return .{
       default_parent: def_parent,
       projects: out[..count],
     }
@@ -2189,7 +2215,7 @@ fn discover_projects(raw_query: str) ProjectDiscoverResponse in region {
     }
   }
 
-  return ProjectDiscoverResponse{
+  return .{
     default_parent: def_parent,
     projects: out[..count],
   }
@@ -2197,9 +2223,9 @@ fn discover_projects(raw_query: str) ProjectDiscoverResponse in region {
 
 fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region {
   name := strings.trim(req.name)
-  if name.len == 0 { return CreateProjectResponse{ ok: false, error: "Project name is required" } }
+  if name.len == 0 { return .{ ok: false, error: "Project name is required" } }
   if strings.contains(name, "/") || strings.contains(name, "\\") || strings.contains(name, "..") {
-    return CreateProjectResponse{ ok: false, error: "Project name cannot contain path separators or .." }
+    return .{ ok: false, error: "Project name cannot contain path separators or .." }
   }
 
   parent := expand_home_path(req.parent_dir)
@@ -2213,7 +2239,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
   }
 
   fs.make_directory_all(full_path) catch err {
-    return CreateProjectResponse{
+    return .{
       ok: false,
       name: name,
       path: full_path,
@@ -2226,7 +2252,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
   if vcs == "jj" && actual_vcs != "jj" {
     jj_bin := process.find_executable("jj") catch ""
     if jj_bin.len == 0 {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2235,7 +2261,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
     }
     argv: [3]str = [jj_bin, "git", "init"]
     cap := run_lab_cmd(jj_bin, argv[..], full_path) catch err {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2243,7 +2269,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
       }
     }
     if cap.exit.code != 0 {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2254,7 +2280,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
   } else if vcs == "git" && actual_vcs.len == 0 {
     git_bin := process.find_executable("git") catch ""
     if git_bin.len == 0 {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2263,7 +2289,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
     }
     argv: [2]str = [git_bin, "init"]
     cap := run_lab_cmd(git_bin, argv[..], full_path) catch err {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2271,7 +2297,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
       }
     }
     if cap.exit.code != 0 {
-      return CreateProjectResponse{
+      return .{
         ok: false,
         name: name,
         path: full_path,
@@ -2281,7 +2307,7 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
     actual_vcs = "git"
   }
 
-  return CreateProjectResponse{
+  return .{
     ok: true,
     name: name,
     path: full_path,
@@ -2338,7 +2364,7 @@ fn inspect_project_context(raw_cwd: str) ProjectContextResponse in region {
     vlabel = "pytest"
   }
 
-  return ProjectContextResponse{
+  return .{
     cwd: cwd,
     rules_files: rules[..rcnt],
     verify_cmd: vcmd,
@@ -2355,7 +2381,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
     cmd = ctx.verify_cmd
   }
   if cmd.len == 0 {
-    return ProjectVerifyResponse{
+    return .{
       ok: false,
       command: "",
       exit_code: 1,
@@ -2363,7 +2389,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
     }
   }
   if is_dangerous_shell_cmd(cmd) {
-    return ProjectVerifyResponse{
+    return .{
       ok: false,
       command: cmd,
       exit_code: 1,
@@ -2377,7 +2403,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   if bash_bin.len == 0 { bash_bin = "/bin/sh" }
   argv: [3]str = [bash_bin, "-c", cmd]
   cap := run_lab_cmd_timeout(bash_bin, argv[..], cwd, 512 * KiB, 90) catch err {
-    return ProjectVerifyResponse{
+    return .{
       ok: false,
       command: cmd,
       exit_code: 1,
@@ -2397,7 +2423,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   if combined.len > 12288 {
     combined = combined[combined.len - 12288..]
   }
-  return ProjectVerifyResponse{
+  return .{
     ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
     command: cmd,
     exit_code: cap.exit.code,
@@ -2530,15 +2556,15 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
   cwd := trim_trailing_slash(strings.trim(raw_dir))
   if cwd.len == 0 { cwd = "." }
   if !is_safe_pr_target(pr_number) {
-    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Invalid PR number or URL" }
+    return .{ ok: false, pr_number: pr_number, error: "Invalid PR number or URL" }
   }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
-    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
+    return .{ ok: false, pr_number: pr_number, error: "`gh` CLI not found on PATH" }
   }
   argv: [6]str = [gh, "pr", "checks", pr_number, "--json", "name,state,bucket,workflow,link"]
   cap := run_lab_cmd(gh, argv[..], cwd) catch {
-    return PrChecksResponse{ ok: false, pr_number: pr_number, error: "Failed running `gh pr checks`" }
+    return .{ ok: false, pr_number: pr_number, error: "Failed running `gh pr checks`" }
   }
   raw := strings.trim(cap.output)
   items := #alloc([]PrCheckItem, 64)
@@ -2558,7 +2584,7 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
         if bucket == "fail" || st == "FAILURE" || st == "ERROR" {
           has_fail = true
         }
-        items[cnt] = PrCheckItem{
+        items[cnt] = .{
           name: json_str(it, "name"),
           state: st,
           bucket: bucket,
@@ -2577,10 +2603,10 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
       id_cap := CmdCaptured{}
       if repo.len > 0 {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
-        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
       }
       id_arr := json.parse(strings.trim(id_cap.output)) catch nil
       if json.is_array(id_arr) && json.count(id_arr) > 0 {
@@ -2595,17 +2621,17 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
       lf_cap := CmdCaptured{}
       if repo.len > 0 {
         lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       } else {
         lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       }
       txt := strings.trim(lf_cap.output)
       if txt.len > 8192 { txt = txt[txt.len - 8192..] }
       failed_logs = txt
     }
   }
-  return PrChecksResponse{
+  return .{
     ok: true,
     pr_number: pr_number,
     checks: items[..cnt],
@@ -2659,7 +2685,7 @@ fn resolve_pr_head_context(gh: str, pr_target: str, cwd: str) PrHeadContext in r
       display_state := cconc
       if display_state.len == 0 { display_state = cstate }
       if display_state.len == 0 { display_state = cst }
-      checks_buf[cnt] = PrCheckItem{
+      checks_buf[cnt] = .{
         name: json_str(it, "name"),
         state: display_state,
         bucket: bucket,
@@ -2713,7 +2739,7 @@ fn list_failed_workflow_run_ids_via_gh(
     n += 1
     argv_buf[n] = "databaseId,headSha"
     n += 1
-    cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch { break CmdCaptured{} }
+    cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch (.{})
     if cap.exit.code == 0 { return collect_failed_workflow_run_ids_from_json(cap.output, head_sha) }
   }
   argv_buf: [13]str
@@ -2758,12 +2784,10 @@ fn rerun_pr_failed_workflows_core(raw_dir: str, raw_target: str) PrRerunResponse
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(raw_target)
   if target.len > 0 && !is_safe_pr_target(target) {
-    return PrRerunResponse{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
+    return .{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
   }
   gh := process.find_executable("gh") catch ""
-  if gh.len == 0 {
-    return PrRerunResponse{ ok: false, rerun_count: 0, error: "`gh` CLI not found on PATH" }
-  }
+  if gh.len == 0 { return .{ ok: false, rerun_count: 0, error: "`gh` CLI not found on PATH" } }
 
   ctx := resolve_pr_head_context(gh, target, cwd)
   run_ids := ctx.failed_check_run_ids
@@ -2773,7 +2797,7 @@ fn rerun_pr_failed_workflows_core(raw_dir: str, raw_target: str) PrRerunResponse
   }
 
   if run_ids.len == 0 {
-    return PrRerunResponse{ ok: false, rerun_count: 0, error: "No failed GitHub Actions runs found to rerun" }
+    return .{ ok: false, rerun_count: 0, error: "No failed GitHub Actions runs found to rerun" }
   }
 
   has_repo := ctx.repo.len > 0 && is_safe_github_repo_slug(ctx.repo)
@@ -2785,15 +2809,21 @@ fn rerun_pr_failed_workflows_core(raw_dir: str, raw_target: str) PrRerunResponse
     rr_ok := true
     if has_repo {
       rr_argv: [7]str = [gh, "run", "rerun", rid, "-R", ctx.repo, "--failed"]
-      rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
-        rr_ok = false
-        break CmdCaptured{}
+      for {
+        rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
+          rr_ok = false
+          break
+        }
+        break
       }
     } else {
       rr_argv: [5]str = [gh, "run", "rerun", rid, "--failed"]
-      rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
-        rr_ok = false
-        break CmdCaptured{}
+      for {
+        rr_cap = run_lab_cmd(gh, rr_argv[..], cwd) catch {
+          rr_ok = false
+          break
+        }
+        break
       }
     }
     if rr_ok && rr_cap.exit.code == 0 {
@@ -2810,21 +2840,24 @@ fn rerun_pr_failed_workflows_core(raw_dir: str, raw_target: str) PrRerunResponse
   invalidate_pr_cache()
 
   if ok_cnt == 0 {
-    return PrRerunResponse{
+    err_msg := "Failed running `gh run rerun --failed`"
+    if last_err.len > 0 { err_msg = last_err }
+    return .{
       ok: false,
       rerun_count: 0,
-      error: if last_err.len > 0 { last_err } else { "Failed running `gh run rerun --failed`" },
+      error: err_msg,
     }
   }
 
-  msg := if ok_cnt == 1 && fail_cnt == 0 {
-    "Re-ran 1 failed workflow run"
+  msg := ""
+  if ok_cnt == 1 && fail_cnt == 0 {
+    msg = "Re-ran 1 failed workflow run"
   } else if fail_cnt == 0 {
-    strings.format("Re-ran {} failed workflow runs", ok_cnt)
+    msg = strings.format("Re-ran {} failed workflow runs", ok_cnt)
   } else {
-    strings.format("Re-ran {} failed workflow runs ({} could not be rerun)", ok_cnt, fail_cnt)
+    msg = strings.format("Re-ran {} failed workflow runs ({} could not be rerun)", ok_cnt, fail_cnt)
   }
-  return PrRerunResponse{
+  return .{
     ok: true,
     message: msg,
     rerun_count: ok_cnt,
@@ -2839,7 +2872,7 @@ fn rerun_pr_failed_checks(raw_dir: str, pr_number: str) PrRerunResponse in regio
 fn open_url_external(raw_url: str) OpenUrlResponse in region out {
   target := strings.trim(raw_url)
   if !strings.starts_with(target, "https://") && !strings.starts_with(target, "http://") {
-    return OpenUrlResponse{
+    return .{
       ok: false,
       url: target,
       error: "Only http:// and https:// URLs can be opened externally",
@@ -2857,7 +2890,7 @@ fn open_url_external(raw_url: str) OpenUrlResponse in region out {
     }
   }
   if chosen_exe.len == 0 {
-    return OpenUrlResponse{
+    return .{
       ok: false,
       url: target,
       error: "no desktop opener (xdg-open/open) found on PATH",
@@ -2865,14 +2898,14 @@ fn open_url_external(raw_url: str) OpenUrlResponse in region out {
   }
   argv: [2]str = [chosen_exe, target]
   spawn_detached_no_zombie(chosen_exe, argv[..]) catch err {
-    return OpenUrlResponse{
+    return .{
       ok: false,
       opener: chosen_name,
       url: target,
       error: strings.format("failed launching {}: {}", chosen_name, err),
     }
   }
-  return OpenUrlResponse{
+  return .{
     ok: true,
     opener: chosen_name,
     url: target,
@@ -2944,12 +2977,12 @@ struct PrDiffCapResult {
 
 fn cap_pr_diff_for_inspect(raw_diff: str, max_bytes: usize) PrDiffCapResult {
   if raw_diff.len > max_bytes {
-    return PrDiffCapResult{
+    return .{
       diff: truncate_utf8_bytes(raw_diff, max_bytes),
       truncated: true,
     }
   }
-  return PrDiffCapResult{
+  return .{
     diff: raw_diff,
     truncated: false,
   }
@@ -2966,16 +2999,16 @@ fn inspect_github_pr(
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(raw_target)
   if !is_safe_pr_target(target) {
-    return PrInspectResponse{ ok: false, checks: empty_checks, error: "Valid PR number or GitHub PR URL is required" }
+    return .{ ok: false, checks: empty_checks, error: "Valid PR number or GitHub PR URL is required" }
   }
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
-    return PrInspectResponse{ ok: false, checks: empty_checks, error: "`gh` CLI not found on PATH" }
+    return .{ ok: false, checks: empty_checks, error: "`gh` CLI not found on PATH" }
   }
   fields := "number,title,body,state,isDraft,author,headRefName,baseRefName,url,additions,deletions,changedFiles,reviewDecision,mergeable,updatedAt,statusCheckRollup"
   argv: [6]str = [gh, "pr", "view", target, "--json", fields]
   vcap := run_lab_cmd(gh, argv[..], cwd) catch err {
-    return PrInspectResponse{
+    return .{
       ok: false,
       checks: empty_checks,
       error: strings.format("gh pr view failed: {}", err),
@@ -2985,10 +3018,10 @@ fn inspect_github_pr(
     msg := strings.trim(vcap.errors)
     if msg.len == 0 { msg = strings.trim(vcap.output) }
     if msg.len == 0 { msg = "Could not load pull request via gh CLI" }
-    return PrInspectResponse{ ok: false, checks: empty_checks, error: msg }
+    return .{ ok: false, checks: empty_checks, error: msg }
   }
   root := json.parse(strings.trim(vcap.output)) catch {
-    return PrInspectResponse{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
+    return .{ ok: false, checks: empty_checks, error: "Failed to parse gh pr view JSON" }
   }
   author_obj := json.object_get(root, "author")
   draft_v := json.object_get(root, "isDraft")
@@ -3044,7 +3077,7 @@ fn inspect_github_pr(
         }
         _ => {}
       }
-      checks_buf[cnt] = PrCheckItem{
+      checks_buf[cnt] = .{
         name: cname,
         state: display_state,
         bucket: bucket,
@@ -3061,7 +3094,7 @@ fn inspect_github_pr(
     if run_id.len == 0 {
       if repo.len > 0 && is_safe_github_repo_slug(repo) {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
         id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
@@ -3069,7 +3102,7 @@ fn inspect_github_pr(
         }
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch { break CmdCaptured{} }
+        id_cap := run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
         id_arr := json.parse(strings.trim(id_cap.output)) catch nil
         if json.is_array(id_arr) && json.count(id_arr) > 0 {
           db_id := json.object_get(json.at(id_arr, 0), "databaseId")
@@ -3081,10 +3114,10 @@ fn inspect_github_pr(
       lf_cap := CmdCaptured{}
       if repo.len > 0 && is_safe_github_repo_slug(repo) {
         lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       } else {
         lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch { break CmdCaptured{} }
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       }
       txt := strings.trim(lf_cap.output)
       if txt.len > 10240 { txt = txt[txt.len - 10240..] }
@@ -3096,7 +3129,7 @@ fn inspect_github_pr(
   diff_truncated := false
   if include_diff {
     diff_argv: [4]str = [gh, "pr", "diff", target]
-    dcap := run_lab_cmd(gh, diff_argv[..], cwd) catch { break CmdCaptured{} }
+    dcap := run_lab_cmd(gh, diff_argv[..], cwd) catch (.{})
     if dcap.exit.code == 0 {
       capped := cap_pr_diff_for_inspect(dcap.output, 204800)
       diff_out = capped.diff
@@ -3116,7 +3149,7 @@ fn inspect_github_pr(
   author_login: str = ""
   if author_obj != nil { author_login = json_str(author_obj, "login") }
 
-  return PrInspectResponse{
+  return .{
     ok: true,
     number: num_str,
     repo: repo,
@@ -3150,9 +3183,9 @@ fn merge_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
+  if !is_safe_pr_target(target) { return .{ ok: false, error: "Valid PR URL or number is required" } }
   gh := process.find_executable("gh") catch ""
-  if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
+  if gh.len == 0 { return .{ ok: false, error: "`gh` CLI not found on PATH" } }
   flag := "--squash"
   if req.method == "merge" {
     flag = "--merge"
@@ -3176,16 +3209,16 @@ fn merge_github_pr(req: *const PrActionRequest) PrActionResponse in region {
     n += 1
   }
   cap := run_lab_cmd(gh, argv[..n], cwd) catch err {
-    return PrActionResponse{ ok: false, error: strings.format("gh pr merge failed: {}", err) }
+    return .{ ok: false, error: strings.format("gh pr merge failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
     if err_s.len == 0 { err_s = strings.trim(cap.output) }
-    return PrActionResponse{ ok: false, error: err_s }
+    return .{ ok: false, error: err_s }
   }
   msg := first_line_trimmed(cap.output)
   if msg.len == 0 { msg = "Pull request merged" }
-  return PrActionResponse{ ok: true, message: msg, url: target }
+  return .{ ok: true, message: msg, url: target }
 }
 
 fn ready_github_pr(req: *const PrActionRequest) PrActionResponse in region {
@@ -3193,29 +3226,29 @@ fn ready_github_pr(req: *const PrActionRequest) PrActionResponse in region {
   if cwd.len == 0 { cwd = "." }
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
-  if !is_safe_pr_target(target) { return PrActionResponse{ ok: false, error: "Valid PR URL or number is required" } }
+  if !is_safe_pr_target(target) { return .{ ok: false, error: "Valid PR URL or number is required" } }
   gh := process.find_executable("gh") catch ""
-  if gh.len == 0 { return PrActionResponse{ ok: false, error: "`gh` CLI not found on PATH" } }
+  if gh.len == 0 { return .{ ok: false, error: "`gh` CLI not found on PATH" } }
   argv: [4]str = [gh, "pr", "ready", target]
   cap := run_lab_cmd(gh, argv[..], cwd) catch err {
-    return PrActionResponse{ ok: false, error: strings.format("gh pr ready failed: {}", err) }
+    return .{ ok: false, error: strings.format("gh pr ready failed: {}", err) }
   }
   if cap.exit.code != 0 {
     err_s := strings.trim(cap.errors)
     if err_s.len == 0 { err_s = strings.trim(cap.output) }
-    return PrActionResponse{ ok: false, error: err_s }
+    return .{ ok: false, error: err_s }
   }
-  return PrActionResponse{ ok: true, message: "Marked PR ready for review", url: target }
+  return .{ ok: true, message: "Marked PR ready for review", url: target }
 }
 
 fn rerun_github_pr_checks_by_target(req: *const PrActionRequest) PrActionResponse in region {
   target := strings.trim(req.url)
   if target.len == 0 { target = strings.trim(req.number) }
   if !is_safe_pr_target(target) {
-    return PrActionResponse{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
+    return .{ ok: false, rerun_count: 0, error: "Valid PR URL or number is required" }
   }
   r := rerun_pr_failed_workflows_core(req.dir, target)
-  return PrActionResponse{
+  return .{
     ok: r.ok,
     message: r.message,
     url: target,
@@ -3257,7 +3290,7 @@ fn clone_issue_summary(it: IssueSummary) IssueSummary in region {
     }
     lbls = lbuf
   }
-  return IssueSummary{
+  return .{
     source: #clone(it.source),
     key: #clone(it.key),
     number: it.number,
@@ -3296,7 +3329,7 @@ fn parse_github_issues_json(
     author_v := json.object_get(item, "author")
     author: str = ""
     if author_v != nil { author = json_str(author_v, "login") }
-    out[cnt] = IssueSummary{
+    out[cnt] = .{
       source: "github",
       key: strings.format("#{}", num),
       number: num,
@@ -3320,7 +3353,7 @@ fn list_github_issues(raw_dir: str, workspace: str) IssuesListResponse in region
   empty_items: []IssueSummary
   gh := process.find_executable("gh") catch ""
   if gh.len == 0 {
-    return IssuesListResponse{ available: false, items: empty_items, error: "`gh` CLI not found on PATH" }
+    return .{ available: false, items: empty_items, error: "`gh` CLI not found on PATH" }
   }
   argv: [9]str = [
     gh,
@@ -3334,7 +3367,7 @@ fn list_github_issues(raw_dir: str, workspace: str) IssuesListResponse in region
     "number,title,state,author,labels,url,updatedAt",
   ]
   cap := run_lab_cmd(gh, argv[..], cwd) catch err {
-    return IssuesListResponse{
+    return .{
       available: false,
       items: empty_items,
       error: strings.format("gh issue list failed: {}", err),
@@ -3343,10 +3376,10 @@ fn list_github_issues(raw_dir: str, workspace: str) IssuesListResponse in region
   if cap.exit.code != 0 {
     msg := strings.trim(cap.errors)
     if msg.len == 0 { msg = "No GitHub remote or gh not authenticated" }
-    return IssuesListResponse{ available: true, items: empty_items, error: msg }
+    return .{ available: true, items: empty_items, error: msg }
   }
   items := parse_github_issues_json(cap.output, workspace, cwd)
-  return IssuesListResponse{ available: true, items: items, error: "" }
+  return .{ available: true, items: items, error: "" }
 }
 
 fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in region {
@@ -3372,7 +3405,7 @@ fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in reg
     user_v := json.object_get(item, "user")
     author: str = ""
     if user_v != nil { author = json_str(user_v, "login") }
-    out[cnt] = IssueSummary{
+    out[cnt] = .{
       source: "github",
       key: strings.format("#{}", num),
       number: num,
@@ -3417,7 +3450,7 @@ fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region 
           if cfg_path.len > 0 {
             defer fs.remove(cfg_path) catch {}
             argv_c: [11]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=https", "-K", cfg_path, "--", url]
-            cap = run_lab_cmd(curl, argv_c[..], ".") catch { break CmdCaptured{} }
+            cap = run_lab_cmd(curl, argv_c[..], ".") catch (.{})
           }
         } else {
           argv13: [13]str = [
@@ -3426,7 +3459,7 @@ fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region 
             "-H", "User-Agent: duet",
             "--", url,
           ]
-          cap = run_lab_cmd(curl, argv13[..], ".") catch { break CmdCaptured{} }
+          cap = run_lab_cmd(curl, argv13[..], ".") catch (.{})
         }
         if cap.exit.code != 0 || cap.output.len == 0 { continue }
         items := parse_github_rest_issues_json(cap.output, repo)
@@ -3481,7 +3514,7 @@ fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
     if assignee_v != nil { author = json_str(assignee_v, "name") }
     labels_obj := json.object_get(nd, "labels")
     labels_nodes := json.object_get(labels_obj, "nodes")
-    out[cnt] = IssueSummary{
+    out[cnt] = .{
       source: "linear",
       key: ident,
       number: num,
@@ -3558,7 +3591,7 @@ fn parse_gitlab_issues_json(raw_json: str) []IssueSummary in region {
     author_v := json.object_get(item, "author")
     author: str = ""
     if author_v != nil { author = json_str(author_v, "username") }
-    out[cnt] = IssueSummary{
+    out[cnt] = .{
       source: "gitlab",
       key: key,
       number: iid,
@@ -3630,7 +3663,7 @@ fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in re
       if pk.len > 0 { ws_name = pk }
     }
     url := strings.format("{}/browse/{}", base, key)
-    out[cnt] = IssueSummary{
+    out[cnt] = .{
       source: "jira",
       key: key,
       number: 0,
@@ -3690,7 +3723,7 @@ fn list_worktree_changed_files(wt_path: str) []str in region {
 
   // 1. Uncommitted working tree changes
   st_argv: [4]str = [git, "status", "--porcelain", "-uall"]
-  st_cap := run_lab_cmd(git, st_argv[..], dir) catch { break CmdCaptured{} }
+  st_cap := run_lab_cmd(git, st_argv[..], dir) catch (.{})
   if st_cap.exit.code == 0 && st_cap.output.len > 0 {
     start: usize = 0
     for i in 0..st_cap.output.len + 1 {
@@ -3768,35 +3801,35 @@ fn apply_worktree_to_base(
   wt := trim_trailing_slash(strings.trim(wt_path))
   base := trim_trailing_slash(strings.trim(raw_base_dir))
   if wt.len == 0 || !fs.exists(wt) {
-    return WorktreeMergeResult{ ok: false, error: "Worktree directory not found on disk" }
+    return .{ ok: false, error: "Worktree directory not found on disk" }
   }
   if base.len == 0 { base = "." }
   git := process.find_executable("git") catch ""
-  if git.len == 0 { return WorktreeMergeResult{ ok: false, error: "git not found on PATH" } }
+  if git.len == 0 { return .{ ok: false, error: "git not found on PATH" } }
 
   // If the worktree has uncommitted changes, stage & commit them on the worktree branch first so merge is atomic.
   st_argv: [3]str = [git, "status", "--porcelain"]
-  st_cap := run_lab_cmd(git, st_argv[..], wt) catch { break CmdCaptured{} }
+  st_cap := run_lab_cmd(git, st_argv[..], wt) catch (.{})
   if strings.trim(st_cap.output).len > 0 {
     add_argv: [3]str = [git, "add", "-A"]
     add_cap := run_lab_cmd(git, add_argv[..], wt) catch err {
-      return WorktreeMergeResult{ ok: false, error: strings.format("git add -A failed in worktree: {}", err) }
+      return .{ ok: false, error: strings.format("git add -A failed in worktree: {}", err) }
     }
     if add_cap.exit.code != 0 {
       err_txt := strings.trim(add_cap.errors)
       if err_txt.len == 0 { err_txt = strings.trim(add_cap.output) }
       if err_txt.len == 0 { err_txt = "git add -A failed in worktree" }
-      return WorktreeMergeResult{ ok: false, error: err_txt }
+      return .{ ok: false, error: err_txt }
     }
     cm_argv: [4]str = [git, "commit", "-m", "duet: snapshot worktree changes before merge"]
     cm_cap := run_lab_cmd(git, cm_argv[..], wt) catch err {
-      return WorktreeMergeResult{ ok: false, error: strings.format("git commit failed in worktree: {}", err) }
+      return .{ ok: false, error: strings.format("git commit failed in worktree: {}", err) }
     }
     if cm_cap.exit.code != 0 {
       err_txt := strings.trim(cm_cap.errors)
       if err_txt.len == 0 { err_txt = strings.trim(cm_cap.output) }
       if err_txt.len == 0 { err_txt = "git commit failed in worktree (check git user.name/email or pre-commit hooks)" }
-      return WorktreeMergeResult{ ok: false, error: err_txt }
+      return .{ ok: false, error: err_txt }
     }
   }
 
@@ -3804,18 +3837,18 @@ fn apply_worktree_to_base(
   target_ref := strings.trim(wt_branch)
   if target_ref.len == 0 {
     rev_argv: [3]str = [git, "rev-parse", "HEAD"]
-    rev_cap := run_lab_cmd(git, rev_argv[..], wt) catch { break CmdCaptured{} }
+    rev_cap := run_lab_cmd(git, rev_argv[..], wt) catch (.{})
     target_ref = strings.trim(rev_cap.output)
   }
   if target_ref.len == 0 {
-    return WorktreeMergeResult{ ok: false, error: "Could not resolve worktree commit/branch" }
+    return .{ ok: false, error: "Could not resolve worktree commit/branch" }
   }
 
   // Guard against merging into a dirty base working tree (gives clear actionable guidance)
   base_st_argv: [3]str = [git, "status", "--porcelain"]
-  base_st_cap := run_lab_cmd(git, base_st_argv[..], base) catch { break CmdCaptured{} }
+  base_st_cap := run_lab_cmd(git, base_st_argv[..], base) catch (.{})
   if strings.trim(base_st_cap.output).len > 0 {
-    return WorktreeMergeResult{
+    return .{
       ok: false,
       merged: false,
       conflict_files: empty_cf,
@@ -3825,15 +3858,15 @@ fn apply_worktree_to_base(
   }
 
   if !is_safe_git_ref_arg(target_ref) {
-    return WorktreeMergeResult{ ok: false, error: "Invalid worktree commit/branch ref" }
+    return .{ ok: false, error: "Invalid worktree commit/branch ref" }
   }
   // Merge cleanly into base repo; if conflicts occur, inspect unmerged files and abort so base stays clean.
   m_argv: [5]str = [git, "merge", "--no-edit", "--", target_ref]
   m_cap := run_lab_cmd(git, m_argv[..], base) catch err {
-    return WorktreeMergeResult{ ok: false, error: strings.format("git merge failed: {}", err) }
+    return .{ ok: false, error: strings.format("git merge failed: {}", err) }
   }
   if m_cap.exit.code == 0 {
-    return WorktreeMergeResult{
+    return .{
       ok: true,
       merged: true,
       conflict_files: empty_cf,
@@ -3843,7 +3876,7 @@ fn apply_worktree_to_base(
 
   // Collect conflicting filenames before aborting
   u_argv: [4]str = [git, "diff", "--name-only", "--diff-filter=U"]
-  u_cap := run_lab_cmd(git, u_argv[..], base) catch { break CmdCaptured{} }
+  u_cap := run_lab_cmd(git, u_argv[..], base) catch (.{})
   cbuf := #alloc([]str, 32)
   ccnt: usize = 0
   if u_cap.output.len > 0 {
@@ -3860,12 +3893,12 @@ fn apply_worktree_to_base(
     }
   }
   ab_argv: [3]str = [git, "merge", "--abort"]
-  _ = run_lab_cmd(git, ab_argv[..], base) catch { break CmdCaptured{} }
+  _ = run_lab_cmd(git, ab_argv[..], base) catch (.{})
 
   err_msg := strings.trim(m_cap.errors)
   if err_msg.len == 0 { err_msg = strings.trim(m_cap.output) }
   if err_msg.len == 0 { err_msg = "Merge conflict detected (merge aborted cleanly)" }
-  return WorktreeMergeResult{
+  return .{
     ok: false,
     merged: false,
     conflict_files: cbuf[..ccnt],
@@ -3889,7 +3922,7 @@ fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
     body: str = ""
     region scratch {
       full := strings.format("{}/{}", cwd, sp[2])
-      linfo := fs.link_metadata(full) catch fs.Metadata{}
+      linfo := fs.link_metadata(full) catch (.{})
       if !fs.is_symbolic_link(linfo) && fs.exists(full) && canon_cwd.len > 0 {
         canon_full := canonical_path(full)
         if canon_full.len > 0 && is_path_within_canonical(canon_cwd, canon_full) {
@@ -3900,7 +3933,7 @@ fn read_knowledge_docs(raw_dir: str) []KnowledgeDocItem in region out_reg {
         }
       }
     }
-    out[i] = KnowledgeDocItem{
+    out[i] = .{
       id: sp[0],
       label: sp[1],
       path: sp[2],
@@ -3920,7 +3953,7 @@ fn save_knowledge_doc(raw_dir: str, rel_path: str, content: str) bool in region 
   if p != "AGENTS.md" && p != "CLAUDE.md" && p != ".duet/instructions.md" { return false }
   if p == ".duet/instructions.md" {
     duet_dir := strings.format("{}/.duet", cwd)
-    dinfo := fs.link_metadata(duet_dir) catch fs.Metadata{}
+    dinfo := fs.link_metadata(duet_dir) catch (.{})
     if fs.is_symbolic_link(dinfo) { return false }
     fs.make_directory_all(duet_dir) catch {}
     canon_duet := canonical_path(duet_dir)
@@ -3928,7 +3961,7 @@ fn save_knowledge_doc(raw_dir: str, rel_path: str, content: str) bool in region 
   }
   full := strings.format("{}/{}", cwd, p)
   if !is_path_within(cwd, full) { return false }
-  linfo := fs.link_metadata(full) catch fs.Metadata{}
+  linfo := fs.link_metadata(full) catch (.{})
   if fs.is_symbolic_link(linfo) { return false }
   tmp_full := strings.format("{}.duet-tmp-{}", full, generate_random_hex(6))
   fs.write_atomic_text(full, tmp_full, content) catch { return false }

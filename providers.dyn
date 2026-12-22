@@ -8,8 +8,8 @@
 
 use "core/io"
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/net/socket"
@@ -142,9 +142,7 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
         in out_reg { strings.push(out, res) }
         emit_event(eng, run_id, step_id, "chunk", res)
       }
-      stats := json.unmarshal<ClaudeResultStats>(trimmed) catch {
-        break ClaudeResultStats{}
-      }
+      stats := json.unmarshal<ClaudeResultStats>(trimmed) catch (.{})
       cost_m: i64 = #cast(i64, stats.total_cost_usd * 1000000.0)
       add_run_usage(eng, run_id, stats.usage.input_tokens, stats.usage.output_tokens, cost_m)
     }
@@ -240,9 +238,7 @@ fn handle_codex_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *s
       return
     }
     if kind == "turn.completed" {
-      tstats := json.unmarshal<CodexTurnStats>(trimmed) catch {
-        break CodexTurnStats{}
-      }
+      tstats := json.unmarshal<CodexTurnStats>(trimmed) catch (.{})
       est_cost := estimate_model_cost_micros("codex", "codex", tstats.usage.input_tokens, tstats.usage.output_tokens)
       add_run_usage(eng, run_id, tstats.usage.input_tokens, tstats.usage.output_tokens, est_cost)
       return
@@ -370,9 +366,13 @@ fn sync_antigravity_live_thoughts(
       cid,
     )
     meta_ok := true
-    meta := fs.metadata(tpath) catch {
-      meta_ok = false
-      break fs.Metadata{}
+    meta := fs.Metadata{}
+    for {
+      meta = fs.metadata(tpath) catch {
+        meta_ok = false
+        break
+      }
+      break
     }
     if !meta_ok {
       if seed_only {
@@ -395,7 +395,10 @@ fn sync_antigravity_live_thoughts(
     skip_rem := st.transcript_offset
     skip_buf: [16384]u8
     for skip_rem > 0 {
-      want := if skip_rem < skip_buf.len { skip_rem } else { skip_buf.len }
+      want := skip_buf.len
+      if skip_rem < skip_buf.len {
+        want = skip_rem
+      }
       sn := fs.read(&f, skip_buf[..want]) catch { return }
       if sn == 0 { return }
       skip_rem -= sn
@@ -575,9 +578,13 @@ fn handle_antigravity_line_with_state(
           if tname.len == 0 { tname = json_str(su, "name") }
           if tname == "invoke_subagent" {
             parent_ok := true
-            parent_run := get_run(eng, run_id) catch {
-              parent_ok = false
-              break RunRecord{}
+            parent_run := RunRecord{}
+            for {
+              parent_run = get_run(eng, run_id) catch {
+                parent_ok = false
+                break
+              }
+              break
             }
             if parent_ok && parent_run.session_id.len > 0 {
               _ = sync_antigravity_subagents_for_parent(
@@ -630,9 +637,13 @@ fn handle_antigravity_line_with_state(
       }
       sync_antigravity_live_thoughts(eng, run_id, step_id, st, false)
       parent_ok := true
-      parent_run := get_run(eng, run_id) catch {
-        parent_ok = false
-        break RunRecord{}
+      parent_run := RunRecord{}
+      for {
+        parent_run = get_run(eng, run_id) catch {
+          parent_ok = false
+          break
+        }
+        break
       }
       if parent_ok && parent_run.session_id.len > 0 {
         _ = sync_antigravity_subagents_for_parent(
@@ -678,9 +689,7 @@ fn handle_antigravity_line_with_state(
           }
         }
       }
-      parsed_res := json.unmarshal<AntigravityResultEvent>(trimmed) catch {
-        break AntigravityResultEvent{}
-      }
+      parsed_res := json.unmarshal<AntigravityResultEvent>(trimmed) catch (.{})
       u := parsed_res.result.usage
       if u.input_tokens > 0 || u.output_tokens > 0 {
         est_cost := estimate_model_cost_micros("antigravity", "antigravity", u.input_tokens, u.output_tokens + u.thinking_tokens)
@@ -898,9 +907,7 @@ fn is_blocked_inherited_env_entry(entry: str) bool {
 // while stripping sensitive unrelated host secrets.
 fn inherit_environment() []str in region {
   empty_bytes: []u8
-  raw := fs.read_all("/proc/self/environ", 256 * KiB) catch {
-    break empty_bytes
-  }
+  raw := fs.read_all("/proc/self/environ", 256 * KiB) catch empty_bytes
   if raw.len > 0 {
     count: usize = 0
     start: usize = 0
@@ -1043,7 +1050,7 @@ fn wait_child_bounded(child: *process.Child, max_wait_ms: i64) process.Exit {
   deadline := unix_ms() + max_wait_ms
   for {
     polled := process.wait(child, true) catch {
-      return process.Exit{ code: 0, finished: true }
+      return .{ code: 0, finished: true }
     }
     if polled.finished { return polled }
     if unix_ms() >= deadline { break }
@@ -1053,13 +1060,13 @@ fn wait_child_bounded(child: *process.Child, max_wait_ms: i64) process.Exit {
   reap_deadline := unix_ms() + 1000
   for {
     polled := process.wait(child, true) catch {
-      return process.Exit{ code: 0, signal: 15, finished: true }
+      return .{ code: 0, signal: 15, finished: true }
     }
     if polled.finished { return polled }
     if unix_ms() >= reap_deadline { break }
     time.sleep(40 * time.Millisecond)
   }
-  return process.Exit{ code: 0, signal: 15, finished: true }
+  return .{ code: 0, signal: 15, finished: true }
 }
 
 fn is_json_object_line(line: str) bool {
@@ -1142,6 +1149,14 @@ fn dispatch_stream_line(
   }
 }
 
+fn close_pipe_input(p: *process.Pipe) {
+  process.close_pipe(p.input)
+}
+
+fn close_pipe_output(p: *process.Pipe) {
+  process.close_pipe(p.output)
+}
+
 fn run_streaming_process_with_perm(
   eng: *Engine,
   run_id: str,
@@ -1153,8 +1168,8 @@ fn run_streaming_process_with_perm(
   perm_policy: str,
   dangerous_guard: bool,
 ) StepOutputResult in region {
-  pipe := process.open_pipe(process.PipeOptions{}) catch err {
-    return StepOutputResult{ ok: false, error: strings.format("open_pipe failed: {}", err) }
+  pipe := process.open_pipe(.{}) catch err {
+    return .{ ok: false, error: strings.format("open_pipe failed: {}", err) }
   }
   env_base := inherit_environment()
   env := #alloc([]str, env_base.len + 4)
@@ -1170,9 +1185,7 @@ fn run_streaming_process_with_perm(
   // Redirect child stdin to /dev/null so non-interactive CLIs (like `codex exec`)
   // never block waiting for additional input from an inherited pipe.
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch {
-    break fs.File{}
-  }
+  dev_null := fs.open("/dev/null") catch (.{})
   if fs.is_open(&dev_null) {
     dev_null_open = true
   }
@@ -1194,17 +1207,17 @@ fn run_streaming_process_with_perm(
     group: true,
   }
   child := process.spawn(exe, argv, opts) catch err {
-    process.close_pipe(pipe.input)
-    process.close_pipe(pipe.output)
-    return StepOutputResult{ ok: false, error: strings.format("spawn `{}` failed: {}", exe, err) }
+    close_pipe_input(&pipe)
+    close_pipe_output(&pipe)
+    return .{ ok: false, error: strings.format("spawn `{}` failed: {}", exe, err) }
   }
   // Close write end in parent so EOF fires cleanly when child exits.
-  process.close_pipe(pipe.output)
+  close_pipe_output(&pipe)
   register_child(eng, run_id, step_id, child)
   defer {
     unregister_child(eng, child)
     process.close(child)
-    process.close_pipe(pipe.input)
+    close_pipe_input(&pipe)
   }
 
   out := strings.make_builder(4096)
@@ -1232,7 +1245,7 @@ fn run_streaming_process_with_perm(
     // to the inherited pipe so `ready_ev != 0` can never starve exit detection.
     if child_exited_at == 0 && (ready_ev == 0 || now_ms - last_wait_poll_at >= 250) {
       last_wait_poll_at = now_ms
-      polled := process.wait(child, true) catch process.Exit{}
+      polled := process.wait(child, true) catch (.{})
       if polled.finished {
         child_exit_cached = polled
         child_exited_at = now_ms
@@ -1305,11 +1318,12 @@ fn run_streaming_process_with_perm(
     }
   }
 
-  exit := if child_exit_cached.finished {
-    child_exit_cached
+  exit: process.Exit
+  if child_exit_cached.finished {
+    exit = child_exit_cached
   } else {
     // Bounded wait so a CLI that closed stdout/stderr and stalled during teardown can never hang the step.
-    wait_child_bounded(child, 2000)
+    exit = wait_child_bounded(child, 2000)
   }
   cancelled := is_run_cancelled(eng, run_id)
   final_out := resolve_streaming_final_output(
@@ -1320,19 +1334,19 @@ fn run_streaming_process_with_perm(
     seen_json_lines,
     cancelled,
   )
-  if cancelled { return StepOutputResult{ ok: false, output: final_out, error: "Cancelled" } }
+  if cancelled { return .{ ok: false, output: final_out, error: "Cancelled" } }
   // If we already received a valid terminal result event and had to terminate a hung CLI teardown,
   // honor the agent's terminal result instead of failing the turn with SIGTERM.
   if (finished_via_terminal_result || result_seen_at > 0) && exit.signal != 0 {
     if result_is_error {
       err_msg := "Agent reported an error"
       if final_out.len > 0 && final_out.len < 400 { err_msg = final_out }
-      return StepOutputResult{ ok: false, output: final_out, error: err_msg }
+      return .{ ok: false, output: final_out, error: err_msg }
     }
-    return StepOutputResult{ ok: true, output: final_out }
+    return .{ ok: true, output: final_out }
   }
   if exit.signal != 0 {
-    return StepOutputResult{
+    return .{
       ok: false,
       output: final_out,
       error: strings.format("Process terminated by signal {}", exit.signal),
@@ -1343,9 +1357,9 @@ fn run_streaming_process_with_perm(
     if final_out.len > 0 && final_out.len < 400 {
       err_msg = strings.format("Exit {}: {}", exit.code, final_out)
     }
-    return StepOutputResult{ ok: false, output: final_out, error: err_msg }
+    return .{ ok: false, output: final_out, error: err_msg }
   }
-  return StepOutputResult{ ok: true, output: final_out }
+  return .{ ok: true, output: final_out }
 }
 
 fn push_arg(args: []str, count: *usize, value: str) {
@@ -1456,8 +1470,8 @@ fn write_claude_hook_settings(eng: *Engine) str in region {
   if duet_bin.len == 0 { return "" }
   hook_cfg_gate_enter(eng)
   defer hook_cfg_gate_leave(eng)
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_all(".duet") catch {}
   }
   path := ".duet/claude-hook-settings.json"
   cmd_str := strings.format("{} hook-approve", duet_bin)
@@ -1466,7 +1480,7 @@ fn write_claude_hook_settings(eng: *Engine) str in region {
     marshal_json_str(cmd_str, `""`),
   )
   tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
-  _ = fs.write_atomic_text(path, tmp, body) catch { return "" }
+  fs.write_atomic_text(path, tmp, body) catch { return "" }
   return path
 }
 
@@ -1511,13 +1525,13 @@ fn write_antigravity_hook_config(eng: *Engine) str in region {
   dir := strings.format("{}/.gemini/config", trim_trailing_slash(home))
   hook_cfg_gate_enter(eng)
   defer hook_cfg_gate_leave(eng)
-  _ = fs.make_directory_all(dir) catch {}
+  fs.make_directory_all(dir) catch {}
   path := strings.format("{}/hooks.json", dir)
   existing := fs.read_text(path) catch ""
   next := merge_antigravity_hooks_json(existing, duet_bin)
   if strings.trim(existing) != strings.trim(next) {
     tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
-    _ = fs.write_atomic_text(path, tmp, next) catch { return "" }
+    fs.write_atomic_text(path, tmp, next) catch { return "" }
   }
   return path
 }
@@ -1648,13 +1662,13 @@ fn write_antigravity_mcp_config(eng: *Engine) str in region {
   dir := strings.format("{}/.gemini/config", trim_trailing_slash(home))
   hook_cfg_gate_enter(eng)
   defer hook_cfg_gate_leave(eng)
-  _ = fs.make_directory_all(dir) catch {}
+  fs.make_directory_all(dir) catch {}
   path := strings.format("{}/mcp_config.json", dir)
   existing := fs.read_text(path) catch ""
   next := merge_antigravity_mcp_json(existing, duet_bin, conns)
   if strings.trim(existing) != strings.trim(next) {
     tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
-    _ = fs.write_atomic_text(path, tmp, next) catch { return "" }
+    fs.write_atomic_text(path, tmp, next) catch { return "" }
   }
   return path
 }
@@ -1673,7 +1687,7 @@ fn run_claude_adapter(
   cmd_name := prov.command
   if cmd_name.len == 0 { cmd_name = "claude" }
   exe := process.find_executable(cmd_name) catch {
-    return StepOutputResult{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
+    return .{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -1732,7 +1746,7 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, step.system)
   }
   run_ws: str = ""
-  run_rec := get_run(eng, run_id) catch { break RunRecord{} }
+  run_rec := get_run(eng, run_id) catch (.{})
   if run_rec.workspace.len > 0 { run_ws = run_rec.workspace }
   mcp_path := write_runtime_mcp_config_for(eng, run_ws)
   if mcp_path.len > 0 {
@@ -1807,7 +1821,7 @@ fn run_codex_adapter(
   cmd_name := prov.command
   if cmd_name.len == 0 { cmd_name = "codex" }
   exe := process.find_executable(cmd_name) catch {
-    return StepOutputResult{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
+    return .{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -1937,7 +1951,7 @@ fn run_gemini_adapter(
   cmd_name := prov.command
   if cmd_name.len == 0 { cmd_name = "gemini" }
   exe := process.find_executable(cmd_name) catch {
-    return StepOutputResult{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
+    return .{ ok: false, error: strings.format("`{}` not found on PATH", cmd_name) }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -2014,7 +2028,7 @@ fn run_antigravity_adapter(
 ) StepOutputResult in region {
   exe := resolve_cli_provider_bin("antigravity-cli", prov.command, "agy")
   if exe.len == 0 {
-    return StepOutputResult{ ok: false, error: "Antigravity CLI (`agy` / `antigravity`) not found" }
+    return .{ ok: false, error: "Antigravity CLI (`agy` / `antigravity`) not found" }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -2081,9 +2095,7 @@ fn run_opencode_adapter(
   cwd: str,
 ) StepOutputResult in region {
   exe := resolve_cli_provider_bin("opencode-cli", prov.command, "opencode")
-  if exe.len == 0 {
-    return StepOutputResult{ ok: false, error: "OpenCode CLI (`opencode`) not found" }
-  }
+  if exe.len == 0 { return .{ ok: false, error: "OpenCode CLI (`opencode`) not found" } }
   model := step.model
   if model.len == 0 { model = prov.model }
 
@@ -2145,7 +2157,7 @@ fn run_pi_adapter(
   cwd: str,
 ) StepOutputResult in region {
   exe := resolve_cli_provider_bin("pi-cli", prov.command, "pi")
-  if exe.len == 0 { return StepOutputResult{ ok: false, error: "Pi CLI (`pi`) not found" } }
+  if exe.len == 0 { return .{ ok: false, error: "Pi CLI (`pi`) not found" } }
   model := step.model
   if model.len == 0 { model = prov.model }
 
@@ -2198,14 +2210,12 @@ fn run_openai_http_adapter(
   prov: *const ProviderConfig,
   prompt: str,
 ) StepOutputResult in region out_reg {
-  if prov.endpoint.len == 0 {
-    return StepOutputResult{ ok: false, error: "provider endpoint is empty" }
-  }
+  if prov.endpoint.len == 0 { return .{ ok: false, error: "provider endpoint is empty" } }
   if !is_safe_probe_endpoint_url(prov.endpoint) {
-    return StepOutputResult{ ok: false, error: "provider endpoint URL is invalid or targets a blocked metadata host" }
+    return .{ ok: false, error: "provider endpoint URL is invalid or targets a blocked metadata host" }
   }
   if prov.api_key_env.len > 0 && !is_allowed_provider_api_key_env(prov.api_key_env) {
-    return StepOutputResult{ ok: false, error: "provider api_key_env is not in the allowed LLM API key env allowlist" }
+    return .{ ok: false, error: "provider api_key_env is not in the allowed LLM API key env allowlist" }
   }
   model := step.model
   if model.len == 0 { model = prov.model }
@@ -2214,28 +2224,28 @@ fn run_openai_http_adapter(
   msg_storage: [2]ChatMessage
   msg_count: usize = 0
   if step.system.len > 0 {
-    msg_storage[msg_count] = ChatMessage{ role: "system", content: step.system }
+    msg_storage[msg_count] = .{ role: "system", content: step.system }
     msg_count += 1
   }
-  msg_storage[msg_count] = ChatMessage{ role: "user", content: prompt }
+  msg_storage[msg_count] = .{ role: "user", content: prompt }
   msg_count += 1
 
   req_body := json.marshal<ChatCompletionRequest>(
-    ChatCompletionRequest{ model: model, messages: msg_storage[..msg_count], stream: true },
+    .{ model: model, messages: msg_storage[..msg_count], stream: true },
   ) catch {
-    return StepOutputResult{ ok: false, error: "failed to encode chat completion request" }
+    return .{ ok: false, error: "failed to encode chat completion request" }
   }
 
   hdr_storage: [3]http.Header
   hdr_count: usize = 0
-  hdr_storage[hdr_count] = http.Header{ name: "Content-Type", value: "application/json" }
+  hdr_storage[hdr_count] = .{ name: "Content-Type", value: "application/json" }
   hdr_count += 1
-  hdr_storage[hdr_count] = http.Header{ name: "Accept", value: "text/event-stream, application/json" }
+  hdr_storage[hdr_count] = .{ name: "Accept", value: "text/event-stream, application/json" }
   hdr_count += 1
   if prov.api_key_env.len > 0 {
     key := process.environment_or(prov.api_key_env, "")
     if key.len > 0 {
-      hdr_storage[hdr_count] = http.Header{
+      hdr_storage[hdr_count] = .{
         name: "Authorization",
         value: strings.format("Bearer {}", key),
       }
@@ -2248,7 +2258,7 @@ fn run_openai_http_adapter(
   defer http.pool_close(&pool)
   // Never follow redirects when sending provider requests/Authorization headers (prevents SSRF redirect bypass & token leak).
   resp := http.client_fetch(&pool, prov.endpoint, "POST", hdr_storage[..hdr_count], req_body, 0) catch err {
-    return StepOutputResult{ ok: false, error: strings.format("HTTP request failed: {}", err) }
+    return .{ ok: false, error: strings.format("HTTP request failed: {}", err) }
   }
   resp_text := http.response_body_str(&resp)
   if resp.status < 200 || resp.status >= 300 {
@@ -2256,7 +2266,7 @@ fn run_openai_http_adapter(
     rl := detect_rate_limit(err_msg, unix_ms())
     res_at := unix_ms() + 15 * 60 * 1000
     if rl.limited { res_at = rl.resume_at }
-    return StepOutputResult{
+    return .{
       ok: false,
       error: err_msg,
       rate_limited: rl.limited || resp.status == 429,
@@ -2294,24 +2304,22 @@ fn run_openai_http_adapter(
       }
     }
     full := strings.text(&out_b)
-    if full.len > 0 { return StepOutputResult{ ok: true, output: full } }
+    if full.len > 0 { return .{ ok: true, output: full } }
   }
 
   root := json.parse(resp_text) catch {
-    return StepOutputResult{ ok: false, error: "invalid JSON response from provider" }
+    return .{ ok: false, error: "invalid JSON response from provider" }
   }
   choices := json.object_get(root, "choices")
   if !json.is_array(choices) || json.count(choices) == 0 {
-    return StepOutputResult{ ok: false, error: "provider returned no choices" }
+    return .{ ok: false, error: "provider returned no choices" }
   }
   first := json.at(choices, 0)
   message := json.object_get(first, "message")
   content := json_str(message, "content")
-  if content.len == 0 {
-    return StepOutputResult{ ok: false, error: "provider returned empty message content" }
-  }
+  if content.len == 0 { return .{ ok: false, error: "provider returned empty message content" } }
   emit_event(eng, run_id, step.step_id, "chunk", content)
-  return StepOutputResult{ ok: true, output: content }
+  return .{ ok: true, output: content }
 }
 
 fn run_shell_step(
@@ -2323,7 +2331,7 @@ fn run_shell_step(
 ) StepOutputResult in region {
   app_set := load_app_settings_fast(eng)
   if app_set.dangerous_cmd_guard && is_dangerous_shell_cmd(command) {
-    return StepOutputResult{
+    return .{
       ok: false,
       error: "Blocked dangerous shell workflow step command (dangerous_cmd_guard enabled)",
     }
@@ -2345,16 +2353,16 @@ fn run_mock_adapter(
   out := strings.make_builder(1024)
   emit_event(eng, run_id, step.step_id, "thought", "Inspecting workspace structure, VCS state, and recent changes to plan the minimal clean edit.")
   time.sleep(140 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
+  if is_run_cancelled(eng, run_id) { return .{ ok: false, error: "Cancelled" } }
   emit_event(eng, run_id, step.step_id, "command", "$ jj status --no-pager")
   emit_event(eng, run_id, step.step_id, "tool", "Read web/src/ThreadColumn.tsx")
   time.sleep(140 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
+  if is_run_cancelled(eng, run_id) { return .{ ok: false, error: "Cancelled" } }
   emit_event(eng, run_id, step.step_id, "thought", "Confirmed reactive Solid 2.0 signals and Dyn SQLite WAL store; running compiler and type checks before finalizing.")
   emit_event(eng, run_id, step.step_id, "command", "$ dyn check . && dyn vet .")
   emit_event(eng, run_id, step.step_id, "command", "$ cd web && bun run typecheck")
   time.sleep(120 * time.Millisecond)
-  if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
+  if is_run_cancelled(eng, run_id) { return .{ ok: false, error: "Cancelled" } }
 
   preview := prompt
   if preview.len > 140 {
@@ -2364,7 +2372,7 @@ fn run_mock_adapter(
   low_p := ascii_lower(prompt)
   if (strings.contains(low_p, "rate limit") || strings.contains(low_p, "usage limit")) && step.attempt < 1 {
     rl_msg := "Usage limit reached for this window — resets in 4 seconds (auto-resume armed)"
-    return StepOutputResult{
+    return .{
       ok: false,
       error: rl_msg,
       rate_limited: true,
@@ -2373,27 +2381,21 @@ fn run_mock_adapter(
   }
   add_run_usage(eng, run_id, 1420, 385, 8400)
   if strings.contains(prompt, "subagent") || strings.contains(prompt, "delegate") {
-    cur_run := get_run(eng, run_id) catch {
-      break RunRecord{}
-    }
+    cur_run := get_run(eng, run_id) catch (.{})
     if cur_run.thread_kind != "subagent" {
       emit_event(eng, run_id, step.step_id, "thought", "Splitting review across two specialized subagents in parallel...")
-      c1 := spawn_subagent_run(eng, run_id, DelegateRequest{
+      c1 := spawn_subagent_run(eng, run_id, .{
         role: "Architecture Reviewer",
         provider: "mock",
         model: "sonnet",
         prompt: "Audit DAG orchestration, SQLite locking, and SSE fan-out for scalability bottlenecks.",
-      }) catch {
-        break ""
-      }
-      c2 := spawn_subagent_run(eng, run_id, DelegateRequest{
+      }) catch ""
+      c2 := spawn_subagent_run(eng, run_id, .{
         role: "Security & Edge-Case Auditor",
         provider: "mock",
         model: "gpt-5.4",
         prompt: "Check path traversal guards in files.dyn, upload validation, and worktree cleanup.",
-      }) catch {
-        break ""
-      }
+      }) catch ""
       _ = c1
       _ = c2
       time.sleep(650 * time.Millisecond)
@@ -2403,12 +2405,10 @@ fn run_mock_adapter(
       strings.push(&out, "- **Security:** Path normalization blocks `..` traversal; upload filenames are sanitized before writing to `.duet/uploads`.\n")
       res_text := strings.text(&out)
       emit_event(eng, run_id, step.step_id, "chunk", res_text)
-      return StepOutputResult{ ok: true, output: res_text }
+      return .{ ok: true, output: res_text }
     }
   }
-  cur_sub := get_run(eng, run_id) catch {
-    break RunRecord{}
-  }
+  cur_sub := get_run(eng, run_id) catch (.{})
   if cur_sub.thread_kind == "subagent" {
     emit_event(eng, run_id, step.step_id, "tool", "read_file(store.dyn, files.dyn)")
     time.sleep(140 * time.Millisecond)
@@ -2425,7 +2425,7 @@ fn run_mock_adapter(
     }
     sub_out := strings.text(&out)
     emit_event(eng, run_id, step.step_id, "chunk", sub_out)
-    return StepOutputResult{ ok: true, output: sub_out }
+    return .{ ok: true, output: sub_out }
   }
   if strings.contains(prompt, "diagram") || strings.contains(prompt, "architecture") || strings.contains(prompt, "markdown") {
     strings.push(&out, "## Architecture Overview\n\n")
@@ -2458,7 +2458,7 @@ fn run_mock_adapter(
     rich := strings.text(&out)
     emit_event(eng, run_id, step.step_id, "chunk", rich)
     time.sleep(160 * time.Millisecond)
-    return StepOutputResult{ ok: true, output: rich }
+    return .{ ok: true, output: rich }
   }
   parts: [3]str = [
     strings.format("[{}] Synthesizing approach for: \"{}\"\n", step.title, preview),
@@ -2466,12 +2466,12 @@ fn run_mock_adapter(
     "- Ready for downstream handoff with verified summary.",
   ]
   for part in parts {
-    if is_run_cancelled(eng, run_id) { return StepOutputResult{ ok: false, error: "Cancelled" } }
+    if is_run_cancelled(eng, run_id) { return .{ ok: false, error: "Cancelled" } }
     strings.push(&out, part)
     emit_event(eng, run_id, step.step_id, "chunk", part)
     time.sleep(140 * time.Millisecond)
   }
-  return StepOutputResult{ ok: true, output: strings.text(&out) }
+  return .{ ok: true, output: strings.text(&out) }
 }
 
 fn build_duet_host_prompt(
@@ -2540,9 +2540,13 @@ fn compose_duet_system_prompt(
   is_subagent := false
   vcs_kind: str = ""
   has_run := true
-  run_rec := get_run(eng, run_id) catch {
-    has_run = false
-    break RunRecord{}
+  run_rec := RunRecord{}
+  for {
+    run_rec = get_run(eng, run_id) catch {
+      has_run = false
+      break
+    }
+    break
   }
   if has_run {
     is_subagent = run_rec.thread_kind == "subagent"
@@ -2634,7 +2638,7 @@ fn execute_step_adapter(
 ) StepOutputResult in region {
   if step.kind == "shell" { return run_shell_step(eng, run_id, step, rendered_command, cwd) }
   prov := find_provider_any(eng, step.provider) catch {
-    return StepOutputResult{
+    return .{
       ok: false,
       error: strings.format("unknown provider `{}`", step.provider),
     }
@@ -2643,16 +2647,17 @@ fn execute_step_adapter(
   if prov.kind != "mock" {
     eff_step.system = compose_duet_system_prompt(eng, run_id, prov.kind, session_id, mode, step, cwd)
   }
-  out_res := case prov.kind {
-    "mock" => run_mock_adapter(eng, run_id, &eff_step, rendered_prompt)
-    "claude-cli" => run_claude_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "codex-cli" => run_codex_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "gemini-cli" => run_gemini_adapter(eng, run_id, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "antigravity-cli" => run_antigravity_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "opencode-cli" => run_opencode_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "pi-cli" => run_pi_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd)
-    "openai-http" => run_openai_http_adapter(eng, run_id, &eff_step, &prov, rendered_prompt)
-    _ => StepOutputResult{ ok: false, error: strings.format("unsupported provider kind `{}`", prov.kind) }
+  out_res: StepOutputResult
+  case prov.kind {
+    "mock" => { out_res = run_mock_adapter(eng, run_id, &eff_step, rendered_prompt) }
+    "claude-cli" => { out_res = run_claude_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "codex-cli" => { out_res = run_codex_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "gemini-cli" => { out_res = run_gemini_adapter(eng, run_id, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "antigravity-cli" => { out_res = run_antigravity_adapter(eng, run_id, session_id, effort, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "opencode-cli" => { out_res = run_opencode_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "pi-cli" => { out_res = run_pi_adapter(eng, run_id, session_id, mode, &eff_step, &prov, rendered_prompt, cwd) }
+    "openai-http" => { out_res = run_openai_http_adapter(eng, run_id, &eff_step, &prov, rendered_prompt) }
+    _ => { out_res = .{ ok: false, error: strings.format("unsupported provider kind `{}`", prov.kind) } }
   }
   // Automatically classify usage/rate-limit exhaustion from any adapter output or error text.
   if !out_res.ok && !out_res.rate_limited {
