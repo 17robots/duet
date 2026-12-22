@@ -1,5 +1,5 @@
 import { isRunSettled } from "./triageModel";
-import type { RunRecord } from "./types";
+import type { RunRecord, StripColumn } from "./types";
 
 export type HomeFeedScope = "live" | "all";
 
@@ -10,12 +10,6 @@ export interface HomeMirrorInput {
   scope: HomeFeedScope;
   unreadRunIds: ReadonlySet<string>;
   liveStatusById: Record<string, string>;
-  /**
-   * Ordered run IDs already shown on the Home strip. Any run present here keeps
-   * its exact existing slot regardless of status/unread transitions so sending
-   * a message or receiving updates never shuffles open columns or blurs focus.
-   */
-  previousOrder?: readonly string[];
   /**
    * Run IDs pinned in view for the current Home focus (e.g. the currently focused
    * Home column) so clicking an unread thread or watching your focused thread
@@ -39,13 +33,12 @@ export interface HomeMirrorResult {
  *   workspaces — including completed/done threads — so you can work across projects on one strip
  *   without hopping rows.
  *
- * Preserves the exact column order of already-displayed runs (`previousOrder`) so status
- * transitions (e.g. sending a message: completed -> running) never shuffle open columns or
- * steal composer focus. Newly appearing runs are appended in priority/recency order.
+ * Always uses a fixed creation order (`created_at` ascending, tie-broken by `id`) matching
+ * project workspace strips — never reorganizes columns by status, priority, or unread state.
  */
 export function computeHomeMirrorRuns(input: HomeMirrorInput): HomeMirrorResult {
   const now = input.nowMs ?? Date.now();
-  const entries: Array<{ run: RunRecord; prio: number }> = [];
+  const entries: RunRecord[] = [];
   let liveCount = 0;
   let allOpenCount = 0;
 
@@ -56,50 +49,141 @@ export function computeHomeMirrorRuns(input: HomeMirrorInput): HomeMirrorResult 
 
     allOpenCount += 1;
     const st = input.liveStatusById[r.id] ?? r.status;
-    let prio = -1;
-    if (st === "waiting_approval" || st === "waiting_input") {
-      prio = 0;
-    } else if (st === "running") {
-      prio = 1;
-    } else if (st === "rate_limited" || st === "failed") {
-      prio = 2;
-    } else if (input.unreadRunIds.has(r.id)) {
-      prio = 3;
-    }
+    const isLive =
+      st === "waiting_approval" ||
+      st === "waiting_input" ||
+      st === "running" ||
+      st === "rate_limited" ||
+      st === "failed" ||
+      input.unreadRunIds.has(r.id);
 
-    if (prio >= 0) {
+    if (isLive) {
       liveCount += 1;
-      entries.push({ run: r, prio });
+      entries.push(r);
     } else if (input.scope === "all" || input.pinnedRunIds?.has(r.id)) {
-      entries.push({ run: r, prio: 4 });
+      entries.push(r);
     }
   }
 
-  const prevIdx = new Map<string, number>();
-  if (input.previousOrder && input.previousOrder.length > 0) {
-    for (let i = 0; i < input.previousOrder.length; i++) {
-      const id = input.previousOrder[i];
-      if (!prevIdx.has(id)) prevIdx.set(id, i);
-    }
-  }
-
-  entries.sort((a, b) => {
-    const ai = prevIdx.get(a.run.id);
-    const bi = prevIdx.get(b.run.id);
-    // Keep existing columns locked in their exact relative slots — never shuffle on status change!
-    if (ai !== undefined && bi !== undefined) return ai - bi;
-    if (ai !== undefined) return -1;
-    if (bi !== undefined) return 1;
-    return (
-      a.prio - b.prio ||
-      (b.run.created_at || 0) - (a.run.created_at || 0) ||
-      a.run.id.localeCompare(b.run.id)
-    );
-  });
+  entries.sort(
+    (a, b) => (a.created_at || 0) - (b.created_at || 0) || a.id.localeCompare(b.id),
+  );
 
   return {
-    runs: entries.map((e) => e.run),
+    runs: entries,
     liveCount,
     allOpenCount,
   };
+}
+
+/**
+ * Combine native Home columns and cross-workspace mirror columns in a fixed order.
+ * If the user has manually reordered columns on Home (`customOrder`), columns in
+ * `customOrder` keep their exact relative positions while any new columns append at the end.
+ */
+export function orderHomeColumns(
+  nativeCols: readonly StripColumn[],
+  liveCols: readonly StripColumn[],
+  customOrder?: readonly string[],
+): StripColumn[] {
+  const combined = [...nativeCols, ...liveCols];
+  if (!customOrder || customOrder.length === 0 || combined.length <= 1) {
+    return combined;
+  }
+  const rank = new Map<string, number>();
+  for (let i = 0; i < customOrder.length; i++) {
+    const id = customOrder[i];
+    if (id && !rank.has(id)) rank.set(id, i);
+  }
+  const indexed = combined.map((col, idx) => ({ col, idx }));
+  indexed.sort((a, b) => {
+    const ra = rank.get(a.col.id);
+    const rb = rank.get(b.col.id);
+    if (ra !== undefined && rb !== undefined) return ra - rb;
+    if (ra !== undefined) return -1;
+    if (rb !== undefined) return 1;
+    return a.idx - b.idx;
+  });
+  return indexed.map((item) => item.col);
+}
+
+function mergeHomeOrder(
+  currentColIds: readonly string[],
+  prevCustomOrder: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const unified: string[] = [];
+  for (const id of prevCustomOrder) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      unified.push(id);
+    }
+  }
+  for (const id of currentColIds) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      unified.push(id);
+    }
+  }
+  return unified;
+}
+
+/**
+ * Move a column one slot left or right on the Home strip while preserving
+ * saved positions of columns temporarily hidden by the Live filter.
+ */
+export function applyMoveHomeColumn(
+  currentColIds: readonly string[],
+  prevCustomOrder: readonly string[],
+  colId: string,
+  delta: -1 | 1,
+): string[] {
+  const visIdx = currentColIds.indexOf(colId);
+  const targetVisIdx = visIdx + delta;
+  if (visIdx < 0 || targetVisIdx < 0 || targetVisIdx >= currentColIds.length) {
+    return [...prevCustomOrder];
+  }
+  const neighborId = currentColIds[targetVisIdx];
+  const unified = mergeHomeOrder(currentColIds, prevCustomOrder);
+  const fromIdx = unified.indexOf(colId);
+  if (fromIdx < 0) return unified;
+  unified.splice(fromIdx, 1);
+  const neighborIdx = unified.indexOf(neighborId);
+  if (neighborIdx < 0) {
+    unified.push(colId);
+    return unified;
+  }
+  const insertAt = delta < 0 ? neighborIdx : neighborIdx + 1;
+  unified.splice(insertAt, 0, colId);
+  return unified;
+}
+
+/**
+ * Reorder a column on the Home strip by drag-and-drop onto another column,
+ * matching `applyReorderColumnByDrop` semantics while preserving hidden slots.
+ */
+export function applyReorderHomeColumns(
+  currentColIds: readonly string[],
+  prevCustomOrder: readonly string[],
+  fromColId: string,
+  toColId: string,
+): string[] {
+  if (!fromColId || !toColId || fromColId === toColId) return [...prevCustomOrder];
+  const fromVisIdx = currentColIds.indexOf(fromColId);
+  const toVisIdx = currentColIds.indexOf(toColId);
+  if (fromVisIdx < 0 || toVisIdx < 0 || fromVisIdx === toVisIdx) {
+    return [...prevCustomOrder];
+  }
+  const unified = mergeHomeOrder(currentColIds, prevCustomOrder);
+  const fromIdx = unified.indexOf(fromColId);
+  if (fromIdx < 0) return unified;
+  unified.splice(fromIdx, 1);
+  const toIdx = unified.indexOf(toColId);
+  if (toIdx < 0) {
+    unified.push(fromColId);
+    return unified;
+  }
+  const insertAt = fromVisIdx < toVisIdx ? toIdx + 1 : toIdx;
+  unified.splice(insertAt, 0, fromColId);
+  return unified;
 }

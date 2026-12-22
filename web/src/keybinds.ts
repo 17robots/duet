@@ -37,6 +37,7 @@ export type KeybindActionId =
   | "settleFocused"
   | "settleAndNext"
   | "snoozeFocused"
+  | "renameThread"
   | "newTerminal"
   | "toggleTerminalDrawer"
   | "openFiles"
@@ -117,6 +118,13 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "settleFocused", group: "Chat & Input", label: "Settle focused thread", defaultChord: "Alt+Shift+S" },
   { id: "settleAndNext", group: "Chat & Input", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
   { id: "snoozeFocused", group: "Chat & Input", label: "Snooze focused thread", defaultChord: "Alt+Z" },
+  {
+    id: "renameThread",
+    group: "Chat & Input",
+    label: "Rename focused thread",
+    defaultChord: "F2",
+    defaultWhen: "!inInput && !inTerminal && !hasModal",
+  },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal Column", defaultChord: "Alt+T" },
   { id: "toggleTerminalDrawer", group: "Open & Views", label: "Toggle / Focus Terminal", defaultChord: "Mod+J" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },

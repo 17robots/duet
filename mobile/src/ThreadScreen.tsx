@@ -1,4 +1,5 @@
 import { formatFriendlyToolSummary } from "@duet/core/activity";
+import { isPromptPending, partitionResolvedPromptsByStep } from "@duet/core/prompts";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -277,6 +278,41 @@ export const ThreadScreen = memo(function ThreadScreen({
       } catch (e) {
         if (tempId) onRollbackOptimisticSteer?.(targetRunId, tempId);
         setActionErr(e instanceof Error ? e.message : "Could not implement plan");
+      }
+    },
+    [
+      detail?.run.id,
+      host,
+      selectedProvider,
+      defaultProvider,
+      selectedModel,
+      selectedEffort,
+      selectedMode,
+      onOptimisticSteer,
+      onRollbackOptimisticSteer,
+      onRefresh,
+    ],
+  );
+
+  const handleSubmitInlinePrompt = useCallback(
+    async (formattedText: string) => {
+      const targetRunId = detail?.run.id;
+      const note = (formattedText || "").trim();
+      if (!targetRunId || !note) return;
+      const tempId = onOptimisticSteer?.(targetRunId, note, selectedProvider || defaultProvider) ?? "";
+      try {
+        await duetApi.steerRun(host, targetRunId, {
+          note,
+          provider: selectedProvider || defaultProvider || "",
+          model: selectedModel.trim() || undefined,
+          effort: selectedEffort || undefined,
+          mode: selectedMode,
+        });
+        onRefresh();
+      } catch (e) {
+        if (tempId) onRollbackOptimisticSteer?.(targetRunId, tempId);
+        setActionErr(e instanceof Error ? e.message : "Failed sending prompt answers");
+        throw e;
       }
     },
     [
@@ -780,7 +816,7 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   // Haptic pulse when a new interactive prompt arrives needing user input
   useEffect(() => {
-    const pendingCount = (detail?.prompts ?? []).filter((p) => p.status === "pending").length;
+    const pendingCount = (detail?.prompts ?? []).filter((p) => isPromptPending(p)).length;
     if (pendingCount > prevPendingPromptsRef.current) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
     }
@@ -1335,86 +1371,70 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   const EMPTY_ACTS = useMemo<EventRecord[]>(() => [], []);
   const EMPTY_APPROVALS = useMemo<RunPromptRecord[]>(() => [], []);
+  const EMPTY_PROMPTS = useMemo<RunPromptRecord[]>(() => [], []);
   const EMPTY_HTML_RENDERS = useMemo<HtmlRenderCardItem[]>(() => [], []);
   const prevApprovalsByStepRef = useRef<Record<string, RunPromptRecord[]>>({});
+  const prevPromptsByStepRef = useRef<Record<string, RunPromptRecord[]>>({});
+  const hasEarlierStepsForPrompts = Boolean(detail?.has_earlier_steps);
 
-  const resolvedApprovalsByStep = useMemo(() => {
-    const byStep: Record<string, RunPromptRecord[]> = {};
-    const stepList = stepsRef.current;
-    if (stepList.length === 0) return byStep;
-    const stepIds = new Set(stepList.map((s) => s.step_id));
-    const resolved = (detail?.prompts ?? []).filter(
-      (p) => p.status && p.status !== "pending" && isMobileToolApprovalPrompt(p),
-    );
-    for (const p of resolved) {
-      let targetId = p.step_id && stepIds.has(p.step_id) ? p.step_id : "";
-      if (!targetId) {
-        const ts = p.created_at || p.answered_at || 0;
-        if (ts > 0) {
-          for (let i = stepList.length - 1; i >= 0; i--) {
-            const s = stepList[i];
-            const start = s.started_at || 0;
-            const end = s.finished_at || Number.MAX_SAFE_INTEGER;
-            if (start > 0 && ts >= start - 2000 && ts <= end + 2000) {
-              targetId = s.step_id;
-              break;
-            }
-          }
-          if (!targetId) {
-            for (let i = stepList.length - 1; i >= 0; i--) {
-              const start = stepList[i].started_at || 0;
-              if (start > 0 && start <= ts) {
-                targetId = stepList[i].step_id;
-                break;
-              }
-            }
-          }
+  const resolvedPromptsPartition = useMemo(() => {
+    const part = partitionResolvedPromptsByStep(detail?.prompts, stepsRef.current, {
+      hasEarlierSteps: hasEarlierStepsForPrompts,
+    });
+    const shareMap = (
+      nextMap: Record<string, RunPromptRecord[]>,
+      prevMap: Record<string, RunPromptRecord[]>,
+    ): Record<string, RunPromptRecord[]> => {
+      const shared: Record<string, RunPromptRecord[]> = {};
+      for (const [sid, list] of Object.entries(nextMap)) {
+        const prevList = prevMap[sid];
+        if (
+          prevList &&
+          prevList.length === list.length &&
+          prevList.every(
+            (p, i) =>
+              p.id === list[i].id &&
+              p.status === list[i].status &&
+              p.spec_json === list[i].spec_json &&
+              p.response_json === list[i].response_json,
+          )
+        ) {
+          shared[sid] = prevList;
+        } else {
+          shared[sid] = list;
         }
-        if (!targetId) targetId = stepList[stepList.length - 1].step_id;
       }
-      if (!byStep[targetId]) byStep[targetId] = [];
-      byStep[targetId].push(p);
-    }
-    // Structurally share unchanged per-step approval arrays so memoized TurnRows don't invalidate
-    const prevByStep = prevApprovalsByStepRef.current;
-    const sharedByStep: Record<string, RunPromptRecord[]> = {};
-    for (const [sid, list] of Object.entries(byStep)) {
-      const prevList = prevByStep[sid];
-      if (
-        prevList &&
-        prevList.length === list.length &&
-        prevList.every(
-          (p, i) =>
-            p.id === list[i].id &&
-            p.status === list[i].status &&
-            p.response_json === list[i].response_json,
-        )
-      ) {
-        sharedByStep[sid] = prevList;
-      } else {
-        sharedByStep[sid] = list;
-      }
-    }
-    prevApprovalsByStepRef.current = sharedByStep;
-    return sharedByStep;
-  }, [detail?.prompts, stepStructureSig]);
+      return shared;
+    };
+    const approvalsByStep = shareMap(part.approvalsByStep, prevApprovalsByStepRef.current);
+    const promptsByStep = shareMap(part.promptsByStep, prevPromptsByStepRef.current);
+    prevApprovalsByStepRef.current = approvalsByStep;
+    prevPromptsByStepRef.current = promptsByStep;
+    return {
+      approvalsByStep,
+      promptsByStep,
+      orphanPrompts: part.orphanPrompts,
+    };
+  }, [detail?.prompts, stepStructureSig, hasEarlierStepsForPrompts]);
+
+  const resolvedApprovalsByStep = resolvedPromptsPartition.approvalsByStep;
+  const resolvedPromptsByStep = resolvedPromptsPartition.promptsByStep;
+  const orphanResolvedPrompts = resolvedPromptsPartition.orphanPrompts;
 
   const pendingToolApproval = useMemo(() => {
-    const toolPrm = (detail?.prompts ?? []).find((p) => {
-      if (p.status !== "pending") return false;
-      try {
-        const spec = JSON.parse(p.spec_json || "{}");
-        return spec?.questions?.[0]?.id === "decision";
-      } catch {
-        return false;
-      }
-    });
+    const toolPrm = (detail?.prompts ?? []).find(
+      (p) => isPromptPending(p) && isMobileToolApprovalPrompt(p),
+    );
     if (!toolPrm) return null;
     let opts: string[] = ["Allow once", "Deny"];
     try {
       const spec = JSON.parse(toolPrm.spec_json || "{}");
       if (Array.isArray(spec?.questions?.[0]?.options)) {
-        opts = spec.questions[0].options.map(String);
+        opts = spec.questions[0].options.map((o: unknown) =>
+          typeof o === "string"
+            ? o
+            : String((o as { label?: string; value?: string })?.label ?? (o as { value?: string })?.value ?? ""),
+        ).filter(Boolean);
       }
     } catch {}
     const allowThreadOpt = opts.find((o) => o.toLowerCase().includes("for thread"));
@@ -1422,6 +1442,14 @@ export const ThreadScreen = memo(function ThreadScreen({
     const isDangerous = toolTitle.includes("Dangerous") || toolTitle.includes("⚠");
     return { toolPrm, allowThreadOpt, isDangerous };
   }, [detail?.prompts]);
+
+  const pendingNonToolPrompts = useMemo(
+    () => (detail?.prompts ?? []).filter((prm) => isPromptPending(prm) && !isMobileToolApprovalPrompt(prm)),
+    [detail?.prompts],
+  );
+  const showInputNeededPill = Boolean(
+    detail && run && showJumpBottom && !pendingToolApproval && pendingNonToolPrompts.length > 0,
+  );
 
   const hiddenTurnCount = Math.max(0, (detail?.steps.length ?? 0) - visibleTurnCount);
   const runIdForRender = run?.id ?? "";
@@ -1587,6 +1615,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             workflowName={runWorkflowNameForRender}
             acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
             approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
+            prompts={resolvedPromptsByStep[step.step_id] ?? EMPTY_PROMPTS}
             htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
             prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
             expanded={Boolean(expandedSteps[step.step_id])}
@@ -1600,6 +1629,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             onCopy={copySnippet}
             onSpeak={handleSpeakTurn}
             onImplementPlan={handleImplementPlan}
+            onSubmitInlinePrompt={handleSubmitInlinePrompt}
             onApprove={handleApprove}
             onRetry={handleRetry}
             onOpenFile={onOpenFile}
@@ -1632,6 +1662,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       EMPTY_ACTS,
       resolvedApprovalsByStep,
       EMPTY_APPROVALS,
+      resolvedPromptsByStep,
+      EMPTY_PROMPTS,
       htmlRendersByStep,
       EMPTY_HTML_RENDERS,
       prsByStep.byStep,
@@ -1647,6 +1679,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       copySnippet,
       handleSpeakTurn,
       handleImplementPlan,
+      handleSubmitInlinePrompt,
       handleApprove,
       handleRetry,
       onOpenFile,
@@ -1810,9 +1843,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     const visibleChildren = showEarlierSubagents
       ? [...currentChildren, ...earlierChildren]
       : currentChildren;
-    const pendingNonToolPrompts = (detailPrompts ?? []).filter(
-      (prm) => prm.status === "pending" && !isMobileToolApprovalPrompt(prm),
-    );
 
     return (
       <>
@@ -2061,50 +2091,62 @@ export const ThreadScreen = memo(function ThreadScreen({
           </View>
         )}
 
-        {/* Interactive Multi-Type Prompt Cards (pending non-tool prompts; tool approvals use sticky banner above composer) */}
-        {pendingNonToolPrompts.map((prm) => (
+        {/* Orphan resolved prompt cards not bound to a specific step */}
+        {orphanResolvedPrompts.map((prm) => (
           <MobilePromptCard
             key={prm.id}
             prompt={prm}
             hostUrl={host.activeUrl}
-            onSubmit={async (ans) => {
-              try {
-                await duetApi.answerPrompt(host, runIdForLists, prm.id, JSON.stringify({ answers: ans }));
-                if (prm.id.startsWith("t3prm_") && !prm.is_secret) {
-                  // Never echo secret-typed prompt questions into plaintext steers
-                  const secretIds = new Set<string>();
-                  try {
-                    const spec = JSON.parse(prm.spec_json || "{}") as {
-                      questions?: Array<{ id?: string; type?: string }>;
-                    };
-                    (spec.questions ?? []).forEach((q, qi) => {
-                      if ((q.type || "").toLowerCase() === "secret") {
-                        secretIds.add(q.id || `q${qi + 1}`);
-                      }
-                    });
-                  } catch {}
-                  const lines = Object.entries(ans)
-                    .filter(([k, v]) => !secretIds.has(k) && v !== undefined && v !== "")
-                    .map(([k, v]) => `- **${k}**: ${Array.isArray(v) ? v.join(", ") : String(v)}`);
-                  if (lines.length > 0) {
-                    await duetApi.steerRun(host, runIdForLists, { note: lines.join("\n") });
-                  }
-                }
-                onRefresh();
-              } catch (err) {
-                setActionErr(err instanceof Error ? err.message : "Failed submitting answer");
-              }
-            }}
-            onDismiss={async () => {
-              try {
-                await duetApi.dismissPrompt(host, runIdForLists, prm.id);
-                onRefresh();
-              } catch (err) {
-                setActionErr(err instanceof Error ? err.message : "Failed dismissing prompt");
-              }
-            }}
           />
         ))}
+
+        {/* Interactive Multi-Type Prompt Cards (pending non-tool prompts; tool approvals use sticky banner above composer) */}
+        {pendingNonToolPrompts.map((prm) => {
+          const isT3Synced = prm.id.startsWith("t3prm_");
+          return (
+            <MobilePromptCard
+              key={prm.id}
+              prompt={prm}
+              hostUrl={host.activeUrl}
+              helperNote={
+                isT3Synced
+                  ? "Answer in T3 Code to resume there, or reply here to continue in Duet."
+                  : undefined
+              }
+              onSubmit={async (ans, formattedText) => {
+                try {
+                  await duetApi.answerPrompt(host, runIdForLists, prm.id, JSON.stringify({ answers: ans }));
+                  if (isT3Synced && !prm.is_secret && formattedText && formattedText !== "[Secret submitted securely]") {
+                    await duetApi.steerRun(host, runIdForLists, {
+                      note: formattedText,
+                      provider: selectedProvider || defaultProvider || "",
+                      model: selectedModel.trim() || undefined,
+                      effort: selectedEffort || undefined,
+                      mode: selectedMode,
+                    });
+                  }
+                  onRefresh();
+                } catch (err) {
+                  setActionErr(err instanceof Error ? err.message : "Failed submitting answer");
+                  throw err;
+                }
+              }}
+              onDismiss={
+                isT3Synced
+                  ? undefined
+                  : async () => {
+                      try {
+                        await duetApi.dismissPrompt(host, runIdForLists, prm.id);
+                        onRefresh();
+                      } catch (err) {
+                        setActionErr(err instanceof Error ? err.message : "Failed dismissing prompt");
+                        throw err;
+                      }
+                    }
+              }
+            />
+          );
+        })}
         {keyboardVisible && (
           <Pressable
             style={{ flexGrow: 1, minHeight: 24 }}
@@ -2117,6 +2159,8 @@ export const ThreadScreen = memo(function ThreadScreen({
     runIdForLists,
     detailChildren,
     detailPrompts,
+    pendingNonToolPrompts,
+    orphanResolvedPrompts,
     detailLatestStepStartedAt,
     activeTasks,
     isRunning,
@@ -2125,6 +2169,11 @@ export const ThreadScreen = memo(function ThreadScreen({
     childSteers,
     childSteerBusy,
     host,
+    selectedProvider,
+    defaultProvider,
+    selectedModel,
+    selectedEffort,
+    selectedMode,
     keyboardVisible,
     onRefresh,
     onSelectColumn,
@@ -2855,8 +2904,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       />
       )}
 
-      {/* Floating Jump-to-Bottom Button (smooth spring slide+fade) */}
-      {Boolean(detail && run) && (
+      {/* Floating Jump-to-Bottom Button (smooth spring slide+fade; hidden when sticky Input Needed pill is shown) */}
+      {Boolean(detail && run) && !showInputNeededPill && (
         <Animated.View
           pointerEvents={showJumpBottom ? "auto" : "none"}
           style={[
@@ -2948,6 +2997,50 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Animated.View>
       )}
       </View>
+
+      {/* Sticky "Input needed" jump pill above composer when scrolled up while a non-tool prompt awaits response */}
+      {showInputNeededPill && (() => {
+        const firstPrompt = pendingNonToolPrompts[0];
+        const count = pendingNonToolPrompts.length;
+        const preview = (firstPrompt?.title || "").trim();
+        const label =
+          count > 1
+            ? `${count} inputs needed`
+            : preview
+              ? `Input needed · ${preview}`
+              : "Input needed";
+        return (
+          <View style={styles.inputNeededPillWrap}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.inputNeededPill,
+                {
+                  backgroundColor: theme.accentBg,
+                  borderColor: theme.accent,
+                },
+                pressStyle(pressed, 0.96),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                isNearBottomRef.current = true;
+                setShowJumpBottom(false);
+                scrollRef.current?.scrollToEnd({ animated: true });
+              }}
+            >
+              <PulseDot color={theme.accent} size={7} active />
+              <Text
+                style={[styles.inputNeededPillTxt, { color: theme.text }]}
+                numberOfLines={1}
+              >
+                {label}
+              </Text>
+              <Text style={[styles.inputNeededPillCta, { color: theme.accent }]}>
+                Answer ↓
+              </Text>
+            </Pressable>
+          </View>
+        );
+      })()}
 
       {/* Sticky 1-Tap Live Tool Approval Banner (from duet hook-approve) */}
       {pendingToolApproval && run && (() => {
@@ -3313,6 +3406,29 @@ const styles = StyleSheet.create({
   },
   jumpBottomArrow: { fontSize: 13.5, fontWeight: "700", lineHeight: 15 },
   jumpBottomTxt: { fontSize: 12, fontWeight: "600" },
+  inputNeededPillWrap: {
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 2,
+  },
+  inputNeededPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  inputNeededPillTxt: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  inputNeededPillCta: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
   swipePeekWrap: {
     position: "absolute",
     top: "44%",

@@ -55,7 +55,10 @@ import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   HOME_FEED_SCOPE_STORAGE_KEY,
   type HomeFeedScope,
+  applyMoveHomeColumn,
+  applyReorderHomeColumns,
   computeHomeMirrorRuns,
+  orderHomeColumns,
 } from "./homeFeed";
 import { isRunSettled } from "./triageModel";
 import {
@@ -413,6 +416,9 @@ function AppMain() {
   );
   const [focusedColByWs, setFocusedColByWs] = createSignal<Record<string, string>>(
     savedLayout?.focusedColByWs ?? {},
+  );
+  const [homeColOrder, setHomeColOrder] = createSignal<string[]>(
+    Array.isArray(savedLayout?.homeColOrder) ? savedLayout.homeColOrder : [],
   );
   const [workspaceDirs, setWorkspaceDirs] = createSignal<Record<string, string>>(
     { ...(savedLayout?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" },
@@ -1552,13 +1558,10 @@ function AppMain() {
 
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
-  // Stable ordering memory for Home mirror columns so sending a message or receiving
-  // status/unread updates NEVER shuffles chats around on the row or blurs composer focus.
-  let lastHomeRunOrder: string[] = [];
-
   // Cross-project mirror threads surfaced directly inside the ⌂ Home row:
   // - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
   // - "all": every open (non-settled, non-snoozed) thread across all workspaces, even done
+  // Always stays in a fixed order (never reshuffled on status/unread transitions or reloads).
   const liveRunEntries = createMemo(() => {
     const pinnedHome = new Set<string>();
     if (activeWorkspace() === HOME_WS) {
@@ -1572,10 +1575,8 @@ function AppMain() {
       scope: homeFeedScope(),
       unreadRunIds: unreadRunIdSet(),
       liveStatusById: liveStatusById(),
-      previousOrder: lastHomeRunOrder,
       pinnedRunIds: pinnedHome,
     });
-    lastHomeRunOrder = res.runs.map((r) => r.id);
     return {
       runs: res.runs,
       activeCount: res.liveCount,
@@ -1604,7 +1605,7 @@ function AppMain() {
         width: widths[colId] ?? defW,
       });
     }
-    return [...nativeCols, ...liveCols];
+    return orderHomeColumns(nativeCols, liveCols, homeColOrder());
   });
 
   const columnsForWorkspace = (ws: string): StripColumn[] =>
@@ -1715,6 +1716,19 @@ function AppMain() {
       next[ws] = list;
       return next;
     });
+    if (ws === HOME_WS && homeColOrder().length > 0) {
+      const newIds = newCols.map((c) => c.id);
+      const anchorId = focusedColByWs()[HOME_WS];
+      setHomeColOrder((prev) => {
+        const cleaned = prev.filter((id) => !newIds.includes(id));
+        const anchorIdx = anchorId ? cleaned.indexOf(anchorId) : -1;
+        if (anchorIdx >= 0) {
+          cleaned.splice(anchorIdx + 1, 0, ...newIds);
+          return cleaned;
+        }
+        return [...cleaned, ...newIds];
+      });
+    }
   };
 
   // Viewport-aware strip virtualization: allows ALL workspace threads (100+) on the workspace strip
@@ -2513,6 +2527,14 @@ function AppMain() {
   };
 
   let startNavRenameWsFn: ((ws: string) => void) | null = null;
+  let startNavRenameRunFn: ((runId: string, currentTitle?: string) => void) | null = null;
+  const [renamePaneReq, setRenamePaneReq] = createSignal<{ runId: string; seq: number }>({
+    runId: "",
+    seq: 0,
+  });
+  const triggerPaneRename = (runId: string) => {
+    setRenamePaneReq((prev) => ({ runId, seq: prev.seq + 1 }));
+  };
 
   const renameWorkspace = (oldWs: string, rawNewName: string) => {
     if (!oldWs || oldWs === HOME_WS) {
@@ -4686,6 +4708,25 @@ function AppMain() {
     setQuickSnoozeTarget({ runId, title, isRateLimited: st === "rate_limited" });
   };
 
+  const renameFocusedThread = () => {
+    const curCol = focusedCol();
+    const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
+    if (!curCol || !runId || isVirtualPaneId(runId)) {
+      showToast("Focus a thread to rename it.");
+      return;
+    }
+    if (overviewMode()) {
+      const rec = runsById().get(runId);
+      const title = (rec?.title || "").trim() || cleanPromptText(rec?.prompt || "", "Thread");
+      if (startNavRenameRunFn) {
+        startNavRenameRunFn(runId, title);
+        return;
+      }
+      setOverviewMode(false);
+    }
+    triggerPaneRename(runId);
+  };
+
   // 1-Key Approval Triage (Alt+Y approve focused gate; Alt+Shift+Y approve & jump to next waiting thread)
   const approveRunGate = async (runId: string, jumpNext = false) => {
     let detail = detailsMap()[runId];
@@ -4954,6 +4995,7 @@ function AppMain() {
       activeWorkspace: activeWorkspace(),
       columnsByWs: columnsByWs(),
       focusedColByWs: focusedColByWs(),
+      homeColOrder: homeColOrder(),
       workspaceDirs: workspaceDirs(),
       sideMeta: sideMeta(),
       removedWorkspaces: removedWorkspaces(),
@@ -4991,6 +5033,7 @@ function AppMain() {
               activeWorkspace: state.activeWorkspace,
               columnsByWs: sanitizedCols,
               focusedColByWs: state.focusedColByWs,
+              homeColOrder: state.homeColOrder,
               workspaceDirs: state.workspaceDirs,
               sideMeta: state.sideMeta,
               removedWorkspaces: state.removedWorkspaces,
@@ -5216,7 +5259,7 @@ function AppMain() {
         setApiTarget(null);
         setActiveRemote(null);
         const restored = loadSavedLayout();
-        lastHomeRunOrder = [];
+        setHomeColOrder(Array.isArray(restored?.homeColOrder) ? restored.homeColOrder : []);
         setRuns([]);
         setWorkspaces(
           ensureHomeAtTop(restored?.workspaces?.length ? restored.workspaces : BASE_WORKSPACES),
@@ -5240,7 +5283,7 @@ function AppMain() {
           token: sess.token,
         });
         setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
-        lastHomeRunOrder = [];
+        setHomeColOrder([]);
         setRuns([]);
         setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
         setActiveWorkspace("main");
@@ -5424,6 +5467,7 @@ function AppMain() {
         toggleInboxRail,
         settleFocusedThread,
         snoozeFocusedThread,
+        renameFocusedThread,
         spawnDraftColumn,
         navigateHistory,
         approveFocusedGate,
@@ -5942,7 +5986,12 @@ function AppMain() {
 
   const moveColumn = (colId: string, delta: -1 | 1, ws = activeWorkspace()) => {
     const beforeRects = ws === activeWorkspace() ? captureStripColumnRects() : new Map();
-    setColumnsByWs((prev) => applyMoveColumn(prev, ws, colId, delta));
+    if (ws === HOME_WS) {
+      const currentIds = homeCombinedColumns().map((c) => c.id);
+      setHomeColOrder((prev) => applyMoveHomeColumn(currentIds, prev, colId, delta));
+    } else {
+      setColumnsByWs((prev) => applyMoveColumn(prev, ws, colId, delta));
+    }
     setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     if (overviewMode()) {
       scrollOvToTarget(ws, colId);
@@ -6028,6 +6077,13 @@ function AppMain() {
     setDropTargetCol("");
     if (!drag) return;
     if (drag.fromWs === targetWs && beforeColId === drag.colId) return;
+
+    // Reordering within ⌂ Home keeps mirror threads in their original project workspaces
+    // and updates Home's fixed column order instead.
+    if (drag.fromWs === HOME_WS && targetWs === HOME_WS) {
+      if (beforeColId) reorderColumnByDrop(drag.colId, beforeColId, HOME_WS);
+      return;
+    }
 
     ensureWorkspaceRegistered(targetWs);
 
@@ -6288,7 +6344,12 @@ function AppMain() {
 
   const reorderColumnByDrop = (fromColId: string, toColId: string, ws = activeWorkspace()) => {
     if (!fromColId || !toColId || fromColId === toColId) return;
-    setColumnsByWs((prev) => applyReorderColumnByDrop(prev, ws, fromColId, toColId));
+    if (ws === HOME_WS) {
+      const currentIds = homeCombinedColumns().map((c) => c.id);
+      setHomeColOrder((prev) => applyReorderHomeColumns(currentIds, prev, fromColId, toColId));
+    } else {
+      setColumnsByWs((prev) => applyReorderColumnByDrop(prev, ws, fromColId, toColId));
+    }
     focusColumn(fromColId, ws);
   };
 
@@ -8364,6 +8425,7 @@ function AppMain() {
                     }}
                     onSettleRun={(payload) => settleRunAction(rid(), col().id, ws(), payload)}
                     onUpdateMeta={(patch) => updateRunMetaAction(rid(), patch)}
+                    renameTrigger={renamePaneReq().runId === rid() ? renamePaneReq().seq : 0}
                     onForkRun={(stepId) => void forkRunAction(rid(), stepId ?? "", ws())}
                     onEditRewind={(payload) => {
                       void api
@@ -8572,33 +8634,73 @@ function AppMain() {
     ];
     if (item.run) {
       const r = item.run;
+      const settled = isRunSettled(r);
       items.push(
         {
-          label: "Settle thread",
-          hint: formatChord(keybinds().settleFocused),
-          sep: true,
+          label: "Rename thread…",
+          hint: formatChord(keybinds().renameThread),
           onSelect: () => {
-            const ws = r.workspace || activeWorkspace();
-            const col = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(r.id));
-            void settleRunAction(r.id, col?.id ?? "", ws, {
-              note: "",
-              cleanupWorktree: Boolean(r.worktree_path),
-              commitMessage: "",
-            }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+            if (startNavRenameRunFn) {
+              startNavRenameRunFn(r.id, item.title);
+            } else {
+              handleSelectNavItem(item);
+              triggerPaneRename(r.id);
+            }
           },
         },
         {
-          label: "Snooze…",
-          hint: formatChord(keybinds().snoozeFocused),
+          label: "Regenerate title",
           onSelect: () => {
-            const st = liveStatusById()[r.id] || r.status;
-            setQuickSnoozeTarget({
-              runId: r.id,
-              title: r.title || cleanPromptText(r.prompt || "", "Thread"),
-              isRateLimited: st === "rate_limited",
-            });
+            void api
+              .regenerateTitle(r.id)
+              .then((res) => {
+                if (res.ok && res.title) {
+                  setRuns((prev) =>
+                    prev.map((x) => (x.id === r.id ? { ...x, title: res.title! } : x)),
+                  );
+                  void refreshRunsAndUsage();
+                  showToast(`Title updated: "${res.title}"`);
+                } else {
+                  showToast("Title is already up to date");
+                }
+              })
+              .catch((err) =>
+                showError(err instanceof Error ? err.message : "Failed regenerating title"),
+              );
           },
         },
+      );
+      if (!settled) {
+        items.push(
+          {
+            label: "Settle thread",
+            hint: formatChord(keybinds().settleFocused),
+            sep: true,
+            onSelect: () => {
+              const ws = r.workspace || activeWorkspace();
+              const col = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(r.id));
+              void settleRunAction(r.id, col?.id ?? "", ws, {
+                note: "",
+                cleanupWorktree: Boolean(r.worktree_path),
+                commitMessage: "",
+              }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+            },
+          },
+          {
+            label: "Snooze…",
+            hint: formatChord(keybinds().snoozeFocused),
+            onSelect: () => {
+              const st = liveStatusById()[r.id] || r.status;
+              setQuickSnoozeTarget({
+                runId: r.id,
+                title: r.title || cleanPromptText(r.prompt || "", "Thread"),
+                isRateLimited: st === "rate_limited",
+              });
+            },
+          },
+        );
+      }
+      items.push(
         {
           label: "Fork thread beside",
           sep: true,
@@ -8725,7 +8827,7 @@ function AppMain() {
       const next = toggleActiveScopeFn?.();
       if (next) showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
     },
-    toggleThreadInfoForRun, settleAllAction, snoozeFocusedThread,
+    toggleThreadInfoForRun, settleAllAction, snoozeFocusedThread, renameFocusedThread,
     refreshRunsAndUsage, refreshBudgetStatus, refreshLinkedRemotes, switchActiveMachine,
     openProjectCreator: (tab) => {
       if (tab === "clone") {
@@ -8943,9 +9045,16 @@ function AppMain() {
           }}
           onSweepWorkspace={(ws) => void settleAllAction(ws)}
           onRenameWorkspace={(ws, nextName) => renameWorkspace(ws, nextName)}
+          onRenameRun={(runId, nextTitle) => {
+            updateRunMetaAction(runId, { title: nextTitle });
+            showToast(`Renamed thread to "${nextTitle}"`);
+          }}
           onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
           onRegisterStartRenameWs={(fn) => {
             startNavRenameWsFn = fn;
+          }}
+          onRegisterStartRenameRun={(fn) => {
+            startNavRenameRunFn = fn;
           }}
           onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
           onItemContextMenu={(e, item) => openNavItemContextMenu(e, item)}

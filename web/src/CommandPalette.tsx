@@ -33,6 +33,7 @@ export interface CommandPaletteProps {
   onCycleWidth: () => void;
   onSettleAll?: () => void;
   onSnoozeFocused?: () => void;
+  onRenameFocused?: () => void;
   onGoHome?: () => void;
   homeFeedScope?: "live" | "all";
   onToggleHomeFeedScope?: () => void;
@@ -722,6 +723,21 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onJumpAttention?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onRenameFocused
+        ? [
+            {
+              id: "act-rename-focused",
+              group: "Actions",
+              title: "Rename Focused Thread",
+              sub: "Edit the current thread's title inline",
+              shortcut: kbHint("renameThread"),
+              run: () => {
+                props.onClose();
+                props.onRenameFocused?.();
               },
             },
           ]

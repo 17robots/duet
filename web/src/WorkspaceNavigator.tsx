@@ -18,7 +18,7 @@ import {
   IconSidebar,
 } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
-import { formatChord, type KeybindMap } from "./keybinds";
+import { formatChord, matchesAction, type KeybindMap } from "./keybinds";
 import {
   type OverviewCommandIntent,
   type OverviewNavDirection,
@@ -154,8 +154,10 @@ export interface WorkspaceNavigatorProps {
   onClosePane: (colId: string, paneId: string, ws: string) => void;
   onSweepWorkspace: (ws: string) => void;
   onRenameWorkspace?: (ws: string, nextName: string) => void;
+  onRenameRun?: (runId: string, nextTitle: string) => void;
   onMoveWorkspaceOrder?: (ws: string, delta: -1 | 1) => void;
   onRegisterStartRenameWs?: (fn: (ws: string) => void) => void;
+  onRegisterStartRenameRun?: (fn: (runId: string, currentTitle?: string) => void) => void;
   onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
   onItemContextMenu?: (e: MouseEvent, item: NavItem) => void;
   onStartItemDrag?: (e: PointerEvent, item: NavItem, source: "overview" | "sidebar") => void;
@@ -652,9 +654,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
   const [renamingWs, setRenamingWs] = createSignal<string | null>(null);
   const [renameWsDraft, setRenameWsDraft] = createSignal("");
+  let wsRenameCancelled = false;
 
   const startRenameWs = (ws: string) => {
     if (ws === HOME_WS || !props.onRenameWorkspace) return;
+    wsRenameCancelled = false;
     setRenamingWs(ws);
     setRenameWsDraft(ws);
   };
@@ -662,10 +666,43 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const commitRenameWs = () => {
     const cur = renamingWs();
     if (!cur) return;
-    const next = renameWsDraft().trim();
     setRenamingWs(null);
+    if (wsRenameCancelled) {
+      wsRenameCancelled = false;
+      return;
+    }
+    const next = renameWsDraft().trim();
     if (next && next !== cur) {
       props.onRenameWorkspace?.(cur, next);
+    }
+  };
+
+  const [renamingRunId, setRenamingRunId] = createSignal<string | null>(null);
+  const [renameRunDraft, setRenameRunDraft] = createSignal("");
+  let renameRunOrigTitle = "";
+  let runRenameCancelled = false;
+
+  const startRenameRun = (runId: string, currentTitle?: string) => {
+    if (!runId || !props.onRenameRun) return;
+    const rec = props.runs.find((r) => r.id === runId);
+    const initial = (currentTitle ?? (rec ? runDisplayTitle(rec) : "")).trim();
+    runRenameCancelled = false;
+    renameRunOrigTitle = initial;
+    setRenamingRunId(runId);
+    setRenameRunDraft(initial);
+  };
+
+  const commitRenameRun = (overrideValue?: string) => {
+    const cur = renamingRunId();
+    if (!cur) return;
+    setRenamingRunId(null);
+    if (runRenameCancelled) {
+      runRenameCancelled = false;
+      return;
+    }
+    const next = (overrideValue ?? renameRunDraft()).trim();
+    if (next && next !== renameRunOrigTitle) {
+      props.onRenameRun?.(cur, next);
     }
   };
 
@@ -673,6 +710,13 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     () => props.onRegisterStartRenameWs,
     (register) => {
       register?.(startRenameWs);
+    },
+  );
+
+  createEffect(
+    () => props.onRegisterStartRenameRun,
+    (register) => {
+      register?.(startRenameRun);
     },
   );
 
@@ -1066,8 +1110,29 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         const key = e.key;
         const lower = key.toLowerCase();
 
-        // Don't hijack typing while inline-renaming a workspace in Overview
-        if (renamingWs()) return;
+        // Don't hijack typing while inline-renaming a workspace or thread in Overview
+        if (renamingWs() || renamingRunId()) return;
+
+        // Configurable renameThread keybind (default F2) renames the selected thread tile inline in Overview
+        if (
+          matchesAction(e, "renameThread", props.keybinds, {
+            inInput: false,
+            inTerminal: false,
+            hasModal: false,
+            overviewOpen: true,
+            view: "overview",
+          })
+        ) {
+          const entries = ovSelectableEntries();
+          const chosenEntry = entries.find((x) => x.key === ovSelectedKey()) ?? entries[0];
+          const chosen = chosenEntry?.kind === "item" ? chosenEntry.item : undefined;
+          if (chosen?.run && props.onRenameRun) {
+            e.preventDefault();
+            e.stopPropagation();
+            startRenameRun(chosen.run.id, chosen.title);
+            return;
+          }
+        }
 
         // Alt+M toggles Minimized <-> Cards inside Overview
         if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && lower === "m") {
@@ -2007,7 +2072,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                               onKeyDown={(e) => {
                                 e.stopPropagation();
                                 if (e.key === "Enter") commitRenameWs();
-                                if (e.key === "Escape") setRenamingWs(null);
+                                if (e.key === "Escape") {
+                                  wsRenameCancelled = true;
+                                  setRenamingWs(null);
+                                }
                               }}
                               onBlur={commitRenameWs}
                               ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
@@ -2107,7 +2175,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                 data-nav-drop-col-ws={item().colId ? row().ws : undefined}
                                 onPointerDown={(e) => {
                                   if (!item().colId && !item().run) return;
-                                  if (e.target instanceof Element && e.target.closest("button")) return;
+                                  if (e.target instanceof Element && e.target.closest("button, input")) return;
                                   props.onStartItemDrag?.(e, item(), "overview");
                                 }}
                                 onMouseEnter={() => {
@@ -2117,8 +2185,12 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   if (item().run) props.onPrefetchRun(item().run!.id);
                                 }}
                                 onContextMenu={(e) => props.onItemContextMenu?.(e, item())}
-                                onClick={() => props.onSelectItem(item())}
+                                onClick={() => {
+                                  if (item().run && renamingRunId() === item().run!.id) return;
+                                  props.onSelectItem(item());
+                                }}
                                 onKeyDown={(e) => {
+                                  if (item().run && renamingRunId() === item().run!.id) return;
                                   if (e.key === "Enter" || e.key === " ") {
                                     e.preventDefault();
                                     props.onSelectItem(item());
@@ -2130,7 +2202,38 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                     <span class="nav-tile-jump-kbd">{jumpChar()}</span>
                                   </Show>
                                   <NavKindPill kind={item().kind} alwaysShow={true} />
-                                  <span class="nav-ov-tile-title">{item().title}</span>
+                                  <Show
+                                    when={props.overview && Boolean(item().run) && renamingRunId() === item().run?.id}
+                                    fallback={<span class="nav-ov-tile-title">{item().title}</span>}
+                                  >
+                                    <input
+                                      type="text"
+                                      class="nav-run-rename-input"
+                                      value={renameRunDraft()}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
+                                      onKeyDown={(e) => {
+                                        e.stopPropagation();
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          commitRenameRun(e.currentTarget.value);
+                                        } else if (e.key === "Escape") {
+                                          e.preventDefault();
+                                          runRenameCancelled = true;
+                                          setRenamingRunId(null);
+                                        }
+                                      }}
+                                      onBlur={(e) => commitRenameRun(e.currentTarget.value)}
+                                      ref={(el) =>
+                                        requestAnimationFrame(() => {
+                                          if (!el.isConnected) return;
+                                          el.focus();
+                                          el.select();
+                                        })
+                                      }
+                                    />
+                                  </Show>
                                   <NavStatePill state={item().state} />
                                   <div class="nav-ov-tile-acts">
                                     <Show when={item().run}>
@@ -2424,28 +2527,84 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     fallback={<div class="nav-bucket-empty">Nothing here right now.</div>}
                   >
                     {(r) => (
-                      <div class="nav-bucket-row">
-                        <button
-                          type="button"
-                          class="nav-bucket-hit"
-                          title={
-                            footerBucket() === "snoozed"
-                              ? "Click to wake thread now"
-                              : "Click to reopen thread"
+                      <div
+                        class="nav-bucket-row"
+                        onContextMenu={(e) => {
+                          const runRec = r();
+                          props.onItemContextMenu?.(e, {
+                            key: `bucket:${runRec.id}`,
+                            workspace: runRec.workspace || HOME_WS,
+                            colId: "",
+                            paneId: runRec.id,
+                            kind: runRec.thread_kind === "side" ? "side" : "chat",
+                            title: runDisplayTitle(runRec),
+                            snippet: "",
+                            state: "done",
+                            updatedAt: runRec.updated_at || runRec.created_at || 0,
+                            onStrip: false,
+                            isActivePaneInCol: false,
+                            run: runRec,
+                            unread: false,
+                            pinned: Boolean(runRec.pinned),
+                          });
+                        }}
+                      >
+                        <Show
+                          when={renamingRunId() === r().id}
+                          fallback={
+                            <button
+                              type="button"
+                              class="nav-bucket-hit"
+                              title={
+                                footerBucket() === "snoozed"
+                                  ? "Click to wake thread now"
+                                  : "Click to reopen thread"
+                              }
+                              onClick={() => {
+                                if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r().id);
+                                else props.onReopenRun(r());
+                              }}
+                            >
+                              <span class="nav-bucket-name">{runDisplayTitle(r())}</span>
+                              <span class="nav-bucket-meta">
+                                {r().workspace === HOME_WS ? "Home" : `/${r().workspace || "main"}`}
+                                {footerBucket() === "snoozed" && r().snoozed_until
+                                  ? ` · wakes ${formatShortTime(r().snoozed_until!)}`
+                                  : ""}
+                              </span>
+                            </button>
                           }
-                          onClick={() => {
-                            if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r().id);
-                            else props.onReopenRun(r());
-                          }}
                         >
-                          <span class="nav-bucket-name">{runDisplayTitle(r())}</span>
-                          <span class="nav-bucket-meta">
-                            {r().workspace === HOME_WS ? "Home" : `/${r().workspace || "main"}`}
-                            {footerBucket() === "snoozed" && r().snoozed_until
-                              ? ` · wakes ${formatShortTime(r().snoozed_until!)}`
-                              : ""}
-                          </span>
-                        </button>
+                          <div class="nav-bucket-hit">
+                            <input
+                              type="text"
+                              class="nav-run-rename-input"
+                              value={renameRunDraft()}
+                              onClick={(e) => e.stopPropagation()}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitRenameRun(e.currentTarget.value);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  runRenameCancelled = true;
+                                  setRenamingRunId(null);
+                                }
+                              }}
+                              onBlur={(e) => commitRenameRun(e.currentTarget.value)}
+                              ref={(el) =>
+                                requestAnimationFrame(() => {
+                                  if (!el.isConnected) return;
+                                  el.focus();
+                                  el.select();
+                                })
+                              }
+                            />
+                          </div>
+                        </Show>
                         <Show when={footerBucket() === "settled" && props.onDeleteRun}>
                           <Show
                             when={confirmDeleteRunId() === r().id}
@@ -2593,7 +2752,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                               onKeyDown={(e) => {
                                 e.stopPropagation();
                                 if (e.key === "Enter") commitRenameWs();
-                                if (e.key === "Escape") setRenamingWs(null);
+                                if (e.key === "Escape") {
+                                  wsRenameCancelled = true;
+                                  setRenamingWs(null);
+                                }
                               }}
                               onBlur={commitRenameWs}
                               ref={(el) => queueMicrotask(() => { el.focus(); el.select(); })}
@@ -2672,15 +2834,19 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                   data-nav-drop-col-ws={item().colId ? ws() : undefined}
                                   onPointerDown={(e) => {
                                     if (!item().colId && !item().run) return;
-                                    if (e.target instanceof Element && e.target.closest("button")) return;
+                                    if (e.target instanceof Element && e.target.closest("button, input")) return;
                                     props.onStartItemDrag?.(e, item(), "sidebar");
                                   }}
                                   onMouseEnter={() => {
                                     if (item().run) props.onPrefetchRun(item().run!.id);
                                   }}
                                   onContextMenu={(e) => props.onItemContextMenu?.(e, item())}
-                                  onClick={() => props.onSelectItem(item())}
+                                  onClick={() => {
+                                    if (item().run && renamingRunId() === item().run!.id) return;
+                                    props.onSelectItem(item());
+                                  }}
                                   onKeyDown={(e) => {
+                                    if (item().run && renamingRunId() === item().run!.id) return;
                                     if (e.key === "Enter" || e.key === " ") {
                                       e.preventDefault();
                                       props.onSelectItem(item());
@@ -2691,7 +2857,38 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                     <span class="nav-ctrl-keycap">{ctrlNum()}</span>
                                   </Show>
                                   <NavKindPill kind={item().kind} alwaysShow={false} />
-                                  <span class="nav-item-title">{item().title}</span>
+                                  <Show
+                                    when={!props.overview && Boolean(item().run) && renamingRunId() === item().run?.id}
+                                    fallback={<span class="nav-item-title">{item().title}</span>}
+                                  >
+                                    <input
+                                      type="text"
+                                      class="nav-run-rename-input"
+                                      value={renameRunDraft()}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onPointerDown={(e) => e.stopPropagation()}
+                                      onInput={(e) => setRenameRunDraft(e.currentTarget.value)}
+                                      onKeyDown={(e) => {
+                                        e.stopPropagation();
+                                        if (e.key === "Enter") {
+                                          e.preventDefault();
+                                          commitRenameRun(e.currentTarget.value);
+                                        } else if (e.key === "Escape") {
+                                          e.preventDefault();
+                                          runRenameCancelled = true;
+                                          setRenamingRunId(null);
+                                        }
+                                      }}
+                                      onBlur={(e) => commitRenameRun(e.currentTarget.value)}
+                                      ref={(el) =>
+                                        requestAnimationFrame(() => {
+                                          if (!el.isConnected) return;
+                                          el.focus();
+                                          el.select();
+                                        })
+                                      }
+                                    />
+                                  </Show>
                                   <NavStatePill state={item().state} />
                                   <div class="nav-item-acts">
                                     <Show when={item().run}>

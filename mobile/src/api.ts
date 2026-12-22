@@ -50,6 +50,7 @@ async function hostFetch<T>(
   const res = await fetchWithTimeout(
     `${host.activeUrl}${path}`,
     {
+      cache: "no-store",
       ...init,
       headers: {
         "Content-Type": "application/json",
@@ -234,9 +235,27 @@ export const duetApi = {
     if (cached?.etag) {
       headers["If-None-Match"] = cached.etag;
     }
-    const res = await fetchWithTimeout(`${host.activeUrl}/api/runs`, { headers }, 12_000);
-    if (res.status === 304 && cached) {
-      return { runs: null, notModified: true, etag: cached.etag };
+    let res = await fetchWithTimeout(
+      `${host.activeUrl}/api/runs`,
+      { cache: "no-store", headers },
+      12_000,
+    );
+    if (res.status === 304) {
+      if (cached) {
+        return { runs: null, notModified: true, etag: cached.etag };
+      }
+      // Guard against iOS NSURLCache injecting a hidden If-None-Match on forced fetches
+      res = await fetchWithTimeout(
+        `${host.activeUrl}/api/runs?_nc=${Date.now()}`,
+        {
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${host.token}`,
+          },
+        },
+        12_000,
+      );
     }
     const raw = await res.text();
     let data: unknown = null;
@@ -425,6 +444,7 @@ export function openRnEventStream(opts: RnEventStreamOptions): { close: () => vo
 
     const req = new XMLHttpRequest();
     xhr = req;
+    const openedAt = Date.now();
     let offset = 0;
     let rotating = false;
     const parser = createSseFrameParser();
@@ -439,6 +459,9 @@ export function openRnEventStream(opts: RnEventStreamOptions): { close: () => vo
         try {
           req.abort();
         } catch {}
+        console.warn(
+          `[duet:sse] watchdog timeout after ${Date.now() - openedAt}ms (bytes=${offset}) ${opts.path}`,
+        );
         opts.onWatchdogTimeout?.();
         retryDelay = 400;
         scheduleReconnect(150);
@@ -453,6 +476,7 @@ export function openRnEventStream(opts: RnEventStreamOptions): { close: () => vo
     req.open("GET", url, true);
     req.setRequestHeader("Authorization", `Bearer ${opts.host.token}`);
     req.setRequestHeader("Accept", "text/event-stream");
+    req.setRequestHeader("Cache-Control", "no-cache");
     if (lastId > 0) {
       req.setRequestHeader("Last-Event-ID", String(lastId));
     }
@@ -501,6 +525,10 @@ export function openRnEventStream(opts: RnEventStreamOptions): { close: () => vo
 
     req.onreadystatechange = () => {
       if (closed || xhr !== req) return;
+      if (req.readyState === 3) {
+        flush();
+        return;
+      }
       if (req.readyState !== 4) return;
       clearWatchdog();
       flush();
@@ -522,6 +550,9 @@ export function openRnEventStream(opts: RnEventStreamOptions): { close: () => vo
         return;
       }
 
+      console.warn(
+        `[duet:sse] closed status=${req.status} after ${Date.now() - openedAt}ms (bytes=${offset}) ${opts.path}`,
+      );
       opts.onDisconnect?.(req.status);
       if (closed) return;
       const jitter = jitterFraction > 0 ? Math.round(retryDelay * Math.random() * jitterFraction) : 0;
@@ -862,13 +893,13 @@ export function subscribeDuetStream(
       attemptFailed = true;
       consecutiveFailures += 1;
     }
-    if (notifyDisconnect) handlers.onDisconnect?.();
     // Stay calm on the first transient socket blip when previously connected — let fast
-    // auto-reconnect (450ms) recover silently before flipping UI to Offline.
+    // auto-reconnect (450ms) recover silently before flipping UI to Offline or triggering URL failover.
     if (readyCount > 0 && consecutiveFailures < 2) {
       wasRotating = true;
       return;
     }
+    if (notifyDisconnect) handlers.onDisconnect?.();
     wasDisconnected = true;
     wasRotating = false;
     handlers.onStatus(false);

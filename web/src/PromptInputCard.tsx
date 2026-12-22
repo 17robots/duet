@@ -1,46 +1,26 @@
+import {
+  buildCompactAnswerSummary,
+  formatAnswersMarkdown,
+  lookupPromptAnswerValue,
+  parsePromptResponseAnswers,
+  parsePromptSpec,
+  promptTypeBadgeLabel as typeBadgeLabel,
+  resolveAnswerDisplay,
+  type PromptOption,
+  type PromptQuestion,
+  type PromptQuestionType,
+  type PromptSpec,
+} from "@duet/core/prompts";
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconAlertTriangle, IconLock } from "./icons";
 
-export type PromptQuestionType =
-  | "single"
-  | "multi"
-  | "confirm"
-  | "text"
-  | "textarea"
-  | "secret"
-  | "number";
-
-export interface PromptOption {
-  value: string;
-  label: string;
-  description?: string;
-  recommended?: boolean;
-}
-
-export interface PromptQuestion {
-  id: string;
-  type: PromptQuestionType;
-  header?: string;
-  question: string;
-  description?: string;
-  options?: PromptOption[];
-  allowOther?: boolean;
-  placeholder?: string;
-  defaultValue?: string | number | boolean | string[];
-  min?: number;
-  max?: number;
-  step?: number;
-  yesLabel?: string;
-  noLabel?: string;
-  required?: boolean;
-}
-
-export interface PromptSpec {
-  title?: string;
-  description?: string;
-  is_secret?: boolean;
-  questions: PromptQuestion[];
-}
+export {
+  parsePromptSpec,
+  type PromptOption,
+  type PromptQuestion,
+  type PromptQuestionType,
+  type PromptSpec,
+};
 
 export interface PromptInputCardProps {
   title?: string;
@@ -57,159 +37,6 @@ export interface PromptInputCardProps {
   helperNote?: string;
   onSubmit: (answers: Record<string, unknown>, formattedText: string) => void | Promise<void>;
   onDismiss?: () => void | Promise<void>;
-}
-
-function normalizeOption(raw: unknown): PromptOption | null {
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const rec = /^\(recommended\)\s*/i.test(trimmed);
-    const label = rec ? trimmed.replace(/^\(recommended\)\s*/i, "").trim() : trimmed;
-    return { value: label, label, recommended: rec };
-  }
-  if (raw && typeof raw === "object") {
-    const o = raw as Record<string, unknown>;
-    const rawLabel = String(o.label ?? o.title ?? o.value ?? "").trim();
-    if (!rawLabel) return null;
-    const rec = Boolean(o.recommended) || /^\(recommended\)\s*/i.test(rawLabel);
-    const label = rec ? rawLabel.replace(/^\(recommended\)\s*/i, "").trim() : rawLabel;
-    const value = String(o.value ?? label).trim() || label;
-    const rawDesc = o.description ? String(o.description).trim() : "";
-    const cleanDesc = rawDesc.replace(/^\(recommended\)\s*/i, "").trim();
-    const description =
-      rawDesc && rawDesc !== rawLabel && rawDesc !== label && cleanDesc !== label
-        ? rawDesc
-        : undefined;
-    return { value, label, description, recommended: rec };
-  }
-  return null;
-}
-
-function normalizeType(raw: Record<string, unknown>, hasOptions: boolean): PromptQuestionType {
-  const t = String(raw.type ?? "").toLowerCase().trim();
-  if (t === "multi" || t === "multiselect" || t === "multi_select" || t === "checkbox" || raw.is_multi_select === true || raw.multiSelect === true) {
-    return "multi";
-  }
-  if (t === "single" || t === "select" || t === "radio" || t === "choice") return "single";
-  if (t === "confirm" || t === "boolean" || t === "yesno" || t === "yes_no") return "confirm";
-  if (t === "textarea" || t === "multiline" || t === "long_text") return "textarea";
-  if (t === "secret" || t === "password" || t === "token" || raw.is_secret === true || raw.secret === true) {
-    return "secret";
-  }
-  if (t === "number" || t === "range" || t === "slider" || t === "int" || t === "float") {
-    return "number";
-  }
-  if (t === "text" || t === "input" || t === "string") return "text";
-  return hasOptions ? "single" : "text";
-}
-
-export function parsePromptSpec(rawJson: string, fallbackTitle?: string): PromptSpec | null {
-  try {
-    const parsed = JSON.parse(rawJson) as Record<string, unknown> | unknown[];
-    if (!parsed || typeof parsed !== "object") return null;
-
-    let rawQuestions: unknown[] = [];
-    let title = fallbackTitle;
-    let description = "";
-    let isSecret = false;
-
-    if (Array.isArray(parsed)) {
-      rawQuestions = parsed;
-    } else {
-      if (typeof parsed.title === "string" && parsed.title.trim()) title = parsed.title.trim();
-      if (typeof parsed.description === "string" && parsed.description.trim()) {
-        description = parsed.description.trim();
-      }
-      if (parsed.is_secret === true || parsed.secret === true) isSecret = true;
-      if (Array.isArray(parsed.questions)) {
-        rawQuestions = parsed.questions;
-      } else if (typeof parsed.question === "string" || typeof parsed.prompt === "string") {
-        rawQuestions = [parsed];
-      }
-    }
-
-    const questions: PromptQuestion[] = [];
-    rawQuestions.forEach((item, idx) => {
-      if (!item || typeof item !== "object") return;
-      const q = item as Record<string, unknown>;
-      const qText = String(q.question ?? q.prompt ?? q.label ?? "").trim();
-      if (!qText) return;
-      const opts = Array.isArray(q.options)
-        ? q.options.map(normalizeOption).filter((x): x is PromptOption => x !== null)
-        : [];
-      const type = normalizeType(q, opts.length > 0);
-      if (type === "secret") isSecret = true;
-      questions.push({
-        id: String(q.id ?? `q${idx + 1}`),
-        type,
-        header: q.header ? String(q.header).trim() : undefined,
-        question: qText,
-        description: q.description ? String(q.description).trim() : undefined,
-        options: opts.length > 0 ? opts : undefined,
-        allowOther: q.allowOther !== false && q.allow_other !== false && (type === "single" || type === "multi"),
-        placeholder: q.placeholder ? String(q.placeholder) : undefined,
-        defaultValue: q.defaultValue as PromptQuestion["defaultValue"],
-        min: typeof q.min === "number" ? q.min : undefined,
-        max: typeof q.max === "number" ? q.max : undefined,
-        step: typeof q.step === "number" ? q.step : undefined,
-        yesLabel: q.yesLabel ? String(q.yesLabel) : undefined,
-        noLabel: q.noLabel ? String(q.noLabel) : undefined,
-        required: q.required === true,
-      });
-    });
-
-    if (questions.length === 0) return null;
-    return { title, description, is_secret: isSecret, questions };
-  } catch {
-    return null;
-  }
-}
-
-function resolveAnswerDisplay(q: PromptQuestion, val: unknown): string {
-  if (val === undefined || val === null || val === "") return "—";
-  const lookup = (v: string): string => {
-    if (!q.options || q.options.length === 0) return v;
-    const hit = q.options.find((o) => o.value === v || o.label === v);
-    return hit ? hit.label : v;
-  };
-  if (Array.isArray(val)) {
-    return val.map((item) => lookup(String(item))).join(", ") || "—";
-  }
-  if (typeof val === "boolean") {
-    return val ? q.yesLabel || "Yes" : q.noLabel || "No";
-  }
-  return lookup(String(val));
-}
-
-function formatAnswersMarkdown(questions: PromptQuestion[], answers: Record<string, unknown>, isSecret: boolean): string {
-  if (isSecret) return "[Secret submitted securely]";
-  const lines: string[] = [];
-  for (const q of questions) {
-    const val = answers[q.id];
-    if (val === undefined || val === "" || (Array.isArray(val) && val.length === 0)) continue;
-    const disp = resolveAnswerDisplay(q, val);
-    lines.push(`- **${q.header || q.question}**: ${disp}`);
-  }
-  return lines.join("\n") || "Confirmed.";
-}
-
-function typeBadgeLabel(t: PromptQuestionType): string {
-  switch (t) {
-    case "single":
-      return "Select one";
-    case "multi":
-      return "Select any";
-    case "confirm":
-      return "Confirm";
-    case "textarea":
-      return "Long text";
-    case "secret":
-      return "Secret";
-    case "number":
-      return "Number";
-    default:
-      return "Input";
-  }
 }
 
 export function PromptInputCard(props: PromptInputCardProps) {
@@ -263,20 +90,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
 
   const resolvedAnswers = createMemo<Record<string, unknown>>(() => {
     if (localAnswers()) return localAnswers()!;
-    if (props.responseJson) {
-      try {
-        const parsed = JSON.parse(props.responseJson) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object") {
-          if (parsed.answers && typeof parsed.answers === "object") {
-            return parsed.answers as Record<string, unknown>;
-          }
-          return parsed;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return {};
+    return parsePromptResponseAnswers(props.responseJson);
   });
 
   const questions = () => spec()?.questions ?? [];
@@ -460,29 +274,11 @@ export function PromptInputCard(props: PromptInputCardProps) {
     }
   };
 
-  const compactAnswerLabel = createMemo(() => {
-    if (effectiveStatus() === "dismissed") return "Skipped";
-    if (isSecretCard()) return "Delivered";
-    const qs = questions();
-    const ans = resolvedAnswers();
-    if (qs.length === 1) {
-      const val = resolveAnswerDisplay(qs[0], ans[qs[0].id]);
-      return val.length > 44 ? `${val.slice(0, 41)}…` : val;
-    }
-    const parts = qs
-      .map((q) => resolveAnswerDisplay(q, ans[q.id]))
-      .filter((v) => v && v !== "—");
-    if (parts.length === 0) return "Answered";
-    const joined = parts.join(" · ");
-    return joined.length > 48 ? `${joined.slice(0, 45)}…` : joined;
-  });
-
-  const compactAnswerTone = createMemo(() => {
-    if (effectiveStatus() === "dismissed") return "dismissed";
-    const lbl = compactAnswerLabel().toLowerCase();
-    if (lbl === "deny" || lbl === "denied" || lbl === "no") return "denied";
-    return "answered";
-  });
+  const compactSummary = createMemo(() =>
+    buildCompactAnswerSummary(spec(), effectiveStatus(), resolvedAnswers(), isSecretCard()),
+  );
+  const compactAnswerLabel = () => compactSummary().label;
+  const compactAnswerTone = () => compactSummary().tone;
 
   const descriptionText = () => (props.description || spec()?.description || "").trim();
   const isCommandDesc = () => descriptionText().startsWith("$ ");
@@ -546,7 +342,14 @@ export function PromptInputCard(props: PromptInputCardProps) {
                       >
                         <For each={questions()} keyed={(q) => q.id}>
                           {(q) => {
-                            const formatted = () => resolveAnswerDisplay(q(), resolvedAnswers()[q().id]);
+                            const formatted = () => {
+                              const ans = resolvedAnswers();
+                              return resolveAnswerDisplay(
+                                q(),
+                                lookupPromptAnswerValue(q(), ans, questions().length),
+                                ans[`${q().id}_note`],
+                              );
+                            };
                             return (
                               <div class="prompt-summary-row">
                                 <span class="prompt-summary-q">{q().header || q().question}</span>

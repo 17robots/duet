@@ -31,6 +31,7 @@ export interface SavedLayout {
   activeWorkspace: string;
   columnsByWs: Record<string, StripColumn[]>;
   focusedColByWs: Record<string, string>;
+  homeColOrder?: string[];
   workspaceDirs?: Record<string, string>;
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
   removedWorkspaces?: string[];

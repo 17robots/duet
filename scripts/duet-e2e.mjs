@@ -1382,6 +1382,103 @@ async function run() {
       ),
       JSON.stringify(shimmerCheck),
     );
+
+    // 24. Desktop thread inline rename: header dblclick + Escape cancel + F2 rename + Enter commit + restore
+    const renameErrBefore = pageErrors.length;
+    const renameCheck = await cdp.eval(`
+      // Ensure Overview is closed (up to 2 Escapes in case Overview search input was focused)
+      for (let i = 0; i < 3 && document.querySelector(".nav-surface.mode-overview"); i++) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const findRealThreadPane = () =>
+        [...document.querySelectorAll(".thread-pane.focused"), ...document.querySelectorAll(".thread-pane")].find(
+          (el) => el.querySelector(".tp-title")?.getAttribute("title")?.includes("rename"),
+        ) || null;
+      let pane = findRealThreadPane();
+      if (!pane) {
+        const navRow = [...document.querySelectorAll(".nav-item")].find(
+          (el) => !(el.textContent || "").trim().startsWith("New chat"),
+        );
+        if (navRow) {
+          navRow.click();
+          await new Promise((r) => setTimeout(r, 350));
+          pane = findRealThreadPane();
+        }
+      }
+      if (!pane) return { skipped: true };
+      // Ensure this thread pane is the focused column
+      if (!pane.classList.contains("focused")) {
+        pane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+        pane.click();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const titleEl = pane.querySelector(".tp-title");
+      if (!titleEl) return { skipped: true };
+
+      const origTitle = (titleEl.textContent || "").trim();
+
+      // 1) Double-click header title -> input appears & focuses -> Escape cancels without committing
+      titleEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 120));
+      const input1 = pane.querySelector(".tp-title-input");
+      const focusedOnDbl = Boolean(input1 && document.activeElement === input1);
+      if (input1) {
+        input1.value = origTitle + " CANCELLED";
+        input1.dispatchEvent(new Event("input", { bubbles: true }));
+        input1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const closedOnEsc = !pane.querySelector(".tp-title-input");
+      const titleAfterEsc = (pane.querySelector(".tp-title")?.textContent || "").trim();
+      const escPreserved = titleAfterEsc === origTitle;
+
+      // 2) Blur active element, press F2 -> input appears & focuses -> Enter commits -> then restore original
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", code: "F2", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const input2 = pane.querySelector(".tp-title-input");
+      const focusedOnF2 = Boolean(input2 && document.activeElement === input2);
+      const renamedVal = origTitle + " [e2e]";
+      if (input2) {
+        input2.value = renamedVal;
+        input2.dispatchEvent(new Event("input", { bubbles: true }));
+        input2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 260));
+      }
+      const titleAfterCommit = (pane.querySelector(".tp-title")?.textContent || "").trim();
+      const committed = titleAfterCommit === renamedVal;
+
+      // Restore original title cleanly so we leave user data untouched
+      if (committed) {
+        const restoreEl = pane.querySelector(".tp-title");
+        restoreEl?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 120));
+        const input3 = pane.querySelector(".tp-title-input");
+        if (input3) {
+          input3.value = origTitle;
+          input3.dispatchEvent(new Event("input", { bubbles: true }));
+          input3.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      return { skipped: false, focusedOnDbl, closedOnEsc, escPreserved, focusedOnF2, committed };
+    `);
+    const renameNewErrs = pageErrors.length - renameErrBefore;
+    record(
+      "desktop_thread_inline_rename",
+      Boolean(
+        renameNewErrs === 0 &&
+          (renameCheck.skipped ||
+            (renameCheck.focusedOnDbl &&
+              renameCheck.closedOnEsc &&
+              renameCheck.escPreserved &&
+              renameCheck.focusedOnF2 &&
+              renameCheck.committed)),
+      ),
+      JSON.stringify({ ...renameCheck, newPageErrors: renameNewErrs }),
+    );
   } finally {
     cdp?.close();
     try {

@@ -211,6 +211,59 @@ describe("mobile streamPatch", () => {
     expect(r3!.next.run.settled_at).toBe(0);
   });
 
+  test("handles prompt_answered and prompt_dismissed directly without waiting for detail refetch", () => {
+    const detail = mkDetail({
+      run: mkRun({ status: "waiting_input" }),
+      prompts: [
+        {
+          id: "prm_1",
+          run_id: "r1",
+          step_id: "s1",
+          title: "Pick target",
+          description: "",
+          spec_json: "{}",
+          status: "pending",
+          response_json: "",
+          is_secret: false,
+          created_at: 5000,
+          answered_at: 0,
+        },
+        {
+          id: "prm_2",
+          run_id: "r1",
+          step_id: "s1",
+          title: "Confirm deploy",
+          description: "",
+          spec_json: "{}",
+          status: "pending",
+          response_json: "",
+          is_secret: false,
+          created_at: 5001,
+          answered_at: 0,
+        },
+      ],
+    });
+
+    // Answering the first of two pending prompts marks only prm_1 answered and keeps waiting_input
+    const r1 = applyBatchToDetail(detail, [
+      mkEvent({ id: 10, kind: "prompt_answered", text: "prm_1", ts: 6500 }),
+    ]);
+    expect(r1).not.toBeNull();
+    expect(r1!.next.prompts?.[0].status).toBe("answered");
+    expect(r1!.next.prompts?.[0].answered_at).toBe(6500);
+    expect(r1!.next.prompts?.[1].status).toBe("pending");
+    expect(r1!.next.run.status).toBe("waiting_input");
+
+    // Dismissing the last pending prompt transitions status back to running immediately
+    const r2 = applyBatchToDetail(r1!.next, [
+      mkEvent({ id: 11, kind: "prompt_dismissed", text: "prm_2", ts: 6600 }),
+    ]);
+    expect(r2).not.toBeNull();
+    expect(r2!.next.prompts?.[1].status).toBe("dismissed");
+    expect(r2!.next.prompts?.[1].answered_at).toBe(6600);
+    expect(r2!.next.run.status).toBe("running");
+  });
+
   test("pruneDetailsMap evicts oldest non-kept entries without mutating input", () => {
     const map: Record<string, RunDetailResponse> = {
       a: mkDetail({ run: mkRun({ id: "a", updated_at: 100 }) }),

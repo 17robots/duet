@@ -1,8 +1,10 @@
+import { parsePromptSpec } from "@duet/core/prompts";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { type AuthImageSource, authImageSource, duetApi, openSafeExternalUrl } from "./api";
+import { MobilePromptCard } from "./MobilePromptCard";
 import { MONO_FONT, useTheme } from "./theme";
 import { formatInlinePillText } from "./threadUtils";
 import type { PairedHost } from "./types";
@@ -30,7 +32,7 @@ type ListItem = { depth: number; marker: string; text: string };
 
 type Block =
   | { type: "code"; lang?: string; text: string }
-  | { type: "duet_ask"; title: string; questions: string[] }
+  | { type: "duet_ask"; specJson: string; title: string; questions: string[] }
   | { type: "visual_card"; label: string; lang: string; code: string }
   | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "heading"; level: number; text: string }
@@ -83,30 +85,14 @@ function parseLocalHref(rawHref: string): { path: string; line: number } | null 
   return null;
 }
 
-function parseDuetAskBlock(raw: string): { title: string; questions: string[] } | null {
-  try {
-    const obj = JSON.parse(raw) as {
-      title?: string;
-      question?: string;
-      questions?: Array<{ question?: string; header?: string }>;
-    };
-    if (!obj || typeof obj !== "object") return null;
-    const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Interactive Question";
-    const qs: string[] = [];
-    if (Array.isArray(obj.questions)) {
-      for (const q of obj.questions) {
-        if (q && typeof q.question === "string" && q.question.trim()) {
-          qs.push(q.question.trim());
-        }
-      }
-    } else if (typeof obj.question === "string" && obj.question.trim()) {
-      qs.push(obj.question.trim());
-    }
-    if (qs.length === 0) return null;
-    return { title, questions: qs };
-  } catch {
-    return null;
-  }
+function parseDuetAskBlock(raw: string): { specJson: string; title: string; questions: string[] } | null {
+  const spec = parsePromptSpec(raw, "Interactive Question");
+  if (!spec || spec.questions.length === 0) return null;
+  return {
+    specJson: raw,
+    title: spec.title || "Interactive Question",
+    questions: spec.questions.map((q) => q.question),
+  };
 }
 
 function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
@@ -135,7 +121,12 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
       if (lang === "duet-ask" || lang === "question" || lang === "ask-question") {
         const parsedAsk = parseDuetAskBlock(body);
         if (parsedAsk) {
-          blocks.push({ type: "duet_ask", title: parsedAsk.title, questions: parsedAsk.questions });
+          blocks.push({
+            type: "duet_ask",
+            specJson: parsedAsk.specJson,
+            title: parsedAsk.title,
+            questions: parsedAsk.questions,
+          });
           continue;
         }
       }
@@ -440,6 +431,7 @@ function blockEqual(a: Block, b: Block): boolean {
     case "duet_ask":
       return (
         b.type === "duet_ask" &&
+        a.specJson === b.specJson &&
         a.title === b.title &&
         a.questions.length === b.questions.length &&
         a.questions.every((q, i) => q === b.questions[i])
@@ -593,12 +585,14 @@ const MarkdownBlockView = memo(
     host,
     onOpenFile,
     onPreviewImage,
+    onSubmitInlinePrompt,
   }: {
     block: Block;
     theme: ReturnType<typeof useTheme>["theme"];
     host?: PairedHost;
     onOpenFile?: (path: string, line?: number) => void;
     onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+    onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
   }) {
     const renderInline = (input: string) =>
       renderInlineNodes(input, theme, onOpenFile, host?.activeUrl);
@@ -608,17 +602,17 @@ const MarkdownBlockView = memo(
     }
     if (b.type === "duet_ask") {
       return (
-        <View
-          style={[styles.askSummaryCard, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
-        >
-          <Text style={[styles.askSummaryTitle, { color: theme.accent }]}>? {b.title}</Text>
-          {b.questions.map((q, qi) => (
-            <Text key={qi} style={[styles.askSummaryQ, { color: theme.textSoft }]}>
-              {b.questions.length > 1 ? `${qi + 1}. ` : ""}
-              {q}
-            </Text>
-          ))}
-        </View>
+        <MobilePromptCard
+          specJson={b.specJson}
+          title={b.title}
+          inlineMode
+          hostUrl={host?.activeUrl ?? ""}
+          onSubmit={
+            onSubmitInlinePrompt
+              ? (_ans, formatted) => onSubmitInlinePrompt(formatted)
+              : undefined
+          }
+        />
       );
     }
     if (b.type === "visual_card") {
@@ -780,6 +774,7 @@ const MarkdownBlockView = memo(
     prev.host?.token === next.host?.token &&
     prev.onOpenFile === next.onOpenFile &&
     prev.onPreviewImage === next.onPreviewImage &&
+    prev.onSubmitInlinePrompt === next.onSubmitInlinePrompt &&
     blockEqual(prev.block, next.block),
 );
 
@@ -808,11 +803,13 @@ export const MarkdownView = memo(function MarkdownView({
   host,
   onOpenFile,
   onPreviewImage,
+  onSubmitInlinePrompt,
 }: {
   text: string;
   host?: PairedHost;
   onOpenFile?: (path: string, line?: number) => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
 }) {
   const { theme } = useTheme();
   const prefixCacheRef = useRef<{ prefix: string; blocks: Block[]; isSplitPrefix: boolean }>({
@@ -870,6 +867,7 @@ export const MarkdownView = memo(function MarkdownView({
           host={host}
           onOpenFile={onOpenFile}
           onPreviewImage={onPreviewImage}
+          onSubmitInlinePrompt={onSubmitInlinePrompt}
         />
       ))}
     </View>
@@ -954,21 +952,6 @@ const styles = StyleSheet.create({
   visualTitle: {
     fontSize: 13,
     fontWeight: "600",
-  },
-  askSummaryCard: {
-    borderRadius: 10,
-    borderWidth: 1,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
-    gap: 4,
-  },
-  askSummaryTitle: {
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  askSummaryQ: {
-    fontSize: 12.5,
-    lineHeight: 18,
   },
   tableScroll: {
     borderRadius: 10,
