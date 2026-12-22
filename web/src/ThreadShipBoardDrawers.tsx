@@ -52,13 +52,8 @@ export function ThreadBoardDrawer(props: {
   onNotesChange: (notes: BoardNoteRecord[]) => void;
   onClose: () => void;
 }) {
-  const [boardTab, setBoardTab] = createSignal<"board" | "memory">("board");
   const [boardDraft, setBoardDraft] = createSignal("");
   const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
-  const [memoryDraft, setMemoryDraft] = createSignal("");
-  const [memoryDirty, setMemoryDirty] = createSignal(false);
-  const [memorySaving, setMemorySaving] = createSignal(false);
-  const [memorySavedMsg, setMemorySavedMsg] = createSignal("");
 
   const loadBoardOnly = async (rid: string) => {
     try {
@@ -68,32 +63,14 @@ export function ThreadBoardDrawer(props: {
     } catch {}
   };
 
-  const loadMemoryOnly = async (ws: string) => {
-    try {
-      const mem = await api.memoryGet(ws).catch(() => null);
-      if ((props.workspace || "home") !== ws) return;
-      if (mem && !memoryDirty()) setMemoryDraft(mem.content || "");
-    } catch {}
-  };
-
-  const loadBoardAndMemory = async () => {
-    await Promise.all([loadBoardOnly(props.runId), loadMemoryOnly(props.workspace || "home")]);
-  };
-
-  // Load board + memory when opening drawer or switching thread/workspace (never clobber unsaved memoryDraft on SSE ticks)
   createEffect(
-    () => `${props.runId}|${props.workspace || "home"}`,
-    (key) => {
-      setMemoryDirty(false);
-      const sep = key.indexOf("|");
-      const rid = key.slice(0, sep);
-      const ws = key.slice(sep + 1);
+    () => props.runId,
+    (rid) => {
       void loadBoardOnly(rid);
-      void loadMemoryOnly(ws);
     },
   );
 
-  // Debounced board refresh on new events while drawer is open (does not overwrite memoryDraft)
+  // Debounced board refresh on new events while drawer is open
   createEffect(
     () => `${props.runId}:${props.eventCount}`,
     (key) => {
@@ -124,47 +101,10 @@ export function ThreadBoardDrawer(props: {
     } catch {}
   };
 
-  const saveProjectMemory = async () => {
-    setMemorySaving(true);
-    setMemorySavedMsg("");
-    try {
-      await api.memorySave({
-        workspace: props.workspace || "home",
-        cwd: props.cwd || "",
-        content: memoryDraft(),
-      });
-      setMemoryDirty(false);
-      setMemorySavedMsg("Saved");
-      window.setTimeout(() => setMemorySavedMsg(""), 1600);
-    } catch {
-      setMemorySavedMsg("Failed");
-    } finally {
-      setMemorySaving(false);
-    }
-  };
-
   return (
     <div class="conductor-drawer">
       <div class="conductor-drawer-head">
-        <div class="seg-group slim">
-          <button
-            type="button"
-            class={`seg-btn ${boardTab() === "board" ? "active" : ""}`}
-            onClick={() => setBoardTab("board")}
-          >
-            Blackboard ({props.notes.length})
-          </button>
-          <button
-            type="button"
-            class={`seg-btn ${boardTab() === "memory" ? "active" : ""}`}
-            onClick={() => {
-              setBoardTab("memory");
-              void loadBoardAndMemory();
-            }}
-          >
-            Project Memory (/{props.workspace || "home"})
-          </button>
-        </div>
+        <span class="tp-tag">Blackboard ({props.notes.length})</span>
         <button
           type="button"
           class="icon-btn"
@@ -175,95 +115,60 @@ export function ThreadBoardDrawer(props: {
         </button>
       </div>
 
-      <Show when={boardTab() === "board"}>
-        <div class="conductor-board-list">
-          <Show
-            when={props.notes.length > 0}
-            fallback={
-              <div class="conductor-empty">
-                No shared notes or file-ownership claims yet. The Conductor and workers post contracts and claimed files here.
-              </div>
-            }
-          >
-            <For each={props.notes} keyed={(n) => n.id}>
-              {(note) => (
-                <div class="board-note-row">
-                  <span class={`board-topic ${note().topic === "file_claim" ? "claim" : ""}`}>
-                    {note().topic}
-                  </span>
-                  <span class="board-author">{note().author}</span>
-                  <Show when={note().files}>
-                    <span class="board-files">{note().files}</span>
-                  </Show>
-                  <span class="board-text">{note().content}</span>
-                </div>
-              )}
-            </For>
-          </Show>
-        </div>
-        <form
-          class="board-post-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submitBoardNote();
-          }}
-        >
-          <input
-            class="settings-path-input slim"
-            type="text"
-            placeholder="Post a shared note or contract for workers…"
-            value={boardDraft()}
-            onInput={(e) => setBoardDraft(e.currentTarget.value)}
-          />
-          <input
-            class="settings-path-input slim board-files-in"
-            type="text"
-            placeholder="Files (optional)"
-            value={boardFilesDraft()}
-            onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
-          />
-          <button
-            type="submit"
-            class="primary-btn"
-            disabled={!boardDraft().trim() && !boardFilesDraft().trim()}
-          >
-            Post
-          </button>
-        </form>
-      </Show>
-
-      <Show when={boardTab() === "memory"}>
-        <div class="memory-editor-wrap">
-          <textarea
-            class="settings-path-input memory-ta"
-            rows={4}
-            placeholder="Durable repo conventions, build/test commands, architecture notes, and recurring pitfalls (auto-injected into every agent in this workspace)…"
-            value={memoryDraft()}
-            onInput={(e) => {
-              setMemoryDirty(true);
-              setMemoryDraft(e.currentTarget.value);
-            }}
-          />
-          <div class="memory-foot">
-            <span class="memory-hint">
-              Auto-injected into prompts for /{props.workspace || "home"}
-            </span>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <Show when={memorySavedMsg()}>
-                <span class="tp-tag">{memorySavedMsg()}</span>
-              </Show>
-              <button
-                type="button"
-                class="primary-btn"
-                disabled={memorySaving()}
-                onClick={() => void saveProjectMemory()}
-              >
-                {memorySaving() ? "Saving…" : "Save Memory"}
-              </button>
+      <div class="conductor-board-list">
+        <Show
+          when={props.notes.length > 0}
+          fallback={
+            <div class="conductor-empty">
+              No shared notes or file-ownership claims yet. The Conductor and workers post contracts and claimed files here.
             </div>
-          </div>
-        </div>
-      </Show>
+          }
+        >
+          <For each={props.notes} keyed={(n) => n.id}>
+            {(note) => (
+              <div class="board-note-row">
+                <span class={`board-topic ${note().topic === "file_claim" ? "claim" : ""}`}>
+                  {note().topic}
+                </span>
+                <span class="board-author">{note().author}</span>
+                <Show when={note().files}>
+                  <span class="board-files">{note().files}</span>
+                </Show>
+                <span class="board-text">{note().content}</span>
+              </div>
+            )}
+          </For>
+        </Show>
+      </div>
+      <form
+        class="board-post-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitBoardNote();
+        }}
+      >
+        <input
+          class="settings-path-input slim"
+          type="text"
+          placeholder="Post a shared note or contract for workers…"
+          value={boardDraft()}
+          onInput={(e) => setBoardDraft(e.currentTarget.value)}
+        />
+        <input
+          class="settings-path-input slim board-files-in"
+          type="text"
+          placeholder="Files (optional)"
+          value={boardFilesDraft()}
+          onInput={(e) => setBoardFilesDraft(e.currentTarget.value)}
+        />
+        <button
+          type="submit"
+          class="primary-btn"
+          disabled={!boardDraft().trim() && !boardFilesDraft().trim()}
+        >
+          Post
+        </button>
+      </form>
     </div>
   );
 }

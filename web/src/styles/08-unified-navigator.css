@@ -219,6 +219,17 @@
   background: var(--surface-elevated);
   border: 1px solid var(--border);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+  opacity: 0.34;
+  transition: opacity 150ms ease, background-color 150ms ease, border-color 150ms ease;
+}
+
+.strip-stage.has-float-badge .nav-float-trigger {
+  opacity: 0.92;
+}
+
+.nav-float-trigger:hover,
+.nav-float-trigger:focus-within {
+  opacity: 1;
 }
 
 /* Reserve top-left breathing room for floating ☰/⊞ trigger only on leftmost column / Zen view

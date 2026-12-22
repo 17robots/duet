@@ -30,7 +30,6 @@ describe("computeHomeMirrorRuns", () => {
     makeRun("settled-1", { workspace: "alpha", status: "completed", settled_at: 40_000 }),
     makeRun("archived-1", { workspace: "alpha", status: "running", archived: true }),
     makeRun("sub-1", { workspace: "alpha", status: "running", thread_kind: "subagent" }),
-    makeRun("parked-1", { workspace: "beta", status: "completed", created_at: 3000 }),
     makeRun("snoozed-1", { workspace: "beta", status: "completed", snoozed_until: now + 60_000 }),
     makeRun("woke-1", { workspace: "beta", status: "completed", snoozed_until: now - 1000, created_at: 1800 }),
   ];
@@ -40,7 +39,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: fixture,
       scope: "live",
       unreadRunIds: new Set(["unread-done"]),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {},
       nowMs: now,
     });
@@ -55,12 +53,11 @@ describe("computeHomeMirrorRuns", () => {
     expect(res.allOpenCount).toBe(7);
   });
 
-  test("all scope surfaces every open non-settled, non-snoozed, non-parked thread across workspaces", () => {
+  test("all scope surfaces every open non-settled, non-snoozed thread across workspaces", () => {
     const res = computeHomeMirrorRuns({
       runs: fixture,
       scope: "all",
       unreadRunIds: new Set(["unread-done"]),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {},
       nowMs: now,
     });
@@ -83,7 +80,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: [makeRun("r1", { status: "completed" }), makeRun("r2", { status: "completed" })],
       scope: "live",
       unreadRunIds: new Set(),
-      parkedRunIds: new Set(),
       liveStatusById: { r2: "running" },
       nowMs: now,
     });
@@ -98,7 +94,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: fixture,
       scope: "all",
       unreadRunIds: new Set(["unread-done"]),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {},
       nowMs: now,
     });
@@ -119,7 +114,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: fixture,
       scope: "all",
       unreadRunIds: new Set(),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {
         "done-old": "running",
         "running-1": "completed",
@@ -134,7 +128,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: [...fixture, makeRun("brand-new", { status: "running", created_at: 9999 })],
       scope: "all",
       unreadRunIds: new Set(),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: { "done-old": "running", "running-1": "completed" },
       previousOrder: order,
       nowMs: now,
@@ -147,7 +140,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: fixture,
       scope: "live",
       unreadRunIds: new Set(["unread-done"]),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {},
       nowMs: now,
     });
@@ -159,7 +151,6 @@ describe("computeHomeMirrorRuns", () => {
       runs: fixture,
       scope: "live",
       unreadRunIds: new Set(),
-      parkedRunIds: new Set(["parked-1"]),
       liveStatusById: {},
       previousOrder: order,
       pinnedRunIds: new Set(["unread-done"]),

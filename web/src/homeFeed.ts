@@ -9,7 +9,6 @@ export interface HomeMirrorInput {
   runs: readonly RunRecord[];
   scope: HomeFeedScope;
   unreadRunIds: ReadonlySet<string>;
-  parkedRunIds: ReadonlySet<string>;
   liveStatusById: Record<string, string>;
   /**
    * Ordered run IDs already shown on the Home strip. Any run present here keeps
@@ -36,7 +35,7 @@ export interface HomeMirrorResult {
  * Compute cross-workspace mirror threads surfaced on the ⌂ Home strip.
  * - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
  *   (plus any currently focused pinned thread so it never disappears mid-interaction).
- * - "all": every open (non-settled, non-snoozed, non-parked, non-subagent) thread across all
+ * - "all": every open (non-settled, non-snoozed, non-subagent) thread across all
  *   workspaces — including completed/done threads — so you can work across projects on one strip
  *   without hopping rows.
  *
@@ -53,7 +52,6 @@ export function computeHomeMirrorRuns(input: HomeMirrorInput): HomeMirrorResult 
   for (const r of input.runs) {
     if (isRunSettled(r)) continue;
     if (r.thread_kind === "subagent") continue;
-    if (input.parkedRunIds.has(r.id)) continue;
     if (r.snoozed_until && r.snoozed_until > now) continue;
 
     allOpenCount += 1;

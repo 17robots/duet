@@ -435,13 +435,13 @@
   gap: 2px;
   padding: 8px 6px 8px 2px;
   max-height: calc(100% - 48px);
-  opacity: 0.08;
+  opacity: 0;
   transition: opacity var(--dur-ui) var(--ease);
 }
 
 .turn-tick-rail:hover,
 .turn-tick-rail:focus-within {
-  opacity: 0.96;
+  opacity: 0.92;
 }
 
 .turn-tick {

@@ -19,7 +19,6 @@ export type BuiltinSlashCommand =
   | "files"
   | "diff"
   | "preview"
-  | "lab"
   | "focus"
   | "overview"
   | "theme"
@@ -48,7 +47,6 @@ export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "files", name: "files", desc: "Open Files Viewer column", hint: "Alt+P" },
   { id: "diff", name: "diff", desc: "Open PR & Git Diff column", hint: "Alt+D" },
   { id: "preview", name: "preview", desc: "Open Live Dev Preview column", hint: "Alt+V" },
-  { id: "lab", name: "lab", desc: "Open Polyglot Code Lab", hint: "Alt+B" },
   { id: "focus", name: "focus", desc: "Toggle single-thread Focus Mode", hint: "Alt+F" },
   { id: "overview", name: "overview", desc: "Toggle Workspace Overview", hint: "Alt+O" },
   { id: "theme", name: "theme", desc: "Switch theme (obsidian, tokyo-night, catppuccin, rose-pine, nord, paper)" },

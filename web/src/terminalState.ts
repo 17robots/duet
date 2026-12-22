@@ -1,8 +1,5 @@
 import type { TerminalInfo } from "./types";
 
-export const MIN_TERMINAL_DRAWER_HEIGHT = 140;
-export const DEFAULT_TERMINAL_DRAWER_HEIGHT = 272;
-export const MAX_TERMINAL_DRAWER_HEIGHT_FRAC = 0.72;
 export const MAX_SPLITS_PER_TAB = 4;
 export const MAX_TABS_PER_SURFACE = 8;
 
@@ -23,23 +20,6 @@ export interface TerminalTabGroup {
 export interface TerminalSurfaceState {
   tabs: TerminalTabGroup[];
   activeTabId: string;
-}
-
-export interface ThreadTerminalDrawerState extends TerminalSurfaceState {
-  open: boolean;
-  height: number;
-}
-
-const HEIGHT_STORAGE_KEY = "duet.termDrawer.height.v1";
-const THREAD_OPEN_PREFIX = "duet.termDrawer.open.v1:";
-
-export function clampDrawerHeight(rawHeight: number, containerHeight: number): number {
-  if (!Number.isFinite(rawHeight)) return DEFAULT_TERMINAL_DRAWER_HEIGHT;
-  const maxH = Math.max(
-    MIN_TERMINAL_DRAWER_HEIGHT + 40,
-    Math.floor((Number.isFinite(containerHeight) && containerHeight > 0 ? containerHeight : 800) * MAX_TERMINAL_DRAWER_HEIGHT_FRAC),
-  );
-  return Math.max(MIN_TERMINAL_DRAWER_HEIGHT, Math.min(maxH, Math.round(rawHeight)));
 }
 
 export function clampSplitRatio(raw: number): number {
@@ -255,65 +235,4 @@ export function pruneDeadTerminals(
     ? state.activeTabId
     : (nextTabs[0]?.id ?? "");
   return { tabs: nextTabs, activeTabId };
-}
-
-export function loadSavedDrawerHeight(): number {
-  try {
-    const raw = localStorage.getItem(HEIGHT_STORAGE_KEY);
-    if (!raw) return DEFAULT_TERMINAL_DRAWER_HEIGHT;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= MIN_TERMINAL_DRAWER_HEIGHT
-      ? Math.round(n)
-      : DEFAULT_TERMINAL_DRAWER_HEIGHT;
-  } catch {
-    return DEFAULT_TERMINAL_DRAWER_HEIGHT;
-  }
-}
-
-export function saveDrawerHeight(height: number): void {
-  try {
-    localStorage.setItem(HEIGHT_STORAGE_KEY, String(Math.round(height)));
-  } catch {}
-}
-
-export function loadSavedThreadDrawerOpen(threadId: string): boolean {
-  if (!threadId) return false;
-  try {
-    return localStorage.getItem(`${THREAD_OPEN_PREFIX}${threadId}`) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function saveThreadDrawerOpen(threadId: string, open: boolean): void {
-  if (!threadId) return;
-  try {
-    if (open) localStorage.setItem(`${THREAD_OPEN_PREFIX}${threadId}`, "1");
-    else localStorage.removeItem(`${THREAD_OPEN_PREFIX}${threadId}`);
-  } catch {}
-}
-
-// Persistent in-memory cache so switching threads/workspaces preserves live drawer tabs & PTYs.
-const threadDrawerCache = new Map<string, ThreadTerminalDrawerState>();
-
-export function getCachedThreadDrawerState(threadId: string): ThreadTerminalDrawerState {
-  const existing = threadDrawerCache.get(threadId);
-  if (existing) return existing;
-  const fresh: ThreadTerminalDrawerState = {
-    open: loadSavedThreadDrawerOpen(threadId),
-    height: loadSavedDrawerHeight(),
-    tabs: [],
-    activeTabId: "",
-  };
-  threadDrawerCache.set(threadId, fresh);
-  return fresh;
-}
-
-export function setCachedThreadDrawerState(
-  threadId: string,
-  next: ThreadTerminalDrawerState,
-): void {
-  threadDrawerCache.set(threadId, next);
-  saveThreadDrawerOpen(threadId, next.open);
-  saveDrawerHeight(next.height);
 }

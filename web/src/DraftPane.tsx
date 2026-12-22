@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
 import { useAppContext } from "./AppContext";
-import { IconBranch, IconFolder, IconHome, IconPaperclip } from "./icons";
+import { IconBranch, IconFolder, IconHome, IconPaperclip, ProviderIcon } from "./icons";
 import { formatChord } from "./keybinds";
 import { MentionComposer, tagsToParsedAttachments } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
@@ -31,9 +31,59 @@ export function DraftPane(props: DraftPaneProps) {
     if (!d || d === ".") return props.ws;
     return d.split("/").filter(Boolean).pop() || props.ws;
   };
+  const hasCustomCwd = () => {
+    const cur = (props.draft.cwd || "").trim();
+    const wsDir = (app.workspaceDirOf(props.ws) || "").trim();
+    return Boolean(cur && cur !== "." && cur !== wsDir);
+  };
   const updateDraft = (updater: (prev: DraftState) => DraftState) =>
     app.setDrafts((p) => (p[props.rid] ? { ...p, [props.rid]: updater(p[props.rid]) } : p));
   const launch = () => void app.launchDraftInPlace(props.colId, props.rid, props.ws);
+
+  const toggleRaceMode = () => {
+    const presets = app.comparePresets();
+    updateDraft((prev) => {
+      const next = !prev.compareMode;
+      let keys = prev.compareKeys ?? [];
+      if (next && keys.length < 2) {
+        const seenProv = new Set<string>();
+        const picked: string[] = [];
+        for (const p of presets) {
+          if (!seenProv.has(p.provider)) {
+            seenProv.add(p.provider);
+            picked.push(p.key);
+          }
+          if (picked.length === 2) break;
+        }
+        if (picked.length < 2) {
+          for (const p of presets) {
+            if (!picked.includes(p.key)) picked.push(p.key);
+            if (picked.length === 2) break;
+          }
+        }
+        keys = picked;
+      }
+      return {
+        ...prev,
+        compareMode: next,
+        compareKeys: keys,
+        useWorktree: next && !isHome() ? true : prev.useWorktree,
+        raceAutoVerify: prev.raceAutoVerify ?? true,
+      };
+    });
+  };
+
+  const toggleContender = (key: string) => {
+    updateDraft((prev) => {
+      const cur = prev.compareKeys ?? [];
+      const nextKeys = cur.includes(key)
+        ? cur.filter((k) => k !== key)
+        : cur.length >= 3
+          ? [...cur.slice(1), key]
+          : [...cur, key];
+      return { ...prev, compareKeys: nextKeys };
+    });
+  };
 
   return (
     <article
@@ -96,6 +146,7 @@ export function DraftPane(props: DraftPaneProps) {
               </>
             )}
           </Show>
+          <Show when={isHome() || projMenuOpen() || hasCustomCwd()}>
           <div class="menu-anchor">
             <button
               type="button"
@@ -132,6 +183,17 @@ export function DraftPane(props: DraftPaneProps) {
                     <IconFolder size={12} />
                     <span class="menu-row-label">Open Files</span>
                   </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      app.setDraftProjMenuId(null);
+                      app.setEditingCwdDraft(props.rid);
+                    }}
+                  >
+                    <span class="menu-glyph">⌘</span>
+                    <span class="menu-row-label">Change folder…</span>
+                  </button>
                   <div class="menu-divider" />
                 </Show>
                 <div class="menu-section-label">Move Draft to Row</div>
@@ -159,30 +221,28 @@ export function DraftPane(props: DraftPaneProps) {
               </div>
             </Show>
           </div>
+          </Show>
           <Show when={props.draft.workflow !== "quick"}>
             <span class="tp-tag">{props.draft.workflow}</span>
           </Show>
         </div>
         <div class="tp-actions">
-          <Show when={props.draft.sideOf}>
+          <Show when={!props.draft.sideOf && app.comparePresets().length >= 2}>
             <button
               type="button"
-              class="icon-btn tp-hover-only"
-              title="Park side chat in Navigator"
-              onClick={() => app.minimizeSideChat(props.rid, props.ws)}
+              class={`icon-btn ${props.draft.compareMode ? "active" : "tp-hover-only"}`}
+              title="Race 2–3 models side-by-side (Alt+X)"
+              onClick={() => toggleRaceMode()}
             >
-              —
+              Race
             </button>
           </Show>
-          <Show when={!props.draft.sideOf && !props.isZen}>
+          <Show when={!props.isZen}>
             <button
               type="button"
               class="icon-btn tp-hover-only"
-              title={`Collapse to spine (${formatChord(app.keybinds().toggleCollapse)}) · Shift+click to park`}
-              onClick={(e) => {
-                if (e.shiftKey) app.minimizeThreadToDock(props.rid, props.ws);
-                else app.toggleCollapseColumn(props.colId, props.ws);
-              }}
+              title={`Minimize column (${formatChord(app.keybinds().toggleCollapse)})`}
+              onClick={() => app.toggleCollapseColumn(props.colId, props.ws)}
             >
               —
             </button>
@@ -279,6 +339,47 @@ export function DraftPane(props: DraftPaneProps) {
       </Show>
 
       <div class={props.isZen ? "zen-composer-wrap" : "strip-composer-wrap"}>
+        <Show when={props.draft.compareMode && !props.draft.sideOf}>
+          <div class="ql-compare-bar" style="margin:0 0 6px;border-radius:10px;border:1px solid var(--border);">
+            <div class="ql-compare-top">
+              <span class="ql-compare-label">
+                Race Arena ({(props.draft.compareKeys ?? []).length}/3)
+              </span>
+              <div class="ql-race-opts">
+                <button
+                  type="button"
+                  class={`ql-race-opt ${props.draft.raceAutoVerify !== false ? "active" : ""}`}
+                  title="Auto-run project verification after each contender finishes"
+                  onClick={() =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      raceAutoVerify: prev.raceAutoVerify === false,
+                    }))
+                  }
+                >
+                  Auto-verify
+                </button>
+              </div>
+            </div>
+            <div class="ql-compare-grid">
+              <For each={app.comparePresets()} keyed={(p) => p.key}>
+                {(preset) => {
+                  const checked = () => (props.draft.compareKeys ?? []).includes(preset().key);
+                  return (
+                    <button
+                      type="button"
+                      class={`ql-compare-chip ${checked() ? "active" : ""}`}
+                      onClick={() => toggleContender(preset().key)}
+                    >
+                      <ProviderIcon kind={preset().kind} size={12} />
+                      <span>{preset().label}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+          </div>
+        </Show>
         <form
           class="tp-composer"
           onSubmit={(e) => {
@@ -293,8 +394,8 @@ export function DraftPane(props: DraftPaneProps) {
             disabled={props.draft.launching}
             placeholder={
               props.draft.sideOf
-                ? "Ask a side question… / for commands & skills, @ for files"
-                : "Ask anything… / for commands & skills, @ for files"
+                ? "Ask a side question…"
+                : "Ask anything…"
             }
             value={props.draft.prompt}
             tags={props.draft.tags}
@@ -310,21 +411,17 @@ export function DraftPane(props: DraftPaneProps) {
             onSubmit={launch}
           />
           <div class="tp-composer-foot">
-            <ModelPicker
-              providers={app.pickerProviders()}
-              provider={props.draft.provider}
-              model={props.draft.model}
-              onChange={(prov, mod) => {
-                app.rememberWsModelPref(props.ws, { provider: prov, model: mod });
-                updateDraft((prev) => ({ ...prev, provider: prov, model: mod }));
-              }}
-            />
-
-            <ModePicker
-              workflow={props.draft.workflow}
-              workflows={app.validWorkflows()}
-              onChange={(wf) => updateDraft((prev) => ({ ...prev, workflow: wf }))}
-            />
+            <Show when={!props.draft.compareMode}>
+              <ModelPicker
+                providers={app.pickerProviders()}
+                provider={props.draft.provider}
+                model={props.draft.model}
+                onChange={(prov, mod) => {
+                  app.rememberWsModelPref(props.ws, { provider: prov, model: mod });
+                  updateDraft((prev) => ({ ...prev, provider: prov, model: mod }));
+                }}
+              />
+            </Show>
 
             <EffortModePicker
               mode={props.draft.mode}
@@ -335,11 +432,24 @@ export function DraftPane(props: DraftPaneProps) {
               }}
             />
 
+            <Show when={props.draft.workflow !== "quick"}>
+              <ModePicker
+                workflow={props.draft.workflow}
+                workflows={app.validWorkflows()}
+                onChange={(wf) => updateDraft((prev) => ({ ...prev, workflow: wf }))}
+              />
+            </Show>
+
             <Show when={!isHome()}>
               <button
                 type="button"
-                class={`composer-pill quiet mono ${props.draft.useWorktree ? "tinted" : ""}`}
-                title="Isolate this thread in its own Git/jj worktree (remembered per workspace · Alt+Shift+W)"
+                class={`composer-pill quiet ${props.draft.useWorktree ? "tinted" : ""}`}
+                title={
+                  props.draft.useWorktree
+                    ? "Isolated Git/jj worktree enabled (click to disable)"
+                    : "Isolate in a new Git/jj worktree (Alt+Shift+W)"
+                }
+                aria-label="Toggle isolated worktree"
                 onClick={() => {
                   const nextWt = !props.draft.useWorktree;
                   if (!props.draft.sideOf) {
@@ -349,13 +459,58 @@ export function DraftPane(props: DraftPaneProps) {
                 }}
               >
                 <IconBranch size={11} />
-                <span>{props.draft.useWorktree ? "Worktree" : "wt"}</span>
+                <Show when={props.draft.useWorktree}>
+                  <span>Worktree</span>
+                </Show>
               </button>
             </Show>
+
+            <Show when={editingCwd() || hasCustomCwd()}>
+              <Show
+                when={editingCwd()}
+                fallback={
+                  <button
+                    type="button"
+                    class="composer-pill quiet mono"
+                    title={`Working directory: ${props.draft.cwd} (click to change)`}
+                    onClick={() => app.setEditingCwdDraft(props.rid)}
+                  >
+                    <IconFolder size={12} />
+                    <span>
+                      {props.draft.cwd === "."
+                        ? "./"
+                        : props.draft.cwd.split("/").filter(Boolean).pop() || props.draft.cwd}
+                    </span>
+                  </button>
+                }
+              >
+                <input
+                  class="cwd-mini"
+                  type="text"
+                  title="Working directory"
+                  value={props.draft.cwd}
+                  autofocus
+                  onBlur={() => app.setEditingCwdDraft("")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === "Escape") {
+                      e.preventDefault();
+                      app.setEditingCwdDraft("");
+                    }
+                  }}
+                  onInput={(e) => {
+                    const val = e.currentTarget.value;
+                    updateDraft((prev) => ({ ...prev, cwd: val }));
+                  }}
+                />
+              </Show>
+            </Show>
+
+            <div class="spacer" />
             <button
               type="button"
               class="composer-pill quiet"
               title="Attach any file or image from disk (or drag & drop)"
+              aria-label="Attach file or image"
               onClick={() =>
                 app.setDraftAttachPulse((prev) => ({
                   ...prev,
@@ -380,45 +535,6 @@ export function DraftPane(props: DraftPaneProps) {
               }
               onError={(msg) => app.showToast(msg)}
             />
-
-            <Show
-              when={editingCwd()}
-              fallback={
-                <button
-                  type="button"
-                  class="composer-pill quiet mono"
-                  title={`Working directory: ${props.draft.cwd} (click to change)`}
-                  onClick={() => app.setEditingCwdDraft(props.rid)}
-                >
-                  <IconFolder size={12} />
-                  <span>
-                    {props.draft.cwd === "."
-                      ? "./"
-                      : props.draft.cwd.split("/").filter(Boolean).pop() || props.draft.cwd}
-                  </span>
-                </button>
-              }
-            >
-              <input
-                class="cwd-mini"
-                type="text"
-                title="Working directory"
-                value={props.draft.cwd}
-                autofocus
-                onBlur={() => app.setEditingCwdDraft("")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === "Escape") {
-                    e.preventDefault();
-                    app.setEditingCwdDraft("");
-                  }
-                }}
-                onInput={(e) => {
-                  const val = e.currentTarget.value;
-                  updateDraft((prev) => ({ ...prev, cwd: val }));
-                }}
-              />
-            </Show>
-            <div class="spacer" />
             <button
               type="submit"
               class="send-btn primary"
@@ -426,11 +542,16 @@ export function DraftPane(props: DraftPaneProps) {
                 props.draft.launching ||
                 (!props.draft.prompt.trim() &&
                   props.draft.workflow === "quick" &&
-                  props.draft.tags.length === 0)
+                  props.draft.tags.length === 0) ||
+                (Boolean(props.draft.compareMode) && (props.draft.compareKeys ?? []).length < 2)
               }
               title="Send (Enter)"
             >
-              {props.draft.launching ? "…" : "↑"}
+              {props.draft.launching
+                ? "…"
+                : props.draft.compareMode
+                  ? `Race ${(props.draft.compareKeys ?? []).length} ↑`
+                  : "↑"}
             </button>
           </div>
         </form>

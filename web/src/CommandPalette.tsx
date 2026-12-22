@@ -1,125 +1,16 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { type KeybindActionId, type KeybindMap, formatChord, getChord } from "./keybinds";
-import { RichText } from "./markdown";
 import { attachModalFocusTrap } from "./modalFocus";
 import type {
-  LabLanguageInfo,
-  LabRunResponse,
   RunRecord,
   RunSearchHit,
   WorkflowFileInfo,
 } from "./types";
 
-const LAB_STARTERS: Record<string, string> = {
-  dyn: `use "std/console"
-
-fn fib(n: u64) u64 {
-  if n <= 1 { return n }
-  a: u64 = 0
-  b: u64 = 1
-  for _ in 1..n {
-    next := a + b
-    a = b
-    b = next
-  }
-  return b
-}
-
-fn main() {
-  for i in 0..10 {
-    console.println("fib({}) = {}", i, fib(i))
-  }
-}`,
-  dcf: `name = custom-check
-description = "Draft a plan, run tests, then review"
-
-steps = [
-  {
-    id = draft
-    title = "Draft Plan"
-    provider = claude
-    prompt = "Outline a crisp plan for: {{input}}"
-  }
-  {
-    id = test_env
-    title = "Verify Repo"
-    kind = shell
-    needs = [draft]
-    command = "git status --short"
-  }
-  {
-    id = review
-    title = "Cross-Review"
-    provider = codex
-    needs = [test_env]
-    approval = true
-    prompt = "Review this plan:\\n{{steps.draft.output}}"
-  }
-]`,
-  ts: `const items = [1, 2, 3, 4, 5];
-const squares = items.map((n) => ({ n, sq: n * n }));
-console.log("Running on Bun:", Bun.version);
-console.table(squares);`,
-  python: `import sys
-
-def fib(n: int) -> list[int]:
-    a, b = 0, 1
-    out = []
-    for _ in range(n):
-        out.append(a)
-        a, b = b, a + b
-    return out
-
-print(f"Python {sys.version.split()[0]}:", fib(10))`,
-  rust: `fn main() {
-    let nums: Vec<u64> = (1..=8).map(|n| n * n).collect();
-    println!("Squares: {:?}", nums);
-}`,
-  go: `package main
-
-import "fmt"
-
-func main() {
-	sum := 0
-	for i := 1; i <= 10; i++ {
-		sum += i
-	}
-	fmt.Printf("Sum 1..10 = %d\\n", sum)
-}`,
-  c: `#include <stdio.h>
-
-int main(void) {
-  int sum = 0;
-  for (int i = 1; i <= 10; i++) sum += i;
-  printf("C sum 1..10 = %d\\n", sum);
-  return 0;
-}`,
-  zig: `const std = @import("std");
-
-pub fn main() void {
-    std.debug.print("Hello from Zig!\\n", .{});
-}`,
-  lua: `local t = {}
-for i = 1, 6 do
-  t[i] = i * i
-end
-print("Lua squares:", table.concat(t, ", "))`,
-  bash: `echo "Host: $(uname -srm)"
-echo "Tools: dyn=$(dyn --version), dcf=$(dcf --version)"`,
-  mermaid: `flowchart LR
-  A[Code Lab] --> B{Language}
-  B --> C[Dyn / DCF]
-  B --> D[TS / Python / Lua]
-  B --> E[Rust / Go / C / Zig]
-  C --> F[Live Output]
-  D --> F
-  E --> F`,
-};
-
 export interface CommandPaletteProps {
   open: boolean;
-  mode: "palette" | "lab";
+  mode: "palette" | "threads";
   runs: RunRecord[];
   workflows: WorkflowFileInfo[];
   workspaces: string[];
@@ -140,18 +31,15 @@ export interface CommandPaletteProps {
   onToggleActiveFilter?: () => void;
   onToggleThreadInfo?: () => void;
   onCycleWidth: () => void;
-  onOpenLab: (lang?: string) => void;
   onSettleAll?: () => void;
   onSnoozeFocused?: () => void;
   onGoHome?: () => void;
   homeFeedScope?: "live" | "all";
   onToggleHomeFeedScope?: () => void;
   onToggleCollapse?: () => void;
-  onMinimizeToDock?: () => void;
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
   onOpenImport?: () => void;
-  onOpenThreadPicker?: (initialQuery?: string, initialTab?: "all" | "working" | "settled" | "external") => void;
   onOpenConnect?: () => void;
   onReopenClosed?: () => void;
   onShowShortcuts?: () => void;
@@ -173,10 +61,8 @@ export interface CommandPaletteProps {
   onOpenThemeEditor?: () => void;
   onOpenDiagnostics?: () => void;
   onOpenSecrets?: () => void;
-  onOpenArchiveVault?: () => void;
   onOpenGuestShare?: () => void;
   onCloneRepo?: () => void;
-  onOpenRecentSwitcher?: () => void;
   onOpenWelcome?: () => void;
 }
 
@@ -184,12 +70,6 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [searchHits, setSearchHits] = createSignal<RunSearchHit[]>([]);
-  const [labLanguages, setLabLanguages] = createSignal<LabLanguageInfo[]>([]);
-  const [activeLang, setActiveLang] = createSignal("dyn");
-  const [sources, setSources] = createSignal<Record<string, string>>({ ...LAB_STARTERS });
-  const [labResult, setLabResult] = createSignal<LabRunResponse | null>(null);
-  const [running, setRunning] = createSignal(false);
-  const [debouncedMermaid, setDebouncedMermaid] = createSignal(LAB_STARTERS.mermaid);
   let inputRef: HTMLInputElement | undefined;
   let dialogRef: HTMLDivElement | undefined;
   let listRef: HTMLDivElement | undefined;
@@ -201,16 +81,14 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   createEffect(
     () => [props.open, props.mode] as const,
-    ([open, mode]) => {
+    ([open]) => {
       if (!open) return;
-      if (mode === "palette") {
-        setQuery("");
-        setSelectedIdx(0);
-        setSearchHits([]);
-        requestAnimationFrame(() => inputRef?.focus());
-      }
+      setQuery("");
+      setSelectedIdx(0);
+      setSearchHits([]);
+      requestAnimationFrame(() => inputRef?.focus());
       const cleanup = attachModalFocusTrap(dialogRef, {
-        initialFocus: () => (mode === "palette" ? inputRef : null),
+        initialFocus: () => inputRef ?? null,
       });
       return cleanup;
     },
@@ -226,7 +104,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   // Live debounced SQLite full-text search across active + settled transcripts
   createEffect(
-    () => ({ open: props.open && props.mode === "palette", q: query().trim() }),
+    () => ({ open: props.open, q: query().trim() }),
     ({ open, q }) => {
       if (!open || q.length < 2) {
         setSearchHits([]);
@@ -244,86 +122,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     },
   );
 
-  createEffect(
-    () => props.open && props.mode === "lab",
-    (openedLab) => {
-      if (openedLab && labLanguages().length === 0) {
-        void api
-          .labLanguages()
-          .then((list) => {
-            setLabLanguages([
-              ...list,
-              {
-                id: "mermaid",
-                label: "Mermaid",
-                ext: "mmd",
-                tool: "mermaid",
-                available: true,
-                supports_check: false,
-                detail: "Built-in live SVG renderer",
-              },
-            ]);
-          })
-          .catch(() => {});
-      }
-    },
-  );
-
-  const currentSource = () => sources()[activeLang()] ?? "";
-  const setCurrentSource = (val: string) =>
-    setSources((prev) => ({ ...prev, [activeLang()]: val }));
-
-  // Debounce Mermaid diagram re-rendering so typing in Code Lab stays smooth
-  createEffect(
-    () => [props.open && props.mode === "lab" && activeLang() === "mermaid", sources().mermaid ?? ""] as const,
-    ([isMermaid, src]) => {
-      if (!isMermaid) return;
-      const timer = window.setTimeout(() => {
-        setDebouncedMermaid(src);
-      }, 250);
-      return () => window.clearTimeout(timer);
-    },
-  );
-
-  const currentLangInfo = createMemo(
-    () => labLanguages().find((l) => l.id === activeLang()) ?? null,
-  );
-
-  const runLab = async (mode: "run" | "check") => {
-    if (activeLang() === "mermaid") return;
-    setRunning(true);
-    try {
-      const res = await api.labRun(activeLang(), currentSource(), mode);
-      setLabResult(res);
-    } catch (err) {
-      setLabResult({
-        ok: false,
-        exit_code: 1,
-        timed_out: false,
-        duration_ms: 0,
-        stdout: "",
-        stderr: err instanceof Error ? err.message : "Lab execution failed",
-      });
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  const sendToAgent = () => {
-    const lang = activeLang();
-    const code = currentSource().trim();
-    const res = labResult();
-    let prompt = `Help me with this ${lang} snippet:\n\n\`\`\`${lang}\n${code}\n\`\`\``;
-    if (res) {
-      const out = (res.stdout || res.stderr || "").trim();
-      if (out) {
-        prompt += `\n\nLatest output (${res.ok ? "ok" : `exit ${res.exit_code}`}):\n\`\`\`\n${out}\n\`\`\``;
-      }
-    }
-    props.onClose();
-    props.onSpawnDraft("quick", prompt);
-  };
-
   type PaletteItem = {
     id: string;
     group: string;
@@ -336,21 +134,6 @@ export function CommandPalette(props: CommandPaletteProps) {
   // Static actions + workflows + workspaces separated from query filtering
   const baseItems = createMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [
-      ...(props.onOpenThreadPicker
-        ? [
-            {
-              id: "act-open-thread",
-              group: "Actions",
-              title: "Open Thread…",
-              sub: "Search and open any Working, Settled, or External App thread (T3 Code, Codex, Claude)",
-              shortcut: kbHint("openThread"),
-              run: () => {
-                props.onClose();
-                props.onOpenThreadPicker?.("", "all");
-              },
-            },
-          ]
-        : []),
       {
         id: "act-new",
         group: "Actions",
@@ -376,8 +159,8 @@ export function CommandPalette(props: CommandPaletteProps) {
       {
         id: "act-term-drawer",
         group: "Actions",
-        title: "Toggle Thread Terminal Drawer",
-        sub: "Open or hide the collapsible T3-style terminal drawer inside the focused thread",
+        title: "Toggle / Focus Terminal",
+        sub: "Focus the adjacent terminal column, or open one beside this thread",
         shortcut: kbHint("toggleTerminalDrawer"),
         run: () => {
           props.onClose();
@@ -438,14 +221,6 @@ export function CommandPalette(props: CommandPaletteProps) {
           props.onClose();
           props.onOpenSettings();
         },
-      },
-      {
-        id: "act-lab",
-        group: "Actions",
-        title: "Open Code Lab (All Languages)",
-        sub: "Run & check Dyn, DCF, TypeScript, Python, Rust, Go, C, Zig, Lua, Bash, Mermaid",
-        shortcut: kbHint("openLab"),
-        run: () => props.onOpenLab(),
       },
       {
         id: "act-overview",
@@ -555,8 +330,8 @@ export function CommandPalette(props: CommandPaletteProps) {
             {
               id: "act-quick-launch",
               group: "Actions",
-              title: "Quick Spin-Up Chat",
-              sub: "Pick any row and spin up a new chat without leaving where you are",
+              title: "New Race / Multi-Model Chat",
+              sub: "Compare 2–3 models side-by-side on the same prompt",
               shortcut: kbHint("quickLaunch"),
               run: () => {
                 props.onClose();
@@ -705,20 +480,6 @@ export function CommandPalette(props: CommandPaletteProps) {
             },
           ]
         : []),
-      ...(props.onOpenArchiveVault
-        ? [
-            {
-              id: "act-archive-vault",
-              group: "Actions",
-              title: "Archive Vault (Cold Storage)",
-              sub: "Search, unarchive, or permanently delete archived threads",
-              run: () => {
-                props.onClose();
-                props.onOpenArchiveVault?.();
-              },
-            },
-          ]
-        : []),
       ...(props.onOpenGuestShare
         ? [
             {
@@ -747,20 +508,6 @@ export function CommandPalette(props: CommandPaletteProps) {
             },
           ]
         : []),
-      ...(props.onOpenRecentSwitcher
-        ? [
-            {
-              id: "act-recent-mru",
-              group: "Actions",
-              title: "Recent Threads Switcher (MRU)",
-              sub: "Quickly jump between recently visited threads",
-              run: () => {
-                props.onClose();
-                props.onOpenRecentSwitcher?.();
-              },
-            },
-          ]
-        : []),
       ...(props.onOpenWelcome
         ? [
             {
@@ -780,27 +527,12 @@ export function CommandPalette(props: CommandPaletteProps) {
             {
               id: "act-collapse-spine",
               group: "Actions",
-              title: "Collapse / Expand Column Spine",
-              sub: "Shrink focused column into a slim vertical spine on the strip",
+              title: "Collapse / Expand Column",
+              sub: "Minimize focused column to a slim vertical spine on the strip",
               shortcut: kbHint("toggleCollapse"),
               run: () => {
                 props.onClose();
                 props.onToggleCollapse?.();
-              },
-            },
-          ]
-        : []),
-      ...(props.onMinimizeToDock
-        ? [
-            {
-              id: "act-minimize-dock",
-              group: "Actions",
-              title: "Park Thread",
-              sub: "Tuck thread into Navigator's Parked bucket without settling or archiving it",
-              shortcut: kbHint("minimizeToDock"),
-              run: () => {
-                props.onClose();
-                props.onMinimizeToDock?.();
               },
             },
           ]
@@ -1057,14 +789,15 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const items = createMemo<PaletteItem[]>(() => {
     const q = query().trim().toLowerCase();
-    const list: PaletteItem[] = [...baseItems()];
+    const threadsOnly = props.mode === "threads";
+    const list: PaletteItem[] = threadsOnly ? [] : [...baseItems()];
 
-    const runPool = q ? props.runs : props.runs.slice(0, 25);
+    const runPool = q || threadsOnly ? props.runs : props.runs.slice(0, 25);
     for (const r of runPool) {
       if (r.thread_kind === "subagent") continue;
       list.push({
         id: `run-${r.id}`,
-        group: r.archived ? "Settled Threads" : "Threads",
+        group: r.archived ? "Done Threads" : "Threads",
         title: (r.title || "").trim() || r.prompt || r.workflow_name,
         sub: `${r.workspace || "main"} · ${r.workflow_name} · ${r.status.replace("_", " ")}${r.settle_note ? ` · ${r.settle_note}` : ""}${r.archived ? " · reopen" : ""}`,
         run: () => {
@@ -1074,7 +807,21 @@ export function CommandPalette(props: CommandPaletteProps) {
       });
     }
 
-    if (!q) return list;
+    if (!q) {
+      if (threadsOnly && props.onOpenImport) {
+        list.push({
+          id: "act-import-external-threads",
+          group: "External Apps",
+          title: "Import from T3 Code, Codex, Claude & OpenCode…",
+          sub: "Scan and import threads from other local AI coding apps",
+          run: () => {
+            props.onClose();
+            props.onOpenImport?.();
+          },
+        });
+      }
+      return threadsOnly ? list.slice(0, 60) : list;
+    }
 
     const filtered = list
       .filter(
@@ -1093,7 +840,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       seenIds.add(id);
       filtered.push({
         id,
-        group: hit.run.archived ? "Transcript Match (Settled)" : "Transcript Match",
+        group: hit.run.archived ? "Transcript Match (Done)" : "Transcript Match",
         title: (hit.run.title || "").trim() || hit.run.prompt || hit.run.workflow_name,
         sub: `${hit.run.workspace || "main"} · ${hit.match_source}: ${hit.snippet}`,
         run: () => {
@@ -1103,17 +850,15 @@ export function CommandPalette(props: CommandPaletteProps) {
       });
     }
 
-    if (props.onOpenThreadPicker && q.length > 0) {
-      const rawQ = query().trim();
+    if (props.onOpenImport && q.length > 0) {
       filtered.push({
-        id: "act-search-external-threads",
+        id: "act-import-external-threads",
         group: "External Apps",
-        title: `Search T3 Code, Codex, Claude & OpenCode for "${rawQ}"`,
-        sub: "Open Thread switcher — import & open matching external threads in one click",
-        shortcut: kbHint("openThread"),
+        title: "Import external threads (T3 Code, Codex, Claude, OpenCode)…",
+        sub: "Open Importer to scan & import sessions from other local apps",
         run: () => {
           props.onClose();
-          props.onOpenThreadPicker?.(rawQ, "external");
+          props.onOpenImport?.();
         },
       });
     }
@@ -1128,247 +873,110 @@ export function CommandPalette(props: CommandPaletteProps) {
           if (e.target === e.currentTarget) props.onClose();
         }}
       >
-        <Show
-          when={props.mode === "palette"}
-          fallback={
-            <div
-              ref={(el) => (dialogRef = el)}
-              class="modal-card lab-card glass-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Code Lab"
-            >
-              <div class="modal-head">
-                <div>
-                  <div class="modal-title">Code Lab</div>
-                  <div class="modal-sub">
-                    {currentLangInfo()
-                      ? `${currentLangInfo()!.label} · ${currentLangInfo()!.detail}`
-                      : "Run and check snippets across all installed languages"}
-                  </div>
-                </div>
-                <div style="display:flex; gap:6px; align-items:center;">
-                  <button
-                    type="button"
-                    class="chrome-btn"
-                    onClick={sendToAgent}
-                    title="Open a new chat with this snippet & output"
-                  >
-                    Ask Chat →
-                  </button>
-                  <Show when={currentLangInfo()?.supports_check}>
-                    <button
-                      type="button"
-                      class="chrome-btn"
-                      disabled={running()}
-                      onClick={() => void runLab("check")}
-                    >
-                      Check
-                    </button>
-                  </Show>
-                  <Show when={activeLang() !== "mermaid"}>
-                    <button
-                      type="button"
-                      class="primary-btn"
-                      disabled={running() || !currentLangInfo()?.available}
-                      onClick={() => void runLab("run")}
-                    >
-                      {running() ? "Running…" : "Run ⌘↵"}
-                    </button>
-                  </Show>
-                  <button type="button" class="icon-btn" onClick={() => props.onClose()}>
-                    Esc
-                  </button>
-                </div>
-              </div>
-
-              {/* Language selector strip */}
-              <div class="lab-lang-strip">
-                <For each={labLanguages()} keyed={(l) => l.id}>
-                  {(lang) => (
-                    <button
-                      type="button"
-                      class={`lab-lang-pill ${activeLang() === lang().id ? "active" : ""} ${lang().available ? "" : "dim"}`}
-                      title={lang().detail}
-                      onClick={() => {
-                        setActiveLang(lang().id);
-                        setLabResult(null);
-                      }}
-                    >
-                      <span class={lang().available ? "t-dot ok" : "t-dot"} />
-                      <span>{lang().label}</span>
-                    </button>
-                  )}
-                </For>
-              </div>
-
-              {/* Editor + Live Output split */}
-              <div class="lab-split">
-                <textarea
-                  class="dcf-editor lab-editor"
-                  spellcheck={false}
-                  value={currentSource()}
-                  onInput={(e) => setCurrentSource(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      if (!running() && currentLangInfo()?.available && activeLang() !== "mermaid") {
-                        void runLab("run");
-                      }
-                    }
-                  }}
-                />
-
-                <div class="lab-output-pane">
-                  <Show
-                    when={activeLang() !== "mermaid"}
-                    fallback={
-                      <RichText
-                        text={`\`\`\`mermaid\n${debouncedMermaid()}\n\`\`\``}
-                      />
-                    }
-                  >
-                    <Show
-                      when={labResult()}
-                      fallback={
-                        <div class="lab-output-empty">
-                          Press <strong>Run</strong> (<span class="kbd">⌘↵</span>) or{" "}
-                          <strong>Check</strong> to execute with{" "}
-                          <code>{currentLangInfo()?.tool || activeLang()}</code>.
-                        </div>
-                      }
-                    >
-                      {(res) => (
-                        <div class="lab-output-wrap">
-                          <div class="lab-output-head">
-                            <span class={`status-pill ${res().ok ? "st-ok" : "st-err"}`}>
-                              {res().timed_out
-                                ? "Timed out"
-                                : res().ok
-                                  ? "✓ Passed"
-                                  : `✕ Exit ${res().exit_code}`}
-                            </span>
-                            <span class="tp-tag">{res().duration_ms}ms</span>
-                          </div>
-                          <Show when={res().stdout}>
-                            <pre class="lab-pre ok">{res().stdout}</pre>
-                          </Show>
-                          <Show when={res().stderr}>
-                            <pre class="lab-pre err">{res().stderr}</pre>
-                          </Show>
-                          <Show when={!res().stdout && !res().stderr && res().ok}>
-                            <div class="lab-output-empty">Completed with no output.</div>
-                          </Show>
-                        </div>
-                      )}
-                    </Show>
-                  </Show>
-                </div>
-              </div>
-            </div>
-          }
+        <div
+          ref={(el) => (dialogRef = el)}
+          class="modal-card glass-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={props.mode === "threads" ? "Open Thread" : "Command Palette"}
         >
-          <div
-            ref={(el) => (dialogRef = el)}
-            class="modal-card glass-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Command Palette"
-          >
-            <div class="palette-search-row">
-              <span class="palette-icon" aria-hidden="true">⌘</span>
-              <input
-                ref={inputRef}
-                class="palette-input"
-                type="text"
-                role="combobox"
-                aria-expanded="true"
-                aria-controls="duet-palette-list"
-                aria-label="Search commands, workflows, and threads"
-                placeholder="Jump to thread, open Code Lab, launch .dcf workflow…"
-                value={query()}
-                onInput={(e) => setQuery(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  const list = items();
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    props.onClose();
-                  } else if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    if (list.length > 0) {
-                      const next = (selectedIdx() + 1) % list.length;
-                      setSelectedIdx(next);
-                      requestAnimationFrame(() => {
-                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
-                      });
-                    }
-                  } else if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    if (list.length > 0) {
-                      const next = (selectedIdx() - 1 + list.length) % list.length;
-                      setSelectedIdx(next);
-                      requestAnimationFrame(() => {
-                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
-                      });
-                    }
-                  } else if (e.key === "Home") {
-                    e.preventDefault();
-                    if (list.length > 0) {
-                      setSelectedIdx(0);
-                      requestAnimationFrame(() => {
-                        listRef?.querySelector<HTMLElement>('[data-palette-idx="0"]')?.scrollIntoView({ block: "nearest" });
-                      });
-                    }
-                  } else if (e.key === "End") {
-                    e.preventDefault();
-                    if (list.length > 0) {
-                      const last = list.length - 1;
-                      setSelectedIdx(last);
-                      requestAnimationFrame(() => {
-                        listRef?.querySelector<HTMLElement>(`[data-palette-idx="${last}"]`)?.scrollIntoView({ block: "nearest" });
-                      });
-                    }
-                  } else if (e.key === "Enter") {
-                    e.preventDefault();
-                    const idx = Math.max(0, Math.min(selectedIdx(), list.length - 1));
-                    const picked = list[idx];
-                    if (picked) picked.run();
+          <div class="palette-search-row">
+            <span class="palette-icon" aria-hidden="true">⌘</span>
+            <input
+              ref={inputRef}
+              class="palette-input"
+              type="text"
+              role="combobox"
+              aria-expanded="true"
+              aria-controls="duet-palette-list"
+              aria-label={props.mode === "threads" ? "Search threads and transcripts" : "Search commands, workflows, and threads"}
+              placeholder={
+                props.mode === "threads"
+                  ? "Search active & done threads, or transcript text…"
+                  : "Jump to thread, run command, launch .dcf workflow…"
+              }
+              value={query()}
+              onInput={(e) => setQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                const list = items();
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  props.onClose();
+                } else if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const next = (selectedIdx() + 1) % list.length;
+                    setSelectedIdx(next);
+                    requestAnimationFrame(() => {
+                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
+                    });
                   }
-                }}
-              />
-              <span class="kbd">ESC</span>
-            </div>
-
-            <div ref={(el) => (listRef = el)} id="duet-palette-list" class="palette-list" role="listbox">
-              <For
-                each={items()}
-                keyed={(item) => item.id}
-                fallback={<div class="palette-empty">No matching commands or threads.</div>}
-              >
-                {(item, idx) => (
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={selectedIdx() === idx() ? "true" : "false"}
-                    data-palette-idx={idx()}
-                    class={`palette-item ${selectedIdx() === idx() ? "active" : ""}`}
-                    onMouseEnter={() => setSelectedIdx(idx())}
-                    onClick={() => item().run()}
-                  >
-                    <div class="palette-item-left">
-                      <span class="palette-group">{item().group}</span>
-                      <span class="palette-title">{item().title}</span>
-                      <span class="palette-sub">{item().sub}</span>
-                    </div>
-                    <Show when={item().shortcut}>
-                      <span class="kbd">{item().shortcut}</span>
-                    </Show>
-                  </button>
-                )}
-              </For>
-            </div>
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const next = (selectedIdx() - 1 + list.length) % list.length;
+                    setSelectedIdx(next);
+                    requestAnimationFrame(() => {
+                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${next}"]`)?.scrollIntoView({ block: "nearest" });
+                    });
+                  }
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    setSelectedIdx(0);
+                    requestAnimationFrame(() => {
+                      listRef?.querySelector<HTMLElement>('[data-palette-idx="0"]')?.scrollIntoView({ block: "nearest" });
+                    });
+                  }
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const last = list.length - 1;
+                    setSelectedIdx(last);
+                    requestAnimationFrame(() => {
+                      listRef?.querySelector<HTMLElement>(`[data-palette-idx="${last}"]`)?.scrollIntoView({ block: "nearest" });
+                    });
+                  }
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const idx = Math.max(0, Math.min(selectedIdx(), list.length - 1));
+                  const picked = list[idx];
+                  if (picked) picked.run();
+                }
+              }}
+            />
+            <span class="kbd">ESC</span>
           </div>
-        </Show>
+
+          <div ref={(el) => (listRef = el)} id="duet-palette-list" class="palette-list" role="listbox">
+            <For
+              each={items()}
+              keyed={(item) => item.id}
+              fallback={<div class="palette-empty">No matching {props.mode === "threads" ? "threads" : "commands or threads"}.</div>}
+            >
+              {(item, idx) => (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={selectedIdx() === idx() ? "true" : "false"}
+                  data-palette-idx={idx()}
+                  class={`palette-item ${selectedIdx() === idx() ? "active" : ""}`}
+                  onMouseEnter={() => setSelectedIdx(idx())}
+                  onClick={() => item().run()}
+                >
+                  <div class="palette-item-left">
+                    <span class="palette-group">{item().group}</span>
+                    <span class="palette-title">{item().title}</span>
+                    <span class="palette-sub">{item().sub}</span>
+                  </div>
+                  <Show when={item().shortcut}>
+                    <span class="kbd">{item().shortcut}</span>
+                  </Show>
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
       </div>
     </Show>
   );

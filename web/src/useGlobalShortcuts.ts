@@ -39,7 +39,6 @@ export interface GlobalShortcutsAndLifecycleDeps {
   setNowMs: (ms: number) => void;
   appearance: () => AppearancePrefs;
   unreadRunIds: () => string[];
-  minimizedThreadIds: () => string[];
   focusedCol: () => StripColumn | null | undefined;
   focusedColId: () => string;
   columnsByWs: () => Record<string, StripColumn[]>;
@@ -55,23 +54,15 @@ export interface GlobalShortcutsAndLifecycleDeps {
   setSettingsTab: (tab: SettingsTabId) => void;
   modalOpen: () => boolean;
   setModalOpen: (v: boolean | ((prev: boolean) => boolean)) => void;
-  setModalMode: (mode: "palette" | "lab") => void;
-  openThreadOpen: () => boolean;
-  setOpenThreadOpen: (v: boolean) => void;
-  quickLaunchOpen: () => boolean;
-  setQuickLaunchOpen: (v: boolean) => void;
+  setModalMode: (mode: "palette" | "threads") => void;
   importModalOpen: () => boolean;
   connectModalOpen: () => boolean;
   broadcastOpen: () => boolean;
   setBroadcastOpen: (v: boolean) => void;
-  shortcutsOpen: () => boolean;
-  setShortcutsOpen: (v: boolean | ((prev: boolean) => boolean)) => void;
   projectCreatorOpen: () => boolean;
   setProjectCreatorOpen: (v: boolean) => void;
   lightboxImage: () => { url: string; name: string } | null;
   setLightboxImage: (img: { url: string; name: string } | null) => void;
-  deviceHubOpen: () => boolean;
-  setDeviceHubOpen: (v: boolean) => void;
   ctxMenu: () => unknown;
   clearCtxMenu: () => void;
   overviewMode: () => boolean;
@@ -87,7 +78,6 @@ export interface GlobalShortcutsAndLifecycleDeps {
 
   // Navigation & workspace actions
   dismissUnpinnedInbox: (ms: number) => void;
-  triggerOpenThread: (q: string, tab: "all" | "working" | "settled" | "external") => void;
   toggleVtabsPinned: () => void;
   goHome: () => void;
   toggleLiveHome: () => void;
@@ -96,7 +86,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   focusColumn: (colId: string, ws?: string, smooth?: boolean) => void;
   goToWorkspace: (ws: string) => void;
   reopenLastClosed: () => void;
-  toggleQuickLaunch: () => void;
+  spawnRaceDraft: () => void;
   jumpToNextAttention: () => void;
   toggleInboxRail: () => void;
   settleFocusedThread: (andNext: boolean) => Promise<void> | void;
@@ -112,7 +102,6 @@ export interface GlobalShortcutsAndLifecycleDeps {
   navigateHistory: (delta: -1 | 1) => void;
   approveFocusedGate: (andNext: boolean) => Promise<void> | void;
   toggleCollapseColumn: (colId: string, ws?: string) => void;
-  minimizeThreadToDock: (rid: string, ws?: string) => void;
   toggleThreadInfoForRun: () => void;
   spawnStackedDraftBelow: () => void;
   spawnSideChatForRun: () => void;
@@ -284,40 +273,6 @@ export function attachGlobalShortcutsAndLifecycle(
     }
   }, 1000);
 
-  // Optional auto-park for idle, unpinned completed threads (Settings -> Layout & Theme)
-  const sweepIdleToParked = () => {
-    const hrs = deps.appearance().autoParkHours;
-    if (!hrs || hrs <= 0) return;
-    const cutoff = Date.now() - hrs * 3600_000;
-    const unread = new Set(deps.unreadRunIds());
-    const alreadyParked = new Set(deps.minimizedThreadIds());
-    const fCol = deps.focusedCol();
-    const focusedId = fCol?.runIds[fCol?.activePane ?? 0] ?? "";
-    const map = deps.columnsByWs();
-    const toPark: Array<{ id: string; ws: string }> = [];
-    for (const ws of Object.keys(map)) {
-      if (ws === HOME_WS) continue;
-      for (const col of map[ws] ?? []) {
-        for (const rid of col.runIds) {
-          if (isVirtualPaneId(rid) || rid === focusedId || alreadyParked.has(rid) || unread.has(rid)) {
-            continue;
-          }
-          const r = deps.runsById().get(rid);
-          if (!r || r.archived || r.pinned || r.thread_kind === "subagent") continue;
-          const st = deps.liveStatusById()[r.id] ?? r.status;
-          if (st !== "completed") continue;
-          const ts = r.finished_at || r.updated_at || r.created_at || 0;
-          if (ts > 0 && ts < cutoff) {
-            toPark.push({ id: rid, ws });
-          }
-        }
-      }
-    }
-    for (const item of toPark) {
-      deps.minimizeThreadToDock(item.id, item.ws);
-    }
-  };
-
   // Optional auto-settle for stale, unpinned completed threads (Settings -> Inbox & Auto-Settle)
   const sweepIdleToSettled = () => {
     const days = deps.appearance().autoSettleDays ?? 0;
@@ -350,11 +305,9 @@ export function attachGlobalShortcutsAndLifecycle(
   };
 
   const autoParkBoot = window.setTimeout(() => {
-    sweepIdleToParked();
     sweepIdleToSettled();
   }, 4000);
   const autoParkTimer = window.setInterval(() => {
-    sweepIdleToParked();
     sweepIdleToSettled();
   }, 5 * 60_000);
 
@@ -363,7 +316,7 @@ export function attachGlobalShortcutsAndLifecycle(
     const aeEl =
       document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
     const targetEl = e.target instanceof Element ? (e.target as HTMLElement) : aeEl;
-    const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane, .t3-term-drawer"));
+    const inTerminal = Boolean(targetEl?.closest(".xterm, .xterm-screen, .terminal-pane"));
     const inDiff = Boolean(targetEl?.closest(".diff-pane"));
     const inInput = Boolean(
       targetEl &&
@@ -375,15 +328,11 @@ export function attachGlobalShortcutsAndLifecycle(
     const hasModal = Boolean(
       deps.settingsOpen() ||
         deps.modalOpen() ||
-        deps.openThreadOpen() ||
-        deps.quickLaunchOpen() ||
         deps.importModalOpen() ||
         deps.connectModalOpen() ||
         deps.broadcastOpen() ||
-        deps.shortcutsOpen() ||
         deps.projectCreatorOpen() ||
         deps.lightboxImage() ||
-        deps.deviceHubOpen() ||
         document.querySelector(
           '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop',
         ),
@@ -430,40 +379,16 @@ export function attachGlobalShortcutsAndLifecycle(
         deps.setBroadcastOpen(false);
         return;
       }
-      if (deps.openThreadOpen()) {
-        e.preventDefault();
-        e.stopPropagation();
-        deps.setOpenThreadOpen(false);
-        return;
-      }
       if (deps.lightboxImage()) {
         e.preventDefault();
         e.stopPropagation();
         deps.setLightboxImage(null);
         return;
       }
-      if (deps.shortcutsOpen()) {
-        e.preventDefault();
-        e.stopPropagation();
-        deps.setShortcutsOpen(false);
-        return;
-      }
       if (deps.projectCreatorOpen()) {
         e.preventDefault();
         e.stopPropagation();
         deps.setProjectCreatorOpen(false);
-        return;
-      }
-      if (deps.quickLaunchOpen()) {
-        e.preventDefault();
-        e.stopPropagation();
-        deps.setQuickLaunchOpen(false);
-        return;
-      }
-      if (deps.deviceHubOpen()) {
-        e.preventDefault();
-        e.stopPropagation();
-        deps.setDeviceHubOpen(false);
         return;
       }
       if (deps.settingsOpen()) {
@@ -521,8 +446,8 @@ export function attachGlobalShortcutsAndLifecycle(
     if (matchAct("openThread")) {
       e.preventDefault();
       e.stopPropagation();
-      if (deps.openThreadOpen()) deps.setOpenThreadOpen(false);
-      else deps.triggerOpenThread("", "all");
+      deps.setModalMode("threads");
+      deps.setModalOpen((v) => !v);
       return;
     }
     if (matchAct("toggleVerticalTabs")) {
@@ -583,8 +508,6 @@ export function attachGlobalShortcutsAndLifecycle(
       isHorizMod &&
       digitMatch &&
       !deps.modalOpen() &&
-      !deps.openThreadOpen() &&
-      !deps.quickLaunchOpen() &&
       !deps.importModalOpen() &&
       !deps.connectModalOpen()
     ) {
@@ -615,12 +538,9 @@ export function attachGlobalShortcutsAndLifecycle(
       !e.shiftKey &&
       !e.metaKey &&
       !deps.modalOpen() &&
-      !deps.openThreadOpen() &&
-      !deps.quickLaunchOpen() &&
       !deps.importModalOpen() &&
       !deps.connectModalOpen() &&
-      !deps.projectCreatorOpen() &&
-      !deps.shortcutsOpen()
+      !deps.projectCreatorOpen()
     ) {
       if (ctrlPeekTimer) window.clearTimeout(ctrlPeekTimer);
       ctrlPeekTimer = window.setTimeout(() => {
@@ -644,12 +564,9 @@ export function attachGlobalShortcutsAndLifecycle(
       !e.shiftKey &&
       !e.metaKey &&
       !deps.modalOpen() &&
-      !deps.openThreadOpen() &&
-      !deps.quickLaunchOpen() &&
       !deps.importModalOpen() &&
       !deps.connectModalOpen() &&
-      !deps.projectCreatorOpen() &&
-      !deps.shortcutsOpen()
+      !deps.projectCreatorOpen()
     ) {
       if (altPeekTimer) window.clearTimeout(altPeekTimer);
       altPeekTimer = window.setTimeout(() => {
@@ -689,13 +606,14 @@ export function attachGlobalShortcutsAndLifecycle(
 
     if (matchAct("showShortcuts")) {
       e.preventDefault();
-      deps.setShortcutsOpen((v) => !v);
+      deps.setSettingsTab("keys");
+      deps.setSettingsOpen(true);
     } else if (matchAct("reopenClosed")) {
       e.preventDefault();
       deps.reopenLastClosed();
     } else if (matchAct("quickLaunch")) {
       e.preventDefault();
-      deps.toggleQuickLaunch();
+      deps.spawnRaceDraft();
     } else if (matchAct("jumpAttention")) {
       e.preventDefault();
       deps.jumpToNextAttention();
@@ -732,13 +650,6 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("toggleCollapse")) {
       e.preventDefault();
       if (idx >= 0) deps.toggleCollapseColumn(cols[idx].id);
-    } else if (matchAct("minimizeToDock")) {
-      e.preventDefault();
-      if (idx >= 0) {
-        const col = cols[idx];
-        const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
-        if (paneRunId) deps.minimizeThreadToDock(paneRunId);
-      }
     } else if (matchAct("toggleOverview")) {
       e.preventDefault();
       deps.setZenFocusMode(false);
@@ -781,10 +692,6 @@ export function attachGlobalShortcutsAndLifecycle(
       e.preventDefault();
       if (!deps.settingsOpen()) deps.setSettingsTab("general");
       deps.setSettingsOpen((v) => !v);
-    } else if (matchAct("openLab")) {
-      e.preventDefault();
-      deps.setModalMode("lab");
-      deps.setModalOpen((v) => !v);
     } else if (matchAct("moveColWsDown")) {
       e.preventDefault();
       deps.moveFocusedColumnAcrossWorkspace(1);
@@ -909,14 +816,10 @@ export function attachGlobalShortcutsAndLifecycle(
       e.key !== " " &&
       !deps.overviewMode() &&
       !deps.modalOpen() &&
-      !deps.openThreadOpen() &&
-      !deps.quickLaunchOpen() &&
       !deps.importModalOpen() &&
       !deps.connectModalOpen() &&
       !deps.broadcastOpen() &&
-      !deps.shortcutsOpen() &&
       !deps.projectCreatorOpen() &&
-      !deps.deviceHubOpen() &&
       !deps.lightboxImage() &&
       !deps.ctxMenu() &&
       !document.querySelector(

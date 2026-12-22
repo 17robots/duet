@@ -57,7 +57,6 @@ export interface ThreadInfoDrawerProps {
   onPeekPr: (pr: PrReference) => void;
   onCreatePr?: () => void;
   onOpenSideChat: (id: string) => void;
-  onMinimizeSideChat?: (id: string) => void;
   onNewSideChat?: () => void;
   onOpenSubagent: (id: string) => void;
   onCancelSubagent?: (id: string) => void;
@@ -404,19 +403,6 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
                         </Show>
                       </div>
                     </div>
-                    <Show when={!sc().minimized && props.onMinimizeSideChat}>
-                      <button
-                        type="button"
-                        class="tinfo-row-ext"
-                        title="Minimize side chat"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          props.onMinimizeSideChat?.(sc().id);
-                        }}
-                      >
-                        —
-                      </button>
-                    </Show>
                     <span class="tinfo-row-arrow" aria-hidden="true">→</span>
                   </div>
                 )}

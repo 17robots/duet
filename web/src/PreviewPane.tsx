@@ -176,7 +176,6 @@ export interface PreviewPaneProps {
   onConsumeRight: () => void;
   onExpel: () => void;
   onSpawnChatWithPrompt?: (prompt: string) => void;
-  onFloatPreview?: (url: string) => void;
   onClosePane: () => void;
 }
 
@@ -1042,22 +1041,6 @@ export function PreviewPane(props: PreviewPaneProps) {
             >
               {recording() ? `● ${formatDuration(recSecs())}` : "Rec"}
             </button>
-            <Show when={props.onFloatPreview}>
-              <button
-                type="button"
-                class="icon-btn"
-                title="Float over chat (PiP mini-player)"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const u = stripAuthTokenFromUrl(activeUrl() || normalizeUrl(inputUrl()));
-                  if (u && isSafePreviewUrl(u)) {
-                    props.onFloatPreview?.(u);
-                  }
-                }}
-              >
-                ⧉ Float
-              </button>
-            </Show>
             <button
               type="button"
               class="icon-btn"

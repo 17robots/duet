@@ -78,7 +78,6 @@ import {
 } from "./stripState";
 import {
   type BuiltinSlashCommand,
-  type ContextTag,
   buildTaggedPrompt,
   cleanPromptText,
 } from "./MentionMenu";
@@ -98,7 +97,7 @@ import {
 import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMeta } from "./ThreadColumn";
 import { AppContext, type AppContextValue } from "./AppContext";
 import { DraftPane } from "./DraftPane";
-import { AppModalsDock, isSafeFloatingPreviewUrl } from "./AppModalsDock";
+import { AppModalsDock } from "./AppModalsDock";
 import { attachGlobalShortcutsAndLifecycle } from "./useGlobalShortcuts";
 import {
   attachEventStream,
@@ -119,6 +118,7 @@ const DiffPane = lazy(() => import("./DiffPane"), { export: "DiffPane" });
 const FilesPane = lazy(() => import("./FilesPane"), { export: "FilesPane" });
 const PreviewPane = lazy(() => import("./PreviewPane"), { export: "PreviewPane" });
 const ComputerUsePane = lazy(() => import("./ComputerUsePane"), { export: "ComputerUsePane" });
+const DevicePane = lazy(() => import("./DevicePane"), { export: "DevicePane" });
 const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const PrPane = lazy(() => import("./PrPane"), { export: "PrPane" });
 const loadTerminalPaneModule = () => import("./TerminalPane");
@@ -420,33 +420,11 @@ function AppMain() {
   const [sideMeta, setSideMeta] = createSignal<
     Record<string, { parentRunId: string; parentTitle: string }>
   >(savedLayout?.sideMeta ?? {});
-  const [minimizedSideIds, setMinimizedSideIds] = createSignal<string[]>(
-    savedLayout?.minimizedSideIds ?? [],
-  );
-  const [minimizedThreadIds, setMinimizedThreadIds] = createSignal<string[]>(
-    savedLayout?.minimizedThreadIds ?? [],
-  );
   const [removedWorkspaces, setRemovedWorkspaces] = createSignal<string[]>(
     savedLayout?.removedWorkspaces ?? [],
   );
   const [stripScrollTick, setStripScrollTick] = createSignal(0);
 
-  // Quick Spin-Up launcher (Alt+X) — pick any row and spin up a chat without leaving your spot
-  const [quickLaunchOpen, setQuickLaunchOpen] = createSignal(false);
-  const [quickLaunchWs, setQuickLaunchWs] = createSignal<string>(HOME_WS);
-  const [quickLaunchPrompt, setQuickLaunchPrompt] = createSignal("");
-  const [quickLaunchTags, setQuickLaunchTags] = createSignal<ContextTag[]>([]);
-  const [quickLaunchProvider, setQuickLaunchProvider] = createSignal("");
-  const [quickLaunchModel, setQuickLaunchModel] = createSignal("");
-  const [quickLaunchEffort, setQuickLaunchEffort] = createSignal("");
-  const [quickLaunchMode, setQuickLaunchMode] = createSignal("");
-  const [quickLaunchWorktree, setQuickLaunchWorktree] = createSignal(false);
-  const [quickLaunchBackground, setQuickLaunchBackground] = createSignal(false);
-  const [quickLaunchSending, setQuickLaunchSending] = createSignal(false);
-  const [quickCompareMode, setQuickCompareMode] = createSignal(false);
-  const [quickCompareKeys, setQuickCompareKeys] = createSignal<string[]>([]);
-  const [quickRaceWorktree, setQuickRaceWorktree] = createSignal(true);
-  const [quickRaceAutoVerify, setQuickRaceAutoVerify] = createSignal(true);
   const [compareGroups, setCompareGroups] = createSignal<Record<string, string[]>>({});
   const [raceScorecards, setRaceScorecards] = createSignal<Record<string, RaceEntryResult[]>>({});
   const [raceScoreLoading, setRaceScoreLoading] = createSignal(false);
@@ -463,17 +441,6 @@ function AppMain() {
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create" | "clone">("open");
   const [importModalOpen, setImportModalOpen] = createSignal(false);
   const [threadInfoOpenByRun, setThreadInfoOpenByRun] = createSignal<Record<string, boolean>>({});
-  const [openThreadOpen, setOpenThreadOpen] = createSignal(false);
-  const [openThreadQuery, setOpenThreadQuery] = createSignal("");
-  const [openThreadTab, setOpenThreadTab] = createSignal<"all" | "working" | "settled" | "external">("all");
-  const triggerOpenThread = (
-    initialQ = "",
-    initialTab: "all" | "working" | "settled" | "external" = "all",
-  ) => {
-    setOpenThreadQuery(initialQ);
-    setOpenThreadTab(initialTab);
-    setOpenThreadOpen(true);
-  };
   const [importModalSource, setImportModalSource] = createSignal<ImportInitialSource | undefined>(
     undefined,
   );
@@ -486,11 +453,7 @@ function AppMain() {
   const [issuesOpen, setIssuesOpen] = createSignal(false);
   const [themeEditorOpen, setThemeEditorOpen] = createSignal(false);
   const [welcomeOpen, setWelcomeOpen] = createSignal(false);
-  const [deviceHubOpen, setDeviceHubOpen] = createSignal(false);
   const [guestShareTarget, setGuestShareTarget] = createSignal<{ runId: string; title: string } | null>(null);
-  const [floatingPreviewUrl, setFloatingPreviewUrl] = createSignal<string | null>(null);
-  const [recentOverlayOpen, setRecentOverlayOpen] = createSignal(false);
-  const [recentSelectedIdx, setRecentSelectedIdx] = createSignal(0);
   const [recentRunIds, setRecentRunIds] = createSignal<string[]>([]);
   const [linkedRemotes, setLinkedRemotes] = createSignal<LinkedRemoteHost[]>([]);
   const [activeRemote, setActiveRemote] = createSignal<{
@@ -500,7 +463,6 @@ function AppMain() {
   } | null>(null);
   const [streamEpoch, setStreamEpoch] = createSignal(0);
   const [sharedBrowser, setSharedBrowser] = createSignal<SharedBrowserUpdate | null>(null);
-  const [shortcutsOpen, setShortcutsOpen] = createSignal(false);
   const [broadcastOpen, setBroadcastOpen] = createSignal(false);
   const [unreadRunIds, setUnreadRunIds] = createSignal<string[]>([]);
   const [unreadStartIdxByRun, setUnreadStartIdxByRun] = createSignal<Record<string, number>>({});
@@ -1046,6 +1008,7 @@ function AppMain() {
   let overviewCloseTimer: ReturnType<typeof setTimeout> | null = null;
   let overviewSettleTimer: ReturnType<typeof setTimeout> | null = null;
   const [zenFocusMode, setZenFocusMode] = createSignal(false);
+  const lastNonTermColByWs = new Map<string, string>();
   const [quickSnoozeTarget, setQuickSnoozeTarget] = createSignal<{
     runId: string;
     title: string;
@@ -1055,6 +1018,7 @@ function AppMain() {
   const [homeMode, setHomeMode] = createSignal<"conductor" | "default">(
     safeStorageGet("duet.home.mode") === "default" ? "default" : "conductor",
   );
+  const [homeIssuesExpanded, setHomeIssuesExpanded] = createSignal(false);
   const [homeFeedScope, setHomeFeedScope] = createSignal<HomeFeedScope>(
     safeStorageGet(HOME_FEED_SCOPE_STORAGE_KEY) === "all" ? "all" : "live",
   );
@@ -1107,7 +1071,6 @@ function AppMain() {
   const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("general");
   const [defaultEffortSetting, setDefaultEffortSetting] = createSignal("");
   const [defaultModeSetting, setDefaultModeSetting] = createSignal("default");
-  const [autoMinimizeSides, setAutoMinimizeSides] = createSignal(false);
   const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
   const [appearance, setAppearance] = createSignal<AppearancePrefs>(loadAppearance());
   applyAppearance(appearance());
@@ -1150,7 +1113,7 @@ function AppMain() {
 
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
-  const [modalMode, setModalMode] = createSignal<"palette" | "lab">("palette");
+  const [modalMode, setModalMode] = createSignal<"palette" | "threads">("palette");
   const [toastState, setToastState] = createSignal<{
     text: string;
     undoLabel?: string;
@@ -1587,7 +1550,6 @@ function AppMain() {
     { equals: shallowRecordEquals },
   );
 
-  const parkedRunIdSet = createMemo(() => new Set(minimizedThreadIds()));
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
   // Stable ordering memory for Home mirror columns so sending a message or receiving
@@ -1596,7 +1558,7 @@ function AppMain() {
 
   // Cross-project mirror threads surfaced directly inside the ⌂ Home row:
   // - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
-  // - "all": every open (non-settled, non-snoozed, non-parked) thread across all workspaces, even done
+  // - "all": every open (non-settled, non-snoozed) thread across all workspaces, even done
   const liveRunEntries = createMemo(() => {
     const pinnedHome = new Set<string>();
     if (activeWorkspace() === HOME_WS) {
@@ -1609,7 +1571,6 @@ function AppMain() {
       runs: runs(),
       scope: homeFeedScope(),
       unreadRunIds: unreadRunIdSet(),
-      parkedRunIds: parkedRunIdSet(),
       liveStatusById: liveStatusById(),
       previousOrder: lastHomeRunOrder,
       pinnedRunIds: pinnedHome,
@@ -3271,35 +3232,66 @@ function AppMain() {
     }
   };
 
-  /** Promotes an existing live PTY (e.g. from a thread's Ctrl+J drawer) into a full Alt+T strip column. */
-  const adoptTerminalIntoColumn = (ws = activeWorkspace(), info: TerminalInfo) => {
-    preloadTerminalPaneAndXterm();
-    ensureWorkspaceRegistered(ws);
-    const colId = makeColId();
-    setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
-    insertColumnsAfterFocused(ws, [
-      {
-        id: colId,
-        runIds: [info.id],
-        activePane: 0,
-        width: appearance().defaultToolWidth,
-      },
-    ]);
-    setActiveWorkspace(ws);
-    setOverviewMode(false);
-    setZenFocusMode(false);
-    focusColumn(colId, ws);
-  };
-
-  /** Toggles the T3 Code-style bottom terminal drawer on the focused thread (falls back to Alt+T column if not on a thread). */
+  /** Toggles focus between the current thread/column and its adjacent Alt+T terminal column (opening one if none exists). */
   const toggleFocusedThreadTerminal = () => {
+    const ws = activeWorkspace();
+    const cols = activeColumns();
     const col = focusedCol();
+    const fcIdx = col ? cols.findIndex((c) => c.id === col.id) : -1;
     const pid = col ? col.runIds[col.activePane] ?? col.runIds[0] : "";
-    if (pid && !isVirtualPaneId(pid)) {
-      window.dispatchEvent(new CustomEvent("duet:toggle-thread-terminal", { detail: { runId: pid } }));
+    const terms = terminalsMap();
+
+    // Currently focused on a terminal: jump back to the previous non-terminal column (or neighbor).
+    if (pid && Boolean(terms[pid])) {
+      const prevColId = lastNonTermColByWs.get(ws);
+      const prevCol = prevColId ? cols.find((c) => c.id === prevColId) : undefined;
+      const fallback =
+        (fcIdx > 0 ? cols[fcIdx - 1] : undefined) ??
+        (fcIdx >= 0 && fcIdx + 1 < cols.length ? cols[fcIdx + 1] : undefined);
+      const target = prevCol && prevCol.id !== col?.id ? prevCol : fallback;
+      if (target) {
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        focusColumn(target.id, ws);
+      }
       return;
     }
-    void spawnTerminalColumn();
+
+    if (col) lastNonTermColByWs.set(ws, col.id);
+
+    // Prefer an immediate neighboring terminal column, then any terminal column on this strip.
+    const findTermInCol = (c?: { id: string; runIds: string[] }) => {
+      if (!c) return null;
+      const idx = c.runIds.findIndex((id) => Boolean(terms[id]));
+      return idx >= 0 ? { colId: c.id, paneIdx: idx } : null;
+    };
+    const neighborRight = fcIdx >= 0 ? findTermInCol(cols[fcIdx + 1]) : null;
+    const neighborLeft = fcIdx > 0 ? findTermInCol(cols[fcIdx - 1]) : null;
+    let existing = neighborRight ?? neighborLeft;
+    if (!existing) {
+      for (const c of cols) {
+        const match = findTermInCol(c);
+        if (match) {
+          existing = match;
+          break;
+        }
+      }
+    }
+
+    if (existing) {
+      setOverviewMode(false);
+      setZenFocusMode(false);
+      focusPane(existing.colId, existing.paneIdx, ws);
+      return;
+    }
+
+    // No terminal open on this strip yet: spawn one right beside the focused thread (inheriting its cwd/worktree).
+    let dir: string | undefined;
+    if (pid && !isVirtualPaneId(pid)) {
+      const detail = getRunDetail(pid)?.run ?? runsById().get(pid);
+      dir = detail?.worktree_path || detail?.cwd || undefined;
+    }
+    void spawnTerminalColumn(ws, dir);
   };
 
   const launchWorkspacePreset = (ws: string, preset: WorkspacePreset) => {
@@ -3536,6 +3528,35 @@ function AppMain() {
     focusColumn(colId, ws);
   };
 
+  const spawnDeviceColumn = (ws = activeWorkspace()) => {
+    ensureWorkspaceRegistered(ws);
+    const existingCols = columnsByWs()[ws] ?? [];
+    for (const c of existingCols) {
+      const idx = c.runIds.findIndex((id) => id.startsWith("device-"));
+      if (idx >= 0) {
+        setActiveWorkspace(ws);
+        setOverviewMode(false);
+        setZenFocusMode(false);
+        focusPane(c.id, idx, ws, true);
+        return;
+      }
+    }
+    const paneId = `device-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const colId = makeColId();
+    insertColumnsAfterFocused(ws, [
+      {
+        id: colId,
+        runIds: [paneId],
+        activePane: 0,
+        width: appearance().defaultToolWidth,
+      },
+    ]);
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    focusColumn(colId, ws);
+  };
+
   const spawnDraftColumn = (
     workflowName = "quick",
     ws = activeWorkspace(),
@@ -3543,13 +3564,35 @@ function AppMain() {
     sideOf?: DraftState["sideOf"],
     overrideCwd?: string,
     forceWorktree?: boolean,
+    startCompare = false,
   ) => {
     ensureWorkspaceRegistered(ws);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const colId = makeColId();
     const pref = wsDefaultModelPref(ws);
     const draftCwd = overrideCwd || workspaceDirOf(ws);
-    const defaultWt = forceWorktree ?? (!sideOf && wsDefaultWorktree(ws));
+    const presets = comparePresets();
+    const enableCompare = Boolean(startCompare && !sideOf && presets.length >= 2);
+    const initialCompareKeys: string[] = [];
+    if (enableCompare) {
+      const seenProv = new Set<string>();
+      for (const p of presets) {
+        if (!seenProv.has(p.provider)) {
+          seenProv.add(p.provider);
+          initialCompareKeys.push(p.key);
+        }
+        if (initialCompareKeys.length === 2) break;
+      }
+      if (initialCompareKeys.length < 2) {
+        for (const p of presets) {
+          if (!initialCompareKeys.includes(p.key)) initialCompareKeys.push(p.key);
+          if (initialCompareKeys.length === 2) break;
+        }
+      }
+    }
+    const defaultWt =
+      forceWorktree ??
+      (enableCompare && ws !== HOME_WS ? true : !sideOf && wsDefaultWorktree(ws));
     setDrafts((prev) => ({
       ...prev,
       [draftId]: {
@@ -3563,6 +3606,9 @@ function AppMain() {
         tags: [],
         cwd: draftCwd,
         launching: false,
+        compareMode: enableCompare,
+        compareKeys: initialCompareKeys,
+        raceAutoVerify: true,
         sideOf,
       },
     }));
@@ -3844,9 +3890,6 @@ function AppMain() {
       spawnDiffColumn(ws);
     } else if (cmd === "preview") {
       spawnPreviewColumn(ws, arg);
-    } else if (cmd === "lab") {
-      setModalMode("lab");
-      setModalOpen(true);
     } else if (cmd === "focus") {
       setOverviewMode(false);
       if (focusedCol()) setZenFocusMode((v) => !v);
@@ -3876,7 +3919,6 @@ function AppMain() {
   };
 
   const syncRunsIntoColumns = (allRuns: RunRecord[]): Record<string, StripColumn[]> => {
-    const minSet = new Set([...minimizedSideIds(), ...minimizedThreadIds()]);
     // Auto-place only primary & side threads, but retain any non-archived subagent columns
     // the user explicitly opened beside their parent thread.
     const activeRuns = allRuns.filter((r) => !r.archived && r.thread_kind !== "subagent");
@@ -3934,7 +3976,7 @@ function AppMain() {
         for (const col of prevList) {
           let colChanged = false;
           for (const id of col.runIds) {
-            if (seenRunIds.has(id) || minSet.has(id) || (!isVirtualPaneId(id) && !activeIds.has(id))) {
+            if (seenRunIds.has(id) || (!isVirtualPaneId(id) && !activeIds.has(id))) {
               colChanged = true;
               break;
             }
@@ -3946,7 +3988,7 @@ function AppMain() {
             wsChanged = true;
             const keptIds: string[] = [];
             for (const id of col.runIds) {
-              if (!seenRunIds.has(id) && !minSet.has(id) && (isVirtualPaneId(id) || activeIds.has(id))) {
+              if (!seenRunIds.has(id) && (isVirtualPaneId(id) || activeIds.has(id))) {
                 seenRunIds.add(id);
                 keptIds.push(id);
               }
@@ -3968,7 +4010,7 @@ function AppMain() {
       // so SSE `run_created` never races ahead of in-place draft replacement or targeted insertion.
       if (pendingLocalCreates > 0) {
         for (const r of activeRuns) {
-          if (!placed.has(r.id) && !minSet.has(r.id)) {
+          if (!placed.has(r.id)) {
             deferredRunCreatedSync = true;
             break;
           }
@@ -3976,12 +4018,12 @@ function AppMain() {
         computedCols = anyChanged ? next : prev;
         return computedCols;
       }
-      // Place ALL non-archived, non-minimized runs (including all imported threads) onto their workspace strip;
+      // Place ALL non-archived runs (including all imported threads) onto their workspace strip;
       // horizontal viewport virtualization keeps 100+ columns smooth at 60fps.
       const ordered = [...activeRuns].reverse();
       const addedByWs = new Map<string, StripColumn[]>();
       for (const r of ordered) {
-        if (placed.has(r.id) || minSet.has(r.id)) continue;
+        if (placed.has(r.id)) continue;
         const ws = r.workspace || "main";
         if (removedSet.has(ws)) continue;
         const bucket = addedByWs.get(ws) ?? [];
@@ -4006,23 +4048,7 @@ function AppMain() {
     return computedCols;
   };
 
-  const minimizeSideChat = (paneId: string, ws = activeWorkspace()) => {
-    setMinimizedSideIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
-    setColumnsByWs((prev) => {
-      const list = [...(prev[ws] ?? [])];
-      const nextList: StripColumn[] = [];
-      for (const c of list) {
-        const rem = c.runIds.filter((id) => id !== paneId);
-        if (rem.length > 0) {
-          nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
-        }
-      }
-      return { ...prev, [ws]: nextList };
-    });
-  };
-
   const restoreSideChat = (paneId: string) => {
-    setMinimizedSideIds((prev) => prev.filter((id) => id !== paneId));
     // Find which workspace this side chat belongs to (or active workspace for drafts)
     const runRec = runsById().get(paneId);
     const ws = runRec?.workspace || activeWorkspace();
@@ -4111,7 +4137,6 @@ function AppMain() {
 
   const sideChatsByParentMap = createMemo(() => {
     const map = new Map<string, SideChatSummaryItem[]>();
-    const minSet = new Set(minimizedSideIds());
     const meta = sideMeta();
     const subMap = subagentsByParentMap();
 
@@ -4138,7 +4163,7 @@ function AppMain() {
         id: r.id,
         title: (r.title || "").trim() || cleanPromptText(r.prompt || "", "Side chat").slice(0, 56) || "Side chat",
         status: r.status,
-        minimized: minSet.has(r.id),
+        minimized: false,
         prCount: 0,
         subagentCount: subs.length,
         liveSubagents: liveSubs,
@@ -4153,7 +4178,7 @@ function AppMain() {
         id: d.id,
         title: d.title,
         status: "draft",
-        minimized: minSet.has(d.id),
+        minimized: false,
       };
       const list = map.get(d.parentRunId);
       if (list) list.push(item);
@@ -4306,97 +4331,12 @@ function AppMain() {
     }
   };
 
-  const minimizeThreadToDock = (paneId: string, ws?: string) => {
-    const runRec = runsById().get(paneId);
-    const targetWs = ws || runRec?.workspace || activeWorkspace();
-    if (sideMeta()[paneId] || drafts()[paneId]?.sideOf) {
-      minimizeSideChat(paneId, targetWs);
-      return;
-    }
-    setMinimizedThreadIds((prev) => (prev.includes(paneId) ? prev : [...prev, paneId]));
-    setColumnsByWs((prev) => {
-      const next: Record<string, StripColumn[]> = { ...prev };
-      for (const k of Object.keys(next)) {
-        const list = next[k] ?? [];
-        if (!list.some((c) => c.runIds.includes(paneId))) continue;
-        const nextList: StripColumn[] = [];
-        for (const c of list) {
-          const rem = c.runIds.filter((id) => id !== paneId);
-          if (rem.length > 0) {
-            nextList.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
-          }
-        }
-        next[k] = nextList;
-      }
-      return next;
-    });
-  };
-
-  const restoreMinimizedThread = (paneId: string) => {
-    setMinimizedThreadIds((prev) => prev.filter((id) => id !== paneId));
-    const runRec = runsById().get(paneId);
-    const ws = runRec?.workspace || activeWorkspace();
-    ensureWorkspaceRegistered(ws);
-    setActiveWorkspace(ws);
-    setOverviewMode(false);
-    setZenFocusMode(false);
-    if (runRec) void ensureRunDetail(runRec.id);
-
-    const existing = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(paneId));
-    if (existing) {
-      if (existing.collapsed) {
-        setColumnsByWs((prev) => ({
-          ...prev,
-          [ws]: (prev[ws] ?? []).map((c) => (c.id === existing.id ? { ...c, collapsed: false } : c)),
-        }));
-      }
-      focusColumn(existing.id, ws);
-      return;
-    }
-    const newColId = makeColId();
-    insertColumnsAfterFocused(ws, [
-      { id: newColId, runIds: [paneId], activePane: 0, width: appearance().defaultChatWidth },
-    ]);
-    focusColumn(newColId, ws);
-  };
-
-  const minimizedThreads = createMemo(() => {
-    const out: Array<{ id: string; title: string; workspace: string; status: string }> = [];
-    for (const id of minimizedThreadIds()) {
-      if (id.startsWith("draft-")) {
-        const d = drafts()[id];
-        if (!d) continue;
-        out.push({
-          id,
-          title: d.prompt.trim().slice(0, 56) || "New chat draft",
-          workspace: activeWorkspace(),
-          status: "draft",
-        });
-        continue;
-      }
-      const r = runsById().get(id);
-      if (!r || r.archived) continue;
-      const liveSt = liveStatusById()[r.id] ?? r.status;
-      out.push({
-        id: r.id,
-        title:
-          (r.title || "").trim() ||
-          cleanPromptText(r.prompt || "", r.workflow_name || "Thread").slice(0, 56) ||
-          "Thread",
-        workspace: r.workspace || "main",
-        status: liveSt,
-      });
-    }
-    return out;
-  });
-
   // Cross-workspace "Needs Attention" queue (Alt+U):
   // waiting_approval/input -> rate_limited -> failed -> unread/woke completed -> completed
-  // Respects snoozed & parked runs so deferred items stay out of sight until ready.
+  // Respects snoozed runs so deferred items stay out of sight until ready.
   const attentionRuns = createMemo(() => {
     const now = Date.now();
     const unreadSet = new Set(unreadRunIds());
-    const parked = parkedRunIdSet();
     const priority = (r: RunRecord, st: string): number => {
       if (st === "waiting_approval" || st === "waiting_input") return 0;
       if (st === "rate_limited") return 1;
@@ -4409,7 +4349,6 @@ function AppMain() {
     const items: Array<{ run: RunRecord; status: string; prio: number }> = [];
     for (const r of runs()) {
       if (r.archived || r.thread_kind === "subagent") continue;
-      if (parked.has(r.id)) continue;
       if (r.snoozed_until && r.snoozed_until > now) continue;
       const st = liveStatusById()[r.id] ?? r.status;
       const p = priority(r, st);
@@ -4499,14 +4438,6 @@ function AppMain() {
     }
     return out;
   });
-
-  const toggleComparePreset = (key: string) => {
-    setQuickCompareKeys((prev) => {
-      if (prev.includes(key)) return prev.filter((k) => k !== key);
-      if (prev.length >= 3) return [...prev.slice(1), key];
-      return [...prev, key];
-    });
-  };
 
   const findCompareGroupForRun = (runId: string): string | null => {
     for (const [gid, ids] of Object.entries(compareGroups())) {
@@ -4679,7 +4610,6 @@ function AppMain() {
       jumpToRun(nextItem.run);
       return true;
     }
-    const parked = parkedRunIdSet();
     const unread = unreadRunIdSet();
     const activeCandidates = runs()
       .filter(
@@ -4687,7 +4617,6 @@ function AppMain() {
           !r.archived &&
           r.id !== skipRunId &&
           r.thread_kind !== "subagent" &&
-          !parked.has(r.id) &&
           !(r.snoozed_until && r.snoozed_until > now),
       )
       .sort((a, b) => {
@@ -4933,160 +4862,11 @@ function AppMain() {
     showToast(`↪ Quoted into "${targetSummary.label}"`);
   };
 
-  // Quick Spin-Up launcher (Alt+X): fire off a new chat into any workspace row
-  const openQuickLaunch = (targetWs = activeWorkspace()) => {
-    const pref = wsDefaultModelPref(targetWs);
-    setQuickLaunchWs(targetWs);
-    setQuickLaunchBackground(targetWs !== activeWorkspace());
-    setQuickLaunchProvider(pref.provider);
-    setQuickLaunchModel(pref.model);
-    setQuickLaunchEffort(pref.effort);
-    setQuickLaunchMode(pref.mode);
-    setQuickLaunchWorktree(wsDefaultWorktree(targetWs));
-    setQuickLaunchOpen(true);
-    requestAnimationFrame(() => {
-      const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
-      el?.focus();
-    });
-  };
-
-  const toggleQuickLaunch = () => {
-    if (quickLaunchOpen()) setQuickLaunchOpen(false);
-    else openQuickLaunch(activeWorkspace());
-  };
-
-  const selectQuickLaunchWs = (ws: string) => {
-    const pref = wsDefaultModelPref(ws);
-    setQuickLaunchWs(ws);
-    setQuickLaunchBackground(ws !== activeWorkspace());
-    setQuickLaunchProvider(pref.provider);
-    setQuickLaunchModel(pref.model);
-    setQuickLaunchEffort(pref.effort);
-    setQuickLaunchMode(pref.mode);
-    setQuickLaunchWorktree(wsDefaultWorktree(ws));
-  };
-
-  const submitQuickLaunch = async (keepOpen = false) => {
-    const raw = quickLaunchPrompt().trim();
-    const tags = quickLaunchTags();
-    if ((!raw && tags.length === 0) || quickLaunchSending()) return;
-    setQuickLaunchSending(true);
-    const targetWs = quickLaunchWs();
-    const targetDir = workspaceDirOf(targetWs) || ".";
-    const inBg = quickLaunchBackground();
-    beginLocalCreate();
-    try {
-      const fullPrompt = await buildTaggedPrompt(raw, tags, targetDir);
-      ensureWorkspaceRegistered(targetWs);
-
-      // Multi-Model Side-by-Side Compare Arena
-      if (quickCompareMode()) {
-        const chosenKeys = quickCompareKeys();
-        const presets = comparePresets();
-        const targets = presets.filter((p) => chosenKeys.includes(p.key));
-        if (targets.length < 2) {
-          showError("Pick at least 2 models to compare side-by-side.");
-          return;
-        }
-        const useWt = quickRaceWorktree() && targetWs !== HOME_WS;
-        const vLoop = quickRaceAutoVerify() ? 2 : 0;
-        const created = await Promise.all(
-          targets.map((t) =>
-            api.createRun({
-              workspace: targetWs,
-              workflow: "quick",
-              prompt: fullPrompt,
-              provider: t.provider,
-              model: t.model,
-              cwd: targetDir,
-              thread_kind: "main",
-              use_worktree: useWt,
-              verify_loop_max: vLoop,
-              effort: quickLaunchEffort() || defaultEffortSetting(),
-              mode: quickLaunchMode() || defaultModeSetting(),
-            }),
-          ),
-        );
-        const colW: ColumnWidthPreset = created.length >= 3 ? "narrow" : "half";
-        const newCols: StripColumn[] = [];
-        setDetailsMap((prev) => {
-          const next = { ...prev };
-          for (const r of created) next[r.run.id] = r;
-          return next;
-        });
-        for (const r of created) {
-          newCols.push({ id: makeColId(), runIds: [r.run.id], activePane: 0, width: colW });
-        }
-        insertColumnsAfterFocused(targetWs, newCols);
-        const gid = `cmp-${Date.now()}`;
-        setCompareGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
-        setQuickLaunchPrompt("");
-        setQuickLaunchTags([]);
-        if (!keepOpen) setQuickLaunchOpen(false);
-        setActiveWorkspace(targetWs);
-        setOverviewMode(false);
-        setZenFocusMode(false);
-        if (newCols[0]) focusColumn(newCols[0].id, targetWs);
-        await refreshRunsAndUsage();
-        return;
-      }
-
-      const prov = quickLaunchProvider() || defaultProvider();
-      const useWt = quickLaunchWorktree() && targetWs !== HOME_WS;
-      rememberWsModelPref(targetWs, {
-        provider: prov,
-        model: quickLaunchModel(),
-        effort: quickLaunchEffort() || defaultEffortSetting(),
-        mode: quickLaunchMode() || defaultModeSetting(),
-        defaultWorktree: useWt,
-      });
-      const res = await api.createRun({
-        workspace: targetWs,
-        workflow: "quick",
-        prompt: fullPrompt,
-        provider: prov,
-        model: quickLaunchModel(),
-        cwd: targetDir,
-        thread_kind: "main",
-        use_worktree: useWt,
-        effort: quickLaunchEffort() || defaultEffortSetting(),
-        mode: quickLaunchMode() || defaultModeSetting(),
-      });
-      setQuickLaunchPrompt("");
-      setQuickLaunchTags([]);
-      setDetailsMap((prev) => ({ ...prev, [res.run.id]: res }));
-      const newColId = makeColId();
-      insertColumnsAfterFocused(targetWs, [
-        { id: newColId, runIds: [res.run.id], activePane: 0, width: appearance().defaultChatWidth },
-      ]);
-      if (!keepOpen) setQuickLaunchOpen(false);
-      if (inBg && targetWs !== activeWorkspace()) {
-        showToast(
-          `Spun up in ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`,
-          {
-            undoLabel: "Open",
-            onUndo: () => jumpToRun(res.run),
-          },
-        );
-      } else {
-        setActiveWorkspace(targetWs);
-        setOverviewMode(false);
-        setZenFocusMode(false);
-        focusColumn(newColId, targetWs);
-      }
-      await refreshRunsAndUsage();
-      if (keepOpen) {
-        requestAnimationFrame(() => {
-          const el = document.querySelector("[data-draft-input=\"quick-launch\"]") as HTMLTextAreaElement | null;
-          el?.focus();
-        });
-      }
-    } catch (err) {
-      showError(err instanceof Error ? err.message : "Failed to spin up chat");
-    } finally {
-      finishLocalCreate();
-      setQuickLaunchSending(false);
-    }
+  // Multi-Model Race Draft launcher (Alt+X)
+  const spawnRaceDraft = (targetWs = activeWorkspace()) => {
+    setZenFocusMode(false);
+    setOverviewMode(false);
+    spawnDraftColumn("quick", targetWs, "", undefined, undefined, undefined, true);
   };
 
   const loadHomeIssues = async () => {
@@ -5176,8 +4956,6 @@ function AppMain() {
       focusedColByWs: focusedColByWs(),
       workspaceDirs: workspaceDirs(),
       sideMeta: sideMeta(),
-      minimizedSideIds: minimizedSideIds(),
-      minimizedThreadIds: minimizedThreadIds(),
       removedWorkspaces: removedWorkspaces(),
       drafts: drafts(),
       machineId: activeRemote()?.id ?? "local",
@@ -5215,8 +4993,6 @@ function AppMain() {
               focusedColByWs: state.focusedColByWs,
               workspaceDirs: state.workspaceDirs,
               sideMeta: state.sideMeta,
-              minimizedSideIds: state.minimizedSideIds,
-              minimizedThreadIds: state.minimizedThreadIds,
               removedWorkspaces: state.removedWorkspaces,
             }),
           );
@@ -5264,7 +5040,6 @@ function AppMain() {
           if (seq !== machineSwitchSeq) return;
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
-          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
           setSoundEnabled(s.sound_enabled !== false);
           setHiddenProviders(parseHiddenProviders(s.hidden_providers));
           if (s.workspace_presets_json) {
@@ -5421,8 +5196,6 @@ function AppMain() {
       setQueuedByRun(loadQueuedByRun(queuedStorageKeyFor(hostId ?? "local")));
       setDrafts(loadSavedDrafts(hostId ?? "local"));
       setSideMeta({});
-      setMinimizedSideIds([]);
-      setMinimizedThreadIds([]);
       setUnreadRunIds([]);
       setUnreadStartIdxByRun({});
       setRecentRunIds([]);
@@ -5527,7 +5300,6 @@ function AppMain() {
         setLiveActivityHints,
         setRunStatusVersion,
         setUnreadRunIds,
-        setMinimizedThreadIds,
         setWorkspaceDirs,
         activeWorkspace,
         setActiveWorkspace,
@@ -5604,7 +5376,6 @@ function AppMain() {
         setNowMs,
         appearance,
         unreadRunIds,
-        minimizedThreadIds,
         focusedCol,
         focusedColId,
         columnsByWs,
@@ -5619,22 +5390,14 @@ function AppMain() {
         modalOpen,
         setModalOpen,
         setModalMode,
-        openThreadOpen,
-        setOpenThreadOpen,
-        quickLaunchOpen,
-        setQuickLaunchOpen,
         importModalOpen,
         connectModalOpen,
         broadcastOpen,
         setBroadcastOpen,
-        shortcutsOpen,
-        setShortcutsOpen,
         projectCreatorOpen,
         setProjectCreatorOpen,
         lightboxImage,
         setLightboxImage,
-        deviceHubOpen,
-        setDeviceHubOpen,
         ctxMenu,
         clearCtxMenu: () => setCtxMenu(null),
         overviewMode,
@@ -5648,7 +5411,6 @@ function AppMain() {
         altPeek,
         setAltPeek,
         dismissUnpinnedInbox,
-        triggerOpenThread,
         toggleVtabsPinned,
         goHome,
         toggleLiveHome,
@@ -5657,7 +5419,7 @@ function AppMain() {
         focusColumn,
         goToWorkspace,
         reopenLastClosed,
-        toggleQuickLaunch,
+        spawnRaceDraft,
         jumpToNextAttention,
         toggleInboxRail,
         settleFocusedThread,
@@ -5666,7 +5428,6 @@ function AppMain() {
         navigateHistory,
         approveFocusedGate,
         toggleCollapseColumn,
-        minimizeThreadToDock,
         toggleThreadInfoForRun,
         spawnStackedDraftBelow,
         spawnSideChatForRun,
@@ -5940,17 +5701,12 @@ function AppMain() {
     const cols = columnsByWs()[ws] ?? [];
     const others = cols.filter((c) => c.id !== keepColId);
     if (others.length === 0) return;
-    for (const c of others) {
-      for (const pid of c.runIds) {
-        if (!isVirtualPaneId(pid)) {
-          minimizeThreadToDock(pid, ws);
-        } else {
-          closePane(c.id, pid, ws);
-        }
-      }
-    }
+    setColumnsByWs((prev) => ({
+      ...prev,
+      [ws]: (prev[ws] ?? []).map((c) => (c.id === keepColId ? { ...c, collapsed: false } : { ...c, collapsed: true })),
+    }));
     focusColumn(keepColId, ws, true);
-    showToast(`Kept focused column · tucked ${others.length} other${others.length === 1 ? "" : "s"}`);
+    showToast(`Focused column · minimized ${others.length} other${others.length === 1 ? "" : "s"}`);
   };
 
   const openWorkspaceContextMenu = (e: MouseEvent, ws: string) => {
@@ -6066,10 +5822,10 @@ function AppMain() {
     if (isRun) {
       items.push(
         {
-          label: "Park to Parked bucket",
-          hint: formatChord(keybinds().minimizeToDock),
+          label: col?.collapsed ? "Expand column" : "Minimize column",
+          hint: formatChord(keybinds().toggleCollapse),
           sep: true,
-          onSelect: () => minimizeThreadToDock(paneId, ws),
+          onSelect: () => toggleCollapseColumn(colId, ws),
         },
         {
           label: "Fork thread beside",
@@ -6146,6 +5902,7 @@ function AppMain() {
     id.startsWith("diff-") ||
     id.startsWith("preview-") ||
     id.startsWith("computer-") ||
+    id.startsWith("device-") ||
     id.startsWith("img-");
 
   const applyWidthToOpenChats = (width: ColumnWidthPreset) => {
@@ -6716,6 +6473,70 @@ function AppMain() {
       if (draft.sideOf?.parentContext) {
         finalPrompt = `<side_chat parent="${draft.sideOf.parentTitle}">\n${draft.sideOf.parentContext}\n</side_chat>\n\n${finalPrompt}`;
       }
+
+      // Multi-Model Side-by-Side Race Arena directly from DraftPane
+      if (draft.compareMode && !draft.sideOf) {
+        const chosenKeys = draft.compareKeys ?? [];
+        const targets = comparePresets().filter((p) => chosenKeys.includes(p.key));
+        if (targets.length < 2) {
+          throw new Error("Pick at least 2 models to race side-by-side.");
+        }
+        const useWt = draft.useWorktree && ws !== HOME_WS;
+        const vLoop = draft.raceAutoVerify !== false ? 2 : 0;
+        const created = await Promise.all(
+          targets.map((t) =>
+            api.createRun({
+              workspace: ws,
+              workflow: draft.workflow || "quick",
+              prompt: finalPrompt,
+              provider: t.provider,
+              model: t.model,
+              cwd,
+              thread_kind: "main",
+              use_worktree: useWt,
+              verify_loop_max: vLoop,
+              effort: draft.effort || defaultEffortSetting(),
+              mode: draft.mode || defaultModeSetting(),
+            }),
+          ),
+        );
+        const colW: ColumnWidthPreset = created.length >= 3 ? "narrow" : "half";
+        const newCols: StripColumn[] = created.map((r) => ({
+          id: makeColId(),
+          runIds: [r.run.id],
+          activePane: 0,
+          width: colW,
+        }));
+        setDetailsMap((prev) => {
+          const next = { ...prev };
+          for (const r of created) next[r.run.id] = r;
+          return next;
+        });
+        setRuns((prev) => {
+          const createdIds = new Set(created.map((r) => r.run.id));
+          return [...created.map((r) => r.run), ...prev.filter((r) => !createdIds.has(r.id))];
+        });
+        setColumnsByWs((prev) => {
+          const next: Record<string, StripColumn[]> = { ...prev };
+          const list = [...(next[ws] ?? [])];
+          const idx = list.findIndex((c) => c.id === colId);
+          if (idx >= 0) list.splice(idx, 1, ...newCols);
+          else list.push(...newCols);
+          next[ws] = list;
+          return next;
+        });
+        setDrafts((prev) => {
+          const next = { ...prev };
+          delete next[draftId];
+          return next;
+        });
+        const gid = `cmp-${Date.now()}`;
+        setCompareGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
+        if (newCols[0]) focusColumn(newCols[0].id, ws);
+        await refreshRunsAndUsage();
+        return;
+      }
+
       const detail = await api.createRun({
         workspace: ws,
         workflow: draft.workflow,
@@ -7347,12 +7168,6 @@ function AppMain() {
     const ws = run.workspace || "main";
     ensureWorkspaceRegistered(ws);
     void ensureRunDetail(run.id, false);
-    if (minimizedThreadIds().includes(run.id)) {
-      setMinimizedThreadIds((prev) => prev.filter((id) => id !== run.id));
-    }
-    if (minimizedSideIds().includes(run.id)) {
-      setMinimizedSideIds((prev) => prev.filter((id) => id !== run.id));
-    }
     if (isRunSettled(run)) {
       void api.unarchiveRun(run.id).catch(() => {});
       setRuns((prev) => prev.map((r) => (r.id === run.id ? { ...r, archived: false, settled_at: 0 } : r)));
@@ -7393,9 +7208,6 @@ function AppMain() {
     if (!curCol) {
       jumpToRun(run);
       return;
-    }
-    if (minimizedThreadIds().includes(run.id)) {
-      setMinimizedThreadIds((prev) => prev.filter((id) => id !== run.id));
     }
     if (isRunSettled(run)) {
       void api.unarchiveRun(run.id).catch(() => {});
@@ -7503,12 +7315,14 @@ function AppMain() {
       const fp = filesPanesMap()[id]?.path;
       return { label: fp ? fp.split("/").pop() || "Files" : "Files", status: "files" };
     }
-    if (id.startsWith("diff-")) return { label: "PR & Diff", status: "diff" };
+    if (id.startsWith("diff-")) return { label: "Git Diff", status: "diff" };
     if (id.startsWith("pr-")) {
       const prInfo = prPanesMap()[id];
       return { label: prInfo ? `PR #${prInfo.pr.number}` : "Pull Request", status: "diff" };
     }
     if (id.startsWith("preview-")) return { label: "Preview", status: "preview" };
+    if (id.startsWith("computer-")) return { label: "Desktop Screen", status: "preview" };
+    if (id.startsWith("device-")) return { label: "Device Hub", status: "preview" };
     if (id.startsWith("img-")) return { label: imagePanesMap()[id]?.name || "Image", status: "preview" };
     const r = getRunDetail(id)?.run ?? runsById().get(id);
     const label =
@@ -7550,8 +7364,7 @@ function AppMain() {
                         if (e.button === 1 && !overviewMode()) {
                           e.preventDefault();
                           e.stopPropagation();
-                          if (!isVirtualPaneId(rid())) minimizeThreadToDock(rid(), ws());
-                          else closePane(col().id, rid(), ws());
+                          closePane(col().id, rid(), ws());
                         }
                       }}
                     >
@@ -7632,6 +7445,7 @@ function AppMain() {
                 const isPr = () => rid().startsWith("pr-");
                 const isPreview = () => rid().startsWith("preview-");
                 const isComputer = () => rid().startsWith("computer-");
+                const isDevice = () => rid().startsWith("device-");
                 const isImage = () => rid().startsWith("img-");
                 const isActiveInCol = () => activeIdx() === paneIdx();
                 const isFocusedPane = () => isFocusedCol() && isActiveInCol();
@@ -7786,6 +7600,39 @@ function AppMain() {
                       }
                     >
                     <Show
+                      when={!isDevice()}
+                      fallback={
+                        <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
+                          <DevicePane
+                            hidden={!isVisibleWs() || (!isZen() && zenFocusMode())}
+                            focused={isFocusedPane()}
+                            zenFocused={isZen()}
+                            overviewMode={false}
+                            columnWidth={col().width}
+                            isStacked={col().runIds.length > 1}
+                            canConsumeRight={colIndex() < totalCols() - 1}
+                            onFocus={() => focusPane(col().id, paneIdx(), ws())}
+                            onToggleZenFocus={() => {
+                              focusPane(col().id, paneIdx(), ws());
+                              setOverviewMode(false);
+                              setZenFocusMode((v) => !v);
+                            }}
+                            onCycleWidth={() => cycleColumnWidth(col().id, ws())}
+                            onConsumeRight={() => consumeRightColumn(col().id, ws())}
+                            onExpel={() => expelPane(col().id, rid(), ws())}
+                            onClose={() => {
+                              setZenFocusMode(false);
+                              closePane(col().id, rid(), ws());
+                            }}
+                            onSendPrompt={(promptText) => {
+                              setZenFocusMode(false);
+                              spawnDraftColumn("quick", ws(), promptText);
+                            }}
+                          />
+                        </Loading>
+                      }
+                    >
+                    <Show
                       when={!isPreview()}
                       fallback={
                         <Show when={previewPanesMap()[rid()]}>
@@ -7795,13 +7642,6 @@ function AppMain() {
                                 initialUrl={pinfo().url}
                                 sharedBrowser={sharedBrowser()}
                                 hidden={!isVisibleWs() || (!isZen() && zenFocusMode())}
-                                onFloatPreview={(url) => {
-                                  if (isSafeFloatingPreviewUrl(url)) {
-                                    setFloatingPreviewUrl(url);
-                                  } else {
-                                    showToast("Blocked unsafe or same-origin URL in floating preview");
-                                  }
-                                }}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen()}
                                 overviewMode={false}
@@ -8232,7 +8072,6 @@ function AppMain() {
                       const target = resolveFileOpenTarget(path, fallback);
                       spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
                     }}
-                    onPopOutTerminal={(info) => adoptTerminalIntoColumn(ws(), info)}
                     onOpenProjectFiles={(dir) => {
                       setZenFocusMode(false);
                       spawnFilesColumn(ws(), dir);
@@ -8309,7 +8148,7 @@ function AppMain() {
                     muted={isRunMuted(rid())}
                     onToggleMute={() => toggleMuteRun(rid())}
                     onHeaderDblClick={() => toggleColumnFullHalf(col().id, ws())}
-                    onHeaderMiddleClick={() => minimizeThreadToDock(rid(), ws())}
+                    onHeaderMiddleClick={() => toggleCollapseColumn(col().id, ws())}
                     onHeaderContextMenu={(e) => openColumnContextMenu(e, col().id, rid(), ws())}
                     quoteTargets={quoteTargetsFor(rid())}
                     incomingQuote={quoteInbox()[rid()]}
@@ -8343,12 +8182,7 @@ function AppMain() {
                         : undefined
                     }
                     onCollapseColumn={!isZen() ? () => toggleCollapseColumn(col().id, ws()) : undefined}
-                    onMinimizeToDock={!isZen() ? () => minimizeThreadToDock(rid(), ws()) : undefined}
-                    onMinimizeSideChat={
-                      sideMeta()[rid()] ? () => minimizeSideChat(rid(), ws()) : undefined
-                    }
                     onRestoreSideChat={(sideId) => restoreSideChat(sideId)}
-                    onMinimizeSpecificSideChat={(sideId) => minimizeSideChat(sideId, ws())}
                     onJumpToParent={(parentRunId) => {
                       const parent = runsById().get(parentRunId);
                       if (parent) jumpToRun(parent);
@@ -8360,9 +8194,6 @@ function AppMain() {
                         .steerRun(parentRunId, note, defaultProvider(), "")
                         .then(() => ensureRunDetail(parentRunId))
                         .catch((err) => showError(err.message));
-                      if (autoMinimizeSides()) {
-                        minimizeSideChat(rid(), ws());
-                      }
                       if (parent) jumpToRun(parent);
                     }}
                     onOpenSubagentColumn={(subRunId) => {
@@ -8675,6 +8506,7 @@ function AppMain() {
             </Show>
             </Show>
             </Show>
+            </Show>
                   </div>
                 );
               }}
@@ -8768,11 +8600,6 @@ function AppMain() {
           },
         },
         {
-          label: "Park to Parked bucket",
-          hint: formatChord(keybinds().minimizeToDock),
-          onSelect: () => minimizeThreadToDock(r.id, item.workspace),
-        },
-        {
           label: "Fork thread beside",
           sep: true,
           onSelect: () => void forkRunAction(r.id, "", item.workspace),
@@ -8852,29 +8679,20 @@ function AppMain() {
     providers, setProviders, pickerProviders, defaultProvider, setDefaultProvider,
     defaultModeSetting, defaultEffortSetting, keybinds, appearance, notifyEnabled, soundEnabled,
     activeWsOpenRunIds, activeRemoteId: () => activeRemote()?.id ?? null,
-    focusedCol, focusedColId, recentRunIds, recentSelectedIdx, setRecentSelectedIdx,
+    focusedCol, focusedColId, recentRunIds,
     liveStatusById, zenFocusMode, setZenFocusMode, overviewMode, setOverviewMode,
     setDrafts, draftProjMenuId, setDraftProjMenuId, editingCwdDraft, setEditingCwdDraft,
-    draftAttachPulse, setDraftAttachPulse, draftVoiceInterim, setDraftVoiceInterim,
-    quickLaunchOpen, setQuickLaunchOpen, quickLaunchWs, quickLaunchPrompt, setQuickLaunchPrompt,
-    quickLaunchTags, setQuickLaunchTags, quickLaunchProvider, setQuickLaunchProvider,
-    quickLaunchModel, setQuickLaunchModel, quickLaunchMode, setQuickLaunchMode,
-    quickLaunchEffort, setQuickLaunchEffort, quickLaunchWorktree, setQuickLaunchWorktree,
-    quickLaunchBackground, setQuickLaunchBackground, quickLaunchSending,
-    quickCompareMode, setQuickCompareMode, quickCompareKeys, setQuickCompareKeys,
-    quickRaceWorktree, setQuickRaceWorktree, quickRaceAutoVerify, setQuickRaceAutoVerify, comparePresets,
+    draftAttachPulse, setDraftAttachPulse, draftVoiceInterim, setDraftVoiceInterim, comparePresets,
     modalOpen, setModalOpen, modalMode, setModalMode, quickSnoozeTarget, setQuickSnoozeTarget,
-    shortcutsOpen, setShortcutsOpen, projectCreatorOpen, setProjectCreatorOpen,
+    projectCreatorOpen, setProjectCreatorOpen,
     projectCreatorTab, setProjectCreatorTab, importModalOpen, setImportModalOpen,
-    importModalSource, importModalCategory, openThreadOpen, setOpenThreadOpen,
-    openThreadQuery, openThreadTab, connectModalOpen, setConnectModalOpen,
+    importModalSource, importModalCategory,
+    connectModalOpen, setConnectModalOpen,
     settingsOpen, setSettingsOpen, settingsTab, setSettingsTab,
     broadcastOpen, setBroadcastOpen, lightboxImage, setLightboxImage,
     usageDashOpen, setUsageDashOpen, prInboxOpen, setPrInboxOpen,
     issuesOpen, setIssuesOpen, themeEditorOpen, setThemeEditorOpen,
     guestShareTarget, setGuestShareTarget, welcomeOpen, setWelcomeOpen,
-    recentOverlayOpen, setRecentOverlayOpen, deviceHubOpen, setDeviceHubOpen,
-    floatingPreviewUrl, setFloatingPreviewUrl,
     reconnectVisible: () => initialBootDone() && (!connected() || activeMachineOfflineSteerCount() > 0),
     reconnectQueuedCount: activeMachineOfflineSteerCount,
     retryReconnect: () => {
@@ -8887,7 +8705,6 @@ function AppMain() {
     },
     ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
     workspaceDirOf, rememberWsModelPref, executeSlashCommand,
-    selectQuickLaunchWs, toggleComparePreset, submitQuickLaunch,
     jumpToRun, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, goToWorkspace,
     switchWorkspacePalette: (ws) => {
       ensureWorkspaceRegistered(ws);
@@ -8895,14 +8712,14 @@ function AppMain() {
       setOverviewMode(false);
       setZenFocusMode(false);
     },
-    toggleCollapseColumn, minimizeThreadToDock, minimizeSideChat, openQuickLaunch, reopenLastClosed,
+    toggleCollapseColumn, spawnRaceDraft, reopenLastClosed,
     jumpToNextAttention, approveFocusedGate, navigateHistory, toggleMuteRun,
     resetColumnWidth: (colId, ws) => setColumnCustomWidth(colId, undefined, ws),
     closeOtherColumnsInWorkspace, cycleColumnWidth, closePane,
     spawnDraftColumn: (wf, ws, prefill, cwdOverride) =>
       spawnDraftColumn(wf ?? "quick", ws, prefill, undefined, cwdOverride),
-    spawnSideChatForRun, spawnTerminalColumn, toggleFocusedThreadTerminal, spawnFilesColumn, spawnDiffColumn,
-    spawnPreviewColumn, spawnImageColumn, retargetDraftWorkspace, launchDraftInPlace,
+    spawnSideChatForRun, spawnTerminalColumn, toggleFocusedThreadTerminal, spawnFilesColumn, spawnDiffColumn, spawnPrColumn,
+    spawnPreviewColumn, spawnDeviceColumn, spawnImageColumn, retargetDraftWorkspace, launchDraftInPlace,
     startDesktopPointerDrag, toggleVtabsPinned,
     toggleActiveFilter: () => {
       const next = toggleActiveScopeFn?.();
@@ -8919,7 +8736,7 @@ function AppMain() {
       }
     },
     openImportModal, handleImportProjects, handleThreadsImported, openRunByExternalRef,
-    handleImportAndOpen, triggerOpenThread, openRunStackedBelow, updateAppearance,
+    handleImportAndOpen, openRunStackedBelow, updateAppearance,
     toggleNotify: (enabled) => {
       setNotifyEnabled(enabled);
       localStorage.setItem("duet.notify", enabled ? "1" : "0");
@@ -8932,7 +8749,6 @@ function AppMain() {
     applySettingsChanged: (s) => {
       setDefaultEffortSetting(s.default_effort || "");
       setDefaultModeSetting(s.default_mode || "default");
-      setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
       setSoundEnabled(s.sound_enabled !== false);
       setHiddenProviders(parseHiddenProviders(s.hidden_providers));
       if (s.workspace_presets_json) {
@@ -9031,7 +8847,6 @@ function AppMain() {
           liveStatusById={liveStatusById()}
           liveActivityById={liveActivityById()}
           unreadRunIds={unreadRunIdSet()}
-          parkedRunIds={parkedRunIdSet()}
           terminalsMap={terminalsMap()}
           filesPanesMap={filesPanesMap()}
           diffPanesMap={diffPanesMap()}
@@ -9042,7 +8857,6 @@ function AppMain() {
           runningCount={globalStatusCounts().running}
           settledCount={globalStatusCounts().settled}
           snoozedCount={snoozedCount()}
-          parkedCount={minimizedThreads().length}
           machineLabel={
             activeRemote()
               ? activeRemote()!.name
@@ -9117,10 +8931,6 @@ function AppMain() {
               jumpToRun(r);
             });
           }}
-          onRestoreParkedRun={(id) => {
-            if (!vtabsPinned()) dismissUnpinnedInbox(300);
-            restoreMinimizedThread(id);
-          }}
           onClosePane={(colId, paneId, ws) => {
             if (paneId.startsWith("term-")) {
               const evt = new CustomEvent("duet:request-close-terminal", {
@@ -9132,11 +8942,6 @@ function AppMain() {
             closePane(colId, paneId, ws);
           }}
           onSweepWorkspace={(ws) => void settleAllAction(ws)}
-          onParkRun={(rid) => {
-            const r = runsById().get(rid);
-            const ws = r?.workspace || activeWorkspace();
-            minimizeThreadToDock(rid, ws);
-          }}
           onRenameWorkspace={(ws, nextName) => renameWorkspace(ws, nextName)}
           onMoveWorkspaceOrder={(ws, delta) => moveWorkspaceOrder(ws, delta)}
           onRegisterStartRenameWs={(fn) => {
@@ -9170,9 +8975,21 @@ function AppMain() {
           onOpenDiff={() => spawnDiffColumn()}
           onOpenIssues={() => setIssuesOpen(true)}
           onOpenUsage={() => setUsageDashOpen(true)}
-          onOpenDevices={() => setDeviceHubOpen(true)}
+          onOpenDevices={() => spawnDeviceColumn()}
           onOpenConnect={() => setConnectModalOpen(true)}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
+          onOpenShortcuts={() => {
+            setSettingsTab("keys");
+            setSettingsOpen(true);
+          }}
+          onDeleteRun={(runId) => {
+            void api
+              .deleteRun(runId)
+              .then(() => {
+                void refreshRunsAndUsage();
+                showToast("Permanently deleted thread");
+              })
+              .catch((err) => showError(err instanceof Error ? err.message : "Failed to delete thread"));
+          }}
           onRegisterJumpIndex={(fn) => {
             sidebarJumpFn = fn;
           }}
@@ -9442,17 +9259,12 @@ function AppMain() {
                       <div class="home-lp-card">
                         <div class="home-lp-head">
                           <span class="home-lp-glyph">
-                            {homeMode() === "conductor" ? <IconSparkles size={18} /> : <IconHome size={18} />}
+                            {homeMode() === "conductor" ? <IconSparkles size={16} /> : <IconHome size={16} />}
                           </span>
                           <div style="flex:1;min-width:0;">
                             <h2 class="home-lp-title">
                               {homeMode() === "conductor" ? "Home · Conductor" : "Home"}
                             </h2>
-                            <p class="home-lp-sub">
-                              {homeMode() === "conductor"
-                                ? "Global Lead Orchestrator — describe a goal and let it route, delegate, and verify across all your project rows"
-                                : "Project-free general chats, quick questions, and scratch work"}
-                            </p>
                           </div>
                           <div class="seg-group slim">
                             <button
@@ -9487,7 +9299,7 @@ function AppMain() {
                             <span>
                               All quiet in Live —{" "}
                               <strong>{liveRunEntries().allOpenCount}</strong> open{" "}
-                              {liveRunEntries().allOpenCount === 1 ? "thread" : "threads"} across your workspaces
+                              {liveRunEntries().allOpenCount === 1 ? "thread" : "threads"}
                             </span>
                             <button
                               type="button"
@@ -9511,8 +9323,8 @@ function AppMain() {
                             type="text"
                             placeholder={
                               homeMode() === "conductor"
-                                ? "Tell your Conductor what to build, fix, or check across any project… (Enter to launch)"
-                                : "Ask anything without a project… (Enter to start)"
+                                ? "Ask Conductor across your projects…"
+                                : "Ask anything…"
                             }
                             value={homeQuickPrompt()}
                             onInput={(e) => setHomeQuickPrompt(e.currentTarget.value)}
@@ -9529,7 +9341,7 @@ function AppMain() {
                         <Show when={attentionRuns().length > 0}>
                           <div class="home-lp-section">
                             <div class="home-lp-sec-head">
-                              <span>Active Across Projects</span>
+                              <span>Active</span>
                               <button
                                 type="button"
                                 class="home-lp-link"
@@ -9573,35 +9385,66 @@ function AppMain() {
                           </div>
                         </Show>
 
-                        <Show when={homeIssues().length > 0 || homeIssuesLoading()}>
+                        <div class="home-lp-section">
+                          <div class="home-lp-sec-head">
+                            <span>Projects</span>
+                            <div style="display:flex;align-items:center;gap:10px;">
+                              <Show when={homeIssues().length > 0}>
+                                <button
+                                  type="button"
+                                  class="home-lp-link"
+                                  onClick={() => setHomeIssuesExpanded((v) => !v)}
+                                >
+                                  {homeIssuesExpanded() ? "Hide issues" : `Issues (${homeIssues().length})`}
+                                </button>
+                              </Show>
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                onClick={() => openProjectCreator("create")}
+                              >
+                                + New project
+                              </button>
+                            </div>
+                          </div>
+                          <div class="home-lp-ws-chips">
+                            <For
+                              each={workspaces().filter((w) => w !== HOME_WS)}
+                              keyed={(w) => w}
+                            >
+                              {(wsName) => {
+                                const cnt = () => (columnsByWs()[wsName()] ?? []).length;
+                                const st = () => workspaceStatus(wsName());
+                                return (
+                                  <button
+                                    type="button"
+                                    class={`home-lp-ws-chip st-${st()}`}
+                                    onClick={() => goToWorkspace(wsName())}
+                                  >
+                                    <span class={`ws-peek-dot ${st() === "idle" ? "" : st()}`} />
+                                    <span>/{wsName()}</span>
+                                    <Show when={cnt() > 0}>
+                                      <small>{cnt()}</small>
+                                    </Show>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </div>
+
+                        <Show when={homeIssuesExpanded() && (homeIssues().length > 0 || homeIssuesLoading())}>
                           <div class="home-lp-section">
                             <div class="home-lp-sec-head">
-                              <span>
-                                Open Issues
-                                <Show when={homeIssues().length > 0}>
-                                  {" "}({homeIssues().length})
-                                </Show>
-                              </span>
-                              <div style="display:flex;align-items:center;gap:8px;">
-                                <button
-                                  type="button"
-                                  class="home-lp-link"
-                                  onClick={() => {
-                                    setSettingsTab("connections");
-                                    setSettingsOpen(true);
-                                  }}
-                                >
-                                  Trackers
-                                </button>
-                                <button
-                                  type="button"
-                                  class="home-lp-link"
-                                  disabled={homeIssuesLoading()}
-                                  onClick={() => void loadHomeIssues()}
-                                >
-                                  {homeIssuesLoading() ? "Loading…" : "↻ Refresh"}
-                                </button>
-                              </div>
+                              <span>Open Issues ({homeIssues().length})</span>
+                              <button
+                                type="button"
+                                class="home-lp-link"
+                                disabled={homeIssuesLoading()}
+                                onClick={() => void loadHomeIssues()}
+                              >
+                                {homeIssuesLoading() ? "Loading…" : "↻ Refresh"}
+                              </button>
                             </div>
                             <Show
                               when={homeIssues().length > 0}
@@ -9644,16 +9487,13 @@ function AppMain() {
                                         <Show when={iss().workspace}>
                                           <span class="tp-tag">{iss().workspace}</span>
                                         </Show>
-                                        <For each={(iss().labels || []).slice(0, 2)}>
-                                          {(lbl) => <span class="tp-tag">{lbl}</span>}
-                                        </For>
                                         <button
                                           type="button"
                                           class="mini-btn"
                                           title="Hand this issue directly to the Home Conductor"
                                           onClick={() => handIssueToConductor(iss())}
                                         >
-                                          Hand to Conductor
+                                          Dispatch
                                         </button>
                                       </div>
                                     );
@@ -9663,69 +9503,6 @@ function AppMain() {
                             </Show>
                           </div>
                         </Show>
-
-                        <div class="home-lp-section">
-                          <div class="home-lp-sec-head">
-                            <span>Project Rows</span>
-                            <div style="display:flex;align-items:center;gap:8px;">
-                              <button
-                                type="button"
-                                class="home-lp-link"
-                                onClick={() => {
-                                    setSettingsTab("connections");
-                                    setSettingsOpen(true);
-                                  }}
-                              >
-                                Issues &amp; Bridges
-                              </button>
-                              <button
-                                type="button"
-                                class="home-lp-link"
-                                onClick={() => openProjectCreator("create")}
-                              >
-                                + New project
-                              </button>
-                              <button
-                                type="button"
-                                class="home-lp-link"
-                                onClick={() => openImportModal()}
-                              >
-                                Import…
-                              </button>
-                              <button
-                                type="button"
-                                class="home-lp-link"
-                                onClick={() => openQuickLaunch(HOME_WS)}
-                              >
-                                Quick spin-up ({formatChord(keybinds().quickLaunch)})
-                              </button>
-                            </div>
-                          </div>
-                          <div class="home-lp-ws-chips">
-                            <For
-                              each={workspaces().filter((w) => w !== HOME_WS)}
-                              keyed={(w) => w}
-                            >
-                              {(wsName) => {
-                                const cnt = () => (columnsByWs()[wsName()] ?? []).length;
-                                const st = () => workspaceStatus(wsName());
-                                return (
-                                  <button
-                                    type="button"
-                                    class={`home-lp-ws-chip st-${st()}`}
-                                    onClick={() => goToWorkspace(wsName())}
-                                  >
-                                    <span class={`ws-peek-dot ${st() === "idle" ? "" : st()}`} />
-                                    <span>/{wsName()}</span>
-                                    <Show when={cnt() > 0}>
-                                      <small>{cnt()}</small>
-                                    </Show>
-                                  </button>
-                                );
-                              }}
-                            </For>
-                          </div>
-                        </div>
                       </div>
                     </div>
                   </Show>
@@ -9807,18 +9584,6 @@ function AppMain() {
                                 <span class="strip-spine-count">{col().runIds.length}</span>
                               </Show>
                             </button>
-                            <button
-                              type="button"
-                              class="strip-spine-dock-btn"
-                              title={`Park thread in Navigator (${formatChord(keybinds().minimizeToDock)})`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const activeId = col().runIds[col().activePane] ?? col().runIds[0];
-                                if (activeId) minimizeThreadToDock(activeId, stripWs());
-                              }}
-                            >
-                              ↓
-                            </button>
                           </div>
                         }
                       >
@@ -9854,14 +9619,12 @@ function AppMain() {
             </div>
             </div>
 
-            {/* Whisper-quiet Floating Pill Minimap with Home Live|All Open toggle & column position counter */}
+            {/* Whisper-quiet Floating Pill Minimap — hidden when single-column */}
             <Show
               when={
                 !overviewMode() &&
                 !zenFocusMode() &&
-                (activeColumns().length > 1 ||
-                  (isHomeWorkspace(activeWorkspace()) &&
-                    (activeColumns().length > 0 || liveRunEntries().allOpenCount > 0)))
+                activeColumns().length > 1
               }
             >
               <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
