@@ -18,7 +18,6 @@ export type KeybindActionId =
   | "consumeOrExpelRight"
   | "toggleTabbed"
   | "toggleCollapse"
-  | "minimizeToDock"
   | "cycleWidth"
   | "consumeRight"
   | "expelPane"
@@ -44,7 +43,6 @@ export type KeybindActionId =
   | "openDiff"
   | "openPreview"
   | "openComputerUse"
-  | "openLab"
   | "openThread"
   | "toggleVerticalTabs"
   | "toggleThreadInfo"
@@ -97,8 +95,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "consumeOrExpelLeft", group: "Columns", label: "Stack into left column / expel left", defaultChord: "Alt+[" },
   { id: "consumeOrExpelRight", group: "Columns", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
   { id: "toggleTabbed", group: "Columns", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
-  { id: "toggleCollapse", group: "Columns", label: "Collapse / expand column to spine", defaultChord: "Alt+M" },
-  { id: "minimizeToDock", group: "Columns", label: "Park thread to Parked bucket", defaultChord: "Alt+Shift+M" },
+  { id: "toggleCollapse", group: "Columns", label: "Minimize / expand column to spine", defaultChord: "Alt+M" },
   { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
   { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
   { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
@@ -110,7 +107,7 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "newWorktreeChat", group: "Open & Views", label: "New Chat in Isolated Worktree", defaultChord: "Alt+Shift+W" },
   { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
   { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
-  { id: "quickLaunch", group: "Open & Views", label: "Quick spin-up chat into any row", defaultChord: "Alt+X" },
+  { id: "quickLaunch", group: "Open & Views", label: "New Race / Multi-Model Chat", defaultChord: "Alt+X" },
   { id: "toggleInbox", group: "Open & Views", label: "Toggle Active threads filter (Navigator & Overview)", defaultChord: "Alt+A" },
   { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
   { id: "navBack", group: "Workspaces", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
@@ -121,12 +118,11 @@ export const KEYBIND_DEFS: KeybindMeta[] = [
   { id: "settleAndNext", group: "Chat & Input", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
   { id: "snoozeFocused", group: "Chat & Input", label: "Snooze focused thread", defaultChord: "Alt+Z" },
   { id: "newTerminal", group: "Open & Views", label: "New Terminal Column", defaultChord: "Alt+T" },
-  { id: "toggleTerminalDrawer", group: "Open & Views", label: "Toggle Thread Terminal Drawer", defaultChord: "Mod+J" },
+  { id: "toggleTerminalDrawer", group: "Open & Views", label: "Toggle / Focus Terminal", defaultChord: "Mod+J" },
   { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
   { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
   { id: "openPreview", group: "Open & Views", label: "Open Dev Preview", defaultChord: "Alt+V" },
   { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
-  { id: "openLab", group: "Open & Views", label: "Open Code Lab", defaultChord: "Alt+Shift+E" },
   { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
   { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Workspace Navigator", defaultChord: "Mod+B" },
   { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },

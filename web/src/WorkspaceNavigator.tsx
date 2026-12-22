@@ -54,7 +54,7 @@ import {
 import type { RunRecord, StripColumn, TerminalInfo } from "./types";
 
 export type { NavItemKind, NavItemState, NavScopeFilter };
-export type NavFooterBucket = "active" | "settled" | "snoozed" | "parked";
+export type NavFooterBucket = "active" | "settled" | "snoozed";
 
 export interface NavItem {
   key: string;
@@ -115,8 +115,6 @@ export interface WorkspaceNavigatorProps {
   liveActivityById: Record<string, string>;
   /** Unread run IDs */
   unreadRunIds: Set<string>;
-  /** Parked run IDs */
-  parkedRunIds: Set<string>;
   /** Virtual pane maps for crisp titles/snippets */
   terminalsMap: Record<string, TerminalInfo>;
   filesPanesMap: Record<string, { dir: string; initialPath?: string; initialLine?: number }>;
@@ -129,7 +127,6 @@ export interface WorkspaceNavigatorProps {
   runningCount: number;
   settledCount: number;
   snoozedCount: number;
-  parkedCount: number;
   /** Optional machine switcher label when connected/paired with remotes */
   machineLabel?: string;
   onOpenMachineMenu?: () => void;
@@ -151,10 +148,9 @@ export interface WorkspaceNavigatorProps {
   onNewWorkspace: () => void;
   onSettleRun: (runId: string) => void;
   onSnoozeRun: (run: RunRecord) => void;
-  onParkRun?: (runId: string) => void;
   onWakeSnoozedRun: (runId: string) => void;
   onReopenRun: (run: RunRecord) => void;
-  onRestoreParkedRun: (runId: string) => void;
+  onDeleteRun?: (runId: string) => void;
   onClosePane: (colId: string, paneId: string, ws: string) => void;
   onSweepWorkspace: (ws: string) => void;
   onRenameWorkspace?: (ws: string, nextName: string) => void;
@@ -388,39 +384,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     });
   };
 
-  // Alt+Shift+A toggles Active-threads-only filter quickly from anywhere (including chat composer)
-  createEffect(
-    () => true,
-    () => {
-      const onScopeKey = (e: KeyboardEvent) => {
-        if (e.isComposing || e.getModifierState?.("AltGraph")) return;
-        if (
-          e.altKey &&
-          e.shiftKey &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          (e.code === "KeyA" || e.key.toLowerCase() === "a")
-        ) {
-          const ae = document.activeElement;
-          if (ae instanceof HTMLElement && ae.tagName === "INPUT") {
-            return;
-          }
-          e.preventDefault();
-          e.stopPropagation();
-          if (props.overview) {
-            toggleOverviewActiveFilter();
-          } else {
-            setFooterBucket("active");
-            const next: NavScopeFilter = navScope() === "active" ? "all" : "active";
-            updateNavScope(next);
-            if (!isNavVisible()) props.onScopeNotify?.(next);
-          }
-        }
-      };
-      window.addEventListener("keydown", onScopeKey);
-      return () => window.removeEventListener("keydown", onScopeKey);
-    },
-  );
+  const [confirmDeleteRunId, setConfirmDeleteRunId] = createSignal("");
 
   // Build unified single-source-of-truth items grouped by workspace.
   // Gated on isNavVisible() in the reactive memo so streaming run updates do zero work
@@ -436,7 +400,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     for (const r of props.runs) {
       if (isRunSettled(r)) continue;
       if (r.snoozed_until && r.snoozed_until > now) continue;
-      if (props.parkedRunIds.has(r.id)) continue;
       if (r.thread_kind === "subagent") continue;
       const rws = r.workspace || "main";
       let bucket = activeRunsByWs.get(rws);
@@ -566,6 +529,22 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               kind: "screen",
               title: "Desktop Screen",
               snippet: "Computer use studio",
+              state: "",
+              onStrip: true,
+              isActivePaneInCol,
+              unread: false,
+              pinned: false,
+              updatedAt: now,
+            });
+          } else if (paneId.startsWith("device-")) {
+            list.push({
+              key: `${ws}::${paneId}`,
+              paneId,
+              colId: col.id,
+              workspace: ws,
+              kind: "screen",
+              title: "Device Hub",
+              snippet: "Connected mobile devices & emulators",
               state: "",
               onStrip: true,
               isActivePaneInCol,
@@ -1116,12 +1095,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
             props.onSnoozeRun(chosen.run);
             return;
           }
-          if (e.shiftKey && lower === "m" && chosen?.run && props.onParkRun) {
-            e.preventDefault();
-            e.stopPropagation();
-            props.onParkRun(chosen.run.id);
-            return;
-          }
           if (!e.shiftKey && lower === "w" && chosen?.colId) {
             e.preventDefault();
             e.stopPropagation();
@@ -1669,7 +1642,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     },
   );
 
-  // Footer buckets (Settled / Snoozed / Parked)
+  // Footer buckets (Done / Later)
   const bucketRuns = createMemo(() => {
     const b = footerBucket();
     if (!isNavVisible() || b === "active") return [] as RunRecord[];
@@ -1680,14 +1653,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
         .sort((a, b2) => (b2.settled_at || b2.updated_at || 0) - (a.settled_at || a.updated_at || 0))
         .slice(0, 60);
     }
-    if (b === "snoozed") {
-      return props.runs
-        .filter((r) => Boolean(r.snoozed_until && r.snoozed_until > now && !isRunSettled(r)))
-        .sort((a, b2) => (a.snoozed_until || 0) - (b2.snoozed_until || 0));
-    }
     return props.runs
-      .filter((r) => props.parkedRunIds.has(r.id) && !isRunSettled(r))
-      .sort((a, b2) => (b2.updated_at || 0) - (a.updated_at || 0));
+      .filter((r) => Boolean(r.snoozed_until && r.snoozed_until > now && !isRunSettled(r)))
+      .sort((a, b2) => (a.snoozed_until || 0) - (b2.snoozed_until || 0));
   });
 
   const digitForWsIdx = (idx: number): number | null =>
@@ -2171,7 +2139,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-tile-act"
-                                            title="Settle thread"
+                                            title="Mark done"
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSettleRun(r().id);
@@ -2182,7 +2150,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-tile-act"
-                                            title={`Snooze thread (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
+                                            title={`Later (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSnoozeRun(r());
@@ -2369,20 +2337,10 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
               </div>
             </div>
 
-            {/* Honest single-line triage pill + calm All / Active / Waiting scope filter */}
+            {/* Triage banner only appears when something actually waits on you + calm All / Active / Waiting scope filter */}
+            <Show when={props.waitingCount > 0 || footerBucket() === "active"}>
             <div class="nav-triage-wrap">
-              <Show
-                when={props.waitingCount > 0}
-                fallback={
-                  <div class="nav-triage-clear">
-                    <IconCheck size={12} class="nav-clear-ico" />
-                    <span>All clear</span>
-                    <Show when={props.runningCount > 0}>
-                      <span class="nav-triage-working">· {props.runningCount} working</span>
-                    </Show>
-                  </div>
-                }
-              >
+              <Show when={props.waitingCount > 0}>
                 <button
                   type="button"
                   class="nav-triage-btn"
@@ -2440,6 +2398,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </div>
               </Show>
             </div>
+            </Show>
 
             {/* Sidebar Body: Active Workspaces OR Footer Bucket (Settled / Snoozed / Parked) */}
           <Show
@@ -2455,11 +2414,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     ← Workspaces
                   </button>
                   <span class="nav-bucket-title">
-                    {footerBucket() === "settled"
-                      ? "Settled"
-                      : footerBucket() === "snoozed"
-                        ? "Snoozed"
-                        : "Parked"}
+                    {footerBucket() === "settled" ? "Done" : "Later"}
                   </span>
                 </div>
                 <div class="nav-bucket-list">
@@ -2474,15 +2429,12 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           type="button"
                           class="nav-bucket-hit"
                           title={
-                            footerBucket() === "parked"
-                              ? "Click to restore parked thread"
-                              : footerBucket() === "snoozed"
-                                ? "Click to wake thread now"
-                                : "Click to reopen settled thread"
+                            footerBucket() === "snoozed"
+                              ? "Click to wake thread now"
+                              : "Click to reopen thread"
                           }
                           onClick={() => {
-                            if (footerBucket() === "parked") props.onRestoreParkedRun(r().id);
-                            else if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r().id);
+                            if (footerBucket() === "snoozed") props.onWakeSnoozedRun(r().id);
                             else props.onReopenRun(r());
                           }}
                         >
@@ -2494,6 +2446,38 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                               : ""}
                           </span>
                         </button>
+                        <Show when={footerBucket() === "settled" && props.onDeleteRun}>
+                          <Show
+                            when={confirmDeleteRunId() === r().id}
+                            fallback={
+                              <button
+                                type="button"
+                                class="nav-item-act close"
+                                title="Permanently delete thread"
+                                aria-label="Permanently delete thread"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteRunId(r().id);
+                                }}
+                              >
+                                ×
+                              </button>
+                            }
+                          >
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              style="color:var(--err);border-color:rgba(251,113,133,0.4);padding:2px 6px;font-size:10.5px;flex-shrink:0;"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteRunId("");
+                                props.onDeleteRun?.(r().id);
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </Show>
+                        </Show>
                       </div>
                     )}
                   </For>
@@ -2716,7 +2700,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-item-act"
-                                            title="Settle thread"
+                                            title="Mark done"
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSettleRun(r().id);
@@ -2727,7 +2711,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-item-act"
-                                            title={`Snooze (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
+                                            title={`Later (${kbdLabel(props.keybinds?.snoozeFocused, "Alt+Z")})`}
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSnoozeRun(r());
@@ -2787,9 +2771,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 type="button"
                 class={`nav-foot-btn ${footerBucket() === "settled" ? "active" : ""}`}
                 onClick={() => setFooterBucket((b) => (b === "settled" ? "active" : "settled"))}
-                title="Settled threads"
+                title="Done threads"
               >
-                Settled
+                Done
                 <Show when={props.settledCount > 0}>
                   <span class="nav-foot-cnt">{props.settledCount}</span>
                 </Show>
@@ -2799,19 +2783,9 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                   type="button"
                   class={`nav-foot-btn ${footerBucket() === "snoozed" ? "active" : ""}`}
                   onClick={() => setFooterBucket((b) => (b === "snoozed" ? "active" : "snoozed"))}
-                  title="Snoozed threads"
+                  title="Saved for later"
                 >
-                  Snoozed <span class="nav-foot-cnt">{props.snoozedCount}</span>
-                </button>
-              </Show>
-              <Show when={props.parkedCount > 0 || footerBucket() === "parked"}>
-                <button
-                  type="button"
-                  class={`nav-foot-btn ${footerBucket() === "parked" ? "active" : ""}`}
-                  onClick={() => setFooterBucket((b) => (b === "parked" ? "active" : "parked"))}
-                  title="Parked threads"
-                >
-                  Parked <span class="nav-foot-cnt">{props.parkedCount}</span>
+                  Later <span class="nav-foot-cnt">{props.snoozedCount}</span>
                 </button>
               </Show>
             </div>

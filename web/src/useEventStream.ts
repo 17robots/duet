@@ -96,7 +96,6 @@ export interface EventStreamDeps {
   ) => void;
   setRunStatusVersion: (fn: (v: number) => number) => void;
   setUnreadRunIds: (fn: (prev: string[]) => string[]) => void;
-  setMinimizedThreadIds: (fn: (prev: string[]) => string[]) => void;
   setWorkspaceDirs: (
     fn: (prev: Record<string, string>) => Record<string, string>,
   ) => void;
@@ -784,9 +783,6 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         deps.setUnreadRunIds((prev) =>
           prev.includes(delId) ? prev.filter((id) => id !== delId) : prev,
         );
-        deps.setMinimizedThreadIds((prev) =>
-          prev.includes(delId) ? prev.filter((id) => id !== delId) : prev,
-        );
         if (nextRunsAfterDel) deps.syncRunsIntoColumns(nextRunsAfterDel);
         return;
       }
@@ -1054,9 +1050,6 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
               updated_at: ts,
             };
             patchedArchive = true;
-            deps.setMinimizedThreadIds((m) =>
-              m.includes(ev.run_id) ? m.filter((id) => id !== ev.run_id) : m,
-            );
           } else if (ev.kind === "run_restored") {
             upd = { ...cur, archived: false, settled_at: 0, snoozed_until: 0, updated_at: ts };
             patchedArchive = true;

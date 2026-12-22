@@ -521,7 +521,14 @@ body.is-pointer-dragging iframe {
 
 .ws-strip.single-col,
 .ws-strip-warm.single-col {
-  padding: 4px 8px 6px 8px;
+  padding: 0;
+}
+
+.ws-strip.single-col > .strip-col:not(.collapsed) > .strip-col-body > .thread-pane,
+.ws-strip-warm.single-col > .strip-col-warm:not(.collapsed) > .strip-col-body > .thread-pane {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .ws-strip.single-col.center-single > .strip-col,
@@ -801,11 +808,32 @@ body.is-pointer-dragging iframe {
 }
 
 .strip-col:not(.focused) {
-  opacity: 0.78;
+  opacity: 0.72;
+  transition: opacity var(--dur-ui) var(--ease);
 }
 
 .strip-col:not(.focused):hover {
-  opacity: 0.95;
+  opacity: 0.94;
+}
+
+/* Quiet chrome on unfocused columns in multi-column strips so the eye locks onto the active thread */
+.ws-strip:not(.single-col) .strip-col:not(.focused) .tp-actions {
+  opacity: 0;
+  transition: opacity var(--dur-ui) var(--ease);
+}
+
+.ws-strip:not(.single-col) .strip-col:not(.focused):hover .tp-actions,
+.ws-strip:not(.single-col) .strip-col:not(.focused) .tp-actions.has-menu {
+  opacity: 1;
+}
+
+.ws-strip:not(.single-col) .strip-col:not(.focused) .tp-composer-foot {
+  opacity: 0.4;
+  transition: opacity var(--dur-ui) var(--ease);
+}
+
+.ws-strip:not(.single-col) .strip-col:not(.focused):hover .tp-composer-foot {
+  opacity: 0.9;
 }
 
 /* True viewport-relative workspace column widths (exact 33% / 50% / 67% / 100% of strip inner width) */

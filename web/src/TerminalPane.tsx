@@ -9,24 +9,18 @@ import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
 import { loadAppearance } from "./themes";
 import { findTerminalFileLinks, resolveTerminalFilePath } from "./terminalLinks";
 import {
-  DEFAULT_TERMINAL_DRAWER_HEIGHT,
   MAX_SPLITS_PER_TAB,
   MAX_TABS_PER_SURFACE,
   addSplitToTab,
   addTabGroup,
-  clampDrawerHeight,
   clampSplitRatio,
   closeSplitInTab,
   closeTabGroup,
   formatTabLabel,
-  getCachedThreadDrawerState,
   makeTabGroup,
-  markTerminalExitedInState,
-  pruneDeadTerminals,
   replaceTerminalInState,
   selectTabGroup,
   setActiveSplitInTab,
-  setCachedThreadDrawerState,
   setTabSplitRatio,
   shortCwdTail,
   shortShellName,
@@ -845,7 +839,6 @@ function TerminalSlot(props: {
 }
 
 interface TerminalSurfaceCoreProps {
-  mode: "pane" | "drawer";
   cwd: string;
   state: TerminalSurfaceState;
   onStateChange: (next: TerminalSurfaceState) => void;
@@ -863,13 +856,9 @@ interface TerminalSurfaceCoreProps {
   onSpawnChatRight?: () => void;
   onSendToAgent?: (snippet: string) => void;
   onOpenFileRef?: (path: string, line?: number) => void;
-  onPopOutToColumn?: (info: TerminalInfo) => void;
   onCloseSurface: () => void;
-  onAllTabsExited?: () => void;
   /** Optional external signal that requests closing the whole surface (e.g. Alt+W on strip column). */
   registerRequestClose?: (fn: (() => void) | null) => void;
-  /** Optional external focus helper (e.g. Ctrl+J opening drawer). */
-  registerFocusActive?: (fn: (() => void) | null) => void;
 }
 
 function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
@@ -927,14 +916,6 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
       }
     });
   };
-
-  createEffect(
-    () => props.registerFocusActive,
-    (reg) => {
-      reg?.(focusActiveTerminal);
-      return () => reg?.(null);
-    },
-  );
 
   const searchOpts = (overrides?: Partial<ISearchOptions>): ISearchOptions => ({
     caseSensitive: overrides?.caseSensitive ?? caseSensitive(),
@@ -1074,6 +1055,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   const finalizeCloseSplit = (tabId: string, termId: string) => {
     setConfirmClose(null);
     const res = closeSplitInTab(props.state, tabId, termId);
+    if (res.closedTermIds.length === 0) return;
     for (const id of res.closedTermIds) {
       void api.closeTerminal(id).catch(() => {});
     }
@@ -1086,7 +1068,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   };
 
   const requestCloseSurface = () => {
-    if (props.mode === "pane" && anyRunningInSurface() && shouldConfirmTerminalClose()) {
+    if (anyRunningInSurface() && shouldConfirmTerminalClose()) {
       setConfirmClose({ target: "surface" });
       return;
     }
@@ -1151,13 +1133,13 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   const openContextMenu = (termId: string, x: number, y: number) => {
     const h = handles.get(termId);
     if (!h) return;
-    const clampedX = Math.min(x, Math.max(12, window.innerWidth - 220));
-    const clampedY = Math.min(y, Math.max(12, window.innerHeight - 250));
+    const clampedX = Math.min(x, Math.max(12, window.innerWidth - 230));
+    const clampedY = Math.min(y, Math.max(12, window.innerHeight - 330));
     const items: ContextMenuItem[] = [];
 
     if (props.onSendToAgent) {
       items.push({
-        label: props.mode === "drawer" ? "Insert excerpt in composer" : "Send excerpt to chat",
+        label: "Send excerpt to chat",
         hint: "↗",
         onSelect: () => captureForAgent(termId),
       });
@@ -1186,12 +1168,44 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
       onSelect: () => h.selectAll(),
     });
     items.push({
+      label: "Find…",
+      hint: "Ctrl+Shift+F",
+      sep: true,
+      onSelect: () => {
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef?.focus();
+          findInputRef?.select();
+        });
+      },
+    });
+    if ((activeTab()?.splits.length ?? 0) < MAX_SPLITS_PER_TAB) {
+      items.push({
+        label: "Split right",
+        onSelect: () => void spawnSplit("right"),
+      });
+      items.push({
+        label: "Split down",
+        onSelect: () => void spawnSplit("down"),
+      });
+    }
+    if (props.state.tabs.length < MAX_TABS_PER_SURFACE) {
+      items.push({
+        label: "New tab",
+        onSelect: () => void spawnNewTab(),
+      });
+    }
+    items.push({
       label: "Clear",
       sep: true,
       onSelect: () => {
         h.clear();
         h.focus();
       },
+    });
+    items.push({
+      label: "Restart shell",
+      onSelect: () => void restartActiveSplit(),
     });
     items.push({
       label: "Jump to latest",
@@ -1215,7 +1229,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
 
   return (
     <div
-      class={`t3-term-surface ${props.mode === "drawer" ? "is-drawer" : "is-pane"}`}
+      class="t3-term-surface is-pane"
       onMouseDown={() => {
         props.onFocus?.();
         if (!props.overviewMode && !findOpen()) {
@@ -1246,7 +1260,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
         }
       }}
     >
-      {/* Calm T3 Code Single-Row Terminal Bar */}
+      {/* Calm Single-Row Terminal Bar */}
       <header class="t3-term-bar">
         <div class="t3-term-bar-left">
           <span class="t3-term-brand-ico" aria-hidden="true">
@@ -1286,7 +1300,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                   >
                     <span class={`t-dot ${tabExited() ? "" : "ok"}`} />
                     <span class="t3-term-tab-label">{formatTabLabel(tab(), idx())}</span>
-                    <Show when={props.state.tabs.length > 1 || props.mode === "drawer"}>
+                    <Show when={props.state.tabs.length > 1}>
                       <button
                         type="button"
                         class="t3-term-tab-close"
@@ -1417,29 +1431,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                     <span class="menu-glyph">↻</span>
                     <span class="menu-row-label">Restart shell</span>
                   </button>
-                  <Show when={props.mode === "drawer" && props.onPopOutToColumn && activeSplit()}>
-                    <div class="menu-sep" />
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreOpen(false);
-                        const tab = activeTab();
-                        const sp = activeSplit();
-                        if (!tab || !sp || !props.onPopOutToColumn) return;
-                        const info = sp.info;
-                        // Hand the live PTY to a full Alt+T strip column without killing it
-                        const res = closeSplitInTab(props.state, tab.id, info.id);
-                        props.onStateChange(res.next);
-                        props.onPopOutToColumn(info);
-                        if (res.next.tabs.length === 0) props.onCloseSurface();
-                      }}
-                    >
-                      <span class="menu-glyph">↗</span>
-                      <span class="menu-row-label">Pop out to strip column</span>
-                    </button>
-                  </Show>
-                  <Show when={props.mode === "pane" && !props.zenFocused}>
+                  <Show when={!props.zenFocused}>
                     <div class="menu-sep" />
                     <Show when={props.onCycleWidth && props.columnWidth}>
                       <button
@@ -1502,7 +1494,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
               </Show>
             </div>
 
-            <Show when={props.mode === "pane" && props.onToggleZenFocus}>
+            <Show when={props.onToggleZenFocus}>
               <button
                 type="button"
                 class={`t3-term-ico-btn ${props.zenFocused ? "active" : ""}`}
@@ -1514,12 +1506,12 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
               </button>
             </Show>
 
-            <Show when={props.mode === "drawer" || !props.zenFocused}>
+            <Show when={!props.zenFocused}>
               <button
                 type="button"
                 class="t3-term-ico-btn"
-                title={props.mode === "drawer" ? "Hide terminal drawer (Ctrl+J)" : "Close terminal (Alt+W)"}
-                aria-label={props.mode === "drawer" ? "Hide terminal drawer" : "Close terminal"}
+                title="Close terminal (Alt+W)"
+                aria-label="Close terminal"
                 onClick={requestCloseSurface}
               >
                 <IconClose size={12} />
@@ -1709,10 +1701,9 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                               props.onStateChange(setActiveSplitInTab(props.state, tab().id, split().info.id))
                             }
                             onExited={() => {
-                              const next = markTerminalExitedInState(props.state, split().info.id);
-                              props.onStateChange(next);
-                              const allDead = next.tabs.every((t) => t.splits.every((s) => s.exited));
-                              if (allDead) props.onAllTabsExited?.();
+                              // Exiting a shell (exit / Ctrl+D) closes that split/tab immediately,
+                              // and closes the terminal column once the last shell exits.
+                              finalizeCloseSplit(tab().id, split().info.id);
                             }}
                             onRequestCloseSplit={
                               splitCount() > 1
@@ -1823,7 +1814,6 @@ export function TerminalPane(props: TerminalPaneProps) {
       class={`thread-pane terminal-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
     >
       <TerminalSurfaceCore
-        mode="pane"
         cwd={props.info.cwd}
         state={surfaceState()}
         onStateChange={setSurfaceState}
@@ -1849,218 +1839,7 @@ export function TerminalPane(props: TerminalPaneProps) {
           closeAllSecondaryTerminals();
           props.onClosePane();
         }}
-        onAllTabsExited={() => {
-          // Only auto-close strip column when single tab exits cleanly (matches prior UX)
-          if (surfaceState().tabs.length <= 1 && (surfaceState().tabs[0]?.splits.length ?? 0) <= 1) {
-            closedCleanly = true;
-            props.onExited();
-          }
-        }}
       />
     </article>
-  );
-}
-
-export interface ThreadTerminalDrawerProps {
-  threadId: string;
-  cwd: string;
-  focused: boolean;
-  overviewMode: boolean;
-  onClose: () => void;
-  onSendToComposer?: (snippet: string) => void;
-  onOpenFileRef?: (path: string, line?: number) => void;
-  onPopOutToColumn?: (info: TerminalInfo) => void;
-  onRunningCountChange?: (runningCount: number) => void;
-}
-
-export function ThreadTerminalDrawer(props: ThreadTerminalDrawerProps) {
-  let drawerRef: HTMLDivElement | undefined;
-  let focusActiveFn: (() => void) | null = null;
-
-  const initial = getCachedThreadDrawerState(props.threadId);
-  const [drawerHeight, setDrawerHeight] = createSignal(initial.height || DEFAULT_TERMINAL_DRAWER_HEIGHT);
-  const [surfaceState, setSurfaceState] = createSignal<TerminalSurfaceState>({
-    tabs: initial.tabs,
-    activeTabId: initial.activeTabId,
-  });
-  const [booting, setBooting] = createSignal(false);
-  const [bootError, setBootError] = createSignal("");
-
-  const persistState = (nextSurface: TerminalSurfaceState, nextHeight = drawerHeight(), open = true) => {
-    setCachedThreadDrawerState(props.threadId, {
-      open,
-      height: nextHeight,
-      tabs: nextSurface.tabs,
-      activeTabId: nextSurface.activeTabId,
-    });
-    const running = nextSurface.tabs.reduce(
-      (sum, t) => sum + t.splits.filter((s) => !s.exited).length,
-      0,
-    );
-    props.onRunningCountChange?.(running);
-  };
-
-  const updateSurface = (next: TerminalSurfaceState) => {
-    setSurfaceState(next);
-    persistState(next, drawerHeight(), true);
-  };
-
-  // Reconcile cached terminals against backend & auto-spawn first PTY when drawer opens
-  createEffect(
-    () => props.threadId,
-    (tid) => {
-      let cancelled = false;
-      const cached = getCachedThreadDrawerState(tid);
-      setDrawerHeight(cached.height || DEFAULT_TERMINAL_DRAWER_HEIGHT);
-      setSurfaceState({ tabs: cached.tabs, activeTabId: cached.activeTabId });
-      setBootError("");
-
-      const ensureLiveTerminal = async () => {
-        let cur: TerminalSurfaceState = { tabs: cached.tabs, activeTabId: cached.activeTabId };
-        if (cur.tabs.length > 0) {
-          try {
-            const list = await api.listTerminals();
-            if (cancelled) return;
-            const alive = new Set(list.filter((t) => !t.exited).map((t) => t.id));
-            const pruned = pruneDeadTerminals(cur, alive);
-            if (pruned.tabs.length !== cur.tabs.length) {
-              cur = pruned;
-              setSurfaceState(cur);
-              persistState(cur, cached.height, true);
-            }
-          } catch {
-            // Keep existing cached tabs if list request momentarily failed
-          }
-        }
-        if (cur.tabs.length === 0) {
-          setBooting(true);
-          try {
-            const info = await api.createTerminal({ cwd: props.cwd || "." });
-            if (cancelled) {
-              void api.closeTerminal(info.id).catch(() => {});
-              return;
-            }
-            const next = addTabGroup({ tabs: [], activeTabId: "" }, info);
-            setSurfaceState(next);
-            persistState(next, cached.height, true);
-            requestAnimationFrame(() => focusActiveFn?.());
-          } catch (err) {
-            if (!cancelled) {
-              setBootError(err instanceof Error ? err.message : "Could not start terminal");
-            }
-          } finally {
-            if (!cancelled) setBooting(false);
-          }
-        } else {
-          persistState(cur, cached.height, true);
-          requestAnimationFrame(() => focusActiveFn?.());
-        }
-      };
-
-      void ensureLiveTerminal();
-      return () => {
-        cancelled = true;
-      };
-    },
-  );
-
-  const startResizeDrag = (e: MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const startY = e.clientY;
-    const startH = drawerHeight();
-    const parentH = drawerRef?.parentElement?.clientHeight || window.innerHeight || 800;
-
-    const onMove = (ev: MouseEvent) => {
-      const nextH = clampDrawerHeight(startH + (startY - ev.clientY), parentH);
-      setDrawerHeight(nextH);
-      persistState(surfaceState(), nextH, true);
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      document.body.style.cursor = "";
-    };
-    document.body.style.cursor = "row-resize";
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
-
-  return (
-    <section
-      ref={drawerRef}
-      class="t3-term-drawer"
-      style={{ height: `${drawerHeight()}px` }}
-      aria-label="Thread terminal drawer"
-      onMouseDown={(e) => e.stopPropagation()}
-    >
-      <div
-        class="t3-term-drawer-resize"
-        title="Drag to resize terminal · Double-click to reset"
-        onMouseDown={startResizeDrag}
-        onDblClick={(e) => {
-          e.stopPropagation();
-          setDrawerHeight(DEFAULT_TERMINAL_DRAWER_HEIGHT);
-          persistState(surfaceState(), DEFAULT_TERMINAL_DRAWER_HEIGHT, true);
-        }}
-      >
-        <span class="t3-term-drawer-grip" />
-      </div>
-
-      <Show
-        when={surfaceState().tabs.length > 0}
-        fallback={
-          <div class="t3-term-drawer-empty">
-            <Show
-              when={!bootError()}
-              fallback={
-                <>
-                  <span style="color:var(--err);">{bootError()}</span>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    onClick={() => {
-                      setBootError("");
-                      setBooting(true);
-                      void api
-                        .createTerminal({ cwd: props.cwd || "." })
-                        .then((info) => {
-                          updateSurface(addTabGroup({ tabs: [], activeTabId: "" }, info));
-                        })
-                        .catch((err) => setBootError(err instanceof Error ? err.message : "Failed"))
-                        .finally(() => setBooting(false));
-                    }}
-                  >
-                    Retry
-                  </button>
-                </>
-              }
-            >
-              <span class="mini-spinner" />
-              <span>{booting() ? "Starting shell…" : "Opening terminal…"}</span>
-            </Show>
-          </div>
-        }
-      >
-        <TerminalSurfaceCore
-          mode="drawer"
-          cwd={props.cwd}
-          state={surfaceState()}
-          onStateChange={updateSurface}
-          focused={props.focused}
-          overviewMode={props.overviewMode}
-          onSendToAgent={props.onSendToComposer}
-          onOpenFileRef={props.onOpenFileRef}
-          onPopOutToColumn={props.onPopOutToColumn}
-          registerFocusActive={(fn) => {
-            focusActiveFn = fn;
-          }}
-          onCloseSurface={() => {
-            persistState(surfaceState(), drawerHeight(), false);
-            props.onClose();
-          }}
-        />
-      </Show>
-    </section>
   );
 }

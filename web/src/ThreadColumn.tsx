@@ -1,7 +1,7 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
 import { api } from "./api";
-import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconChevronDown, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, IconTerminal, ProviderIcon } from "./icons";
+import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
 import { RichText } from "./markdown";
 import {
@@ -11,7 +11,6 @@ import {
   parsePrUrl,
   prCacheKey,
 } from "./PrCard";
-import { WIDTH_LABELS } from "./paneWidths";
 import {
   type QueuedMessage,
   parseThreadDraft,
@@ -26,11 +25,8 @@ import {
 } from "./ThreadShipBoardDrawers";
 import { TurnDiffDisclosure } from "./TurnDiffDisclosure";
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
-const PrPeekDrawer = lazy(() => import("./PrPeekDrawer"), { export: "PrPeekDrawer" });
 const PromptInputCard = lazy(() => import("./PromptInputCard"), { export: "PromptInputCard" });
 const ThreadInfoDrawer = lazy(() => import("./ThreadInfoDrawer"), { export: "ThreadInfoDrawer" });
-const ThreadTerminalDrawer = lazy(() => import("./TerminalPane"), { export: "ThreadTerminalDrawer" });
-import { getCachedThreadDrawerState, saveThreadDrawerOpen } from "./terminalState";
 import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type BuiltinSlashCommand,
@@ -68,7 +64,6 @@ import {
   type RunRecord,
   type RunPromptRecord,
   SettleInfoResponse,
-  type TerminalInfo,
   UsageSummaryResponse,
   type VcsShipStatusResponse,
 } from "./types";
@@ -255,7 +250,6 @@ export interface ThreadPaneProps {
   onOpenDiff?: (dir: string) => void;
   onOpenPrColumn?: (pr: PrReference, dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
-  onPopOutTerminal?: (info: TerminalInfo) => void;
   autoTileWorkers?: boolean;
   onToggleAutoTileWorkers?: () => void;
   onPromoteWorker?: (workerRunId: string, targetWorkspace?: string) => void;
@@ -288,10 +282,7 @@ export interface ThreadPaneProps {
   onMoveToWorkspace?: (targetWs: string) => void;
   onPointerDragColumn?: (e: PointerEvent) => void;
   onCollapseColumn?: () => void;
-  onMinimizeToDock?: () => void;
-  onMinimizeSideChat?: () => void;
   onRestoreSideChat?: (sideId: string) => void;
-  onMinimizeSpecificSideChat?: (sideId: string) => void;
   onJumpToParent?: (parentRunId: string) => void;
   onFoldIntoParent?: (parentRunId: string, summary: string) => void;
   onOpenSubagentColumn: (subRunId: string) => void;
@@ -507,43 +498,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [stickBottom, setStickBottom] = createSignal(true);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
-  const [termDrawerOpen, setTermDrawerOpen] = createSignal(false);
-  const [termDrawerRunningCount, setTermDrawerRunningCount] = createSignal(0);
-
-  // Sync per-thread T3 terminal drawer state when switching threads
-  createEffect(
-    () => run().id,
-    (rid) => {
-      const cached = getCachedThreadDrawerState(rid);
-      setTermDrawerOpen(cached.open);
-      const running = cached.tabs.reduce(
-        (sum, t) => sum + t.splits.filter((s) => !s.exited).length,
-        0,
-      );
-      setTermDrawerRunningCount(running);
-    },
-  );
-
-  const toggleTermDrawer = () => {
-    const rid = run().id;
-    const next = !termDrawerOpen();
-    setTermDrawerOpen(next);
-    saveThreadDrawerOpen(rid, next);
-    if (!next) {
-      requestAnimationFrame(() => focusComposerTextarea());
-    }
-  };
-
-  if (typeof window !== "undefined") {
-    const onToggleTermEvt = (ev: Event) => {
-      const ce = ev as CustomEvent<{ runId?: string }>;
-      if (ce.detail?.runId === run().id) {
-        toggleTermDrawer();
-      }
-    };
-    window.addEventListener("duet:toggle-thread-terminal", onToggleTermEvt);
-    onCleanup(() => window.removeEventListener("duet:toggle-thread-terminal", onToggleTermEvt));
-  }
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
@@ -900,7 +854,6 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [editingTitle, setEditingTitle] = createSignal(false);
   const [titleDraft, setTitleDraft] = createSignal("");
   const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
-  const [composerToolsOpen, setComposerToolsOpen] = createSignal(false);
   const [settleOpen, setSettleOpen] = createSignal(false);
   const [settleInfo, setSettleInfo] = createSignal<SettleInfoResponse | null>(null);
   const [settleNote, setSettleNote] = createSignal("");
@@ -911,21 +864,11 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const [shipOpen, setShipOpen] = createSignal(false);
   const [shipStatus, setShipStatus] = createSignal<VcsShipStatusResponse | null>(null);
-  const [peekingPr, setPeekingPr] = createSignal<PrReference | null>(null);
-  const [peekFromInfo, setPeekFromInfo] = createSignal(false);
   const [threadUsageOpen, setThreadUsageOpen] = createSignal(false);
 
-  const togglePeekPr = (pr: PrReference, fromInfo = false) => {
-    if (props.onOpenPrColumn) {
-      setPeekingPr(null);
-      setPeekFromInfo(false);
-      props.onCloseInfoDrawer?.();
-      props.onOpenPrColumn(pr, run().worktree_path || run().cwd || ".");
-      return;
-    }
-    const closing = Boolean(peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr));
-    setPeekingPr(closing ? null : pr);
-    setPeekFromInfo(closing ? false : fromInfo);
+  const openPr = (pr: PrReference) => {
+    props.onCloseInfoDrawer?.();
+    props.onOpenPrColumn?.(pr, run().worktree_path || run().cwd || ".");
   };
 
   // Cache extracted PR links per step_id + output length (plus WeakMap for events) so
@@ -2849,7 +2792,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         if (outlineOpen()) setOutlineOpen(false);
         if (moreMenuOpen()) setMoreMenuOpen(false);
         if (settleOpen()) setSettleOpen(false);
-        if (composerToolsOpen()) setComposerToolsOpen(false);
         if (selectionPop()) setSelectionPop(null);
         props.onFocus();
       }}
@@ -3034,6 +2976,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 : `Workspace /${curWs()} — click for Files or Move`;
             };
             return (
+              <Show when={props.isLiveMirror || projMenuOpen()}>
               <div class="menu-anchor">
                 <button
                   type="button"
@@ -3129,35 +3072,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </div>
                 </Show>
               </div>
+              </Show>
             );
           })()}
-          <Show when={sourceAppTag()}>
-            <Show
-              when={canLiveSync() && props.onSyncRun}
-              fallback={
-                <span class="tp-tag tp-quiet-meta" title={`Imported from ${sourceAppTag()}`}>
-                  {sourceAppTag()}
-                </span>
-              }
-            >
-              <button
-                type="button"
-                class={`tp-tag live-sync-tag tp-quiet-meta ${syncingNow() ? "syncing" : ""}`}
-                disabled={syncingNow()}
-                title={`Live-synced from ${sourceAppTag()} (auto-checks every 2s) · Click to sync now`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (syncingNow()) return;
-                  setSyncingNow(true);
-                  void Promise.resolve(props.onSyncRun?.()).finally(() => setSyncingNow(false));
-                }}
-              >
-                <span class="live-sync-dot" />
-                <span>{sourceAppTag()}</span>
-                <span class="live-sync-ico">{syncingNow() ? "…" : "↻"}</span>
-              </button>
-            </Show>
-          </Show>
           <Show when={run().worktree_branch}>
             <span class="tp-tag wt-tag" title={run().worktree_path}>
               <IconBranch size={10} />
@@ -3242,96 +3159,77 @@ export function ThreadPane(props: ThreadPaneProps) {
                 Keep
               </button>
             </Show>
-            <Show when={steps().length >= 2}>
+            <Show when={outlineOpen() && steps().length >= 2}>
               <div class="menu-anchor">
-                <button
-                  type="button"
-                  class={`icon-btn turns-outline-btn tp-hover-only ${outlineOpen() ? "active" : ""}`}
-                  title="Jump to any turn in this thread"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const next = !outlineOpen();
-                    setProjMenuOpen(false);
-                    setSettleOpen(false);
-                    setMoreMenuOpen(false);
-                    setShipOpen(false);
-                    setOutlineOpen(next);
-                  }}
+                <div
+                  class="glass-menu turns-outline-popover"
+                  onMouseDown={(e) => e.stopPropagation()}
                 >
-                  <span>{steps().length}t</span>
-                  <IconChevronDown size={10} />
-                </button>
-                <Show when={outlineOpen()}>
-                  <div
-                    class="glass-menu turns-outline-popover"
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    <div class="ws-menu-head">
-                      <span class="menu-section-label">Jump to Turn</span>
-                      <div style="display:flex;align-items:center;gap:4px;">
-                        <Show when={bookmarkedTurns().length > 0}>
-                          <button
-                            type="button"
-                            class={`mini-btn ${outlineBookmarkedOnly() ? "active" : ""}`}
-                            title="Filter to bookmarked turns only"
-                            onClick={() => setOutlineBookmarkedOnly((v) => !v)}
-                          >
-                            <IconStar size={10} filled />
-                            <span>{bookmarkedTurns().length}</span>
-                          </button>
-                        </Show>
+                  <div class="ws-menu-head">
+                    <span class="menu-section-label">Jump to Turn</span>
+                    <div style="display:flex;align-items:center;gap:4px;">
+                      <Show when={bookmarkedTurns().length > 0}>
                         <button
                           type="button"
-                          class="mini-btn"
-                          onClick={() => {
-                            setOutlineOpen(false);
-                            setFindOpen(true);
-                            requestAnimationFrame(() => findInputRef?.focus());
-                          }}
+                          class={`mini-btn ${outlineBookmarkedOnly() ? "active" : ""}`}
+                          title="Filter to bookmarked turns only"
+                          onClick={() => setOutlineBookmarkedOnly((v) => !v)}
                         >
-                          Find
+                          <IconStar size={10} filled />
+                          <span>{bookmarkedTurns().length}</span>
                         </button>
-                      </div>
-                    </div>
-                    <div class="menu-list">
-                      <For
-                        each={
-                          outlineBookmarkedOnly()
-                            ? steps().filter((s) => isTurnBookmarked(s.step_id))
-                            : steps()
-                        }
-                        keyed={(s) => s.step_id}
-                      >
-                        {(st, idx) => {
-                          const label = () => {
-                            const raw = idx() === 0 ? run().prompt : st().prompt;
-                            const clean = cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`);
-                            return clean.slice(0, 48) || `Turn ${idx() + 1}`;
-                          };
-                          return (
-                            <button
-                              type="button"
-                              class="menu-row"
-                              onClick={() => {
-                                setOutlineOpen(false);
-                                scrollToTurn(st().step_id);
-                              }}
-                            >
-                              <Show when={isTurnBookmarked(st().step_id)}>
-                                <span class="outline-star" title="Bookmarked">
-                                  <IconStar size={10} filled />
-                                </span>
-                              </Show>
-                              <span class={statusDotClass(st().status)} />
-                              <span class="turn-outline-idx">#{idx() + 1}</span>
-                              <span class="menu-row-label">{label()}</span>
-                            </button>
-                          );
+                      </Show>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          setOutlineOpen(false);
+                          setFindOpen(true);
+                          requestAnimationFrame(() => findInputRef?.focus());
                         }}
-                      </For>
+                      >
+                        Find
+                      </button>
                     </div>
                   </div>
-                </Show>
+                  <div class="menu-list">
+                    <For
+                      each={
+                        outlineBookmarkedOnly()
+                          ? steps().filter((s) => isTurnBookmarked(s.step_id))
+                          : steps()
+                      }
+                      keyed={(s) => s.step_id}
+                    >
+                      {(st, idx) => {
+                        const label = () => {
+                          const raw = idx() === 0 ? run().prompt : st().prompt;
+                          const clean = cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`);
+                          return clean.slice(0, 48) || `Turn ${idx() + 1}`;
+                        };
+                        return (
+                          <button
+                            type="button"
+                            class="menu-row"
+                            onClick={() => {
+                              setOutlineOpen(false);
+                              scrollToTurn(st().step_id);
+                            }}
+                          >
+                            <Show when={isTurnBookmarked(st().step_id)}>
+                              <span class="outline-star" title="Bookmarked">
+                                <IconStar size={10} filled />
+                              </span>
+                            </Show>
+                            <span class={statusDotClass(st().status)} />
+                            <span class="turn-outline-idx">#{idx() + 1}</span>
+                            <span class="menu-row-label">{label()}</span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </div>
               </div>
             </Show>
             <Show when={props.sideOf && latestOutputText()}>
@@ -3349,20 +3247,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                 ↵ Fold
               </button>
             </Show>
-            <Show when={props.sideOf && props.onMinimizeSideChat}>
-              <button
-                type="button"
-                class="icon-btn tp-hover-only"
-                title="Minimize side chat (reopen from Navigator or Thread Info)"
-                aria-label="Minimize side chat"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  props.onMinimizeSideChat?.();
-                }}
-              >
-                —
-              </button>
-            </Show>
             <Show when={isActiveRun()}>
               <button
                 type="button"
@@ -3378,33 +3262,21 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
-            {/* Quiet T3 Code-style Terminal Drawer toggle (Ctrl+J) */}
-            <button
-              type="button"
-              class={`icon-btn tp-term-toggle ${termDrawerOpen() ? "active" : ""} ${!termDrawerOpen() && termDrawerRunningCount() === 0 ? "tp-hover-only" : ""}`}
-              title={`Toggle thread terminal drawer (${formatChord(props.keybinds?.toggleTerminalDrawer || "Mod+J")})`}
-              aria-label="Toggle thread terminal drawer"
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleTermDrawer();
-              }}
+            {/* Thread Info Badge — only appears in header when open, awaiting action, or live subagents are running (otherwise Alt+I / ⋯) */}
+            <Show
+              when={
+                props.onToggleInfoDrawer &&
+                (props.infoDrawerOpen ||
+                  threadInfoPendingActions().length > 0 ||
+                  subagents().some((s) => s.run.status === "running"))
+              }
             >
-              <IconTerminal size={12} />
-              <Show when={termDrawerRunningCount() > 0 && !termDrawerOpen()}>
-                <span class="t-dot ok" />
-              </Show>
-            </button>
-
-            {/* Unified Thread Info Badge — quiet on hover unless PRs, side chats, subagents, or pending actions exist (Alt+I) */}
-            <Show when={props.onToggleInfoDrawer}>
               <button
                 type="button"
-                class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""} ${!props.infoDrawerOpen && threadInfoPendingActions().length === 0 && allInfoPrs().length === 0 && (props.sideChats?.length ?? 0) === 0 && subagents().length === 0 ? "tp-hover-only" : ""}`}
+                class={`icon-btn tp-info-pill has-alt-hint ${props.infoDrawerOpen ? "active" : ""} ${subagents().some((s) => s.run.status === "running") ? "is-live" : ""}`}
                 title={`Thread Info: PRs, side chats, subagents & actions (${formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")})`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setPeekingPr(null);
-                  setPeekFromInfo(false);
                   props.onToggleInfoDrawer?.();
                 }}
               >
@@ -3429,68 +3301,9 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
-            {/* Compact Conductor Board toggle in header (shown only when notes exist or open) */}
-            <Show when={boardOpen() || boardNotes().length > 0}>
-              <button
-                type="button"
-                class={`icon-btn ${boardOpen() ? "active" : ""}`}
-                title="Open shared Conductor Blackboard & Project Memory"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setBoardOpen((v) => !v);
-                }}
-              >
-                <span>Board{boardNotes().length > 0 ? ` ${boardNotes().length}` : ""}</span>
-              </button>
-            </Show>
-
-            {/* Instant 1-Click Settle + Optional Details Caret */}
-            <div class="menu-anchor">
-              <div class={`settle-split-pill tp-hover-only ${settleOpen() ? "open" : ""}`}>
-                <button
-                  type="button"
-                  class="settle-split-main"
-                  disabled={settlingBusy()}
-                  title={`Settle thread now (${formatChord(props.keybinds?.settleFocused || "Alt+Shift+S")}) · Shift-click for note/commit options`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (e.shiftKey) {
-                      if (settleOpen()) setSettleOpen(false);
-                      else void openSettlePopover();
-                      return;
-                    }
-                    setSettleOpen(false);
-                    setSettlingBusy(true);
-                    void props
-                      .onSettleRun({
-                        note: "",
-                        cleanupWorktree: Boolean(run().worktree_path),
-                        commitMessage: "",
-                      })
-                      .catch((err) =>
-                        props.onNotify?.(err instanceof Error ? err.message : "Settle failed"),
-                      )
-                      .finally(() => setSettlingBusy(false));
-                  }}
-                >
-                  <IconCheck size={11} />
-                  <span>{settlingBusy() ? "Settling…" : "Settle"}</span>
-                </button>
-                <button
-                  type="button"
-                  class="settle-split-caret"
-                  aria-label="Settle with note or commit options"
-                  title="Settle with note, commit, or worktree options (/settle)"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (settleOpen()) setSettleOpen(false);
-                    else void openSettlePopover();
-                  }}
-                >
-                  <IconChevronDown size={10} />
-                </button>
-              </div>
-              <Show when={settleOpen()}>
+            {/* Settle / Done Details Popover (opened via /settle or ⋯ → Done with note / commit…) */}
+            <Show when={settleOpen()}>
+              <div class="menu-anchor">
                 <div
                   class="glass-menu settle-popover"
                   onMouseDown={(e) => e.stopPropagation()}
@@ -3502,7 +3315,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   }}
                 >
                   <div class="settle-pop-head">
-                    <strong>Settle Thread</strong>
+                    <strong>Mark Done</strong>
                     <Show when={settleInfo()?.branch}>
                       <span class="tp-tag">{settleInfo()!.branch}</span>
                     </Show>
@@ -3523,7 +3336,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <input
                       class="settings-path-input slim"
                       type="text"
-                      placeholder="Optional commit message before settling…"
+                      placeholder="Optional commit message…"
                       value={settleCommitMsg()}
                       onInput={(e) => setSettleCommitMsg(e.currentTarget.value)}
                     />
@@ -3547,7 +3360,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           })
                           .then(() => setSettleOpen(false))
                           .catch((err) =>
-                            setSettleErr(err instanceof Error ? err.message : "Settle failed"),
+                            setSettleErr(err instanceof Error ? err.message : "Mark done failed"),
                           )
                           .finally(() => setSettlingBusy(false));
                       }
@@ -3589,18 +3402,18 @@ export function ThreadPane(props: ThreadPaneProps) {
                           });
                           setSettleOpen(false);
                         } catch (err) {
-                          setSettleErr(err instanceof Error ? err.message : "Settle failed");
+                          setSettleErr(err instanceof Error ? err.message : "Mark done failed");
                         } finally {
                           setSettlingBusy(false);
                         }
                       }}
                     >
-                      {settlingBusy() ? "Settling…" : "Settle"}
+                      {settlingBusy() ? "Finishing…" : "Mark Done"}
                     </button>
                   </div>
                 </div>
-              </Show>
-            </div>
+              </div>
+            </Show>
 
             {/* Thread Actions ⋯ Menu (Ship, Pin, Rename, Compact, Fork, Export, Handoff) */}
             <div class="menu-anchor">
@@ -3626,6 +3439,41 @@ export function ThreadPane(props: ThreadPaneProps) {
                   class="glass-menu thread-more-menu"
                   onMouseDown={(e) => e.stopPropagation()}
                 >
+                  <button
+                    type="button"
+                    class="menu-row"
+                    disabled={settlingBusy()}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setSettlingBusy(true);
+                      void props
+                        .onSettleRun({
+                          note: "",
+                          cleanupWorktree: Boolean(run().worktree_path),
+                          commitMessage: "",
+                        })
+                        .catch((err) =>
+                          props.onNotify?.(err instanceof Error ? err.message : "Mark done failed"),
+                        )
+                        .finally(() => setSettlingBusy(false));
+                    }}
+                  >
+                    <IconCheck size={13} />
+                    <span class="menu-row-label">{settlingBusy() ? "Finishing…" : "Mark Done"}</span>
+                    <kbd>{formatChord(props.keybinds?.settleFocused || "Alt+Shift+S")}</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void openSettlePopover();
+                    }}
+                  >
+                    <span class="menu-glyph">✓</span>
+                    <span class="menu-row-label">Done with note / commit…</span>
+                    <kbd>/settle</kbd>
+                  </button>
                   <Show when={props.onSnoozeRun}>
                     <button
                       type="button"
@@ -3636,8 +3484,122 @@ export function ThreadPane(props: ThreadPaneProps) {
                       }}
                     >
                       <IconClock size={13} />
-                      <span class="menu-row-label">Snooze thread</span>
+                      <span class="menu-row-label">Later (Snooze)</span>
                       <kbd>{formatChord(props.keybinds?.snoozeFocused || "Alt+Z")}</kbd>
+                    </button>
+                  </Show>
+                  <div class="menu-sep" />
+                  <Show when={props.onToggleInfoDrawer}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onToggleInfoDrawer?.();
+                      }}
+                    >
+                      <span class="menu-glyph">ⓘ</span>
+                      <span class="menu-row-label">Thread Info</span>
+                      <kbd>{formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}</kbd>
+                    </button>
+                  </Show>
+                  <Show when={steps().length >= 2}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setOutlineOpen(true);
+                      }}
+                    >
+                      <span class="menu-glyph">↕</span>
+                      <span class="menu-row-label">Jump to turn ({steps().length})</span>
+                    </button>
+                  </Show>
+                  <Show when={threadUsage().totalTok > 0}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setThreadUsageOpen(true);
+                        props.onRefreshUsage?.();
+                      }}
+                    >
+                      <span class="menu-glyph">%</span>
+                      <span class="menu-row-label">
+                        Context &amp; Usage{contextBudget().used > 0 ? ` (${contextBudget().pct}%)` : ""}
+                      </span>
+                    </button>
+                  </Show>
+                  <Show when={!props.projectFree && projCtx()?.verify_cmd}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      disabled={verifyBusy()}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        void runVerifyCheck();
+                      }}
+                    >
+                      <IconCheck size={13} />
+                      <span class="menu-row-label">
+                        {verifyBusy() ? "Running verify…" : "Run verify check"}
+                      </span>
+                      <kbd>/verify</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        const active = (run().verify_loop_max ?? 0) > 0;
+                        const nextMax = active ? 0 : 4;
+                        void api
+                          .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
+                          .then(() => {
+                            props.onNotify?.(
+                              active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
+                            );
+                            props.onRefreshDetail?.();
+                          })
+                          .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
+                      }}
+                    >
+                      <span class="menu-glyph">↻</span>
+                      <span class="menu-row-label">
+                        {(run().verify_loop_max ?? 0) > 0 ? "Disable verify loop" : "Loop until green (4×)"}
+                      </span>
+                      <kbd>/loop</kbd>
+                    </button>
+                  </Show>
+                  <Show when={composerText().trim().length > 0}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        stashCurrentDraft();
+                      }}
+                    >
+                      <span class="menu-glyph">⊡</span>
+                      <span class="menu-row-label">Stash current draft</span>
+                    </button>
+                  </Show>
+                  <Show when={canLiveSync() && props.onSyncRun}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      disabled={syncingNow()}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        if (syncingNow()) return;
+                        setSyncingNow(true);
+                        void Promise.resolve(props.onSyncRun?.()).finally(() => setSyncingNow(false));
+                      }}
+                    >
+                      <span class="menu-glyph">↻</span>
+                      <span class="menu-row-label">Sync from {sourceAppTag()}</span>
                     </button>
                   </Show>
                   <Show when={!props.projectFree}>
@@ -3678,60 +3640,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-row-label">Open Side Chat</span>
                     <kbd>{formatChord(props.keybinds?.sideChat || "Alt+S")}</kbd>
                   </button>
-                  <Show when={!props.zenFocused}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onCycleWidth();
-                      }}
-                    >
-                      <span class="menu-glyph">{WIDTH_LABELS[props.columnWidth]}</span>
-                      <span class="menu-row-label">Cycle column width</span>
-                      <kbd>{formatChord(props.keybinds?.cycleWidth || "Alt+R")}</kbd>
-                    </button>
-                    <Show when={props.isStacked}>
-                      <button
-                        type="button"
-                        class="menu-row"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          props.onExpel();
-                        }}
-                      >
-                        <span class="menu-glyph">↗</span>
-                        <span class="menu-row-label">Expel pane from stack</span>
-                        <kbd>{formatChord(props.keybinds?.expelPane || "Alt+E")}</kbd>
-                      </button>
-                    </Show>
-                    <Show when={!props.isStacked && props.canConsumeRight}>
-                      <button
-                        type="button"
-                        class="menu-row"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          props.onConsumeRight();
-                        }}
-                      >
-                        <span class="menu-glyph">⇳</span>
-                        <span class="menu-row-label">Stack right column</span>
-                        <kbd>{formatChord(props.keybinds?.consumeRight || "Alt+C")}</kbd>
-                      </button>
-                    </Show>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onSpawnRight();
-                      }}
-                    >
-                      <span class="menu-glyph">+</span>
-                      <span class="menu-row-label">New thread right</span>
-                      <kbd>{formatChord(props.keybinds?.newChat || "Alt+N")}</kbd>
-                    </button>
-                  </Show>
                   <Show when={props.onCollapseColumn}>
                     <button
                       type="button"
@@ -3742,22 +3650,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                       }}
                     >
                       <span class="menu-glyph">⇥</span>
-                      <span class="menu-row-label">Collapse to spine</span>
+                      <span class="menu-row-label">Minimize column</span>
                       <kbd>{formatChord(props.keybinds?.toggleCollapse || "Alt+M")}</kbd>
-                    </button>
-                  </Show>
-                  <Show when={props.onMinimizeToDock}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onMinimizeToDock?.();
-                      }}
-                    >
-                      <span class="menu-glyph">⊟</span>
-                      <span class="menu-row-label">Park thread</span>
-                      <kbd>{formatChord(props.keybinds?.minimizeToDock || "Alt+Shift+M")}</kbd>
                     </button>
                   </Show>
                   <button
@@ -4122,12 +4016,12 @@ export function ThreadPane(props: ThreadPaneProps) {
           displayTitle={displayTitle()}
           latestOutputText={latestOutputText()}
           lastStepId={steps().length > 0 ? steps()[steps().length - 1].step_id : ""}
-          peekingPr={peekingPr()}
+          peekingPr={null}
           onClose={() => setShipOpen(false)}
-          onPeekPr={(pr) => togglePeekPr(pr)}
+          onPeekPr={(pr) => openPr(pr)}
           onCreatedPr={(pr) => {
             setShipOpen(false);
-            setPeekingPr(pr);
+            openPr(pr);
           }}
           onStatusChange={(st) => setShipStatus(st)}
           onNotify={props.onNotify}
@@ -4574,10 +4468,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                               <InlinePrCard
                                 pr={pr()}
                                 dir={run().worktree_path || run().cwd || "."}
-                                active={Boolean(
-                                  peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
-                                )}
-                                onPeek={(p) => togglePeekPr(p, false)}
+                                active={false}
+                                onPeek={(p) => openPr(p)}
                               />
                             )}
                           </For>
@@ -4645,10 +4537,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                             }
                             props.onOpenThreadRef?.(refId);
                           }}
-                          onOpenPr={togglePeekPr}
+                          onOpenPr={openPr}
                           embedPrs={prsByStep().byStep.get(step().step_id) ?? EMPTY_ARR}
                           embedPrDir={run().worktree_path || run().cwd || "."}
-                          activePrKey={peekingPr() ? prCacheKey(peekingPr()!) : ""}
+                          activePrKey=""
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
                           onSubmitInlinePrompt={(formatted) => {
@@ -4948,10 +4840,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                                 <InlinePrCard
                                   pr={pr()}
                                   dir={run().worktree_path || run().cwd || "."}
-                                  active={Boolean(
-                                    peekingPr() && prCacheKey(peekingPr()!) === prCacheKey(pr()),
-                                  )}
-                                  onPeek={(p) => togglePeekPr(p, false)}
+                                  active={false}
+                                  onPeek={(p) => openPr(p)}
                                 />
                               )}
                             </For>
@@ -5178,103 +5068,64 @@ export function ThreadPane(props: ThreadPaneProps) {
           </button>
         </Show>
 
-        {/* T3-style Side Pull Request Peek Drawer (Checks, Overview, Merge, Diff, Open in Browser) */}
-        <Show
-          when={peekingPr()}
-          fallback={
-            <Show when={props.infoDrawerOpen}>
-              <Loading fallback={null}>
-                <ThreadInfoDrawer
-                  threadTitle={displayTitle()}
-                  isSideChat={Boolean(props.sideOf)}
-                  parentTitle={props.sideOf?.parentTitle}
-                  onJumpToParent={
-                    props.sideOf && props.onJumpToParent
-                      ? () => props.onJumpToParent?.(props.sideOf!.parentRunId)
-                      : undefined
-                  }
-                  dir={run().worktree_path || run().cwd || "."}
-                  branch={run().worktree_branch || diffStat()?.branch || shipStatus()?.branch || ""}
-                  diffStat={diffStat()}
-                  turnCount={props.detail.total_steps || steps().length}
-                  costLabel={threadUsage().costMicros > 0 ? fmtUsd(threadUsage().costMicros) : undefined}
-                  tokensLabel={
-                    threadUsage().inTok + threadUsage().outTok > 0
-                      ? `${fmtTok(threadUsage().inTok + threadUsage().outTok)} tok`
-                      : undefined
-                  }
-                  pendingActions={threadInfoPendingActions()}
-                  prs={allInfoPrs()}
-                  sideChats={props.sideChats ?? EMPTY_ARR}
-                  subagents={subagents()}
-                  nowMs={props.nowMs}
-                  projectFree={props.projectFree}
-                  hotkeyLabel={formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}
-                  onClose={() => props.onCloseInfoDrawer?.()}
-                  onPeekPr={(pr) => togglePeekPr(pr, true)}
-                  onCreatePr={() => {
-                    props.onCloseInfoDrawer?.();
-                    void openShipDrawer();
-                  }}
-                  onOpenSideChat={(id) => {
-                    props.onCloseInfoDrawer?.();
-                    props.onRestoreSideChat?.(id);
-                  }}
-                  onMinimizeSideChat={(id) => props.onMinimizeSpecificSideChat?.(id)}
-                  onNewSideChat={() => {
-                    props.onCloseInfoDrawer?.();
-                    props.onSpawnSideChat();
-                  }}
-                  onOpenSubagent={(id) => {
-                    props.onCloseInfoDrawer?.();
-                    props.onOpenSubagentColumn(id);
-                  }}
-                  onCancelSubagent={(id) => props.onCancelSubagent(id)}
-                  onOpenDiff={
-                    props.onOpenDiff
-                      ? (dir) => {
-                          props.onCloseInfoDrawer?.();
-                          props.onOpenDiff?.(dir);
-                        }
-                      : undefined
-                  }
-                />
-              </Loading>
-            </Show>
-          }
-        >
-          {(pr) => (
-            <Loading fallback={null}>
-              <PrPeekDrawer
-                pr={pr()}
-                dir={run().worktree_path || run().cwd || "."}
-                onClose={() => {
-                  setPeekingPr(null);
-                  setPeekFromInfo(false);
-                }}
-                onBackToInfo={
-                  peekFromInfo()
-                    ? () => {
-                        setPeekingPr(null);
-                        setPeekFromInfo(false);
-                        if (!props.infoDrawerOpen) props.onToggleInfoDrawer?.();
-                      }
-                    : undefined
-                }
-                onOpenDiffColumn={props.onOpenDiff}
-                onOpenRun={(runId) => {
-                  setPeekingPr(null);
-                  setPeekFromInfo(false);
-                  props.onOpenSubagentColumn(runId);
-                }}
-                onNotify={props.onNotify}
-                onFixCi={(prompt) => {
-                  setComposerText(prompt);
-                  props.onNotify?.("Prepared CI fix prompt in composer");
-                }}
-              />
-            </Loading>
-          )}
+        {/* Thread Info Side Drawer (PRs, Side Chats, Subagents) */}
+        <Show when={props.infoDrawerOpen}>
+          <Loading fallback={null}>
+            <ThreadInfoDrawer
+              threadTitle={displayTitle()}
+              isSideChat={Boolean(props.sideOf)}
+              parentTitle={props.sideOf?.parentTitle}
+              onJumpToParent={
+                props.sideOf && props.onJumpToParent
+                  ? () => props.onJumpToParent?.(props.sideOf!.parentRunId)
+                  : undefined
+              }
+              dir={run().worktree_path || run().cwd || "."}
+              branch={run().worktree_branch || diffStat()?.branch || shipStatus()?.branch || ""}
+              diffStat={diffStat()}
+              turnCount={props.detail.total_steps || steps().length}
+              costLabel={threadUsage().costMicros > 0 ? fmtUsd(threadUsage().costMicros) : undefined}
+              tokensLabel={
+                threadUsage().inTok + threadUsage().outTok > 0
+                  ? `${fmtTok(threadUsage().inTok + threadUsage().outTok)} tok`
+                  : undefined
+              }
+              pendingActions={threadInfoPendingActions()}
+              prs={allInfoPrs()}
+              sideChats={props.sideChats ?? EMPTY_ARR}
+              subagents={subagents()}
+              nowMs={props.nowMs}
+              projectFree={props.projectFree}
+              hotkeyLabel={formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}
+              onClose={() => props.onCloseInfoDrawer?.()}
+              onPeekPr={(pr) => openPr(pr)}
+              onCreatePr={() => {
+                props.onCloseInfoDrawer?.();
+                void openShipDrawer();
+              }}
+              onOpenSideChat={(id) => {
+                props.onCloseInfoDrawer?.();
+                props.onRestoreSideChat?.(id);
+              }}
+              onNewSideChat={() => {
+                props.onCloseInfoDrawer?.();
+                props.onSpawnSideChat();
+              }}
+              onOpenSubagent={(id) => {
+                props.onCloseInfoDrawer?.();
+                props.onOpenSubagentColumn(id);
+              }}
+              onCancelSubagent={(id) => props.onCancelSubagent(id)}
+              onOpenDiff={
+                props.onOpenDiff
+                  ? (dir) => {
+                      props.onCloseInfoDrawer?.();
+                      props.onOpenDiff?.(dir);
+                    }
+                  : undefined
+              }
+            />
+          </Loading>
         </Show>
       </div>
 
@@ -5735,12 +5586,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               rows={1}
               placeholder={
                 run().external_ref?.startsWith("t3code:")
-                  ? run().status === "running"
-                    ? "Live-synced from T3 Code (working…) · type to send a local Duet follow-up"
-                    : "Reply locally in Duet (T3 Code sync is read-only) · / for commands, @ for files"
+                  ? "Reply locally…"
                   : run().status === "running"
-                    ? "Queue your next message while agent works… (/settle, /ship, @file)"
-                    : "Message or steer… / for commands, @ for files, drop files or use mic"
+                    ? "Follow up…"
+                    : "Ask anything…"
               }
               value={composerText()}
               tags={composerTags()}
@@ -5857,7 +5706,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <span>↻ {run().verify_loop_max}</span>
                 </button>
               </Show>
-              <Show when={isActiveRun()}>
+              <Show when={isActiveRun() && (composerText().trim().length > 0 || composerTags().length > 0)}>
                 <button
                   type="button"
                   class={`composer-pill quiet ${followUpMode() === "steer" ? "tinted" : ""}`}
@@ -5872,16 +5721,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                 </button>
               </Show>
               <div class="spacer" />
-              <Show when={composerText().trim().length > 0}>
-                <button
-                  type="button"
-                  class="composer-pill quiet"
-                  title="Park current draft into composer stash"
-                  onClick={stashCurrentDraft}
-                >
-                  <span>Stash</span>
-                </button>
-              </Show>
               <Show when={stashItems().length > 0}>
                 <button
                   type="button"
@@ -5923,68 +5762,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onStatusChange={(st) => setVoiceInterim(st.interim)}
                 onError={(msg) => props.onNotify?.(msg)}
               />
-              <Show when={!props.projectFree && projCtx()?.verify_cmd}>
-                <div class="menu-anchor">
-                  <button
-                    type="button"
-                    class={`composer-pill quiet ${composerToolsOpen() ? "open" : ""}`}
-                    title="Verify & Loop tools (/verify · /loop)"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setComposerToolsOpen((v) => !v);
-                    }}
-                  >
-                    <IconCheck size={12} />
-                  </button>
-                  <Show when={composerToolsOpen()}>
-                    <div
-                      class="glass-menu composer-tools-pop"
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        class="menu-row"
-                        disabled={verifyBusy()}
-                        onClick={() => {
-                          setComposerToolsOpen(false);
-                          void runVerifyCheck();
-                        }}
-                      >
-                        <IconCheck size={12} />
-                        <span class="menu-row-label">
-                          {verifyBusy() ? "Running verify…" : "Run verify check"}
-                        </span>
-                        <kbd>/verify</kbd>
-                      </button>
-                      <button
-                        type="button"
-                        class={`menu-row ${(run().verify_loop_max ?? 0) > 0 ? "active" : ""}`}
-                        onClick={() => {
-                          setComposerToolsOpen(false);
-                          const active = (run().verify_loop_max ?? 0) > 0;
-                          const nextMax = active ? 0 : 4;
-                          void api
-                            .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
-                            .then(() => {
-                              props.onNotify?.(
-                                active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
-                              );
-                              props.onRefreshDetail?.();
-                            })
-                            .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
-                        }}
-                      >
-                        <span class="menu-glyph">↻</span>
-                        <span class="menu-row-label">
-                          {(run().verify_loop_max ?? 0) > 0 ? "Disable verify loop" : "Loop until green (4×)"}
-                        </span>
-                        <kbd>/loop</kbd>
-                      </button>
-                    </div>
-                  </Show>
-                </div>
-              </Show>
-              <Show when={threadUsage().totalTok > 0 || threadUsageOpen()}>
+              <Show when={(threadUsage().totalTok > 0 && contextBudget().pct >= 60) || threadUsageOpen()}>
                 <div class="menu-anchor">
                   <button
                     type="button"
@@ -6191,30 +5969,6 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           </form>
         </div>
-
-      {/* Collapsible T3 Code-style Thread Terminal Drawer (Ctrl+J) */}
-      <Show when={termDrawerOpen() && !props.overviewMode}>
-        <Loading fallback={<div class="t3-term-drawer-loading"><span class="mini-spinner" /><span>Loading terminal…</span></div>}>
-          <ThreadTerminalDrawer
-            threadId={run().id}
-            cwd={run().worktree_path || run().cwd || "."}
-            focused={props.focused}
-            overviewMode={props.overviewMode}
-            onClose={() => {
-              setTermDrawerOpen(false);
-              saveThreadDrawerOpen(run().id, false);
-              requestAnimationFrame(() => focusComposerTextarea());
-            }}
-            onSendToComposer={(snippet) => {
-              setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`));
-              requestAnimationFrame(() => focusComposerTextarea());
-            }}
-            onOpenFileRef={props.onOpenFileRef}
-            onPopOutToColumn={props.onPopOutTerminal}
-            onRunningCountChange={setTermDrawerRunningCount}
-          />
-        </Loading>
-      </Show>
 
       {/* Floating Text-Selection Popover on Assistant Responses */}
       <Show when={selectionPop()}>

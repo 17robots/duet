@@ -3,10 +3,10 @@ import type { BroadcastTarget } from "./BroadcastModal";
 import type { ContextMenuState } from "./ContextMenu";
 import type { ImportCategory, ImportInitialSource } from "./ImportModal";
 import type { KeybindActionId, KeybindMap } from "./keybinds";
-import type { BuiltinSlashCommand, ContextTag } from "./MentionMenu";
-import type { ComparePresetItem } from "./QuickLaunchModal";
+import type { BuiltinSlashCommand } from "./MentionMenu";
+import type { PrReference } from "./PrCard";
 import type { SettingsTabId } from "./SettingsModal";
-import type { DraftState, WsModelPref } from "./stripState";
+import type { ComparePresetItem, DraftState, WsModelPref } from "./stripState";
 import type { AppearancePrefs } from "./themes";
 import type {
   AppSettings,
@@ -74,8 +74,6 @@ export interface AppContextValue {
   focusedCol: Accessor<StripColumn | null | undefined>;
   focusedColId: Accessor<string>;
   recentRunIds: Accessor<string[]>;
-  recentSelectedIdx: Accessor<number>;
-  setRecentSelectedIdx: Setter<number>;
   liveStatusById: Accessor<Record<string, string>>;
   zenFocusMode: Accessor<boolean>;
   setZenFocusMode: Setter<boolean>;
@@ -92,47 +90,15 @@ export interface AppContextValue {
   setDraftAttachPulse: Setter<Record<string, number>>;
   draftVoiceInterim: Accessor<Record<string, string>>;
   setDraftVoiceInterim: Setter<Record<string, string>>;
-
-  // Quick Launch state
-  quickLaunchOpen: Accessor<boolean>;
-  setQuickLaunchOpen: Setter<boolean>;
-  quickLaunchWs: Accessor<string>;
-  quickLaunchPrompt: Accessor<string>;
-  setQuickLaunchPrompt: Setter<string>;
-  quickLaunchTags: Accessor<ContextTag[]>;
-  setQuickLaunchTags: Setter<ContextTag[]>;
-  quickLaunchProvider: Accessor<string>;
-  setQuickLaunchProvider: Setter<string>;
-  quickLaunchModel: Accessor<string>;
-  setQuickLaunchModel: Setter<string>;
-  quickLaunchMode: Accessor<string>;
-  setQuickLaunchMode: Setter<string>;
-  quickLaunchEffort: Accessor<string>;
-  setQuickLaunchEffort: Setter<string>;
-  quickLaunchWorktree: Accessor<boolean>;
-  setQuickLaunchWorktree: Setter<boolean>;
-  quickLaunchBackground: Accessor<boolean>;
-  setQuickLaunchBackground: Setter<boolean>;
-  quickLaunchSending: Accessor<boolean>;
-  quickCompareMode: Accessor<boolean>;
-  setQuickCompareMode: Setter<boolean>;
-  quickCompareKeys: Accessor<string[]>;
-  setQuickCompareKeys: Setter<string[]>;
-  quickRaceWorktree: Accessor<boolean>;
-  setQuickRaceWorktree: Setter<boolean>;
-  quickRaceAutoVerify: Accessor<boolean>;
-  setQuickRaceAutoVerify: Setter<boolean>;
   comparePresets: Accessor<ComparePresetItem[]>;
 
   // Modal & overlay state
   modalOpen: Accessor<boolean>;
   setModalOpen: Setter<boolean>;
-  modalMode: Accessor<"palette" | "lab">;
-  setModalMode: Setter<"palette" | "lab">;
+  modalMode: Accessor<"palette" | "threads">;
+  setModalMode: Setter<"palette" | "threads">;
   quickSnoozeTarget: Accessor<QuickSnoozeTarget | null>;
   setQuickSnoozeTarget: Setter<QuickSnoozeTarget | null>;
-  shortcutsOpen: Accessor<boolean>;
-  setShortcutsOpen: Setter<boolean>;
   projectCreatorOpen: Accessor<boolean>;
   setProjectCreatorOpen: Setter<boolean>;
   projectCreatorTab: Accessor<"open" | "create" | "clone">;
@@ -141,10 +107,6 @@ export interface AppContextValue {
   setImportModalOpen: Setter<boolean>;
   importModalSource: Accessor<ImportInitialSource | undefined>;
   importModalCategory: Accessor<ImportCategory | undefined>;
-  openThreadOpen: Accessor<boolean>;
-  setOpenThreadOpen: Setter<boolean>;
-  openThreadQuery: Accessor<string>;
-  openThreadTab: Accessor<"all" | "working" | "settled" | "external">;
   connectModalOpen: Accessor<boolean>;
   setConnectModalOpen: Setter<boolean>;
   settingsOpen: Accessor<boolean>;
@@ -167,12 +129,6 @@ export interface AppContextValue {
   setGuestShareTarget: Setter<{ runId: string; title: string } | null>;
   welcomeOpen: Accessor<boolean>;
   setWelcomeOpen: Setter<boolean>;
-  recentOverlayOpen: Accessor<boolean>;
-  setRecentOverlayOpen: Setter<boolean>;
-  deviceHubOpen: Accessor<boolean>;
-  setDeviceHubOpen: Setter<boolean>;
-  floatingPreviewUrl: Accessor<string | null>;
-  setFloatingPreviewUrl: Setter<string | null>;
   reconnectVisible: Accessor<boolean>;
   reconnectQueuedCount: Accessor<number>;
   retryReconnect: () => void;
@@ -186,9 +142,6 @@ export interface AppContextValue {
   workspaceDirOf: (ws: string) => string;
   rememberWsModelPref: (ws: string, patch: Partial<WsModelPref>) => void;
   executeSlashCommand: (cmd: BuiltinSlashCommand, arg: string, parentRunId?: string, ws?: string) => void;
-  selectQuickLaunchWs: (ws: string) => void;
-  toggleComparePreset: (key: string) => void;
-  submitQuickLaunch: (keepOpen: boolean) => Promise<void> | void;
   jumpToRun: (run: RunRecord) => void;
   jumpToNextFlowThread: (runId: string) => void;
   goHome: () => void;
@@ -197,9 +150,7 @@ export interface AppContextValue {
   goToWorkspace: (ws: string) => void;
   switchWorkspacePalette: (ws: string) => void;
   toggleCollapseColumn: (colId: string, ws?: string) => void;
-  minimizeThreadToDock: (pid: string, ws?: string) => void;
-  minimizeSideChat: (pid: string, ws?: string) => void;
-  openQuickLaunch: (ws: string) => void;
+  spawnRaceDraft: (ws?: string) => void;
   reopenLastClosed: () => void;
   jumpToNextAttention: () => void;
   approveFocusedGate: (andNext: boolean) => Promise<void> | void;
@@ -215,7 +166,9 @@ export interface AppContextValue {
   toggleFocusedThreadTerminal: () => void;
   spawnFilesColumn: (ws?: string, dir?: string, initialPath?: string, initialLine?: number) => void;
   spawnDiffColumn: (ws?: string, dir?: string) => void;
+  spawnPrColumn: (pr: PrReference, dir?: string, ws?: string, sourceRunId?: string, afterColId?: string) => void;
   spawnPreviewColumn: () => void;
+  spawnDeviceColumn: (ws?: string) => void;
   spawnImageColumn: (url: string, name: string) => void;
   retargetDraftWorkspace: (rid: string, colId: string, fromWs: string, targetWs: string) => void;
   launchDraftInPlace: (colId: string, rid: string, ws: string) => Promise<void> | void;
@@ -235,7 +188,6 @@ export interface AppContextValue {
   handleThreadsImported: (runsInfo: ImportedRunInfo[], openInStrip: boolean) => void;
   openRunByExternalRef: (extRef: string) => void;
   handleImportAndOpen: (info: ImportedRunInfo) => void;
-  triggerOpenThread: (q: string, tab: "all" | "working" | "settled" | "external") => void;
   openRunStackedBelow: (run: RunRecord) => void;
   updateAppearance: (patch: Partial<AppearancePrefs>) => void;
   toggleNotify: (enabled: boolean) => void;

@@ -11,23 +11,14 @@ import {
   IconSearch,
   IconWrapText,
 } from "./icons";
-import { RichText } from "./markdown";
-import { fetchPrInspectCached, getCachedPr, prCacheKey } from "./PrCard";
 import {
   AutoCollapsedDiffNotice,
   type DiffFileChunk,
   DiffInlineCommentForm,
-  PrCheckPill,
   PrDiffStat,
-  Spinner,
   computeLocBreakdown,
-  extractNamedStrings,
   isAutoCollapsedChunk,
-  prInboxChecksTone,
-  prRefFromSummary,
-  prSummaryChecksCounts,
   splitDiffByFile,
-  togglePrFileViewedOptimistic,
   windowDiffRows,
 } from "./PrShared";
 import { safeHttpUrl } from "./urlSafety";
@@ -42,9 +33,6 @@ import type {
   GitSyncStatusResponse,
   JjStatusResponse,
   MergeWorktreeResponse,
-  PrChecksResponse,
-  PrDetailResponse,
-  PrListResponse,
   VcsShipStatusResponse,
 } from "./types";
 
@@ -1087,7 +1075,7 @@ type DiffScope = "uncommitted" | "commits" | "base_vs_head";
 export function DiffPane(props: DiffPaneProps) {
   const paneUid = `dp-${++diffPaneUidCounter}`;
   const cardDomId = (file: string) => `${paneUid}-diff-card-${encodeURIComponent(file)}`;
-  const [tab, setTab] = createSignal<"jj" | "diff" | "prs" | "checkpoints" | "radar">("diff");
+  const [tab, setTab] = createSignal<"jj" | "diff" | "checkpoints" | "radar">("diff");
   const [radar, setRadar] = createSignal<ConflictRadarResponse | null>(null);
   const [radarLoading, setRadarLoading] = createSignal(false);
   const [mergingRunId, setMergingRunId] = createSignal("");
@@ -1101,18 +1089,8 @@ export function DiffPane(props: DiffPaneProps) {
   const [git, setGit] = createSignal<GitOverviewResponse | null>(null);
   const [selectedFile, setSelectedFile] = createSignal("");
   const [fileDiff, setFileDiff] = createSignal("");
-  const [prs, setPrs] = createSignal<PrListResponse | null>(null);
-  const [selectedPr, setSelectedPr] = createSignal<PrDetailResponse | null>(null);
-  const [prViewed, setPrViewed] = createSignal<Set<string>>(new Set());
-  const [prChecks, setPrChecks] = createSignal<PrChecksResponse | null>(null);
-  const [showFailedLogs, setShowFailedLogs] = createSignal(false);
-  const [rerunningCi, setRerunningCi] = createSignal(false);
-  const [ciMsg, setCiMsg] = createSignal("");
   const [gitLoading, setGitLoading] = createSignal(false);
   const [jjLoading, setJjLoading] = createSignal(false);
-  const [prsLoading, setPrsLoading] = createSignal(false);
-  const [openingPrNum, setOpeningPrNum] = createSignal("");
-  const [prDetailLoading, setPrDetailLoading] = createSignal(false);
   const [fileActBusy, setFileActBusy] = createSignal(false);
   const [confirmDiscardFile, setConfirmDiscardFile] = createSignal("");
   const [fileActMsg, setFileActMsg] = createSignal("");
@@ -1146,7 +1124,6 @@ export function DiffPane(props: DiffPaneProps) {
   const [showFileTree, setShowFileTree] = createSignal(true);
   const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(new Set());
   const [expandedFiles, setExpandedFiles] = createSignal<Set<string>>(new Set());
-  const [expandedPrFiles, setExpandedPrFiles] = createSignal<Set<string>>(new Set());
   const [fileCommentOpen, setFileCommentOpen] = createSignal<string | null>(null);
   const [fileCommentNote, setFileCommentNote] = createSignal("");
   const [copiedPath, setCopiedPath] = createSignal("");
@@ -1611,7 +1588,7 @@ export function DiffPane(props: DiffPaneProps) {
     if (auditBusy()) return;
     setAuditBusy(true);
     try {
-      const diffText = tab() === "prs" && selectedPr() ? selectedPr()!.diff : activeDiffText();
+      const diffText = activeDiffText();
       const res = await api.diffAudit({ dir: props.dir, diff: diffText });
       setAuditRes(res);
       const initChecked: Record<number, boolean> = {};
@@ -1724,94 +1701,7 @@ export function DiffPane(props: DiffPaneProps) {
     }
   };
 
-  let prsLoadSeq = 0;
-  let openPrSeq = 0;
   let fileDiffSeq = 0;
-
-  const loadPrs = async (force = false) => {
-    const seq = ++prsLoadSeq;
-    const dir = props.dir;
-    setPrsLoading(true);
-    try {
-      const res = await api.prsList(dir, force);
-      if (seq !== prsLoadSeq || props.dir !== dir) return;
-      setPrs(res);
-    } catch {
-      if (seq !== prsLoadSeq || props.dir !== dir) return;
-      setPrs({ available: false, error: "Failed to query pull requests", prs: [] });
-    } finally {
-      if (seq === prsLoadSeq) setPrsLoading(false);
-    }
-  };
-
-  const openPr = async (num: string, force = false) => {
-    const seq = ++openPrSeq;
-    const dir = props.dir;
-    const summaryMatch = prs()?.prs.find((p) => String(p.number) === String(num));
-    const prRef = summaryMatch
-      ? prRefFromSummary(summaryMatch)
-      : { url: "", repo: "", number: String(num) };
-    setOpeningPrNum(String(num));
-    setPrDetailLoading(true);
-    setCiMsg("");
-    setShowFailedLogs(false);
-    setExpandedPrFiles(new Set<string>());
-    try {
-      const [detail, viewedRes, inspectRes, checksRes] = await Promise.all([
-        api.prDetail(num, dir),
-        api.prViewedGet(num, dir).catch(() => ({ pr_number: num, files: [] as string[] })),
-        fetchPrInspectCached(prRef, dir, { force }).catch(() => null),
-        api.prChecks(num, dir).catch(() => null),
-      ]);
-      if (seq !== openPrSeq || props.dir !== dir) return;
-      setSelectedPr(detail);
-      setPrViewed(new Set(viewedRes.files));
-      if (checksRes) {
-        setPrChecks(checksRes);
-      } else if (inspectRes && inspectRes.ok) {
-        setPrChecks({
-          ok: true,
-          pr_number: String(num),
-          checks: inspectRes.checks,
-          failed_logs: inspectRes.failed_logs,
-        });
-      } else {
-        setPrChecks(null);
-      }
-    } catch {
-      if (seq !== openPrSeq || props.dir !== dir) return;
-      if (!selectedPr()) setSelectedPr(null);
-    } finally {
-      if (seq === openPrSeq) {
-        setOpeningPrNum("");
-        setPrDetailLoading(false);
-      }
-    }
-  };
-
-  const togglePrFileViewed = (prNum: string, filePath: string) =>
-    togglePrFileViewedOptimistic(prNum, props.dir, filePath, prViewed, setPrViewed);
-
-  const handleRerunFailedCi = async (prNum: string) => {
-    if (rerunningCi()) return;
-    setRerunningCi(true);
-    setCiMsg("");
-    try {
-      const res = await api.prRerunFailed(prNum, props.dir);
-      setCiMsg(res.ok ? res.message || "Re-triggered failed CI jobs" : res.error || "Rerun failed");
-      const fresh = await api.prChecks(prNum, props.dir).catch(() => null);
-      if (fresh) setPrChecks(fresh);
-      const summaryMatch = prs()?.prs.find((p) => String(p.number) === String(prNum));
-      const prRef = summaryMatch
-        ? prRefFromSummary(summaryMatch)
-        : { url: selectedPr()?.url || "", repo: "", number: String(prNum) };
-      void fetchPrInspectCached(prRef, props.dir, { force: true });
-    } catch (err) {
-      setCiMsg(err instanceof Error ? err.message : "CI rerun failed");
-    } finally {
-      setRerunningCi(false);
-    }
-  };
 
   const selectChangedFile = async (path: string) => {
     const seq = ++fileDiffSeq;
@@ -1912,8 +1802,6 @@ export function DiffPane(props: DiffPaneProps) {
     () => props.dir,
     () => {
       // Invalidate any in-flight requests from the previous directory and clear stale state
-      prsLoadSeq++;
-      openPrSeq++;
       fileDiffSeq++;
       syncStatusSeq++;
       commitsListSeq++;
@@ -1924,10 +1812,6 @@ export function DiffPane(props: DiffPaneProps) {
       setJjFeedback(null);
       setSyncFeedback(null);
       setSyncStatus(null);
-      setPrs(null);
-      setSelectedPr(null);
-      setPrChecks(null);
-      setPrViewed(new Set<string>());
       setBranchesData(null);
       setBranchMsg("");
       setShipStatus(null);
@@ -1938,7 +1822,6 @@ export function DiffPane(props: DiffPaneProps) {
       setFileDiff("");
       setCollapsedFiles(new Set<string>());
       setExpandedFiles(new Set<string>());
-      setExpandedPrFiles(new Set<string>());
       setDiffScope("uncommitted");
       setSelectedCommitSha("");
       setScopedDiff("");
@@ -1949,13 +1832,6 @@ export function DiffPane(props: DiffPaneProps) {
   );
 
   const reviewInChat = () => {
-    if (tab() === "prs" && selectedPr()) {
-      const pr = selectedPr()!;
-      props.onSpawnChatWithPrompt(
-        `Review PR #${pr.number}: "${pr.title}" (${pr.head_ref} -> ${pr.base_ref}):\n\n\`\`\`diff\n${pr.diff.slice(0, 8000)}\n\`\`\``,
-      );
-      return;
-    }
     const diff = activeDiffText().slice(0, 8000);
     if (tab() === "jj") {
       props.onSpawnChatWithPrompt(
@@ -2009,18 +1885,16 @@ export function DiffPane(props: DiffPaneProps) {
       <header class="tp-header">
         <div class="tp-header-left">
           <span class={`status-pill ${tab() === "jj" ? "st-running" : "st-ok"}`}>
-            {tab() === "jj" ? "jj" : "Git / PR"}
+            {tab() === "jj" ? "jj" : "Git Diff"}
           </span>
           <span class="tp-title">
             {tab() === "jj"
               ? jj()?.current_change_id
                 ? `Change · ${jj()!.current_change_id}`
                 : "Jujutsu Changes"
-              : tab() === "prs" && selectedPr()
-                ? `#${selectedPr()!.number} ${selectedPr()!.title}`
-                : git()?.branch
-                  ? `Branch · ${git()!.branch}`
-                  : "Repository Diff"}
+              : git()?.branch
+                ? `Branch · ${git()!.branch}`
+                : "Repository Diff"}
           </span>
           <Show when={tab() === "jj" && jj()?.op_id}>
             <span class="tp-tag wt-tag">op {jj()!.op_id}</span>
@@ -2089,8 +1963,8 @@ export function DiffPane(props: DiffPaneProps) {
               onClick={(e) => {
                 e.stopPropagation();
                 if (tab() === "jj") void loadJj(selectedRev(), false);
-                else if (tab() === "diff") void loadGit();
-                else void loadPrs();
+                else if (tab() === "radar") void loadRadar();
+                else void loadGit();
               }}
             >
               ↻
@@ -2189,16 +2063,6 @@ export function DiffPane(props: DiffPaneProps) {
         >
           Git Diff
         </button>
-        <button
-          type="button"
-          class={`diff-tab ${tab() === "prs" ? "active" : ""}`}
-          onClick={() => {
-            setTab("prs");
-            if (!prs()) void loadPrs();
-          }}
-        >
-          Pull Requests
-        </button>
         <Show when={(props.checkpoints?.length ?? 0) > 0}>
           <button
             type="button"
@@ -2252,29 +2116,6 @@ export function DiffPane(props: DiffPaneProps) {
           <span class="tp-tag" title="Files marked reviewed">
             ✓ {reviewedCount()}/{git()!.changed.length}
           </span>
-        </Show>
-        <Show when={tab() === "prs"}>
-          <button
-            type="button"
-            class="mini-btn pr-inline-spinner-btn"
-            disabled={prsLoading() || prDetailLoading()}
-            title="Refresh pull requests & CI checks"
-            onClick={() => {
-              const cur = selectedPr();
-              if (cur) void openPr(cur.number, true);
-              else void loadPrs(true);
-            }}
-          >
-            <Show when={prsLoading() || prDetailLoading()} fallback="↻">
-              <Spinner size={11} />
-            </Show>
-            <span>{prsLoading() || prDetailLoading() ? "Refreshing…" : "Refresh"}</span>
-          </button>
-        </Show>
-        <Show when={tab() === "prs" && selectedPr()}>
-          <button type="button" class="mini-btn" onClick={() => setSelectedPr(null)}>
-            ← All PRs
-          </button>
         </Show>
       </div>
 
@@ -2556,7 +2397,6 @@ export function DiffPane(props: DiffPaneProps) {
                     if (res.ok) {
                       setShipPrTitle("");
                       void loadShip();
-                      void loadPrs();
                     }
                   } catch (err) {
                     setShipFeedback({
@@ -3486,311 +3326,7 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </Show>
 
-      {/* Tab 2: GitHub Pull Requests */}
-      <Show when={tab() === "prs"}>
-        <div class="diff-body">
-          <Show
-            when={!selectedPr()}
-            fallback={
-              <Show when={selectedPr()}>
-                {(pr) => (
-                  <div class="pr-detail-wrap">
-                    <div class="pr-detail-head">
-                      <div class="pr-detail-title" style="display:flex;align-items:center;gap:8px;">
-                        <span>#{pr().number} {pr().title}</span>
-                        <Show when={prDetailLoading()}>
-                          <Spinner size={12} label="Refreshing pull request" />
-                        </Show>
-                      </div>
-                      <div class="pr-detail-meta">
-                        <span class="status-pill st-ok">{pr().state}</span>
-                        <span class="tp-tag">
-                          {pr().head_ref} → {pr().base_ref}
-                        </span>
-                        <span class="tp-tag">@{pr().author}</span>
-                        <Show when={safeHttpUrl(pr().url)}>
-                          <a
-                            class="pr-ext-link"
-                            href={safeHttpUrl(pr().url)!}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            GitHub ↗
-                          </a>
-                        </Show>
-                      </div>
-                    </div>
-                    <Show when={pr().body}>
-                      <div class="pr-desc-box">
-                        <RichText text={pr().body} />
-                      </div>
-                    </Show>
-
-                    <div class="pr-review-bar">
-                      <button
-                        type="button"
-                        class="mini-btn active"
-                        onClick={() =>
-                          props.onSpawnChatWithPrompt(
-                            `Review PR #${pr().number} (${pr().title}) from \`${pr().head_ref}\` into \`${pr().base_ref}\`. Summarize the architecture, highlight bugs/regressions/security risks, and group files by priority.\n\n\`\`\`diff\n${pr().diff.slice(0, 14000)}\n\`\`\``,
-                          )
-                        }
-                      >
-                        AI Review Guide
-                      </button>
-                      <Show when={(prChecks()?.checks.length ?? 0) > 0}>
-                        <div class="pr-checks-pills">
-                          <For each={prChecks()!.checks} keyed={(c) => c.name}>
-                            {(chk) => <PrCheckPill check={chk()} />}
-                          </For>
-                        </div>
-                      </Show>
-                      <Show when={prChecks()?.failed_logs}>
-                        <button
-                          type="button"
-                          class="mini-btn"
-                          onClick={() => setShowFailedLogs((v) => !v)}
-                        >
-                          {showFailedLogs() ? "Hide CI Logs" : "Failed Logs"}
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-btn pr-inline-spinner-btn"
-                          disabled={rerunningCi()}
-                          onClick={() => void handleRerunFailedCi(pr().number)}
-                        >
-                          <Show when={rerunningCi()} fallback="↻">
-                            <Spinner size={11} />
-                          </Show>
-                          <span>{rerunningCi() ? "Rerunning…" : "Rerun Failed"}</span>
-                        </button>
-                      </Show>
-                    </div>
-                    <Show when={ciMsg()}>
-                      <div class="pr-ci-msg">{ciMsg()}</div>
-                    </Show>
-                    <Show when={showFailedLogs() && prChecks()?.failed_logs}>
-                      <pre class="pr-failed-logs">{prChecks()!.failed_logs}</pre>
-                    </Show>
-
-                    {(() => {
-                      const chunks = createMemo(() => splitDiffByFile(pr().diff));
-                      const viewedCnt = createMemo(() =>
-                        chunks().filter((c) => prViewed().has(c.file)).length,
-                      );
-                      return (
-                        <Show
-                          when={chunks().length > 0}
-                          fallback={
-                            <UnifiedDiffView
-                              diff={pr().diff}
-                              mode={diffMode()}
-                              wrapLines={wrapLines()}
-                              onCommentLine={handleLineComment}
-                              onQueueComment={handleQueueComment}
-                            />
-                          }
-                        >
-                          <div class="pr-viewed-bar">
-                            <span class="tp-tag">
-                              {viewedCnt()} / {chunks().length} files viewed
-                            </span>
-                            <div class="pr-viewed-track">
-                              <div
-                                class="pr-viewed-fill"
-                                style={{
-                                  transform: `scaleX(${Math.max(0, Math.min(1, viewedCnt() / Math.max(1, chunks().length)))})`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                          <div class="pr-file-cards">
-                            <For each={chunks()} keyed={(c) => c.file}>
-                              {(chunk) => {
-                                const isViewed = () => prViewed().has(chunk().file);
-                                const isAutoCollapsed = () =>
-                                  isAutoCollapsedChunk(chunk()) && !expandedPrFiles().has(chunk().file);
-                                return (
-                                  <div
-                                    class={`pr-file-card ${isViewed() ? "viewed" : ""}`}
-                                    style="content-visibility:auto;contain-intrinsic-size:auto 240px;"
-                                  >
-                                    <div class="pr-file-head">
-                                      <span class="pr-file-name">{chunk().file}</span>
-                                      <PrDiffStat additions={chunk().additions} deletions={chunk().deletions} />
-                                      <span class="spacer" />
-                                      <button
-                                        type="button"
-                                        class="mini-btn"
-                                        onClick={() => copyFilePath(chunk().file)}
-                                      >
-                                        {copiedPath() === chunk().file ? "Copied" : "Copy path"}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        class="mini-btn"
-                                        onClick={() => openFileInEditor(chunk().file)}
-                                      >
-                                        Editor ↗
-                                      </button>
-                                      <label class="pr-viewed-check">
-                                        <input
-                                          type="checkbox"
-                                          checked={isViewed()}
-                                          onChange={() =>
-                                            void togglePrFileViewed(pr().number, chunk().file)
-                                          }
-                                        />
-                                        <span>Viewed</span>
-                                      </label>
-                                    </div>
-                                    <Show when={!isViewed()}>
-                                      <Show
-                                        when={!isAutoCollapsed()}
-                                        fallback={
-                                          <AutoCollapsedDiffNotice
-                                            chunk={chunk()}
-                                            onExpand={() =>
-                                              setExpandedPrFiles((prev) => {
-                                                const next = new Set(prev);
-                                                next.add(chunk().file);
-                                                return next;
-                                              })
-                                            }
-                                          />
-                                        }
-                                      >
-                                        <UnifiedDiffView
-                                          diff={chunk().diff}
-                                          fileHint={chunk().file}
-                                          mode={diffMode()}
-                                          wrapLines={wrapLines()}
-                                          onCommentLine={handleLineComment}
-                                          onQueueComment={handleQueueComment}
-                                        />
-                                      </Show>
-                                    </Show>
-                                  </div>
-                                );
-                              }}
-                            </For>
-                          </div>
-                        </Show>
-                      );
-                    })()}
-                  </div>
-                )}
-              </Show>
-            }
-          >
-            <Show
-              when={prs()}
-              fallback={
-                <div class="files-empty" style="display:inline-flex;align-items:center;gap:8px;justify-content:center;width:100%;">
-                  <Spinner size={14} />
-                  <span class="shimmer-text">Loading pull requests…</span>
-                </div>
-              }
-            >
-              {(res) => (
-                <Show
-                  when={!res().error}
-                  fallback={
-                    <div class="pr-empty-note">
-                      <strong>Pull Requests unavailable in this directory</strong>
-                      <p>{res().error}</p>
-                      <span>Local diffs and commits work in the jj / Git Diff tabs.</span>
-                    </div>
-                  }
-                >
-                  <Show
-                    when={res().prs.length > 0}
-                    fallback={<div class="files-empty">No open pull requests in this repo.</div>}
-                  >
-                    <Show when={openingPrNum()}>
-                      <div
-                        style="display:flex;align-items:center;gap:8px;padding:7px 10px;margin-bottom:8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);font-size:12px;"
-                      >
-                        <Spinner size={12} />
-                        <span class="shimmer-text">Loading PR #{openingPrNum()} diff &amp; checks…</span>
-                      </div>
-                    </Show>
-                    <div class="pr-list">
-                      <For each={res().prs} keyed={(p) => p.number}>
-                        {(pr) => {
-                          const ref = () => prRefFromSummary(pr());
-                          const cached = () => getCachedPr(prCacheKey(ref()));
-                          const tone = () => prInboxChecksTone(cached(), pr());
-                          const counts = () => prSummaryChecksCounts(cached(), pr());
-                          const labels = () =>
-                            extractNamedStrings((pr() as { labels?: unknown }).labels, "name");
-                          const isOpening = () => openingPrNum() === String(pr().number);
-                          return (
-                            <button
-                              type="button"
-                              class="pr-card"
-                              disabled={Boolean(openingPrNum()) && !isOpening()}
-                              onClick={() => void openPr(pr().number)}
-                            >
-                              <div class="pr-card-top">
-                                <span class="pr-num">#{pr().number}</span>
-                                <span class="pr-title">{pr().title}</span>
-                                <Show when={isOpening()}>
-                                  <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--accent);">
-                                    <Spinner size={11} />
-                                    <span>Loading…</span>
-                                  </span>
-                                </Show>
-                                <Show when={pr().is_draft}>
-                                  <span class="tp-tag">Draft</span>
-                                </Show>
-                                <Show when={tone() !== "none"}>
-                                  <span
-                                    class={`conn-badge ${tone() === "passing" ? "ok" : tone() === "failing" ? "err" : "warn"}`}
-                                    style="display:inline-flex;align-items:center;gap:4px;"
-                                  >
-                                    <Show when={tone() === "running"}>
-                                      <Spinner size={10} />
-                                    </Show>
-                                    <span>
-                                      {tone() === "passing"
-                                        ? counts().total > 0
-                                          ? `✓ ${counts().passed}/${counts().total}`
-                                          : "✓ Passing"
-                                        : tone() === "failing"
-                                          ? counts().failed > 0
-                                            ? `✕ ${counts().failed} failed`
-                                            : "✕ Failing"
-                                          : counts().total > 0
-                                            ? `${counts().passed}/${counts().total} running`
-                                            : "Running"}
-                                    </span>
-                                  </span>
-                                </Show>
-                                <For each={labels().slice(0, 2)}>
-                                  {(lbl) => <span class="tp-tag">{lbl}</span>}
-                                </For>
-                              </div>
-                              <div class="pr-card-sub">
-                                <span>
-                                  {pr().head_ref} → {pr().base_ref}
-                                </span>
-                                <span>@{pr().author}</span>
-                              </div>
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </div>
-                  </Show>
-                </Show>
-              )}
-            </Show>
-          </Show>
-        </div>
-      </Show>
-
-      {/* Tab 3: Turn Checkpoint Diff Scrubber */}
+      {/* Tab 2: Turn Checkpoint Diff Scrubber */}
       <Show when={tab() === "checkpoints"}>
         <div class="diff-body">
           {(() => {

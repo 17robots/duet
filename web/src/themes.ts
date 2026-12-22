@@ -102,7 +102,6 @@ export const ALL_WIDTH_PRESETS: Array<{
 const VALID_WIDTHS = new Set<ColumnWidthPreset>(["narrow", "half", "wide", "full"]);
 
 export type ReadingWidthMode = "t3" | "balanced" | "wide";
-export type AutoParkHours = 0 | 6 | 24 | 72;
 
 export interface AppearancePrefs {
   theme: ThemeId;
@@ -115,7 +114,6 @@ export interface AppearancePrefs {
   centerFocused: CenterFocusedMode;
   columnGaps: ColumnGapsMode;
   readingWidth: ReadingWidthMode;
-  autoParkHours: AutoParkHours;
 
   // Extended visual studio, typography, composer, triage, localization & guard prefs
   appearanceMode?: AppearanceMode;
@@ -374,10 +372,6 @@ export function loadAppearance(): AppearancePrefs {
         parsed.readingWidth === "balanced" || parsed.readingWidth === "wide"
           ? parsed.readingWidth
           : "t3";
-      const validAutoPark: AutoParkHours =
-        parsed.autoParkHours === 6 || parsed.autoParkHours === 24 || parsed.autoParkHours === 72
-          ? parsed.autoParkHours
-          : 0;
 
       const out: AppearancePrefs = {
         theme: validTheme,
@@ -390,7 +384,6 @@ export function loadAppearance(): AppearancePrefs {
         centerFocused: validCenter,
         columnGaps: validGaps,
         readingWidth: validReading,
-        autoParkHours: validAutoPark,
       };
 
       if (
@@ -522,7 +515,6 @@ export function loadAppearance(): AppearancePrefs {
     centerFocused: "on-overflow",
     columnGaps: "default",
     readingWidth: "t3",
-    autoParkHours: 0,
   };
 }
 

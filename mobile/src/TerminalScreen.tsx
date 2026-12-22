@@ -142,6 +142,8 @@ export function TerminalScreen({
   workspaceDirsRef.current = workspaceDirs;
   const initialCwdRef = useRef(initialCwd);
   initialCwdRef.current = initialCwd;
+  const onCloseDrawerRef = useRef(onCloseDrawer);
+  onCloseDrawerRef.current = onCloseDrawer;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -295,6 +297,11 @@ export function TerminalScreen({
           setExited(true);
           setStreamState("idle");
           setAllTerms((prev) => prev.map((t) => (t.id === info.id ? { ...t, exited: true } : t)));
+          if (isDrawer && onCloseDrawerRef.current) {
+            void duetApi.closeTerminal(host, info.id).catch(() => {});
+            onCloseDrawerRef.current();
+            return;
+          }
           const exitMsg = `[exited ${code}]`;
           setOutputLines((prev) =>
             [

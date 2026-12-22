@@ -53,7 +53,6 @@ import {
   IconSettings,
   IconSliders,
   IconSparkles,
-  ProviderIcon,
 } from "./icons";
 import {
   ACCENTS,
@@ -64,7 +63,6 @@ import {
 } from "./themes";
 import type { KeybindActionId, KeybindMap } from "./keybinds";
 import type {
-  AnalyticsResponse,
   AppSettings,
   ColumnWidthPreset,
   ExternalEditorItem,
@@ -73,7 +71,6 @@ import type {
   RepoDuetConfig,
   SecretListResponse,
   SecretTestResponse,
-  UsageSummaryResponse,
   VcsToolsStatus,
   WorkflowQuestionRecord,
   WorkspacePreset,
@@ -89,7 +86,6 @@ export type SettingsTabId =
   | "connections"
   | "schedules"
   | "secrets"
-  | "archive"
   | "diagnostics"
   | "keys";
 
@@ -103,7 +99,6 @@ const VALID_SETTINGS_TABS = new Set<SettingsTabId>([
   "connections",
   "schedules",
   "secrets",
-  "archive",
   "diagnostics",
   "keys",
 ]);
@@ -134,7 +129,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "gen-welcome", tab: "general", label: "Welcome Wizard & Usage Dashboard", sub: "General", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
   { id: "app-studio", tab: "appearance", label: "Visual Theme Studio & Typography", sub: "Layout & Theme", keywords: "theme studio custom css fonts typography contrast glass opacity" },
   { id: "app-mode", tab: "appearance", label: "Appearance Mode", sub: "Layout & Theme", keywords: "system dark light appearance" },
-  { id: "app-layout", tab: "appearance", label: "Column Widths & Color Themes", sub: "Layout & Theme", keywords: "column width presets reading width accent motion scale auto-park" },
+  { id: "app-layout", tab: "appearance", label: "Column Widths & Color Themes", sub: "Layout & Theme", keywords: "column width presets reading width accent motion scale" },
   { id: "proj-ws", tab: "projects", label: "Workspaces & Project Roots", sub: "Workspaces", keywords: "workspace project folder path dev cmd preview url import" },
   { id: "wf-editor", tab: "workflows", label: "Workflow Editor & Pipelines", sub: "Workflows", keywords: "workflow dcf pipeline steps approval gate" },
   { id: "wf-needs", tab: "workflows", label: "Needs You Decision Queue", sub: "Workflows", keywords: "needs you workflow questions pending decision answer choice" },
@@ -145,22 +140,9 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "conn-bridges", tab: "connections", label: "Issues, Remote SSH & Bridges", sub: "Connections", keywords: "github linear gitlab jira telegram discord webhook ssh tailscale" },
   { id: "sch-runs", tab: "schedules", label: "Scheduled Runs & Webhook Triggers", sub: "Schedules", keywords: "schedule cron interval weekdays once webhook hmac filter coalesce gate script templates deliveries" },
   { id: "sec-vault", tab: "secrets", label: "Secrets Vault & 1Password (op://)", sub: "Secrets", keywords: "secrets vault 0600 1password op:// api key token test resolve" },
-  { id: "arc-vault", tab: "archive", label: "Archive Vault", sub: "Archive Vault", keywords: "archive vault cold threads unarchive restore delete history" },
   { id: "diag-mon", tab: "diagnostics", label: "Diagnostics, Resource Monitor & Maintenance", sub: "Diagnostics", keywords: "diagnostics proc cpu ram disk sqlite vacuum worktrees logs browser cache power policy cli path licenses labs" },
   { id: "keys-bind", tab: "keys", label: "Keybinds, Chords & JSON Export/Import", sub: "Keybinds", keywords: "keybinds shortcuts hotkeys export import json alternate chord unassign when clause" },
 ];
-
-interface ArchivedRunItem {
-  id: string;
-  workspace: string;
-  title: string;
-  prompt: string;
-  status: string;
-  created_at: number;
-  updated_at: number;
-  vault_archived_at: number;
-  worktree_branch?: string;
-}
 
 function parseQuestionChoices(raw: string): Array<{ value: string; label: string }> {
   try {
@@ -309,13 +291,6 @@ export function SettingsModal(props: SettingsModalProps) {
   const [secretTestResults, setSecretTestResults] = createSignal<Record<string, SecretTestResponse>>({});
   const [confirmDeleteSecretKey, setConfirmDeleteSecretKey] = createSignal("");
 
-  // Archive Vault
-  const [archivedRuns, setArchivedRuns] = createSignal<ArchivedRunItem[]>([]);
-  const [archiveQuery, setArchiveQuery] = createSignal("");
-  const [archiveLoading, setArchiveLoading] = createSignal(false);
-  const [archiveConfirmDeleteId, setArchiveConfirmDeleteId] = createSignal("");
-  const [archiveBusyId, setArchiveBusyId] = createSignal("");
-
   // Workflow "Needs you" Decision Queue
   const [wfQuestions, setWfQuestions] = createSignal<WorkflowQuestionRecord[]>([]);
   const [wfQuestionsLoading, setWfQuestionsLoading] = createSignal(false);
@@ -323,12 +298,10 @@ export function SettingsModal(props: SettingsModalProps) {
   const [wfReasonDraft, setWfReasonDraft] = createSignal<Record<string, string>>({});
   const [wfAnsweringId, setWfAnsweringId] = createSignal("");
 
-  // Prompts library & Analytics state
+  // Prompts library & Arena state
   const [snippets, setSnippets] = createSignal<PromptSnippet[]>(loadPromptSnippets());
   const [snipName, setSnipName] = createSignal("");
   const [snipBody, setSnipBody] = createSignal("");
-  const [usage, setUsage] = createSignal<UsageSummaryResponse | null>(null);
-  const [analytics, setAnalytics] = createSignal<AnalyticsResponse | null>(null);
   const [arenaStats, setArenaStats] = createSignal<Record<string, { wins: number; matches: number }>>({});
   const [knowledgeWs, setKnowledgeWs] = createSignal<string>(props.workspaces[0] || "home");
   const [knowledgeData, setKnowledgeData] = createSignal<KnowledgeListResponse | null>(null);
@@ -412,14 +385,6 @@ export function SettingsModal(props: SettingsModalProps) {
     } catch {
       setArenaStats({});
     }
-    void api
-      .usageSummary()
-      .then((u) => setUsage(u))
-      .catch(() => {});
-    void api
-      .analyticsGet()
-      .then((a) => setAnalytics(a))
-      .catch(() => {});
     const targetWs = props.workspaces.includes(knowledgeWs())
       ? knowledgeWs()
       : props.workspaces[0] || "home";
@@ -564,61 +529,6 @@ export function SettingsModal(props: SettingsModalProps) {
       notifyUser(err instanceof Error ? err.message : "Failed deleting secret", false);
     } finally {
       setSecretBusy(false);
-    }
-  };
-
-  // Archive Vault loaders & actions
-  let archiveLoadSeq = 0;
-  let archiveSearchTimer: number | null = null;
-  const clearArchiveSearchTimer = () => {
-    if (archiveSearchTimer !== null) {
-      window.clearTimeout(archiveSearchTimer);
-      archiveSearchTimer = null;
-    }
-  };
-  onCleanup(clearArchiveSearchTimer);
-
-  const loadArchivedRuns = async (q = archiveQuery()) => {
-    const seq = ++archiveLoadSeq;
-    setArchiveLoading(true);
-    try {
-      const res = await api.vaultArchivedList(q.trim());
-      if (seq !== archiveLoadSeq) return;
-      setArchivedRuns((res.runs ?? []) as ArchivedRunItem[]);
-    } catch {
-      if (seq !== archiveLoadSeq) return;
-      setArchivedRuns([]);
-    } finally {
-      if (seq === archiveLoadSeq) setArchiveLoading(false);
-    }
-  };
-
-  const handleUnarchiveRun = async (id: string) => {
-    setArchiveBusyId(id);
-    try {
-      await api.vaultUnarchiveRun(id);
-      setArchivedRuns((prev) => prev.filter((r) => r.id !== id));
-      props.onRefreshRuns?.();
-      notifyUser("Restored thread from Archive Vault.");
-    } catch (err) {
-      notifyUser(err instanceof Error ? err.message : "Failed to unarchive thread", false);
-    } finally {
-      setArchiveBusyId("");
-    }
-  };
-
-  const handlePermanentDeleteRun = async (id: string) => {
-    setArchiveBusyId(id);
-    setArchiveConfirmDeleteId("");
-    try {
-      await api.deleteRun(id);
-      setArchivedRuns((prev) => prev.filter((r) => r.id !== id));
-      props.onRefreshRuns?.();
-      notifyUser("Permanently deleted archived thread.");
-    } catch (err) {
-      notifyUser(err instanceof Error ? err.message : "Failed to delete thread", false);
-    } finally {
-      setArchiveBusyId("");
     }
   };
 
@@ -843,7 +753,6 @@ export function SettingsModal(props: SettingsModalProps) {
         if (detectedEditors().length === 0) void loadDetectedEditors();
         return attachModalFocusTrap(settingsDialogRef);
       } else {
-        clearArchiveSearchTimer();
         setConfirmDeleteSecretKey("");
         setConfirmRemoveWs("");
       }
@@ -868,8 +777,6 @@ export function SettingsModal(props: SettingsModalProps) {
         void loadVcsTools();
       } else if (t === "secrets") {
         void loadSecrets();
-      } else if (t === "archive") {
-        void loadArchivedRuns();
       } else if (t === "workflows") {
         void loadWorkflowQuestions();
       }
@@ -930,10 +837,6 @@ export function SettingsModal(props: SettingsModalProps) {
     secrets: {
       title: "Secrets Vault",
       sub: "Write-only 0600 local secrets store and 1Password (op://) reference resolver.",
-    },
-    archive: {
-      title: "Archive Vault",
-      sub: "Search cold-archived threads, restore them to active workspaces, or permanently delete.",
     },
     diagnostics: {
       title: "Diagnostics & Maintenance",
@@ -1071,7 +974,6 @@ export function SettingsModal(props: SettingsModalProps) {
                     {
                       group: "System",
                       items: [
-                        { id: "archive", label: "Archive Vault", icon: () => <IconFolder size={13} /> },
                         { id: "diagnostics", label: "Diagnostics", icon: () => <IconInfo size={13} /> },
                       ],
                     },
@@ -1847,18 +1749,6 @@ export function SettingsModal(props: SettingsModalProps) {
                       ]}
                       onChange={(id) => props.onUpdateAppearance({ columnGaps: id })}
                     />
-                    <SettingsSegmentedRow
-                      title="Auto-park Finished Threads"
-                      description="Automatically tuck idle, unpinned completed threads off strips into Parked so workspace rows stay tidy."
-                      value={props.appearance.autoParkHours}
-                      options={[
-                        { id: 0 as const, label: "Off" },
-                        { id: 6 as const, label: "6h" },
-                        { id: 24 as const, label: "24h" },
-                        { id: 72 as const, label: "3d" },
-                      ]}
-                      onChange={(id) => props.onUpdateAppearance({ autoParkHours: id })}
-                    />
                   </SettingsSectionCard>
 
                   <div class="menu-section-label">Color Theme</div>
@@ -2540,118 +2430,31 @@ export function SettingsModal(props: SettingsModalProps) {
                     </Show>
                   </div>
 
-                  <div class="settings-card-group">
-                    <div class="settings-group-title">Model Usage, Pass Rates &amp; Spend</div>
-                    <Show
-                      when={analytics() || usage()}
-                      fallback={<div class="settings-empty-hint">Loading usage telemetry…</div>}
-                    >
-                      {(() => {
-                        const a = () => analytics();
-                        const u = () => usage();
-                        const totalRuns = () => a()?.total_runs ?? u()?.total_runs ?? 0;
-                        const totalTok = () =>
-                          ((a()?.total_input_tokens ?? u()?.input_tokens ?? 0) +
-                            (a()?.total_output_tokens ?? u()?.output_tokens ?? 0)) /
-                          1000;
-                        const totalCost = () =>
-                          ((a()?.total_cost_micros ?? u()?.cost_micros ?? 0) / 1_000_000).toFixed(2);
-                        const overallPassPct = () => {
-                          const provs = a()?.by_provider ?? [];
-                          let done = 0;
-                          let settled = 0;
-                          for (const p of provs) {
-                            done += p.completed_runs;
-                            settled += p.completed_runs + p.failed_runs;
-                          }
-                          return settled > 0 ? Math.round((done / settled) * 100) : 100;
-                        };
-                        return (
-                          <>
-                            <div class="analytics-kpi-row">
-                              <div class="analytics-kpi">
-                                <span class="analytics-kpi-label">Total Runs</span>
-                                <strong class="analytics-kpi-val">{totalRuns()}</strong>
-                              </div>
-                              <div class="analytics-kpi">
-                                <span class="analytics-kpi-label">Pass Rate</span>
-                                <strong class="analytics-kpi-val">{overallPassPct()}%</strong>
-                              </div>
-                              <div class="analytics-kpi">
-                                <span class="analytics-kpi-label">Total Tokens</span>
-                                <strong class="analytics-kpi-val">{totalTok().toFixed(1)}k</strong>
-                              </div>
-                              <div class="analytics-kpi">
-                                <span class="analytics-kpi-label">Est. Cost</span>
-                                <strong class="analytics-kpi-val">${totalCost()}</strong>
-                              </div>
-                            </div>
-                            <Show when={(a()?.by_provider?.length ?? 0) > 0}>
-                              <div class="analytics-list">
-                                <For each={a()!.by_provider} keyed={(p) => p.provider}>
-                                  {(p) => {
-                                    const settled = () => p().completed_runs + p().failed_runs;
-                                    const passPct = () =>
-                                      settled() > 0 ? Math.round((p().completed_runs / settled()) * 100) : 100;
-                                    const avgSec = () =>
-                                      p().avg_duration_ms > 0
-                                        ? `${(p().avg_duration_ms / 1000).toFixed(1)}s avg`
-                                        : "—";
-                                    return (
-                                      <div class="analytics-row-block">
-                                        <div class="analytics-row">
-                                          <ProviderIcon provider={p().provider} size={13} />
-                                          <span class="analytics-name">{p().provider}</span>
-                                          <span class="analytics-meta">
-                                            {p().total_runs} runs · {passPct()}% pass · {avgSec()} ·{" "}
-                                            {((p().input_tokens + p().output_tokens) / 1000).toFixed(1)}k tok
-                                          </span>
-                                          <span class="analytics-cost">
-                                            ${((p().cost_micros || 0) / 1_000_000).toFixed(2)}
-                                          </span>
-                                        </div>
-                                        <div class="analytics-bar-track">
-                                          <div
-                                            class="analytics-bar-fill"
-                                            style={`width:${Math.max(4, passPct())}%`}
-                                          />
-                                        </div>
-                                      </div>
-                                    );
-                                  }}
-                                </For>
-                              </div>
-                            </Show>
-                            <Show when={(a()?.by_workspace?.length ?? 0) > 0}>
-                              <div class="analytics-subhead">By Workspace</div>
-                              <div class="analytics-list">
-                                <For each={a()!.by_workspace.slice(0, 8)} keyed={(w) => w.key}>
-                                  {(w) => (
-                                    <div class="analytics-row">
-                                      <span class="analytics-name">
-                                        {w().key === "home" ? "Home" : `/${w().key}`}
-                                      </span>
-                                      <span class="analytics-meta">
-                                        {w().runs} runs · {((w().input_tokens + w().output_tokens) / 1000).toFixed(1)}k tok
-                                      </span>
-                                      <span class="analytics-cost">
-                                        ${((w().cost_micros || 0) / 1_000_000).toFixed(2)}
-                                      </span>
-                                    </div>
-                                  )}
-                                </For>
-                              </div>
-                            </Show>
-                          </>
-                        );
-                      })()}
-                    </Show>
-                  </div>
+                  <Show when={props.onOpenUsageDashboard}>
+                    <div class="settings-card-group" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                      <div>
+                        <div class="settings-group-title" style="margin-bottom:2px;">Usage, Quotas &amp; Spend</div>
+                        <div class="settings-group-desc" style="margin-bottom:0;">
+                          Inspect token spend, provider rate limits, and per-workspace costs in the dedicated dashboard.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => {
+                          props.onClose();
+                          props.onOpenUsageDashboard?.();
+                        }}
+                      >
+                        Open Usage Dashboard →
+                      </button>
+                    </div>
+                  </Show>
 
                   <div class="settings-card-group">
                     <div class="settings-group-title">Compare Arena Win Rates</div>
                     <div class="settings-group-desc">
-                      Automatically tracked whenever you pick <strong>Keep Winner</strong> in a side-by-side comparison.
+                      Automatically tracked whenever you pick <strong>Keep Winner</strong> in a side-by-side race (Alt+X).
                     </div>
                     {(() => {
                       const rows = createMemo(() =>
@@ -3025,121 +2828,6 @@ export function SettingsModal(props: SettingsModalProps) {
                       </Show>
                     </Show>
                   </div>
-                </div>
-              </Show>
-
-              {/* Archive Vault Tab: Searchable Cold Archive with Unarchive & Confirmed Delete */}
-              <Show when={tab() === "archive"}>
-                <div class="settings-scroll">
-                  <form
-                    style="display:flex;align-items:center;gap:8px;margin-bottom:12px;"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void loadArchivedRuns(archiveQuery());
-                    }}
-                  >
-                    <input
-                      type="text"
-                      class="settings-input"
-                      style="flex:1;"
-                      placeholder="Search archived threads by title, prompt, or workspace…"
-                      value={archiveQuery()}
-                      onInput={(e) => {
-                        const q = e.currentTarget.value;
-                        setArchiveQuery(q);
-                        clearArchiveSearchTimer();
-                        archiveSearchTimer = window.setTimeout(() => {
-                          archiveSearchTimer = null;
-                          void loadArchivedRuns(q);
-                        }, 200);
-                      }}
-                    />
-                    <span class="tp-tag">{archivedRuns().length} archived</span>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      disabled={archiveLoading()}
-                      onClick={() => void loadArchivedRuns(archiveQuery())}
-                    >
-                      <IconRefresh size={10} /> Refresh
-                    </button>
-                  </form>
-
-                  <Show
-                    when={!archiveLoading()}
-                    fallback={
-                      <div style="padding:14px;font-size:12px;color:var(--text-muted);">
-                        Loading cold archive…
-                      </div>
-                    }
-                  >
-                    <Show
-                      when={archivedRuns().length > 0}
-                      fallback={
-                        <div class="files-empty">
-                          No archived threads match your search. Archived &amp; settled threads appear here for cold storage.
-                        </div>
-                      }
-                    >
-                      <div style="display:flex;flex-direction:column;gap:8px;">
-                        <For each={archivedRuns()} keyed={(r) => r.id}>
-                          {(run) => {
-                            const confirmingDel = () => archiveConfirmDeleteId() === run().id;
-                            const isBusy = () => archiveBusyId() === run().id;
-                            return (
-                              <div class="settings-prov-card">
-                                <div class="settings-prov-top" style="flex-wrap:wrap;gap:6px;">
-                                  <strong style="font-size:12.5px;">
-                                    {run().title || run().prompt.slice(0, 72) || run().id}
-                                  </strong>
-                                  <span class="tp-tag">
-                                    {run().workspace === "home" ? "Home" : `/${run().workspace}`}
-                                  </span>
-                                  <span class="tp-tag">{run().status}</span>
-                                  <Show when={run().worktree_branch}>
-                                    <span class="tp-tag mono">{run().worktree_branch}</span>
-                                  </Show>
-                                  <span class="spacer" />
-                                  <button
-                                    type="button"
-                                    class="mini-btn"
-                                    disabled={isBusy()}
-                                    onClick={() => void handleUnarchiveRun(run().id)}
-                                  >
-                                    {isBusy() ? "Working…" : "Unarchive"}
-                                  </button>
-                                  <SettingsConfirmButton
-                                    confirming={confirmingDel()}
-                                    disabled={isBusy()}
-                                    triggerClass="mini-btn"
-                                    triggerStyle="color:var(--err);border-color:rgba(251,113,133,0.35);"
-                                    triggerLabel="Delete"
-                                    confirmClass="mini-btn"
-                                    confirmLabel="Confirm Delete"
-                                    onRequestConfirm={() => setArchiveConfirmDeleteId(run().id)}
-                                    onConfirm={() => void handlePermanentDeleteRun(run().id)}
-                                    onCancel={() => setArchiveConfirmDeleteId("")}
-                                  />
-                                </div>
-                                <Show when={run().prompt}>
-                                  <div class="settings-prov-detail">{run().prompt}</div>
-                                </Show>
-                                <div style="display:flex;align-items:center;gap:12px;margin-top:5px;font-size:10.5px;color:var(--text-muted);font-family:var(--mono);">
-                                  <span>
-                                    Archived: {formatTimePref(run().vault_archived_at, { includeDate: true })}
-                                  </span>
-                                  <span>
-                                    Created: {formatTimePref(run().created_at, { includeDate: true })}
-                                  </span>
-                                  <span>ID: {run().id.slice(0, 10)}</span>
-                                </div>
-                              </div>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </Show>
-                  </Show>
                 </div>
               </Show>
 

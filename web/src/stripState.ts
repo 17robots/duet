@@ -33,9 +33,15 @@ export interface SavedLayout {
   focusedColByWs: Record<string, string>;
   workspaceDirs?: Record<string, string>;
   sideMeta?: Record<string, { parentRunId: string; parentTitle: string }>;
-  minimizedSideIds?: string[];
-  minimizedThreadIds?: string[];
   removedWorkspaces?: string[];
+}
+
+export interface ComparePresetItem {
+  key: string;
+  provider: string;
+  kind: string;
+  model: string;
+  label: string;
 }
 
 export interface DraftState {
@@ -51,6 +57,9 @@ export interface DraftState {
   launching: boolean;
   submittedPrompt?: string;
   submittedTags?: ContextTag[];
+  compareMode?: boolean;
+  compareKeys?: string[];
+  raceAutoVerify?: boolean;
   sideOf?: {
     parentRunId: string;
     parentTitle: string;
@@ -159,6 +168,7 @@ export function isVirtualPaneId(id: string): boolean {
     id.startsWith("pr-") ||
     id.startsWith("preview-") ||
     id.startsWith("computer-") ||
+    id.startsWith("device-") ||
     id.startsWith("img-")
   );
 }
