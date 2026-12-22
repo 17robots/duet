@@ -1,7 +1,7 @@
 use test_bin "core/encoding/binary"
 use "core/hash"
-use "heap/strings"
-use "heap/encoding/json"
+use "core/strings"
+use "core/encoding/json"
 use "std/sync"
 use "std/testing"
 use "std/time"
@@ -10,8 +10,8 @@ fn test_render_template() {
   region {
 
     steps: [2]StepRecord = [
-      StepRecord{ step_id: "plan", output: "Step A then Step B" },
-      StepRecord{ step_id: "review", output: "LGTM" },
+      .{ step_id: "plan", output: "Step A then Step B" },
+      .{ step_id: "review", output: "LGTM" },
     ]
     rendered := render_template(
       "Goal: {{input}} | Plan: {{steps.plan.output}}",
@@ -115,20 +115,20 @@ fn test_auto_title_and_search_snippet() {
 
 fn test_run_failed_recovery_on_steer() {
   recovered: [2]StepRecord = [
-    StepRecord{ step_id: "main", status: "failed" },
-    StepRecord{ step_id: "steer_2", status: "completed" },
+    .{ step_id: "main", status: "failed" },
+    .{ step_id: "steer_2", status: "completed" },
   ]
   testing.expect(!should_mark_run_failed(recovered[..]), "completed follow-up should clear failed run status")
 
   still_failed: [2]StepRecord = [
-    StepRecord{ step_id: "main", status: "completed" },
-    StepRecord{ step_id: "steer_2", status: "failed" },
+    .{ step_id: "main", status: "completed" },
+    .{ step_id: "steer_2", status: "failed" },
   ]
   testing.expect(should_mark_run_failed(still_failed[..]), "failed follow-up should mark run failed")
 
   dag_partial_fail: [2]StepRecord = [
-    StepRecord{ step_id: "lint", status: "failed" },
-    StepRecord{ step_id: "test", status: "completed" },
+    .{ step_id: "lint", status: "failed" },
+    .{ step_id: "test", status: "completed" },
   ]
   testing.expect(should_mark_run_failed(dag_partial_fail[..]), "DAG workflow with a failed step should remain failed")
 }
@@ -172,8 +172,8 @@ fn test_import_parsers() {
     testing.expect(parse_toml_args_array(`["--stdio", "--port", "8080"]`) == "--stdio --port 8080", "TOML args array should join cleanly")
 
     sample_turns: [2]ImportedTurn = [
-      ImportedTurn{ started_at: 1000, t3_run_id: "r1" },
-      ImportedTurn{ started_at: 2000, t3_run_id: "r2" },
+      .{ started_at: 1000, t3_run_id: "r1" },
+      .{ started_at: 2000, t3_run_id: "r2" },
     ]
     testing.expect(match_t3_turn_index(sample_turns[..], "r2", 0, true, false) == 1, "should match T3 turn by run_id")
     testing.expect(match_t3_turn_index(sample_turns[..], "", 1500, false, false) == 0, "should match T3 prompt by timestamp")
@@ -377,7 +377,7 @@ fn test_best_in_class_features() {
     }
     defer close_engine(eng)
 
-    rid := start_run(eng, CreateRunRequest{
+    rid := start_run(eng, .{
       workspace: "duet",
       workflow: "quick",
       prompt: "test verify loop",
@@ -387,11 +387,11 @@ fn test_best_in_class_features() {
       verify_loop_cmd: "echo ok",
     }, false) catch ""
     testing.expect(rid.len > 0, "start_run with verify_loop should succeed")
-    rec := get_run(eng, rid) catch { break RunRecord{} }
+    rec := get_run(eng, rid) catch (.{})
     testing.expect(rec.verify_loop_max == 3 && rec.verify_loop_cmd == "echo ok", "should persist verify_loop columns")
 
     testing.expect(set_run_verify_loop_db(eng, rid, 5, "deck run test"), "set_run_verify_loop_db should update run")
-    rec2 := get_run(eng, rid) catch { break RunRecord{} }
+    rec2 := get_run(eng, rid) catch (.{})
     testing.expect(rec2.verify_loop_max == 5 && rec2.verify_loop_cmd == "deck run test", "updated verify_loop should persist")
 
     s := load_app_settings(eng)
@@ -469,7 +469,7 @@ fn test_race_webhooks_knowledge_analytics() {
     testing.expect(s2.discord_bot_token == "bot_tok_test" && s2.discord_channel_id == "123456789", "discord bot settings should persist")
     testing.expect(s2.webhook_trigger_secret == "shh" && s2.webhook_trigger_label == "auto-duet", "webhook trigger settings should persist")
 
-    _ = start_run(eng, CreateRunRequest{
+    _ = start_run(eng, .{
       workspace: "duet",
       workflow: "quick",
       prompt: "analytics test",
@@ -483,7 +483,7 @@ fn test_race_webhooks_knowledge_analytics() {
     // 3. Workflow slug sanitization & save/delete roundtrip in temp dir
     testing.expect(sanitize_workflow_slug("My Cool Flow!") == "my-cool-flow", "should sanitize workflow slug")
     tmp_wf_dir := ".duet/test-wf-editor"
-    saved := save_workflow_file(tmp_wf_dir, "schemas/workflow.schema.dcf", SaveWorkflowRequest{
+    saved := save_workflow_file(tmp_wf_dir, "schemas/workflow.schema.dcf", .{
       name: "Smoke Flow",
       source: "name = smoke-flow\ndescription = \"Test\"\nsteps = [\n  {\n    id = s1\n    title = \"Step 1\"\n    provider = claude\n    prompt = \"Hello {{input}}\"\n  }\n]\n",
       original_file: "",
@@ -503,7 +503,7 @@ fn test_instant_sse_sync_payloads() {
     }
     defer close_engine(eng)
 
-    rid := start_run(eng, CreateRunRequest{
+    rid := start_run(eng, .{
       workspace: "duet",
       workflow: "quick",
       prompt: "Instant cross-device sync check",
@@ -591,20 +591,20 @@ fn test_incremental_sync_and_compact_subagents() {
       external_ref: "t3code:parent-1",
     }
     steps1 := #alloc([]StepRecord, 2)
-    steps1[0] = StepRecord{
+    steps1[0] = .{
       run_id: parent_id, step_id: "step-1", title: "Agent", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p1",
       status: "completed", output: "out1", started_at: 1000, finished_at: 1100, seq: 1,
     }
-    steps1[1] = StepRecord{
+    steps1[1] = .{
       run_id: parent_id, step_id: "step-2", title: "Reply", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "p2",
       status: "running", output: "partial", started_at: 1200, finished_at: 0, seq: 2,
     }
     acts1 := #alloc([]EventRecord, 3)
-    acts1[0] = EventRecord{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
-    acts1[1] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
-    acts1[2] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
+    acts1[0] = .{ run_id: parent_id, step_id: "step-1", kind: "thought", text: "t0", ts: 1010 }
+    acts1[1] = .{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Read foo", ts: 1210 }
+    acts1[2] = .{ run_id: parent_id, step_id: "step-2", kind: "command", text: "ls", ts: 1220 }
 
     insert_imported_run_db(eng, parent_run, steps1, acts1, parent_run.external_ref) catch {
       testing.expect(false, "insert_imported_run_db should succeed")
@@ -630,7 +630,7 @@ fn test_incremental_sync_and_compact_subagents() {
     acts2[0] = acts1[0]
     acts2[1] = acts1[1]
     acts2[2] = acts1[2]
-    acts2[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Edit bar", ts: 1230 }
+    acts2[3] = .{ run_id: parent_id, step_id: "step-2", kind: "tool", text: "Edit bar", ts: 1230 }
 
     testing.expect(imported_run_content_changed(eng, parent_id, "running", steps2, acts2), "modified output/activities should report changed")
     replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1230, steps2, acts2) catch {
@@ -652,7 +652,7 @@ fn test_incremental_sync_and_compact_subagents() {
     acts3[0] = acts2[1]
     acts3[1] = acts2[2]
     acts3[2] = acts2[3]
-    acts3[3] = EventRecord{ run_id: parent_id, step_id: "step-2", kind: "command", text: "git status", ts: 1240 }
+    acts3[3] = .{ run_id: parent_id, step_id: "step-2", kind: "command", text: "git status", ts: 1240 }
     replace_imported_steps_db(eng, parent_id, "Parent Sync Thread", "p1", "", "running", 1240, steps2, acts3) catch {
       testing.expect(false, "sliding-window replace_imported_steps_db should succeed")
       return
@@ -671,19 +671,19 @@ fn test_incremental_sync_and_compact_subagents() {
       thread_kind: "subagent", role: "Auditor", created_at: 1050, updated_at: 1150, finished_at: 1150,
     }
     done_steps := #alloc([]StepRecord, 2)
-    done_steps[0] = StepRecord{
+    done_steps[0] = .{
       run_id: done_sub.id, step_id: "step-1", title: "Subagent", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "Check perf",
       status: "completed", output: "first", started_at: 1050, finished_at: 1100, seq: 1,
     }
-    done_steps[1] = StepRecord{
+    done_steps[1] = .{
       run_id: done_sub.id, step_id: "step-2", title: "Reply", kind: "agent",
       provider: "claude", model: "sonnet", needs: empty_needs, prompt: "more",
       status: "completed", output: strings.from_bytes(long_out), started_at: 1100, finished_at: 1150, seq: 2,
     }
     done_acts := #alloc([]EventRecord, 5)
     for j in 0..5 {
-      done_acts[j] = EventRecord{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
+      done_acts[j] = .{ run_id: done_sub.id, step_id: "step-1", kind: "tool", text: "Read file", ts: 1060 + #cast(i64, j) }
     }
     insert_imported_run_db(eng, done_sub, done_steps, done_acts, "t3code:sub-done") catch {
       testing.expect(false, "insert completed subagent should succeed")
@@ -699,7 +699,7 @@ fn test_incremental_sync_and_compact_subagents() {
 
     // Verify T3 synced prompts upsert idempotently and transition pending -> answered without touching native prompts
     t3_prms := #alloc([]RunPromptRecord, 1)
-    t3_prms[0] = RunPromptRecord{
+    t3_prms[0] = .{
       id: "t3prm_deadbeef",
       run_id: parent_id,
       step_id: "step-2",
@@ -779,7 +779,7 @@ fn test_steer_resumes_and_tracks_coordinator() {
 
     // Create a completed mock run, then steer it — append_steer_step marks runs.status='running'
     // BEFORE resume_run_if_stopped runs, so coordinator tracking must spawn & execute the step!
-    run_id := start_run(eng, CreateRunRequest{
+    run_id := start_run(eng, .{
       workspace: "duet",
       workflow: "quick",
       prompt: "initial prompt",
@@ -883,9 +883,9 @@ fn test_repo_config_and_budget_helpers() {
 
     // Repo-level .duet.dcf loader
     tmp_dir := strings.format("/tmp/duet-repo-cfg-test-{}", unix_ms())
-    _ = fs.make_directory_all(tmp_dir) catch {}
+    fs.make_directory_all(tmp_dir) catch {}
     cfg_path := strings.format("{}/.duet.dcf", tmp_dir)
-    _ = fs.write_text(
+    fs.write_text(
       cfg_path,
       "// repo overrides\nprovider = \"claude\"\nmodel = \"sonnet\"\npermission_policy = \"read_only\"\nverify_cmd = \"just test\"\nallow_patterns = \"git status,just test\"\ndeny_patterns = \"drop table\"\n",
     ) catch {
@@ -893,8 +893,8 @@ fn test_repo_config_and_budget_helpers() {
       return
     }
     defer {
-      _ = fs.remove(cfg_path) catch {}
-      _ = fs.remove(tmp_dir) catch {}
+      fs.remove(cfg_path) catch {}
+      fs.remove(tmp_dir) catch {}
     }
 
     rc := load_repo_duet_config(tmp_dir)
@@ -960,7 +960,7 @@ fn test_compaction_preserves_history_and_auto_triggers() {
     }
     empty_needs: []str
     steps: [3]StepRecord = [
-      StepRecord{
+      .{
         run_id: "run-compact-test",
         step_id: "respond",
         title: "Agent",
@@ -975,7 +975,7 @@ fn test_compaction_preserves_history_and_auto_triggers() {
         finished_at: now - 7100000,
         seq: 1,
       },
-      StepRecord{
+      .{
         run_id: "run-compact-test",
         step_id: "steer_2",
         title: "Reply",
@@ -990,7 +990,7 @@ fn test_compaction_preserves_history_and_auto_triggers() {
         finished_at: now - 4900000,
         seq: 2,
       },
-      StepRecord{
+      .{
         run_id: "run-compact-test",
         step_id: "steer_3",
         title: "Reply",
@@ -1205,7 +1205,7 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     safe := sanitize_terminal_utf8(strings.from_bytes(raw_mixed[..]))
     testing.expect(strings.contains(safe, "ok ✓ "), "valid UTF-8 prefix should be preserved")
     testing.expect(strings.contains(safe, "??!\n"), "truncated UTF-8 bytes should become '?'")
-    encoded := json.marshal<TerminalChunkEvent>(TerminalChunkEvent{ data: safe }) catch ""
+    encoded := json.marshal<TerminalChunkEvent>(.{ data: safe }) catch ""
     testing.expect(encoded.len > 0, "sanitized terminal output must marshal cleanly to JSON")
 
     // 2. Nonexistent cwd falls back cleanly instead of failing pty.spawn
@@ -1262,19 +1262,19 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
 fn test_antigravity_permission_flags() {
   args: [8]str
   argc: usize = 0
-  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "full_auto" })
+  push_antigravity_perm_args(args[..], &argc, .{ policy: "full_auto" })
   testing.expect(argc == 1 && args[0] == "--dangerously-skip-permissions", "full_auto should pass --dangerously-skip-permissions")
 
   argc = 0
-  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "accept_edits" })
+  push_antigravity_perm_args(args[..], &argc, .{ policy: "accept_edits" })
   testing.expect(argc == 2 && args[0] == "--mode" && args[1] == "auto", "accept_edits should pass --mode auto")
 
   argc = 0
-  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "read_only" })
+  push_antigravity_perm_args(args[..], &argc, .{ policy: "read_only" })
   testing.expect(argc == 2 && args[0] == "--mode" && args[1] == "plan", "read_only should pass --mode plan")
 
   argc = 0
-  push_antigravity_perm_args(args[..], &argc, ResolvedProviderPerm{ policy: "ask" })
+  push_antigravity_perm_args(args[..], &argc, .{ policy: "ask" })
   testing.expect(argc == 0, "ask should leave Antigravity in default permission mode")
 }
 
@@ -1322,9 +1322,9 @@ fn test_antigravity_hooks_and_real_cwd() {
     testing.expect(strings.contains(mcp_fresh, `"args":["mcp"]`), "fresh mcp_config should pass mcp arg")
 
     sample_conns: [3]ConnectionRecord = [
-      ConnectionRecord{ id: "c1", kind: "mcp", name: "sqlite-helper", command: "sqlite-mcp", args: "--db /tmp/test.db", enabled: true },
-      ConnectionRecord{ id: "c2", kind: "mcp", name: "remote-mcp", endpoint: "https://mcp.example.com/mcp", enabled: true },
-      ConnectionRecord{ id: "c3", kind: "mcp", name: "disabled-mcp", command: "nope", enabled: false },
+      .{ id: "c1", kind: "mcp", name: "sqlite-helper", command: "sqlite-mcp", args: "--db /tmp/test.db", enabled: true },
+      .{ id: "c2", kind: "mcp", name: "remote-mcp", endpoint: "https://mcp.example.com/mcp", enabled: true },
+      .{ id: "c3", kind: "mcp", name: "disabled-mcp", command: "nope", enabled: false },
     ]
     existing_mcp := `{"mcpServers":{"user-custom":{"command":"custom-bin","args":["--serve"]},"duet":{"command":"/old/duet","args":["mcp"]}}}`
     mcp_merged := merge_antigravity_mcp_json(existing_mcp, "/opt/duet", sample_conns[..])
@@ -1372,11 +1372,11 @@ fn test_tail_step_windowing_and_runs_etag() {
       finished_at: now,
     }
     steps: [5]StepRecord = [
-      StepRecord{ run_id: "run-tail-1", step_id: "s1", title: "Turn 1", kind: "agent", status: "completed", prompt: "p1", output: "o1", started_at: now + 1, finished_at: now + 2, seq: 1 },
-      StepRecord{ run_id: "run-tail-1", step_id: "s2", title: "Turn 2", kind: "agent", status: "completed", prompt: "p2", output: "o2", started_at: now + 3, finished_at: now + 4, seq: 2 },
-      StepRecord{ run_id: "run-tail-1", step_id: "s3", title: "Turn 3", kind: "agent", status: "completed", prompt: "p3", output: "o3", started_at: now + 5, finished_at: now + 6, seq: 3 },
-      StepRecord{ run_id: "run-tail-1", step_id: "s4", title: "Turn 4", kind: "agent", status: "completed", prompt: "p4", output: "o4", started_at: now + 7, finished_at: now + 8, seq: 4 },
-      StepRecord{ run_id: "run-tail-1", step_id: "s5", title: "Turn 5", kind: "agent", status: "completed", prompt: "p5", output: "o5", started_at: now + 9, finished_at: now + 10, seq: 5 },
+      .{ run_id: "run-tail-1", step_id: "s1", title: "Turn 1", kind: "agent", status: "completed", prompt: "p1", output: "o1", started_at: now + 1, finished_at: now + 2, seq: 1 },
+      .{ run_id: "run-tail-1", step_id: "s2", title: "Turn 2", kind: "agent", status: "completed", prompt: "p2", output: "o2", started_at: now + 3, finished_at: now + 4, seq: 2 },
+      .{ run_id: "run-tail-1", step_id: "s3", title: "Turn 3", kind: "agent", status: "completed", prompt: "p3", output: "o3", started_at: now + 5, finished_at: now + 6, seq: 3 },
+      .{ run_id: "run-tail-1", step_id: "s4", title: "Turn 4", kind: "agent", status: "completed", prompt: "p4", output: "o4", started_at: now + 7, finished_at: now + 8, seq: 4 },
+      .{ run_id: "run-tail-1", step_id: "s5", title: "Turn 5", kind: "agent", status: "completed", prompt: "p5", output: "o5", started_at: now + 9, finished_at: now + 10, seq: 5 },
     ]
     insert_run(eng, run, steps[..]) catch {
       testing.expect(false, "insert_run failed")
@@ -1495,7 +1495,7 @@ fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
     ctx.rounds = 8
     ctx.ok_count = 0
 
-    worker := posix.spawn<RelayHandoffWorkerCtx>(relay_handoff_test_worker, ctx, thread.SpawnOptions{}) catch {
+    worker := posix.spawn<RelayHandoffWorkerCtx>(relay_handoff_test_worker, ctx, .{}) catch {
       testing.expect(false, "failed to spawn relay handoff worker")
       return
     }
@@ -1641,7 +1641,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
     empty_needs: []str
 
     orphan_steps := #alloc([]StepRecord, 1)
-    orphan_steps[0] = StepRecord{
+    orphan_steps[0] = .{
       run_id: "run-orphan-1",
       step_id: "step-1",
       title: "Agent",
@@ -1653,7 +1653,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
       started_at: old_ts,
       seq: 0,
     }
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-orphan-1",
       workspace: "duet",
       workflow_name: "quick",
@@ -1669,7 +1669,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
     }
 
     fresh_steps := #alloc([]StepRecord, 1)
-    fresh_steps[0] = StepRecord{
+    fresh_steps[0] = .{
       run_id: "run-fresh-1",
       step_id: "step-1",
       title: "Agent",
@@ -1681,7 +1681,7 @@ fn test_orphan_running_reconcile_and_etag_status_change() {
       started_at: now,
       seq: 0,
     }
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-fresh-1",
       workspace: "duet",
       workflow_name: "quick",
@@ -1746,7 +1746,7 @@ fn test_runs_list_etag_tracks_snooze_and_vault_archive() {
 
     now := unix_ms()
     steps: []StepRecord
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-sync-etag-1",
       workspace: "main",
       workflow_name: "quick",
@@ -1805,7 +1805,7 @@ fn test_wake_due_snoozed_runs_wakes_expired_and_leaves_future() {
     now := unix_ms()
     steps: []StepRecord
 
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-snooze-due",
       workspace: "main",
       workflow_name: "quick",
@@ -1819,7 +1819,7 @@ fn test_wake_due_snoozed_runs_wakes_expired_and_leaves_future() {
       return
     }
 
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-snooze-future",
       workspace: "main",
       workflow_name: "quick",
@@ -1941,7 +1941,7 @@ fn test_security_validators_and_policy_hardening() {
     testing.expect(perm_policy_rank("read_only") < perm_policy_rank("ask"), "read_only stricter than ask")
     testing.expect(perm_policy_rank("ask") < perm_policy_rank("auto_edit"), "ask stricter than auto_edit")
     testing.expect(perm_policy_rank("auto_edit") < perm_policy_rank("full_auto"), "auto_edit stricter than full_auto")
-    tightened := apply_repo_perm_override(ResolvedProviderPerm{ policy: "full_auto" }, ".", "")
+    tightened := apply_repo_perm_override(.{ policy: "full_auto" }, ".", "")
     testing.expect(tightened.policy == "full_auto", "no override preserves base policy")
   }
 }
@@ -1966,7 +1966,7 @@ fn test_utf8_truncation_and_delete_run_cleanup() {
 
     now := unix_ms()
     steps: []StepRecord
-    insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-del-audit-1",
       workspace: "main",
       workflow_name: "quick",
@@ -2161,7 +2161,7 @@ fn run_cors_split_case(chunks: []const str, origin: str) str in region {
     write: cors_writer_write,
   }
   for c in chunks {
-    _ = io.write(cw, c) catch {}
+    io.write(cw, c) catch {}
   }
   flush_cors_state(&st, inner)
   return #clone(strings.from_bytes(sink.buf[..sink.len]))
@@ -2175,9 +2175,12 @@ fn test_security_and_static_pipeline_hardening() {
     testing.expect(is_sensitive_rel_path("sub/duet.dcf"), "nested duet.dcf must be blocked")
     testing.expect(is_sensitive_rel_path(".duet/duet.db"), ".duet/duet.db must be blocked")
     read_blocked := false
-    _ = read_project_file(".", "duet.dcf") catch {
-      read_blocked = true
-      break FileReadResponse{}
+    for {
+      _ = read_project_file(".", "duet.dcf") catch {
+        read_blocked = true
+        break
+      }
+      break
     }
     testing.expect(read_blocked, "read_project_file must block duet.dcf")
     write_res := write_project_file(".", "duet.dcf", "x")
@@ -2244,23 +2247,23 @@ fn test_backend_group_b_audit_fixes() {
     testing.expect(perm_policy_rank("evil_unknown") == 99, "unknown policy rank must be 99")
 
     tmp_repo := strings.format("/tmp/duet-test-repo-perm-{}", unix_ms())
-    _ = fs.make_directory_all(tmp_repo) catch {}
+    fs.make_directory_all(tmp_repo) catch {}
     dcf_path := strings.format("{}/.duet.dcf", tmp_repo)
-    _ = fs.write_text(dcf_path, "permission_policy = \"accept_edits\"\n") catch {}
+    fs.write_text(dcf_path, "permission_policy = \"accept_edits\"\n") catch {}
     defer {
-      _ = fs.remove(dcf_path) catch {}
-      _ = fs.remove(tmp_repo) catch {}
+      fs.remove(dcf_path) catch {}
+      fs.remove(tmp_repo) catch {}
     }
     base_ask := ResolvedProviderPerm{ policy: "ask", dangerous_guard: true }
     applied := apply_repo_perm_override(base_ask, tmp_repo, "default")
     testing.expect(applied.policy == "ask", "untrusted .duet.dcf must NOT escalate ask -> accept_edits")
     // Tightening accept_edits -> read_only must still work
-    _ = fs.write_text(dcf_path, "permission_policy = \"read_only\"\n") catch {}
+    fs.write_text(dcf_path, "permission_policy = \"read_only\"\n") catch {}
     base_edit := ResolvedProviderPerm{ policy: "accept_edits", dangerous_guard: true }
     tightened := apply_repo_perm_override(base_edit, tmp_repo, "default")
     testing.expect(tightened.policy == "read_only", "untrusted .duet.dcf may tighten accept_edits -> read_only")
     // Unknown policy in .duet.dcf must be ignored
-    _ = fs.write_text(dcf_path, "permission_policy = \"totally_unknown\"\n") catch {}
+    fs.write_text(dcf_path, "permission_policy = \"totally_unknown\"\n") catch {}
     unk_res := apply_repo_perm_override(base_edit, tmp_repo, "default")
     testing.expect(unk_res.policy == "accept_edits", "unknown .duet.dcf policy must be ignored")
 
@@ -2289,20 +2292,20 @@ fn test_backend_group_b_audit_fixes() {
 
     // 5. canonical_parent_path / is_path_within rejects dangling symlink escape outside root
     sym_root := strings.format("/tmp/duet-sym-root-{}", unix_ms())
-    _ = fs.make_directory_all(sym_root) catch {}
+    fs.make_directory_all(sym_root) catch {}
     ln_bin := process.find_executable("ln") catch ""
     if ln_bin.len > 0 {
       esc_link := strings.format("{}/escape_dir", sym_root)
       ln_argv: [4]str = [ln_bin, "-s", "/etc", esc_link]
-      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch { break CmdCaptured{} }
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
       dangling_target := strings.format("{}/nonexistent-plan-file.md", esc_link)
       canon_dangling := canonical_parent_path(dangling_target)
       canon_etc := canonical_path("/etc")
       testing.expect(canon_etc.len > 0 && strings.starts_with(canon_dangling, canon_etc), "canonical_parent_path must resolve symlinked parent")
       testing.expect(!is_path_within(sym_root, dangling_target), "is_path_within must reject dangling symlink escape outside root")
-      _ = fs.remove(esc_link) catch {}
+      fs.remove(esc_link) catch {}
     }
-    _ = fs.remove(sym_root) catch {}
+    fs.remove(sym_root) catch {}
 
     // 6. cors_writer handles split \r\n\r\n boundary
     expected_cors := "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://127.0.0.1:4321\r\nVary: Origin\r\n\r\nOK"
@@ -2382,7 +2385,7 @@ fn test_backend_group_b_audit_fixes() {
     testing.expect(s_fast3.default_effort == "medium", "set_setting_raw must invalidate AppSettings cache")
 
     // FTS5 search_runs_db across title, prompt, and step output
-    fts_step: [1]StepRecord = [StepRecord{
+    fts_step: [1]StepRecord = [.{
       run_id: "run-fts-1",
       step_id: "s1",
       title: "Analyze",
@@ -2393,7 +2396,7 @@ fn test_backend_group_b_audit_fixes() {
       status: "completed",
       seq: 1,
     }]
-    _ = insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-fts-1",
       workspace: "main",
       workflow_name: "quick",
@@ -2499,9 +2502,9 @@ fn test_pr7_audit_blocker_regressions() {
     }
     defer close_engine(eng)
     ws_tmp := strings.format("/tmp/duet-ws-prio-{}", unix_ms())
-    _ = fs.make_directory_all(ws_tmp) catch {}
+    fs.make_directory_all(ws_tmp) catch {}
     defer {
-      _ = fs.remove(ws_tmp) catch {}
+      fs.remove(ws_tmp) catch {}
     }
     sync_p := SyncStatePayload{
       workspaces_json: "[]",
@@ -2554,9 +2557,9 @@ fn test_workspace_cwd_resolution_and_subagent_delegation() {
     // 2. Fallback to most recent non-worktree run when workspace is not in sync_state
     now := unix_ms()
     empty_steps: []StepRecord
-    _ = insert_run(
+    insert_run(
       eng,
-      RunRecord{
+      .{
         id: "run-ws-fallback-1",
         workspace: "legacy",
         workflow_name: "quick",
@@ -2578,7 +2581,7 @@ fn test_workspace_cwd_resolution_and_subagent_delegation() {
     // 3. start_run resolves "." and "" cwd for mapped workspace before persisting
     rid_dot := start_run(
       eng,
-      CreateRunRequest{
+      .{
         workspace: "door",
         workflow: "quick",
         prompt: "Audit door",
@@ -2612,7 +2615,7 @@ fn test_workspace_cwd_resolution_and_subagent_delegation() {
     // 5. Cross-workspace subagent delegation resolves target workspace cwd instead of parent cwd
     home_rid := start_run(
       eng,
-      CreateRunRequest{
+      .{
         workspace: "home",
         workflow: "quick",
         prompt: "Coordinate",
@@ -2625,7 +2628,7 @@ fn test_workspace_cwd_resolution_and_subagent_delegation() {
     sub_rid := spawn_subagent_run(
       eng,
       home_rid,
-      DelegateRequest{
+      .{
         role: "Door Auditor",
         prompt: "Audit door",
         provider: "mock",
@@ -2661,7 +2664,7 @@ fn test_reset_step_for_retry_resumes_failed_step() {
 
     // Seed a failed run whose step exhausted its initial attempt (attempt = 1, retry_max = 0),
     // mirroring a step interrupted by server restart or an earlier error.
-    steps_seed: [1]StepRecord = [StepRecord{
+    steps_seed: [1]StepRecord = [.{
       run_id: "run-retry-1",
       step_id: "steer_1",
       title: "Reply",
@@ -2678,7 +2681,7 @@ fn test_reset_step_for_retry_resumes_failed_step() {
     }]
     insert_run(
       eng,
-      RunRecord{
+      .{
         id: "run-retry-1",
         workspace: "main",
         workflow_name: "quick",
@@ -2831,13 +2834,13 @@ fn test_v0_1_15_audit_remediation() {
 
     // Unregistered runs.cwd must NOT poison is_allowed_workspace_dir
     poison_dir := strings.format("/tmp/duet-poison-{}", unix_ms())
-    _ = fs.make_directory_all(poison_dir) catch {}
+    fs.make_directory_all(poison_dir) catch {}
     defer {
-      _ = fs.remove(poison_dir) catch {}
+      fs.remove(poison_dir) catch {}
     }
     now := unix_ms()
     seed_steps: [2]StepRecord = [
-      StepRecord{
+      .{
         run_id: "run-compact-order-1",
         step_id: "step_1",
         title: "First",
@@ -2850,7 +2853,7 @@ fn test_v0_1_15_audit_remediation() {
         finished_at: now - 4000,
         seq: 1,
       },
-      StepRecord{
+      .{
         run_id: "run-compact-order-1",
         step_id: "steer_2",
         title: "Follow-up",
@@ -2864,7 +2867,7 @@ fn test_v0_1_15_audit_remediation() {
         seq: 2,
       },
     ]
-    _ = insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-compact-order-1",
       workspace: "main",
       workflow_name: "quick",
@@ -2958,7 +2961,7 @@ fn test_perf_memory_optimizations() {
     // 2. O(1) FTS5 run_steps_fts incremental indexing (insert, update, delete)
     now := unix_ms()
     fts_steps: [2]StepRecord = [
-      StepRecord{
+      .{
         run_id: "run-fts-inc-1",
         step_id: "s1",
         title: "Plan",
@@ -2970,7 +2973,7 @@ fn test_perf_memory_optimizations() {
         status: "completed",
         seq: 1,
       },
-      StepRecord{
+      .{
         run_id: "run-fts-inc-1",
         step_id: "s2",
         title: "Build",
@@ -2983,7 +2986,7 @@ fn test_perf_memory_optimizations() {
         seq: 2,
       },
     ]
-    _ = insert_run(eng, RunRecord{
+    insert_run(eng, .{
       id: "run-fts-inc-1",
       workspace: "main",
       workflow_name: "quick",
@@ -3014,18 +3017,18 @@ fn test_perf_memory_optimizations() {
 
     // 3. JSONL transcript stat cache skips unchanged files and detects modifications
     tmp_jsonl := strings.format("/tmp/duet-test-jsonl-{}.jsonl", time.monotonic_ns())
-    _ = fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n") catch {}
+    fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n") catch {}
     defer {
-      _ = fs.remove(tmp_jsonl) catch {}
+      fs.remove(tmp_jsonl) catch {}
     }
     jsonl_stat_clear_all()
-    m1 := fs.metadata(tmp_jsonl) catch fs.Metadata{}
+    m1 := fs.metadata(tmp_jsonl) catch (.{})
     jsonl_stat_store("claude:test-sess", tmp_jsonl, m1.size, m1.modified_seconds, m1.modified_nanoseconds)
     hint1: str = ""
     testing.expect(jsonl_file_unchanged("claude:test-sess", false, &hint1), "unchanged JSONL file must hit stat cache")
     testing.expect(hint1 == tmp_jsonl, "stat cache must return cached file path")
     testing.expect(!jsonl_file_unchanged("claude:test-sess", true, &hint1), "force=true must bypass stat cache")
-    _ = fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n") catch {}
+    fs.write_text(tmp_jsonl, "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n") catch {}
     testing.expect(!jsonl_file_unchanged("claude:test-sess", false, &hint1), "modified JSONL file must miss stat cache")
 
     // 4. O(W*F) compute_vcs_conflicts accuracy & deduplication
@@ -3034,10 +3037,10 @@ fn test_perf_memory_optimizations() {
     f2: [2]str = ["shared.dyn", "all.dyn"]
     f3: [1]str = ["isolated.dyn"]
     wts: [4]WorktreeThreadItem = [
-      WorktreeThreadItem{ run_id: "r0", title: "T0", branch: "b0", files: f0[..], overlapping: false },
-      WorktreeThreadItem{ run_id: "r1", title: "T1", branch: "b1", files: f1[..], overlapping: false },
-      WorktreeThreadItem{ run_id: "r2", title: "T2", branch: "b2", files: f2[..], overlapping: false },
-      WorktreeThreadItem{ run_id: "r3", title: "T3", branch: "b3", files: f3[..], overlapping: false },
+      .{ run_id: "r0", title: "T0", branch: "b0", files: f0[..], overlapping: false },
+      .{ run_id: "r1", title: "T1", branch: "b1", files: f1[..], overlapping: false },
+      .{ run_id: "r2", title: "T2", branch: "b2", files: f2[..], overlapping: false },
+      .{ run_id: "r3", title: "T3", branch: "b3", files: f3[..], overlapping: false },
     ]
     overlaps := compute_vcs_conflicts(wts[..])
     testing.expect(overlaps.len == 2, "expected exactly 2 overlapping files")
@@ -3125,7 +3128,7 @@ fn test_backend_hardening_and_regressions() {
   region {
     // 1. gpi_resolve_new_target_path & gpi_safe_file_op_target
     tmp_root := strings.format("/tmp/duet-test-fops-{}", time.monotonic_ns())
-    _ = fs.make_directory_all(tmp_root) catch {}
+    fs.make_directory_all(tmp_root) catch {}
     defer { remove_dir_recursive(tmp_root, 0) }
     canon_root := canonical_path(tmp_root)
     testing.expect(canon_root.len > 0, "tmp_root must canonicalize")
@@ -3155,10 +3158,10 @@ fn test_backend_hardening_and_regressions() {
     testing.expect(gpi_safe_file_op_target(canon_root, ".env.local").len == 0, ".env.local file op blocked")
 
     // Symlink escapes (existing outside dir, sensitive .git dir, dangling .env.local) must be blocked
-    _ = fs.make_directory_all(strings.format("{}/.git", tmp_root)) catch {}
-    _ = fs.symbolic_link("/etc", strings.format("{}/sym_etc", tmp_root)) catch {}
-    _ = fs.symbolic_link(strings.format("{}/.git", canon_root), strings.format("{}/sym_git", tmp_root)) catch {}
-    _ = fs.symbolic_link(strings.format("{}/.env.local", canon_root), strings.format("{}/sym_env", tmp_root)) catch {}
+    fs.make_directory_all(strings.format("{}/.git", tmp_root)) catch {}
+    fs.symbolic_link("/etc", strings.format("{}/sym_etc", tmp_root)) catch {}
+    fs.symbolic_link(strings.format("{}/.git", canon_root), strings.format("{}/sym_git", tmp_root)) catch {}
+    fs.symbolic_link(strings.format("{}/.env.local", canon_root), strings.format("{}/sym_env", tmp_root)) catch {}
     testing.expect(gpi_safe_file_op_target(canon_root, "sym_etc/passwd").len == 0, "symlink escaping workspace must be blocked")
     testing.expect(gpi_safe_file_op_target(canon_root, "sym_git/config").len == 0, "symlink into .git must be blocked")
     testing.expect(gpi_safe_file_op_target(canon_root, "sym_env").len == 0, "dangling symlink to .env.local must be blocked")
@@ -3316,9 +3319,9 @@ fn build_stored_zip_fixture(entries: []const TestZipSpec) []u8 in region {
 fn test_native_files_inspect_all_formats() {
   region {
     tmp_root := strings.format("/tmp/duet_native_inspect_{}", unix_ms())
-    _ = fs.make_directory_all(tmp_root) catch {}
+    fs.make_directory_all(tmp_root) catch {}
     defer {
-      _ = fs.remove_tree_in(tmp_root) catch {}
+      fs.remove_tree_in(tmp_root) catch {}
     }
     canon_root := canonical_path(tmp_root)
 
@@ -3328,7 +3331,7 @@ fn test_native_files_inspect_all_formats() {
       testing.expect(false, "failed to create temp sqlite db")
       return
     }
-    _ = sqlite.execute_str(db, "CREATE TABLE alpha (id INTEGER, name TEXT, score REAL); INSERT INTO alpha VALUES (1, 'Alice 🚀', 9.5), (2, NULL, 4.25); CREATE TABLE beta (k TEXT, v TEXT); INSERT INTO beta VALUES ('k1', 'v1'), ('k2', 'v2');") catch {
+    sqlite.execute_str(db, "CREATE TABLE alpha (id INTEGER, name TEXT, score REAL); INSERT INTO alpha VALUES (1, 'Alice 🚀', 9.5), (2, NULL, 4.25); CREATE TABLE beta (k TEXT, v TEXT); INSERT INTO beta VALUES ('k1', 'v1'), ('k2', 'v2');") catch {
       testing.expect(false, "failed to seed temp sqlite db")
     }
     sqlite.close(db)
@@ -3358,7 +3361,7 @@ fn test_native_files_inspect_all_formats() {
     // 2. CSV & TSV (RFC-4180 quotes, commas, escaped quotes, embedded newlines, BOM)
     csv_path := strings.format("{}/data.csv", tmp_root)
     csv_content := "name,note,qty\r\n\"Smith, Alice\",\"He said \"\"hi\"\"\nline2\",42\r\nBob,plain,7\n"
-    _ = fs.write_text(csv_path, csv_content) catch {}
+    fs.write_text(csv_path, csv_content) catch {}
     csv_j := inspect_file_json(csv_path, "auto", "", "", 0)
     csv_v := json.parse(csv_j) catch nil
     testing.expect(csv_v != nil && (json.get<bool>(csv_v, "ok") catch false), "csv inspect ok")
@@ -3371,7 +3374,7 @@ fn test_native_files_inspect_all_formats() {
     testing.expect((json.as<str>(json.at(json.at(csv_rows, 2), 2)) catch "") == "7", "csv third row value")
 
     tsv_path := strings.format("{}/items.tsv", tmp_root)
-    _ = fs.write_text(tsv_path, "col1\tcol2\na\tb\n") catch {}
+    fs.write_text(tsv_path, "col1\tcol2\na\tb\n") catch {}
     tsv_j := inspect_file_json(tsv_path, "auto", "", "", 0)
     tsv_v := json.parse(tsv_j) catch nil
     testing.expect(tsv_v != nil && (json.get<bool>(tsv_v, "ok") catch false), "tsv inspect ok")
@@ -3381,7 +3384,7 @@ fn test_native_files_inspect_all_formats() {
     // 3. Jupyter Notebook (.ipynb)
     nb_path := strings.format("{}/demo.ipynb", tmp_root)
     nb_json := `{"cells":[{"cell_type":"markdown","source":["# Title\n","Intro"]},{"cell_type":"code","source":"print(42)","outputs":[{"output_type":"stream","text":["42\n"]},{"output_type":"execute_result","data":{"text/plain":["result=42"]}},{"output_type":"display_data","data":{"image/png":"iVBORw0KGgo="}},{"output_type":"error","ename":"ValueError","evalue":"bad input"}]}]}`
-    _ = fs.write_text(nb_path, nb_json) catch {}
+    fs.write_text(nb_path, nb_json) catch {}
     nb_res := inspect_file_json(nb_path, "auto", "", "", 0)
     nb_v := json.parse(nb_res) catch nil
     testing.expect(nb_v != nil && (json.get<bool>(nb_v, "ok") catch false), "ipynb inspect ok")
@@ -3398,12 +3401,12 @@ fn test_native_files_inspect_all_formats() {
 
     // 4. ZIP Archive (list + entry extract)
     zip_entries: [3]TestZipSpec = [
-      TestZipSpec{ name: "src/", data: "" },
-      TestZipSpec{ name: "src/hello.txt", data: "Hello from native ZIP!" },
-      TestZipSpec{ name: "README.md", data: "# Readme" },
+      .{ name: "src/", data: "" },
+      .{ name: "src/hello.txt", data: "Hello from native ZIP!" },
+      .{ name: "README.md", data: "# Readme" },
     ]
     zip_path := strings.format("{}/bundle.zip", tmp_root)
-    _ = fs.write_all(zip_path, build_stored_zip_fixture(zip_entries[..])) catch {}
+    fs.write_all(zip_path, build_stored_zip_fixture(zip_entries[..])) catch {}
     zp_list := inspect_file_json(zip_path, "archive", "", "", 0)
     zp_v := json.parse(zp_list) catch nil
     testing.expect(zp_v != nil && (json.get<bool>(zp_v, "ok") catch false), "zip list ok")
@@ -3421,13 +3424,13 @@ fn test_native_files_inspect_all_formats() {
 
     // 5. DOCX & ODT
     docx_entries: [1]TestZipSpec = [
-      TestZipSpec{
+      .{
         name: "word/document.xml",
         data: `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello &amp; welcome &#x1F680;</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph &lt;ok&gt;</w:t></w:r></w:p></w:body></w:document>`,
       },
     ]
     docx_path := strings.format("{}/report.docx", tmp_root)
-    _ = fs.write_all(docx_path, build_stored_zip_fixture(docx_entries[..])) catch {}
+    fs.write_all(docx_path, build_stored_zip_fixture(docx_entries[..])) catch {}
     dx_res := inspect_file_json(docx_path, "auto", "", "", 0)
     dx_v := json.parse(dx_res) catch nil
     testing.expect(dx_v != nil && (json.get<bool>(dx_v, "ok") catch false), "docx inspect ok")
@@ -3438,25 +3441,25 @@ fn test_native_files_inspect_all_formats() {
     testing.expect((json.as<str>(json.at(dx_ps, 1)) catch "") == "Second paragraph <ok>", "docx second paragraph")
 
     odt_entries: [1]TestZipSpec = [
-      TestZipSpec{
+      .{
         name: "content.xml",
         data: `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>ODT line one</text:p></office:text></office:body></office:document-content>`,
       },
     ]
     odt_path := strings.format("{}/notes.odt", tmp_root)
-    _ = fs.write_all(odt_path, build_stored_zip_fixture(odt_entries[..])) catch {}
+    fs.write_all(odt_path, build_stored_zip_fixture(odt_entries[..])) catch {}
     odt_v := json.parse(inspect_file_json(odt_path, "auto", "", "", 0)) catch nil
     testing.expect(odt_v != nil && (json.get<bool>(odt_v, "ok") catch false), "odt inspect ok")
     testing.expect((json.as<str>(json.at(json.object_get(odt_v, "paragraphs"), 0)) catch "") == "ODT line one", "odt paragraph extracted")
 
     // 6. PPTX (verify numeric slide sorting: slide1, slide2, slide10)
     pptx_entries: [3]TestZipSpec = [
-      TestZipSpec{ name: "ppt/slides/slide10.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Tenth Slide</a:t></p:sld>` },
-      TestZipSpec{ name: "ppt/slides/slide1.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Title Slide</a:t><a:t>Subtitle</a:t></p:sld>` },
-      TestZipSpec{ name: "ppt/slides/slide2.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Second Slide</a:t></p:sld>` },
+      .{ name: "ppt/slides/slide10.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Tenth Slide</a:t></p:sld>` },
+      .{ name: "ppt/slides/slide1.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Title Slide</a:t><a:t>Subtitle</a:t></p:sld>` },
+      .{ name: "ppt/slides/slide2.xml", data: `<?xml version="1.0"?><p:sld xmlns:p="p" xmlns:a="a"><a:t>Second Slide</a:t></p:sld>` },
     ]
     pptx_path := strings.format("{}/deck.pptx", tmp_root)
-    _ = fs.write_all(pptx_path, build_stored_zip_fixture(pptx_entries[..])) catch {}
+    fs.write_all(pptx_path, build_stored_zip_fixture(pptx_entries[..])) catch {}
     px_v := json.parse(inspect_file_json(pptx_path, "auto", "", "", 0)) catch nil
     testing.expect(px_v != nil && (json.get<bool>(px_v, "ok") catch false), "pptx inspect ok")
     testing.expect((json.get<str>(px_v, "kind") catch "") == "slides", "pptx kind=slides")
@@ -3468,29 +3471,29 @@ fn test_native_files_inspect_all_formats() {
 
     // 7. XLSX (workbook.xml + rels + sharedStrings + inlineStr + multi-sheet switching)
     xlsx_entries: [5]TestZipSpec = [
-      TestZipSpec{
+      .{
         name: "xl/workbook.xml",
         data: `<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Details" sheetId="2" r:id="rId2"/></sheets></workbook>`,
       },
-      TestZipSpec{
+      .{
         name: "xl/_rels/workbook.xml.rels",
         data: `<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>`,
       },
-      TestZipSpec{
+      .{
         name: "xl/sharedStrings.xml",
         data: `<?xml version="1.0"?><sst><si><t>Product</t></si><si><t>Widget &amp; Co</t></si></sst>`,
       },
-      TestZipSpec{
+      .{
         name: "xl/worksheets/sheet1.xml",
         data: `<?xml version="1.0"?><worksheet><sheetData><row><c t="s"><v>0</v></c><c t="inlineStr"><is><t>Price</t></is></c></row><row><c t="s"><v>1</v></c><c><v>99.5</v></c></row></sheetData></worksheet>`,
       },
-      TestZipSpec{
+      .{
         name: "xl/worksheets/sheet2.xml",
         data: `<?xml version="1.0"?><worksheet><sheetData><row><c t="inlineStr"><is><t>DetailKey</t></is></c><c><v>777</v></c></row></sheetData></worksheet>`,
       },
     ]
     xlsx_path := strings.format("{}/book.xlsx", tmp_root)
-    _ = fs.write_all(xlsx_path, build_stored_zip_fixture(xlsx_entries[..])) catch {}
+    fs.write_all(xlsx_path, build_stored_zip_fixture(xlsx_entries[..])) catch {}
     xl_v := json.parse(inspect_file_json(xlsx_path, "auto", "", "", 0)) catch nil
     testing.expect(xl_v != nil && (json.get<bool>(xl_v, "ok") catch false), "xlsx inspect ok")
     testing.expect((json.get<str>(xl_v, "kind") catch "") == "spreadsheet", "xlsx kind=spreadsheet")
@@ -3508,25 +3511,25 @@ fn test_native_files_inspect_all_formats() {
 
     // 8. EPUB (META-INF/container.xml -> OPF spine ordering + HTML/script/style stripping)
     epub_entries: [4]TestZipSpec = [
-      TestZipSpec{
+      .{
         name: "META-INF/container.xml",
         data: `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
       },
-      TestZipSpec{
+      .{
         name: "OEBPS/content.opf",
         data: `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="c1" href="ch1.xhtml"/><item id="c2" href="ch2.xhtml"/></manifest><spine><itemref idref="c2"/><itemref idref="c1"/></spine></package>`,
       },
-      TestZipSpec{
+      .{
         name: "OEBPS/ch1.xhtml",
         data: `<!DOCTYPE html><html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Chapter One</h1><p>Alpha &amp;&nbsp;Beta</p></body></html>`,
       },
-      TestZipSpec{
+      .{
         name: "OEBPS/ch2.xhtml",
         data: `<!DOCTYPE html><html><body><p>Prologue First</p></body></html>`,
       },
     ]
     epub_path := strings.format("{}/book.epub", tmp_root)
-    _ = fs.write_all(epub_path, build_stored_zip_fixture(epub_entries[..])) catch {}
+    fs.write_all(epub_path, build_stored_zip_fixture(epub_entries[..])) catch {}
     ep_v := json.parse(inspect_file_json(epub_path, "auto", "", "", 0)) catch nil
     testing.expect(ep_v != nil && (json.get<bool>(ep_v, "ok") catch false), "epub inspect ok")
     testing.expect((json.get<str>(ep_v, "kind") catch "") == "epub", "epub kind=epub")
@@ -3547,10 +3550,10 @@ fn test_native_files_inspect_all_formats() {
 
     tar_exe := process.find_executable("tar") catch ""
     if tar_exe.len > 0 {
-      _ = fs.write_text(strings.format("{}/tar_hello.txt", tmp_root), "hello from tarball") catch {}
+      fs.write_text(strings.format("{}/tar_hello.txt", tmp_root), "hello from tarball") catch {}
       tgz_path := strings.format("{}/sample.tar.gz", tmp_root)
       mk_tgz: [6]str = [tar_exe, "-czf", tgz_path, "-C", tmp_root, "tar_hello.txt"]
-      mk_cap := run_lab_cmd_timeout(tar_exe, mk_tgz[..], tmp_root, 64 * KiB, 10) catch { break CmdCaptured{} }
+      mk_cap := run_lab_cmd_timeout(tar_exe, mk_tgz[..], tmp_root, 64 * KiB, 10) catch (.{})
       if mk_cap.exit.code == 0 {
         tgz_v := json.parse(inspect_file_json(tgz_path, "archive", "", "", 0)) catch nil
         testing.expect(tgz_v != nil && (json.get<bool>(tgz_v, "ok") catch false), "tar.gz list ok")
@@ -3562,7 +3565,7 @@ fn test_native_files_inspect_all_formats() {
       if xz_exe.len > 0 {
         txz_path := strings.format("{}/sample.tar.xz", tmp_root)
         mk_txz: [6]str = [tar_exe, "-cJf", txz_path, "-C", tmp_root, "tar_hello.txt"]
-        xz_cap := run_lab_cmd_timeout(tar_exe, mk_txz[..], tmp_root, 64 * KiB, 10) catch { break CmdCaptured{} }
+        xz_cap := run_lab_cmd_timeout(tar_exe, mk_txz[..], tmp_root, 64 * KiB, 10) catch (.{})
         if xz_cap.exit.code == 0 {
           txz_v := json.parse(inspect_file_json(txz_path, "archive", "", "", 0)) catch nil
           testing.expect(txz_v != nil && (json.get<bool>(txz_v, "ok") catch false), "tar.xz list ok")
@@ -3584,10 +3587,12 @@ fn test_native_files_inspect_all_formats() {
     // Zip-bomb guard: entry exceeding uncompressed size budget must fail before decompression
     bomb_ent := fi_zip.Entry{ uncompressed_size: 16 * MiB, compressed_size: 16 }
     bomb_blocked := false
-    empty_b: []u8
-    _ = fi_zip_extract_bounded(bomb_ent, 2 * MiB) catch {
-      bomb_blocked = true
-      break empty_b
+    for {
+      _ = fi_zip_extract_bounded(bomb_ent, 2 * MiB) catch {
+        bomb_blocked = true
+        break
+      }
+      break
     }
     testing.expect(bomb_blocked, "zip-bomb entry exceeding uncompressed budget must be rejected")
   }
@@ -3596,9 +3601,9 @@ fn test_native_files_inspect_all_formats() {
 fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
   region {
     tmp_root := strings.format("/tmp/duet-wal-lock-test-{}", unix_ms())
-    _ = fs.make_directory_all(tmp_root) catch {}
+    fs.make_directory_all(tmp_root) catch {}
     defer {
-      _ = fs.remove_tree_in(tmp_root) catch {}
+      fs.remove_tree_in(tmp_root) catch {}
     }
 
     db_path := strings.format("{}/test.sqlite3", tmp_root)
@@ -3624,8 +3629,8 @@ fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
     testing.expect(mmap_sz == 0, "PRAGMA mmap_size must be 0")
 
     testing.expect(fs.exists(shm_path), "WAL -shm file should exist while engine is open")
-    db_meta := fs.metadata(db_path) catch fs.Metadata{}
-    shm_meta := fs.metadata(shm_path) catch fs.Metadata{}
+    db_meta := fs.metadata(db_path) catch (.{})
+    shm_meta := fs.metadata(shm_path) catch (.{})
     testing.expect((db_meta.mode & 0o777) == 0o600, "DB file must have 0600 permissions")
     testing.expect((shm_meta.mode & 0o777) == 0o600, "WAL -shm file must inherit 0600 permissions")
 
@@ -3634,9 +3639,7 @@ fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
     sq_exe := process.find_executable("sqlite3") catch ""
     if sq_exe.len > 0 {
       argv: [3]str = [sq_exe, db_path, "SELECT COUNT(*) FROM runs;"]
-      cap := run_lab_cmd_timeout(sq_exe, argv[..], tmp_root, 16 * KiB, 10) catch {
-        break CmdCaptured{}
-      }
+      cap := run_lab_cmd_timeout(sq_exe, argv[..], tmp_root, 16 * KiB, 10) catch (.{})
       testing.expect(cap.exit.code == 0, "external sqlite3 probe should succeed")
       testing.expect(
         fs.exists(shm_path) && fs.exists(wal_path),
@@ -3647,7 +3650,7 @@ fn test_sqlite_wal_posix_locks_survive_engine_init_chmod() {
     // Engine must still cleanly create & steer a run and pass integrity_check
     rid := start_run(
       eng,
-      CreateRunRequest{
+      .{
         workspace: "main",
         workflow: "quick",
         prompt: "wal lock test",
@@ -3750,21 +3753,21 @@ fn test_pr_speed_rollup_repo_and_cache() {
     )
 
     checks: [3]PrCheckItem = [
-      PrCheckItem{
+      .{
         name: "lint",
         state: "SUCCESS",
         bucket: "pass",
         workflow: "CI",
         link: "https://github.com/17robots/duet/actions/runs/111111/job/1",
       },
-      PrCheckItem{
+      .{
         name: "test",
         state: "FAILURE",
         bucket: "fail",
         workflow: "CI",
         link: "https://github.com/17robots/duet/actions/runs/222222/job/2",
       },
-      PrCheckItem{
+      .{
         name: "build",
         state: "FAILURE",
         bucket: "fail",
@@ -3777,7 +3780,7 @@ fn test_pr_speed_rollup_repo_and_cache() {
       "should extract run ID from first failed check link and skip passing checks",
     )
     no_run_checks: [1]PrCheckItem = [
-      PrCheckItem{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/build/9" },
+      .{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/build/9" },
     ]
     testing.expect(
       first_failed_check_run_id(no_run_checks[..]) == "",
@@ -3875,11 +3878,11 @@ fn test_v0_1_28_pr_workflows_and_helpers() {
 
     // 3. Multi-workflow failed run ID extraction & deduplication
     checks: [5]PrCheckItem = [
-      PrCheckItem{ name: "lint", state: "SUCCESS", bucket: "pass", workflow: "Lint", link: "https://github.com/17robots/duet/actions/runs/1001/job/1" },
-      PrCheckItem{ name: "test-a", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/10" },
-      PrCheckItem{ name: "test-b", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/11" },
-      PrCheckItem{ name: "e2e", state: "FAILURE", bucket: "fail", workflow: "E2E", link: "https://github.com/17robots/duet/actions/runs/3003/job/20" },
-      PrCheckItem{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/job/99" },
+      .{ name: "lint", state: "SUCCESS", bucket: "pass", workflow: "Lint", link: "https://github.com/17robots/duet/actions/runs/1001/job/1" },
+      .{ name: "test-a", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/10" },
+      .{ name: "test-b", state: "FAILURE", bucket: "fail", workflow: "CI", link: "https://github.com/17robots/duet/actions/runs/2002/job/11" },
+      .{ name: "e2e", state: "FAILURE", bucket: "fail", workflow: "E2E", link: "https://github.com/17robots/duet/actions/runs/3003/job/20" },
+      .{ name: "ext", state: "FAILURE", bucket: "fail", workflow: "", link: "https://ci.example.com/job/99" },
     ]
     chk_ids := collect_failed_check_run_ids(checks[..])
     testing.expect(chk_ids.len == 2, "should collect 2 unique failed Actions run IDs from checks")
@@ -3952,8 +3955,8 @@ fn test_synced_queued_messages() {
     testing.expect(get_all_queued_messages_json_db(eng) == "{}", "empty DB returns {}")
 
     items_a: [2]RunQueueSaveItem = [
-      RunQueueSaveItem{ id: "q-1", item_json: `{"id":"q-1","text":"first follow-up"}` },
-      RunQueueSaveItem{ id: "q-2", item_json: `{"id":"q-2","text":"second follow-up"}` },
+      .{ id: "q-1", item_json: `{"id":"q-1","text":"first follow-up"}` },
+      .{ id: "q-2", item_json: `{"id":"q-2","text":"second follow-up"}` },
     ]
     saved_a := save_run_queued_messages_db(eng, "run-a", items_a[..])
     testing.expect(
@@ -3962,7 +3965,7 @@ fn test_synced_queued_messages() {
     )
 
     items_b: [1]RunQueueSaveItem = [
-      RunQueueSaveItem{ id: "q-9", item_json: `{"id":"q-9","text":"other run"}` },
+      .{ id: "q-9", item_json: `{"id":"q-9","text":"other run"}` },
     ]
     _ = save_run_queued_messages_db(eng, "run-b", items_b[..])
     all_json := get_all_queued_messages_json_db(eng)
@@ -3987,9 +3990,9 @@ fn test_synced_queued_messages() {
 
     // Deleting a run cleans up its queued messages too
     empty_steps: []StepRecord
-    _ = insert_run(
+    insert_run(
       eng,
-      RunRecord{
+      .{
         id: "run-b",
         workspace: "main",
         workflow_name: "quick",

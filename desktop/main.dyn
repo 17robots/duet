@@ -8,7 +8,7 @@
 
 use "core/io"
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net/socket"
@@ -113,12 +113,15 @@ fn main() i32 {
       } else {
         self_arg: str = ""
         if raw_args.len > 0 { self_arg = raw_args[0] }
-        server = start_local_server(self_arg, dir_override, port) catch err {
-          if told_len == 0 {
-            tell(strings.format("could not start local duet server: {}", err))
+        for {
+          server = start_local_server(self_arg, dir_override, port) catch err {
+            if told_len == 0 {
+              tell(strings.format("could not start local duet server: {}", err))
+            }
+            problem = told_text()
+            break
           }
-          problem = told_text()
-          break LocalServer{}
+          break
         }
         if server.running {
           url = server.url
@@ -310,10 +313,10 @@ fn resolve_duet_binary(exe_dir: str, duet_home: str) str in region {
 }
 
 fn inherit_all_env() []str in region {
-  empty_b: []u8
   raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch err {
     console.eprintln("duet-desktop: warning: could not read /proc/self/environ ({}); spawning server with empty environment", err)
-    break empty_b
+    empty_env: []str
+    return empty_env
   }
   if raw.len == 0 {
     empty_env: []str
@@ -377,8 +380,8 @@ fn start_local_server(
   log_file: fs.File
   log_open := false
   if log_path.len > 0 {
-    _ = fs.remove(log_path) catch {}
-    log_file = fs.create_private(log_path) catch fs.File{}
+    fs.remove(log_path) catch {}
+    log_file = fs.create_private(log_path) catch .{}
     if fs.is_open(&log_file) {
       fs.set_permissions(&log_file, 0o600) catch {}
       out_redir = process.redirect(log_file.descriptor)
@@ -390,7 +393,7 @@ fn start_local_server(
   child := process.spawn(
     duet_bin,
     argv[..],
-    process.Options{
+    .{
       output: out_redir,
       error: err_redir,
       directory: duet_home,
@@ -404,11 +407,11 @@ fn start_local_server(
   if log_open { fs.close(&log_file) }
   wait_until_listening(child, port, log_path) catch err {
     process.terminate_tree(child) catch {}
-    _ = process.wait(child, false) catch process.Exit{}
+    _ = process.wait(child, false) catch .{}
     process.close(child)
     fail err
   }
-  return LocalServer{
+  return .{
     running: true,
     child: child,
     url: strings.format("http://127.0.0.1:{}", port),
@@ -422,13 +425,13 @@ fn stop_local_server(server: *LocalServer) {
   if !server.running { return }
   server.running = false
   process.terminate_tree(server.child) catch {}
-  _ = process.wait(server.child, false) catch process.Exit{}
+  _ = process.wait(server.child, false) catch .{}
   process.close(server.child)
 }
 
 fn server_has_exited(server: *LocalServer) bool {
   if !server.running { return false }
-  status := process.wait(server.child, true) catch process.Exit{ finished: true }
+  status := process.wait(server.child, true) catch .{ finished: true }
   if status.finished {
     server.running = false
     server.exit_code = status.code
@@ -475,8 +478,8 @@ fn wait_until_listening(child: *process.Child, port: u16, log_path: str) !io.IoE
 fn is_duet_server_listening(port: u16) bool {
   fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
   defer socket.close(fd)
-  _ = socket.send_timeout(fd, 400 * time.Millisecond) catch {}
-  _ = socket.receive_timeout(fd, 400 * time.Millisecond) catch {}
+  socket.send_timeout(fd, 400 * time.Millisecond) catch {}
+  socket.receive_timeout(fd, 400 * time.Millisecond) catch {}
   address := socket.ipv4(127, 0, 0, 1, port)
   socket.connect_ipv4(fd, &address) catch { return false }
   req_buf: [160]u8

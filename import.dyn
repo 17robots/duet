@@ -4,9 +4,9 @@
 
 use "core/io"
 use "core/parse"
-use c_ffi "heap/c"
-use "heap/encoding/json"
-use "heap/strings"
+use c_ffi "core/c"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "vendor/sqlite"
@@ -180,9 +180,9 @@ fn fnv1a64_hex(data: str) str in region {
 }
 
 fn stat_file(path: str) FileStat {
-  if path.len == 0 { return FileStat{} }
-  meta := fs.metadata(path) catch { return FileStat{} }
-  return FileStat{ ok: true, size: meta.size, sec: meta.modified_seconds, nsec: meta.modified_nanoseconds }
+  if path.len == 0 { return .{} }
+  meta := fs.metadata(path) catch { return .{} }
+  return .{ ok: true, size: meta.size, sec: meta.modified_seconds, nsec: meta.modified_nanoseconds }
 }
 
 fn mix_file_stat(h: u64, st: FileStat, include_nsec: bool) u64 {
@@ -293,11 +293,11 @@ fn copy_local_image_to_uploads(src_path: str, dest_fname: str) str in region {
   rel_path := strings.format(".duet/uploads/{}", dest_fname)
   if fs.exists(rel_path) { return dest_fname }
   if !fs.exists(src_path) { return "" }
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_all(".duet") catch {}
   }
-  _ = fs.make_directory_mode(".duet/uploads", 0o700) catch {
-    _ = fs.make_directory_all(".duet/uploads") catch {}
+  fs.make_directory_mode(".duet/uploads", 0o700) catch {
+    fs.make_directory_all(".duet/uploads") catch {}
   }
   region {
     raw := fs.read_all(src_path, 16 * MiB) catch { return "" }
@@ -381,10 +381,9 @@ fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region
 
       disp_name := first_nonempty(att_name, strings.format("image{}", matched_ext))
       abs_cwd := cu_resolve_abs_cwd()
-      saved_path := if abs_cwd.len > 0 {
-        strings.format("{}/.duet/uploads/{}", trim_trailing_slash(abs_cwd), copied)
-      } else {
-        strings.format(".duet/uploads/{}", copied)
+      saved_path := strings.format(".duet/uploads/{}", copied)
+      if abs_cwd.len > 0 {
+        saved_path = strings.format("{}/.duet/uploads/{}", trim_trailing_slash(abs_cwd), copied)
       }
       in out {
         strings.push_format(&b, "[Attached image \"{}\" saved at: {}]\n\n", disp_name, saved_path)
@@ -455,10 +454,16 @@ fn parse_iso_ms(s: str) i64 {
   ss := parse_uint_slice(s[17..19])
   if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || mm < 0 || ss < 0 { return 0 }
   // Howard Hinnant's civil_from_days inverse algorithm (days since 1970-01-01).
-  yr := if m <= 2 { y - 1 } else { y }
+  yr := y
+  if m <= 2 {
+    yr = y - 1
+  }
   era := yr / 400
   yoe := yr - era * 400
-  mo_adj := if m <= 2 { m + 9 } else { m - 3 }
+  mo_adj := m - 3
+  if m <= 2 {
+    mo_adj = m + 9
+  }
   doy := (153 * mo_adj + 2) / 5 + d - 1
   doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
   days := era * 146097 + doe - 719468
@@ -631,7 +636,7 @@ fn join_json_string_array(arr: *const json.Value) str in region {
 // ============================================================
 
 fn turn_acc_new(cap: usize) TurnAcc in region {
-  return TurnAcc{
+  return .{
     turns: #alloc([]ImportedTurn, cap),
     user: strings.make_builder(256),
     asst: strings.make_builder(256),
@@ -646,7 +651,7 @@ fn turn_acc_flush(acc: *TurnAcc, provider: str, model: str, finish_ts: i64, trim
     u = strings.trim(u)
     a = strings.trim(a)
   }
-  acc.turns[acc.count] = ImportedTurn{
+  acc.turns[acc.count] = .{
     user_text: #clone(u),
     assistant_text: #clone(a),
     provider: provider,
@@ -680,7 +685,9 @@ fn turn_acc_add(
 ) in region {
   if is_user {
     if strings.len(&acc.asst) > 0 {
-      turn_acc_flush(acc, provider, model, if track_finished { acc.finished_at } else { ts }, false)
+      flush_ts := ts
+      if track_finished { flush_ts = acc.finished_at }
+      turn_acc_flush(acc, provider, model, flush_ts, false)
     }
     push_sep(&acc.user, "\n\n", text)
   } else {
@@ -729,13 +736,19 @@ fn build_steps_from_turns(
   out_latest_ts: *i64,
   out_any_running: *bool,
 ) []StepRecord in region {
-  step_cnt := if turns.len > 0 { turns.len } else { 1 }
+  step_cnt: usize = 1
+  if turns.len > 0 {
+    step_cnt = turns.len
+  }
   steps := #alloc([]StepRecord, step_cnt)
   empty_needs: []str
   if turns.len == 0 {
     st_status := first_nonempty(last_override_status, "completed")
-    fn_ts := if last_override_status.len > 0 { last_done_ts } else { default_start_ts }
-    steps[0] = StepRecord{
+    fn_ts := default_start_ts
+    if last_override_status.len > 0 {
+      fn_ts = last_done_ts
+    }
+    steps[0] = .{
       run_id: run_id,
       step_id: "step-1",
       title: first_title,
@@ -754,7 +767,10 @@ fn build_steps_from_turns(
   }
   turn_step_ids := build_turn_step_ids(turns)
   for t, i in turns {
-    st_ts := if t.started_at != 0 { t.started_at } else { default_start_ts }
+    st_ts := default_start_ts
+    if t.started_at != 0 {
+      st_ts = t.started_at
+    }
     fn_ts := t.finished_at
     st_status: str = "completed"
     if last_override_status.len > 0 {
@@ -778,17 +794,25 @@ fn build_steps_from_turns(
       if fn_ts == 0 { fn_ts = st_ts }
       out_latest_ts.* = max_i64(out_latest_ts.*, fn_ts)
     }
-    steps[i] = StepRecord{
+    step_title := first_title
+    if i > 0 { step_title = "Reply" }
+    step_prompt := t.user_text
+    step_output := t.assistant_text
+    if rewrite_images {
+      step_prompt = rewrite_local_markdown_images(t.user_text)
+      step_output = rewrite_local_markdown_images(t.assistant_text)
+    }
+    steps[i] = .{
       run_id: run_id,
       step_id: turn_step_ids[i],
-      title: if i > 0 { "Reply" } else { first_title },
+      title: step_title,
       kind: "agent",
       provider: first_nonempty(t.provider, default_prov),
       model: first_nonempty(t.model, default_model),
       needs: empty_needs,
-      prompt: if rewrite_images { rewrite_local_markdown_images(t.user_text) } else { t.user_text },
+      prompt: step_prompt,
       status: st_status,
-      output: if rewrite_images { rewrite_local_markdown_images(t.assistant_text) } else { t.assistant_text },
+      output: step_output,
       started_at: st_ts,
       finished_at: fn_ts,
       seq: #cast(i64, i + 1),
@@ -802,12 +826,14 @@ fn build_steps_from_turns(
 // ============================================================
 
 fn source_not_detected(id: str, label: str, location: str) ImportSourceSummary {
-  return ImportSourceSummary{
+  detail := ""
+  if location.len > 0 { detail = "Not detected on this machine" }
+  return .{
     id: id,
     label: label,
     detected: false,
     location: location,
-    detail: if location.len > 0 { "Not detected on this machine" } else { "" },
+    detail: detail,
   }
 }
 
@@ -821,7 +847,7 @@ fn source_summary(
   m_start: usize,
   detail: str,
 ) ImportSourceSummary {
-  return ImportSourceSummary{
+  return .{
     id: id,
     label: label,
     detected: true,
@@ -842,8 +868,13 @@ fn push_import_project(bag: *ScanBag, source: str, raw_name: str, raw_path: str)
   bag.proj_seen[dedup_key] = true
   name := first_nonempty(strings.trim(raw_name), path_basename(clean))
   exists := fs.exists(clean)
-  vcs := if exists { detect_dir_vcs(clean) } else { "" }
-  #push(&bag.projects, ImportProjectItem{
+  vcs := ""
+  if exists {
+    vcs = detect_dir_vcs(clean)
+  } else {
+    vcs = ""
+  }
+  #push(&bag.projects, .{
     source: source,
     name: #clone(name),
     path: #clone(clean),
@@ -873,7 +904,7 @@ fn push_import_mcp(
   dedup_key := strings.format("{}\n{}", source, name)
   if dedup_key in seen.* { return }
   seen.*[dedup_key] = true
-  #push(out, ImportMcpItem{
+  #push(out, .{
     source: source,
     name: #clone(name),
     command: #clone(command),
@@ -1039,7 +1070,10 @@ fn t3_resolve_session(
   out_model: *str,
   out_sid: *str,
 ) bool in region {
-  model := if is_v2 { model_raw } else { parse_t3_model_name(model_raw) }
+  model := model_raw
+  if !(is_v2) {
+    model = parse_t3_model_name(model_raw)
+  }
   mapped_prov := map_external_provider(eng, prov_name, model)
   sid := parse_t3_resume_session_id(cursor_json, fallback_sid)
   if mapped_prov == "antigravity" && !antigravity_cli_has_conversation(sid) { sid = "" }
@@ -1173,7 +1207,7 @@ fn scan_t3_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
       updated_ms := parse_iso_ms(sq_text(&stmt, 8))
 
       in out {
-        push_import_thread(bag, ImportThreadItem{
+        push_import_thread(bag, .{
           source: "t3code",
           external_id: #clone(tid),
           external_ref: #clone(ext_ref),
@@ -1222,7 +1256,7 @@ fn load_t3_thread_meta_row(
     if sts == 0 { sts = parse_iso_ms(archived_at_str) }
     if sts == 0 { sts = parse_iso_ms(deleted_at_str) }
   }
-  out_meta.* = ThreadLoadMeta{
+  out_meta.* = .{
     title: normalize_text_snippet(raw_title, 72),
     cwd: cwd,
     provider: mapped_prov,
@@ -1294,19 +1328,18 @@ fn load_t3_thread_turns_with_db(
   model := out_meta.model
 
   // Most recent messages in chronological order (keeps latest context & avoids unbounded bloat)
-  msg_sql := if found_v2 {
-    `SELECT role, text, created_at, attachments_json, run_id FROM (
+  msg_sql := `SELECT role, text, created_at, attachments_json, run_id FROM (
+       SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, '' AS run_id, message_id
+       FROM projection_thread_messages
+       WHERE thread_id = ?1 ORDER BY created_at DESC, message_id DESC LIMIT 160
+     ) ORDER BY created_at ASC, message_id ASC`
+  if found_v2 {
+    msg_sql = `SELECT role, text, created_at, attachments_json, run_id FROM (
        SELECT role, COALESCE(json_extract(payload_json, '$.text'), search_text, '') AS text, created_at,
               COALESCE(json_extract(payload_json, '$.attachments'), '[]') AS attachments_json,
               COALESCE(json_extract(payload_json, '$.runId'), '') AS run_id, message_id
        FROM orchestration_v2_projection_messages
        WHERE thread_id = ?1 ORDER BY created_at DESC, message_id DESC LIMIT 240
-     ) ORDER BY created_at ASC, message_id ASC`
-  } else {
-    `SELECT role, text, created_at, attachments_json, run_id FROM (
-       SELECT role, text, created_at, COALESCE(attachments_json, '[]') AS attachments_json, '' AS run_id, message_id
-       FROM projection_thread_messages
-       WHERE thread_id = ?1 ORDER BY created_at DESC, message_id DESC LIMIT 160
      ) ORDER BY created_at ASC, message_id ASC`
   }
   q_stmt: sqlite.Statement
@@ -1381,7 +1414,7 @@ fn load_t3_thread_turns_with_db(
             if latest_req_ms > 0 && acc.turns[last_idx].started_at == 0 { acc.turns[last_idx].started_at = latest_req_ms }
           } else if acc.count < acc.turns.len {
             // Latest run started before its message row landed — append a live tail turn so the thought bar sits at the bottom.
-            acc.turns[acc.count] = ImportedTurn{
+            acc.turns[acc.count] = .{
               provider: mapped_prov,
               model: model,
               started_at: latest_req_ms,
@@ -1524,7 +1557,7 @@ fn load_t3_activities_with_db(
           pr_u := extract_first_github_pr_url(p_output)
           if pr_u.len > 0 {
             in out_reg {
-              out[cnt] = EventRecord{ run_id: duet_run_id, step_id: #clone(step_id), kind: "pr_linked", text: #clone(pr_u), ts: ts }
+              out[cnt] = .{ run_id: duet_run_id, step_id: #clone(step_id), kind: "pr_linked", text: #clone(pr_u), ts: ts }
             }
             cnt += 1
           }
@@ -1541,20 +1574,20 @@ fn load_t3_activities_with_db(
         }
       } else if item_type == "web_search" {
         q := first_nonempty(p_query, p_input)
-        ev_text = if q.len > 0 {
-          strings.format("Search: {}", truncate_utf8_bytes(q, 200))
+        if q.len > 0 {
+          ev_text = strings.format("Search: {}", truncate_utf8_bytes(q, 200))
         } else if p_title.len > 0 {
-          truncate_utf8_bytes(p_title, 220)
+          ev_text = truncate_utf8_bytes(p_title, 220)
         } else {
-          "Web search"
+          ev_text = "Web search"
         }
       } else if item_type == "file_change" {
-        ev_text = if p_path.len > 0 {
-          strings.format("Edit {}", truncate_utf8_bytes(p_path, 200))
+        if p_path.len > 0 {
+          ev_text = strings.format("Edit {}", truncate_utf8_bytes(p_path, 200))
         } else if p_title.len > 0 {
-          truncate_utf8_bytes(p_title, 220)
+          ev_text = truncate_utf8_bytes(p_title, 220)
         } else {
-          "Changed files"
+          ev_text = "Changed files"
         }
       } else if item_type == "dynamic_tool" && strings.contains(p_tool, "html_render") && p_output.len > 0 {
         // Import T3 Code html_render attachments into native Duet interactive HTML cards
@@ -1598,7 +1631,7 @@ fn load_t3_activities_with_db(
       if ev_text.len == 0 { continue }
 
       in out_reg {
-        out[cnt] = EventRecord{ run_id: duet_run_id, step_id: #clone(step_id), kind: kind, text: #clone(ev_text), ts: ts }
+        out[cnt] = .{ run_id: duet_run_id, step_id: #clone(step_id), kind: kind, text: #clone(ev_text), ts: ts }
       }
       cnt += 1
     }
@@ -1701,10 +1734,13 @@ fn load_t3_prompts_with_db(
       }
 
       if created_ms == 0 { created_ms = turns[#cast(usize, matched_idx)].started_at }
-      ans_ts := if status == "pending" { 0 } else { completed_ms }
+      ans_ts: i64 = 0
+      if !(status == "pending") {
+        ans_ts = completed_ms
+      }
 
       in out_reg {
-        out[cnt] = RunPromptRecord{
+        out[cnt] = .{
           id: #clone(pid),
           run_id: duet_run_id,
           step_id: #clone(step_id),
@@ -1767,8 +1803,8 @@ struct ClaudeSessionMeta {
 }
 
 fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
-  raw := read_text_capped(file_path, 2 * MiB) catch { return ClaudeSessionMeta{} }
-  if raw.len == 0 { return ClaudeSessionMeta{} }
+  raw := read_text_capped(file_path, 2 * MiB) catch { return .{} }
+  if raw.len == 0 { return .{} }
 
   sid: str = ""
   cwd: str = ""
@@ -1822,10 +1858,10 @@ fn inspect_claude_jsonl_meta(file_path: str) ClaudeSessionMeta in region out {
     }
   }
 
-  if sid.len == 0 || msg_cnt == 0 { return ClaudeSessionMeta{} }
+  if sid.len == 0 || msg_cnt == 0 { return .{} }
   // Skip internal T3 Code delegated subagent transcripts so they don't clutter top-level chats
-  if strings.starts_with(title, "[T3 Code: the agent in T3 thread") { return ClaudeSessionMeta{} }
-  return ClaudeSessionMeta{
+  if strings.starts_with(title, "[T3 Code: the agent in T3 thread") { return .{} }
+  return .{
     valid: true,
     session_id: sid,
     cwd: cwd,
@@ -1855,7 +1891,8 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
     raw: str = read_text_capped(claude_json, 2 * MiB) catch ""
     if raw.len > 0 {
       root := json.parse(raw) catch nil
-      projs := if root != nil { json.object_get(root, "projects") } else { nil }
+      projs: *const json.Value = nil
+      if root != nil { projs = json.object_get(root, "projects") }
       if json.is_object(projs) {
         cur := projs.first
         for cur != nil {
@@ -1899,7 +1936,7 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
             }
             if keep_idx >= 0 {
               in out {
-                collected[#cast(usize, keep_idx)] = ClaudeSessionMeta{
+                collected[#cast(usize, keep_idx)] = .{
                   valid: meta.valid,
                   session_id: #clone(meta.session_id),
                   cwd: #clone(meta.cwd),
@@ -1930,12 +1967,17 @@ fn scan_claude_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region o
     }
   }
 
-  limit: usize = if col_cnt > 50 { 50 } else { col_cnt }
+  limit: usize
+  if col_cnt > 50 {
+    limit = 50
+  } else {
+    limit = col_cnt
+  }
   for i in 0..limit {
     if bag.threads.len >= MaxScanThreads { break }
     m := collected[i]
     ext_ref := strings.format("claude:{}", m.session_id)
-    push_import_thread(bag, ImportThreadItem{
+    push_import_thread(bag, .{
       source: "claude",
       external_id: m.session_id,
       external_ref: ext_ref,
@@ -2189,7 +2231,7 @@ fn scan_codex(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
             in out {
               tid_c := #clone(tid)
               cwd_c := #clone(cwd)
-              push_import_thread(bag, ImportThreadItem{
+              push_import_thread(bag, .{
                 source: "codex",
                 external_id: tid_c,
                 external_ref: #clone(ext_ref),
@@ -2226,7 +2268,7 @@ fn load_codex_thread_turns(
   cwd: str = "."
   title: str = ""
   out_rollout.* = ""
-  out_stat.* = FileStat{}
+  out_stat.* = .{}
 
   if db_path.len > 0 {
     db := open_external_sqlite_ro(db_path) catch nil
@@ -2294,7 +2336,7 @@ fn load_codex_thread_turns(
 
   // Even if rollout file was pruned, still allow importing as a resumable Codex thread!
   if acc.count == 0 {
-    acc.turns[0] = ImportedTurn{
+    acc.turns[0] = .{
       user_text: title,
       assistant_text: "_Imported Codex session — send a reply to resume this thread natively with Codex._",
       provider: "codex",
@@ -2367,7 +2409,10 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
   t_start := bag.threads.len
   m_start := bag.mcps.len
 
-  cfg_path := if fs.exists(cfg_json) { cfg_json } else { cfg_jsonc }
+  cfg_path := cfg_jsonc
+  if fs.exists(cfg_json) {
+    cfg_path = cfg_json
+  }
   if fs.exists(cfg_path) {
     raw: str = read_text_capped(cfg_path, 512 * KiB) catch ""
     if raw.len > 0 {
@@ -2416,7 +2461,7 @@ fn scan_opencode(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out 
             prov := map_external_provider(eng, "", model)
             in out {
               dir_c := #clone(dir)
-              push_import_thread(bag, ImportThreadItem{
+              push_import_thread(bag, .{
                 source: "opencode",
                 external_id: #clone(sid),
                 external_ref: #clone(ext_ref),
@@ -2458,13 +2503,15 @@ fn load_opencode_thread_turns(
   model := sq_text(&s_stmt, 2)
   t_arch := sqlite.integer(&s_stmt, 3)
   prov := map_external_provider(eng, "", model)
-  out_meta.* = ThreadLoadMeta{
+  settled_at_val: i64 = 0
+  if t_arch > 0 { settled_at_val = t_arch }
+  out_meta.* = .{
     title: normalize_text_snippet(sq_text(&s_stmt, 0), 72),
     cwd: sq_text(&s_stmt, 1),
     provider: prov,
     model: model,
     settled: t_arch > 0,
-    settled_at: if t_arch > 0 { t_arch } else { 0 },
+    settled_at: settled_at_val,
   }
 
   q_stmt: sqlite.Statement
@@ -2536,10 +2583,15 @@ fn scan_external_apps(eng: *Engine) ImportScanResponse in region {
   sources[4] = scan_cursor_mcps(eng, &bag)
 
   // Only include Cursor tab if detected, so the UI stays clean and relevant.
-  src_len: usize = if sources[4].detected { 5 } else { 4 }
+  src_len: usize
+  if sources[4].detected {
+    src_len = 5
+  } else {
+    src_len = 4
+  }
   skills := list_skills(".")
 
-  return ImportScanResponse{
+  return .{
     sources: sources[..src_len],
     projects: bag.projects[..],
     threads: bag.threads[..],
@@ -2574,7 +2626,8 @@ fn create_imported_run_from_turns(
   prov := default_provider(eng, meta.provider, "claude")
   run_id := next_run_id(eng)
 
-  first_prompt := if turns.len > 0 && turns[0].user_text.len > 0 { turns[0].user_text } else { meta.title }
+  first_prompt := meta.title
+  if turns.len > 0 && turns[0].user_text.len > 0 { first_prompt = turns[0].user_text }
   run_title := first_nonempty(strings.trim(meta.title), derive_auto_title(first_prompt, "Imported Thread"))
 
   latest_ts: i64 = 0
@@ -2585,21 +2638,41 @@ fn create_imported_run_from_turns(
     &latest_ts, &any_running,
   )
 
-  created_ts := if steps[0].started_at != 0 { steps[0].started_at } else { now }
-  last_step := steps[steps.len - 1]
-  updated_ts := if last_step.finished_at != 0 {
-    last_step.finished_at
-  } else if last_step.started_at != 0 {
-    last_step.started_at
-  } else {
-    now
+  created_ts := now
+  if steps[0].started_at != 0 {
+    created_ts = steps[0].started_at
   }
-  run_status := if last_step.status == "running" { "running" } else { "completed" }
-  run_finished := if run_status == "running" { 0 } else { updated_ts }
-  settled_ts := if meta.settled {
-    if meta.settled_at != 0 { meta.settled_at } else { updated_ts }
-  } else { 0 }
-  settle_note := if meta.settled { strings.format("Settled in {}", source_label) } else { "" }
+  last_step := steps[steps.len - 1]
+  updated_ts := now
+  if last_step.finished_at != 0 {
+    updated_ts = last_step.finished_at
+  } else if last_step.started_at != 0 {
+    updated_ts = last_step.started_at
+  }
+  run_status := ""
+  if last_step.status == "running" {
+    run_status = "running"
+  } else {
+    run_status = "completed"
+  }
+  run_finished: i64 = 0
+  if !(run_status == "running") {
+    run_finished = updated_ts
+  }
+  settled_ts: i64 = 0
+  if meta.settled {
+    if meta.settled_at != 0 {
+      settled_ts = meta.settled_at
+    } else {
+      settled_ts = updated_ts
+    }
+  }
+  settle_note := ""
+  if meta.settled {
+    settle_note = strings.format("Settled in {}", source_label)
+  } else {
+    settle_note = ""
+  }
 
   run := RunRecord{
     id: run_id,
@@ -2623,7 +2696,7 @@ fn create_imported_run_from_turns(
   if emit_sse {
     emit_event(eng, run_id, "", "run_created", strings.format("Imported from {}", source_label))
   }
-  return ImportedRunInfo{
+  return .{
     run_id: run_id,
     workspace: ws,
     title: run_title,
@@ -2656,7 +2729,10 @@ fn load_external_thread_turns(
 }
 
 fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportApplyResponse in region out {
-  max_runs := if req.threads.len > 0 { req.threads.len } else { 1 }
+  max_runs: usize = 1
+  if req.threads.len > 0 {
+    max_runs = req.threads.len
+  }
   imported_runs := #alloc([]ImportedRunInfo, max_runs)
   run_cnt: usize = 0
   skipped_threads: usize = 0
@@ -2686,9 +2762,13 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
       dummy_stat: FileStat
       empty_turns: []ImportedTurn
       load_ok := true
-      turns := load_external_thread_turns(eng, sel.source, sel.external_id, sel.source_path, t3_db, &meta, &dummy_rollout, &dummy_stat) catch {
-        load_ok = false
-        break empty_turns
+      turns := empty_turns
+      for {
+        turns = load_external_thread_turns(eng, sel.source, sel.external_id, sel.source_path, t3_db, &meta, &dummy_rollout, &dummy_stat) catch {
+          load_ok = false
+          break
+        }
+        break
       }
       if !load_ok {
         if err_cnt < err_buf.len {
@@ -2700,10 +2780,9 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
 
       ws := default_ws(sel.workspace, path_basename(meta.cwd))
       empty_acts: []EventRecord
-      acts := if sel.source == "t3code" && t3_db != nil {
-        load_t3_activities_with_db(t3_db, sel.external_id, "", turns)
-      } else {
-        empty_acts
+      acts := empty_acts
+      if sel.source == "t3code" && t3_db != nil {
+        acts = load_t3_activities_with_db(t3_db, sel.external_id, "", turns)
       }
 
       info := create_imported_run_from_turns(eng, source_label, ext_ref, ws, &meta, turns, acts, false) catch {
@@ -2714,7 +2793,7 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
         continue
       }
       in out {
-        imported_runs[run_cnt] = ImportedRunInfo{
+        imported_runs[run_cnt] = .{
           run_id: #clone(info.run_id),
           workspace: #clone(info.workspace),
           title: #clone(info.title),
@@ -2748,7 +2827,7 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
     }
   }
 
-  return ImportApplyResponse{
+  return .{
     ok: err_cnt == 0 || run_cnt > 0 || imported_mcps > 0,
     imported_runs: imported_runs[..run_cnt],
     skipped_threads: skipped_threads,
@@ -2810,7 +2889,7 @@ fn parse_markdown_transcript_turns(raw: str, provider: str) []ImportedTurn in re
   if acc.count == 0 {
     clean := strings.trim(raw)
     if clean.len > 0 {
-      acc.turns[0] = ImportedTurn{ user_text: "Imported document", assistant_text: clean, provider: provider }
+      acc.turns[0] = .{ user_text: "Imported document", assistant_text: clean, provider: provider }
       acc.count = 1
     }
   }
@@ -2838,7 +2917,7 @@ fn parse_json_messages_array(arr: *const json.Value, provider: str) []ImportedTu
 
 fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileResponse in region {
   content := strings.trim(req.content)
-  if content.len == 0 { return ImportFileResponse{ ok: false, error: "File or pasted content is empty" } }
+  if content.len == 0 { return .{ ok: false, error: "File or pasted content is empty" } }
   prov := default_provider(eng, req.provider, "claude")
   ws := default_ws(req.workspace, "")
   cwd := default_cwd(req.cwd, ".")
@@ -2861,11 +2940,11 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
           rc := import_mcp_connection(eng, m.name, m.command, m.args, m.endpoint, m.scope, false)
           if rc > 0 { imported += 1 } else if rc == 0 { skipped += 1 }
         }
-        return ImportFileResponse{ ok: true, kind: "mcp", imported_mcps: imported, skipped_mcps: skipped }
+        return .{ ok: true, kind: "mcp", imported_mcps: imported, skipped_mcps: skipped }
       }
     }
     if req.kind == "mcp" {
-      return ImportFileResponse{ ok: false, error: `Expected JSON with an "mcpServers" or "mcp" object` }
+      return .{ ok: false, error: `Expected JSON with an "mcpServers" or "mcp" object` }
     }
   }
 
@@ -2889,7 +2968,7 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
         for i in 0..n {
           st := json.at(steps_arr, i)
           if !json.is_object(st) { continue }
-          tbuf[tc] = ImportedTurn{
+          tbuf[tc] = .{
             user_text: json_str(st, "prompt"),
             assistant_text: json_str(st, "output"),
             provider: json_str(st, "provider"),
@@ -2907,20 +2986,24 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
   }
 
   if turns.len == 0 { turns = parse_markdown_transcript_turns(content, prov) }
-  if turns.len == 0 { return ImportFileResponse{ ok: false, error: "Could not extract any messages or turns from this file" } }
+  if turns.len == 0 { return .{ ok: false, error: "Could not extract any messages or turns from this file" } }
   if title.len == 0 && req.filename.len > 0 {
     fname := path_basename(req.filename)
     dot := strings.find_last_byte(fname, '.') catch fname.len
-    title = if dot > 0 { fname[..dot] } else { fname }
+    if dot > 0 {
+      title = fname[..dot]
+    } else {
+      title = fname
+    }
   }
   title = first_nonempty(title, "Imported Thread")
 
   empty_file_acts: []EventRecord
   fmeta := ThreadLoadMeta{ title: title, cwd: cwd, provider: prov }
   info := create_imported_run_from_turns(eng, "File", "", ws, &fmeta, turns, empty_file_acts, true) catch {
-    return ImportFileResponse{ ok: false, error: "Failed saving imported thread to database" }
+    return .{ ok: false, error: "Failed saving imported thread to database" }
   }
-  return ImportFileResponse{
+  return .{
     ok: true,
     kind: "chat",
     run_id: info.run_id,
@@ -2977,7 +3060,7 @@ fn init_import_globals() {
 
 fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in region {
   out_path.* = ""
-  out_stat.* = FileStat{}
+  out_stat.* = .{}
   if key.len == 0 || key.len > 128 { return false }
   pbuf: [512]u8
   plen: usize = 0
@@ -2987,7 +3070,7 @@ fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in regi
     e := &g_jsonl_stats[i]
     if e.used && strings.from_bytes(e.key_buf[..e.key_len]) == key {
       if e.path_len > 0 { plen = copy_fixed(pbuf[..], strings.from_bytes(e.path_buf[..e.path_len])) }
-      st = FileStat{ ok: true, size: e.size, sec: e.mod_sec, nsec: e.mod_nsec }
+      st = .{ ok: true, size: e.size, sec: e.mod_sec, nsec: e.mod_nsec }
       break
     }
   }
@@ -3080,9 +3163,13 @@ fn imported_run_content_changed(
   activities: []EventRecord,
 ) bool in region {
   has_cur := true
-  cur := get_run(eng, run_id) catch {
-    has_cur = false
-    break RunRecord{}
+  cur := RunRecord{}
+  for {
+    cur = get_run(eng, run_id) catch {
+      has_cur = false
+      break
+    }
+    break
   }
   if has_cur && cur.status != run_status { return true }
   existing_steps := get_run_steps(eng, run_id)
@@ -3193,8 +3280,12 @@ fn t3_thread_latest_ms_with_db(
       best = max_i64(best, parse_iso_ms(d_at))
       h: u64 = fnv_mix_u64(14695981039346656037, #cast(u64, best))
       for col in 5..11 { h = fnv_mix_u64(h, #cast(u64, sqlite.integer(&stmt, col))) }
-      h = fnv_mix_u64(h, if out_running.* { 1 } else { 2 })
-      h = fnv_mix_u64(h, if out_settled.* { 11 } else { 12 })
+      h_run: u64 = 2
+      if out_running.* { h_run = 1 }
+      h_set: u64 = 12
+      if out_settled.* { h_set = 11 }
+      h = fnv_mix_u64(h, h_run)
+      h = fnv_mix_u64(h, h_set)
       out_sig.* = h
     }
     if best > 0 || out_running.* || out_settled.* { return best }
@@ -3363,7 +3454,7 @@ fn sync_t3_subagents_for_parent(
         started_ms := parse_iso_ms(sq_text(&stmt, 8))
         completed_ms := parse_iso_ms(sq_text(&stmt, 9))
         in out {
-          list[cnt] = T3SubagentMeta{
+          list[cnt] = .{
             thread_id: #clone(tid),
             title: #clone(t),
             provider: #clone(prov),
@@ -3396,7 +3487,16 @@ fn sync_t3_subagents_for_parent(
       c_src_settled := false
       c_sig: u64 = 0
       c_latest_ms := t3_thread_latest_ms_with_db(db, meta.thread_id, &c_running, &c_src_settled, &c_sig)
-      st_code: u64 = if meta.status == "running" { 2 } else if meta.status == "failed" { 3 } else if meta.status == "cancelled" { 4 } else { 1 }
+      st_code: u64
+      if meta.status == "running" {
+        st_code = 2
+      } else if meta.status == "failed" {
+        st_code = 3
+      } else if meta.status == "cancelled" {
+        st_code = 4
+      } else {
+        st_code = 1
+      }
       c_sig = fnv_mix_u64(fnv_mix_u64(c_sig, st_code), #cast(u64, meta.completed_ms))
       if existing_id.len > 0 && !force && c_sig != 0 && t3_sig_matches(existing_id, c_sig) { continue }
 
@@ -3410,15 +3510,31 @@ fn sync_t3_subagents_for_parent(
       c_prov = default_provider(eng, c_prov, "antigravity")
       c_model := first_nonempty(tmeta.model, meta.model)
 
-      start_ts := if meta.started_ms != 0 { meta.started_ms } else if meta.created_ms != 0 { meta.created_ms } else { now }
+      start_ts := now
+      if meta.started_ms != 0 {
+        start_ts = meta.started_ms
+      } else if meta.created_ms != 0 {
+        start_ts = meta.created_ms
+      }
       done_ts: i64 = 0
       if meta.status != "running" {
-        done_ts = if meta.completed_ms != 0 { meta.completed_ms } else if c_latest_ms != 0 { c_latest_ms } else if meta.updated_ms != 0 { meta.updated_ms } else { start_ts }
+        if meta.completed_ms != 0 {
+          done_ts = meta.completed_ms
+        } else if c_latest_ms != 0 {
+          done_ts = c_latest_ms
+        } else if meta.updated_ms != 0 {
+          done_ts = meta.updated_ms
+        } else {
+          done_ts = start_ts
+        }
       }
       target_id := first_nonempty(existing_id, next_run_id(eng))
 
       empty_acts: []EventRecord
-      activities := if turns.len > 0 { load_t3_activities_with_db(db, meta.thread_id, target_id, turns) } else { empty_acts }
+      activities := empty_acts
+      if turns.len > 0 {
+        activities = load_t3_activities_with_db(db, meta.thread_id, target_id, turns)
+      }
 
       dummy_ts: i64 = 0
       dummy_run := false
@@ -3428,7 +3544,12 @@ fn sync_t3_subagents_for_parent(
       )
 
       first_prompt := first_nonempty(steps[0].prompt, c_title)
-      upd_ts := if c_latest_ms != 0 { c_latest_ms } else if meta.updated_ms != 0 { meta.updated_ms } else { now }
+      upd_ts := now
+      if c_latest_ms != 0 {
+        upd_ts = c_latest_ms
+      } else if meta.updated_ms != 0 {
+        upd_ts = meta.updated_ms
+      }
       sub_run := RunRecord{
         id: target_id, workspace: ws, workflow_name: "import", title: c_title, prompt: first_prompt,
         status: meta.status, cwd: c_cwd, session_id: tmeta.session_id, parent_run_id: parent_duet_id,
@@ -3547,7 +3668,7 @@ fn push_ring_event(evs: []EventRecord, ev_cnt: *usize, run_id: str, step_id: str
     for k in 1..evs.len { evs[k - 1] = evs[k] }
     ev_cnt.* = evs.len - 1
   }
-  evs[ev_cnt.*] = EventRecord{ run_id: run_id, step_id: step_id, kind: kind, text: #clone(text), ts: ts }
+  evs[ev_cnt.*] = .{ run_id: run_id, step_id: step_id, kind: kind, text: #clone(text), ts: ts }
   ev_cnt.* += 1
 }
 
@@ -3637,7 +3758,7 @@ fn map_antigravity_subagent_status(raw_status: str, killed: bool) str {
 }
 
 fn read_antigravity_subagent_row(stmt: *sqlite.Statement) AntigravitySubagentMeta in region {
-  return AntigravitySubagentMeta{
+  return .{
     conv_id: sq_text(stmt, 0),
     title: sq_text(stmt, 1),
     agent_name: sq_text(stmt, 2),
@@ -3662,7 +3783,14 @@ fn upsert_antigravity_subagent_meta(
   child_ext_ref := strings.format("antigravity:subagent:{}", meta.conv_id)
   existing_id := find_run_id_by_external_ref_db(eng, child_ext_ref)
 
-  st_code: u64 = if meta.killed { 4 } else if meta.status == "CASCADE_RUN_STATUS_RUNNING" { 2 } else { 1 }
+  st_code: u64
+  if meta.killed {
+    st_code = 4
+  } else if meta.status == "CASCADE_RUN_STATUS_RUNNING" {
+    st_code = 2
+  } else {
+    st_code = 1
+  }
   c_sig := fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(14695981039346656037, #cast(u64, meta.step_count)), #cast(u64, meta.updated_ms)), st_code)
   c_sig = mix_file_stat(c_sig, stat_file(antigravity_transcript_path(meta.conv_id)), false)
   if existing_id.len > 0 && !force && c_sig != 0 && t3_sig_matches(existing_id, c_sig) { return false }
@@ -3682,10 +3810,20 @@ fn upsert_antigravity_subagent_meta(
 
   now := unix_ms()
   if c_start_ms == 0 {
-    c_start_ms = if meta.updated_ms != 0 { meta.updated_ms } else { now }
+    if meta.updated_ms != 0 {
+      c_start_ms = meta.updated_ms
+    } else {
+      c_start_ms = now
+    }
   }
-  upd_ts := if meta.updated_ms != 0 { meta.updated_ms } else { now }
-  done_ts := if status == "running" { 0 } else { upd_ts }
+  upd_ts := now
+  if meta.updated_ms != 0 {
+    upd_ts = meta.updated_ms
+  }
+  done_ts: i64 = 0
+  if !(status == "running") {
+    done_ts = upd_ts
+  }
   c_prompt = first_nonempty(c_prompt, role_title)
 
   empty_turns: []ImportedTurn
@@ -3771,7 +3909,7 @@ fn sync_antigravity_subagent_by_run(eng: *Engine, run: RunRecord) bool in region
 }
 
 fn make_sync_res(ok: bool, changed: bool, run_id: str, source: str, step_count: usize, detail: str) SyncRunResponse {
-  return SyncRunResponse{ ok: ok, changed: changed, run_id: run_id, source: source, step_count: step_count, detail: detail }
+  return .{ ok: ok, changed: changed, run_id: run_id, source: source, step_count: step_count, detail: detail }
 }
 
 fn sync_external_archive_if_needed(
@@ -3857,7 +3995,10 @@ fn sync_imported_run_internal(
     if sub_sig != 0 { src_sig = fnv_mix_u64(src_sig, sub_sig) }
     t3_src_sig = src_sig
 
-    expected_subs := if sub_cnt > 64 { 64 } else { sub_cnt }
+    expected_subs: i64 = 64
+    if !(sub_cnt > 64) {
+      expected_subs = sub_cnt
+    }
     missing_subagents := expected_subs > 0 && count_child_runs_db(eng, run_id) < expected_subs
     missing_prompts := t3_thread_prompt_count_with_db(use_db, external_id) > 0 && count_imported_prompts_db(eng, run_id) == 0
     archive_differs := should_sync_external_archive_state(src_settled, existing_archived, src_latest_ms, existing_updated) &&
@@ -3873,9 +4014,12 @@ fn sync_imported_run_internal(
       }
     }
     load_ok = true
-    turns = load_t3_thread_turns_with_db(eng, use_db, external_id, &meta) catch {
-      load_ok = false
-      break empty_turns
+    for {
+      turns = load_t3_thread_turns_with_db(eng, use_db, external_id, &meta) catch {
+        load_ok = false
+        break
+      }
+      break
     }
     if load_ok && turns.len > 0 {
       activities = load_t3_activities_with_db(use_db, external_id, run_id, turns)
@@ -3890,22 +4034,37 @@ fn sync_imported_run_internal(
     if jsonl_file_unchanged(ext_ref, force, &hint_path) {
       return make_sync_res(true, false, run_id, source_label, 0, "Up to date")
     }
-    resolved_path := if source == "claude" { find_claude_session_file(external_id, hint_path) } else { "" }
-    pre_st := if source == "claude" { stat_file(resolved_path) } else { FileStat{} }
-    use_hint := if source == "claude" { resolved_path } else { hint_path }
+    resolved_path := ""
+    if source == "claude" {
+      resolved_path = find_claude_session_file(external_id, hint_path)
+    } else {
+      resolved_path = ""
+    }
+    pre_st := FileStat{}
+    if source == "claude" { pre_st = stat_file(resolved_path) }
+    use_hint := hint_path
+    if source == "claude" {
+      use_hint = resolved_path
+    }
     load_ok = true
-    turns = load_external_thread_turns(eng, source, external_id, use_hint, nil, &meta, &resolved_path, &pre_st) catch {
-      load_ok = false
-      break empty_turns
+    for {
+      turns = load_external_thread_turns(eng, source, external_id, use_hint, nil, &meta, &resolved_path, &pre_st) catch {
+        load_ok = false
+        break
+      }
+      break
     }
     if load_ok && pre_st.ok && resolved_path.len > 0 {
       jsonl_stat_store(ext_ref, resolved_path, pre_st.size, pre_st.sec, pre_st.nsec)
     }
   } else if source == "opencode" {
     load_ok = true
-    turns = load_opencode_thread_turns(eng, external_id, &meta) catch {
-      load_ok = false
-      break empty_turns
+    for {
+      turns = load_opencode_thread_turns(eng, external_id, &meta) catch {
+        load_ok = false
+        break
+      }
+      break
     }
   } else {
     return make_sync_res(false, false, run_id, source, 0, "Source does not support live sync")
@@ -3922,9 +4081,19 @@ fn sync_imported_run_internal(
   steps := build_steps_from_turns(
     run_id, turns, "Agent", prov, meta.model, now, "", "", "", 0, true, &latest_step_ts, &any_running,
   )
-  ext_activity_ts := if meta.settled { max_i64(latest_step_ts, meta.settled_at) } else { latest_step_ts }
+  ext_activity_ts := latest_step_ts
+  if meta.settled {
+    ext_activity_ts = max_i64(latest_step_ts, meta.settled_at)
+  }
   if latest_step_ts == 0 { latest_step_ts = now }
-  run_status := if has_pending_prompt { "waiting_input" } else if any_running { "running" } else { "completed" }
+  run_status := ""
+  if has_pending_prompt {
+    run_status = "waiting_input"
+  } else if any_running {
+    run_status = "running"
+  } else {
+    run_status = "completed"
+  }
 
   archive_changed := (source == "t3code" || source == "opencode") &&
     sync_external_archive_if_needed(eng, run_id, source_label, meta.settled, existing_archived, ext_activity_ts, existing_updated)
@@ -3935,12 +4104,11 @@ fn sync_imported_run_internal(
     if archive_changed {
       return make_sync_res(true, true, run_id, source_label, steps.len, strings.format("Synced settled state from {}", source_label))
     }
-    sub_detail := if prompts_changed {
-      strings.format("Synced input prompt from {}", source_label)
+    sub_detail := ""
+    if prompts_changed {
+      sub_detail = strings.format("Synced input prompt from {}", source_label)
     } else if subagents_changed {
-      strings.format("Synced subagents from {}", source_label)
-    } else {
-      ""
+      sub_detail = strings.format("Synced subagents from {}", source_label)
     }
     if sub_detail.len > 0 {
       emit_event(eng, run_id, "", "run_synced", sub_detail)
@@ -4037,10 +4205,11 @@ fn sync_t3_recent_threads_pass(eng: *Engine, t3_db: sqlite.Database) usize {
       ex_id := find_run_sync_state_by_external_ref_db(eng, ext_ref, &ex_archived, &ex_ws, &ex_cwd, &ex_status, &ex_upd)
 
       if ex_id.len > 0 {
-        ext_ts := if is_settled {
-          max_i64(max_i64(max_i64(upd_ms, parse_iso_ms(s_at)), parse_iso_ms(a_at)), parse_iso_ms(d_at))
+        ext_ts: i64 = 0
+        if is_settled {
+          ext_ts = max_i64(max_i64(max_i64(upd_ms, parse_iso_ms(s_at)), parse_iso_ms(a_at)), parse_iso_ms(d_at))
         } else {
-          max_i64(upd_ms, parse_iso_ms(u_at))
+          ext_ts = max_i64(upd_ms, parse_iso_ms(u_at))
         }
         if sync_external_archive_if_needed(eng, ex_id, "T3 Code", is_settled, ex_archived, ext_ts, ex_upd) {
           changed_cnt += 1
@@ -4056,7 +4225,7 @@ fn sync_t3_recent_threads_pass(eng: *Engine, t3_db: sqlite.Database) usize {
 
       tmeta := ThreadLoadMeta{ title: raw_title, cwd: cwd }
       empty_turns: []ImportedTurn
-      turns := load_t3_thread_turns_with_db(eng, t3_db, tid, &tmeta) catch { break empty_turns }
+      turns := load_t3_thread_turns_with_db(eng, t3_db, tid, &tmeta) catch empty_turns
       if turns.len == 0 || tmeta.settled { continue }
 
       ws_name := default_ws(path_basename(tmeta.cwd), proj_title)
@@ -4082,12 +4251,18 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
   }
 
   t3_path := t3_db_path()
-  t3_stat_sig := if t3_path.len > 0 { t3_db_files_stat_sig(t3_path) } else { 0 }
+  t3_stat_sig: u64 = 0
+  if t3_path.len > 0 {
+    t3_stat_sig = t3_db_files_stat_sig(t3_path)
+  }
   skip_t3 := t3_path.len == 0 || db_stat_unchanged(DbStatT3, t3_stat_sig, t3_cand_count, force)
 
   oc_path := opencode_db_path()
   has_oc := oc_cand_count > 0 && oc_path.len > 0 && fs.exists(oc_path)
-  oc_stat_sig := if has_oc { t3_db_files_stat_sig(oc_path) } else { 0 }
+  oc_stat_sig: u64 = 0
+  if has_oc {
+    oc_stat_sig = t3_db_files_stat_sig(oc_path)
+  }
   skip_oc := !has_oc || db_stat_unchanged(DbStatOc, oc_stat_sig, oc_cand_count, force)
 
   t3_db: sqlite.Database = nil
@@ -4140,5 +4315,5 @@ fn sync_active_imported_runs(eng: *Engine, include_jsonl: bool, force: bool) Syn
     }
   }
 
-  return SyncAllResponse{ ok: true, synced_count: synced, checked_count: checked }
+  return .{ ok: true, synced_count: synced, checked_count: checked }
 }

@@ -1,8 +1,8 @@
 // Connect pairing codes, pure-Dyn SHA-256, paired devices, cross-device sync state,
 // push tokens, and linked remote hosts.
 
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/sync"
 use "vendor/sqlite"
 
@@ -24,9 +24,13 @@ fn create_pairing_code_db(eng: *Engine, code: str, ttl_ms: i64) i64 {
   defer sqlite.checkin(&eng.db_gate)
   // Expire older unused codes cleanly
   del_ok := true
-  p_del := sq_prepare(eng.db, "DELETE FROM pairing_codes WHERE expires_at < ?1 OR used = 1") catch {
-    del_ok = false
-    break sqlite.Prepared{}
+  p_del := sqlite.Prepared{}
+  for {
+    p_del = sq_prepare(eng.db, "DELETE FROM pairing_codes WHERE expires_at < ?1 OR used = 1") catch {
+      del_ok = false
+      break
+    }
+    break
   }
   if del_ok {
     s_del := p_del.statement
@@ -86,7 +90,9 @@ fn sha256_hex(input: str) str in region {
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
   ]
   rem := (input.len + 9) % 64
-  pad_len := input.len + 9 + (if rem == 0 { 0 } else { 64 - rem })
+  pad_extra: usize = 0
+  if rem != 0 { pad_extra = 64 - rem }
+  pad_len := input.len + 9 + pad_extra
   msg := #alloc([]u8, pad_len)
   for i in 0..input.len { msg[i] = input[i] }
   msg[input.len] = 0x80
@@ -279,7 +285,7 @@ fn list_paired_devices_db(eng: *Engine) []PairedDeviceRecord in region {
   defer sqlite.done(&stmt)
   rows: [..]PairedDeviceRecord
   for (sqlite.next(&stmt) catch false) && rows.len < 64 {
-    #push(&rows, PairedDeviceRecord{
+    #push(&rows, .{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       platform: sq_text(&stmt, 2),
@@ -330,7 +336,7 @@ fn get_sync_state_db(eng: *Engine) SyncStatePayload in region {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   if !(sqlite.first(&stmt) catch false) { return out }
-  return SyncStatePayload{
+  return .{
     version: sqlite.integer(&stmt, 0),
     workspaces_json: sq_text(&stmt, 1),
     workspace_dirs_json: sq_text(&stmt, 2),
@@ -354,9 +360,13 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
   next_ver: i64 = 1
   sqlite.checkout(&eng.db_gate)
   cur_ok := true
-  p_cur := sq_prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch {
-    cur_ok = false
-    break sqlite.Prepared{}
+  p_cur := sqlite.Prepared{}
+  for {
+    p_cur = sq_prepare(eng.db, "SELECT version FROM sync_state WHERE id = 1 LIMIT 1") catch {
+      cur_ok = false
+      break
+    }
+    break
   }
   if cur_ok {
     s_cur := p_cur.statement
@@ -380,7 +390,7 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
        updated_at=excluded.updated_at`,
   ) catch {
     sqlite.checkin(&eng.db_gate)
-    return SyncStatePayload{
+    return .{
       version: next_ver,
       workspaces_json: ws_json,
       workspace_dirs_json: dirs_json,
@@ -398,7 +408,7 @@ fn save_sync_state_db(eng: *Engine, payload: *const SyncStatePayload) SyncStateP
   eng.sync_version = next_ver
   sync.unlock(&eng.lock)
 
-  return SyncStatePayload{
+  return .{
     version: next_ver,
     workspaces_json: ws_json,
     workspace_dirs_json: dirs_json,
@@ -498,7 +508,7 @@ fn list_linked_hosts_db(eng: *Engine) []LinkedRemoteHost in region {
   defer sqlite.done(&stmt)
   rows: [..]LinkedRemoteHost
   for (sqlite.next(&stmt) catch false) && rows.len < 32 {
-    #push(&rows, LinkedRemoteHost{
+    #push(&rows, .{
       id: sq_text(&stmt, 0),
       name: sq_text(&stmt, 1),
       url: sq_text(&stmt, 2),
@@ -650,15 +660,13 @@ fn save_run_queued_messages_db(eng: *Engine, run_id: str, items: []const RunQueu
 }
 
 fn claim_run_queued_message_db(eng: *Engine, run_id: str, msg_id: str) RunQueueClaimResult in region {
-  if run_id.len == 0 || msg_id.len == 0 {
-    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
-  }
+  if run_id.len == 0 || msg_id.len == 0 { return .{ claimed: false, items_json: "[]" } }
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
 
   tx_buf: [256]u8
   sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch {
-    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+    return .{ claimed: false, items_json: "[]" }
   }
 
   found := false
@@ -667,7 +675,7 @@ fn claim_run_queued_message_db(eng: *Engine, run_id: str, msg_id: str) RunQueueC
     "SELECT 1 FROM run_queued_messages WHERE run_id = ?1 AND msg_id = ?2 LIMIT 1",
   ) catch {
     sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-    return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+    return .{ claimed: false, items_json: "[]" }
   }
   s_chk := p_chk.statement
   if sqlite.first(&s_chk, run_id, msg_id) catch false {
@@ -681,7 +689,7 @@ fn claim_run_queued_message_db(eng: *Engine, run_id: str, msg_id: str) RunQueueC
       "DELETE FROM run_queued_messages WHERE run_id = ?1 AND msg_id = ?2",
     ) catch {
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-      return RunQueueClaimResult{ claimed: false, items_json: "[]" }
+      return .{ claimed: false, items_json: "[]" }
     }
     s_del := p_del.statement
     sqlite.run(&s_del, run_id, msg_id) catch {}
@@ -693,5 +701,5 @@ fn claim_run_queued_message_db(eng: *Engine, run_id: str, msg_id: str) RunQueueC
   }
 
   remaining := read_run_queued_items_json_locked(eng, run_id)
-  return RunQueueClaimResult{ claimed: found, items_json: remaining }
+  return .{ claimed: found, items_json: remaining }
 }

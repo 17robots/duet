@@ -8,8 +8,8 @@
 //   duet help
 
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net/http"
@@ -149,8 +149,8 @@ fn launch_desktop_app_entry(args: *LaunchAppArgs) {
 
 fn spawn_desktop_app(port: u16, frameless: bool) in region {
   largs := #alloc(LaunchAppArgs)
-  largs.* = LaunchAppArgs{ port: port, frameless: frameless }
-  _ = posix.spawn<LaunchAppArgs>(launch_desktop_app_entry, largs, thread.SpawnOptions{}) catch {
+  largs.* = .{ port: port, frameless: frameless }
+  _ = posix.spawn<LaunchAppArgs>(launch_desktop_app_entry, largs, .{}) catch {
     return
   }
 }
@@ -243,9 +243,12 @@ fn cmd_run(eng: *Engine, args: []str) i32 in region {
   // treat it as a zero-config quick prompt.
   if workflow.len > 0 && prompt.len == 0 {
     wf_found := true
-    _ = find_workflow_by_name(eng_workflows_dir(eng), eng.workflow_schema, workflow) catch {
-      wf_found = false
-      break WorkflowDef{}
+    for {
+      _ = find_workflow_by_name(eng_workflows_dir(eng), eng.workflow_schema, workflow) catch {
+        wf_found = false
+        break
+      }
+      break
     }
     if !wf_found {
       prompt = workflow
@@ -359,7 +362,7 @@ fn cmd_delegate(eng: *Engine, args: []str) i32 in region {
     console.eprintln("duet delegate: --parent (or DUET_RUN_ID) and --prompt are required")
     return 2
   }
-  child_id := spawn_subagent_run(eng, parent_id, DelegateRequest{
+  child_id := spawn_subagent_run(eng, parent_id, .{
     role: role,
     provider: provider,
     model: model,
@@ -421,7 +424,7 @@ fn cmd_html_render(args: []str) i32 in region {
     return 2
   }
 
-  req_body := json.marshal<HtmlRenderRequest>(HtmlRenderRequest{
+  req_body := json.marshal<HtmlRenderRequest>(.{
     title: title,
     html: html_inline,
     path: file_path,
@@ -433,7 +436,7 @@ fn cmd_html_render(args: []str) i32 in region {
   url := strings.format("{}/api/runs/{}/html-render", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 15 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet html-render: HTTP error: {}", err)
     return 1
@@ -594,7 +597,7 @@ fn cmd_ask(args: []str) i32 in region out {
     if question.len > 0 { title = question } else { title = "Input Needed" }
   }
 
-  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
+  req_body := json.marshal<CreatePromptRequest>(.{
     title: title,
     description: description,
     spec_json: spec_json,
@@ -606,7 +609,7 @@ fn cmd_ask(args: []str) i32 in region out {
   create_url := strings.format("{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 10 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   c_resp := http.client_fetch(&pool, create_url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet ask: failed contacting duet server: {}", err)
     return 1
@@ -710,7 +713,12 @@ fn strip_shell_wrappers(seg: str) str {
     if cur.len == 0 { break }
     sp := strings.find_byte(cur, ' ') catch cur.len
     tok := cur[..sp]
-    rest := if sp < cur.len { strings.trim(cur[sp + 1..]) } else { "" }
+    rest := ""
+    if sp < cur.len {
+      rest = strings.trim(cur[sp + 1..])
+    } else {
+      rest = ""
+    }
     if strings.contains(tok, "=") && tok[0] != '=' && tok[0] != '-' {
       cur = rest
       continue
@@ -722,7 +730,11 @@ fn strip_shell_wrappers(seg: str) str {
       cur = rest
       for cur.len > 0 && cur[0] == '-' {
         sp2 := strings.find_byte(cur, ' ') catch cur.len
-        cur = if sp2 < cur.len { strings.trim(cur[sp2 + 1..]) } else { "" }
+        if sp2 < cur.len {
+          cur = strings.trim(cur[sp2 + 1..])
+        } else {
+          cur = ""
+        }
       }
       continue
     }
@@ -731,10 +743,18 @@ fn strip_shell_wrappers(seg: str) str {
       cur = rest
       for cur.len > 0 && cur[0] == '-' {
         sp2 := strings.find_byte(cur, ' ') catch cur.len
-        cur = if sp2 < cur.len { strings.trim(cur[sp2 + 1..]) } else { "" }
+        if sp2 < cur.len {
+          cur = strings.trim(cur[sp2 + 1..])
+        } else {
+          cur = ""
+        }
       }
       sp3 := strings.find_byte(cur, ' ') catch cur.len
-      cur = if sp3 < cur.len { strings.trim(cur[sp3 + 1..]) } else { "" }
+      if sp3 < cur.len {
+        cur = strings.trim(cur[sp3 + 1..])
+      } else {
+        cur = ""
+      }
       continue
     }
     break
@@ -999,9 +1019,9 @@ fn matches_safe_allow_pattern(cmd: str, pat: str) bool {
 
 fn hook_allow_dir() str {
   if !fs.exists(".duet/tmp") {
-    _ = fs.make_directory_all(".duet") catch {}
-    _ = fs.make_directory_mode(".duet/tmp", 0o700) catch {
-      _ = fs.make_directory_all(".duet/tmp") catch {}
+    fs.make_directory_all(".duet") catch {}
+    fs.make_directory_mode(".duet/tmp", 0o700) catch {
+      fs.make_directory_all(".duet/tmp") catch {}
     }
   }
   return ".duet/tmp"
@@ -1032,7 +1052,7 @@ fn hook_remember_tool_allowed(run_id: str, tool_name: str) in region {
 fn post_hook_audit(base_url: str, run_id: str, tool: str, detail: str, decision: str, reason: str) in region {
   if base_url.len == 0 { return }
   clipped := truncate_utf8_bytes(detail, 180)
-  body := json.marshal<ApprovalAuditEntry>(ApprovalAuditEntry{
+  body := json.marshal<ApprovalAuditEntry>(.{
     ts: unix_ms(),
     run_id: run_id,
     tool: tool,
@@ -1043,7 +1063,7 @@ fn post_hook_audit(base_url: str, run_id: str, tool: str, detail: str, decision:
   url := strings.format("{}/api/permissions/audit", trim_trailing_slash(base_url))
   pool := http.ClientPool{ timeout_ns: 2 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   _ = http.client_fetch(&pool, url, "POST", hdrs[..], body, 0) catch { return }
 }
 
@@ -1278,7 +1298,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   if dangerous { notify_urg = "critical" }
   notified_via_server := false
   if base_url.len > 0 && run_id.len > 0 {
-    notify_body := json.marshal<DesktopNotifyRequest>(DesktopNotifyRequest{
+    notify_body := json.marshal<DesktopNotifyRequest>(.{
       title: title,
       body: desc,
       urgency: notify_urg,
@@ -1287,11 +1307,9 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     if notify_body.len > 0 {
       n_pool := http.ClientPool{ timeout_ns: 2 * time.Second }
       defer http.pool_close(&n_pool)
-      n_hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+      n_hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
       n_url := strings.format("{}/api/notify", trim_trailing_slash(base_url))
-      n_resp := http.client_fetch(&n_pool, n_url, "POST", n_hdrs[..], notify_body, 0) catch {
-        break http.ClientResponse{}
-      }
+      n_resp := http.client_fetch(&n_pool, n_url, "POST", n_hdrs[..], notify_body, 0) catch (.{})
       if n_resp.status >= 200 && n_resp.status < 300 {
         notified_via_server = true
       }
@@ -1314,7 +1332,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
     )
   }
 
-  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
+  req_body := json.marshal<CreatePromptRequest>(.{
     title: title,
     description: desc,
     spec_json: spec_json,
@@ -1327,7 +1345,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
   create_url := strings.format("{}/api/runs/{}/prompts", trim_trailing_slash(base_url), run_id)
   pool := http.ClientPool{ timeout_ns: 10 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   c_resp := http.client_fetch(&pool, create_url, "POST", hdrs[..], req_body, 0) catch {
     print_hook_decision(is_antigravity, "deny", "Could not reach Duet server for approval")
     return 0
@@ -1407,7 +1425,7 @@ fn cmd_html_preview(args: []str) i32 in region {
       i += 1
     }
   }
-  req_body := json.marshal<HtmlPreviewRequest>(HtmlPreviewRequest{
+  req_body := json.marshal<HtmlPreviewRequest>(.{
     path: file_path,
     html: html_inline,
     width: width,
@@ -1416,7 +1434,7 @@ fn cmd_html_preview(args: []str) i32 in region {
   url := strings.format("{}/api/html/preview", trim_trailing_slash(base_url))
   pool := http.ClientPool{ timeout_ns: 30 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet html-preview: {}", err)
     return 1
@@ -1445,10 +1463,10 @@ fn cmd_open(args: []str, port_override: u16) i32 in region {
     base_url = strings.format("http://127.0.0.1:{}", port_override)
   }
   url := strings.format("{}/api/open-dir", base_url)
-  req_body: str = json.marshal<OpenDirRequest>(OpenDirRequest{ dir: resolved }) catch "{}"
+  req_body: str = json.marshal<OpenDirRequest>(.{ dir: resolved }) catch "{}"
   pool := http.ClientPool{ timeout_ns: 5 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
     console.eprintln("duet open: could not reach Duet at {} ({}). Start with `duet serve`.", base_url, err)
     return 1

@@ -1,7 +1,7 @@
 // Full-text search (FTS5), run fork, context compaction, markdown export, and usage summaries.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "vendor/sqlite"
 
 // ============================================================
@@ -92,30 +92,34 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
   sqlite.checkout(&eng.db_gate)
   if fts_q.len > 0 {
     fts_ok := true
-    fprep := sq_prepare(
-      eng.db,
-      `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
-              r.pinned, r.settled_at, r.settle_note,
-              r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
-              r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
-              r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
-              COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''), COALESCE(r.context_tokens, 0),
-              COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
-              COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
-              COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
-              COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?2 OR s.prompt LIKE ?2) LIMIT 1), '') AS matched_step
-       FROM runs r
-       WHERE r.thread_kind != 'subagent'
-         AND r.id IN (
-           SELECT run_id FROM messages_fts WHERE messages_fts MATCH ?1
-           UNION
-           SELECT run_id FROM run_steps_fts WHERE run_steps_fts MATCH ?1
-         )
-       ORDER BY r.pinned DESC, r.updated_at DESC
-       LIMIT ?3`,
-    ) catch {
-      fts_ok = false
-      break sqlite.Prepared{}
+    fprep: sqlite.Prepared
+    for {
+      fprep = sq_prepare(
+        eng.db,
+        `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
+                r.pinned, r.settled_at, r.settle_note,
+                r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
+                r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
+                r.created_at, r.updated_at, r.finished_at, r.error, COALESCE(r.external_ref, ''),
+                COALESCE(r.verify_loop_max, 0), COALESCE(r.verify_loop_cmd, ''), COALESCE(r.context_tokens, 0),
+                COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
+                COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
+                COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
+                COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?2 OR s.prompt LIKE ?2) LIMIT 1), '') AS matched_step
+         FROM runs r
+         WHERE r.thread_kind != 'subagent'
+           AND r.id IN (
+             SELECT run_id FROM messages_fts WHERE messages_fts MATCH ?1
+             UNION
+             SELECT run_id FROM run_steps_fts WHERE run_steps_fts MATCH ?1
+           )
+         ORDER BY r.pinned DESC, r.updated_at DESC
+         LIMIT ?3`,
+      ) catch {
+        fts_ok = false
+        break
+      }
+      break
     }
     if fts_ok {
       fstmt := fprep.statement
@@ -124,7 +128,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
       if fq_ok {
         fts_used = true
         for (sqlite.next(&fstmt) catch false) && hit_cnt < max_hits {
-          hits[hit_cnt] = RunSearchHit{
+          hits[hit_cnt] = .{
             run: read_run_row(&fstmt),
             snippet: "",
             match_source: "prompt",
@@ -167,7 +171,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
     sqlite.query(&stmt, pattern, #cast(i64, max_hits)) catch { q_ok = false }
     if q_ok {
       for (sqlite.next(&stmt) catch false) && hit_cnt < max_hits {
-        hits[hit_cnt] = RunSearchHit{
+        hits[hit_cnt] = .{
           run: read_run_row(&stmt),
           snippet: "",
           match_source: "prompt",
@@ -627,9 +631,7 @@ fn compact_run_db(
     fail .InvalidInput
   }
   if bump_pending_step_id.len > 0 {
-    p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch {
-      break sqlite.Prepared{}
-    }
+    p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch (.{})
     if p_bump.statement.handle != nil {
       s_bump := p_bump.statement
       sqlite.run(&s_bump, run_id, bump_pending_step_id) catch {}
@@ -688,7 +690,7 @@ fn compact_run_db(
     "info",
     strings.format("Compacted {} turns into a fresh context checkpoint ({} · ~{} tok)", compacted_turns, mode_lbl, est_tok),
   )
-  return CompactRunResponse{
+  return .{
     ok: true,
     run_id: run_id,
     step_id: c_step_id,
@@ -762,10 +764,8 @@ fn build_run_markdown_export(eng: *Engine, run_id: str) RunExportResponse!io.IoE
       slen += 1
     }
   }
-  if slen == 0 {
-    return RunExportResponse{ filename: "duet-thread.md", markdown: strings.text(&b) }
-  }
-  return RunExportResponse{
+  if slen == 0 { return .{ filename: "duet-thread.md", markdown: strings.text(&b) } }
+  return .{
     filename: strings.format("{}.md", slug[..slen]),
     markdown: strings.text(&b),
   }
@@ -815,7 +815,7 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   s_ws := p_ws.statement
   sqlite.query(&s_ws) catch {}
   for (sqlite.next(&s_ws) catch false) && ws_rows.len < 32 {
-    #push(&ws_rows, UsageBucket{
+    #push(&ws_rows, .{
       key: sq_text(&s_ws, 0),
       runs: sqlite.integer(&s_ws, 1),
       input_tokens: sqlite.integer(&s_ws, 2),
@@ -847,7 +847,7 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   s_pr := p_pr.statement
   sqlite.query(&s_pr) catch {}
   for (sqlite.next(&s_pr) catch false) && prov_rows.len < 32 {
-    #push(&prov_rows, UsageBucket{
+    #push(&prov_rows, .{
       key: sq_text(&s_pr, 0),
       runs: sqlite.integer(&s_pr, 1),
       input_tokens: sqlite.integer(&s_pr, 2),

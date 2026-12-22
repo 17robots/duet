@@ -7,8 +7,8 @@
 //   - schedule_task
 
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net/http"
@@ -130,7 +130,7 @@ fn mcp_tool_text_result(text: str, is_error: bool) str in region {
 fn mcp_http_post(url: str, body: str, timeout_s: i64) str in region {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "POST", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
@@ -140,7 +140,7 @@ fn mcp_http_post(url: str, body: str, timeout_s: i64) str in region {
 fn mcp_http_put(url: str, body: str, timeout_s: i64) str in region {
   pool := http.ClientPool{ timeout_ns: timeout_s * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }]
+  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
   resp := http.client_fetch(&pool, url, "PUT", hdrs[..], body, 0) catch {
     return `{"ok":false,"error":"Failed contacting Duet server"}`
   }
@@ -169,7 +169,7 @@ fn mcp_wait_prompt_answer(
   spec_json: str,
   is_secret: bool,
 ) str in region out {
-  req_body := json.marshal<CreatePromptRequest>(CreatePromptRequest{
+  req_body := json.marshal<CreatePromptRequest>(.{
     title: title,
     description: description,
     spec_json: spec_json,
@@ -300,7 +300,7 @@ fn mcp_handle_tool_call(
     w: i64 = 728
     wv := json.object_get(args, "width")
     if wv != nil && wv.text.len > 0 { w = parse.value<i64>(wv.text) catch 728 }
-    req_body := json.marshal<HtmlPreviewRequest>(HtmlPreviewRequest{
+    req_body := json.marshal<HtmlPreviewRequest>(.{
       path: json_str(args, "path"),
       html: json_str(args, "html"),
       width: w,
@@ -317,7 +317,7 @@ fn mcp_handle_tool_call(
     h: i64 = 480
     hv := json.object_get(args, "height")
     if hv != nil && hv.text.len > 0 { h = parse.value<i64>(hv.text) catch 480 }
-    req_body := json.marshal<HtmlRenderRequest>(HtmlRenderRequest{
+    req_body := json.marshal<HtmlRenderRequest>(.{
       title: json_str(args, "title"),
       html: json_str(args, "html"),
       path: json_str(args, "path"),
@@ -337,7 +337,7 @@ fn mcp_handle_tool_call(
     should_wait := wait_v != nil && wait_v.kind == .Bool && wait_v.boolean
     role := json_str(args, "role")
     if role.len == 0 { role = "Subagent" }
-    req_body := json.marshal<DelegateRequest>(DelegateRequest{
+    req_body := json.marshal<DelegateRequest>(.{
       role: role,
       prompt: json_str(args, "prompt"),
       provider: json_str(args, "provider"),
@@ -395,7 +395,7 @@ fn mcp_handle_tool_call(
   if name == "steer_worker" {
     rid := json_str(args, "run_id")
     if rid.len == 0 || !is_safe_relay_id(rid, 128) { return mcp_tool_text_result("Valid run_id is required", true) }
-    req_body := json.marshal<NoteRequest>(NoteRequest{
+    req_body := json.marshal<NoteRequest>(.{
       note: json_str(args, "note"),
       provider: json_str(args, "provider"),
       model: json_str(args, "model"),
@@ -417,7 +417,7 @@ fn mcp_handle_tool_call(
     }
     wt_v := json.object_get(args, "use_worktree")
     use_wt := wt_v != nil && wt_v.kind == .Bool && wt_v.boolean
-    req_body := json.marshal<LaunchThreadRequest>(LaunchThreadRequest{
+    req_body := json.marshal<LaunchThreadRequest>(.{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
       title: json_str(args, "title"),
@@ -433,7 +433,7 @@ fn mcp_handle_tool_call(
   if name == "promote_worker" {
     rid := json_str(args, "run_id")
     if rid.len == 0 || !is_safe_relay_id(rid, 128) { return mcp_tool_text_result("Valid run_id is required", true) }
-    req_body := json.marshal<PromoteRunRequest>(PromoteRunRequest{
+    req_body := json.marshal<PromoteRunRequest>(.{
       workspace: json_str(args, "workspace"),
       cwd: json_str(args, "cwd"),
     }) catch { return mcp_tool_text_result("Failed encoding promote_worker", true) }
@@ -445,7 +445,7 @@ fn mcp_handle_tool_call(
     if run_id.len == 0 {
       return mcp_tool_text_result("DUET_RUN_ID is not set in this environment.", true)
     }
-    req_body := json.marshal<PostBoardNoteRequest>(PostBoardNoteRequest{
+    req_body := json.marshal<PostBoardNoteRequest>(.{
       author: json_str(args, "author"),
       topic: json_str(args, "topic"),
       content: json_str(args, "content"),
@@ -466,7 +466,7 @@ fn mcp_handle_tool_call(
   if name == "verify_project" {
     dir := json_str(args, "dir")
     if dir.len == 0 { dir = "." }
-    req_body := json.marshal<ProjectVerifyRequest>(ProjectVerifyRequest{
+    req_body := json.marshal<ProjectVerifyRequest>(.{
       cwd: dir,
       command: json_str(args, "command"),
     }) catch { return mcp_tool_text_result("Failed encoding verify_project", true) }
@@ -475,7 +475,7 @@ fn mcp_handle_tool_call(
   }
 
   if name == "open_pane" {
-    req_body := json.marshal<OpenPaneRequest>(OpenPaneRequest{
+    req_body := json.marshal<OpenPaneRequest>(.{
       kind: json_str(args, "kind"),
       workspace: json_str(args, "workspace"),
       dir: json_str(args, "dir"),
@@ -495,7 +495,7 @@ fn mcp_handle_tool_call(
   if name == "memory_write" {
     ws := json_str(args, "workspace")
     if ws.len == 0 { ws = "home" }
-    req_body := json.marshal<UpsertProjectMemoryRequest>(UpsertProjectMemoryRequest{
+    req_body := json.marshal<UpsertProjectMemoryRequest>(.{
       workspace: ws,
       cwd: json_str(args, "cwd"),
       content: json_str(args, "content"),
@@ -506,7 +506,7 @@ fn mcp_handle_tool_call(
 
   if strings.starts_with(name, "preview_") {
     act := strings.strip_prefix(name, "preview_")
-    req_body := json.marshal<BrowserCommandRequest>(BrowserCommandRequest{
+    req_body := json.marshal<BrowserCommandRequest>(.{
       action: act,
       url: json_str(args, "url"),
       target: json_str(args, "target"),
@@ -521,7 +521,7 @@ fn mcp_handle_tool_call(
     iv: i64 = 60
     iv_v := json.object_get(args, "interval_minutes")
     if iv_v != nil && iv_v.text.len > 0 { iv = parse.value<i64>(iv_v.text) catch 60 }
-    req_body := json.marshal<CreateScheduleRequest>(CreateScheduleRequest{
+    req_body := json.marshal<CreateScheduleRequest>(.{
       name: json_str(args, "name"),
       workflow: "quick",
       prompt: json_str(args, "prompt"),
@@ -539,7 +539,7 @@ fn mcp_handle_tool_call(
     }
     steps_node := json.object_get(args, "steps")
     tasks_json := json_value_to_string(steps_node)
-    req_body := json.marshal<UpdateTasksRequest>(UpdateTasksRequest{
+    req_body := json.marshal<UpdateTasksRequest>(.{
       tasks_json: tasks_json,
     }) catch { return mcp_tool_text_result("Failed encoding update_tasks", true) }
     body := mcp_http_post(strings.format("{}/api/runs/{}/tasks", base_url, run_id), req_body, 10)

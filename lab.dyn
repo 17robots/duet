@@ -3,7 +3,7 @@
 // with strict timeout and process-group cleanup.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -17,16 +17,16 @@ struct LabLanguageSpec {
 }
 
 const LabSpecs: [10]LabLanguageSpec = [
-  LabLanguageSpec{ id: "dyn",    label: "Dyn",        ext: "dyn", tool: "dyn",     supports_check: true },
-  LabLanguageSpec{ id: "dcf",    label: "DCF",        ext: "dcf", tool: "dcf",     supports_check: true },
-  LabLanguageSpec{ id: "ts",     label: "TypeScript", ext: "ts",  tool: "bun",     supports_check: false },
-  LabLanguageSpec{ id: "python", label: "Python",     ext: "py",  tool: "python3", supports_check: true },
-  LabLanguageSpec{ id: "rust",   label: "Rust",       ext: "rs",  tool: "rustc",   supports_check: true },
-  LabLanguageSpec{ id: "go",     label: "Go",         ext: "go",  tool: "go",      supports_check: false },
-  LabLanguageSpec{ id: "c",      label: "C",          ext: "c",   tool: "clang",   supports_check: true },
-  LabLanguageSpec{ id: "zig",    label: "Zig",        ext: "zig", tool: "zig",     supports_check: true },
-  LabLanguageSpec{ id: "lua",    label: "Lua",        ext: "lua", tool: "lua",     supports_check: false },
-  LabLanguageSpec{ id: "bash",   label: "Bash",       ext: "sh",  tool: "bash",    supports_check: true },
+  .{ id: "dyn",    label: "Dyn",        ext: "dyn", tool: "dyn",     supports_check: true },
+  .{ id: "dcf",    label: "DCF",        ext: "dcf", tool: "dcf",     supports_check: true },
+  .{ id: "ts",     label: "TypeScript", ext: "ts",  tool: "bun",     supports_check: false },
+  .{ id: "python", label: "Python",     ext: "py",  tool: "python3", supports_check: true },
+  .{ id: "rust",   label: "Rust",       ext: "rs",  tool: "rustc",   supports_check: true },
+  .{ id: "go",     label: "Go",         ext: "go",  tool: "go",      supports_check: false },
+  .{ id: "c",      label: "C",          ext: "c",   tool: "clang",   supports_check: true },
+  .{ id: "zig",    label: "Zig",        ext: "zig", tool: "zig",     supports_check: true },
+  .{ id: "lua",    label: "Lua",        ext: "lua", tool: "lua",     supports_check: false },
+  .{ id: "bash",   label: "Bash",       ext: "sh",  tool: "bash",    supports_check: true },
 ]
 
 fn detect_lab_languages() []LabLanguageInfo in region {
@@ -39,7 +39,7 @@ fn detect_lab_languages() []LabLanguageInfo in region {
     if !avail {
       detail = strings.format("`{}` not found on PATH", spec.tool)
     }
-    out[i] = LabLanguageInfo{
+    out[i] = .{
       id: spec.id,
       label: spec.label,
       ext: spec.ext,
@@ -69,7 +69,7 @@ fn run_lab_cmd_with_env(
   timeout_secs: i64,
 ) CmdCaptured!io.IoErr in region {
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  dev_null := fs.open("/dev/null") catch (.{})
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -81,19 +81,19 @@ fn run_lab_cmd_with_env(
   raw := try process.capture_text(
     exe,
     argv,
-    process.Options{
+    .{
       input: in_redir,
       environment: env,
       directory: cwd,
       group: true,
     },
-    process.CaptureOptions{
+    .{
       timeout: eff_timeout * time.Second,
       output_limit: output_limit,
       error_limit: output_limit,
     },
   )
-  return CmdCaptured{
+  return .{
     output: raw.output,
     errors: raw.errors,
     exit: raw.exit,
@@ -189,7 +189,7 @@ fn run_lab_sandboxed_cmd(
 ) CmdCaptured!io.IoErr in region {
   env := lab_safe_env(run_dir)
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch { break fs.File{} }
+  dev_null := fs.open("/dev/null") catch (.{})
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -199,19 +199,19 @@ fn run_lab_sandboxed_cmd(
   raw := try process.capture_text(
     exe,
     argv,
-    process.Options{
+    .{
       input: in_redir,
       environment: env,
       directory: run_dir,
       group: true,
     },
-    process.CaptureOptions{
+    .{
       timeout: 12 * time.Second,
       output_limit: 512 * KiB,
       error_limit: 512 * KiB,
     },
   )
-  return CmdCaptured{
+  return .{
     output: raw.output,
     errors: raw.errors,
     exit: raw.exit,
@@ -265,14 +265,14 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
 
   // Special case: DCF validates against workflow.schema.dcf (or freeform if no `steps`).
   if lang == "dcf" {
-    _ = fs.make_directory_all(".duet/lab") catch {}
+    fs.make_directory_all(".duet/lab") catch {}
     tmp := strings.format(".duet/lab/dcf-{}.dcf", time.monotonic_ns())
     fs.write_text(tmp, req.source) catch err {
-      return LabRunResponse{ ok: false, stderr: strings.format("write failed: {}", err) }
+      return .{ ok: false, stderr: strings.format("write failed: {}", err) }
     }
     defer fs.remove(tmp) catch {}
     dcf_bin := process.find_executable("dcf") catch {
-      return LabRunResponse{ ok: false, stderr: "`dcf` not found on PATH" }
+      return .{ ok: false, stderr: "`dcf` not found on PATH" }
     }
     has_steps := strings.contains(req.source, "steps")
     cap: CmdCaptured
@@ -281,24 +281,24 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
       if !is_check {
         argv_pretty: [7]str = [dcf_bin, "json", tmp, "--schema", eng.workflow_schema, "--resolve", "--pretty"]
         cap = run_lab_cmd(dcf_bin, argv_pretty[..], ".") catch err {
-          return LabRunResponse{ ok: false, stderr: strings.format("dcf failed: {}", err) }
+          return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
         }
       } else {
         cap = run_lab_cmd(dcf_bin, argv_wf[..], ".") catch err {
-          return LabRunResponse{ ok: false, stderr: strings.format("dcf failed: {}", err) }
+          return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
         }
       }
     } else {
       argv_free: [4]str = [dcf_bin, "json", tmp, "--pretty"]
       cap = run_lab_cmd(dcf_bin, argv_free[..], ".") catch err {
-        return LabRunResponse{ ok: false, stderr: strings.format("dcf failed: {}", err) }
+        return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
       }
     }
     elapsed := unix_ms() - start_ms
     ok := cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out
     out_text: str = cap.output
     if ok && is_check { out_text = "✓ Valid DCF" }
-    return LabRunResponse{
+    return .{
       ok: ok,
       exit_code: cap.exit.code,
       timed_out: cap.timed_out,
@@ -319,16 +319,16 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     }
   }
   if !found_spec {
-    return LabRunResponse{ ok: false, stderr: strings.format("unsupported language `{}`", lang) }
+    return .{ ok: false, stderr: strings.format("unsupported language `{}`", lang) }
   }
 
   exe := process.find_executable(spec.tool) catch {
-    return LabRunResponse{ ok: false, stderr: strings.format("`{}` not found on PATH", spec.tool) }
+    return .{ ok: false, stderr: strings.format("`{}` not found on PATH", spec.tool) }
   }
 
   run_dir := strings.format(".duet/lab/run-{}-{}", time.monotonic_ns(), generate_random_hex(6))
   fs.make_directory_all(run_dir) catch err {
-    return LabRunResponse{ ok: false, stderr: strings.format("mkdir failed: {}", err) }
+    return .{ ok: false, stderr: strings.format("mkdir failed: {}", err) }
   }
   src_name := strings.format("main.{}", spec.ext)
   src_path := strings.format("{}/{}", run_dir, src_name)
@@ -339,7 +339,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
   abs_bin_path := strings.format("{}/out.bin", abs_run_dir)
   fs.write_text(src_path, req.source) catch err {
     cleanup_lab_files(run_dir, src_path, bin_path)
-    return LabRunResponse{ ok: false, stderr: strings.format("write failed: {}", err) }
+    return .{ ok: false, stderr: strings.format("write failed: {}", err) }
   }
   defer cleanup_lab_files(run_dir, src_path, bin_path)
 
@@ -348,9 +348,9 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     if is_check {
       argv: [5]str = [exe, "-Wall", "-Wextra", "-fsyntax-only", abs_src_path]
       cap := run_lab_sandboxed_cmd(exe, argv[..], abs_run_dir) catch err {
-        return LabRunResponse{ ok: false, stderr: strings.format("clang failed: {}", err) }
+        return .{ ok: false, stderr: strings.format("clang failed: {}", err) }
       }
-      return LabRunResponse{
+      return .{
         ok: cap.exit.code == 0 && !cap.timed_out,
         exit_code: cap.exit.code,
         timed_out: cap.timed_out,
@@ -361,10 +361,10 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     }
     c_argv: [6]str = [exe, "-Wall", "-O1", abs_src_path, "-o", abs_bin_path]
     c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
-      return LabRunResponse{ ok: false, stderr: strings.format("clang failed: {}", err) }
+      return .{ ok: false, stderr: strings.format("clang failed: {}", err) }
     }
     if c_cap.exit.code != 0 || c_cap.timed_out {
-      return LabRunResponse{
+      return .{
         ok: false,
         exit_code: c_cap.exit.code,
         timed_out: c_cap.timed_out,
@@ -375,9 +375,9 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     }
     r_argv: [1]str = [abs_bin_path]
     r_cap := run_lab_sandboxed_cmd(abs_bin_path, r_argv[..], abs_run_dir) catch err {
-      return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
+      return .{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
-    return LabRunResponse{
+    return .{
       ok: r_cap.exit.code == 0 && !r_cap.timed_out,
       exit_code: r_cap.exit.code,
       timed_out: r_cap.timed_out,
@@ -391,9 +391,9 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     if is_check {
       argv: [5]str = [exe, "--emit=metadata", "-o", abs_bin_path, abs_src_path]
       cap := run_lab_sandboxed_cmd(exe, argv[..], abs_run_dir) catch err {
-        return LabRunResponse{ ok: false, stderr: strings.format("rustc failed: {}", err) }
+        return .{ ok: false, stderr: strings.format("rustc failed: {}", err) }
       }
-      return LabRunResponse{
+      return .{
         ok: cap.exit.code == 0 && !cap.timed_out,
         exit_code: cap.exit.code,
         timed_out: cap.timed_out,
@@ -404,10 +404,10 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     }
     c_argv: [4]str = [exe, abs_src_path, "-o", abs_bin_path]
     c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
-      return LabRunResponse{ ok: false, stderr: strings.format("rustc failed: {}", err) }
+      return .{ ok: false, stderr: strings.format("rustc failed: {}", err) }
     }
     if c_cap.exit.code != 0 || c_cap.timed_out {
-      return LabRunResponse{
+      return .{
         ok: false,
         exit_code: c_cap.exit.code,
         timed_out: c_cap.timed_out,
@@ -418,9 +418,9 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     }
     r_argv: [1]str = [abs_bin_path]
     r_cap := run_lab_sandboxed_cmd(abs_bin_path, r_argv[..], abs_run_dir) catch err {
-      return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
+      return .{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
-    return LabRunResponse{
+    return .{
       ok: r_cap.exit.code == 0 && !r_cap.timed_out,
       exit_code: r_cap.exit.code,
       timed_out: r_cap.timed_out,
@@ -484,9 +484,9 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
   }
 
   cap := run_lab_sandboxed_cmd(exe, args_buf[..argc], abs_run_dir) catch err {
-    return LabRunResponse{ ok: false, stderr: strings.format("exec failed: {}", err) }
+    return .{ ok: false, stderr: strings.format("exec failed: {}", err) }
   }
-  return LabRunResponse{
+  return .{
     ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
     exit_code: cap.exit.code,
     timed_out: cap.timed_out,

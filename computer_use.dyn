@@ -6,8 +6,8 @@
 
 use "core/io"
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/sync"
@@ -87,7 +87,7 @@ fn cu_resolve_abs_cwd() str in region {
   pwd_bin := cu_discover_binary("pwd")
   if pwd_bin.len > 0 {
     argv: [2]str = [pwd_bin, "-P"]
-    cap := run_lab_cmd(pwd_bin, argv[..], ".") catch { break CmdCaptured{} }
+    cap := run_lab_cmd(pwd_bin, argv[..], ".") catch (.{})
     out := strings.trim(cap.output)
     if out.len > 0 && strings.starts_with(out, "/") { return trim_trailing_slash(out) }
   }
@@ -146,7 +146,7 @@ fn cu_append_log(
   if keep >= max_keep { keep = max_keep - 1 }
   out := #alloc([]ComputerActionLog, keep + 1)
   now := unix_ms()
-  out[0] = ComputerActionLog{
+  out[0] = .{
     id: now,
     ts: now,
     action: action,
@@ -185,7 +185,7 @@ fn cu_list_niri_outputs() []ComputerOutputInfo in region {
         if wv != nil { w = parse.value<i64>(wv.text) catch 0 }
         if hv != nil { h = parse.value<i64>(hv.text) catch 0 }
       }
-      out[cnt] = ComputerOutputInfo{
+      out[cnt] = .{
         name: #clone(cur.key),
         width: w,
         height: h,
@@ -224,7 +224,7 @@ fn cu_list_niri_windows() []ComputerWindowInfo in region {
     if idv != nil { wid = parse.value<i64>(idv.text) catch 0 }
     if wsv != nil { wsid = parse.value<i64>(wsv.text) catch 0 }
     if json.is_bool(focv) { is_foc = focv.boolean }
-    out[cnt] = ComputerWindowInfo{
+    out[cnt] = .{
       id: wid,
       title: #clone(json_str(item, "title")),
       app_id: #clone(json_str(item, "app_id")),
@@ -253,7 +253,7 @@ fn computer_get_status(eng: *Engine) ComputerStatusResponse in region {
   mode := get_kv_setting_db(eng, "computer.safety_mode")
   if mode.len == 0 { mode = "confirm" }
   halted := get_kv_setting_db(eng, "computer.halted") == "1"
-  return ComputerStatusResponse{
+  return .{
     ok: true,
     session_type: sess,
     desktop: desk,
@@ -284,7 +284,7 @@ fn computer_set_safety(eng: *Engine, req: *const ComputerSafetyRequest) Computer
 
 fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotRequest) ComputerScreenshotResponse in region {
   if get_kv_setting_db(eng, "computer.halted") == "1" {
-    return ComputerScreenshotResponse{
+    return .{
       ok: false,
       error: "Emergency Stop is active — resume Computer Use to capture screenshots",
     }
@@ -314,10 +314,8 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
         "--path",
         abs_path,
       ]
-      cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
-      if cap.exit.code != 0 {
-        return ComputerScreenshotResponse{ ok: false, error: "compositor screenshot-window failed" }
-      }
+      cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
+      if cap.exit.code != 0 { return .{ ok: false, error: "compositor screenshot-window failed" } }
     } else {
       ptr_val: str = "true"
       if !req.show_pointer { ptr_val = "false" }
@@ -333,10 +331,8 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
         "--path",
         abs_path,
       ]
-      cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
-      if cap.exit.code != 0 {
-        return ComputerScreenshotResponse{ ok: false, error: "compositor screenshot-screen failed" }
-      }
+      cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
+      if cap.exit.code != 0 { return .{ ok: false, error: "compositor screenshot-screen failed" } }
     }
     // Compositor encodes large ultrawide PNGs asynchronously; wait up to 3s for file creation & flush
     for _ in 0..60 {
@@ -350,30 +346,26 @@ fn computer_capture_screenshot(eng: *Engine, req: *const ComputerScreenshotReque
     grim := cu_discover_binary("grim")
     if grim.len > 0 {
       argv: [2]str = [grim, abs_path]
-      cap := run_lab_cmd(grim, argv[..], ".") catch { break CmdCaptured{} }
-      if cap.exit.code != 0 {
-        return ComputerScreenshotResponse{ ok: false, error: "grim screenshot failed" }
-      }
+      cap := run_lab_cmd(grim, argv[..], ".") catch (.{})
+      if cap.exit.code != 0 { return .{ ok: false, error: "grim screenshot failed" } }
     } else {
       scrot := cu_discover_binary("scrot")
       if scrot.len > 0 {
         argv: [2]str = [scrot, abs_path]
-        cap := run_lab_cmd(scrot, argv[..], ".") catch { break CmdCaptured{} }
-        if cap.exit.code != 0 {
-          return ComputerScreenshotResponse{ ok: false, error: "scrot screenshot failed" }
-        }
+        cap := run_lab_cmd(scrot, argv[..], ".") catch (.{})
+        if cap.exit.code != 0 { return .{ ok: false, error: "scrot screenshot failed" } }
       } else {
-        return ComputerScreenshotResponse{ ok: false, error: "No screenshot backend found (compositor IPC, grim, or scrot)" }
+        return .{ ok: false, error: "No screenshot backend found (compositor IPC, grim, or scrot)" }
       }
     }
   }
 
   if !fs.exists(rel_path) {
-    return ComputerScreenshotResponse{ ok: false, error: "Screenshot file was not written by compositor" }
+    return .{ ok: false, error: "Screenshot file was not written by compositor" }
   }
   url := strings.format("/api/uploads/{}", fname)
   cu_append_log(eng, "screenshot", target_label, true, fname, url)
-  return ComputerScreenshotResponse{
+  return .{
     ok: true,
     url: url,
     path: abs_path,
@@ -440,7 +432,7 @@ fn is_safe_app_binary_name(name: str) bool {
 
 fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) ComputerActionResponse in region {
   if get_kv_setting_db(eng, "computer.halted") == "1" {
-    return ComputerActionResponse{
+    return .{
       ok: false,
       action: req.action,
       error: "Emergency Stop is active — resume Computer Use to run actions",
@@ -449,14 +441,14 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
   mode := get_kv_setting_db(eng, "computer.safety_mode")
   if mode.len == 0 { mode = "confirm" }
   if mode == "observe" {
-    return ComputerActionResponse{
+    return .{
       ok: false,
       action: req.action,
       error: "Computer Use is in Observe-only mode — switch to Confirm or Auto to run actions or read clipboard",
     }
   }
   if mode == "confirm" && !req.confirmed {
-    return ComputerActionResponse{
+    return .{
       ok: false,
       action: req.action,
       error: "Computer Use is in Confirm mode — explicit user confirmation is required before running desktop actions",
@@ -478,7 +470,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       wid := strings.format("{}", req.window_id)
       target = strings.format("window:{}", req.window_id)
       argv: [6]str = [niri, "msg", "action", "focus-window", "--id", wid]
-      cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Focused window {}", req.window_id) } else { err_msg = "Failed focusing window" }
     }
@@ -490,7 +482,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       wid := strings.format("{}", req.window_id)
       target = strings.format("window:{}", req.window_id)
       argv: [6]str = [niri, "msg", "action", "close-window", "--id", wid]
-      cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Closed window {}", req.window_id) } else { err_msg = "Failed closing window" }
     }
@@ -523,7 +515,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
           err_msg = "gtk-launch not found on PATH for .desktop app launch"
         } else if niri.len > 0 {
           argv: [7]str = [niri, "msg", "action", "spawn", "--", gtkl, toks[0]]
-          cap := run_lab_cmd(niri, argv[..], ".") catch { break CmdCaptured{} }
+          cap := run_lab_cmd(niri, argv[..], ".") catch (.{})
           ok = cap.exit.code == 0
           if ok { detail = strings.format("Launched {}", toks[0]) } else { err_msg = "Failed launching desktop app" }
         } else {
@@ -559,7 +551,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
             argv[argc] = toks[i]
             argc += 1
           }
-          cap := run_lab_cmd(niri, argv[..argc], ".") catch { break CmdCaptured{} }
+          cap := run_lab_cmd(niri, argv[..argc], ".") catch (.{})
           ok = cap.exit.code == 0
           if ok { detail = strings.format("Launched {}", toks[0]) } else { err_msg = "Failed launching app" }
         } else {
@@ -586,7 +578,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     target = "clipboard"
     if wlp.len > 0 {
       argv: [2]str = [wlp, "--no-newline"]
-      cap := run_lab_cmd(wlp, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(wlp, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       output = cap.output
       if ok { detail = strings.format("Read {} bytes from clipboard", output.len) } else { err_msg = "Clipboard empty or unavailable" }
@@ -598,7 +590,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     target = "clipboard"
     if wlc.len > 0 {
       argv: [3]str = [wlc, "--", req.text]
-      cap := run_lab_cmd(wlc, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(wlc, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Copied {} bytes to clipboard", req.text.len) } else { err_msg = "wl-copy failed" }
     } else {
@@ -615,38 +607,44 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       // ydotool mousemove --absolute -x X -y Y
       mv_full: [7]str = [ydo, "mousemove", "--absolute", "-x", xs, "-y", ys]
       _ = mv
-      cap_m := run_lab_cmd(ydo, mv_full[..], ".") catch { break CmdCaptured{} }
+      cap_m := run_lab_cmd(ydo, mv_full[..], ".") catch (.{})
       ok = cap_m.exit.code == 0
       if ok && act != "move" {
         btn: str = "0xC0"
         if act == "right_click" { btn = "0xC1" }
         ck: [3]str = [ydo, "click", btn]
-        cap_c := run_lab_cmd(ydo, ck[..], ".") catch { break CmdCaptured{} }
+        cap_c := run_lab_cmd(ydo, ck[..], ".") catch (.{})
         ok = cap_c.exit.code == 0
         if ok && act == "double_click" {
-          _ = run_lab_cmd(ydo, ck[..], ".") catch { break CmdCaptured{} }
+          _ = run_lab_cmd(ydo, ck[..], ".") catch (.{})
         }
       }
       if ok { detail = strings.format("{} at {}", act, target) } else { err_msg = "ydotool failed (is ydotoold running?)" }
     } else if xdo.len > 0 {
-      cx := if req.x < 0 { 0 } else { req.x }
-      cy := if req.y < 0 { 0 } else { req.y }
+      cx: i64 = 0
+      if !(req.x < 0) {
+        cx = req.x
+      }
+      cy: i64 = 0
+      if !(req.y < 0) {
+        cy = req.y
+      }
       cxs := strings.format("{}", cx)
       cys := strings.format("{}", cy)
       if act == "move" {
         argv: [5]str = [xdo, "mousemove", "--", cxs, cys]
-        cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+        cap := run_lab_cmd(xdo, argv[..], ".") catch (.{})
         ok = cap.exit.code == 0
       } else {
         btn: str = "1"
         if act == "right_click" { btn = "3" }
         if act == "double_click" {
           argv: [9]str = [xdo, "mousemove", "--", cxs, cys, "click", "--repeat", "2", btn]
-          cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+          cap := run_lab_cmd(xdo, argv[..], ".") catch (.{})
           ok = cap.exit.code == 0
         } else {
           argv: [7]str = [xdo, "mousemove", "--", cxs, cys, "click", btn]
-          cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+          cap := run_lab_cmd(xdo, argv[..], ".") catch (.{})
           ok = cap.exit.code == 0
         }
       }
@@ -661,17 +659,17 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     xdo := cu_discover_binary("xdotool")
     if wt.len > 0 {
       argv: [3]str = [wt, "--", req.text]
-      cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(wt, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Typed {} chars via wtype", req.text.len) } else { err_msg = "wtype failed" }
     } else if ydo.len > 0 {
       argv: [4]str = [ydo, "type", "--", req.text]
-      cap := run_lab_cmd(ydo, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(ydo, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Typed {} chars via ydotool", req.text.len) } else { err_msg = "ydotool type failed" }
     } else if xdo.len > 0 {
       argv: [5]str = [xdo, "type", "--clearmodifiers", "--", req.text]
-      cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(xdo, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Typed {} chars via xdotool", req.text.len) } else { err_msg = "xdotool type failed" }
     } else {
@@ -686,12 +684,12 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
       xdo := cu_discover_binary("xdotool")
       if wt.len > 0 {
         argv: [3]str = [wt, "-k", req.key]
-        cap := run_lab_cmd(wt, argv[..], ".") catch { break CmdCaptured{} }
+        cap := run_lab_cmd(wt, argv[..], ".") catch (.{})
         ok = cap.exit.code == 0
         if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "wtype key failed" }
       } else if xdo.len > 0 {
         argv: [4]str = [xdo, "key", "--", req.key]
-        cap := run_lab_cmd(xdo, argv[..], ".") catch { break CmdCaptured{} }
+        cap := run_lab_cmd(xdo, argv[..], ".") catch (.{})
         ok = cap.exit.code == 0
         if ok { detail = strings.format("Sent key {}", req.key) } else { err_msg = "xdotool key failed" }
       } else {
@@ -704,7 +702,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     if ydo.len > 0 {
       dy := strings.format("{}", req.delta_y)
       argv: [6]str = [ydo, "mousemove", "--wheel", "--", "0", dy]
-      cap := run_lab_cmd(ydo, argv[..], ".") catch { break CmdCaptured{} }
+      cap := run_lab_cmd(ydo, argv[..], ".") catch (.{})
       ok = cap.exit.code == 0
       if ok { detail = strings.format("Scrolled {}", dy) } else { err_msg = "ydotool scroll failed" }
     } else {
@@ -730,7 +728,7 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
   if !ok && err_msg.len > 0 { log_detail = err_msg }
   cu_append_log(eng, act, target, ok, log_detail, ss_url)
 
-  return ComputerActionResponse{
+  return .{
     ok: ok,
     action: act,
     detail: detail,

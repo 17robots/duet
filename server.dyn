@@ -3,8 +3,8 @@
 use "core/fmt"
 use "core/io"
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net"
@@ -33,15 +33,15 @@ nocopy struct ServerApp {
 fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
   region {
     sec_hdrs: [3]http.Header = [
-      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-      http.Header{ name: "X-Frame-Options", value: "DENY" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "X-Frame-Options", value: "DENY" },
     ]
     encoded := json.marshal<T>(value) catch {
       try http.respond(
         response,
         `{"error":"json encoding failed"}`,
-        http.ResponseOptions{
+        .{
           status: 500,
           content_type: "application/json; charset=utf-8",
           headers: sec_hdrs[..],
@@ -52,7 +52,7 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
     try http.respond(
       response,
       encoded,
-      http.ResponseOptions{
+      .{
         status: status,
         content_type: "application/json; charset=utf-8",
         headers: sec_hdrs[..],
@@ -63,14 +63,14 @@ fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr
 
 fn send_json_raw(response: *http.Response, status: u16, encoded: str) !io.IoErr {
   sec_hdrs: [3]http.Header = [
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-    http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-    http.Header{ name: "X-Frame-Options", value: "DENY" },
+    .{ name: "X-Content-Type-Options", value: "nosniff" },
+    .{ name: "Referrer-Policy", value: "no-referrer" },
+    .{ name: "X-Frame-Options", value: "DENY" },
   ]
   try http.respond(
     response,
     encoded,
-    http.ResponseOptions{
+    .{
       status: status,
       content_type: "application/json; charset=utf-8",
       headers: sec_hdrs[..],
@@ -79,7 +79,7 @@ fn send_json_raw(response: *http.Response, status: u16, encoded: str) !io.IoErr 
 }
 
 fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
-  try send_json_value<ApiError>(response, status, ApiError{ error: msg })
+  try send_json_value<ApiError>(response, status, .{ error: msg })
 }
 
 fn api_health(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -170,15 +170,15 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     }
     cfg_mutate_gate_enter(app.eng)
     defer cfg_mutate_gate_leave(app.eng)
-    _ = fs.make_directory_mode(".duet", 0o700) catch {
-      _ = fs.make_directory_mode(".duet", 0o700) catch {
-        _ = fs.make_directory_all(".duet") catch {}
+    fs.make_directory_mode(".duet", 0o700) catch {
+      fs.make_directory_mode(".duet", 0o700) catch {
+        fs.make_directory_all(".duet") catch {}
       }
     }
     now := time.monotonic_ns()
     tmp_path := strings.format(".duet/config-validate-{}.dcf", now)
     if !write_private_text(tmp_path, req.source) {
-      try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      try send_json_value<SaveConfigResponse>(response, 400, .{
         ok: false,
         error: "failed writing temp config",
       })
@@ -188,7 +188,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
 
     resolved := resolve_dcf_file(tmp_path, app.eng.providers_schema)
     if !resolved.ok {
-      try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      try send_json_value<SaveConfigResponse>(response, 400, .{
         ok: false,
         error: resolved.error,
       })
@@ -197,7 +197,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
 
     // Decode and validate all provider entries identically to api_provider_upsert before persisting or probing.
     new_cfg := json.unmarshal<DuetConfig>(resolved.json_text) catch {
-      try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      try send_json_value<SaveConfigResponse>(response, 400, .{
         ok: false,
         error: "failed decoding resolved DCF config",
       })
@@ -206,7 +206,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     if new_cfg.workflows_dir.len > 0 &&
       (strings.contains(new_cfg.workflows_dir, "..") || is_forbidden_system_dir(canonical_parent_path(new_cfg.workflows_dir)))
     {
-      try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+      try send_json_value<SaveConfigResponse>(response, 400, .{
         ok: false,
         error: "invalid or forbidden workflows_dir",
       })
@@ -219,7 +219,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
         (p.api_key_env.len > 0 && !is_allowed_provider_api_key_env(p.api_key_env)) ||
         (p.endpoint.len > 0 && !is_safe_probe_endpoint_url(p.endpoint))
       {
-        try send_json_value<SaveConfigResponse>(response, 400, SaveConfigResponse{
+        try send_json_value<SaveConfigResponse>(response, 400, .{
           ok: false,
           error: strings.format("provider '{}' failed security validation (kind/command/api_key_env/endpoint)", p.id),
         })
@@ -227,7 +227,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
       }
     }
     eng_persist_config(app.eng, req.source, &new_cfg) catch err {
-      try send_json_value<SaveConfigResponse>(response, 500, SaveConfigResponse{
+      try send_json_value<SaveConfigResponse>(response, 500, .{
         ok: false,
         error: strings.format("failed writing config file: {}", err),
       })
@@ -235,7 +235,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
     }
 
     providers := detect_all_providers(app.eng)
-    try send_json_value<SaveConfigResponse>(response, 200, SaveConfigResponse{
+    try send_json_value<SaveConfigResponse>(response, 200, .{
       ok: true,
       default_provider: new_cfg.default_provider,
       providers: providers,
@@ -245,15 +245,15 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
 
 fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMutationResponse in region {
   source := serialize_duet_config(next_cfg)
-  _ = fs.make_directory_mode(".duet", 0o700) catch {
-    _ = fs.make_directory_mode(".duet", 0o700) catch {
-      _ = fs.make_directory_all(".duet") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_mode(".duet", 0o700) catch {
+      fs.make_directory_all(".duet") catch {}
     }
   }
   now := time.monotonic_ns()
   tmp_path := strings.format(".duet/config-mut-{}.dcf", now)
   if !write_private_text(tmp_path, source) {
-    return ProviderMutationResponse{
+    return .{
       ok: false,
       error: "failed writing temp config",
     }
@@ -261,17 +261,17 @@ fn apply_config_mutation(eng: *Engine, next_cfg: *const DuetConfig) ProviderMuta
   defer fs.remove(tmp_path) catch {}
 
   resolved := resolve_dcf_file(tmp_path, eng.providers_schema)
-  if !resolved.ok { return ProviderMutationResponse{ ok: false, error: resolved.error } }
+  if !resolved.ok { return .{ ok: false, error: resolved.error } }
 
   decoded := json.unmarshal<DuetConfig>(resolved.json_text) catch {
-    return ProviderMutationResponse{ ok: false, error: "failed decoding resolved DCF config" }
+    return .{ ok: false, error: "failed decoding resolved DCF config" }
   }
   eng_persist_config(eng, source, &decoded) catch err {
-    return ProviderMutationResponse{ ok: false, error: strings.format("failed writing config: {}", err) }
+    return .{ ok: false, error: strings.format("failed writing config: {}", err) }
   }
 
   emit_event(eng, "", "", "config_reloaded", "providers updated")
-  return ProviderMutationResponse{
+  return .{
     ok: true,
     default_provider: decoded.default_provider,
     providers: detect_all_providers(eng),
@@ -328,7 +328,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     }
     id := strings.trim(req.id)
     if !is_safe_provider_id(id) {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "valid provider id (1-64 safe chars) is required",
       })
@@ -339,7 +339,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     kind := strings.trim(req.kind)
     if kind.len == 0 { kind = "openai-http" }
     if !is_allowed_provider_kind(kind) {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "unsupported provider kind (allowed: claude-cli, codex-cli, gemini-cli, antigravity-cli, opencode-cli, pi-cli, openai-http, mock)",
       })
@@ -347,7 +347,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     }
     api_key_env := strings.trim(req.api_key_env)
     if api_key_env.len > 0 && !is_allowed_provider_api_key_env(api_key_env) {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "api_key_env must be an allowed LLM API key environment variable name",
       })
@@ -355,7 +355,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     }
     endpoint := strings.trim(req.endpoint)
     if endpoint.len > 0 && !is_safe_probe_endpoint_url(endpoint) {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "endpoint must be a valid http:// or https:// URL (non-metadata host)",
       })
@@ -363,7 +363,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     }
     cmd_clean := strings.trim(req.command)
     if !is_safe_provider_command(cmd_clean) {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "command must be a bare executable name without path separators or shell metacharacters",
       })
@@ -423,7 +423,7 @@ fn api_provider_delete(response: *http.Response, request: *const http.Request, a
     defer cfg_mutate_gate_leave(app.eng)
     cur := eng_config_clone(app.eng)
     if cur.providers.len <= 1 {
-      try send_json_value<ProviderMutationResponse>(response, 400, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 400, .{
         ok: false,
         error: "cannot remove the last remaining provider",
       })
@@ -438,7 +438,7 @@ fn api_provider_delete(response: *http.Response, request: *const http.Request, a
       }
     }
     if n == cur.providers.len {
-      try send_json_value<ProviderMutationResponse>(response, 404, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 404, .{
         ok: false,
         error: "provider not found in duet.dcf",
       })
@@ -476,7 +476,7 @@ fn api_provider_set_default(response: *http.Response, request: *const http.Reque
       }
     }
     if !exists {
-      try send_json_value<ProviderMutationResponse>(response, 404, ProviderMutationResponse{
+      try send_json_value<ProviderMutationResponse>(response, 404, .{
         ok: false,
         error: "provider not found",
       })
@@ -742,9 +742,9 @@ fn raise_desktop_window() {
     home := strings.trim(process.environment_or("HOME", ""))
     if home.len > 0 {
       dir := strings.format("{}/.local/share/duet", home)
-      _ = fs.make_directory_all(dir) catch {}
+      fs.make_directory_all(dir) catch {}
       raise_path := strings.format("{}/desktop.raise", dir)
-      _ = fs.write_text(raise_path, "raise\n") catch {}
+      fs.write_text(raise_path, "raise\n") catch {}
     }
     // On niri (Wayland), focus the duet window directly via IPC so it raises across apps/workspaces.
     niri_sock := strings.trim(process.environment_or("NIRI_SOCKET", ""))
@@ -752,12 +752,12 @@ fn raise_desktop_window() {
       niri := process.find_executable("niri") catch ""
       if niri.len > 0 {
         list_argv: [4]str = [niri, "msg", "-j", "windows"]
-        res := run_lab_cmd_timeout(niri, list_argv[..], ".", 256 * KiB, 3) catch { break CmdCaptured{} }
+        res := run_lab_cmd_timeout(niri, list_argv[..], ".", 256 * KiB, 3) catch (.{})
         win_id := parse_niri_duet_window_id(res.output)
         if win_id > 0 {
           id_str := strings.format("{}", win_id)
           focus_argv: [6]str = [niri, "msg", "action", "focus-window", "--id", id_str]
-          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch { break CmdCaptured{} }
+          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch (.{})
         }
       }
     }
@@ -795,7 +795,7 @@ fn notify_worker_entry(slot: *NotifyWorkerSlot) {
         title,
         body,
       ]
-      res := run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 300) catch { break CmdCaptured{} }
+      res := run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 300) catch (.{})
       if !res.timed_out && strings.trim(res.output) == "default" {
         emit_event(eng, run_id, "", "focus_run", run_id)
         raise_desktop_window()
@@ -809,13 +809,13 @@ fn notify_worker_entry(slot: *NotifyWorkerSlot) {
           strings.contains(res.errors, "-A"))
       {
         fallback_argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
-        _ = run_lab_cmd_timeout(ns, fallback_argv[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+        _ = run_lab_cmd_timeout(ns, fallback_argv[..], ".", 8 * KiB, 5) catch (.{})
       }
       return
     }
 
     argv_plain: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
-    _ = run_lab_cmd_timeout(ns, argv_plain[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+    _ = run_lab_cmd_timeout(ns, argv_plain[..], ".", 8 * KiB, 5) catch (.{})
   }
 }
 
@@ -849,7 +849,7 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
       ns := process.find_executable("notify-send") catch ""
       if ns.len > 0 {
         argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", safe_title, safe_body]
-        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch { break CmdCaptured{} }
+        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch (.{})
       }
       return
     }
@@ -868,9 +868,12 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
     #clear(&slot.tmem.mem)
     spawn_ok := true
     in slot.tmem.mem {
-      slot.tmem.thread = posix.spawn<NotifyWorkerSlot>(notify_worker_entry, slot, thread.SpawnOptions{}) catch {
-        spawn_ok = false
-        break nil
+      for {
+        slot.tmem.thread = posix.spawn<NotifyWorkerSlot>(notify_worker_entry, slot, .{}) catch {
+          spawn_ok = false
+          break
+        }
+        break
       }
     }
     if !spawn_ok {
@@ -903,7 +906,7 @@ fn api_desktop_notify(response: *http.Response, request: *const http.Request, ap
     }
     run_id := strings.trim(req.run_id)
     spawn_desktop_notify(app.eng, title, body, urg, run_id)
-    try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+    try send_json_value<OpenDirResponse>(response, 200, .{ ok: true })
   }
 }
 
@@ -956,7 +959,7 @@ fn api_open_dir(response: *http.Response, request: *const http.Request, app: *Se
     try send_json_value<OpenDirResponse>(
       response,
       200,
-      OpenDirResponse{ ok: true, workspace: ws, dir: dir },
+      .{ ok: true, workspace: ws, dir: dir },
     )
   }
 }
@@ -977,9 +980,7 @@ fn api_open_url(response: *http.Response, request: *const http.Request, app: *Se
 
 fn api_bridge_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<BridgeTestRequest>(request.body) catch {
-      break BridgeTestRequest{}
-    }
+    req := json.unmarshal_bytes<BridgeTestRequest>(request.body) catch (.{})
     msg := strings.trim(req.message)
     if msg.len == 0 {
       msg = "✦ Duet Home Conductor bridge connected!"
@@ -989,7 +990,7 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
     has_dc := strings.trim(settings.discord_webhook_url).len > 0
     has_dc_bot := strings.trim(settings.discord_bot_token).len > 0 && strings.trim(settings.discord_channel_id).len > 0
     if !has_tg && !has_dc && !has_dc_bot {
-      try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
+      try send_json_value<BridgeTestResponse>(response, 200, .{
         ok: false,
         detail: "",
         error: "Configure a Telegram Bot, Discord Bot, or Discord Webhook first.",
@@ -1024,7 +1025,7 @@ fn api_bridge_test(response: *http.Response, request: *const http.Request, app: 
     detail := strings.trim(strings.format("{}{}{}", tg_part, dc_part, dcb_part))
     err_out: str = ""
     if !ok { err_out = "One or more bridge channels failed to deliver." }
-    try send_json_value<BridgeTestResponse>(response, 200, BridgeTestResponse{
+    try send_json_value<BridgeTestResponse>(response, 200, .{
       ok: ok,
       detail: detail,
       error: err_out,
@@ -1072,7 +1073,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
           dur = unix_ms() - run.created_at
         }
         in out_reg {
-          out[cnt] = RaceEntryResult{
+          out[cnt] = .{
             run_id: #clone(run.id),
             provider: #clone(prov),
             model: #clone(mod),
@@ -1093,7 +1094,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
         cnt += 1
       }
     }
-    try send_json_value<RaceScorecardResponse>(response, 200, RaceScorecardResponse{ entries: out[..cnt] })
+    try send_json_value<RaceScorecardResponse>(response, 200, .{ entries: out[..cnt] })
   }
 }
 
@@ -1118,7 +1119,7 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
       }
       mres := apply_worktree_to_base(winner.worktree_path, winner.worktree_branch, base)
       if !mres.ok {
-        try send_json_value<RaceAdoptResponse>(response, 200, RaceAdoptResponse{
+        try send_json_value<RaceAdoptResponse>(response, 200, .{
           ok: false,
           applied: false,
           cleaned_losers: 0,
@@ -1143,7 +1144,7 @@ fn api_race_adopt(response: *http.Response, request: *const http.Request, app: *
       cleaned_losers += 1
     }
     emit_event(app.eng, winner.id, "", "info", strings.format("🏆 Adopted as race winner ({})", detail))
-    try send_json_value<RaceAdoptResponse>(response, 200, RaceAdoptResponse{
+    try send_json_value<RaceAdoptResponse>(response, 200, .{
       ok: true,
       applied: applied,
       cleaned_losers: cleaned_losers,
@@ -1171,7 +1172,7 @@ fn api_webhook_trigger(response: *http.Response, request: *const http.Request, a
     }
     parsed := parse_webhook_trigger_payload(http.request_body_str(request), settings.webhook_trigger_label)
     if !parsed.should_dispatch {
-      try send_json_value<WebhookTriggerResponse>(response, 200, WebhookTriggerResponse{
+      try send_json_value<WebhookTriggerResponse>(response, 200, .{
         ok: true,
         dispatched: false,
         run_id: "",
@@ -1182,14 +1183,14 @@ fn api_webhook_trigger(response: *http.Response, request: *const http.Request, a
     }
     rid := dispatch_to_home_conductor(app.eng, parsed.prompt, 3)
     if rid.len == 0 {
-      try send_json_value<WebhookTriggerResponse>(response, 500, WebhookTriggerResponse{
+      try send_json_value<WebhookTriggerResponse>(response, 500, .{
         ok: false,
         dispatched: false,
         error: "Failed to dispatch to Home Conductor",
       })
       return
     }
-    try send_json_value<WebhookTriggerResponse>(response, 200, WebhookTriggerResponse{
+    try send_json_value<WebhookTriggerResponse>(response, 200, .{
       ok: true,
       dispatched: true,
       run_id: rid,
@@ -1212,7 +1213,7 @@ fn api_knowledge_get(response: *http.Response, request: *const http.Request, app
     mem_rec := get_project_memory_db(app.eng, ws)
     docs := read_knowledge_docs(dir)
     skills := list_skills(dir)
-    try send_json_value<KnowledgeListResponse>(response, 200, KnowledgeListResponse{
+    try send_json_value<KnowledgeListResponse>(response, 200, .{
       dir: dir,
       workspace: ws,
       memory: mem_rec,
@@ -1236,7 +1237,7 @@ fn api_knowledge_save(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 400, "invalid knowledge document path or write failed")
       return
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: "" })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: "" })
   }
 }
 
@@ -1334,7 +1335,7 @@ fn api_workflows_delete(response: *http.Response, request: *const http.Request, 
     }
     ok := delete_workflow_file(eng_workflows_dir(app.eng), name)
     if ok { invalidate_workflows_cache(app.eng) }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok, run_id: "" })
+    try send_json_value<ApiOk>(response, 200, .{ ok: ok, run_id: "" })
   }
 }
 
@@ -1351,14 +1352,14 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
       inm := http.request_header(request, "If-None-Match") catch ""
       if strings.trim(inm) == etag {
         hdrs_304: [3]http.Header = [
-          http.Header{ name: "Access-Control-Expose-Headers", value: "ETag" },
-          http.Header{ name: "Cache-Control", value: "no-cache" },
-          http.Header{ name: "ETag", value: etag },
+          .{ name: "Access-Control-Expose-Headers", value: "ETag" },
+          .{ name: "Cache-Control", value: "no-cache" },
+          .{ name: "ETag", value: etag },
         ]
         try http.respond(
           response,
           "",
-          http.ResponseOptions{
+          .{
             status: 304,
             headers: hdrs_304[..],
           },
@@ -1374,14 +1375,14 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
     }
     if etag.len > 0 {
       hdrs_200: [3]http.Header = [
-        http.Header{ name: "Access-Control-Expose-Headers", value: "ETag" },
-        http.Header{ name: "Cache-Control", value: "no-cache" },
-        http.Header{ name: "ETag", value: etag },
+        .{ name: "Access-Control-Expose-Headers", value: "ETag" },
+        .{ name: "Cache-Control", value: "no-cache" },
+        .{ name: "ETag", value: etag },
       ]
       try http.respond(
         response,
         encoded,
-        http.ResponseOptions{
+        .{
           status: 200,
           content_type: "application/json; charset=utf-8",
           headers: hdrs_200[..],
@@ -1404,7 +1405,7 @@ fn build_run_detail_windowed(
   empty_evs: []EventRecord
   for c, i in child_runs {
     if c.status == "running" || c.status == "waiting_approval" || c.status == "waiting_input" {
-      children[i] = SubagentSummary{
+      children[i] = .{
         run: c,
         steps: get_run_steps(eng, c.id),
         events: get_run_events(eng, c.id, 0, 40),
@@ -1418,7 +1419,7 @@ fn build_run_detail_windowed(
       if c_steps.len == 0 || c_steps[0].output.len == 0 {
         c_evs = get_latest_child_activity_db(eng, c.id)
       }
-      children[i] = SubagentSummary{
+      children[i] = .{
         run: c,
         steps: c_steps,
         events: c_evs,
@@ -1432,7 +1433,7 @@ fn build_run_detail_windowed(
   if tail_steps > 0 && steps.len >= #cast(usize, tail_steps) {
     total_steps = count_run_steps(eng, run.id)
   }
-  return RunDetailResponse{
+  return .{
     run: run,
     steps: steps,
     events: get_run_events(eng, run.id, 0, ev_lim),
@@ -1469,7 +1470,7 @@ fn api_runs_create(response: *http.Response, request: *const http.Request, app: 
       return
     }
     run := get_run(app.eng, run_id) catch {
-      try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: run_id })
+      try send_json_value<ApiOk>(response, 201, .{ ok: true, run_id: run_id })
       return
     }
     detail := build_run_detail(app.eng, run)
@@ -1540,7 +1541,7 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
       return
     }
     child := get_run(app.eng, child_id) catch {
-      try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: child_id })
+      try send_json_value<ApiOk>(response, 201, .{ ok: true, run_id: child_id })
       return
     }
     try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, child))
@@ -1550,9 +1551,7 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
 fn api_run_promote(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<PromoteRunRequest>(request.body) catch {
-      break PromoteRunRequest{}
-    }
+    req := json.unmarshal_bytes<PromoteRunRequest>(request.body) catch (.{})
     existing := get_run(app.eng, run_id) catch {
       try send_api_error(response, 404, "run not found")
       return
@@ -1616,7 +1615,7 @@ fn api_run_launch_thread(response: *http.Response, request: *const http.Request,
       _ = update_run_meta_db(app.eng, new_id, &meta)
     }
     created := get_run(app.eng, new_id) catch {
-      try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+      try send_json_value<ApiOk>(response, 201, .{ ok: true, run_id: new_id })
       return
     }
     try send_json_value<RunDetailResponse>(response, 201, build_run_detail(app.eng, created))
@@ -1628,7 +1627,7 @@ fn api_run_board_list(response: *http.Response, request: *const http.Request, ap
     run_id := try http.param(request, "id")
     // If called from a subagent run_id, resolve up to its parent Lead's board automatically.
     board_id := run_id
-    rec := get_run(app.eng, run_id) catch { break RunRecord{} }
+    rec := get_run(app.eng, run_id) catch (.{})
     if rec.thread_kind == "subagent" && rec.parent_run_id.len > 0 {
       board_id = rec.parent_run_id
     }
@@ -1650,7 +1649,7 @@ fn api_run_board_post(response: *http.Response, request: *const http.Request, ap
     }
     board_id := run_id
     author := req.author
-    rec := get_run(app.eng, run_id) catch { break RunRecord{} }
+    rec := get_run(app.eng, run_id) catch (.{})
     if rec.thread_kind == "subagent" && rec.parent_run_id.len > 0 {
       board_id = rec.parent_run_id
       if author.len == 0 && rec.role.len > 0 { author = rec.role }
@@ -1720,11 +1719,11 @@ fn api_ui_theme_bg(response: *http.Response, request: *const http.Request, app: 
     home := process.environment_or("HOME", "")
     if home.len > 0 {
       dir := strings.format("{}/.local/share/duet", home)
-      _ = fs.make_directory_all(dir) catch {}
+      fs.make_directory_all(dir) catch {}
       path := strings.format("{}/theme-bg.txt", dir)
-      _ = fs.write_text(path, strings.format("{}\n", bg)) catch {}
+      fs.write_text(path, strings.format("{}\n", bg)) catch {}
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: "" })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: "" })
   }
 }
 
@@ -1737,10 +1736,10 @@ fn api_ui_open_pane(response: *http.Response, request: *const http.Request, app:
     kind := strings.trim(req.kind)
     if kind.len == 0 { kind = "diff" }
     payload: str = json.marshal<OpenPaneRequest>(
-      OpenPaneRequest{ kind: kind, workspace: req.workspace, dir: req.dir, target: req.target },
+      .{ kind: kind, workspace: req.workspace, dir: req.dir, target: req.target },
     ) catch "{}"
     emit_event(app.eng, "", "", "open_pane", payload)
-    try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true, workspace: req.workspace, dir: req.dir })
+    try send_json_value<OpenDirResponse>(response, 200, .{ ok: true, workspace: req.workspace, dir: req.dir })
   }
 }
 
@@ -1751,9 +1750,7 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 404, "run not found")
       return
     }
-    req := json.unmarshal_bytes<RewindRequest>(request.body) catch {
-      break RewindRequest{}
-    }
+    req := json.unmarshal_bytes<RewindRequest>(request.body) catch (.{})
     ok := rewind_vcs_workspace(run.cwd, strings.trim(req.op_id))
     if !ok {
       try send_api_error(response, 400, "rewind failed or not inside a jj/git repository")
@@ -1764,7 +1761,7 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
       msg = strings.format("Restored jj operation {}", req.op_id)
     }
     emit_event(app.eng, run_id, "", "info", msg)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -1817,7 +1814,7 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
     } else {
       new_id = start_run(
         app.eng,
-        CreateRunRequest{
+        .{
           workspace: ws,
           workflow: "quick",
           prompt: prompt,
@@ -1840,7 +1837,7 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
     }
 
     new_run := get_run(app.eng, new_id) catch {
-      try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+      try send_json_value<ApiOk>(response, 201, .{ ok: true, run_id: new_id })
       return
     }
     fork_ev := json.marshal<RunRecord>(new_run) catch new_run.prompt
@@ -1940,9 +1937,7 @@ fn api_computer_status(response: *http.Response, request: *const http.Request, a
 
 fn api_computer_screenshot(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch {
-      break ComputerScreenshotRequest{ window_id: 0, show_pointer: true }
-    }
+    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch (.{ window_id: 0, show_pointer: true })
     res := computer_capture_screenshot(app.eng, &req)
     status: u16 = 200
     if !res.ok { status = 400 }
@@ -1994,7 +1989,7 @@ fn api_connect_status(response: *http.Response, request: *const http.Request, ap
     ctx := #cast(*ConnContext, request.context)
     res := build_connect_status(app.eng, app.port, app.bind_all)
     if !ctx.peer.is_loopback || is_proxied_request(request) {
-      res.pairing = ActivePairingCode{}
+      res.pairing = .{}
     }
     try send_json_value<ConnectStatusResponse>(response, 200, res)
   }
@@ -2025,7 +2020,7 @@ fn api_connect_device_revoke(response: *http.Response, request: *const http.Requ
   id := try http.param(request, "id")
   _ = revoke_paired_device_db(app.eng, id)
   emit_event(app.eng, "", "", "device_revoked", id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true })
 }
 
 fn api_connect_public_url(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2049,7 +2044,7 @@ fn api_connect_push_token(response: *http.Response, request: *const http.Request
     qbuf: [256]u8
     bearer := extract_request_device_token(request, qbuf[..])
     ok := save_device_push_token_db(app.eng, bearer, strings.trim(req.push_token))
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: ok })
+    try send_json_value<ApiOk>(response, 200, .{ ok: ok })
   }
 }
 
@@ -2089,7 +2084,7 @@ fn api_connect_remotes_pair(response: *http.Response, request: *const http.Reque
 fn api_connect_remotes_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   id := try http.param(request, "id")
   _ = delete_linked_host_db(app.eng, id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true })
 }
 
 fn api_connect_remotes_launch(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2115,7 +2110,7 @@ fn api_connect_remote_session(response: *http.Response, request: *const http.Req
       try send_json_value<RemoteSessionResponse>(
         response,
         404,
-        RemoteSessionResponse{ ok: false, error: "Linked remote host not found" },
+        .{ ok: false, error: "Linked remote host not found" },
       )
       return
     }
@@ -2130,7 +2125,7 @@ fn api_connect_remote_session(response: *http.Response, request: *const http.Req
     try send_json_value<RemoteSessionResponse>(
       response,
       200,
-      RemoteSessionResponse{ ok: true, id: id, name: name, url: url, token: tok },
+      .{ ok: true, id: id, name: name, url: url, token: tok },
     )
   }
 }
@@ -2170,14 +2165,14 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
       if (!strings.ends_with(lower_p, ".html") && !strings.ends_with(lower_p, ".htm")) ||
         !is_allowed_workspace_dir(app.eng, req.path)
       {
-        try send_json_value<HtmlRenderResponse>(response, 403, HtmlRenderResponse{
+        try send_json_value<HtmlRenderResponse>(response, 403, .{
           ok: false,
           error: "HTML render path must be an .html/.htm file inside a registered workspace",
         })
         return
       }
       html_src = read_text_capped(req.path, 2 * MiB) catch {
-        try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
+        try send_json_value<HtmlRenderResponse>(response, 400, .{
           ok: false,
           error: strings.format("Could not read HTML file: {}", req.path),
         })
@@ -2185,7 +2180,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
       }
     }
     if strings.trim(html_src).len == 0 {
-      try send_json_value<HtmlRenderResponse>(response, 400, HtmlRenderResponse{
+      try send_json_value<HtmlRenderResponse>(response, 400, .{
         ok: false,
         error: "Either html or path is required",
       })
@@ -2224,7 +2219,7 @@ fn api_run_html_render(response: *http.Response, request: *const http.Request, a
     )
     emit_event(app.eng, run_id, step_id, "html_render", ev_payload)
 
-    try send_json_value<HtmlRenderResponse>(response, 201, HtmlRenderResponse{
+    try send_json_value<HtmlRenderResponse>(response, 201, .{
       ok: true,
       id: rid,
       title: title,
@@ -2258,7 +2253,7 @@ fn api_run_prompts_create(response: *http.Response, request: *const http.Request
       }
     }
     rec := create_run_prompt_db(app.eng, run_id, &eff)
-    run := get_run(app.eng, run_id) catch { break RunRecord{} }
+    run := get_run(app.eng, run_id) catch (.{})
     if run.status == "running" {
       update_run_status(app.eng, run_id, "waiting_input", "", false)
     }
@@ -2304,7 +2299,7 @@ fn api_run_prompt_answer(response: *http.Response, request: *const http.Request,
       return
     }
     if !has_pending_run_prompts_db(app.eng, run_id) {
-      run := get_run(app.eng, run_id) catch { break RunRecord{} }
+      run := get_run(app.eng, run_id) catch (.{})
       if run.status == "waiting_input" {
         update_run_status(app.eng, run_id, "running", "", false)
       }
@@ -2324,7 +2319,7 @@ fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request
       return
     }
     if !has_pending_run_prompts_db(app.eng, run_id) {
-      run := get_run(app.eng, run_id) catch { break RunRecord{} }
+      run := get_run(app.eng, run_id) catch (.{})
       if run.status == "waiting_input" {
         update_run_status(app.eng, run_id, "running", "", false)
       }
@@ -2347,7 +2342,7 @@ fn api_run_tasks_update(response: *http.Response, request: *const http.Request, 
       if steps.len > 0 { step_id = steps[steps.len - 1].step_id }
     }
     emit_event(app.eng, run_id, step_id, "tasks", req.tasks_json)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -2375,10 +2370,9 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
       is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
       if is_remote {
         cur_state := get_sync_state_db(app.eng)
-        cur_root := if strings.trim(cur_state.workspace_dirs_json).len > 2 {
-          json.parse(cur_state.workspace_dirs_json) catch nil
-        } else {
-          nil
+        cur_root: *const json.Value = nil
+        if strings.trim(cur_state.workspace_dirs_json).len > 2 {
+          cur_root = json.parse(cur_state.workspace_dirs_json) catch nil
         }
         cur := ws_root.first
         for cur != nil {
@@ -2420,7 +2414,7 @@ fn api_queued_list(response: *http.Response, request: *const http.Request, app: 
     try send_json_value<QueuedMessagesResponse>(
       response,
       200,
-      QueuedMessagesResponse{ ok: true, queued_messages_json: q_json },
+      .{ ok: true, queued_messages_json: q_json },
     )
   }
 }
@@ -2472,7 +2466,7 @@ fn api_run_queue_save(response: *http.Response, request: *const http.Request, ap
     try send_json_value<RunQueueResponse>(
       response,
       200,
-      RunQueueResponse{ ok: true, run_id: run_id, items_json: saved },
+      .{ ok: true, run_id: run_id, items_json: saved },
     )
   }
 }
@@ -2500,7 +2494,7 @@ fn api_run_queue_claim(response: *http.Response, request: *const http.Request, a
     try send_json_value<RunQueueClaimResponse>(
       response,
       200,
-      RunQueueClaimResponse{
+      .{
         ok: true,
         run_id: run_id,
         claimed: res.claimed,
@@ -2554,7 +2548,7 @@ fn api_connections_upsert(response: *http.Response, request: *const http.Request
 fn api_connections_toggle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   id := try http.param(request, "id")
   _ = toggle_connection_db(app.eng, id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
 }
 
 fn api_connections_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2573,7 +2567,7 @@ fn api_connections_test(response: *http.Response, request: *const http.Request, 
 fn api_connections_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   id := try http.param(request, "id")
   _ = delete_connection_db(app.eng, id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
 }
 
 fn api_settings_get(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -2643,7 +2637,10 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
       if pos + nl >= raw.len { break }
       pos += nl + 1
     }
-    keep := if ring_total < RingCap { ring_total } else { RingCap }
+    keep := RingCap
+    if ring_total < RingCap {
+      keep = ring_total
+    }
     parsed_buf: [64]ApprovalAuditEntry
     n: usize = 0
     for step in 0..keep {
@@ -2662,7 +2659,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
     al_dir := hook_allow_dir()
     al_entries := fs.list(al_dir) catch {
       empty_al: []ActiveThreadAllowlist
-      try send_json_value<PermissionAuditResponse>(response, 200, PermissionAuditResponse{
+      try send_json_value<PermissionAuditResponse>(response, 200, .{
         entries: entries,
         allowlists: empty_al,
       })
@@ -2699,7 +2696,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
           in out_reg {
             tools := #alloc([]str, t_cnt)
             for j in 0..t_cnt { tools[j] = #clone(t_buf[j]) }
-            allow_buf[al_cnt] = ActiveThreadAllowlist{ run_id: #clone(rid), tools: tools }
+            allow_buf[al_cnt] = .{ run_id: #clone(rid), tools: tools }
           }
           al_cnt += 1
         }
@@ -2708,7 +2705,7 @@ fn api_permissions_audit_get(response: *http.Response, _request: *const http.Req
     allowlists := #alloc([]ActiveThreadAllowlist, al_cnt)
     for i in 0..al_cnt { allowlists[i] = allow_buf[i] }
 
-    try send_json_value<PermissionAuditResponse>(response, 200, PermissionAuditResponse{
+    try send_json_value<PermissionAuditResponse>(response, 200, .{
       entries: entries,
       allowlists: allowlists,
     })
@@ -2727,8 +2724,8 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
       try send_api_error(response, 500, "failed encoding audit entry")
       return
     }
-    _ = fs.make_directory_mode(".duet", 0o700) catch {
-      _ = fs.make_directory_all(".duet") catch {}
+    fs.make_directory_mode(".duet", 0o700) catch {
+      fs.make_directory_all(".duet") catch {}
     }
     audit_gate_enter()
     defer audit_gate_leave()
@@ -2749,7 +2746,10 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
       pos += nl + 1
     }
     b := strings.make_builder(prev.len + encoded.len + 16)
-    keep := if ring_total < KeepCap { ring_total } else { KeepCap }
+    keep := KeepCap
+    if ring_total < KeepCap {
+      keep = ring_total
+    }
     start_seq := ring_total - keep
     for seq in start_seq..ring_total {
       strings.push(&b, ring[seq % KeepCap])
@@ -2757,8 +2757,8 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
     }
     strings.push(&b, encoded)
     strings.push_byte(&b, '\n')
-    _ = fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", strings.text(&b)) catch {}
-    try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+    fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", strings.text(&b)) catch {}
+    try send_json_value<OpenDirResponse>(response, 200, .{ ok: true })
   }
 }
 
@@ -2771,12 +2771,12 @@ fn api_permissions_revoke(response: *http.Response, request: *const http.Request
     rid := strings.trim(req.run_id)
     if rid == "__clear_audit__" {
       audit_gate_enter()
-      _ = fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", "") catch {}
+      fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", "") catch {}
       audit_gate_leave()
     } else if rid.len > 0 && is_safe_relay_id(rid, 128) {
-      _ = fs.remove(hook_allow_file(rid)) catch {}
+      fs.remove(hook_allow_file(rid)) catch {}
     }
-    try send_json_value<OpenDirResponse>(response, 200, OpenDirResponse{ ok: true })
+    try send_json_value<OpenDirResponse>(response, 200, .{ ok: true })
   }
 }
 
@@ -2827,7 +2827,7 @@ fn generate_upload_thumbnail(src_path: str, thumb_path: str, max_px: i64) bool i
   }
   abs_tmp := strings.format("{}.{}.tmp.webp", abs_thumb, generate_random_hex(8))
   defer {
-    _ = fs.remove(abs_tmp) catch {}
+    fs.remove(abs_tmp) catch {}
   }
   size_arg := strings.format("{}x{}", max_px, max_px)
   // Prefer vipsthumbnail (~8ms, ~5 MB RAM, crisp WebP output), fall back to ffmpeg.
@@ -2835,9 +2835,9 @@ fn generate_upload_thumbnail(src_path: str, thumb_path: str, max_px: i64) bool i
   v_exe: str = process.find_executable("vipsthumbnail") catch ""
   if v_exe.len > 0 {
     v_argv: [6]str = [v_exe, abs_src, "--size", size_arg, "-o", abs_tmp]
-    v_res := run_lab_cmd(v_exe, v_argv[..], ".") catch { break CmdCaptured{} }
+    v_res := run_lab_cmd(v_exe, v_argv[..], ".") catch (.{})
     if v_res.exit.code == 0 && fs.exists(abs_tmp) {
-      _ = fs.rename(abs_tmp, abs_thumb) catch {}
+      fs.rename(abs_tmp, abs_thumb) catch {}
       if fs.exists(thumb_path) { return true }
     }
   }
@@ -2846,9 +2846,9 @@ fn generate_upload_thumbnail(src_path: str, thumb_path: str, max_px: i64) bool i
   if f_exe.len > 0 {
     vf_arg := strings.format("scale='min({},iw)':-2", max_px)
     f_argv: [13]str = [f_exe, "-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", abs_src, "-vf", vf_arg, "-quality", "82", abs_tmp]
-    f_res := run_lab_cmd(f_exe, f_argv[..], ".") catch { break CmdCaptured{} }
+    f_res := run_lab_cmd(f_exe, f_argv[..], ".") catch (.{})
     if f_res.exit.code == 0 && fs.exists(abs_tmp) {
-      _ = fs.rename(abs_tmp, abs_thumb) catch {}
+      fs.rename(abs_tmp, abs_thumb) catch {}
       return fs.exists(thumb_path)
     }
   }
@@ -2885,15 +2885,15 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
         bucket_w := ((req_w + 159) / 160) * 160
         thumb_path := strings.format(".duet/uploads/.thumbs/w{}_{}.webp", bucket_w, name)
         if generate_upload_thumbnail(path, thumb_path, bucket_w) {
-          thumb_raw := fs.read_all(thumb_path, 4 * MiB) catch { break empty_bytes_slice() }
+          thumb_raw := fs.read_all(thumb_path, 4 * MiB) catch empty_bytes_slice()
           if thumb_raw.len > 0 {
             hdrs: [4]http.Header = [
-              http.Header{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
-              http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-              http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-              http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+              .{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
+              .{ name: "X-Content-Type-Options", value: "nosniff" },
+              .{ name: "Referrer-Policy", value: "no-referrer" },
+              .{ name: "X-Frame-Options", value: "SAMEORIGIN" },
             ]
-            try http.respond(response, thumb_raw, http.ResponseOptions{
+            try http.respond(response, thumb_raw, .{
               status: 200,
               content_type: "image/webp",
               headers: hdrs[..],
@@ -2915,28 +2915,27 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
     is_svg := strings.ends_with(low_name, ".svg")
     is_html := strings.ends_with(low_name, ".html") || strings.ends_with(low_name, ".htm")
     if is_svg || is_html {
-      csp_val := if is_svg {
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
-      } else {
-        "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; sandbox allow-scripts"
+      csp_val := "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; sandbox allow-scripts"
+      if is_svg {
+        csp_val = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
       }
       hdrs_sb: [5]http.Header = [
-        http.Header{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
-        http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-        http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-        http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
-        http.Header{ name: "Content-Security-Policy", value: csp_val },
+        .{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "Referrer-Policy", value: "no-referrer" },
+        .{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+        .{ name: "Content-Security-Policy", value: csp_val },
       ]
-      try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct, headers: hdrs_sb[..] })
+      try http.respond(response, raw, .{ status: 200, content_type: ct, headers: hdrs_sb[..] })
       return
     }
     hdrs: [4]http.Header = [
-      http.Header{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
-      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-      http.Header{ name: "X-Frame-Options", value: "SAMEORIGIN" },
+      .{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "X-Frame-Options", value: "SAMEORIGIN" },
     ]
-    try http.respond(response, raw, http.ResponseOptions{ status: 200, content_type: ct, headers: hdrs[..] })
+    try http.respond(response, raw, .{ status: 200, content_type: ct, headers: hdrs[..] })
   }
 }
 
@@ -3045,30 +3044,34 @@ fn api_schedules_toggle(response: *http.Response, request: *const http.Request, 
     if strings.contains(body_str, "\"enabled\"") {
       req := json.unmarshal_bytes<ScheduleToggleRequest>(request.body) catch {
         _ = toggle_schedule_db(app.eng, id)
-        try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+        try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
         return
       }
       _ = set_schedule_enabled_db(app.eng, id, req.enabled)
     } else {
       _ = toggle_schedule_db(app.eng, id)
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
   }
 }
 
 fn api_schedules_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   id := try http.param(request, "id")
   _ = delete_schedule_db(app.eng, id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: id })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })
 }
 
 fn api_run_delete(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
     has_run := true
-    existing := get_run(app.eng, run_id) catch {
-      has_run = false
-      break RunRecord{}
+    existing := RunRecord{}
+    for {
+      existing = get_run(app.eng, run_id) catch {
+        has_run = false
+        break
+      }
+      break
     }
     // Kill running children & delete DB rows BEFORE removing isolated worktree directory on disk.
     deleted := delete_run_db(app.eng, run_id)
@@ -3078,16 +3081,14 @@ fn api_run_delete(response: *http.Response, request: *const http.Request, app: *
     if deleted {
       emit_event(app.eng, run_id, "", "run_deleted", run_id)
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
 fn api_run_resume(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<ResumeRunRequest>(request.body) catch {
-      break ResumeRunRequest{}
-    }
+    req := json.unmarshal_bytes<ResumeRunRequest>(request.body) catch (.{})
     if !clear_run_rate_limit(app.eng, run_id, strings.trim(req.provider), strings.trim(req.model)) {
       try send_api_error(response, 404, "run not found")
       return
@@ -3098,7 +3099,7 @@ fn api_run_resume(response: *http.Response, request: *const http.Request, app: *
       emit_event(app.eng, run_id, "", "rate_limit_resumed", "Manually resumed")
     }
     spawn_run_coordinator(app.eng, run_id) catch {}
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3172,7 +3173,7 @@ fn api_run_workspace(response: *http.Response, request: *const http.Request, app
     }
     _ = move_run_workspace(app.eng, run_id, ws, clean_cwd)
     emit_event(app.eng, run_id, "", "workspace_moved", ws)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3180,9 +3181,13 @@ fn api_run_archive(response: *http.Response, request: *const http.Request, app: 
   region {
     run_id := try http.param(request, "id")
     has_run := true
-    existing := get_run(app.eng, run_id) catch {
-      has_run = false
-      break RunRecord{}
+    existing := RunRecord{}
+    for {
+      existing = get_run(app.eng, run_id) catch {
+        has_run = false
+        break
+      }
+      break
     }
     if has_run {
       cleanup_isolated_workspace(app.eng, &existing, false)
@@ -3190,7 +3195,7 @@ fn api_run_archive(response: *http.Response, request: *const http.Request, app: 
     if set_run_archived(app.eng, run_id, true) {
       emit_event(app.eng, run_id, "", "run_settled", "")
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3198,7 +3203,7 @@ fn api_run_unarchive(response: *http.Response, request: *const http.Request, app
   run_id := try http.param(request, "id")
   _ = set_run_archived(app.eng, run_id, false)
   emit_event(app.eng, run_id, "", "run_restored", "Thread restored from Settled")
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
 }
 
 fn api_run_settle_info(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -3215,7 +3220,7 @@ fn api_run_settle_info(response: *http.Response, request: *const http.Request, a
     if branch.len == 0 { branch = ship.branch }
     vk := run.vcs_kind
     if vk.len == 0 { vk = ship.vcs_kind }
-    try send_json_value<SettleInfoResponse>(response, 200, SettleInfoResponse{
+    try send_json_value<SettleInfoResponse>(response, 200, .{
       run_id: run.id,
       cwd: dir,
       vcs_kind: vk,
@@ -3235,9 +3240,7 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 404, "run not found")
       return
     }
-    req := json.unmarshal_bytes<SettleRunRequest>(request.body) catch {
-      break SettleRunRequest{}
-    }
+    req := json.unmarshal_bytes<SettleRunRequest>(request.body) catch (.{})
 
     committed := false
     cleaned := false
@@ -3246,7 +3249,7 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
       if dir.len == 0 { dir = run.cwd }
       cm := run_vcs_commit(dir, req.commit_message)
       if !cm.ok {
-        try send_json_value<SettleRunResponse>(response, 400, SettleRunResponse{
+        try send_json_value<SettleRunResponse>(response, 400, .{
           ok: false,
           run_id: run_id,
           error: cm.error,
@@ -3263,7 +3266,7 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
 
     _ = settle_run_db(app.eng, run_id, strings.trim(req.note))
     emit_event(app.eng, run_id, "", "run_settled", strings.trim(req.note))
-    try send_json_value<SettleRunResponse>(response, 200, SettleRunResponse{
+    try send_json_value<SettleRunResponse>(response, 200, .{
       ok: true,
       run_id: run_id,
       committed: committed,
@@ -3274,22 +3277,24 @@ fn api_run_settle(response: *http.Response, request: *const http.Request, app: *
 
 fn api_runs_settle_all(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<SettleAllRequest>(request.body) catch {
-      break SettleAllRequest{}
-    }
+    req := json.unmarshal_bytes<SettleAllRequest>(request.body) catch (.{})
     ids := settle_all_finished_db(app.eng, strings.trim(req.workspace), strings.trim(req.note))
     for id in ids {
       has_r := true
-      r := get_run(app.eng, id) catch {
-        has_r = false
-        break RunRecord{}
+      r := RunRecord{}
+      for {
+        r = get_run(app.eng, id) catch {
+          has_r = false
+          break
+        }
+        break
       }
       if has_r {
         cleanup_isolated_workspace(app.eng, &r, false)
       }
       emit_event(app.eng, id, "", "run_settled", strings.trim(req.note))
     }
-    try send_json_value<SettleAllResponse>(response, 200, SettleAllResponse{
+    try send_json_value<SettleAllResponse>(response, 200, .{
       ok: true,
       settled_count: ids.len,
     })
@@ -3309,22 +3314,20 @@ fn api_run_meta(response: *http.Response, request: *const http.Request, app: *Se
     }
     meta_ev := json.marshal<UpdateRunMetaRequest>(req) catch req.title
     emit_event(app.eng, run_id, "", "run_updated", meta_ev)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
 fn api_run_fork(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<ForkRunRequest>(request.body) catch {
-      break ForkRunRequest{}
-    }
+    req := json.unmarshal_bytes<ForkRunRequest>(request.body) catch (.{})
     new_id := fork_run_db(app.eng, run_id, strings.trim(req.step_id), strings.trim(req.workspace)) catch {
       try send_api_error(response, 404, "failed to fork thread")
       return
     }
     new_run := get_run(app.eng, new_id) catch {
-      try send_json_value<ApiOk>(response, 201, ApiOk{ ok: true, run_id: new_id })
+      try send_json_value<ApiOk>(response, 201, .{ ok: true, run_id: new_id })
       return
     }
     fork_ev := json.marshal<RunRecord>(new_run) catch new_run.prompt
@@ -3336,9 +3339,7 @@ fn api_run_fork(response: *http.Response, request: *const http.Request, app: *Se
 fn api_run_compact(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<CompactRunRequest>(request.body) catch {
-      break CompactRunRequest{}
-    }
+    req := json.unmarshal_bytes<CompactRunRequest>(request.body) catch (.{})
     res := compact_run_db(app.eng, run_id, req.focus, req.auto, true) catch {
       try send_api_error(response, 404, "failed to compact thread")
       return
@@ -3400,7 +3401,7 @@ fn api_run_handoff(response: *http.Response, request: *const http.Request, app: 
 fn api_run_cancel(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   run_id := try http.param(request, "id")
   cancel_run(app.eng, run_id)
-  try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+  try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
 }
 
 fn api_run_steer(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -3424,7 +3425,7 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
     }
     emit_event(app.eng, run_id, step_id, "steer", note)
     resume_run_if_stopped(app.eng, run_id)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3452,7 +3453,7 @@ fn api_run_loop(response: *http.Response, request: *const http.Request, app: *Se
     } else {
       emit_event(app.eng, run_id, "", "info", "Verify loop disarmed")
     }
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3466,7 +3467,7 @@ fn api_step_approve(response: *http.Response, request: *const http.Request, app:
       return
     }
     emit_event(app.eng, run_id, step_id, "approved", "Approved by user")
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3480,7 +3481,7 @@ fn api_step_reject(response: *http.Response, request: *const http.Request, app: 
       return
     }
     emit_event(app.eng, run_id, step_id, "rejected", "Rejected by user")
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3495,7 +3496,7 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
     }
     emit_event(app.eng, run_id, step_id, "info", "Step queued for retry")
     resume_run_if_stopped(app.eng, run_id)
-    try send_json_value<ApiOk>(response, 200, ApiOk{ ok: true, run_id: run_id })
+    try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
 
@@ -3503,9 +3504,7 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
 // streams every new EventRecord as JSON.
 fn api_terminals_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<CreateTerminalRequest>(request.body) catch {
-      break CreateTerminalRequest{}
-    }
+    req := json.unmarshal_bytes<CreateTerminalRequest>(request.body) catch (.{})
     info := spawn_terminal_session(app.eng, req) catch err {
       try send_api_error(response, 500, strings.format("failed to spawn terminal: {}", err))
       return
@@ -3599,12 +3598,12 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     }
 
     headers: [2]http.Header = [
-      http.Header{ name: "Cache-Control", value: "no-cache" },
-      http.Header{ name: "X-Accel-Buffering", value: "no" },
+      .{ name: "Cache-Control", value: "no-cache" },
+      .{ name: "X-Accel-Buffering", value: "no" },
     ]
     body := try http.respond_stream(
       response,
-      http.ResponseOptions{
+      .{
         status: 200,
         content_type: "text/event-stream; charset=utf-8",
         close_connection: true,
@@ -3645,7 +3644,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
           cursor += n
           sync.unlock(&app.eng.term_lock)
           safe_text := sanitize_terminal_utf8(strings.from_bytes(chunk_buf[..n]))
-          encoded := json.marshal<TerminalChunkEvent>(TerminalChunkEvent{ data: safe_text }) catch { continue }
+          encoded := json.marshal<TerminalChunkEvent>(.{ data: safe_text }) catch { continue }
           id_buf: [32]u8
           id_text := #cast(str, fmt.u64_decimal_to(id_buf[..], cursor))
           frame := http.sse_event(frame_buf, "data", id_text, encoded) catch { continue }
@@ -3659,7 +3658,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
         if slot.exited {
           code := slot.exit_code
           sync.unlock(&app.eng.term_lock)
-          encoded := json.marshal<TerminalExitEvent>(TerminalExitEvent{ code: code }) catch ""
+          encoded := json.marshal<TerminalExitEvent>(.{ code: code }) catch ""
           if encoded.len == 0 { encoded = `{"code":0}` }
           frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
           io.write(writer, frame) catch {}
@@ -3724,12 +3723,12 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     }
 
     headers: [2]http.Header = [
-      http.Header{ name: "Cache-Control", value: "no-cache" },
-      http.Header{ name: "X-Accel-Buffering", value: "no" },
+      .{ name: "Cache-Control", value: "no-cache" },
+      .{ name: "X-Accel-Buffering", value: "no" },
     ]
     body := try http.respond_stream(
       response,
-      http.ResponseOptions{
+      .{
         status: 200,
         content_type: "text/event-stream; charset=utf-8",
         close_connection: true,
@@ -3870,7 +3869,7 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
 
 fn parse_note_request(body: str) NoteRequest in region {
   return json.unmarshal<NoteRequest>(body) catch {
-    return NoteRequest{}
+    return .{}
   }
 }
 
@@ -4157,15 +4156,15 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     listener := try net.listen_tcp_ipv4(&address, 64)
     defer net.listener_close(&listener)
 
-    _ = fs.make_directory_mode(".duet", 0o700) catch {
-      _ = fs.make_directory_all(".duet") catch {}
+    fs.make_directory_mode(".duet", 0o700) catch {
+      fs.make_directory_all(".duet") catch {}
     }
     self_pid := strings.trim(fs.read_link("/proc/self") catch "")
     if self_pid.len > 0 {
-      _ = fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
+      fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
     }
     defer {
-      _ = fs.remove(".duet/serve.pid") catch {}
+      fs.remove(".duet/serve.pid") catch {}
     }
 
     console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
@@ -4203,25 +4202,28 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       slot.active = true
       slot.starting = true
       slot.app = app
-      slot.conn = conn
+      slot.conn = #take(&conn)
       slot.tmem.thread = nil
       sync.unlock(&app.conn_lock)
 
       #clear(&slot.tmem.mem)
       spawn_ok := true
       in slot.tmem.mem {
-        slot.tmem.thread = posix.spawn<ConnSlot>(conn_worker_entry, slot, thread.SpawnOptions{}) catch {
-          spawn_ok = false
-          break nil
+        for {
+          slot.tmem.thread = posix.spawn<ConnSlot>(conn_worker_entry, slot, .{}) catch {
+            spawn_ok = false
+            break
+          }
+          break
         }
       }
       if !spawn_ok {
+        net.connection_close(&slot.conn)
         sync.lock(&app.conn_lock)
         slot.active = false
         slot.starting = false
         slot.needs_join = false
         sync.unlock(&app.conn_lock)
-        net.connection_close(&conn)
         continue
       }
       sync.lock(&app.conn_lock)

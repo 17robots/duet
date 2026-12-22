@@ -1,8 +1,8 @@
 // DCF configuration & workflow loading plus live provider availability checks.
 
 use "core/io"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -20,18 +20,18 @@ fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region
   // Run `dcf` capture in a temporary region so the capture buffer never bloats long-lived regions.
   region tmp {
     dcf_bin := process.find_executable("dcf") catch {
-      return DcfResolveResult{ ok: false, error: "dcf executable not found on PATH" }
+      return .{ ok: false, error: "dcf executable not found on PATH" }
     }
     argv: [6]str = [dcf_bin, "json", file_path, "--schema", schema_path, "--resolve"]
     env := inherit_environment()
     cap := process.capture_text(
       dcf_bin,
       argv[..],
-      process.Options{ environment: env, group: true },
-      process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 256 * KiB, error_limit: 64 * KiB },
+      .{ environment: env, group: true },
+      .{ timeout: 10 * time.Second, output_limit: 256 * KiB, error_limit: 64 * KiB },
     ) catch err {
       in out {
-        return DcfResolveResult{ ok: false, error: strings.format("failed to invoke dcf: {}", err) }
+        return .{ ok: false, error: strings.format("failed to invoke dcf: {}", err) }
       }
     }
     if cap.exit.code != 0 || cap.exit.signal != 0 {
@@ -43,11 +43,11 @@ fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region
         msg = "dcf validation failed"
       }
       in out {
-        return DcfResolveResult{ ok: false, error: #clone(msg) }
+        return .{ ok: false, error: #clone(msg) }
       }
     }
     in out {
-      return DcfResolveResult{ ok: true, json_text: #clone(cap.output) }
+      return .{ ok: true, json_text: #clone(cap.output) }
     }
   }
 }
@@ -63,17 +63,15 @@ fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region
 
 fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in region {
   resolved := resolve_dcf_file(file_path, schema_path)
-  if !resolved.ok {
-    return WorkflowFileInfo{ file: #clone(file_path), valid: false, error: resolved.error }
-  }
+  if !resolved.ok { return .{ file: #clone(file_path), valid: false, error: resolved.error } }
   wf := json.unmarshal<WorkflowDef>(resolved.json_text) catch {
-    return WorkflowFileInfo{
+    return .{
       file: #clone(file_path),
       valid: false,
       error: "failed to decode resolved DCF JSON into WorkflowDef",
     }
   }
-  return WorkflowFileInfo{ file: #clone(file_path), valid: true, workflow: wf }
+  return .{ file: #clone(file_path), valid: true, workflow: wf }
 }
 
 fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowResponse in region {
@@ -81,11 +79,11 @@ fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowRespo
   now := time.monotonic_ns()
   tmp_path := strings.format(".duet/validate-{}.dcf", now)
   fs.write_text(tmp_path, source) catch err {
-    return ValidateWorkflowResponse{ valid: false, error: strings.format("failed writing temp file: {}", err) }
+    return .{ valid: false, error: strings.format("failed writing temp file: {}", err) }
   }
   defer fs.remove(tmp_path) catch {}
   info := load_workflow_file(tmp_path, schema_path)
-  return ValidateWorkflowResponse{
+  return .{
     valid: info.valid,
     error: info.error,
     workflow: info.workflow,
@@ -119,7 +117,7 @@ fn sanitize_workflow_slug(raw: str) str in region {
 fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest) SaveWorkflowResponse in region {
   val := validate_workflow_source(req.source, schema_path)
   if !val.valid {
-    return SaveWorkflowResponse{
+    return .{
       ok: false,
       error: val.error,
     }
@@ -127,14 +125,12 @@ fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest)
   raw_name := strings.trim(req.name)
   if raw_name.len == 0 { raw_name = strings.trim(val.workflow.name) }
   slug := sanitize_workflow_slug(raw_name)
-  if slug.len == 0 {
-    return SaveWorkflowResponse{ ok: false, error: "Workflow name must contain letters or numbers" }
-  }
+  if slug.len == 0 { return .{ ok: false, error: "Workflow name must contain letters or numbers" } }
   fs.make_directory_all(dir_path) catch {}
   out_path := strings.format("{}/{}.dcf", dir_path, slug)
   tmp_out := strings.format("{}/.{}.{}.tmp", dir_path, slug, generate_random_hex(6))
   fs.write_atomic_text(out_path, tmp_out, req.source) catch err {
-    return SaveWorkflowResponse{
+    return .{
       ok: false,
       error: strings.format("Failed writing workflow file: {}", err),
     }
@@ -143,13 +139,13 @@ fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest)
   orig := strings.trim(req.original_file)
   dir_prefix := strings.format("{}/", trim_trailing_slash(dir_path))
   if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_prefix) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
-    linfo := fs.link_metadata(orig) catch fs.Metadata{}
+    linfo := fs.link_metadata(orig) catch (.{})
     if !fs.is_symbolic_link(linfo) && is_path_within(dir_path, orig) {
       fs.remove(orig) catch {}
     }
   }
   loaded := load_workflow_file(out_path, schema_path)
-  return SaveWorkflowResponse{
+  return .{
     ok: loaded.valid,
     file: out_path,
     workflow: loaded,
@@ -433,14 +429,15 @@ fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
         "claude-cli", "codex-cli", "gemini-cli", "antigravity-cli", "opencode-cli", "pi-cli" => {
           found := resolve_cli_provider_bin(item.kind, item.command, item.id)
           login_cmd = provider_login_cmd(item.kind, found, item.command)
-          probe_id := case item.kind {
-            "claude-cli" => "claude"
-            "codex-cli" => "codex"
-            "gemini-cli" => "gemini"
-            "antigravity-cli" => "antigravity"
-            "opencode-cli" => "opencode"
-            "pi-cli" => "pi"
-            _ => item.id
+          probe_id := item.id
+          case item.kind {
+            "claude-cli" => { probe_id = "claude" }
+            "codex-cli" => { probe_id = "codex" }
+            "gemini-cli" => { probe_id = "gemini" }
+            "antigravity-cli" => { probe_id = "antigravity" }
+            "opencode-cli" => { probe_id = "opencode" }
+            "pi-cli" => { probe_id = "pi" }
+            _ => {}
           }
           probe := check_tool_auth(probe_id, found.len > 0, found)
           auth_status = probe.status
@@ -449,7 +446,8 @@ fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
             detail = found
           } else {
             available = false
-            cmd_disp := if item.command.len == 0 { item.id } else { item.command }
+            cmd_disp := item.command
+            if item.command.len == 0 { cmd_disp = item.id }
             detail = strings.format("`{}` not found on PATH", cmd_disp)
           }
         }
@@ -483,7 +481,7 @@ fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
         }
       }
       in out_reg {
-        out[i] = ProviderStatus{
+        out[i] = .{
           id: item.id,
           label: item.label,
           kind: item.kind,

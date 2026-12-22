@@ -4,8 +4,8 @@
 use "core/fmt"
 use "core/io"
 use "core/parse"
-use "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/sync"
@@ -269,9 +269,7 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
       auto_reason := should_auto_compact_run(eng, &run, steps, step.provider, step.model, unix_ms())
       if auto_reason.len > 0 {
         emit_event(eng, run_id, step_id, "info", strings.format("Auto-compacting context ({})…", auto_reason))
-        _ = compact_run_db(eng, run_id, "", true, true) catch {
-          break CompactRunResponse{}
-        }
+        _ = compact_run_db(eng, run_id, "", true, true) catch (.{})
         // Reload run & steps so session_id='' and the new compact_* checkpoint are visible to this turn.
         run = get_run(eng, run_id) catch { return }
         steps = get_run_steps(eng, run_id)
@@ -281,18 +279,17 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
     }
 
     rendered_prompt := render_template(step.prompt, run.prompt, steps)
-    rendered_command := if step.kind == "shell" {
-      render_shell_template(step.command, run.prompt, steps)
+    rendered_command := ""
+    if step.kind == "shell" {
+      rendered_command = render_shell_template(step.command, run.prompt, steps)
     } else {
-      render_template(step.command, run.prompt, steps)
+      rendered_command = render_template(step.command, run.prompt, steps)
     }
     // Only inject prior text context manually if we don't have a native CLI session to resume
     // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
     has_native_resume := false
     if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
-      prov_check := eng_find_provider(eng, step.provider) catch {
-        break ProviderConfig{}
-      }
+      prov_check := eng_find_provider(eng, step.provider) catch (.{})
       if prov_check.kind == "claude-cli" ||
         prov_check.kind == "codex-cli" ||
         prov_check.kind == "antigravity-cli" ||
@@ -433,7 +430,7 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
 
   #clear(&slot.tmem.mem)
   in slot.tmem.mem {
-    slot.tmem.thread = posix.spawn<StepWorkerSlot>(step_worker_entry, slot, thread.SpawnOptions{}) catch err {
+    slot.tmem.thread = posix.spawn<StepWorkerSlot>(step_worker_entry, slot, .{}) catch err {
       sync.lock(&eng.worker_lock)
       slot.active = false
       slot.starting = false
@@ -572,9 +569,13 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               (run.workspace == "home" && run.interaction_mode == "conductor")
             if need_notify {
               has_end := true
-              r_end := get_run(eng, run_id) catch {
-                has_end = false
-                break RunRecord{}
+              r_end := RunRecord{}
+              for {
+                r_end = get_run(eng, run_id) catch {
+                  has_end = false
+                  break
+                }
+                break
               }
               if has_end {
                 fire_webhooks(eng, "failed", &r_end)
@@ -666,9 +667,13 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               (run.workspace == "home" && run.interaction_mode == "conductor")
             if need_notify {
               has_end := true
-              r_end := get_run(eng, run_id) catch {
-                has_end = false
-                break RunRecord{}
+              r_end := RunRecord{}
+              for {
+                r_end = get_run(eng, run_id) catch {
+                  has_end = false
+                  break
+                }
+                break
               }
               if has_end {
                 fire_webhooks(eng, "completed", &r_end)
@@ -688,9 +693,13 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
             update_run_status(eng, run_id, "waiting_approval", "", false)
             if has_enabled_webhooks_db(eng) || has_active_push_tokens_db(eng) {
               has_ap := true
-              r_ap := get_run(eng, run_id) catch {
-                has_ap = false
-                break RunRecord{}
+              r_ap := RunRecord{}
+              for {
+                r_ap = get_run(eng, run_id) catch {
+                  has_ap = false
+                  break
+                }
+                break
               }
               if has_ap {
                 fire_webhooks(eng, "approval", &r_ap)
@@ -784,7 +793,7 @@ fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
 
   #clear(&slot.tmem.mem)
   in slot.tmem.mem {
-    slot.tmem.thread = posix.spawn<ActiveCoordinator>(detached_run_entry, slot, thread.SpawnOptions{}) catch err {
+    slot.tmem.thread = posix.spawn<ActiveCoordinator>(detached_run_entry, slot, .{}) catch err {
       sync.lock(&eng.lock)
       slot.active = false
       slot.starting = false
@@ -828,7 +837,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
       if kind.len == 0 { kind = "agent" }
       model := sdef.model
       if model.len == 0 { model = req.model }
-      steps[i] = StepRecord{
+      steps[i] = .{
         run_id: run_id,
         step_id: sdef.id,
         title: title,
@@ -854,7 +863,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
     empty_needs: []str
     if req.mode == "plan" {
       steps = #alloc([]StepRecord, 2)
-      steps[0] = StepRecord{
+      steps[0] = .{
         run_id: run_id,
         step_id: "plan",
         title: "Proposed Plan",
@@ -873,7 +882,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
       }
       exec_needs := #alloc([]str, 1)
       exec_needs[0] = "plan"
-      steps[1] = StepRecord{
+      steps[1] = .{
         run_id: run_id,
         step_id: "execute",
         title: "Execute Plan",
@@ -891,7 +900,7 @@ fn start_run(eng: *Engine, req: CreateRunRequest, background: bool) str!io.IoErr
       }
     } else {
       steps = #alloc([]StepRecord, 1)
-      steps[0] = StepRecord{
+      steps[0] = .{
         run_id: run_id,
         step_id: "main",
         title: "Agent",
@@ -1056,9 +1065,13 @@ struct ConfigWatchState {
 
 fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
   meta_ok := true
-  meta := fs.metadata(eng.config_path) catch {
-    meta_ok = false
-    break fs.Metadata{}
+  meta := fs.Metadata{}
+  for {
+    meta = fs.metadata(eng.config_path) catch {
+      meta_ok = false
+      break
+    }
+    break
   }
   if !meta_ok { return }
   mtime_ns := #cast(u64, meta.modified_nanoseconds)
@@ -1087,9 +1100,13 @@ fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
   resolved := resolve_dcf_file(eng.config_path, eng.providers_schema)
   if !resolved.ok { return }
   reloaded := true
-  new_cfg := json.unmarshal<DuetConfig>(resolved.json_text) catch {
-    reloaded = false
-    break DuetConfig{}
+  new_cfg := DuetConfig{}
+  for {
+    new_cfg = json.unmarshal<DuetConfig>(resolved.json_text) catch {
+      reloaded = false
+      break
+    }
+    break
   }
   if reloaded {
     eng_set_config(eng, &new_cfg)
@@ -1160,9 +1177,9 @@ fn reap_idle_shared_browser(now_ms: i64) in region {
         pid_clean := strings.format("{}", pid_num)
         neg_pid := strings.format("-{}", pid_num)
         argv: [4]str = [kill_exe, "-TERM", "--", neg_pid]
-        _ = run_lab_cmd(kill_exe, argv[..], ".") catch { break CmdCaptured{} }
+        _ = run_lab_cmd(kill_exe, argv[..], ".") catch (.{})
         argv2: [4]str = [kill_exe, "-TERM", "--", pid_clean]
-        _ = run_lab_cmd(kill_exe, argv2[..], ".") catch { break CmdCaptured{} }
+        _ = run_lab_cmd(kill_exe, argv2[..], ".") catch (.{})
       }
     }
   }
@@ -1267,7 +1284,7 @@ fn dispatch_to_home_conductor(eng: *Engine, prompt: str, verify_loop_max: i64) s
       return home_id
     }
   }
-  rid := start_run(eng, CreateRunRequest{
+  rid := start_run(eng, .{
     workspace: "home",
     workflow: "quick",
     prompt: prompt,
@@ -1364,16 +1381,14 @@ struct ParsedWebhookTrigger {
 
 fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhookTrigger in region {
   root := json.parse(strings.trim(raw_body)) catch nil
-  if !json.is_object(root) {
-    return ParsedWebhookTrigger{ should_dispatch: false, detail: "Invalid JSON payload" }
-  }
+  if !json.is_object(root) { return .{ should_dispatch: false, detail: "Invalid JSON payload" } }
   wanted := strings.trim(trigger_label)
   if wanted.len == 0 { wanted = "duet" }
 
   // 1. Direct generic trigger `{ "prompt": "..." }`
   direct_p := strings.trim(json_str(root, "prompt"))
   if direct_p.len > 0 {
-    return ParsedWebhookTrigger{
+    return .{
       should_dispatch: true,
       prompt: direct_p,
       detail: "Dispatched direct webhook trigger to Home Conductor",
@@ -1387,13 +1402,13 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
     lbl_obj := json.object_get(root, "label")
     lbl_name := json_str(lbl_obj, "name")
     if act == "labeled" && lbl_name != wanted {
-      return ParsedWebhookTrigger{
+      return .{
         should_dispatch: false,
         detail: strings.format("Ignored GitHub label `{}` (waiting for `{}`)", lbl_name, wanted),
       }
     }
     if act != "labeled" && act != "opened" && act != "assigned" {
-      return ParsedWebhookTrigger{
+      return .{
         should_dispatch: false,
         detail: strings.format("Ignored GitHub issue action `{}`", act),
       }
@@ -1410,7 +1425,7 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
       "Autonomous GitHub trigger ({}) for issue #{} in {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the matching workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and summarize ready for a PR.",
       act, num_txt, repo_name, title, url, body,
     )
-    return ParsedWebhookTrigger{
+    return .{
       should_dispatch: true,
       prompt: prompt,
       detail: strings.format("Dispatched GitHub issue #{} to Home Conductor", num_txt),
@@ -1429,14 +1444,14 @@ fn parse_webhook_trigger_payload(raw_body: str, trigger_label: str) ParsedWebhoo
       "Autonomous Linear trigger for {}: \"{}\"\nURL: {}\n\nDescription:\n{}\n\nInspect the relevant workspace repo, implement a clean fix in an isolated worktree, verify tests pass, and report back ready for PR.",
       ident, title, url, desc,
     )
-    return ParsedWebhookTrigger{
+    return .{
       should_dispatch: true,
       prompt: prompt,
       detail: strings.format("Dispatched Linear issue {} to Home Conductor", ident),
     }
   }
 
-  return ParsedWebhookTrigger{ should_dispatch: false, detail: "Unrecognized webhook payload (no prompt, GitHub issue, or Linear issue found)" }
+  return .{ should_dispatch: false, detail: "Unrecognized webhook payload (no prompt, GitHub issue, or Linear issue found)" }
 }
 
 fn notify_messaging_bridge(eng: *Engine, run: *const RunRecord, succeeded: bool) in region {
@@ -1540,7 +1555,7 @@ fn poll_telegram_bridge(eng: *Engine, last_update_id: *i64) in region {
         resume_run_if_stopped(eng, home_id)
       }
     } else {
-      _ = start_run(eng, CreateRunRequest{
+      _ = start_run(eng, .{
         workspace: "home",
         workflow: "quick",
         prompt: txt,
@@ -1741,7 +1756,12 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
 
       // 1. Live-sync active imported threads from T3 Code / OpenCode (throttled so thought-flush wake-ups don't hammer SQLite/stat) and Claude / Codex (~10s).
       do_jsonl := (now - last_jsonl_ms) >= 10_000
-      import_interval_ms: i64 = if has_any_active_local_work(eng) { 1500 } else { 4000 }
+      import_interval_ms: i64
+      if has_any_active_local_work(eng) {
+        import_interval_ms = 1500
+      } else {
+        import_interval_ms = 4000
+      }
       if do_jsonl || (now - last_import_ms) >= import_interval_ms {
         last_import_ms = now
         if do_jsonl { last_jsonl_ms = now }
@@ -1816,7 +1836,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
             } else {
               mark_schedule_triggered(eng, s.id, s.interval_mins)
             }
-            _ = start_run(eng, CreateRunRequest{
+            _ = start_run(eng, .{
               workspace: s.workspace,
               workflow: s.workflow,
               prompt: s.prompt,
@@ -1845,8 +1865,8 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
 
 fn start_scheduler_loop(eng: *Engine) in region {
   sargs := #alloc(SchedulerArgs)
-  sargs.* = SchedulerArgs{ eng: eng }
-  _ = posix.spawn<SchedulerArgs>(scheduler_loop_entry, sargs, thread.SpawnOptions{}) catch {
+  sargs.* = .{ eng: eng }
+  _ = posix.spawn<SchedulerArgs>(scheduler_loop_entry, sargs, .{}) catch {
     return
   }
 }

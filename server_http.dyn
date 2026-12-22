@@ -4,7 +4,7 @@
 use "core/io"
 use "core/parse"
 use "core/slice"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -61,12 +61,8 @@ fn q_param_is_zero(params: str) bool {
   for pos < params.len {
     semi := strings.find_byte(params[pos..], ';') catch (params.len - pos)
     seg := strings.trim(params[pos..pos + semi])
-    eq_found := true
-    eq := strings.find_byte(seg, '=') catch {
-      eq_found = false
-      break 0
-    }
-    if eq_found && strings.trim(seg[..eq]) == "q" {
+    eq := strings.find_byte(seg, '=') catch seg.len
+    if eq < seg.len && strings.trim(seg[..eq]) == "q" {
       val := strings.trim(seg[eq + 1..])
       has_zero := false
       has_nonzero := false
@@ -158,15 +154,15 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   }
   if !app.has_assets {
     fb_hdrs: [4]http.Header = [
-      http.Header{ name: "X-Frame-Options", value: "DENY" },
-      http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-      http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-      http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp },
+      .{ name: "X-Frame-Options", value: "DENY" },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Referrer-Policy", value: "no-referrer" },
+      .{ name: "Content-Security-Policy", value: IndexHtmlCsp },
     ]
     try http.respond(
       response,
       `<!doctype html><html><body style="font-family:system-ui;background:#0c0c0d;color:#e6edf3;padding:3rem"><h1>duet server is running</h1><p>Build the Solid 2.0 frontend with <code>deck run build-web</code> (or run <code>cd web && bun run dev</code>).</p></body></html>`,
-      http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: fb_hdrs[..] },
+      .{ status: 200, content_type: "text/html; charset=utf-8", headers: fb_hdrs[..] },
     )
     return
   }
@@ -189,7 +185,12 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     }
     is_hashed := strings.starts_with(target_rel, "assets/")
     is_index := target_rel == "index.html"
-    cache: str = if is_hashed { "public, max-age=31536000, immutable" } else { "no-cache" }
+    cache: str
+    if is_hashed {
+      cache = "public, max-age=31536000, immutable"
+    } else {
+      cache = "no-cache"
+    }
 
     // Negotiate precompressed representation: prefer Brotli (.br) before gzip (.gz).
     accept_enc := strings.ascii_lower(http.request_header(request, "Accept-Encoding") catch "")
@@ -214,38 +215,47 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     etag: str = ""
     if !is_hashed {
       meta_ok := true
-      meta := fs.metadata(chosen_path) catch {
-        meta_ok = false
-        break fs.Metadata{}
+      meta := fs.Metadata{}
+      for {
+        meta = fs.metadata(chosen_path) catch {
+          meta_ok = false
+          break
+        }
+        break
       }
       if meta_ok {
-        enc_tag := if chosen_enc.len > 0 { chosen_enc } else { "raw" }
+        enc_tag := ""
+        if chosen_enc.len > 0 {
+          enc_tag = chosen_enc
+        } else {
+          enc_tag = "raw"
+        }
         etag = strings.format(`W/"{}-{}-{}-{}"`, meta.size, meta.modified_seconds, meta.modified_nanoseconds, enc_tag)
         inm := http.request_header(request, "If-None-Match") catch ""
         if etag_matches_if_none_match(inm, etag) {
           h304: [8]http.Header
           h304_n: usize = 0
-          h304[h304_n] = http.Header{ name: "Cache-Control", value: cache }
+          h304[h304_n] = .{ name: "Cache-Control", value: cache }
           h304_n += 1
-          h304[h304_n] = http.Header{ name: "Vary", value: "Accept-Encoding" }
+          h304[h304_n] = .{ name: "Vary", value: "Accept-Encoding" }
           h304_n += 1
-          h304[h304_n] = http.Header{ name: "ETag", value: etag }
+          h304[h304_n] = .{ name: "ETag", value: etag }
           h304_n += 1
-          h304[h304_n] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+          h304[h304_n] = .{ name: "X-Frame-Options", value: "DENY" }
           h304_n += 1
-          h304[h304_n] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+          h304[h304_n] = .{ name: "X-Content-Type-Options", value: "nosniff" }
           h304_n += 1
-          h304[h304_n] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+          h304[h304_n] = .{ name: "Referrer-Policy", value: "no-referrer" }
           h304_n += 1
           if is_index {
-            h304[h304_n] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+            h304[h304_n] = .{ name: "Content-Security-Policy", value: IndexHtmlCsp }
             h304_n += 1
             if should_mint_local_ui_cookie(request, app) {
-              h304[h304_n] = http.Header{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
+              h304[h304_n] = .{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
               h304_n += 1
             }
           }
-          try http.respond(response, "", http.ResponseOptions{ status: 304, headers: h304[..h304_n] })
+          try http.respond(response, "", .{ status: 304, headers: h304[..h304_n] })
           return
         }
       }
@@ -263,9 +273,13 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
       }
       if !is_hashed {
         fb_meta_ok := true
-        fb_meta := fs.metadata(full_path) catch {
-          fb_meta_ok = false
-          break fs.Metadata{}
+        fb_meta := fs.Metadata{}
+        for {
+          fb_meta = fs.metadata(full_path) catch {
+            fb_meta_ok = false
+            break
+          }
+          break
         }
         if fb_meta_ok {
           etag = strings.format(`W/"{}-{}-{}-raw"`, fb_meta.size, fb_meta.modified_seconds, fb_meta.modified_nanoseconds)
@@ -278,36 +292,36 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
 
     hdrs: [9]http.Header
     hn: usize = 0
-    hdrs[hn] = http.Header{ name: "Cache-Control", value: cache }
+    hdrs[hn] = .{ name: "Cache-Control", value: cache }
     hn += 1
-    hdrs[hn] = http.Header{ name: "Vary", value: "Accept-Encoding" }
+    hdrs[hn] = .{ name: "Vary", value: "Accept-Encoding" }
     hn += 1
     if chosen_enc.len > 0 {
-      hdrs[hn] = http.Header{ name: "Content-Encoding", value: chosen_enc }
+      hdrs[hn] = .{ name: "Content-Encoding", value: chosen_enc }
       hn += 1
     }
     if etag.len > 0 {
-      hdrs[hn] = http.Header{ name: "ETag", value: etag }
+      hdrs[hn] = .{ name: "ETag", value: etag }
       hn += 1
     }
-    hdrs[hn] = http.Header{ name: "X-Frame-Options", value: "DENY" }
+    hdrs[hn] = .{ name: "X-Frame-Options", value: "DENY" }
     hn += 1
-    hdrs[hn] = http.Header{ name: "X-Content-Type-Options", value: "nosniff" }
+    hdrs[hn] = .{ name: "X-Content-Type-Options", value: "nosniff" }
     hn += 1
-    hdrs[hn] = http.Header{ name: "Referrer-Policy", value: "no-referrer" }
+    hdrs[hn] = .{ name: "Referrer-Policy", value: "no-referrer" }
     hn += 1
     if is_index {
-      hdrs[hn] = http.Header{ name: "Content-Security-Policy", value: IndexHtmlCsp }
+      hdrs[hn] = .{ name: "Content-Security-Policy", value: IndexHtmlCsp }
       hn += 1
       if should_mint_local_ui_cookie(request, app) {
-        hdrs[hn] = http.Header{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
+        hdrs[hn] = .{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) }
         hn += 1
       }
     }
     try http.respond(
       response,
       body,
-      http.ResponseOptions{
+      .{
         status: 200,
         content_type: static_content_type(target_rel),
         headers: hdrs[..hn],
@@ -461,7 +475,11 @@ fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
         try io.write(st.inner, pat[..prev_held])
         prev_held = 0
       }
-      state = if b == '\r' { 1 } else { 0 }
+      if b == '\r' {
+        state = 1
+      } else {
+        state = 0
+      }
     }
   }
   in_buf_held := #cast(usize, state - prev_held)
@@ -475,7 +493,7 @@ fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
 fn flush_cors_state(st: *CorsWriterState, orig_output: io.Writer) {
   if !st.injected && st.hdr_match_state > 0 {
     pat := "\r\n\r\n"
-    _ = io.write(orig_output, pat[..st.hdr_match_state]) catch {}
+    io.write(orig_output, pat[..st.hdr_match_state]) catch {}
     st.hdr_match_state = 0
   }
   st.origin = ""
@@ -620,16 +638,16 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
       }
       if preflight_ok {
         cors_headers: [5]http.Header = [
-          http.Header{ name: "Access-Control-Allow-Origin", value: origin },
-          http.Header{ name: "Vary", value: "Origin" },
-          http.Header{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
-          http.Header{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, If-None-Match, Last-Event-ID" },
-          http.Header{ name: "Access-Control-Max-Age", value: "86400" },
+          .{ name: "Access-Control-Allow-Origin", value: origin },
+          .{ name: "Vary", value: "Origin" },
+          .{ name: "Access-Control-Allow-Methods", value: "GET, POST, PUT, DELETE, OPTIONS" },
+          .{ name: "Access-Control-Allow-Headers", value: "Authorization, Content-Type, X-Duet-Token, X-Guest-Token, If-None-Match, Last-Event-ID" },
+          .{ name: "Access-Control-Max-Age", value: "86400" },
         ]
-        try http.respond(response, "", http.ResponseOptions{ status: 204, headers: cors_headers[..] })
+        try http.respond(response, "", .{ status: 204, headers: cors_headers[..] })
         return
       }
-      try http.respond(response, "", http.ResponseOptions{ status: 403 })
+      try http.respond(response, "", .{ status: 403 })
       return
     }
   }
@@ -715,14 +733,16 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   }
 
   orig_output := response.output
-  ctx.cors_state = CorsWriterState{
+  cors_origin := ""
+  if cors_allowed { cors_origin = origin }
+  ctx.cors_state = .{
     inner: orig_output,
-    origin: if cors_allowed { origin } else { "" },
+    origin: cors_origin,
     injected: false,
     hdr_match_state: 0,
   }
   if cors_allowed {
-    response.output = io.Writer{
+    response.output = .{
       data: #cast(rawptr, &ctx.cors_state),
       write: cors_writer_write,
     }
@@ -831,7 +851,10 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
   for {
     // Use 15s header read deadline on initial request (Slowloris defense) and 60s idle timeout between keep-alive requests
     if ctx.fd >= 0 {
-      idle_to := if req_num == 0 { 15 * time.Second } else { 60 * time.Second }
+      idle_to := 60 * time.Second
+      if req_num == 0 {
+        idle_to = 15 * time.Second
+      }
       socket.receive_timeout(ctx.fd, idle_to) catch {}
     }
     // 1. Read until complete HTTP request head is present in base_storage.
@@ -874,7 +897,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     req_num += 1
 
     if head_res.expect_continue {
-      _ = io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
+      io.write(output, "HTTP/1.1 100 Continue\r\n\r\n") catch { return }
     }
 
     // Validate Content-Length BEFORE computing `needed` to prevent unsigned integer overflow.
@@ -919,7 +942,12 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
 
     // 3. Large or chunked request path (e.g. photo/audio uploads up to 24 MiB):
     // allocate a bounded T3 arena that is released immediately after this single request.
-    big_cap: usize = if head_res.chunked { 256 * KiB } else { needed }
+    big_cap: usize
+    if head_res.chunked {
+      big_cap = 256 * KiB
+    } else {
+      big_cap = needed
+    }
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
@@ -983,7 +1011,10 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
             return
           }
           avail := max_req_bytes - chunk_buf.len
-          want := if avail < rd_tmp.len { avail } else { rd_tmp.len }
+          want := rd_tmp.len
+          if avail < rd_tmp.len {
+            want = avail
+          }
           n := io.read(input, rd_tmp[..want]) catch {
             return
           }
@@ -1038,7 +1069,7 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
 }
 
 fn conn_worker_entry(slot: *ConnSlot) {
-  conn := slot.conn
+  conn := #take(&slot.conn)
   app := slot.app
   defer {
     net.connection_close(&conn)
