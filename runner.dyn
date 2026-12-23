@@ -729,6 +729,18 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
   }
 }
 
+fn has_pending_or_running_steps_db(eng: *Engine, run_id: str) bool {
+  region _chk(label: "coord.recheck", limit: 128 * KiB) {
+    st := get_run_steps(eng, run_id)
+    for s in st {
+      if s.status == "pending" || s.status == "running" {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 fn detached_run_entry(slot: *ActiveCoordinator) {
   run_id_copy: [64]u8
   n := copy_small(run_id_copy[..], strings.from_bytes(slot.run_id_buf[..slot.run_id_len]))
@@ -740,8 +752,19 @@ fn detached_run_entry(slot: *ActiveCoordinator) {
     slot.active = false
     slot.run_id_len = 0
     sync.unlock(&eng.lock)
+    // Race-free Dekker re-check: if api_run_steer inserted a new pending step right before
+    // slot.active flipped false, resume_run_if_stopped saw active==true and returned without spawning.
+    if !is_run_cancelled(eng, rid) && has_pending_or_running_steps_db(eng, rid) {
+      spawn_run_coordinator(eng, rid) catch {}
+    }
   }
-  run_coordinator_loop(eng, rid)
+  for {
+    run_coordinator_loop(eng, rid)
+    // If a follow-up steer arrived during post-completion webhooks/push, continue immediately.
+    if is_run_cancelled(eng, rid) || !has_pending_or_running_steps_db(eng, rid) {
+      break
+    }
+  }
 }
 
 fn spawn_run_coordinator(eng: *Engine, run_id: str) !io.IoErr {
@@ -1772,8 +1795,9 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
         sync_res := sync_active_imported_runs(eng, do_jsonl, false)
         if sync_res.synced_count > 0 {
           had_activity = true
-          should_shrink = true
-        } else if (now - last_shrink_ms) >= 120_000 {
+        }
+        // Only checkpoint/shrink SQLite on the 120s periodic cadence so active traffic never flushes page cache every 1.5-4s.
+        if (now - last_shrink_ms) >= 120_000 {
           last_shrink_ms = now
           should_shrink = true
         }

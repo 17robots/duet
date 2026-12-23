@@ -701,9 +701,14 @@ async function cmdHtmlPreview(flags) {
     await cdp.connect();
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
-    // Block all outbound/internal/file network requests while rendering untrusted HTML previews
+    // Block all outbound/internal/file network requests while rendering untrusted HTML previews,
+    // without blocking data: / blob: schemes needed for inline images and canvas snapshots.
     await cdp.send("Network.enable").catch(() => {});
-    await cdp.send("Network.setBlockedURLs", { urls: ["*"] }).catch(() => {});
+    await cdp
+      .send("Network.setBlockedURLs", {
+        urls: ["http://*", "https://*", "ws://*", "wss://*", "file://*", "ftp://*"],
+      })
+      .catch(() => {});
     await cdp
       .send("Network.emulateNetworkConditions", {
         offline: true,

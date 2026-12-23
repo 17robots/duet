@@ -212,6 +212,86 @@ fn get_latest_child_activity_db(eng: *Engine, run_id: str) []EventRecord in regi
   return out
 }
 
+// Batched single-query fetch for the latest compact step of every child run under parent_run_id
+// (eliminates N sequential db_gate lock checkouts in build_run_detail_windowed).
+fn get_compact_children_steps_db(eng: *Engine, parent_run_id: str) []StepRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  out: [..]StepRecord
+  prep := sq_prepare(
+    eng.db,
+    `SELECT run_id, step_id, title, kind, provider, model, prompt_p, status, output_p, error_p, started_at, finished_at, seq
+     FROM (
+       SELECT s.run_id, s.step_id, s.title, s.kind, s.provider, s.model,
+              SUBSTR(s.prompt, 1, 240) AS prompt_p, s.status,
+              SUBSTR(s.output, 1, 380) AS output_p, SUBSTR(s.error, 1, 220) AS error_p,
+              s.started_at, s.finished_at, s.seq,
+              ROW_NUMBER() OVER (PARTITION BY s.run_id ORDER BY s.seq DESC) AS rn
+       FROM run_steps s
+       INNER JOIN runs r ON r.id = s.run_id
+       WHERE r.parent_run_id = ?1
+     )
+     WHERE rn = 1`,
+  ) catch {
+    return out[..]
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_run_id) catch { return out[..] }
+  defer sqlite.done(&stmt)
+  empty_needs: []str
+  for sqlite.next(&stmt) catch false {
+    #push(&out, StepRecord{
+      run_id: sq_text(&stmt, 0),
+      step_id: sq_text(&stmt, 1),
+      title: sq_text(&stmt, 2),
+      kind: sq_text(&stmt, 3),
+      provider: sq_text(&stmt, 4),
+      model: sq_text(&stmt, 5),
+      needs: empty_needs,
+      prompt: clip_utf8_preview(sq_text(&stmt, 6), 220),
+      status: sq_text(&stmt, 7),
+      output: clip_utf8_preview(sq_text(&stmt, 8), 360),
+      error: clip_utf8_preview(sq_text(&stmt, 9), 200),
+      started_at: sqlite.integer(&stmt, 10),
+      finished_at: sqlite.integer(&stmt, 11),
+      seq: sqlite.integer(&stmt, 12),
+    })
+  }
+  return out[..]
+}
+
+// Batched single-query fetch for the latest activity event of every child run under parent_run_id.
+fn get_latest_children_activity_db(eng: *Engine, parent_run_id: str) []EventRecord in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  out: [..]EventRecord
+  prep := sq_prepare(
+    eng.db,
+    `SELECT id, run_id, step_id, kind, text_p, ts
+     FROM (
+       SELECT e.id, e.run_id, e.step_id, e.kind, SUBSTR(e.text, 1, 240) AS text_p, e.ts,
+              ROW_NUMBER() OVER (PARTITION BY e.run_id ORDER BY e.id DESC) AS rn
+       FROM events e
+       INNER JOIN runs r ON r.id = e.run_id
+       WHERE r.parent_run_id = ?1 AND e.kind IN ('command', 'tool', 'thought', 'info')
+     )
+     WHERE rn = 1`,
+  ) catch {
+    return out[..]
+  }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, parent_run_id) catch { return out[..] }
+  defer sqlite.done(&stmt)
+  for sqlite.next(&stmt) catch false {
+    ev := read_event_row(&stmt)
+    ev.text = clip_utf8_preview(ev.text, 220)
+    #push(&out, ev)
+  }
+  return out[..]
+}
+
 fn has_mcp_connection_name_db(eng: *Engine, name: str) bool {
   if name.len == 0 { return false }
   sqlite.checkout(&eng.db_gate)

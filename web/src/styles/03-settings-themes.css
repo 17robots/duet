@@ -2003,47 +2003,17 @@ button.conn-badge.clickable:hover {
   transform: scale(0.975);
 }
 
-/* T3 Code horizontal light-sweep word shimmer (uses guaranteed-defined theme tokens) */
+/* Composited opacity pulse (avoids 60-144Hz main-thread background-position + text-clip repaints) */
 .shimmer-text {
   display: inline-block;
-  color: var(--text-muted);
-  background-image: linear-gradient(
-    90deg,
-    var(--text-muted) 0%,
-    var(--text-muted) 36%,
-    var(--text) 50%,
-    var(--text-muted) 64%,
-    var(--text-muted) 100%
-  );
-  background-repeat: repeat;
-  background-size: 300% 100%;
-  background-position: 100% 0;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
-  animation: t3TextSweep 3.6s linear infinite;
+  color: var(--text-soft);
+  animation: thinkShimmer 2.4s ease-in-out infinite;
 }
 
 .shimmer-text-soft {
   display: inline-block;
-  color: var(--text-dim);
-  background-image: linear-gradient(
-    90deg,
-    var(--text-dim) 0%,
-    var(--text-dim) 36%,
-    var(--text-soft) 50%,
-    var(--text-dim) 64%,
-    var(--text-dim) 100%
-  );
-  background-repeat: repeat;
-  background-size: 300% 100%;
-  background-position: 100% 0;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
-  animation: t3TextSweep 4.4s linear infinite;
+  color: var(--text-muted);
+  animation: thinkShimmer 2.8s ease-in-out infinite;
 }
 
 .wave-dots {

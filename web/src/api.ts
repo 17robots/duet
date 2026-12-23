@@ -408,7 +408,15 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
     }
   }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    const errMsg = data?.error || `HTTP ${res.status}`;
+    if (
+      res.status === 403 &&
+      typeof window !== "undefined" &&
+      /control-plane ui session required/i.test(errMsg)
+    ) {
+      window.dispatchEvent(new CustomEvent("duet:session-expired"));
+    }
+    throw new Error(errMsg);
   }
   return data as T;
 }
@@ -443,10 +451,31 @@ async function fetchWithTimeout(
   }
 }
 
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+const LONG_API_TIMEOUT_MS = 120_000;
+
+function defaultTimeoutForPath(path: string): number {
+  if (
+    path.startsWith("/api/lab/") ||
+    path.startsWith("/api/html/preview") ||
+    path.startsWith("/api/git/push") ||
+    path.startsWith("/api/git/pull") ||
+    path.startsWith("/api/git/merge") ||
+    path.startsWith("/api/import") ||
+    path.startsWith("/api/verify") ||
+    path.startsWith("/api/pr/") ||
+    path.startsWith("/api/providers/install") ||
+    path.startsWith("/api/browser/")
+  ) {
+    return LONG_API_TIMEOUT_MS;
+  }
+  return DEFAULT_API_TIMEOUT_MS;
+}
+
 async function localJsonFetch<T>(
   url: string,
   init?: RequestInit,
-  timeoutMs = 0,
+  timeoutMs = DEFAULT_API_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<T> {
   const res = await fetchWithTimeout(
@@ -509,7 +538,12 @@ const core = createCoreApi(
                 ? { body: "{}" }
                 : {}),
           };
-    return jsonFetch<T>(path, init, opts?.timeoutMs ?? 0, opts?.signal);
+    return jsonFetch<T>(
+      path,
+      init,
+      opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : defaultTimeoutForPath(path),
+      opts?.signal,
+    );
   },
   {
     defaultWorkspace: "main",

@@ -92,6 +92,7 @@ export function clearThreadColumnCaches() {
   diffStatCache.clear();
   clearThreadBoardCaches();
   suggestPromptCache.clear();
+  projectCtxCache.clear();
 }
 
 interface ComposerStashItem {
@@ -257,7 +258,7 @@ export interface ThreadPaneProps {
   onJumpToChildThread?: (childRunId: string) => void;
   isCompareCandidate?: boolean;
   onKeepCompareWinner?: () => void;
-  onPreviewImage?: (url: string, alt: string) => void;
+  onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
   onNotify?: (msg: string) => void;
   onFocus: () => void;
   onToggleZenFocus: () => void;
@@ -429,7 +430,11 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   createEffect(
-    () => props.detail.steps.length,
+    () => {
+      const list = props.detail.steps;
+      const last = list.length > 0 ? list[list.length - 1] : null;
+      return `${list.length}:${last?.step_id ?? ""}:${last?.seq ?? 0}`;
+    },
     () => {
       const opt = optimisticMsg();
       if (opt) {
@@ -444,9 +449,17 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
   const [approvalNotes, setApprovalNotes] = createSignal<Record<string, string>>({});
   const [focusedStepId, setFocusedStepId] = createSignal<string>("");
-  const run = () => props.detail.run;
+  // Narrow identity-preserving memos so pure 33ms streaming chunks (which only replace
+  // props.detail and the active step object) do NOT cascade into run/events/prompts/children consumers.
+  const EMPTY_PROMPTS: RunPromptRecord[] = [];
+  const EMPTY_CHILDREN: SubagentSummary[] = [];
+  const EMPTY_STEPS: RunDetailResponse["steps"] = [];
+  const run = createMemo(() => props.detail.run);
   const steps = () => props.detail.steps;
-  const events = () => props.detail.events;
+  const events = createMemo(() => props.detail.events);
+  const detailPrompts = createMemo(() => props.detail.prompts ?? EMPTY_PROMPTS);
+  const detailChildren = createMemo(() => props.detail.children ?? EMPTY_CHILDREN);
+  const hasEarlierSteps = createMemo(() => Boolean(props.detail.has_earlier_steps));
 
   // Narrow, structurally-equal step metadata memos so pure SSE token chunks
   // (which only grow step.output) do NOT trigger O(N) re-scans in eventsByStep,
@@ -1288,7 +1301,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const subagents = createMemo<SubagentSummary[]>(() => {
     const out: SubagentSummary[] = [];
     const seen = new Set<string>();
-    for (const c of props.detail.children ?? []) {
+    for (const c of detailChildren()) {
       if (c.run.thread_kind === "subagent") {
         seen.add(c.run.id);
         out.push(c);
@@ -1354,7 +1367,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       if (!matchedStepId && sub.run.created_at > 0) {
         const created = sub.run.created_at;
         const earliestStart = list[0].started_at || 0;
-        if (props.detail.has_earlier_steps && earliestStart > 0 && created + 5000 < earliestStart) {
+        if (hasEarlierSteps() && earliestStart > 0 && created + 5000 < earliestStart) {
           matchedStepId = "";
         } else {
           for (let i = list.length - 1; i >= 0; i--) {
@@ -1364,7 +1377,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               break;
             }
           }
-          if (!matchedStepId && !props.detail.has_earlier_steps) {
+          if (!matchedStepId && !hasEarlierSteps()) {
             matchedStepId = list[list.length - 1].step_id;
           }
         }
@@ -1393,7 +1406,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const launchedChildren = createMemo(() =>
-    (props.detail.children ?? []).filter((c) => c.run.thread_kind === "main"),
+    detailChildren().filter((c) => c.run.thread_kind === "main"),
   );
 
   // Live lightweight Git diffstat pill (+N -M · Kf) for focused / active repo threads
@@ -1598,7 +1611,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   // (e.g. TaskProgressCard / QueueStrip appearing above composer, tall screenshots decoding,
   // or live activity peek lines expanding) while stickBottom is true.
   createEffect(
-    () => (props.overviewMode ? "" : run().id),
+    () => (isInactive() ? "" : run().id),
     (visibleRid) => {
       if (!visibleRid || !streamRef || !streamInnerRef || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver(() => {
@@ -1615,12 +1628,14 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  // Auto-focus composer gently (without disrupting strip scroll) when a thread gains focus.
+  // Auto-focus composer gently (without disrupting strip scroll or rapid thread-jumping bursts).
   createEffect(
     () => props.focused && !isInactive(),
     (isFocused) => {
       if (!isFocused) return;
+      let cancelled = false;
       const tryFocus = (): boolean => {
+        if (cancelled) return true;
         if (document.querySelector(".modal-backdrop")) return true;
         const sel = window.getSelection();
         if (sel && sel.type === "Range" && sel.toString().length > 0) return true;
@@ -1643,11 +1658,14 @@ export function ThreadPane(props: ThreadPaneProps) {
         }
         return false;
       };
-      if (!tryFocus()) {
-        requestAnimationFrame(() => {
-          if (props.focused && !isInactive()) tryFocus();
-        });
-      }
+      // Defer slightly & cancel on blur/jump so rapid thread hopping never thrashes focus/layout.
+      const timer = window.setTimeout(() => {
+        if (!cancelled && props.focused && !isInactive()) tryFocus();
+      }, 65);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
     },
   );
 
@@ -1967,7 +1985,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 
   const latestTasks = createMemo<TaskStepItem[]>(
-    () => selectActiveTasks(events(), run().status, steps()),
+    () => selectActiveTasks(events(), run().status, stepTickMetaMemo()),
     {
       equals: (a, b) => {
         if (a.length !== b.length) return false;
@@ -1982,11 +2000,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   // Pending input requests, tool approvals, and dangerous commands stay docked right above the composer;
   // resolved (answered/dismissed) prompts remain as quiet 1-line receipts inside their turn.
   const pendingPrompts = createMemo(() =>
-    (props.detail.prompts ?? []).filter((p) => !p.status || p.status === "pending"),
+    detailPrompts().filter((p) => !p.status || p.status === "pending"),
   );
-  const pendingApprovalSteps = createMemo(() =>
-    steps().filter((s) => s.status === "waiting_approval"),
-  );
+  const pendingApprovalSteps = createMemo(() => {
+    if (!stepTickMetaMemo().some((s) => s.status === "waiting_approval")) return EMPTY_STEPS;
+    return steps().filter((s) => s.status === "waiting_approval");
+  });
   const threadInfoPendingActions = createMemo(() => {
     const out: Array<{ id: string; kind: "danger" | "approval" | "input"; title: string; detail?: string }> = [];
     for (const st of pendingApprovalSteps()) {
@@ -2026,7 +2045,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   };
 
   const promptsByStep = createMemo(() => {
-    const all = (props.detail.prompts ?? []).filter((p) => p.status && p.status !== "pending");
+    const all = detailPrompts().filter((p) => p.status && p.status !== "pending");
     const stepList = stepTimingMetaMemo();
     const stepIds = new Set(stepList.map((s) => s.step_id));
     const byStep = new Map<string, RunPromptRecord[]>();
@@ -4557,6 +4576,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                               title={hr().title}
                               url={hr().url}
                               initialHeight={hr().height}
+                              onPreviewImage={props.onPreviewImage}
                             />
                           )}
                         </For>
@@ -4599,6 +4619,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           onOpenPr={openPr}
                           embedPrs={prsByStep().byStep.get(step().step_id) ?? EMPTY_ARR}
                           embedPrDir={run().worktree_path || run().cwd || "."}
+                          imageBaseDir={run().worktree_path || run().cwd || ""}
                           activePrKey=""
                           onPreviewImage={props.onPreviewImage}
                           onRunInTerminal={props.onRunInTerminal}
@@ -5002,6 +5023,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       title={hr().title}
                       url={hr().url}
                       initialHeight={hr().height}
+                      onPreviewImage={props.onPreviewImage}
                     />
                   )}
                 </For>

@@ -168,6 +168,10 @@ nocopy struct Engine {
   settings_cache: JsonCache,
   settings_cache_len: atomic.AtomicU64,
   settings_cache_at: i64,
+  usage_lock: sync.Mutex,
+  usage_cache: JsonCache,
+  usage_cache_len: atomic.AtomicU64,
+  usage_cache_at: i64,
   hook_cfg_lock: sync.Mutex,
   hook_cfg_cond: sync.Condition,
   hook_cfg_busy: bool,
@@ -1108,6 +1112,8 @@ fn init_engine_with_opts(
   eng.workflows_cache_at = 0
   eng.settings_lock = sync.mutex()
   eng.settings_cache_at = 0
+  eng.usage_lock = sync.mutex()
+  eng.usage_cache_at = 0
   eng.hook_cfg_lock = sync.mutex()
   eng.hook_cfg_cond = sync.condition()
   eng.hook_cfg_busy = false

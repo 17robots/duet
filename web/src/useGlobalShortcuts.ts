@@ -7,6 +7,11 @@ import {
 } from "./keybinds";
 import type { SettingsTabId } from "./SettingsModal";
 import { type DraftState, HOME_WS, isVirtualPaneId } from "./stripState";
+import {
+  hasInnerHorizontalScrollRoom,
+  isStripArrowEventInEditableOrWidget,
+  shouldPreventStripArrowScroll,
+} from "./streamScroll";
 import type { AppearancePrefs } from "./themes";
 import type { RunDetailResponse, RunRecord, StripColumn } from "./types";
 
@@ -34,6 +39,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   setConnected: (v: boolean) => void;
   bumpStreamEpoch: () => void;
   detailsMap: () => Record<string, RunDetailResponse>;
+  getCachedDetail?: (id: string) => RunDetailResponse | undefined;
   runs: () => RunRecord[];
   runsById: () => Map<string, RunRecord>;
   setNowMs: (ms: number) => void;
@@ -61,8 +67,8 @@ export interface GlobalShortcutsAndLifecycleDeps {
   setBroadcastOpen: (v: boolean) => void;
   projectCreatorOpen: () => boolean;
   setProjectCreatorOpen: (v: boolean) => void;
-  lightboxImage: () => { url: string; name: string } | null;
-  setLightboxImage: (img: { url: string; name: string } | null) => void;
+  lightboxImage: () => { url: string; name: string; images?: string[]; initialIndex?: number } | null;
+  setLightboxImage: (img: { url: string; name: string; images?: string[]; initialIndex?: number } | null) => void;
   ctxMenu: () => unknown;
   clearCtxMenu: () => void;
   overviewMode: () => boolean;
@@ -249,7 +255,7 @@ export function attachGlobalShortcutsAndLifecycle(
     if (reconcileTick % 4 === 0) {
       const det = deps.detailsMap();
       for (const id of deps.hydratedRunIds()) {
-        const d = det[id];
+        const d = deps.getCachedDetail ? deps.getCachedDetail(id) : det[id];
         if (!d) continue;
         if (deps.pendingDbConfirmAfterComplete.has(id)) {
           void deps.ensureRunDetail(id, true);
@@ -257,17 +263,14 @@ export function attachGlobalShortcutsAndLifecycle(
         }
         const isStepRunning = d.steps.some((s) => s.status === "running" || s.status === "pending");
         if (d.run.status !== "running" && !isStepRunning) continue;
-        const hasSubActivity =
-          (d.children ?? []).some(
-            (c) =>
-              c.run.thread_kind === "subagent" &&
-              (c.run.status === "running" || c.run.status === "pending"),
-          ) ||
-          (d.events ?? [])
-            .slice(-40)
-            .some((e) => e.kind === "tool" && (e.text || "").includes("invoke_subagent"));
+        const hasLiveChild = (d.children ?? []).some(
+          (c) =>
+            c.run.thread_kind === "subagent" &&
+            (c.run.status === "running" || c.run.status === "pending"),
+        );
         const sseQuietMs = now - (deps.lastSseRunEventAt.get(id) ?? 0);
-        if (hasSubActivity || sseQuietMs >= 4000) {
+        const quietThresholdMs = deps.connected() ? 8000 : 4000;
+        if (hasLiveChild || sseQuietMs >= quietThresholdMs) {
           void deps.ensureRunDetail(id, true);
         }
       }
@@ -739,28 +742,16 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("toggleTabbed")) {
       e.preventDefault();
       if (idx >= 0) deps.toggleColumnTabbed(cols[idx].id);
-    } else if (
-      matchAct("moveColLeft") ||
-      (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")
-    ) {
+    } else if (matchAct("moveColLeft")) {
       e.preventDefault();
       if (idx > 0) deps.moveColumn(cols[idx].id, -1);
-    } else if (
-      matchAct("moveColRight") ||
-      (e.altKey && e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")
-    ) {
+    } else if (matchAct("moveColRight")) {
       e.preventDefault();
       if (idx >= 0 && idx < cols.length - 1) deps.moveColumn(cols[idx].id, 1);
-    } else if (
-      matchAct("focusLeft") ||
-      (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowLeft")
-    ) {
+    } else if (matchAct("focusLeft")) {
       e.preventDefault();
       if (idx > 0) deps.focusColumn(cols[idx - 1].id);
-    } else if (
-      matchAct("focusRight") ||
-      (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowRight")
-    ) {
+    } else if (matchAct("focusRight")) {
       e.preventDefault();
       if (idx >= 0 && idx < cols.length - 1) deps.focusColumn(cols[idx + 1].id);
     } else if (matchAct("cycleWidth")) {
@@ -903,7 +894,49 @@ export function attachGlobalShortcutsAndLifecycle(
     }
   };
 
+  // Bubble-phase guard so plain Left/Right arrows never natively scroll `.ws-strip`
+  // even when focus is on `document.body` (e.g. after clicking message text or closing a menu).
+  const onStripArrowKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    if (deps.overviewMode()) return;
+    if (
+      deps.settingsOpen() ||
+      deps.modalOpen() ||
+      deps.importModalOpen() ||
+      deps.connectModalOpen() ||
+      deps.broadcastOpen() ||
+      deps.projectCreatorOpen() ||
+      deps.lightboxImage() ||
+      document.querySelector(
+        '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop',
+      )
+    ) {
+      return;
+    }
+    const target = e.target;
+    const active = document.activeElement;
+    if (
+      shouldPreventStripArrowScroll({
+        key: e.key,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        shiftKey: e.shiftKey,
+        defaultPrevented: e.defaultPrevented,
+        inEditableOrWidget:
+          isStripArrowEventInEditableOrWidget(target) ||
+          isStripArrowEventInEditableOrWidget(active),
+        hasScrollableInnerAncestor:
+          hasInnerHorizontalScrollRoom(target, null, e.key) ||
+          hasInnerHorizontalScrollRoom(active, null, e.key),
+      })
+    ) {
+      e.preventDefault();
+    }
+  };
+
   window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("keydown", onStripArrowKeyDown, false);
   window.addEventListener("keyup", onKeyUp, true);
   window.addEventListener("blur", clearModifierPeeks);
   window.addEventListener("focus", onWindowFocus);
@@ -916,6 +949,7 @@ export function attachGlobalShortcutsAndLifecycle(
     window.clearInterval(autoParkTimer);
     clearModifierPeeks();
     window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("keydown", onStripArrowKeyDown, false);
     window.removeEventListener("keyup", onKeyUp, true);
     window.removeEventListener("blur", clearModifierPeeks);
     window.removeEventListener("focus", onWindowFocus);

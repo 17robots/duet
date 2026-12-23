@@ -1,4 +1,5 @@
 import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Portal } from "@solidjs/web";
 import {
   api,
   fetchAuthenticatedText,
@@ -6,6 +7,7 @@ import {
   getApiTarget,
   onApiTargetChange,
 } from "./api";
+import { safeImageUrl } from "./urlSafety";
 import {
   IconCheck,
   IconCode,
@@ -25,6 +27,7 @@ export interface HtmlRenderCardProps {
   url?: string;
   initialHeight?: number;
   defaultView?: "preview" | "source";
+  onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
 }
 
 let frameSeq = 0;
@@ -160,10 +163,86 @@ function subscribeHtmlThemeChange(cb: () => void): () => void {
   };
 }
 
+function isTrustedApiImageSrc(src: string): boolean {
+  const s = (src || "").trim();
+  if (!s) return false;
+  if (s.startsWith("/api/uploads/") || s.startsWith("/api/files/raw")) return true;
+  const targetUrl = getApiTarget()?.url || "";
+  if (
+    targetUrl &&
+    (s.startsWith(`${targetUrl}/api/uploads/`) || s.startsWith(`${targetUrl}/api/files/raw`))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(reader.error || new Error("Failed reading image blob"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function resolveApiImagesToDataUrls(
+  rawHtml: string,
+  signal?: AbortSignal,
+): Promise<Map<string, string>> {
+  const resolved = new Map<string, string>();
+  if (!rawHtml || (!rawHtml.includes("/api/uploads/") && !rawHtml.includes("/api/files/raw"))) {
+    return resolved;
+  }
+  if (typeof DOMParser === "undefined") return resolved;
+  let urls: string[] = [];
+  try {
+    const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+    const seen = new Set<string>();
+    for (const img of Array.from(doc.querySelectorAll("img[src]"))) {
+      const src = (img.getAttribute("src") || "").trim();
+      if (isTrustedApiImageSrc(src) && !seen.has(src)) {
+        seen.add(src);
+        urls.push(src);
+        if (urls.length >= 12) break;
+      }
+    }
+  } catch {
+    return resolved;
+  }
+  if (urls.length === 0) return resolved;
+
+  await Promise.all(
+    urls.map(async (src) => {
+      try {
+        const res = await fetchAuthorized(src, { signal });
+        if (!res.ok) return;
+        const ct = (res.headers.get("content-type") || "").toLowerCase();
+        if (!ct.startsWith("image/")) return;
+        const blob = await res.blob();
+        if (blob.size === 0 || blob.size > 6 * 1024 * 1024) return;
+        const dataUrl = await blobToDataUrl(blob);
+        if (dataUrl.startsWith("data:image/")) {
+          resolved.set(src, dataUrl);
+        }
+      } catch {
+        // Ignore aborted or failed inline image fetches
+      }
+    }),
+  );
+  return resolved;
+}
+
 const SANDBOX_CSP =
   "default-src 'none'; img-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none';";
 
-function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<string, string>): string {
+function buildSandboxedDocument(
+  rawHtml: string,
+  frameId: string,
+  vars: Record<string, string>,
+  allowScroll = false,
+  inlinedImages?: Map<string, string>,
+): string {
   const varLines = Object.entries(vars)
     .map(([k, val]) => `${k}: ${sanitizeCssVarValue(val)};`)
     .join("\n    ");
@@ -181,8 +260,11 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
     margin: 0;
     padding: 4px 2px;
     overflow-x: hidden;
-    overflow-y: hidden;
+    overflow-y: ${allowScroll ? "auto" : "hidden"};
     -webkit-font-smoothing: antialiased;
+  }
+  img {
+    cursor: zoom-in;
   }
 `;
   const safeFrameId = JSON.stringify(frameId).replace(/</g, "\\u003c");
@@ -191,6 +273,7 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
   var FID = ${safeFrameId};
   var lastH = 0;
   var rafId = 0;
+  var moTimer = 0;
   function measureNow() {
     rafId = 0;
     var body = document.body;
@@ -211,6 +294,72 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
     if (rafId) return;
     rafId = requestAnimationFrame(measureNow);
   }
+  function scheduleMutationMeasure() {
+    if (moTimer) return;
+    moTimer = setTimeout(function() {
+      moTimer = 0;
+      scheduleMeasure();
+    }, 150);
+  }
+  function isPreviewableImg(el) {
+    if (!el || el.tagName !== "IMG") return false;
+    var src = el.getAttribute("data-duet-orig-src") || el.currentSrc || el.getAttribute("src") || "";
+    if (!src) return false;
+    var w = el.naturalWidth || el.clientWidth || el.width || 0;
+    var h = el.naturalHeight || el.clientHeight || el.height || 0;
+    return w >= 32 && h >= 32;
+  }
+  document.addEventListener("click", function(ev) {
+    var target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+    var img = target.closest("img");
+    if (img && isPreviewableImg(img)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var allImgs = Array.prototype.slice.call(document.querySelectorAll("img")).filter(isPreviewableImg);
+      var gallery = [];
+      var idx = 0;
+      for (var i = 0; i < allImgs.length; i++) {
+        var s = allImgs[i].getAttribute("data-duet-orig-src") || allImgs[i].currentSrc || allImgs[i].getAttribute("src") || "";
+        if (s) {
+          if (allImgs[i] === img) idx = gallery.length;
+          gallery.push(s);
+        }
+      }
+      var clickedSrc = img.getAttribute("data-duet-orig-src") || img.currentSrc || img.getAttribute("src") || "";
+      try {
+        window.parent.postMessage({
+          type: "duet:html-image-click",
+          id: FID,
+          src: clickedSrc,
+          alt: img.alt || img.title || "Image",
+          images: gallery.length > 1 ? gallery : undefined,
+          index: idx
+        }, "*");
+      } catch (e) {}
+      return;
+    }
+    var canvas = target.closest("canvas");
+    if (canvas && canvas.width >= 64 && canvas.height >= 64) {
+      var cursor = "";
+      try { cursor = getComputedStyle(canvas).cursor || ""; } catch (e) {}
+      if (canvas.hasAttribute("data-lightbox") || canvas.hasAttribute("data-preview") || cursor === "zoom-in") {
+        try {
+          var dataUrl = canvas.toDataURL("image/png");
+          if (dataUrl && dataUrl.indexOf("data:image/") === 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            window.parent.postMessage({
+              type: "duet:html-image-click",
+              id: FID,
+              src: dataUrl,
+              alt: canvas.getAttribute("aria-label") || canvas.title || "Image"
+            }, "*");
+          }
+        } catch (e) {}
+      }
+    }
+  }, true);
   window.addEventListener("message", function(ev) {
     if (ev.source !== window.parent) return;
     var d = ev && ev.data;
@@ -234,8 +383,8 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
       ro.observe(document.body);
     }
     if (typeof MutationObserver !== "undefined" && document.body) {
-      var mo = new MutationObserver(scheduleMeasure);
-      mo.observe(document.body, { childList: true, subtree: true, attributes: true });
+      var mo = new MutationObserver(scheduleMutationMeasure);
+      mo.observe(document.body, { childList: true, subtree: true });
     }
   });
   document.addEventListener("DOMContentLoaded", measureNow);
@@ -251,6 +400,18 @@ function buildSandboxedDocument(rawHtml: string, frameId: string, vars: Record<s
       doc
         .querySelectorAll('meta[http-equiv="content-security-policy" i], meta[http-equiv="refresh" i], base')
         .forEach((el) => el.remove());
+
+      // Substitute hydrated Duet API images with safe data: URIs so opaque-origin sandbox iframes can render them
+      if (inlinedImages && inlinedImages.size > 0) {
+        doc.querySelectorAll("img[src]").forEach((el) => {
+          const orig = (el.getAttribute("src") || "").trim();
+          const dataUrl = inlinedImages.get(orig);
+          if (dataUrl) {
+            el.setAttribute("data-duet-orig-src", orig);
+            el.setAttribute("src", dataUrl);
+          }
+        });
+      }
 
       let head = doc.head;
       if (!head && doc.documentElement) {
@@ -311,17 +472,22 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
   const [copiedHtml, setCopiedHtml] = createSignal(false);
   const [pngState, setPngState] = createSignal<"idle" | "busy" | "done" | "err">("idle");
   const [reloadNonce, setReloadNonce] = createSignal(0);
+  const [inlinedImages, setInlinedImages] = createSignal<Map<string, string>>(new Map());
 
   let iframeRef: HTMLIFrameElement | undefined;
   let modalIframeRef: HTMLIFrameElement | undefined;
   let modalDialogRef: HTMLDivElement | undefined;
   let stageRef: HTMLDivElement | undefined;
   let loadedUrl = initialCachedHtml && initialDocKey ? initialDocKey : "";
+  let lastReloadNonce = 0;
 
-  // Keep rawSource synced without unmounting/refetching when the same URL re-renders on live sync
+  // Keep rawSource synced without unmounting/refetching when the same URL re-renders on live sync;
+  // explicit reloadNonce clicks evict cache and retry even after transient fetch errors.
   createEffect(
-    () => [props.html ?? "", props.url ?? ""] as const,
-    ([html, url]) => {
+    () => [props.html ?? "", props.url ?? "", reloadNonce()] as const,
+    ([html, url, nonce]) => {
+      const forceReload = nonce !== lastReloadNonce;
+      lastReloadNonce = nonce;
       if (html !== "") {
         if (rawSource() !== html) setRawSource(html);
         setLoading(false);
@@ -330,17 +496,22 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
       }
       if (!url) return;
       const docKey = scopedDocKey(url);
-      if (docKey === loadedUrl && rawSource()) {
-        setLoading(false);
-        return;
-      }
-      const cached = htmlDocCache.get(docKey);
-      if (cached) {
-        loadedUrl = docKey;
-        if (rawSource() !== cached) setRawSource(cached);
-        setLoading(false);
-        setLoadErr("");
-        return;
+      if (forceReload) {
+        htmlDocCache.delete(docKey);
+        loadedUrl = "";
+      } else {
+        if (docKey === loadedUrl && rawSource()) {
+          setLoading(false);
+          return;
+        }
+        const cached = htmlDocCache.get(docKey);
+        if (cached) {
+          loadedUrl = docKey;
+          if (rawSource() !== cached) setRawSource(cached);
+          setLoading(false);
+          setLoadErr("");
+          return;
+        }
       }
       let cancelled = false;
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -366,14 +537,68 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
     },
   );
 
-  // Listen for iframe auto-height updates and live theme changes
+  // Hydrate trusted Duet /api/uploads/ and /api/files/raw images inside rawSource into safe data: URIs
+  createEffect(
+    () => [rawSource(), reloadNonce()] as const,
+    ([src]) => {
+      if (!src || (!src.includes("/api/uploads/") && !src.includes("/api/files/raw"))) {
+        if (inlinedImages().size > 0) setInlinedImages(new Map());
+        return;
+      }
+      let cancelled = false;
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      void resolveApiImagesToDataUrls(src, ctrl?.signal).then((map) => {
+        if (!cancelled && map.size > 0) {
+          setInlinedImages(map);
+        }
+      });
+      return () => {
+        cancelled = true;
+        ctrl?.abort();
+      };
+    },
+  );
+
+  // Listen for iframe auto-height updates, image lightbox clicks, and live theme changes
   createEffect(
     () => true,
     () => {
       const onMsg = (ev: MessageEvent) => {
         if (ev.source !== iframeRef?.contentWindow && ev.source !== modalIframeRef?.contentWindow) return;
-        const d = ev.data as { type?: string; id?: string; height?: number } | null;
-        if (!d || d.type !== "duet:html-height" || d.id !== frameId) return;
+        const d = ev.data as {
+          type?: string;
+          id?: string;
+          height?: number;
+          src?: string;
+          alt?: string;
+          images?: unknown;
+          index?: number;
+        } | null;
+        if (!d || d.id !== frameId) return;
+        if (d.type === "duet:html-image-click") {
+          const safeSrc = safeImageUrl(typeof d.src === "string" ? d.src : "");
+          if (!safeSrc) return;
+          const alt = (typeof d.alt === "string" ? d.alt.trim() : "") || props.title || "Image";
+          const safeGallery = Array.isArray(d.images)
+            ? d.images
+                .map((item) => (typeof item === "string" ? safeImageUrl(item) : null))
+                .filter((u): u is string => Boolean(u))
+            : undefined;
+          const gallery = safeGallery && safeGallery.length > 1 ? safeGallery : undefined;
+          const rawIdx = typeof d.index === "number" && Number.isFinite(d.index) ? Math.floor(d.index) : 0;
+          const initialIndex = gallery ? Math.max(0, Math.min(rawIdx, gallery.length - 1)) : 0;
+          if (props.onPreviewImage) {
+            props.onPreviewImage(safeSrc, alt, gallery, initialIndex);
+          } else if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("duet:preview-image", {
+                detail: { url: safeSrc, name: alt, images: gallery, initialIndex },
+              }),
+            );
+          }
+          return;
+        }
+        if (d.type !== "duet:html-height") return;
         const nextH = Number(d.height);
         if (Number.isFinite(nextH) && nextH >= 24) {
           const clamped = Math.max(48, Math.min(2600, Math.ceil(nextH)));
@@ -430,7 +655,15 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
     void reloadNonce();
     const src = rawSource();
     if (!src) return "";
-    return buildSandboxedDocument(src, frameId, readThemeVars());
+    return buildSandboxedDocument(src, frameId, readThemeVars(), false, inlinedImages());
+  });
+
+  const modalSrcDoc = createMemo(() => {
+    if (!expandedModal()) return "";
+    void reloadNonce();
+    const src = rawSource();
+    if (!src) return "";
+    return buildSandboxedDocument(src, frameId, readThemeVars(), true, inlinedImages());
   });
 
   const copySource = () => {
@@ -611,54 +844,56 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
       </div>
 
       <Show when={expandedModal()}>
-        <div
-          class="html-modal-backdrop"
-          onClick={() => setExpandedModal(false)}
-        >
+        <Portal mount={document.body}>
           <div
-            ref={(el) => (modalDialogRef = el)}
-            class="html-modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={props.title || "Interactive Visual"}
-            onClick={(e) => e.stopPropagation()}
+            class="html-modal-backdrop"
+            onClick={() => setExpandedModal(false)}
           >
-            <div class="html-modal-head">
-              <span class="html-render-title">{props.title || "Interactive Visual"}</span>
-              <span class="spacer" />
-              <button
-                type="button"
-                class="mini-btn"
-                disabled={pngState() === "busy"}
-                onClick={() => void copyPngSnapshot()}
-              >
-                {pngState() === "busy" ? "Capturing…" : pngState() === "done" ? "Copied PNG" : "Copy PNG"}
-              </button>
-              <button type="button" class="mini-btn" onClick={downloadHtml}>
-                Download .html
-              </button>
-              <button
-                type="button"
-                class="mini-btn"
-                onClick={() => setExpandedModal(false)}
-              >
-                Close
-              </button>
-            </div>
-            <div class="html-modal-body">
-              <iframe
-                ref={(el) => {
-                  modalIframeRef = el;
-                }}
-                class="html-modal-iframe"
-                title={props.title || "Interactive HTML"}
-                sandbox="allow-scripts"
-                referrerpolicy="no-referrer"
-                srcdoc={srcDoc()}
-              />
+            <div
+              ref={(el) => (modalDialogRef = el)}
+              class="html-modal-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label={props.title || "Interactive Visual"}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div class="html-modal-head">
+                <span class="html-render-title">{props.title || "Interactive Visual"}</span>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={pngState() === "busy"}
+                  onClick={() => void copyPngSnapshot()}
+                >
+                  {pngState() === "busy" ? "Capturing…" : pngState() === "done" ? "Copied PNG" : "Copy PNG"}
+                </button>
+                <button type="button" class="mini-btn" onClick={downloadHtml}>
+                  Download .html
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  onClick={() => setExpandedModal(false)}
+                >
+                  Close
+                </button>
+              </div>
+              <div class="html-modal-body">
+                <iframe
+                  ref={(el) => {
+                    modalIframeRef = el;
+                  }}
+                  class="html-modal-iframe"
+                  title={props.title || "Interactive HTML"}
+                  sandbox="allow-scripts"
+                  referrerpolicy="no-referrer"
+                  srcdoc={modalSrcDoc()}
+                />
+              </div>
             </div>
           </div>
-        </div>
+        </Portal>
       </Show>
     </>
   );

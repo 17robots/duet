@@ -119,6 +119,8 @@ export interface EventStreamDeps {
   setUsageSummary: (u: UsageSummaryResponse) => void;
 
   // App action helpers
+  needsBootstrapRetry?: () => boolean;
+  retryBootstrap?: () => void;
   refreshRunsAndUsage: (force?: boolean) => Promise<void> | void;
   refreshBudgetStatus: () => void;
   applyRemoteSyncState: (rawJson: string, isInitialBoot?: boolean) => unknown;
@@ -209,7 +211,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
   };
 
   const es = openEventStream("/api/stream", {
-    events: ["ping", "ready", "duet"],
+    events: ["ping", "ready", "resync", "duet"],
     onOpen: () => {
       deps.setLastSseActivityAt(Date.now());
       if (closedReconnectTimer !== null) {
@@ -221,6 +223,12 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       if (eventName === "ping") {
         deps.setLastSseActivityAt(Date.now());
         if (!deps.connected()) deps.setConnected(true);
+        return;
+      }
+      if (eventName === "resync") {
+        deps.setLastSseActivityAt(Date.now());
+        api.clearRunsEtagCache();
+        reconcileOnReconnect();
         return;
       }
       if (eventName === "ready") {
@@ -244,11 +252,17 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             if (parsed.resync) readyResync = true;
           }
         } catch {}
+        const handleBootRestart = (nextBootId: number) => {
+          sessionState.seenBootId = nextBootId;
+          // Server event IDs reset back to SQLite MAX(id) on restart, below old RAM-only chunk IDs.
+          deps.lastChunkEventIdByRun.clear();
+          api.clearRunsEtagCache();
+          deps.setServerUpdated(true);
+        };
         if (readyBootId > 0) {
           if (sessionState.seenBootId === 0) sessionState.seenBootId = readyBootId;
           else if (readyBootId !== sessionState.seenBootId) {
-            sessionState.seenBootId = readyBootId;
-            deps.setServerUpdated(true);
+            handleBootRestart(readyBootId);
           }
         } else {
           void api
@@ -257,11 +271,16 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
               if (!h.boot_id) return;
               if (sessionState.seenBootId === 0) sessionState.seenBootId = h.boot_id;
               else if (h.boot_id !== sessionState.seenBootId) {
-                sessionState.seenBootId = h.boot_id;
-                deps.setServerUpdated(true);
+                handleBootRestart(h.boot_id);
               }
             })
             .catch(() => {});
+        }
+        if (wasConnectedBefore && typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("duet:sse-reconnected"));
+        }
+        if (deps.needsBootstrapRetry?.()) {
+          deps.retryBootstrap?.();
         }
         if (wasConnectedBefore || readyResync) {
           reconcileOnReconnect(readySyncVer);
@@ -300,6 +319,39 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
   let streamFlushRaf: number | null = null;
   let streamFlushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStreamFlushAt = 0;
+  let pendingActivityHints: Record<string, string> | null = null;
+  let activityHintTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushActivityHints = () => {
+    if (activityHintTimer !== null) {
+      clearTimeout(activityHintTimer);
+      activityHintTimer = null;
+    }
+    const patch = pendingActivityHints;
+    if (!patch) return;
+    pendingActivityHints = null;
+    deps.setLiveActivityHints((prev) => {
+      let changed = false;
+      for (const k of Object.keys(patch)) {
+        if (prev[k] !== patch[k]) {
+          changed = true;
+          break;
+        }
+      }
+      return changed ? { ...prev, ...patch } : prev;
+    });
+  };
+
+  const isStatusMetaEvent = (ev: EventRecord): boolean =>
+    ev.kind === "prompt_needed" ||
+    ev.kind === "prompt_answered" ||
+    ev.kind === "prompt_dismissed" ||
+    ev.kind === "approval_needed" ||
+    ev.kind === "step_started" ||
+    ev.kind === "step_completed" ||
+    ev.kind === "step_failed" ||
+    ev.kind === "run_completed" ||
+    ev.kind === "run_failed" ||
+    ev.kind === "run_cancelled";
 
   const flushStreamBatch = () => {
     if (streamFlushRaf !== null) {
@@ -335,17 +387,12 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       }
     }
     if (hintPatch) {
-      const patch = hintPatch;
-      deps.setLiveActivityHints((prev) => {
-        let changed = false;
-        for (const k of Object.keys(patch)) {
-          if (prev[k] !== patch[k]) {
-            changed = true;
-            break;
-          }
-        }
-        return changed ? { ...prev, ...patch } : prev;
-      });
+      pendingActivityHints = pendingActivityHints
+        ? { ...pendingActivityHints, ...hintPatch }
+        : hintPatch;
+      if (activityHintTimer === null) {
+        activityHintTimer = setTimeout(flushActivityHints, 220);
+      }
     }
     const missingStepRuns = new Set<string>();
     const missingHydratedRuns = new Set<string>();
@@ -371,9 +418,11 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       if (cur) {
         const merged = mergeIntoEventsAndSteps(runId, cur.events, cur.steps, incoming);
         if (merged) {
-          const structuralChange =
-            merged.nextEvents !== cur.events || merged.nextSteps.length !== cur.steps.length;
-          if (structuralChange) metaChanged = true;
+          // Only bump global runStatusVersion on step-count or lifecycle/prompt events,
+          // NOT on 30Hz thought/tool/command streaming ticks (liveActivityHints handles those throttled).
+          const hasMetaEvent =
+            merged.nextSteps.length !== cur.steps.length || incoming.some(isStatusMetaEvent);
+          if (hasMetaEvent) metaChanged = true;
           deps.patchRunDetailFine(
             runId,
             { ...cur, steps: merged.nextSteps, events: merged.nextEvents },
@@ -393,7 +442,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             const child = parent.children[childIdx];
             const merged = mergeIntoEventsAndSteps(runId, child.events, child.steps, incoming);
             if (merged) {
-              if (merged.nextEvents !== child.events || merged.nextSteps.length !== child.steps.length) {
+              if (merged.nextSteps.length !== child.steps.length || incoming.some(isStatusMetaEvent)) {
                 metaChanged = true;
               }
               const nextChildren = parent.children.slice();
@@ -465,7 +514,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
     for (const id of ids) {
       if (hyd.has(id)) {
         void deps.ensureRunDetail(id, true);
-      } else if (loaded[id]) {
+      } else if (loaded[id] || deps.detailsCache.has(id)) {
         // Off-screen cached detail changed: evict stale entry instead of eagerly
         // downloading hundreds of KB in the background for a non-visible column.
         if (!staleToEvict) staleToEvict = [];
@@ -1338,6 +1387,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
   return () => {
     if (flushTimer) clearTimeout(flushTimer);
     if (syncFlushTimer) clearTimeout(syncFlushTimer);
+    if (activityHintTimer !== null) clearTimeout(activityHintTimer);
     if (streamFlushRaf !== null) cancelAnimationFrame(streamFlushRaf);
     if (streamFlushFallbackTimer !== null) clearTimeout(streamFlushFallbackTimer);
     if (closedReconnectTimer !== null) clearTimeout(closedReconnectTimer);

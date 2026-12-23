@@ -46,11 +46,6 @@ import {
   saveQueuedByRun,
 } from "./queuedMessages";
 import { shallowRecordEquals } from "./streamMerge";
-import {
-  hasInnerHorizontalScrollRoom,
-  isStripArrowEventInEditableOrWidget,
-  shouldPreventStripArrowScroll,
-} from "./streamScroll";
 import { type NavItem, WorkspaceNavigator } from "./WorkspaceNavigator";
 import {
   HOME_FEED_SCOPE_STORAGE_KEY,
@@ -294,6 +289,10 @@ function AppMain() {
             for (let c = 0; c < cols.length; c++) {
               for (const rid of cols[c].runIds) openRunIds.add(rid);
             }
+          }
+          // Also retain signals for Home live mirror columns so they never orphan on "Loading thread…"
+          for (const c of homeCombinedColumns()) {
+            for (const rid of c.runIds) openRunIds.add(rid);
           }
         }
         // BUG-5: keep signal subscribed while referenced by warm mounted columns
@@ -1004,7 +1003,43 @@ function AppMain() {
   const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
   const [draftVoiceInterim, setDraftVoiceInterim] = createSignal<Record<string, string>>({});
   const [soundEnabled, setSoundEnabled] = createSignal(true);
-  const [lightboxImage, setLightboxImage] = createSignal<{ url: string; name: string } | null>(null);
+  const [lightboxImage, setLightboxImage] = createSignal<{
+    url: string;
+    name: string;
+    images?: string[];
+    initialIndex?: number;
+  } | null>(null);
+
+  // Global event bridges: image clicks from sandboxed HtmlRenderCard / RichText & control-plane 403 session expiry
+  createEffect(
+    () => true,
+    () => {
+      const onPreviewImg = (ev: Event) => {
+        const d = (ev as CustomEvent<{
+          url?: string;
+          name?: string;
+          images?: string[];
+          initialIndex?: number;
+        }>).detail;
+        if (!d || typeof d.url !== "string" || !d.url) return;
+        setLightboxImage({
+          url: d.url,
+          name: d.name || "Image",
+          images: d.images,
+          initialIndex: d.initialIndex,
+        });
+      };
+      const onSessionExpired = () => {
+        setServerUpdated(true);
+      };
+      window.addEventListener("duet:preview-image", onPreviewImg);
+      window.addEventListener("duet:session-expired", onSessionExpired);
+      return () => {
+        window.removeEventListener("duet:preview-image", onPreviewImg);
+        window.removeEventListener("duet:session-expired", onSessionExpired);
+      };
+    },
+  );
 
   // Modes: Normal Workspace Strip | Single-Thread Focus Mode (Alt+F) | Expanded-Out Overview (Alt+O)
   const [overviewMode, setOverviewMode] = createSignal(false);
@@ -1575,35 +1610,75 @@ function AppMain() {
 
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
 
+  const [rapidJumping, setRapidJumping] = createSignal(false);
+  let lastJumpAt = 0;
+  let rapidJumpTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastHydrateScrollTick = -1;
+  onCleanup(() => {
+    if (rapidJumpTimer !== null) {
+      clearTimeout(rapidJumpTimer);
+      rapidJumpTimer = null;
+    }
+  });
+
   // Cross-project mirror threads surfaced directly inside the ⌂ Home row:
   // - "live": running, waiting_input, waiting_approval, rate_limited, failed, or unread threads
   // - "all": every open (non-settled, non-snoozed) thread across all workspaces, even done
   // Always stays in a fixed order (never reshuffled on status/unread transitions or reloads).
-  const liveRunEntries = createMemo(() => {
-    const pinnedHome = new Set<string>();
-    if (activeWorkspace() === HOME_WS) {
-      const fCol = focusedColByWs()[HOME_WS];
-      if (fCol && fCol.startsWith("live-")) {
-        pinnedHome.add(fCol.slice(5));
+  const liveRunEntries = createMemo(
+    () => {
+      const scope = homeFeedScope();
+      const pinnedHome = new Set<string>();
+      // Only track focusedColByWs()[HOME_WS] in "live" scope — in "all" scope every open thread is
+      // already shown, so rapid Home jumping never needs to re-scan or re-sort all runs.
+      if (scope === "live" && activeWorkspace() === HOME_WS) {
+        const fCol = focusedColByWs()[HOME_WS];
+        if (fCol && fCol.startsWith("live-")) {
+          pinnedHome.add(fCol.slice(5));
+        }
+      }
+      const res = computeHomeMirrorRuns({
+        runs: runs(),
+        scope,
+        unreadRunIds: unreadRunIdSet(),
+        liveStatusById: liveStatusById(),
+        pinnedRunIds: pinnedHome,
+      });
+      return {
+        runs: res.runs,
+        activeCount: res.liveCount,
+        liveCount: res.liveCount,
+        allOpenCount: res.allOpenCount,
+      };
+    },
+    {
+      equals: (a, b) => {
+        if (
+          a.activeCount !== b.activeCount ||
+          a.liveCount !== b.liveCount ||
+          a.allOpenCount !== b.allOpenCount ||
+          a.runs.length !== b.runs.length
+        ) {
+          return false;
+        }
+        for (let i = 0; i < a.runs.length; i++) {
+          if (a.runs[i].id !== b.runs[i].id) return false;
+        }
+        return true;
+      },
+    },
+  );
+
+  // Structural sharing for Home mirror columns so jumping between threads or updating one column
+  // never replaces StripColumn / runIds object references for untouched Home columns.
+  const homeCombinedColumns = createMemo<StripColumn[]>((prev) => {
+    const nativeCols = columnsByWs()[HOME_WS] ?? [];
+    const prevById = new Map<string, StripColumn>();
+    if (prev) {
+      for (let i = 0; i < prev.length; i++) {
+        prevById.set(prev[i].id, prev[i]);
       }
     }
-    const res = computeHomeMirrorRuns({
-      runs: runs(),
-      scope: homeFeedScope(),
-      unreadRunIds: unreadRunIdSet(),
-      liveStatusById: liveStatusById(),
-      pinnedRunIds: pinnedHome,
-    });
-    return {
-      runs: res.runs,
-      activeCount: res.liveCount,
-      liveCount: res.liveCount,
-      allOpenCount: res.allOpenCount,
-    };
-  });
-
-  const homeCombinedColumns = createMemo<StripColumn[]>(() => {
-    const nativeCols = columnsByWs()[HOME_WS] ?? [];
     const seenIds = new Set<string>();
     for (const c of nativeCols) {
       for (const id of c.runIds) seenIds.add(id);
@@ -1615,14 +1690,38 @@ function AppMain() {
       if (seenIds.has(r.id)) continue;
       seenIds.add(r.id);
       const colId = `live-${r.id}`;
-      liveCols.push({
-        id: colId,
-        runIds: [r.id],
-        activePane: 0,
-        width: widths[colId] ?? defW,
-      });
+      const w = widths[colId] ?? defW;
+      const existing = prevById.get(colId);
+      if (
+        existing &&
+        existing.width === w &&
+        existing.activePane === 0 &&
+        existing.runIds.length === 1 &&
+        existing.runIds[0] === r.id &&
+        !existing.collapsed
+      ) {
+        liveCols.push(existing);
+      } else {
+        liveCols.push({
+          id: colId,
+          runIds: [r.id],
+          activePane: 0,
+          width: w,
+        });
+      }
     }
-    return orderHomeColumns(nativeCols, liveCols, homeColOrder());
+    const ordered = orderHomeColumns(nativeCols, liveCols, homeColOrder());
+    if (prev && prev.length === ordered.length) {
+      let same = true;
+      for (let i = 0; i < ordered.length; i++) {
+        if (prev[i] !== ordered[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    return ordered;
   });
 
   const columnsForWorkspace = (ws: string): StripColumn[] =>
@@ -1753,8 +1852,16 @@ function AppMain() {
   // Keeps a small sticky LRU per workspace so gently scrolling never unmounts/remounts columns (0 flicker).
   const stickyHydratedByWs = new Map<string, string[]>();
   const hydratedColIds = createMemo<Set<string>>(
-    () => {
-      void stripScrollTick();
+    (prev) => {
+      // During rapid repeat thread-jumping bursts (<180ms between hops), keep the existing
+      // hydrated set frozen so we do zero DOM mount/unmount or offsetLeft reflows mid-flight;
+      // the landing thread hydrates cleanly the instant the burst pauses (~95ms).
+      if (rapidJumping() && prev && prev.size > 0) {
+        return prev;
+      }
+      const curScrollTick = stripScrollTick();
+      const scrollMoved = curScrollTick !== lastHydrateScrollTick;
+      lastHydrateScrollTick = curScrollTick;
       const cols = activeColumns();
       const curWs = activeWorkspace();
       const out = new Set<string>();
@@ -1776,7 +1883,10 @@ function AppMain() {
           for (let i = Math.max(0, fIdx - 1); i <= Math.min(cols.length - 1, fIdx + 1); i++) {
             out.add(cols[i].id);
           }
-          const container = getActiveStrip();
+          // Skip forced layout offsetLeft/offsetWidth scan when focus hops between already-hydrated
+          // columns without a scroll tick (re-scans on real scroll or landing on an unhydrated column).
+          const needGeometryScan = scrollMoved || !prev || !prev.has(fId);
+          const container = needGeometryScan ? getActiveStrip() : null;
           if (container && container.clientWidth > 0) {
             const viewW = container.clientWidth;
             const scrollLeft = container.scrollLeft;
@@ -1799,9 +1909,10 @@ function AppMain() {
               out.add(item.id);
             }
           }
-          // Preserve up to 8 recently hydrated columns in this workspace to eliminate edge-scroll flash
+          // Preserve up to 10 recently hydrated columns in this workspace to eliminate edge-scroll flash
+          // and keep rapid back-and-forth jumping across Home threads completely mount-free.
           const prevSticky = (stickyHydratedByWs.get(curWs) ?? []).filter((id) => validIds.has(id));
-          const mergedSticky = [...out, ...prevSticky.filter((id) => !out.has(id))].slice(0, 8);
+          const mergedSticky = [...out, ...prevSticky.filter((id) => !out.has(id))].slice(0, 10);
           stickyHydratedByWs.set(curWs, mergedSticky);
           for (const id of mergedSticky) out.add(id);
         }
@@ -1938,9 +2049,9 @@ function AppMain() {
     ifClippedOnly = false,
   ): number | null => {
     const mode = appearance().centerFocused;
-    const cs = getComputedStyle(container);
-    const padL = parseFloat(cs.paddingLeft) || 8;
-    const padR = parseFloat(cs.paddingRight) || 8;
+    const gaps = appearance().columnGaps;
+    const padL = gaps === "none" ? 0 : gaps === "compact" ? 6 : 8;
+    const padR = padL;
     // Untransformed layout geometry stays exact even while .strip-main-view scales out of Overview
     const relLeft = offsetLeftIn(el, container);
     const colW = el.offsetWidth;
@@ -2031,9 +2142,9 @@ function AppMain() {
       const targetLeft = computeColumnGlideTargetLeft(container, el, colId, ifClippedOnly);
       if (targetLeft !== null) {
         animateStripScroll(container, targetLeft, instant);
+      } else {
+        scheduleStripHydrate();
       }
-      setStripScrollTick((t) => t + 1);
-      scheduleStripHydrate();
     };
     // Instant snaps run in a microtask before Frame 0 paint; interactive glides kick synchronously
     // when the column is already mounted so there is zero 1-frame input lag (Neovide feel).
@@ -2360,28 +2471,59 @@ function AppMain() {
     glideIfClippedOnly = false,
   ) => {
     const alreadyFocused = focusedColByWs()[ws] === colId;
+    const nowPerf = performance.now();
+    const isRapidBurst =
+      !alreadyFocused &&
+      ws === activeWorkspace() &&
+      !overviewMode() &&
+      nowPerf - lastJumpAt < 180;
     if (!alreadyFocused) {
+      lastJumpAt = nowPerf;
       setFocusedColByWs((prev) => ({ ...prev, [ws]: colId }));
     }
-    const col = columnsForWorkspace(ws).find((c) => c.id === colId);
-    if (col && !col.collapsed) {
-      for (const id of col.runIds) {
-        if (!isVirtualPaneId(id) && !detailsMap()[id]) void ensureRunDetail(id, false);
+
+    const finalizeLanding = () => {
+      const col = columnsForWorkspace(ws).find((c) => c.id === colId);
+      if (col && !col.collapsed) {
+        for (const id of col.runIds) {
+          if (!isVirtualPaneId(id) && !detailsCache.has(id)) void ensureRunDetail(id, false);
+        }
+        const activeId = col.runIds[col.activePane] ?? col.runIds[0];
+        if (activeId) {
+          markRunRead(activeId);
+          noteViewedRun(activeId);
+        }
       }
-      const activeId = col.runIds[col.activePane] ?? col.runIds[0];
-      if (activeId) {
-        markRunRead(activeId);
-        noteViewedRun(activeId);
+      recordNavVisit(ws, colId);
+      if (ws === activeWorkspace() && !overviewMode()) {
+        if (focusInput) {
+          focusColumnComposer(colId, ws);
+        } else {
+          blurStaleColumnInput(colId);
+        }
       }
+    };
+
+    if (isRapidBurst) {
+      if (!rapidJumping()) setRapidJumping(true);
+      if (rapidJumpTimer !== null) clearTimeout(rapidJumpTimer);
+      rapidJumpTimer = setTimeout(() => {
+        rapidJumpTimer = null;
+        setRapidJumping(false);
+        if (focusedColByWs()[ws] === colId) {
+          finalizeLanding();
+          scheduleStripHydrate();
+        }
+      }, 95);
+    } else {
+      if (rapidJumpTimer !== null) {
+        clearTimeout(rapidJumpTimer);
+        rapidJumpTimer = null;
+      }
+      if (rapidJumping()) setRapidJumping(false);
+      finalizeLanding();
     }
-    recordNavVisit(ws, colId);
-    if (ws === activeWorkspace() && !overviewMode()) {
-      if (focusInput) {
-        focusColumnComposer(colId, ws);
-      } else {
-        blurStaleColumnInput(colId);
-      }
-    }
+
     if (ws === activeWorkspace() && !overviewMode() && !zenFocusMode()) {
       if (!alreadyFocused || forceGlide) {
         glideToColumn(colId, false, glideIfClippedOnly);
@@ -2902,16 +3044,46 @@ function AppMain() {
           // Structural sharing: preserve identical RunRecord, StepRecord, EventRecord,
           // SubagentSummary, and Prompt object references so SolidJS skips re-rendering
           // RichText / ActivityWindow / SubagentCard on unchanged historical turns.
+          const curRunTerminal =
+            cur.run.status === "completed" ||
+            cur.run.status === "failed" ||
+            cur.run.status === "cancelled";
+          const incomingTerminal =
+            incoming.run.status === "completed" ||
+            incoming.run.status === "failed" ||
+            incoming.run.status === "cancelled";
+          // Never allow an older in-flight fetch (captured while still "running") to revert
+          // a newer SSE-confirmed terminal completion back to "running" and wipe streamed output.
+          const staleRunningOverTerminal =
+            curRunTerminal &&
+            !incomingTerminal &&
+            (cur.run.updated_at || 0) >= (incoming.run.updated_at || 0) &&
+            incoming.steps.length <= cur.steps.length;
+
           const prevStepMap = new Map(cur.steps.map((s) => [s.step_id, s]));
           let stepsChanged = cur.steps.length !== incoming.steps.length;
           const mergedSteps = incoming.steps.map((ns, idx) => {
             const os = prevStepMap.get(ns.step_id);
+            const osTerminal =
+              Boolean(os) &&
+              (os!.status === "completed" || os!.status === "failed" || os!.status === "cancelled");
+            // Never revert a step already marked terminal by SSE back to stale "running" from an in-flight GET.
+            if (
+              os &&
+              osTerminal &&
+              ns.status === "running" &&
+              (os.finished_at || 0) > 0 &&
+              (ns.attempt ?? 0) <= (os.attempt ?? 0)
+            ) {
+              if (cur.steps[idx] !== os) stepsChanged = true;
+              return os;
+            }
             // Backend persists step.output on step completion, while live SSE chunks stream in RAM.
             // Never wipe in-progress streamed assistant output back to "" during a mid-turn refetch.
             const keepLiveOutput =
               ns.status === "running" &&
               os &&
-              os.status === "running" &&
+              (os.status === "running" || osTerminal) &&
               os.output.length > ns.output.length &&
               (!ns.output || os.output.startsWith(ns.output));
             const effectiveOutput = keepLiveOutput ? os.output : ns.output;
@@ -2934,10 +3106,6 @@ function AppMain() {
           });
           // Preserve any newer SSE-synthesized steps if this fetch started before the steer/chunk arrived,
           // unless the server already reported the run as terminal (never resurrect a ghost running step).
-          const incomingTerminal =
-            incoming.run.status === "completed" ||
-            incoming.run.status === "failed" ||
-            incoming.run.status === "cancelled";
           if (pendingRefetchDetails.has(runId) && !incomingTerminal) {
             const incomingIds = new Set(mergedSteps.map((s) => s.step_id));
             for (const os of cur.steps) {
@@ -2949,8 +3117,10 @@ function AppMain() {
           }
 
           const prevEvMap = new Map(cur.events.map((e) => [e.id, e]));
+          let maxIncomingEvId = 0;
           let evsChanged = cur.events.length !== incoming.events.length;
           const mergedEvents = incoming.events.map((ne, idx) => {
+            if (ne.id > maxIncomingEvId) maxIncomingEvId = ne.id;
             const byId = prevEvMap.get(ne.id);
             const oe = byId ?? cur.events[idx];
             if (oe && oe.kind === ne.kind && oe.step_id === ne.step_id && oe.text === ne.text) {
@@ -2960,6 +3130,15 @@ function AppMain() {
             evsChanged = true;
             return ne;
           });
+          // Preserve newer live SSE events that arrived after this GET snapshot was read
+          if (!incomingTerminal && maxIncomingEvId > 0) {
+            for (const oe of cur.events) {
+              if (oe.id > maxIncomingEvId) {
+                mergedEvents.push(oe);
+                evsChanged = true;
+              }
+            }
+          }
 
           const curChildren = cur.children ?? [];
           const incChildren = incoming.children ?? [];
@@ -3006,17 +3185,27 @@ function AppMain() {
             }
           }
 
+          const effectiveRun = staleRunningOverTerminal ? cur.run : incoming.run;
           const runSame =
-            cur.run.status === incoming.run.status &&
-            cur.run.title === incoming.run.title &&
-            cur.run.updated_at === incoming.run.updated_at &&
-            cur.run.finished_at === incoming.run.finished_at &&
-            cur.run.archived === incoming.run.archived &&
-            cur.run.error === incoming.run.error &&
-            cur.run.rate_limit_msg === incoming.run.rate_limit_msg &&
-            cur.run.resume_at === incoming.run.resume_at &&
-            cur.run.workspace === incoming.run.workspace &&
-            cur.run.cwd === incoming.run.cwd;
+            cur.run.status === effectiveRun.status &&
+            cur.run.title === effectiveRun.title &&
+            cur.run.updated_at === effectiveRun.updated_at &&
+            cur.run.finished_at === effectiveRun.finished_at &&
+            cur.run.archived === effectiveRun.archived &&
+            cur.run.pinned === effectiveRun.pinned &&
+            cur.run.snoozed_until === effectiveRun.snoozed_until &&
+            cur.run.woke_from_snooze === effectiveRun.woke_from_snooze &&
+            cur.run.effort === effectiveRun.effort &&
+            cur.run.interaction_mode === effectiveRun.interaction_mode &&
+            cur.run.worktree_branch === effectiveRun.worktree_branch &&
+            cur.run.input_tokens === effectiveRun.input_tokens &&
+            cur.run.output_tokens === effectiveRun.output_tokens &&
+            cur.run.cost_micros === effectiveRun.cost_micros &&
+            cur.run.error === effectiveRun.error &&
+            cur.run.rate_limit_msg === effectiveRun.rate_limit_msg &&
+            cur.run.resume_at === effectiveRun.resume_at &&
+            cur.run.workspace === effectiveRun.workspace &&
+            cur.run.cwd === effectiveRun.cwd;
 
           const metaSame =
             (cur.total_steps ?? cur.steps.length) === (incoming.total_steps ?? incoming.steps.length) &&
@@ -3028,7 +3217,7 @@ function AppMain() {
 
           const nextDetail: RunDetailResponse = {
             ...incoming,
-            run: runSame ? cur.run : incoming.run,
+            run: runSame ? cur.run : effectiveRun,
             steps: stepsChanged ? mergedSteps : cur.steps,
             events: evsChanged ? mergedEvents : cur.events,
             children: childrenChanged ? mergedChildren : curChildren,
@@ -3114,11 +3303,10 @@ function AppMain() {
   // keep non-hydrated cached details free of stale 'running' steps.
   const reconcileHydratedRunsFromList = (list: RunRecord[]) => {
     const hyd = hydratedRunIds();
-    const det = detailsMap();
     const byId = new Map<string, RunRecord>();
     for (const r of list) byId.set(r.id, r);
     const staleUnhydratedIds: string[] = [];
-    for (const [id, d] of Object.entries(det)) {
+    for (const [id, d] of detailsCache.entries()) {
       if (hyd.has(id)) continue;
       const r = byId.get(id);
       if (!r) {
@@ -3155,12 +3343,12 @@ function AppMain() {
     for (const id of hyd) {
       const r = byId.get(id);
       if (!r) continue;
-      const d = det[id];
+      const d = detailsCache.get(id);
       const hasStaleStep =
         Boolean(d) &&
         r.status !== "running" &&
         r.status !== "queued" &&
-        d.steps.some((s) => s.status === "running" || s.status === "pending");
+        d!.steps.some((s) => s.status === "running" || s.status === "pending");
       if (
         !d ||
         d.run.status !== r.status ||
@@ -3199,24 +3387,30 @@ function AppMain() {
       return ids;
     },
     (ids) => {
-      const curDetails = detailsMap();
       const byId = runsById();
+      const now = Date.now();
+      const sseLive = connected();
       for (const id of ids) {
-        const d = curDetails[id];
+        const d = detailsCache.get(id);
         if (!d) {
           void ensureRunDetail(id, false);
           continue;
         }
         const rec = byId.get(id);
-        if (
-          d.run.status === "running" ||
-          d.run.status === "waiting_input" ||
-          d.run.status === "waiting_approval" ||
-          pendingDbConfirmAfterComplete.has(id) ||
-          (rec &&
+        const recAdvanced = Boolean(
+          rec &&
             (rec.status !== d.run.status ||
               (rec.updated_at || 0) > (d.run.updated_at || 0) ||
-              (rec.finished_at || 0) > (d.run.finished_at || 0)))
+              (rec.finished_at || 0) > (d.run.finished_at || 0)),
+        );
+        const sseRecent = sseLive && now - (lastSseRunEventAt.get(id) ?? 0) < 6_000;
+        if (
+          pendingDbConfirmAfterComplete.has(id) ||
+          recAdvanced ||
+          (!sseRecent &&
+            (d.run.status === "running" ||
+              d.run.status === "waiting_input" ||
+              d.run.status === "waiting_approval"))
         ) {
           void ensureRunDetail(id, true);
         }
@@ -4140,17 +4334,43 @@ function AppMain() {
   const EMPTY_SIDE_CHATS: SideChatSummaryItem[] = [];
   const EMPTY_SIDE_CHAT_PRS: ThreadInfoPrItem[] = [];
 
-  const subagentsByParentMap = createMemo(() => {
-    const map = new Map<string, RunRecord[]>();
-    for (const r of runs()) {
-      if (r.thread_kind === "subagent" && r.parent_run_id) {
-        const list = map.get(r.parent_run_id);
-        if (list) list.push(r);
-        else map.set(r.parent_run_id, [r]);
+  const subagentsByParentMap = createMemo<Map<string, RunRecord[]>>(
+    () => {
+      const map = new Map<string, RunRecord[]>();
+      for (const r of runs()) {
+        if (r.thread_kind === "subagent" && r.parent_run_id) {
+          const list = map.get(r.parent_run_id);
+          if (list) list.push(r);
+          else map.set(r.parent_run_id, [r]);
+        }
       }
-    }
-    return map;
-  });
+      return map;
+    },
+    {
+      equals: (a, b) => {
+        if (a.size !== b.size) return false;
+        for (const [k, la] of a) {
+          const lb = b.get(k);
+          if (!lb || la.length !== lb.length) return false;
+          for (let i = 0; i < la.length; i++) {
+            const x = la[i];
+            const y = lb[i];
+            if (
+              x.id !== y.id ||
+              x.status !== y.status ||
+              x.updated_at !== y.updated_at ||
+              x.finished_at !== y.finished_at ||
+              x.title !== y.title ||
+              x.role !== y.role
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      },
+    },
+  );
 
   const sideChatDraftEntries = createMemo<Array<{ id: string; parentRunId: string; title: string }>>(
     () => {
@@ -5080,7 +5300,9 @@ function AppMain() {
   }
 
   let machineSwitchSeq = 0;
-  // BUG-2: Hoisted outside streamEpoch effect so SSE reconnects don't lose dedup high-water marks; cleared only on switchActiveMachine()
+  let bootstrapSucceeded = false;
+  let lastApiRunsRef: RunRecord[] | null = null;
+  // BUG-2: Hoisted outside streamEpoch effect so SSE reconnects don't lose dedup high-water marks; cleared on switchActiveMachine() & server restart
   const lastChunkEventIdByRun = new Map<string, number>();
 
   const loadBootstrap = async (expectedSeq = machineSwitchSeq) => {
@@ -5088,6 +5310,8 @@ function AppMain() {
     try {
       const data = await api.bootstrap();
       if (seq !== machineSwitchSeq) return;
+      bootstrapSucceeded = true;
+      lastApiRunsRef = data.runs;
       setProviders(data.providers);
       setWorkflows(data.workflows);
       setRuns(data.runs);
@@ -5270,9 +5494,11 @@ function AppMain() {
       setPreviewPanesMap({});
       setImagePanesMap({});
       setPrPanesMap({});
+      bootstrapSucceeded = false;
+      lastApiRunsRef = null;
       setDetailsMap({});
+      // Reset signal values without deleting entries so any mounted warm columns stay subscribed
       for (const sig of runDetailSignals.values()) sig[1](undefined);
-      runDetailSignals.clear();
       detailsCache.clear();
       if (!hostId) {
         setApiTarget(null);
@@ -5378,6 +5604,10 @@ function AppMain() {
         appearance,
         drainNextQueuedForRun: (runId) => drainNextQueuedForRun(runId),
         setUsageSummary,
+        needsBootstrapRetry: () => !bootstrapSucceeded && initialBootDone(),
+        retryBootstrap: () => {
+          void loadBootstrap(machineSwitchSeq);
+        },
         refreshRunsAndUsage,
         refreshBudgetStatus,
         applyRemoteSyncState,
@@ -5433,6 +5663,7 @@ function AppMain() {
         setConnected,
         bumpStreamEpoch: () => setStreamEpoch((v) => v + 1),
         detailsMap,
+        getCachedDetail: (id) => detailsCache.get(id),
         runs,
         runsById,
         setNowMs,
@@ -6653,7 +6884,22 @@ function AppMain() {
           },
         }));
       }
-      setDetailsMap((prev) => ({ ...prev, [newRunId]: detail }));
+      setDetailsMap((prev) => {
+        const existing = prev[newRunId] ?? detailsCache.get(newRunId);
+        if (!existing) return { ...prev, [newRunId]: detail };
+        // Preserve any streaming step chunks or SSE events that arrived via run_created before POST /api/runs returned
+        const existingStepMap = new Map(existing.steps.map((s) => [s.step_id, s]));
+        const mergedSteps = detail.steps.map((ns) => {
+          const os = existingStepMap.get(ns.step_id);
+          if (os && os.output.length > ns.output.length && (!ns.output || os.output.startsWith(ns.output))) {
+            return { ...ns, output: os.output };
+          }
+          return ns;
+        });
+        const mergedEvents =
+          existing.events.length > detail.events.length ? existing.events : detail.events;
+        return { ...prev, [newRunId]: { ...detail, steps: mergedSteps, events: mergedEvents } };
+      });
       setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== newRunId)]);
       setColumnsByWs((prev) => {
         const next: Record<string, StripColumn[]> = {};
@@ -6715,9 +6961,13 @@ function AppMain() {
       const all = await api.runs(force);
       if (seq !== machineSwitchSeq) return;
       lastRunsReconcileAt = Date.now();
-      if (all !== runs()) {
-        setRuns(all);
-        syncRunsIntoColumns(all);
+      // Skip setRuns on unchanged 304 cached array references so optimistic local updates (rename/pin) aren't reverted
+      if (all !== lastApiRunsRef) {
+        lastApiRunsRef = all;
+        if (all !== runs()) {
+          setRuns(all);
+          syncRunsIntoColumns(all);
+        }
       }
       reconcileHydratedRunsFromList(all);
     } catch {
@@ -6733,9 +6983,12 @@ function AppMain() {
       const [all, u] = await Promise.all([api.runs(force), api.usageSummary()]);
       if (seq !== machineSwitchSeq) return;
       lastRunsReconcileAt = Date.now();
-      if (all !== runs()) {
-        setRuns(all);
-        syncRunsIntoColumns(all);
+      if (all !== lastApiRunsRef) {
+        lastApiRunsRef = all;
+        if (all !== runs()) {
+          setRuns(all);
+          syncRunsIntoColumns(all);
+        }
       }
       reconcileHydratedRunsFromList(all);
       setUsageSummary(u);
@@ -7126,6 +7379,7 @@ function AppMain() {
   createEffect(
     () => {
       if (!connected()) return [] as string[];
+      void runStatusVersion();
       const map = queuedByRun();
       const byId = runsById();
       const ready: string[] = [];
@@ -7695,7 +7949,9 @@ function AppMain() {
                               setZenFocusMode(false);
                               closePane(col().id, rid(), ws());
                             }}
-                            onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                            onPreviewImage={(url, name, images, initialIndex) =>
+                      setLightboxImage({ url, name, images, initialIndex })
+                    }
                             onAskAgent={(promptText) => spawnDraftColumn("quick", ws(), promptText)}
                             onNotify={(msg) => showToast(msg)}
                           />
@@ -7948,6 +8204,7 @@ function AppMain() {
                               <TerminalPane
                                 info={tinfo()}
                                 focused={isFocusedPane()}
+                                hidden={!isVisibleWs() || (!isZen() && zenFocusMode())}
                                 zenFocused={isZen()}
                                 overviewMode={false}
                                 columnWidth={col().width}
@@ -8224,7 +8481,9 @@ function AppMain() {
                     }}
                     isCompareCandidate={Boolean(findCompareGroupForRun(rid()))}
                     onKeepCompareWinner={() => keepCompareWinner(rid(), ws())}
-                    onPreviewImage={(url, name) => setLightboxImage({ url, name })}
+                    onPreviewImage={(url, name, images, initialIndex) =>
+                      setLightboxImage({ url, name, images, initialIndex })
+                    }
                     onNotify={(msg) => showToast(msg)}
                     onFocus={() => focusPane(col().id, paneIdx(), ws())}
                     onToggleZenFocus={() => {
@@ -8851,6 +9110,7 @@ function AppMain() {
     guestShareTarget, setGuestShareTarget, welcomeOpen, setWelcomeOpen,
     reconnectVisible: () => initialBootDone() && (!connected() || activeMachineOfflineSteerCount() > 0),
     reconnectQueuedCount: activeMachineOfflineSteerCount,
+    serverUpdated,
     retryReconnect: () => {
       if (!connected()) setStreamEpoch((n) => n + 1);
       else {
@@ -9377,28 +9637,6 @@ function AppMain() {
               }}
               onTouchStart={() => {
                 if (isWsActive()) cancelStripGlide();
-              }}
-              onKeyDown={(e) => {
-                if (!isWsActive()) return;
-                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-                if (
-                  shouldPreventStripArrowScroll({
-                    key: e.key,
-                    altKey: e.altKey,
-                    ctrlKey: e.ctrlKey,
-                    metaKey: e.metaKey,
-                    shiftKey: e.shiftKey,
-                    defaultPrevented: e.defaultPrevented,
-                    inEditableOrWidget: isStripArrowEventInEditableOrWidget(e.target),
-                    hasScrollableInnerAncestor: hasInnerHorizontalScrollRoom(
-                      e.target,
-                      e.currentTarget,
-                      e.key,
-                    ),
-                  })
-                ) {
-                  e.preventDefault();
-                }
               }}
             >
               <For

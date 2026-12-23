@@ -1,6 +1,6 @@
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { fetchAuthorizedBlobUrl, needsAuthorizedFetch, resolveAssetUrl } from "./api";
+import { fetchAuthorizedBlobUrl, getApiTarget, needsAuthorizedFetch, resolveAssetUrl } from "./api";
 
 export interface AuthorizedImageProps {
   src: string;
@@ -12,13 +12,24 @@ export interface AuthorizedImageProps {
   fallback?: JSX.Element;
 }
 
+function shouldBlobFetchImage(rawUrl: string): boolean {
+  if (needsAuthorizedFetch(rawUrl)) return true;
+  if (!/\.svg(?:[?#]|$)/i.test(rawUrl)) return false;
+  const targetUrl = getApiTarget()?.url || "";
+  return (
+    rawUrl.startsWith("/api/") ||
+    (targetUrl !== "" && rawUrl.startsWith(`${targetUrl}/api/`))
+  );
+}
+
 /**
  * Renders an <img> that passes through resolveAssetUrl() directly on local hosts,
  * and fetches via fetchAuthorizedBlobUrl() (Authorization: Bearer) on remote token hosts
- * with zero 401 flash and clean blob URL lifecycle management.
+ * or sandboxed SVG API endpoints with zero 401 flash and clean blob URL lifecycle management.
  */
 export function AuthorizedImage(props: AuthorizedImageProps) {
   const [displaySrc, setDisplaySrc] = createSignal("");
+  const [loadFailed, setLoadFailed] = createSignal(false);
   let activeRevoke: (() => void) | null = null;
 
   const swapSrc = (nextUrl: string, nextRevoke: (() => void) | null) => {
@@ -40,11 +51,12 @@ export function AuthorizedImage(props: AuthorizedImageProps) {
   createEffect(
     () => (props.src || "").trim(),
     (rawUrl) => {
+      setLoadFailed(false);
       if (!rawUrl) {
         swapSrc("", null);
         return;
       }
-      if (!needsAuthorizedFetch(rawUrl)) {
+      if (!shouldBlobFetchImage(rawUrl)) {
         swapSrc(resolveAssetUrl(rawUrl), null);
         return;
       }
@@ -69,10 +81,11 @@ export function AuthorizedImage(props: AuthorizedImageProps) {
   );
 
   const effectiveSrc = () => {
+    if (loadFailed()) return "";
     const cur = displaySrc();
     if (cur) return cur;
     const raw = (props.src || "").trim();
-    return raw && !needsAuthorizedFetch(raw) ? resolveAssetUrl(raw) : "";
+    return raw && !shouldBlobFetchImage(raw) ? resolveAssetUrl(raw) : "";
   };
 
   return (
@@ -86,6 +99,9 @@ export function AuthorizedImage(props: AuthorizedImageProps) {
           loading={props.loading}
           decoding={props.decoding}
           referrerpolicy="no-referrer"
+          onError={() => {
+            if (props.fallback) setLoadFailed(true);
+          }}
         />
       )}
     </Show>

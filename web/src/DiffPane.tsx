@@ -318,25 +318,31 @@ function buildUnifiedRows(raw: string[]): ParsedUnifiedRow[] {
   });
 
   // Compute intra-line word diffs for paired contiguous - / + blocks
-  let i = 0;
-  while (i < rows.length) {
-    if (rows[i].cls === "dl-del") {
-      const delStart = i;
-      while (i < rows.length && rows[i].cls === "dl-del") i++;
-      const addStart = i;
-      while (i < rows.length && rows[i].cls === "dl-add") i++;
-      const delCount = addStart - delStart;
-      const addCount = i - addStart;
-      const pairCount = Math.min(delCount, addCount);
-      for (let p = 0; p < pairCount; p++) {
-        const dRow = rows[delStart + p];
-        const aRow = rows[addStart + p];
-        const { oldSegs, newSegs } = computeWordDiff(dRow.text.slice(1), aRow.text.slice(1));
-        dRow.wordSegs = oldSegs;
-        aRow.wordSegs = newSegs;
+  // Skip expensive O(m*n) LCS on huge diffs or very long minified lines so large diffs render instantly.
+  if (rows.length <= 1500) {
+    let i = 0;
+    while (i < rows.length) {
+      if (rows[i].cls === "dl-del") {
+        const delStart = i;
+        while (i < rows.length && rows[i].cls === "dl-del") i++;
+        const addStart = i;
+        while (i < rows.length && rows[i].cls === "dl-add") i++;
+        const delCount = addStart - delStart;
+        const addCount = i - addStart;
+        const pairCount = Math.min(delCount, addCount);
+        if (pairCount <= 120) {
+          for (let p = 0; p < pairCount; p++) {
+            const dRow = rows[delStart + p];
+            const aRow = rows[addStart + p];
+            if (dRow.text.length > 400 || aRow.text.length > 400) continue;
+            const { oldSegs, newSegs } = computeWordDiff(dRow.text.slice(1), aRow.text.slice(1));
+            dRow.wordSegs = oldSegs;
+            aRow.wordSegs = newSegs;
+          }
+        }
+      } else {
+        i++;
       }
-    } else {
-      i++;
     }
   }
   return rows;
@@ -396,10 +402,17 @@ function buildSplitRows(diff: string): SplitDiffRow[] {
         i += 1;
       }
       const pairs = Math.max(dels.length, adds.length);
+      const allowWordDiff = raw.length <= 1500 && pairs <= 120;
       for (let p = 0; p < pairs; p++) {
         let oldSegs: WordDiffSeg[] | undefined;
         let newSegs: WordDiffSeg[] | undefined;
-        if (dels[p] && adds[p]) {
+        if (
+          allowWordDiff &&
+          dels[p] &&
+          adds[p] &&
+          dels[p].text.length <= 400 &&
+          adds[p].text.length <= 400
+        ) {
           const wd = computeWordDiff(dels[p].text.slice(1), adds[p].text.slice(1));
           oldSegs = wd.oldSegs;
           newSegs = wd.newSegs;

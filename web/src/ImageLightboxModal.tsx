@@ -859,9 +859,16 @@ export function ImageLightboxModal(props: ImageLightboxModalProps) {
                     const el = e.currentTarget;
                     setImgSize({ w: el.naturalWidth || el.width, h: el.naturalHeight || el.height });
                   }}
-                  onError={() => {
+                  onError={(e) => {
                     if (imgCrossOrigin() !== undefined) {
+                      const el = e.currentTarget;
+                      const retryUrl = src();
                       setImgCrossOrigin(undefined);
+                      el.removeAttribute("crossorigin");
+                      el.src = "";
+                      queueMicrotask(() => {
+                        if (el.isConnected && retryUrl) el.src = retryUrl;
+                      });
                     }
                   }}
                 />

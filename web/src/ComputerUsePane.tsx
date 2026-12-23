@@ -22,7 +22,7 @@ export interface ComputerUsePaneProps {
   onConsumeRight?: () => void;
   onExpel?: () => void;
   onClosePane: () => void;
-  onPreviewImage?: (url: string, alt: string) => void;
+  onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
   onAskAgent: (prefillPrompt: string) => void;
   onNotify?: (msg: string) => void;
 }

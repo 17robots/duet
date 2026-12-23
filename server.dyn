@@ -1403,6 +1403,49 @@ fn build_run_detail_windowed(
   child_runs := list_child_runs(eng, run.id)
   children := #alloc([]SubagentSummary, child_runs.len)
   empty_evs: []EventRecord
+  empty_steps: []StepRecord
+
+  // Batch compact steps & fallback activity across all non-active children in 1-2 SQLite queries
+  // instead of 2N sequential locked queries.
+  has_compact_children := false
+  for c in child_runs {
+    if c.status != "running" && c.status != "waiting_approval" && c.status != "waiting_input" {
+      has_compact_children = true
+      break
+    }
+  }
+  compact_steps_all: []StepRecord
+  compact_step_idx: map[str]usize
+  if has_compact_children {
+    compact_steps_all = get_compact_children_steps_db(eng, run.id)
+    #reserve(&compact_step_idx, compact_steps_all.len)
+    for cs, ci in compact_steps_all {
+      compact_step_idx[cs.run_id] = ci
+    }
+  }
+  need_fallback_activity := false
+  if has_compact_children {
+    for c in child_runs {
+      if c.status == "running" || c.status == "waiting_approval" || c.status == "waiting_input" {
+        continue
+      }
+      si := compact_step_idx[c.id] catch compact_steps_all.len
+      if si >= compact_steps_all.len || compact_steps_all[si].output.len == 0 {
+        need_fallback_activity = true
+        break
+      }
+    }
+  }
+  compact_evs_all: []EventRecord
+  compact_ev_idx: map[str]usize
+  if need_fallback_activity {
+    compact_evs_all = get_latest_children_activity_db(eng, run.id)
+    #reserve(&compact_ev_idx, compact_evs_all.len)
+    for ce, ei in compact_evs_all {
+      compact_ev_idx[ce.run_id] = ei
+    }
+  }
+
   for c, i in child_runs {
     if c.status == "running" || c.status == "waiting_approval" || c.status == "waiting_input" {
       children[i] = .{
@@ -1411,13 +1454,17 @@ fn build_run_detail_windowed(
         events: get_run_events(eng, c.id, 0, 40),
       }
     } else {
-      // Completed/historical subagents are shown as compact clickable rows (clicking opens
-      // full /api/runs/:id, and inline peek fetches on demand). Keeping their summary compact
-      // cuts parent payload size ~8x (e.g. 3.89 MB -> ~480 KB for 61 subagents).
-      c_steps := get_compact_child_steps_db(eng, c.id)
+      c_steps := empty_steps
+      si := compact_step_idx[c.id] catch compact_steps_all.len
+      if si < compact_steps_all.len {
+        c_steps = compact_steps_all[si..si + 1]
+      }
       c_evs := empty_evs
       if c_steps.len == 0 || c_steps[0].output.len == 0 {
-        c_evs = get_latest_child_activity_db(eng, c.id)
+        ei := compact_ev_idx[c.id] catch compact_evs_all.len
+        if ei < compact_evs_all.len {
+          c_evs = compact_evs_all[ei..ei + 1]
+        }
       }
       children[i] = .{
         run: c,
@@ -1485,11 +1532,12 @@ fn api_run_detail(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 404, "run not found")
       return
     }
-    if run.thread_kind == "subagent" && strings.starts_with(run.external_ref, "antigravity:subagent:") {
+    is_active_run := run.status == "running" || run.status == "waiting_input" || run.status == "waiting_approval"
+    if is_active_run && run.thread_kind == "subagent" && strings.starts_with(run.external_ref, "antigravity:subagent:") {
       if sync_antigravity_subagent_by_run(app.eng, run) {
         run = get_run(app.eng, run_id) catch run
       }
-    } else if run.session_id.len > 0 && run.thread_kind != "subagent" &&
+    } else if is_active_run && run.session_id.len > 0 && run.thread_kind != "subagent" &&
       (strings.starts_with(run.external_ref, "antigravity:") || run.external_ref.len == 0)
     {
       // Only probe Antigravity conversation_summaries.db when the run is actually an Antigravity thread
@@ -3372,7 +3420,32 @@ fn api_runs_search(response: *http.Response, request: *const http.Request, app: 
 
 fn api_usage_summary(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
+    now := unix_ms()
+    cached := json_cache_read(
+      &app.eng.usage_lock,
+      &app.eng.usage_cache,
+      &app.eng.usage_cache_len,
+      &app.eng.usage_cache_at,
+      15_000,
+      now,
+    )
+    if cached.len > 0 {
+      try http.json(response, 200, cached)
+      return
+    }
     summary := get_usage_summary_db(app.eng)
+    encoded := json.marshal<UsageSummaryResponse>(summary) catch ""
+    if encoded.len > 0 {
+      json_cache_store(
+        &app.eng.usage_lock,
+        &app.eng.usage_cache,
+        &app.eng.usage_cache_len,
+        &app.eng.usage_cache_at,
+        encoded,
+      )
+      try http.json(response, 200, encoded)
+      return
+    }
     try send_json_value<UsageSummaryResponse>(response, 200, summary)
   }
 }
@@ -3856,12 +3929,16 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
             continue
           }
           // Otherwise no events exist in (cursor, observed_last]; advance past empty gap without busy-spinning.
-          if app.eng.ring_min_id > 0 && cursor + 1 < app.eng.ring_min_id {
+          hit_ring_gap := app.eng.ring_min_id > 0 && cursor + 1 < app.eng.ring_min_id
+          if hit_ring_gap {
             cursor = app.eng.ring_min_id - 1
           } else {
             cursor = observed_last
           }
           sync.unlock(&app.eng.lock)
+          if hit_ring_gap {
+            io.write(writer, "event: resync\ndata: {\"reason\":\"ring_gap\"}\n\n") catch { return }
+          }
         }
       }
     }
