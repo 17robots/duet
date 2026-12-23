@@ -31,6 +31,7 @@ import type { ThreadInfoPrItem } from "./ThreadInfoDrawer";
 import {
   type BuiltinSlashCommand,
   type ContextTag,
+  type MentionThreadOption,
   type ParsedAttachment,
   MentionComposer,
   buildTaggedPrompt,
@@ -316,7 +317,9 @@ export interface ThreadPaneProps {
   }) => void;
   onCompactRun: (focus?: string) => void;
   onAutoHandoff?: () => void;
+  onCopyRun?: () => void;
   onExportRun: () => void;
+  mentionThreads?: MentionThreadOption[];
   onHandoffRun: (connectionId: string) => void;
   onQueueMessage: (item: Omit<QueuedMessage, "id"> & { id?: string }) => void;
   onRemoveQueued: (index: number) => void;
@@ -3884,6 +3887,33 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-row-label">Compact context</span>
                     <kbd>/compact</kbd>
                   </button>
+                  <Show when={props.onCopyRun}>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        props.onCopyRun?.();
+                      }}
+                    >
+                      <IconCopy size={13} />
+                      <span class="menu-row-label">Copy thread</span>
+                      <kbd>/copy</kbd>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void copyTextToClipboard(buildTurnLink(run().id)).then((ok) => {
+                        if (ok) props.onNotify?.("Copied thread link");
+                      });
+                    }}
+                  >
+                    <IconLink size={13} />
+                    <span class="menu-row-label">Copy thread link</span>
+                  </button>
                   <button
                     type="button"
                     class="menu-row"
@@ -4263,6 +4293,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               raw={run().prompt}
               copyLink={buildTurnLink(run().id, steps()[0]?.step_id)}
               onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+              onOpenThread={(refId) => props.onJumpToChildThread?.(refId)}
               onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
               onSaveSnippet={handleSaveSnippet}
               hasCodeCheckpoint={Boolean(steps()[0]?.op_id)}
@@ -4378,6 +4409,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       raw={step().prompt}
                       copyLink={buildTurnLink(run().id, step().step_id)}
                       onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+                      onOpenThread={(refId) => props.onJumpToChildThread?.(refId)}
                       onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
                       onSaveSnippet={handleSaveSnippet}
                       hasCodeCheckpoint={Boolean(step().op_id)}
@@ -5015,6 +5047,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   text={opt().text}
                   attachments={opt().attachments}
                   onOpenFile={(p, ln) => props.onOpenFileRef?.(p, ln || undefined)}
+                  onOpenThread={(refId) => props.onJumpToChildThread?.(refId)}
                   onOpenImage={(src, alt) => props.onPreviewImage?.(src, alt || "image")}
                 />
                 <div class="optimistic-think">
@@ -5611,6 +5644,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               dir={run().cwd || "."}
               dataAttr={run().id}
               rows={1}
+              threads={props.mentionThreads}
+              currentRunId={run().id}
               placeholder={
                 run().external_ref?.startsWith("t3code:")
                   ? "Reply locally…"
@@ -5624,6 +5659,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               voiceInterim={voiceInterim()}
               onPreviewImage={props.onPreviewImage}
               onOpenFileRef={props.onOpenFileRef}
+              onOpenThreadRef={(refId) => props.onJumpToChildThread?.(refId)}
               onValueChange={(val) => {
                 setComposerText(val);
                 if (sendError()) setSendError("");
@@ -5680,6 +5716,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }
                 if (cmd === "fork") {
                   props.onForkRun();
+                  return;
+                }
+                if (cmd === "copy") {
+                  props.onCopyRun?.();
                   return;
                 }
                 if (cmd === "export") {

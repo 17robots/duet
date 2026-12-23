@@ -707,6 +707,10 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
               }
             }
           }
+        } else if has_pending_run_prompts_db(eng, run_id) {
+          if run.status != "waiting_input" {
+            update_run_status(eng, run_id, "waiting_input", "", false)
+          }
         } else if run.status != "running" {
           update_run_status(eng, run_id, "running", "", false)
         }

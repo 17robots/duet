@@ -2257,7 +2257,8 @@ fn api_run_prompts_create(response: *http.Response, request: *const http.Request
     if run.status == "running" {
       update_run_status(app.eng, run_id, "waiting_input", "", false)
     }
-    emit_event(app.eng, run_id, eff.step_id, "prompt_needed", rec.title)
+    prompt_payload := json.marshal<RunPromptRecord>(rec) catch rec.title
+    emit_event(app.eng, run_id, eff.step_id, "prompt_needed", prompt_payload)
     try send_json_value<RunPromptRecord>(response, 201, rec)
   }
 }

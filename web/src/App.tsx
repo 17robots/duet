@@ -81,9 +81,11 @@ import {
 } from "./stripState";
 import {
   type BuiltinSlashCommand,
+  type MentionThreadOption,
   buildTaggedPrompt,
   cleanPromptText,
 } from "./MentionMenu";
+import { buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
 import { MODEL_OPTIONS } from "./ModelPicker";
 import type { TurnCheckpointItem } from "./DiffPane";
 import type { ImportCategory, ImportInitialSource } from "./ImportModal";
@@ -1179,10 +1181,11 @@ function AppMain() {
 
   const scheduleCloseVtabsHoverPeek = () => {
     if (!vtabsHoverPeek() || settledDrawerOpen() || vtabsPinned()) return;
+    if (pointerDrag()) return;
     if (vtabsHoverTimer !== null) window.clearTimeout(vtabsHoverTimer);
     vtabsHoverTimer = window.setTimeout(() => {
       vtabsHoverTimer = null;
-      if (settledDrawerOpen() || vtabsPinned()) return;
+      if (settledDrawerOpen() || vtabsPinned() || pointerDrag()) return;
       const ae = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
       if (ae && ae.closest(".nav-surface") && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
         return;
@@ -1482,6 +1485,20 @@ function AppMain() {
     for (const r of runs()) map.set(r.id, r);
     return map;
   });
+
+  const mentionThreads = createMemo<MentionThreadOption[]>(() =>
+    runs()
+      .filter((r) => r.thread_kind !== "subagent")
+      .slice()
+      .sort((a, b) => (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0))
+      .map((r) => ({
+        id: r.id,
+        title: (r.title || "").trim() || cleanPromptText(r.prompt || "", r.workflow_name || "Thread").slice(0, 72) || "Untitled thread",
+        workspace: r.workspace || "main",
+        status: r.archived ? "settled" : r.status || "completed",
+        updatedAt: r.updated_at || r.created_at || 0,
+      })),
+  );
 
   const liveStatusById = createMemo<Record<string, string>>(
     () => {
@@ -3193,6 +3210,8 @@ function AppMain() {
         const rec = byId.get(id);
         if (
           d.run.status === "running" ||
+          d.run.status === "waiting_input" ||
+          d.run.status === "waiting_approval" ||
           pendingDbConfirmAfterComplete.has(id) ||
           (rec &&
             (rec.status !== d.run.status ||
@@ -6901,6 +6920,23 @@ function AppMain() {
     }
   };
 
+  const copyRunAction = async (runId: string) => {
+    try {
+      const res = await api.exportRun(runId);
+      const ok = await copyTextToClipboard(res.markdown || "");
+      if (ok) showToast("Copied thread transcript");
+      else showError("Could not copy thread to clipboard");
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Copy failed");
+    }
+  };
+
+  const copyRunLinkAction = async (runId: string) => {
+    const ok = await copyTextToClipboard(buildTurnLink(runId));
+    if (ok) showToast("Copied thread link");
+    else showError("Could not copy thread link");
+  };
+
   const exportRunAction = async (runId: string) => {
     try {
       const res = await api.exportRun(runId);
@@ -7228,7 +7264,10 @@ function AppMain() {
     const prevWs = activeWorkspace();
     const ws = run.workspace || "main";
     ensureWorkspaceRegistered(ws);
-    void ensureRunDetail(run.id, false);
+    void ensureRunDetail(
+      run.id,
+      run.status === "waiting_input" || run.status === "waiting_approval",
+    );
     if (isRunSettled(run)) {
       void api.unarchiveRun(run.id).catch(() => {});
       setRuns((prev) => prev.map((r) => (r.id === run.id ? { ...r, archived: false, settled_at: 0 } : r)));
@@ -7276,7 +7315,10 @@ function AppMain() {
     }
     setOverviewMode(false);
     setZenFocusMode(false);
-    void ensureRunDetail(run.id, false);
+    void ensureRunDetail(
+      run.id,
+      run.status === "waiting_input" || run.status === "waiting_approval",
+    );
     const targetColId = curCol.id;
     setColumnsByWs((prev) => {
       const next: Record<string, StripColumn[]> = {};
@@ -8477,7 +8519,9 @@ function AppMain() {
                         })
                         .catch((err) => showError(err instanceof Error ? err.message : "Auto-handoff failed"));
                     }}
+                    onCopyRun={() => void copyRunAction(rid())}
                     onExportRun={() => void exportRunAction(rid())}
+                    mentionThreads={mentionThreads()}
                     threadBudgetMicros={threadBudgetMicros()}
                     onHandoffRun={(connId) => void handoffRunAction(rid(), connId, ws())}
                     onQueueMessage={(item) => enqueueMessage(rid(), item)}
@@ -8711,10 +8755,20 @@ function AppMain() {
           onSelect: () => toggleMuteRun(r.id),
         },
         {
+          label: "Copy thread transcript",
+          sep: true,
+          onSelect: () => void copyRunAction(r.id),
+        },
+        {
+          label: "Copy thread link",
+          onSelect: () => void copyRunLinkAction(r.id),
+        },
+        {
           label: "Copy thread ID",
           onSelect: () => {
-            void navigator.clipboard?.writeText(r.id);
-            showToast(`Copied ${r.id}`);
+            void copyTextToClipboard(r.id).then((ok) => {
+              if (ok) showToast(`Copied ${r.id}`);
+            });
           },
         },
       );
@@ -8777,7 +8831,7 @@ function AppMain() {
 
   const appCtx: AppContextValue = {
     workspaces, visibleWorkspaces, workspaceDirs, setWorkspaceDirs, activeWorkspace,
-    runs, setRuns, runsById, workflows, setWorkflows, validWorkflows,
+    runs, setRuns, runsById, mentionThreads, workflows, setWorkflows, validWorkflows,
     providers, setProviders, pickerProviders, defaultProvider, setDefaultProvider,
     defaultModeSetting, defaultEffortSetting, keybinds, appearance, notifyEnabled, soundEnabled,
     activeWsOpenRunIds, activeRemoteId: () => activeRemote()?.id ?? null,
@@ -8807,7 +8861,7 @@ function AppMain() {
     },
     ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
     workspaceDirOf, rememberWsModelPref, executeSlashCommand,
-    jumpToRun, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, goToWorkspace,
+    jumpToRun, focusRunById, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, goToWorkspace,
     switchWorkspacePalette: (ws) => {
       ensureWorkspaceRegistered(ws);
       setActiveWorkspace(ws);
@@ -8877,9 +8931,12 @@ function AppMain() {
       {/* Main Workspace Canvas */}
       <main
         class={`strip-stage ${vtabsPinned() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
-        onMouseDown={() => {
+        onMouseDown={(e) => {
           if (ctxMenu()) setCtxMenu(null);
-          if (inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
+          const inNav =
+            e.target instanceof Element &&
+            Boolean(e.target.closest(".nav-surface, .nav-edge-trigger"));
+          if (!inNav && inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >

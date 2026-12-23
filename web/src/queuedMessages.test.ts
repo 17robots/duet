@@ -31,6 +31,13 @@ describe("queuedMessages", () => {
 
   test("preserves structured fields, tags, and composer overrides while filtering huge pastes", () => {
     const okTag: ContextTag = { kind: "file", key: "file:src/a.ts", path: "src/a.ts", label: "a.ts" };
+    const threadTag: ContextTag = {
+      kind: "thread",
+      key: "thread:run-prev",
+      runId: "run-prev",
+      title: "Sidebar investigation",
+      workspace: "duet",
+    };
     const hugePaste: ContextTag = {
       kind: "paste",
       key: "paste:big",
@@ -43,7 +50,7 @@ describe("queuedMessages", () => {
         {
           id: "q-abc",
           text: "review this",
-          tags: [okTag, hugePaste],
+          tags: [okTag, threadTag, hugePaste],
           provider: "claude",
           model: "opus",
           effort: "high",
@@ -56,7 +63,8 @@ describe("queuedMessages", () => {
     const item = parsed["run-2"][0];
     expect(item.id).toBe("q-abc");
     expect(item.text).toBe("review this");
-    expect(item.tags).toEqual([okTag]);
+    expect(item.tags).toEqual([okTag, threadTag]);
+    expect(queuedMessagePreview({ id: "q-t", text: "", tags: [threadTag] })).toBe("Sidebar investigation");
     expect(item.provider).toBe("claude");
     expect(item.model).toBe("opus");
     expect(item.effort).toBe("high");
