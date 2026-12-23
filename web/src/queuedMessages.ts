@@ -51,6 +51,12 @@ function isValidContextTag(x: unknown): x is ContextTag {
   switch (o.kind) {
     case "file":
       return typeof o.path === "string" && typeof o.label === "string";
+    case "thread":
+      return (
+        typeof o.runId === "string" &&
+        typeof o.title === "string" &&
+        typeof o.workspace === "string"
+      );
     case "context":
       return (
         (o.source === "diff" || o.source === "terminal" || o.source === "pr") &&
@@ -282,6 +288,7 @@ export function queuedMessagePreview(msg: QueuedMessage): string {
   if (tagCount === 1 && msg.tags) {
     const t = msg.tags[0];
     if (t.kind === "file" || t.kind === "context" || t.kind === "paste") return t.label;
+    if (t.kind === "thread") return t.title;
     return t.name;
   }
   if (tagCount > 0) return `${tagCount} attachments`;

@@ -264,6 +264,32 @@ describe("mobile streamPatch", () => {
     expect(r2!.next.run.status).toBe("running");
   });
 
+  test("upserts RunPromptRecord JSON directly from prompt_needed without waiting for detail refetch", () => {
+    const detail = mkDetail({ run: mkRun({ status: "running" }), prompts: [] });
+    const promptPayload = {
+      id: "prm_danger_1",
+      run_id: "r1",
+      step_id: "s1",
+      title: "Dangerous run_command",
+      description: "$ rm -rf /tmp/foo",
+      spec_json: '{"questions":[{"id":"decision","type":"single","prompt":"Approve destructive command?","options":["Allow once","Deny"],"allowOther":false}]}',
+      status: "pending",
+      response_json: "",
+      is_secret: false,
+      created_at: 7000,
+      answered_at: 0,
+    };
+
+    const res = applyBatchToDetail(detail, [
+      mkEvent({ id: 20, kind: "prompt_needed", text: JSON.stringify(promptPayload), ts: 7000 }),
+    ]);
+    expect(res).not.toBeNull();
+    expect(res!.next.run.status).toBe("waiting_input");
+    expect(res!.next.prompts).toHaveLength(1);
+    expect(res!.next.prompts?.[0].id).toBe("prm_danger_1");
+    expect(res!.next.prompts?.[0].title).toBe("Dangerous run_command");
+  });
+
   test("pruneDetailsMap evicts oldest non-kept entries without mutating input", () => {
     const map: Record<string, RunDetailResponse> = {
       a: mkDetail({ run: mkRun({ id: "a", updated_at: 100 }) }),

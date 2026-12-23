@@ -323,6 +323,7 @@ export function DraftPane(props: DraftPaneProps) {
               <UserMessageBubble
                 text={props.draft.submittedPrompt || props.draft.prompt}
                 attachments={tagsToParsedAttachments(props.draft.submittedTags || props.draft.tags)}
+                onOpenThread={(runId) => app.focusRunById(runId)}
                 onOpenImage={(src, alt) => app.setLightboxImage({ url: src, name: alt || "image" })}
               />
               <div class="optimistic-think">
@@ -392,6 +393,7 @@ export function DraftPane(props: DraftPaneProps) {
             dataAttr={props.rid}
             rows={2}
             disabled={props.draft.launching}
+            threads={app.mentionThreads()}
             placeholder={
               props.draft.sideOf
                 ? "Ask a side question…"
@@ -403,6 +405,7 @@ export function DraftPane(props: DraftPaneProps) {
             voiceInterim={app.draftVoiceInterim()[props.rid] ?? ""}
             onPreviewImage={(url, name) => app.setLightboxImage({ url, name })}
             onOpenFileRef={(path, line) => app.spawnFilesColumn(props.ws, rawDir() || ".", path, line)}
+            onOpenThreadRef={(runId) => app.focusRunById(runId)}
             onValueChange={(val) => updateDraft((prev) => ({ ...prev, prompt: val }))}
             onTagsChange={(nextTags) => updateDraft((prev) => ({ ...prev, tags: nextTags }))}
             onBuiltinCommand={(cmd, arg) =>

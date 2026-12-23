@@ -3,7 +3,7 @@ import type { BroadcastTarget } from "./BroadcastModal";
 import type { ContextMenuState } from "./ContextMenu";
 import type { ImportCategory, ImportInitialSource } from "./ImportModal";
 import type { KeybindActionId, KeybindMap } from "./keybinds";
-import type { BuiltinSlashCommand } from "./MentionMenu";
+import type { BuiltinSlashCommand, MentionThreadOption } from "./MentionMenu";
 import type { PrReference } from "./PrCard";
 import type { SettingsTabId } from "./SettingsModal";
 import type { ComparePresetItem, DraftState, WsModelPref } from "./stripState";
@@ -55,6 +55,7 @@ export interface AppContextValue {
   runs: Accessor<RunRecord[]>;
   setRuns: Setter<RunRecord[]>;
   runsById: Accessor<Map<string, RunRecord>>;
+  mentionThreads: Accessor<MentionThreadOption[]>;
   workflows: Accessor<WorkflowFileInfo[]>;
   setWorkflows: Setter<WorkflowFileInfo[]>;
   validWorkflows: Accessor<WorkflowFileInfo[]>;
@@ -143,6 +144,7 @@ export interface AppContextValue {
   rememberWsModelPref: (ws: string, patch: Partial<WsModelPref>) => void;
   executeSlashCommand: (cmd: BuiltinSlashCommand, arg: string, parentRunId?: string, ws?: string) => void;
   jumpToRun: (run: RunRecord) => void;
+  focusRunById: (runId: string) => void;
   jumpToNextFlowThread: (runId: string) => void;
   goHome: () => void;
   homeFeedScope: () => "live" | "all";

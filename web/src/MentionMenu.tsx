@@ -13,6 +13,7 @@ export type BuiltinSlashCommand =
   | "compact"
   | "ship"
   | "fork"
+  | "copy"
   | "export"
   | "new"
   | "terminal"
@@ -39,6 +40,7 @@ export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
   { id: "ship", name: "ship", desc: "Commit changes or open a GitHub Pull Request" },
   { id: "compact", name: "compact", desc: "Compact earlier turns into a concise context summary" },
   { id: "fork", name: "fork", desc: "Fork a new independent thread from this conversation" },
+  { id: "copy", name: "copy", desc: "Copy thread transcript as Markdown to clipboard" },
   { id: "export", name: "export", desc: "Download thread transcript as Markdown (.md)" },
   { id: "side", name: "side", desc: "Open a Side Chat branched from this thread", hint: "Alt+S" },
   { id: "delegate", name: "delegate", desc: "Spawn a subagent on any provider inside this thread" },
@@ -65,8 +67,17 @@ BUILTIN_MAP.set("term", "terminal");
 
 export const PROMPT_CLIP_LIMIT = 12000;
 
+export interface MentionThreadOption {
+  id: string;
+  title: string;
+  workspace: string;
+  status: string;
+  updatedAt: number;
+}
+
 export type ContextTag =
   | { kind: "file"; key: string; path: string; label: string; size?: number }
+  | { kind: "thread"; key: string; runId: string; title: string; workspace: string }
   | { kind: "context"; key: string; source: "diff" | "terminal" | "pr"; label: string; description: string }
   | { kind: "skill"; key: string; name: string; description: string; source: string }
   | { kind: "command"; key: string; name: string; description: string; source: string }
@@ -192,6 +203,24 @@ export async function buildTaggedPrompt(
           ? `${tag.content.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
           : tag.content;
       blocks.push(`<pasted_snippet lines="${tag.lines}">\n${pasteBody}\n</pasted_snippet>`);
+    } else if (tag.kind === "thread") {
+      const escAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      const idAttr = escAttr(tag.runId);
+      const titleAttr = escAttr(tag.title || tag.runId);
+      const wsAttr = escAttr(tag.workspace || "main");
+      try {
+        const res = await api.exportRun(tag.runId);
+        const body = (res.markdown || "").trim();
+        const clipped =
+          body.length > PROMPT_CLIP_LIMIT
+            ? `${body.slice(0, PROMPT_CLIP_LIMIT)}\n... (truncated)`
+            : body;
+        blocks.push(
+          `<referenced_thread id="${idAttr}" title="${titleAttr}" workspace="${wsAttr}">\n${clipped || "(empty thread)"}\n</referenced_thread>`,
+        );
+      } catch {
+        blocks.push(`<referenced_thread id="${idAttr}" title="${titleAttr}" workspace="${wsAttr}" />`);
+      }
     } else if (tag.kind === "context") {
       if (tag.source === "diff") {
         try {
@@ -247,6 +276,7 @@ export async function buildTaggedPrompt(
 
 export type ParsedAttachment =
   | { kind: "file"; path: string; label: string }
+  | { kind: "thread"; runId: string; title: string; workspace: string; label: string }
   | { kind: "skill"; name: string; label: string }
   | { kind: "command"; name: string; label: string }
   | { kind: "image"; name: string; path: string; url: string }
@@ -379,6 +409,28 @@ export function parseUserMessage(raw: string): ParsedUserMessage {
       continue;
     }
 
+    // 9. Injected referenced thread (<referenced_thread id="..." title="..." workspace="...">...</referenced_thread>)
+    const threadMatch =
+      rest.match(/^<referenced_thread\b([^>]*)\/>\s*/) ||
+      rest.match(/^<referenced_thread\b([^>]*)>[\s\S]*?<\/referenced_thread>\s*/);
+    if (threadMatch) {
+      const attrs = threadMatch[1] || "";
+      const readAttr = (name: string) => {
+        const m = new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+        return (m?.[1] || "")
+          .replace(/&quot;/g, '"')
+          .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
+          .replace(/&amp;/g, "&");
+      };
+      const runId = readAttr("id").trim();
+      const title = readAttr("title").trim() || runId || "Referenced thread";
+      const workspace = readAttr("workspace").trim();
+      attachments.push({ kind: "thread", runId, title, workspace, label: title });
+      rest = rest.slice(threadMatch[0].length);
+      continue;
+    }
+
     break;
   }
 
@@ -420,6 +472,9 @@ export function cleanPromptText(raw: string, fallback = ""): string {
 export function tagsToParsedAttachments(tags: ContextTag[]): ParsedAttachment[] {
   return tags.map((t): ParsedAttachment => {
     if (t.kind === "file") return { kind: "file", path: t.path, label: t.label };
+    if (t.kind === "thread") {
+      return { kind: "thread", runId: t.runId, title: t.title, workspace: t.workspace, label: t.title };
+    }
     if (t.kind === "context") return { kind: "file", path: t.label, label: t.label };
     if (t.kind === "skill") return { kind: "skill", name: t.name, label: `/${t.name}` };
     if (t.kind === "command") return { kind: "command", name: t.name, label: `/${t.name}` };
@@ -460,12 +515,15 @@ type MentionItem =
   | { kind: "command"; key: string; name: string; sub: string; source: string; cmd: CommandInfo }
   | { kind: "skill"; key: string; name: string; sub: string; source: string; skill: SkillInfo }
   | { kind: "context"; key: string; name: string; sub: string; source: "diff" | "terminal" | "pr" }
+  | { kind: "thread"; key: string; name: string; sub: string; thread: MentionThreadOption }
   | { kind: "file"; key: string; name: string; sub: string; file: FileTreeEntry };
 
 export interface MentionComposerProps {
   dir: string;
   value: string;
   tags: ContextTag[];
+  threads?: MentionThreadOption[];
+  currentRunId?: string;
   placeholder: string;
   rows?: number;
   disabled?: boolean;
@@ -475,6 +533,7 @@ export interface MentionComposerProps {
   voiceInterim?: string;
   onPreviewImage?: (url: string, name: string) => void;
   onOpenFileRef?: (path: string, line?: number) => void;
+  onOpenThreadRef?: (runId: string) => void;
   onValueChange: (val: string) => void;
   onTagsChange: (tags: ContextTag[]) => void;
   onBuiltinCommand?: (cmd: BuiltinSlashCommand, arg: string) => void;
@@ -1097,6 +1156,33 @@ export function MentionComposer(props: MentionComposerProps) {
           source: c.source,
         });
       }
+      // Reference other threads via @thread or searching by thread title / workspace / ID
+      const threadPrefix = q.startsWith("thread:")
+        ? q.slice(7).trim()
+        : q === "thread" || q === "threads"
+          ? ""
+          : q;
+      const forceThreads = q === "thread" || q === "threads" || q.startsWith("thread:");
+      const allThreads = (props.threads ?? []).filter((th) => th.id !== props.currentRunId);
+      const matchedThreads = allThreads.filter((th) => {
+        if (!threadPrefix) return true;
+        return (
+          th.title.toLowerCase().includes(threadPrefix) ||
+          th.workspace.toLowerCase().includes(threadPrefix) ||
+          th.id.toLowerCase().includes(threadPrefix)
+        );
+      });
+      const threadLimit = forceThreads ? 10 : q ? 5 : 4;
+      for (const th of matchedThreads.slice(0, threadLimit)) {
+        const wsLabel = th.workspace === "home" ? "Home" : `/${th.workspace || "main"}`;
+        out.push({
+          kind: "thread",
+          key: `thread:${th.id}`,
+          name: th.title,
+          sub: `${wsLabel} · ${th.status || "thread"}`,
+          thread: th,
+        });
+      }
       const matchedFiles = files().filter(
         (f) => !q || f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q),
       );
@@ -1217,11 +1303,13 @@ export function MentionComposer(props: MentionComposerProps) {
     const token =
       item.kind === "file"
         ? `@${item.file.path} `
-        : item.kind === "context"
-          ? `@${item.source} `
-          : item.kind === "command"
-            ? `/${item.cmd.name} `
-            : `/${item.skill.name} `;
+        : item.kind === "thread"
+          ? `"${item.thread.title.slice(0, 48)}" `
+          : item.kind === "context"
+            ? `@${item.source} `
+            : item.kind === "command"
+              ? `/${item.cmd.name} `
+              : `/${item.skill.name} `;
 
     if (tr) {
       const res = replaceInTarget(token);
@@ -1241,7 +1329,15 @@ export function MentionComposer(props: MentionComposerProps) {
     const newTag: ContextTag =
       item.kind === "file"
         ? { kind: "file", key: `file:${item.file.path}`, path: item.file.path, label: item.file.name }
-        : item.kind === "context"
+        : item.kind === "thread"
+          ? {
+              kind: "thread",
+              key: `thread:${item.thread.id}`,
+              runId: item.thread.id,
+              title: item.thread.title,
+              workspace: item.thread.workspace,
+            }
+          : item.kind === "context"
           ? {
               kind: "context",
               key: `ctx:${item.source}`,
@@ -1448,39 +1544,54 @@ export function MentionComposer(props: MentionComposerProps) {
               >
                 <span
                   class={`ctx-chip ${tag().kind}${
-                    (tag().kind === "file" && props.onOpenFileRef) || tag().kind === "paste"
+                    (tag().kind === "file" && props.onOpenFileRef) ||
+                    (tag().kind === "thread" && props.onOpenThreadRef) ||
+                    tag().kind === "paste"
                       ? " is-clickable"
                       : ""
                   }${tag().kind === "paste" && previewPasteKey() === tag().key ? " is-previewing" : ""}`}
                   title={
                     tag().kind === "file"
                       ? `${(tag() as { path: string }).path}${props.onOpenFileRef ? " — click to open" : ""}`
-                      : tag().kind === "attachment"
-                        ? (tag() as { path: string }).path
-                        : tag().kind === "paste"
-                          ? "Click to preview pasted text"
-                          : (tag() as { description: string }).description
+                      : tag().kind === "thread"
+                        ? `Thread: ${(tag() as { title: string }).title}${props.onOpenThreadRef ? " — click to open" : ""}`
+                        : tag().kind === "attachment"
+                          ? (tag() as { path: string }).path
+                          : tag().kind === "paste"
+                            ? "Click to preview pasted text"
+                            : (tag() as { description: string }).description
                   }
                 >
                   <Show
-                    when={(tag().kind === "file" && props.onOpenFileRef) || tag().kind === "paste"}
+                    when={
+                      (tag().kind === "file" && props.onOpenFileRef) ||
+                      (tag().kind === "thread" && props.onOpenThreadRef) ||
+                      tag().kind === "paste"
+                    }
                     fallback={
                       <>
                         <Show
                           when={tag().kind === "file"}
                           fallback={
                             <Show
-                              when={tag().kind === "attachment"}
+                              when={tag().kind === "thread"}
                               fallback={
                                 <Show
-                                  when={tag().kind === "command"}
-                                  fallback={<IconSparkles size={11} />}
+                                  when={tag().kind === "attachment"}
+                                  fallback={
+                                    <Show
+                                      when={tag().kind === "command"}
+                                      fallback={<IconSparkles size={11} />}
+                                    >
+                                      <IconCommand size={11} />
+                                    </Show>
+                                  }
                                 >
-                                  <IconCommand size={11} />
+                                  <IconPaperclip size={11} />
                                 </Show>
                               }
                             >
-                              <IconPaperclip size={11} />
+                              <IconBranch size={11} />
                             </Show>
                           }
                         >
@@ -1489,11 +1600,13 @@ export function MentionComposer(props: MentionComposerProps) {
                         <span class="ctx-chip-label">
                           {tag().kind === "file"
                             ? (tag() as { label: string }).label
-                            : tag().kind === "context"
-                              ? (tag() as { label: string }).label
-                              : tag().kind === "attachment"
-                                ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
-                                : `/${(tag() as { name: string }).name}`}
+                            : tag().kind === "thread"
+                              ? (tag() as { title: string }).title
+                              : tag().kind === "context"
+                                ? (tag() as { label: string }).label
+                                : tag().kind === "attachment"
+                                  ? `${(tag() as { name: string }).name} (${formatByteSize((tag() as { size: number }).size)})`
+                                  : `/${(tag() as { name: string }).name}`}
                         </span>
                       </>
                     }
@@ -1507,17 +1620,29 @@ export function MentionComposer(props: MentionComposerProps) {
                         const t = tag();
                         if (t.kind === "file") {
                           props.onOpenFileRef?.(t.path);
+                        } else if (t.kind === "thread") {
+                          props.onOpenThreadRef?.(t.runId);
                         } else if (t.kind === "paste") {
                           setPreviewPasteKey((cur) => (cur === t.key ? null : t.key));
                         }
                       }}
                     >
-                      <Show when={tag().kind === "file"} fallback={<span class="paste-glyph">¶</span>}>
+                      <Show
+                        when={tag().kind === "file"}
+                        fallback={
+                          <Show
+                            when={tag().kind === "thread"}
+                            fallback={<span class="paste-glyph">¶</span>}
+                          >
+                            <IconBranch size={11} />
+                          </Show>
+                        }
+                      >
                         <IconFileCode size={11} />
                       </Show>
                       <span class="ctx-chip-label">
-                        {tag().kind === "file"
-                          ? (tag() as { label: string }).label
+                        {tag().kind === "thread"
+                          ? (tag() as { title: string }).title
                           : (tag() as { label: string }).label}
                       </span>
                     </button>
@@ -1604,7 +1729,7 @@ export function MentionComposer(props: MentionComposerProps) {
         <div class="glass-menu mention-popover">
           <div class="ws-menu-head">
             <span class="menu-section-label">
-              {trigger()?.mode === "slash" ? "Commands & Skills" : "Tag File or Skill"}
+              {trigger()?.mode === "slash" ? "Commands & Skills" : "Tag Thread, File or Context"}
             </span>
             <span class="ws-head-hint">↑↓ · Enter</span>
           </div>
@@ -1625,22 +1750,29 @@ export function MentionComposer(props: MentionComposerProps) {
                       when={item.kind === "file"}
                       fallback={
                         <Show
-                          when={item.kind === "builtin"}
+                          when={item.kind === "thread"}
                           fallback={
                             <Show
-                              when={item.kind === "command"}
-                              fallback={<IconSparkles size={12} />}
+                              when={item.kind === "builtin"}
+                              fallback={
+                                <Show
+                                  when={item.kind === "command"}
+                                  fallback={<IconSparkles size={12} />}
+                                >
+                                  <IconCommand size={12} />
+                                </Show>
+                              }
                             >
-                              <IconCommand size={12} />
+                              <Show
+                                when={item.kind === "builtin" && item.cmd.id === "side"}
+                                fallback={<IconCommand size={12} />}
+                              >
+                                <IconBranch size={12} />
+                              </Show>
                             </Show>
                           }
                         >
-                          <Show
-                            when={item.kind === "builtin" && item.cmd.id === "side"}
-                            fallback={<IconCommand size={12} />}
-                          >
-                            <IconBranch size={12} />
-                          </Show>
+                          <IconBranch size={12} />
                         </Show>
                       }
                     >
@@ -1658,13 +1790,17 @@ export function MentionComposer(props: MentionComposerProps) {
                       <span class="menu-row-meta">
                         {item.kind === "file"
                           ? "file"
-                          : item.kind === "builtin"
-                            ? "cmd"
-                            : item.kind === "snippet"
-                              ? "snippet"
-                              : item.kind === "command"
-                                ? item.source
-                                : "skill"}
+                          : item.kind === "thread"
+                            ? "thread"
+                            : item.kind === "context"
+                              ? "context"
+                              : item.kind === "builtin"
+                                ? "cmd"
+                                : item.kind === "snippet"
+                                  ? "snippet"
+                                  : item.kind === "command"
+                                    ? item.source
+                                    : "skill"}
                       </span>
                     }
                   >

@@ -405,10 +405,33 @@
   color: var(--warn);
 }
 
+.mention-ico.thread {
+  background: rgba(192, 132, 252, 0.14);
+  color: #c084fc;
+}
+
 .ctx-chip.command {
   border-color: rgba(251, 191, 36, 0.34);
   background: rgba(251, 191, 36, 0.1);
   color: #fde68a;
+}
+
+.ctx-chip.thread {
+  border-color: rgba(192, 132, 252, 0.34);
+  background: rgba(192, 132, 252, 0.1);
+  color: #e9d5ff;
+}
+
+.msg-att-chip.msg-att-thread {
+  border-color: rgba(192, 132, 252, 0.32);
+  background: rgba(192, 132, 252, 0.1);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.msg-att-chip.msg-att-thread:hover {
+  border-color: rgba(192, 132, 252, 0.56);
+  background: rgba(192, 132, 252, 0.18);
 }
 
 /* ============================================================

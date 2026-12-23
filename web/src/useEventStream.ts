@@ -672,6 +672,25 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       nextRun = { ...cur.run, status: "waiting_approval", updated_at: ts };
     } else if (ev.kind === "prompt_needed") {
       nextRun = { ...cur.run, status: "waiting_input", updated_at: ts };
+      const rawTxt = (ev.text || "").trim();
+      if (rawTxt.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawTxt) as RunPromptRecord;
+          if (parsed && typeof parsed.id === "string" && parsed.id) {
+            const list = nextPrompts ?? [];
+            const idx = list.findIndex((p) => p.id === parsed.id);
+            if (idx >= 0) {
+              const copy = list.slice();
+              copy[idx] = parsed;
+              nextPrompts = copy;
+            } else {
+              nextPrompts = list.concat(parsed);
+            }
+          }
+        } catch {
+          // Plain title fallback
+        }
+      }
     } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
       const resolvedStatus = ev.kind === "prompt_answered" ? "answered" : "dismissed";
       const targetId = (ev.text || "").trim();
@@ -1273,10 +1292,19 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
                       : ev.kind === "rate_limit_resumed"
                         ? "duet · Usage reset — resumed"
                         : "duet · Thread done";
+            let evFallbackText = ev.text || "";
+            if (ev.kind === "prompt_needed" && evFallbackText.trim().startsWith("{")) {
+              try {
+                const parsedPrm = JSON.parse(evFallbackText) as { title?: string; description?: string };
+                evFallbackText = (parsedPrm.title || parsedPrm.description || "Input requested").trim();
+              } catch {
+                evFallbackText = "Input requested";
+              }
+            }
             const body = (
               (rec?.title || "").trim() ||
               cleanPromptText(rec?.prompt || "") ||
-              ev.text ||
+              evFallbackText ||
               "Run updated"
             ).slice(0, 120);
             const urg =

@@ -387,6 +387,25 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
       nextRun = { ...nextRun, status: "waiting_approval", updated_at: ts };
     } else if (ev.kind === "prompt_needed") {
       nextRun = { ...nextRun, status: "waiting_input", updated_at: ts };
+      const rawTxt = (ev.text || "").trim();
+      if (rawTxt.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawTxt) as RunPromptRecord;
+          if (parsed && typeof parsed.id === "string" && parsed.id) {
+            const list = nextPrompts ?? [];
+            const idx = list.findIndex((p) => p.id === parsed.id);
+            if (idx >= 0) {
+              const copy = list.slice();
+              copy[idx] = parsed;
+              nextPrompts = copy;
+            } else {
+              nextPrompts = list.concat(parsed);
+            }
+          }
+        } catch {
+          // Plain title fallback; detail refresh will populate prompts
+        }
+      }
     } else if (ev.kind === "prompt_answered" || ev.kind === "prompt_dismissed") {
       const resolvedStatus = ev.kind === "prompt_answered" ? "answered" : "dismissed";
       const targetId = (ev.text || "").trim();

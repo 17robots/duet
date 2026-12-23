@@ -1,7 +1,7 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { resolveAssetUrl } from "./api";
 import { AuthorizedImage } from "./AuthorizedImage";
-import { IconBookmark, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
+import { IconBookmark, IconBranch, IconCheck, IconCopy, IconEdit, IconLink, IconPaperclip } from "./icons";
 import { RichText } from "./markdown";
 import { type ParsedAttachment, parseUserMessage } from "./MentionMenu";
 
@@ -63,6 +63,7 @@ export function UserMessageBubble(props: {
   attachments?: ParsedAttachment[];
   copyLink?: string;
   onOpenFile?: (path: string, line: number) => void;
+  onOpenThread?: (runId: string) => void;
   onOpenImage?: (src: string, alt?: string) => void;
   onSaveSnippet?: (name: string, body: string) => void;
   hasCodeCheckpoint?: boolean;
@@ -101,6 +102,13 @@ export function UserMessageBubble(props: {
             return false;
           }
           if (x.kind === "file" && y.kind === "file" && (x.path !== y.path || x.label !== y.label)) {
+            return false;
+          }
+          if (
+            x.kind === "thread" &&
+            y.kind === "thread" &&
+            (x.runId !== y.runId || x.title !== y.title || x.workspace !== y.workspace)
+          ) {
             return false;
           }
           if (x.kind === "skill" && y.kind === "skill" && (x.name !== y.name || x.label !== y.label)) {
@@ -186,6 +194,27 @@ export function UserMessageBubble(props: {
                         >
                           <span class="msg-att-sym">@</span>
                           <span class="msg-att-name">{f.label}</span>
+                        </button>
+                      );
+                    })()}
+                  </Show>
+                  <Show when={att.kind === "thread"}>
+                    {(() => {
+                      const th = att as Extract<ParsedAttachment, { kind: "thread" }>;
+                      const wsHint = th.workspace ? ` (${th.workspace === "home" ? "Home" : `/${th.workspace}`})` : "";
+                      return (
+                        <button
+                          type="button"
+                          class="msg-att-chip msg-att-thread"
+                          title={`Open referenced thread: ${th.title}${wsHint}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (th.runId) props.onOpenThread?.(th.runId);
+                          }}
+                        >
+                          <IconBranch size={11} />
+                          <span class="msg-att-name">{th.label}</span>
+                          <span class="msg-att-meta" aria-hidden="true">↗</span>
                         </button>
                       );
                     })()}

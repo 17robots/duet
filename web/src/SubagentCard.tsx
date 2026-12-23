@@ -153,6 +153,7 @@ export function SubagentCard(props: SubagentCardProps) {
   const statusCls = () => {
     const s = run().status;
     if (s === "running") return "running";
+    if (s === "waiting_input" || s === "waiting_approval") return "warn";
     if (s === "completed") return "ok";
     if (s === "failed" || s === "rejected") return "err";
     return "muted";
@@ -161,6 +162,8 @@ export function SubagentCard(props: SubagentCardProps) {
   const statusLabel = () => {
     const s = run().status;
     if (s === "running") return "Live";
+    if (s === "waiting_input") return "Input";
+    if (s === "waiting_approval") return "Approval";
     if (s === "completed") return "Done";
     if (s === "failed") return "Failed";
     if (s === "cancelled") return "Stopped";

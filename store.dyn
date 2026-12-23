@@ -1468,6 +1468,7 @@ fn intern_event_kind(kind: str) str {
     "rate_limited" => return "rate_limited"
     "config_reloaded" => return "config_reloaded"
     "prompt_created" => return "prompt_created"
+    "prompt_needed" => return "prompt_needed"
     "prompt_answered" => return "prompt_answered"
     "prompt_dismissed" => return "prompt_dismissed"
     _ => return ""

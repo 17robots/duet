@@ -179,9 +179,10 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
     .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
     // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
     .replace(
-      /<(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
+      /<(?:duet_context|side_chat|referenced_thread|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|referenced_thread|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
       "",
     )
+    .replace(/<referenced_thread\b[^>]*\/>/gi, "")
     .replace(/<\/?USER_REQUEST>/gi, "")
     .replace(
       /<(?:command-message|command-name|command-args)\b[^>]*>([^<]*)<\/(?:command-message|command-name|command-args)>/gi,

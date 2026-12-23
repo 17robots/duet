@@ -879,6 +879,10 @@ fn is_blocked_inherited_env_entry(entry: str) bool {
   // Always strip Duet internal secrets and common cloud/database/bot credentials
   // so prompt-injected agents & shell steps cannot read unrelated host secrets.
   return name == "CLAUDECODE" ||
+    name == "DUET_RUN_ID" ||
+    name == "DUET_URL" ||
+    name == "DUET_PERM_POLICY" ||
+    name == "DUET_DANGEROUS_GUARD" ||
     name == "DUET_RELAY_SECRET" ||
     name == "DUET_UI_SESSION" ||
     name == "AWS_SECRET_ACCESS_KEY" ||
