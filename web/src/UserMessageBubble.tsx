@@ -12,7 +12,7 @@ function hasRichMarkdown(text: string): boolean {
   if (/(?:^|\n)\s*(?:#{1,4}|>)\s+\S/.test(text)) return true;
   if (/`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/.test(text)) return true;
   if (/(?:^|[\s(])\*[^\s*\n][^*\n]*\*(?=[\s).,!?:;]|$)/.test(text)) return true;
-  if (/\[[^\]\n]+\]\(https?:\/\/[^)\n]+\)/.test(text)) return true;
+  if (/!?\[[^\]\n]*\]\([^)\n]+\)/.test(text)) return true;
   return false;
 }
 
@@ -379,6 +379,7 @@ export function UserMessageBubble(props: {
                 <RichText
                   text={parsed().text}
                   onOpenFile={props.onOpenFile ? (p, l) => props.onOpenFile?.(p, l ?? 1) : undefined}
+                  onPreviewImage={props.onOpenImage ? (url, alt) => props.onOpenImage?.(url, alt) : undefined}
                 />
               </div>
             </Show>

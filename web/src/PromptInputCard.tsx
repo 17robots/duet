@@ -48,6 +48,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const [confirmNote, setConfirmNote] = createSignal<Record<string, string>>({});
   const [revealSecret, setRevealSecret] = createSignal<Record<string, boolean>>({});
   const [submitting, setSubmitting] = createSignal(false);
+  const [submitError, setSubmitError] = createSignal("");
   const [localDone, setLocalDone] = createSignal<"pending" | "answered" | "dismissed">("pending");
   const [localAnswers, setLocalAnswers] = createSignal<Record<string, unknown> | null>(null);
   const [answeredExpanded, setAnsweredExpanded] = createSignal(false);
@@ -58,6 +59,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
     () => {
       const s = spec();
       setStepIdx(0);
+      setSubmitError("");
       setLocalDone("pending");
       setLocalAnswers(null);
       setRevealSecret({});
@@ -128,6 +130,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
     const finalAns: Record<string, unknown> = { [q.id]: value };
     const formatted = formatAnswersMarkdown(questions(), finalAns, secret);
     setSubmitting(true);
+    setSubmitError("");
     try {
       await props.onSubmit(finalAns, formatted);
       if (secret) {
@@ -140,6 +143,8 @@ export function PromptInputCard(props: PromptInputCardProps) {
         setLocalAnswers(finalAns);
       }
       setLocalDone("answered");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Failed to submit decision");
     } finally {
       setSubmitting(false);
     }
@@ -190,6 +195,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
     const finalAns = buildFinalAnswers();
     const formatted = formatAnswersMarkdown(questions(), finalAns, secret);
     setSubmitting(true);
+    setSubmitError("");
     try {
       await props.onSubmit(finalAns, formatted);
       if (secret) {
@@ -206,6 +212,8 @@ export function PromptInputCard(props: PromptInputCardProps) {
         setLocalAnswers(finalAns);
       }
       setLocalDone("answered");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Failed to submit response");
     } finally {
       setSubmitting(false);
     }
@@ -214,9 +222,12 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const handleDismiss = async () => {
     if (submitting()) return;
     setSubmitting(true);
+    setSubmitError("");
     try {
       await props.onDismiss?.();
       setLocalDone("dismissed");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Failed to dismiss prompt");
     } finally {
       setSubmitting(false);
     }
@@ -724,6 +735,23 @@ export function PromptInputCard(props: PromptInputCardProps) {
               )}
             </Show>
 
+            <Show when={submitError()}>
+              <div
+                class="turn-error"
+                style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"
+              >
+                <span>{submitError()}</span>
+                <Show when={/reload|session|403/i.test(submitError())}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => window.location.reload()}
+                  >
+                    Reload page
+                  </button>
+                </Show>
+              </div>
+            </Show>
             {/* Footer Controls */}
             <Show when={props.helperNote}>
               <div class="prompt-card-desc" style="margin-top: 8px; opacity: 0.8;">

@@ -32,6 +32,20 @@ describe("keybinds", () => {
     expect("toggleRail" in map).toBe(false);
   });
 
+  test("default column navigation uses Alt+H/L (not Alt+ArrowLeft/Right) unless explicitly rebound", () => {
+    const map = defaultKeybinds();
+    expect(matchesAction(fakeKeyEvent({ key: "h", code: "KeyH", altKey: true }), "focusLeft", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "l", code: "KeyL", altKey: true }), "focusRight", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), "focusLeft", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true }), "focusRight", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true, shiftKey: true }), "moveColLeft", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true, shiftKey: true }), "moveColRight", map)).toBe(false);
+
+    const custom = { ...map, focusLeft: "Alt+Left", focusRight: "Alt+Right" };
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), "focusLeft", custom)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true }), "focusRight", custom)).toBe(true);
+  });
+
   test("formatChord returns clean readable chord label", () => {
     expect(formatChord("Alt+O")).toBe("Alt+O");
     expect(formatChord("")).toBe("Unassigned");

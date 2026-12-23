@@ -1,4 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
+import { Portal } from "@solidjs/web";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import {
@@ -705,14 +706,55 @@ function createMediaEmbedEl(url: string, label?: string): HTMLElement | null {
   return null;
 }
 
+const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|avif|bmp|ico)(?:[?#][^\s"<>]*)?$/i;
+const DUET_UPLOAD_PATH_RE =
+  /(?:^|\/)\.duet\/uploads\/([A-Za-z0-9._-]+\.(?:png|jpe?g|webp|gif|svg|avif|bmp|ico))$/i;
+
+function rewriteLocalImageSrc(rawSrc: string, baseDir?: string): string | null {
+  const s = (rawSrc || "").trim();
+  if (!s) return null;
+  if (/^(?:https?|data|blob|javascript|mailto):/i.test(s)) return null;
+  if (s.startsWith("/api/") || /^\/[\\/]/.test(s)) return null;
+
+  let decoded = s;
+  try {
+    decoded = decodeURIComponent(s);
+  } catch {
+    // Keep raw src if malformed percent-encoding
+  }
+  if (/^file:\/\//i.test(decoded)) {
+    decoded = decoded.replace(/^file:\/\//i, "");
+    if (decoded.startsWith("localhost/")) decoded = decoded.slice("localhost".length);
+  }
+  const cleanPath = decoded.split(/[?#]/)[0];
+  if (!cleanPath || !LOCAL_IMAGE_EXT_RE.test(cleanPath)) return null;
+
+  const uploadMatch = cleanPath.match(DUET_UPLOAD_PATH_RE);
+  if (uploadMatch && uploadMatch[1]) {
+    return `/api/uploads/${uploadMatch[1]}`;
+  }
+  const dir = (baseDir || "").trim();
+  if (!dir) return null;
+  return api.fileRawUrl(dir, cleanPath);
+}
+
 function renderProseHtml(
   md: string,
   linkifyFiles: boolean,
   linkifyThreads = false,
   skipCache = false,
+  imageBaseDir = "",
 ): string {
   const mathOn = isMathEnabled();
-  const key = (linkifyFiles ? "1" : "0") + (linkifyThreads ? "1" : "0") + (mathOn ? "1:" : "0:") + md;
+  const hasImageSyntax = md.includes("![") || /<img\b/i.test(md);
+  const dirKey = hasImageSyntax ? imageBaseDir : "";
+  const key =
+    (linkifyFiles ? "1" : "0") +
+    (linkifyThreads ? "1" : "0") +
+    (mathOn ? "1:" : "0:") +
+    dirKey +
+    ":" +
+    md;
   const cached = proseHtmlCache.get(key);
   if (cached !== undefined) {
     proseHtmlCache.delete(key);
@@ -726,6 +768,21 @@ function renderProseHtml(
   const effectiveSkipCache = skipCache || mathPending;
 
   let raw = marked.parse(mdWithMathTokens, { async: false }) as string;
+
+  // Rewrite local/workspace/.duet/uploads/file:// image sources to Duet API endpoints BEFORE DOMPurify runs
+  // (DOMPurify strips file:// schemes and unknown non-/api paths would otherwise fall through to index.html).
+  if (raw.includes("<img")) {
+    raw = raw.replace(
+      /(<img\b[^>]*?\bsrc=")([^"]+)(")/gi,
+      (full, pre: string, rawSrc: string, post: string) => {
+        const decodedSrc = decodeHtmlEntities(rawSrc);
+        const rewritten = rewriteLocalImageSrc(decodedSrc, imageBaseDir);
+        if (!rewritten) return full;
+        const escaped = rewritten.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+        return `${pre}${escaped}${post}`;
+      },
+    );
+  }
 
   // Extract trusted thread/subagent and local file links as opaque tokens BEFORE DOMPurify runs
   // so DOMPurify strips ALL untrusted data-* attributes (ALLOW_DATA_ATTR: false) and cannot be spoofed.
@@ -1069,8 +1126,9 @@ function renderProseHtml(
       img.setAttribute("decoding", "async");
     } else if (isApiMediaPath(src)) {
       const resolved = resolveAssetUrl(src);
+      const isSvgApi = /\.svg(?:[?#]|$)/i.test(resolved);
       img.setAttribute("data-full-src", resolved);
-      if (needsAuthorizedFetch(resolved)) {
+      if (needsAuthorizedFetch(resolved) || isSvgApi) {
         img.removeAttribute("src");
         img.setAttribute("data-auth-src", resolved);
       } else {
@@ -1233,85 +1291,87 @@ function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
   );
 
   return (
-    <div
-      class="modal-backdrop lightbox-backdrop"
-      style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.88);display:flex;align-items:center;justify-content:center;padding:20px;"
-      onMouseDown={() => props.onClose()}
-    >
+    <Portal mount={document.body}>
       <div
-        class="lightbox-frame"
-        style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
-        onMouseDown={(e) => e.stopPropagation()}
+        class="modal-backdrop lightbox-backdrop"
+        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.88);display:flex;align-items:center;justify-content:center;padding:20px;"
+        onMouseDown={() => props.onClose()}
       >
         <div
-          class="lightbox-head"
-          style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
-        >
-          <span class="lightbox-title" style="font-weight:600;font-size:13px;">
-            Mermaid Diagram
-          </span>
-          <span class="spacer" />
-          <button
-            type="button"
-            class="mini-btn"
-            onClick={() => setScale((s) => clampScale(s / 1.2))}
-            title="Zoom out (-)"
-          >
-            −
-          </button>
-          <span style="font-size:11.5px;min-width:44px;text-align:center;color:var(--text-soft);">
-            {Math.round(scale() * 100)}%
-          </span>
-          <button
-            type="button"
-            class="mini-btn"
-            onClick={() => setScale((s) => clampScale(s * 1.2))}
-            title="Zoom in (+)"
-          >
-            +
-          </button>
-          <button type="button" class="mini-btn" onClick={resetView} title="Reset zoom & pan (0)">
-            Reset
-          </button>
-          <button type="button" class="settings-close-btn" onClick={() => props.onClose()} title="Close (Esc)">
-            ×
-          </button>
-        </div>
-        <div
-          style={`flex:1;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background:#0c0e13;`}
-          onWheel={(e) => {
-            e.preventDefault();
-            const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-            setScale((s) => clampScale(s * factor));
-          }}
-          onPointerDown={(e) => {
-            setDragging(true);
-            const cur = offset();
-            dragStart = { x: e.clientX, y: e.clientY, ox: cur.x, oy: cur.y };
-            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            if (!dragging()) return;
-            setOffset({
-              x: dragStart.ox + (e.clientX - dragStart.x),
-              y: dragStart.oy + (e.clientY - dragStart.y),
-            });
-          }}
-          onPointerUp={(e) => {
-            setDragging(false);
-            try {
-              (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-            } catch {}
-          }}
+          class="lightbox-frame"
+          style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+          onMouseDown={(e) => e.stopPropagation()}
         >
           <div
-            class="md-diagram-svg"
-            style={`transform:translate(${offset().x}px, ${offset().y}px) scale(${scale()});transform-origin:center center;`}
-            innerHTML={props.svg}
-          />
+            class="lightbox-head"
+            style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
+          >
+            <span class="lightbox-title" style="font-weight:600;font-size:13px;">
+              Mermaid Diagram
+            </span>
+            <span class="spacer" />
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => setScale((s) => clampScale(s / 1.2))}
+              title="Zoom out (-)"
+            >
+              −
+            </button>
+            <span style="font-size:11.5px;min-width:44px;text-align:center;color:var(--text-soft);">
+              {Math.round(scale() * 100)}%
+            </span>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => setScale((s) => clampScale(s * 1.2))}
+              title="Zoom in (+)"
+            >
+              +
+            </button>
+            <button type="button" class="mini-btn" onClick={resetView} title="Reset zoom & pan (0)">
+              Reset
+            </button>
+            <button type="button" class="settings-close-btn" onClick={() => props.onClose()} title="Close (Esc)">
+              ×
+            </button>
+          </div>
+          <div
+            style={`flex:1;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background:#0c0e13;`}
+            onWheel={(e) => {
+              e.preventDefault();
+              const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+              setScale((s) => clampScale(s * factor));
+            }}
+            onPointerDown={(e) => {
+              setDragging(true);
+              const cur = offset();
+              dragStart = { x: e.clientX, y: e.clientY, ox: cur.x, oy: cur.y };
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              if (!dragging()) return;
+              setOffset({
+                x: dragStart.ox + (e.clientX - dragStart.x),
+                y: dragStart.oy + (e.clientY - dragStart.y),
+              });
+            }}
+            onPointerUp={(e) => {
+              setDragging(false);
+              try {
+                (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+              } catch {}
+            }}
+          >
+            <div
+              class="md-diagram-svg"
+              style={`transform:translate(${offset().x}px, ${offset().y}px) scale(${scale()});transform-origin:center center;`}
+              innerHTML={props.svg}
+            />
+          </div>
         </div>
       </div>
-    </div>
+    </Portal>
   );
 }
 
@@ -1323,9 +1383,9 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
   const [fullscreen, setFullscreen] = createSignal(false);
 
   createEffect(
-    () => ({ code: props.code.trim(), closed: props.closed }),
-    ({ code, closed }) => {
-      if (!code || !closed) return;
+    () => (props.closed ? props.code.trim() : ""),
+    (code) => {
+      if (!code) return;
       const unsafeMsg = isUnsafeMermaid(code);
       if (unsafeMsg) {
         setSvg("");
@@ -1502,6 +1562,7 @@ function CodeBlock(props: {
   text: string;
   closed?: boolean;
   onRunInTerminal?: (cmd: string) => void;
+  onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
 }) {
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
@@ -1591,7 +1652,11 @@ function CodeBlock(props: {
           when={!htmlPreviewOpen()}
           fallback={
             <Loading fallback={null}>
-              <HtmlRenderCard title="HTML Preview" html={props.text} />
+              <HtmlRenderCard
+                title="HTML Preview"
+                html={props.text}
+                onPreviewImage={props.onPreviewImage}
+              />
             </Loading>
           }
         >
@@ -1734,13 +1799,20 @@ function ProseSegment(props: {
   text: string;
   hasFileOpener: boolean;
   hasThreadOpener: boolean;
+  imageBaseDir?: string;
   skipCache?: boolean;
   onClick: (e: MouseEvent) => void;
 }) {
   let containerRef: HTMLDivElement | undefined;
   const html = createMemo(() => {
     if (hasMathSyntax(props.text)) void katexReady();
-    return renderProseHtml(props.text, props.hasFileOpener, props.hasThreadOpener, Boolean(props.skipCache));
+    return renderProseHtml(
+      props.text,
+      props.hasFileOpener,
+      props.hasThreadOpener,
+      Boolean(props.skipCache),
+      props.imageBaseDir || "",
+    );
   });
 
   createEffect(
@@ -1770,7 +1842,8 @@ function ProseSegment(props: {
       const byUrl = new Map<string, Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>>();
       for (const el of mediaEls) {
         const authSrc = (el.getAttribute("data-auth-src") || "").trim();
-        if (!authSrc || !needsAuthorizedFetch(authSrc)) continue;
+        const isSvg = /\.svg(?:[?#]|$)/i.test(authSrc);
+        if (!authSrc || (!needsAuthorizedFetch(authSrc) && !isSvg)) continue;
         const list = byUrl.get(authSrc);
         if (list) list.push(el);
         else byUrl.set(authSrc, [el]);
@@ -1816,8 +1889,9 @@ export function RichText(props: {
   onOpenPr?: (pr: PrReference) => void;
   embedPrs?: PrReference[];
   embedPrDir?: string;
+  imageBaseDir?: string;
   activePrKey?: string;
-  onPreviewImage?: (url: string, alt: string) => void;
+  onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
   onRunInTerminal?: (cmd: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void;
   onToggleCheckbox?: (index: number, checked: boolean, text: string) => void;
@@ -1827,26 +1901,83 @@ export function RichText(props: {
   const [showSource, setShowSource] = createSignal(Boolean(props.defaultShowSource));
   const [sourceCopied, setSourceCopied] = createSignal(false);
 
-  const segments = createMemo(() => splitSegments(props.text, Boolean(props.streaming)));
-  // Anchor each PR owned by this turn right below the exact markdown paragraph where it first appears
-  const prPlacementBySegIdx = createMemo(() => {
-    const map = new Map<number, PrReference[]>();
-    const prs = props.embedPrs;
-    if (!prs || prs.length === 0 || !props.onOpenPr) return map;
-    const segs = segments();
-    for (const pr of prs) {
-      const needle = `${pr.repo.toLowerCase()}/pull/${pr.number}`;
-      for (let i = 0; i < segs.length; i++) {
-        if (segs[i].text.toLowerCase().includes(needle)) {
-          const list = map.get(i) ?? [];
-          list.push(pr);
-          map.set(i, list);
-          break;
-        }
+  // Structural sharing across streaming chunks so unchanged completed paragraphs,
+  // code blocks, SVGs, and Mermaid diagrams retain identical Segment object references
+  // and do zero reactive work during 30Hz token streaming.
+  const segments = createMemo<Segment[]>((prev) => {
+    const next = splitSegments(props.text, Boolean(props.streaming));
+    if (!prev || prev.length === 0) return next;
+    let allSame = prev.length === next.length;
+    for (let i = 0; i < next.length; i++) {
+      const p = prev[i];
+      const n = next[i];
+      if (
+        p &&
+        p.kind === n.kind &&
+        p.text === n.text &&
+        (p.kind === "markdown" || (n.kind === "code" && p.lang === n.lang && p.closed === n.closed))
+      ) {
+        next[i] = p;
+      } else {
+        allSame = false;
       }
     }
-    return map;
+    return allSame ? prev : next;
   });
+  const segmentCount = createMemo(() => segments().length);
+  const resolvedImageBaseDir = () => props.imageBaseDir || props.embedPrDir || "";
+
+  const triggerPreviewImage = (
+    url: string,
+    alt: string,
+    images?: string[],
+    initialIndex?: number,
+  ) => {
+    if (props.onPreviewImage) {
+      props.onPreviewImage(url, alt, images, initialIndex);
+    } else if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("duet:preview-image", {
+          detail: { url, name: alt, images, initialIndex },
+        }),
+      );
+    }
+  };
+
+  // Anchor each PR owned by this turn right below the exact markdown paragraph where it first appears
+  const prPlacementBySegIdx = createMemo<Map<number, PrReference[]>>(
+    () => {
+      const map = new Map<number, PrReference[]>();
+      const prs = props.embedPrs;
+      if (!prs || prs.length === 0 || !props.onOpenPr) return map;
+      const segs = segments();
+      for (const pr of prs) {
+        const needle = `${pr.repo.toLowerCase()}/pull/${pr.number}`;
+        for (let i = 0; i < segs.length; i++) {
+          if (segs[i].text.toLowerCase().includes(needle)) {
+            const list = map.get(i) ?? [];
+            list.push(pr);
+            map.set(i, list);
+            break;
+          }
+        }
+      }
+      return map;
+    },
+    {
+      equals: (a, b) => {
+        if (a.size !== b.size) return false;
+        for (const [k, listA] of a) {
+          const listB = b.get(k);
+          if (!listB || listA.length !== listB.length) return false;
+          for (let i = 0; i < listA.length; i++) {
+            if (listA[i] !== listB[i]) return false;
+          }
+        }
+        return true;
+      },
+    },
+  );
 
   const allowToggle = () => {
     if (props.mono) return false;
@@ -1928,24 +2059,44 @@ export function RichText(props: {
       return;
     }
     const img = target.closest("img") as HTMLImageElement | null;
-    if (img && props.onPreviewImage) {
+    if (img) {
       e.preventDefault();
       e.stopPropagation();
-      const fullAttr = img.getAttribute("data-full-src") || "";
       const targetUrl = getApiTarget()?.url || "";
-      const trustedFull =
-        UPLOAD_THUMB_IMG_RE.test(fullAttr) ||
-        fullAttr.startsWith("/api/uploads/") ||
-        fullAttr.startsWith("/api/files/raw") ||
-        (targetUrl !== "" &&
-          (fullAttr.startsWith(`${targetUrl}/api/uploads/`) ||
-            fullAttr.startsWith(`${targetUrl}/api/files/raw`)))
-          ? fullAttr
-          : "";
-      const rawCandidate = trustedFull || img.getAttribute("data-auth-src") || img.getAttribute("src") || "";
-      const safeUrl = safeImageUrl(rawCandidate);
+      const extractSafeImgUrl = (el: HTMLImageElement): string | null => {
+        const fullAttr = el.getAttribute("data-full-src") || "";
+        const trustedFull =
+          UPLOAD_THUMB_IMG_RE.test(fullAttr) ||
+          fullAttr.startsWith("/api/uploads/") ||
+          fullAttr.startsWith("/api/files/raw") ||
+          (targetUrl !== "" &&
+            (fullAttr.startsWith(`${targetUrl}/api/uploads/`) ||
+              fullAttr.startsWith(`${targetUrl}/api/files/raw`)))
+            ? fullAttr
+            : "";
+        const rawCandidate =
+          trustedFull || el.getAttribute("data-auth-src") || el.getAttribute("src") || "";
+        return safeImageUrl(rawCandidate);
+      };
+      const safeUrl = extractSafeImgUrl(img);
       if (safeUrl) {
-        props.onPreviewImage(safeUrl, img.alt || "Image");
+        const proseRoot = img.closest(".md-prose");
+        const gallery: string[] = [];
+        let clickedIdx = 0;
+        if (proseRoot) {
+          for (const candidate of Array.from(proseRoot.querySelectorAll("img"))) {
+            const u = extractSafeImgUrl(candidate);
+            if (!u) continue;
+            if (candidate === img) clickedIdx = gallery.length;
+            gallery.push(u);
+          }
+        }
+        triggerPreviewImage(
+          safeUrl,
+          img.alt || "Image",
+          gallery.length > 1 ? gallery : undefined,
+          gallery.length > 1 ? clickedIdx : undefined,
+        );
       }
       return;
     }
@@ -2049,7 +2200,8 @@ export function RichText(props: {
                       text={seg().text}
                       hasFileOpener={Boolean(props.onOpenFile)}
                       hasThreadOpener={Boolean(props.onOpenThreadRef)}
-                      skipCache={Boolean(props.streaming) && idx === segments().length - 1}
+                      imageBaseDir={resolvedImageBaseDir()}
+                      skipCache={Boolean(props.streaming) && idx === segmentCount() - 1}
                       onClick={handleProseClick}
                     />
                   }
@@ -2084,6 +2236,7 @@ export function RichText(props: {
                                       text={cs().text}
                                       closed={cs().closed}
                                       onRunInTerminal={props.onRunInTerminal}
+                                      onPreviewImage={triggerPreviewImage}
                                     />
                                   }
                                 >
@@ -2100,7 +2253,11 @@ export function RichText(props: {
                               }
                             >
                               <Loading fallback={null}>
-                                <HtmlRenderCard title="Interactive HTML" html={cs().text} />
+                                <HtmlRenderCard
+                                  title="Interactive HTML"
+                                  html={cs().text}
+                                  onPreviewImage={triggerPreviewImage}
+                                />
                               </Loading>
                             </Show>
                           }

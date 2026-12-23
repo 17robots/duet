@@ -122,10 +122,10 @@ export interface StripArrowScrollCheck {
 
 /**
  * Plain Left/Right Arrow keys should never natively scroll the horizontal `.ws-strip`
- * over to an adjacent chat column (explicit horizontal navigation uses Alt+Arrows /
- * Alt+H/L / Ctrl+1..9 / Shift+Wheel / touch swipe). Allow arrows inside text inputs,
- * terminals, ARIA horizontal widgets, or inner horizontally scrollable code/diff blocks
- * that still have room to scroll in that direction.
+ * over to an adjacent chat column (explicit horizontal navigation uses configured keybinds
+ * like Alt+H/L, Ctrl+1..9, Shift+Wheel, or touch swipe). Allow arrows inside text inputs,
+ * terminals, code editors, ARIA horizontal widgets, or inner horizontally scrollable
+ * code/diff blocks that still have room to scroll in that direction.
  */
 export function shouldPreventStripArrowScroll(c: StripArrowScrollCheck): boolean {
   if (c.defaultPrevented) return false;
@@ -141,7 +141,11 @@ const NON_ARROW_INPUT_TYPES = new Set(["checkbox", "button", "submit", "reset", 
 export function isStripArrowEventInEditableOrWidget(target: EventTarget | null): boolean {
   const el = target instanceof Element ? (target as HTMLElement) : null;
   if (!el) return false;
-  if (el.closest("textarea, select, [contenteditable=''], [contenteditable='true'], .xterm, .xterm-screen")) {
+  if (
+    el.closest(
+      "textarea, select, [contenteditable=''], [contenteditable='true'], .xterm, .xterm-screen, .cm-editor, .monaco-editor, .cu-pane",
+    )
+  ) {
     return true;
   }
   const input = el.closest("input") as HTMLInputElement | null;
@@ -160,11 +164,19 @@ export function isStripArrowEventInEditableOrWidget(target: EventTarget | null):
 
 export function hasInnerHorizontalScrollRoom(
   target: EventTarget | null,
-  stripEl: HTMLElement,
+  stripEl: HTMLElement | null,
   direction: "ArrowLeft" | "ArrowRight",
 ): boolean {
-  let cur: HTMLElement | null = target instanceof HTMLElement ? target : null;
-  while (cur && cur !== stripEl) {
+  let cur: HTMLElement | null =
+    target instanceof HTMLElement
+      ? target
+      : target instanceof Element
+        ? target.parentElement
+        : null;
+  while (cur && cur !== stripEl && cur !== document.body && cur !== document.documentElement) {
+    if (cur.classList.contains("ws-strip") || cur.classList.contains("ws-strip-warm")) {
+      return false;
+    }
     if (cur.scrollWidth > cur.clientWidth + 1) {
       const ox = getComputedStyle(cur).overflowX;
       if (ox === "auto" || ox === "scroll") {

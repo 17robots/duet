@@ -337,6 +337,8 @@ export function AppModalsDock() {
             <ImageLightboxModal
               url={img().url}
               name={img().name}
+              images={img().images}
+              initialIndex={img().initialIndex}
               onClose={() => app.setLightboxImage(null)}
               onOpenInPane={(url, name) => app.spawnImageColumn(url, name)}
               onError={(msg) => app.showError(msg)}
@@ -467,6 +469,8 @@ export function AppModalsDock() {
         visible={app.reconnectVisible()}
         queuedCount={app.reconnectQueuedCount()}
         onRetryNow={() => app.retryReconnect()}
+        serverUpdated={app.serverUpdated()}
+        onReload={() => window.location.reload()}
       />
 
       {/* Floating Right-Click Context Menu */}

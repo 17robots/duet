@@ -116,8 +116,8 @@ export interface AppContextValue {
   setSettingsTab: Setter<SettingsTabId>;
   broadcastOpen: Accessor<boolean>;
   setBroadcastOpen: Setter<boolean>;
-  lightboxImage: Accessor<{ url: string; name: string } | null>;
-  setLightboxImage: Setter<{ url: string; name: string } | null>;
+  lightboxImage: Accessor<{ url: string; name: string; images?: string[]; initialIndex?: number } | null>;
+  setLightboxImage: Setter<{ url: string; name: string; images?: string[]; initialIndex?: number } | null>;
   usageDashOpen: Accessor<boolean>;
   setUsageDashOpen: Setter<boolean>;
   prInboxOpen: Accessor<boolean>;
@@ -133,6 +133,7 @@ export interface AppContextValue {
   reconnectVisible: Accessor<boolean>;
   reconnectQueuedCount: Accessor<number>;
   retryReconnect: () => void;
+  serverUpdated: Accessor<boolean>;
   ctxMenu: Accessor<ContextMenuState | null>;
   setCtxMenu: Setter<ContextMenuState | null>;
   pointerDrag: Accessor<PointerDragGhost | null>;

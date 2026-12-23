@@ -365,6 +365,8 @@ function TerminalSlot(props: {
   let termInstance: Terminal | null = null;
   let searchInstance: SearchAddon | null = null;
   let reconnectStreamFn: (() => void) | null = null;
+  let ensureStreamFn: (() => void) | null = null;
+  let disconnectStreamFn: (() => void) | null = null;
   let syncSizeFn: ((immediate?: boolean) => void) | null = null;
   const [streamDisconnected, setStreamDisconnected] = createSignal(false);
 
@@ -379,6 +381,14 @@ function TerminalSlot(props: {
       let pendingOut = "";
       let writeRafId = 0;
       let exitedEarly = false;
+      let lastByteCursor = "";
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearRetryTimer = () => {
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+      };
       const flushOutput = () => {
         if (writeRafId) {
           cancelAnimationFrame(writeRafId);
@@ -395,61 +405,92 @@ function TerminalSlot(props: {
 
       let consecutiveErrors = 0;
       let activeStream: { close: () => void } | null = null;
+      const disconnectStream = () => {
+        clearRetryTimer();
+        activeStream?.close();
+        activeStream = null;
+      };
       const connectStream = () => {
-        if (disposed || props.split.exited) return;
+        if (disposed || props.split.exited || !props.visible) return;
+        clearRetryTimer();
         activeStream?.close();
         consecutiveErrors = 0;
         setStreamDisconnected(false);
-        const stream = openEventStream(`/api/terminals/${encodeURIComponent(termId)}/stream`, {
-          events: ["data", "exit"],
-          onOpen: () => {
-            consecutiveErrors = 0;
-            if (!disposed) setStreamDisconnected(false);
-          },
-          onMessage: (event, data) => {
-            consecutiveErrors = 0;
-            if (!disposed && streamDisconnected()) setStreamDisconnected(false);
-            if (event === "exit") {
-              if (termInstance) {
-                flushOutput();
-                if (!disposed) setStreamDisconnected(false);
-                props.onExited();
-              } else {
-                exitedEarly = true;
-              }
-              stream.close();
-              return;
-            }
-            if (event === "data") {
-              try {
-                const parsed = JSON.parse(data) as { data: string };
-                if (!parsed.data) return;
-                pendingOut += parsed.data;
-                if (!termInstance) return;
-                if (pendingOut.length >= 32768) {
+        const afterQs = lastByteCursor ? `?after=${encodeURIComponent(lastByteCursor)}` : "";
+        const stream = openEventStream(
+          `/api/terminals/${encodeURIComponent(termId)}/stream${afterQs}`,
+          {
+            events: ["data", "exit"],
+            onOpen: () => {
+              consecutiveErrors = 0;
+              if (!disposed) setStreamDisconnected(false);
+            },
+            onMessage: (event, data, evId) => {
+              consecutiveErrors = 0;
+              if (evId) lastByteCursor = evId;
+              if (!disposed && streamDisconnected()) setStreamDisconnected(false);
+              if (event === "exit") {
+                if (termInstance) {
                   flushOutput();
-                } else if (!writeRafId) {
-                  writeRafId = requestAnimationFrame(flushOutput);
+                  if (!disposed) setStreamDisconnected(false);
+                  props.onExited();
+                } else {
+                  exitedEarly = true;
                 }
-              } catch {
-                // Ignore malformed chunk
+                stream.close();
+                return;
               }
-            }
-          },
-          onError: () => {
-            consecutiveErrors += 1;
-            if (disposed || props.split.exited || consecutiveErrors >= 6) {
-              stream.close();
-              if (!disposed && !props.split.exited) {
-                setStreamDisconnected(true);
+              if (event === "data") {
+                try {
+                  const parsed = JSON.parse(data) as { data: string };
+                  if (!parsed.data) return;
+                  pendingOut += parsed.data;
+                  if (!termInstance) return;
+                  if (pendingOut.length >= 32768) {
+                    flushOutput();
+                  } else if (!writeRafId) {
+                    writeRafId = requestAnimationFrame(flushOutput);
+                  }
+                } catch {
+                  // Ignore malformed chunk
+                }
               }
-            }
+            },
+            onError: () => {
+              consecutiveErrors += 1;
+              if (disposed || props.split.exited || consecutiveErrors >= 6) {
+                stream.close();
+                activeStream = null;
+                if (!disposed && !props.split.exited) {
+                  setStreamDisconnected(true);
+                  // Auto-retry slowly while visible instead of staying permanently dead
+                  if (props.visible && retryTimer === null) {
+                    retryTimer = setTimeout(() => {
+                      retryTimer = null;
+                      if (!disposed && !props.split.exited && props.visible && !activeStream) {
+                        connectStream();
+                      }
+                    }, 10_000);
+                  }
+                }
+              }
+            },
           },
-        });
+        );
         activeStream = stream;
       };
+      const onMainSseReconnected = () => {
+        if (!disposed && !props.split.exited && props.visible && !activeStream) {
+          connectStream();
+        }
+      };
+      window.addEventListener("duet:sse-reconnected", onMainSseReconnected);
       reconnectStreamFn = connectStream;
-      connectStream();
+      ensureStreamFn = () => {
+        if (!activeStream) connectStream();
+      };
+      disconnectStreamFn = disconnectStream;
+      if (props.visible) connectStream();
 
       void loadXterm()
         .then(({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }) => {
@@ -733,6 +774,8 @@ function TerminalSlot(props: {
             pendingInput = "";
             pendingOut = "";
             reconnectStreamFn = null;
+            ensureStreamFn = null;
+            disconnectStreamFn = null;
             syncSizeFn = null;
             props.onRegister(termId, null);
             fileLinkDisp.dispose();
@@ -751,12 +794,16 @@ function TerminalSlot(props: {
 
       return () => {
         disposed = true;
+        clearRetryTimer();
+        window.removeEventListener("duet:sse-reconnected", onMainSseReconnected);
         if (cleanupFn) {
           cleanupFn();
         } else {
           if (writeRafId) cancelAnimationFrame(writeRafId);
           pendingOut = "";
           reconnectStreamFn = null;
+          ensureStreamFn = null;
+          disconnectStreamFn = null;
           syncSizeFn = null;
           activeStream?.close();
           activeStream = null;
@@ -765,12 +812,16 @@ function TerminalSlot(props: {
     },
   );
 
-  // Refit cleanly whenever a tab becomes visible again
+  // Open terminal SSE only while visible (frees HTTP/1.1 6-connection pool across hidden tabs & warm workspaces),
+  // and refit cleanly whenever a tab becomes visible again.
   createEffect(
-    () => props.visible,
+    () => props.visible && !props.split.exited,
     (vis) => {
       if (vis) {
+        ensureStreamFn?.();
         requestAnimationFrame(() => syncSizeFn?.(true));
+      } else {
+        disconnectStreamFn?.();
       }
     },
   );
@@ -843,6 +894,7 @@ interface TerminalSurfaceCoreProps {
   state: TerminalSurfaceState;
   onStateChange: (next: TerminalSurfaceState) => void;
   focused: boolean;
+  hidden?: boolean;
   overviewMode: boolean;
   zenFocused?: boolean;
   columnWidth?: ColumnWidthPreset;
@@ -1694,7 +1746,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                             split={split()}
                             active={tab().activeSplitId === split().info.id}
                             multiSplit={splitCount() > 1}
-                            visible={isTabVisible()}
+                            visible={isTabVisible() && !props.hidden}
                             overviewMode={props.overviewMode}
                             paneFocused={props.focused}
                             onActivate={() =>
@@ -1740,6 +1792,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
 export interface TerminalPaneProps {
   info: TerminalInfo;
   focused: boolean;
+  hidden?: boolean;
   zenFocused: boolean;
   overviewMode: boolean;
   columnWidth: ColumnWidthPreset;
@@ -1818,6 +1871,7 @@ export function TerminalPane(props: TerminalPaneProps) {
         state={surfaceState()}
         onStateChange={setSurfaceState}
         focused={props.focused}
+        hidden={props.hidden}
         overviewMode={props.overviewMode}
         zenFocused={props.zenFocused}
         columnWidth={props.columnWidth}
