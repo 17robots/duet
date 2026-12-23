@@ -4083,3 +4083,79 @@ fn test_terminal_stream_event_detection() {
     )
   }
 }
+
+fn test_has_pending_or_running_steps_large_output() {
+  region {
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed for large-output recheck test")
+      return
+    }
+    defer close_engine(eng)
+
+    big_buf := #alloc([]u8, 256 * KiB)
+    for i in 0..big_buf.len {
+      big_buf[i] = 'a'
+    }
+    big_output := strings.from_bytes(big_buf)
+
+    now := unix_ms()
+    steps: [1]StepRecord = [
+      .{
+        run_id: "run-big-recheck",
+        step_id: "s1",
+        title: "Large turn",
+        kind: "agent",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        prompt: "generate large output",
+        output: big_output,
+        status: "completed",
+        seq: 1,
+      },
+    ]
+    insert_run(eng, .{
+      id: "run-big-recheck",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Large output recheck",
+      prompt: "generate large output",
+      status: "completed",
+      cwd: ".",
+      thread_kind: "main",
+      created_at: now,
+      updated_at: now,
+    }, steps[..]) catch {
+      testing.expect(false, "insert_run failed for large-output recheck test")
+      return
+    }
+
+    testing.expect(
+      !has_pending_or_running_steps_db(eng, "run-big-recheck"),
+      "completed run with >128KiB output must return false without exceeding any region limit",
+    )
+
+    update_step_state(eng, "run-big-recheck", "s1", "pending", 1, big_output, "", false, false)
+    testing.expect(
+      has_pending_or_running_steps_db(eng, "run-big-recheck"),
+      "pending step must return true",
+    )
+
+    update_step_state(eng, "run-big-recheck", "s1", "running", 1, big_output, "", false, false)
+    testing.expect(
+      has_pending_or_running_steps_db(eng, "run-big-recheck"),
+      "running step must return true",
+    )
+
+    update_step_state(eng, "run-big-recheck", "s1", "completed", 1, big_output, "", false, true)
+    testing.expect(
+      !has_pending_or_running_steps_db(eng, "run-big-recheck"),
+      "completed step must return false again",
+    )
+  }
+}
