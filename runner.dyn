@@ -730,15 +730,17 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
 }
 
 fn has_pending_or_running_steps_db(eng: *Engine, run_id: str) bool {
-  region _chk(label: "coord.recheck", limit: 128 * KiB) {
-    st := get_run_steps(eng, run_id)
-    for s in st {
-      if s.status == "pending" || s.status == "running" {
-        return true
-      }
-    }
-  }
-  return false
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT 1 FROM run_steps WHERE run_id = ?1 AND status IN ('pending', 'running') LIMIT 1",
+  ) catch { return false }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.query(&stmt, run_id) catch { return false }
+  defer sqlite.done(&stmt)
+  return sqlite.next(&stmt) catch false
 }
 
 fn detached_run_entry(slot: *ActiveCoordinator) {
