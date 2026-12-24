@@ -100,6 +100,12 @@ import { DraftPane } from "./DraftPane";
 import { AppModalsDock } from "./AppModalsDock";
 import { attachGlobalShortcutsAndLifecycle } from "./useGlobalShortcuts";
 import {
+  hasInnerHorizontalScrollRoom,
+  isStripArrowEventInEditableOrWidget,
+  normalizeStripArrowKey,
+  shouldPreventStripArrowScroll,
+} from "./streamScroll";
+import {
   attachEventStream,
   createEventStreamSessionState,
   resetEventStreamSessionState,
@@ -9626,6 +9632,31 @@ function AppMain() {
                     focusColumn(bestId, ws, false, false, true);
                   }
                 }, 140);
+              }}
+              onKeyDown={(e) => {
+                if (!isWsActive() || overviewMode()) return;
+                const arrowKey = normalizeStripArrowKey(e);
+                if (!arrowKey) return;
+                const target = e.target;
+                const active = document.activeElement;
+                if (
+                  shouldPreventStripArrowScroll({
+                    key: arrowKey,
+                    altKey: e.altKey,
+                    ctrlKey: e.ctrlKey,
+                    metaKey: e.metaKey,
+                    shiftKey: e.shiftKey,
+                    defaultPrevented: e.defaultPrevented,
+                    inEditableOrWidget:
+                      isStripArrowEventInEditableOrWidget(target) ||
+                      isStripArrowEventInEditableOrWidget(active),
+                    hasScrollableInnerAncestor:
+                      hasInnerHorizontalScrollRoom(target, e.currentTarget, arrowKey) ||
+                      hasInnerHorizontalScrollRoom(active, e.currentTarget, arrowKey),
+                  })
+                ) {
+                  e.preventDefault();
+                }
               }}
               onWheel={(e) => {
                 if (!isWsActive()) return;

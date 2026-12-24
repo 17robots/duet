@@ -201,7 +201,7 @@ describe("shouldPreventStripArrowScroll", () => {
     ).toBe(false);
   });
 
-  test("ignores modified arrows (Alt+ArrowRight) and vertical arrows", () => {
+  test("blocks modified horizontal arrows (Alt/Ctrl/Shift+Arrow) outside inputs and ignores vertical arrows", () => {
     expect(
       shouldPreventStripArrowScroll({
         key: "ArrowRight",
@@ -211,6 +211,42 @@ describe("shouldPreventStripArrowScroll", () => {
         shiftKey: false,
         defaultPrevented: false,
         inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowLeft",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: true,
+        inEditableOrWidget: false,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: true,
         hasScrollableInnerAncestor: false,
       }),
     ).toBe(false);

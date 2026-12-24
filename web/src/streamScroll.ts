@@ -121,19 +121,26 @@ export interface StripArrowScrollCheck {
 }
 
 /**
- * Plain Left/Right Arrow keys should never natively scroll the horizontal `.ws-strip`
- * over to an adjacent chat column (explicit horizontal navigation uses configured keybinds
- * like Alt+H/L, Ctrl+1..9, Shift+Wheel, or touch swipe). Allow arrows inside text inputs,
- * terminals, code editors, ARIA horizontal widgets, or inner horizontally scrollable
+ * Left/Right Arrow keys (plain or modified when not already handled by a bound shortcut)
+ * should never natively scroll the horizontal `.ws-strip` over to an adjacent chat column
+ * (explicit horizontal navigation uses configured keybinds like Alt+H/L, Ctrl+1..9,
+ * Shift+Wheel, or touch swipe). Allow arrows inside text inputs, terminals, code editors,
+ * ARIA interactive arrow widgets, or (for unmodified arrows) inner horizontally scrollable
  * code/diff blocks that still have room to scroll in that direction.
  */
 export function shouldPreventStripArrowScroll(c: StripArrowScrollCheck): boolean {
   if (c.defaultPrevented) return false;
   if (c.key !== "ArrowLeft" && c.key !== "ArrowRight") return false;
-  if (c.altKey || c.ctrlKey || c.metaKey || c.shiftKey) return false;
   if (c.inEditableOrWidget) return false;
-  if (c.hasScrollableInnerAncestor) return false;
+  const hasModifier = c.altKey || c.ctrlKey || c.metaKey || c.shiftKey;
+  if (!hasModifier && c.hasScrollableInnerAncestor) return false;
   return true;
+}
+
+export function normalizeStripArrowKey(e: Pick<KeyboardEvent, "key" | "code">): "ArrowLeft" | "ArrowRight" | null {
+  if (e.key === "ArrowLeft" || e.key === "Left" || e.code === "ArrowLeft") return "ArrowLeft";
+  if (e.key === "ArrowRight" || e.key === "Right" || e.code === "ArrowRight") return "ArrowRight";
+  return null;
 }
 
 const NON_ARROW_INPUT_TYPES = new Set(["checkbox", "button", "submit", "reset", "file", "image"]);
@@ -154,7 +161,7 @@ export function isStripArrowEventInEditableOrWidget(target: EventTarget | null):
   }
   if (
     el.closest(
-      '[role="slider"], [role="tablist"], [role="tab"], [role="menu"], [role="menubar"], [role="radiogroup"], [role="listbox"], [role="tree"], [role="grid"]',
+      '[role="slider"], [role="menu"], [role="menubar"], [role="radiogroup"], [role="listbox"], [role="tree"], [role="grid"], [data-arrow-nav="true"]',
     )
   ) {
     return true;
