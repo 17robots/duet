@@ -32,18 +32,24 @@ describe("keybinds", () => {
     expect("toggleRail" in map).toBe(false);
   });
 
-  test("default column navigation uses Alt+H/L (not Alt+ArrowLeft/Right) unless explicitly rebound", () => {
+  test("default column & workspace navigation uses Alt+H/J/K/L (not Alt+Arrows) unless explicitly rebound", () => {
     const map = defaultKeybinds();
     expect(matchesAction(fakeKeyEvent({ key: "h", code: "KeyH", altKey: true }), "focusLeft", map)).toBe(true);
     expect(matchesAction(fakeKeyEvent({ key: "l", code: "KeyL", altKey: true }), "focusRight", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "j", code: "KeyJ", altKey: true }), "wsDown", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "k", code: "KeyK", altKey: true }), "wsUp", map)).toBe(true);
     expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), "focusLeft", map)).toBe(false);
     expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true }), "focusRight", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowDown", code: "ArrowDown", altKey: true }), "wsDown", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowUp", code: "ArrowUp", altKey: true }), "wsUp", map)).toBe(false);
     expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true, shiftKey: true }), "moveColLeft", map)).toBe(false);
     expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true, shiftKey: true }), "moveColRight", map)).toBe(false);
 
-    const custom = { ...map, focusLeft: "Alt+Left", focusRight: "Alt+Right" };
+    const custom = { ...map, focusLeft: "Alt+Left", focusRight: "Alt+Right", wsUp: "Alt+Up", wsDown: "Alt+Down" };
     expect(matchesAction(fakeKeyEvent({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), "focusLeft", custom)).toBe(true);
     expect(matchesAction(fakeKeyEvent({ key: "ArrowRight", code: "ArrowRight", altKey: true }), "focusRight", custom)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowUp", code: "ArrowUp", altKey: true }), "wsUp", custom)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "ArrowDown", code: "ArrowDown", altKey: true }), "wsDown", custom)).toBe(true);
   });
 
   test("formatChord returns clean readable chord label", () => {

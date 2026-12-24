@@ -10,6 +10,7 @@ import { type DraftState, HOME_WS, isVirtualPaneId } from "./stripState";
 import {
   hasInnerHorizontalScrollRoom,
   isStripArrowEventInEditableOrWidget,
+  normalizeStripArrowKey,
   shouldPreventStripArrowScroll,
 } from "./streamScroll";
 import type { AppearancePrefs } from "./themes";
@@ -721,16 +722,10 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("moveWsUp")) {
       e.preventDefault();
       deps.moveWorkspaceOrder(deps.activeWorkspace(), -1);
-    } else if (
-      matchAct("wsDown") ||
-      (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown")
-    ) {
+    } else if (matchAct("wsDown")) {
       e.preventDefault();
       deps.focusWindowOrWorkspace(1);
-    } else if (
-      matchAct("wsUp") ||
-      (e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp")
-    ) {
+    } else if (matchAct("wsUp")) {
       e.preventDefault();
       deps.focusWindowOrWorkspace(-1);
     } else if (matchAct("consumeOrExpelLeft")) {
@@ -894,10 +889,13 @@ export function attachGlobalShortcutsAndLifecycle(
     }
   };
 
-  // Bubble-phase guard so plain Left/Right arrows never natively scroll `.ws-strip`
-  // even when focus is on `document.body` (e.g. after clicking message text or closing a menu).
+  // Bubble-phase guard so unhandled Left/Right arrows (plain or modified, e.g. Alt+Arrow
+  // in WebKitGTK) never natively scroll `.ws-strip` even when focus is on `document.body`
+  // or a sidebar button. Bound shortcuts run first in capture-phase `onKeyDown` and set
+  // `defaultPrevented = true`.
   const onStripArrowKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    const arrowKey = normalizeStripArrowKey(e);
+    if (!arrowKey) return;
     if (deps.overviewMode()) return;
     if (
       deps.settingsOpen() ||
@@ -917,7 +915,7 @@ export function attachGlobalShortcutsAndLifecycle(
     const active = document.activeElement;
     if (
       shouldPreventStripArrowScroll({
-        key: e.key,
+        key: arrowKey,
         altKey: e.altKey,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
@@ -927,8 +925,8 @@ export function attachGlobalShortcutsAndLifecycle(
           isStripArrowEventInEditableOrWidget(target) ||
           isStripArrowEventInEditableOrWidget(active),
         hasScrollableInnerAncestor:
-          hasInnerHorizontalScrollRoom(target, null, e.key) ||
-          hasInnerHorizontalScrollRoom(active, null, e.key),
+          hasInnerHorizontalScrollRoom(target, null, arrowKey) ||
+          hasInnerHorizontalScrollRoom(active, null, arrowKey),
       })
     ) {
       e.preventDefault();
@@ -936,7 +934,7 @@ export function attachGlobalShortcutsAndLifecycle(
   };
 
   window.addEventListener("keydown", onKeyDown, true);
-  window.addEventListener("keydown", onStripArrowKeyDown, false);
+  window.addEventListener("keydown", onStripArrowKeyDown, { capture: false, passive: false });
   window.addEventListener("keyup", onKeyUp, true);
   window.addEventListener("blur", clearModifierPeeks);
   window.addEventListener("focus", onWindowFocus);
