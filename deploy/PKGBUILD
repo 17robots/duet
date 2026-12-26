@@ -1,6 +1,6 @@
 # Maintainer: 17robots <https://github.com/17robots/duet>
 pkgname=duet-git
-pkgver=0.1.44
+pkgver=0.1.45
 pkgrel=1
 pkgdesc="Local-first scrollable-tiling multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
 arch=('x86_64' 'aarch64')

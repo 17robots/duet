@@ -7,12 +7,7 @@ import {
 } from "./keybinds";
 import type { SettingsTabId } from "./SettingsModal";
 import { type DraftState, HOME_WS, isVirtualPaneId } from "./stripState";
-import {
-  hasInnerHorizontalScrollRoom,
-  isStripArrowEventInEditableOrWidget,
-  normalizeStripArrowKey,
-  shouldPreventStripArrowScroll,
-} from "./streamScroll";
+import { shouldPreventStripArrowEvent } from "./streamScroll";
 import type { AppearancePrefs } from "./themes";
 import type { RunDetailResponse, RunRecord, StripColumn } from "./types";
 
@@ -889,13 +884,11 @@ export function attachGlobalShortcutsAndLifecycle(
     }
   };
 
-  // Bubble-phase guard so unhandled Left/Right arrows (plain or modified, e.g. Alt+Arrow
-  // in WebKitGTK) never natively scroll `.ws-strip` even when focus is on `document.body`
-  // or a sidebar button. Bound shortcuts run first in capture-phase `onKeyDown` and set
+  // Bubble-phase guard so unhandled Left/Right arrows (plain or modified, including
+  // WebKitGTK caret-boundary and Alt+Arrow leaks out of textareas/inputs) never natively
+  // scroll `.ws-strip`. Bound shortcuts run first in capture-phase `onKeyDown` and set
   // `defaultPrevented = true`.
   const onStripArrowKeyDown = (e: KeyboardEvent) => {
-    const arrowKey = normalizeStripArrowKey(e);
-    if (!arrowKey) return;
     if (deps.overviewMode()) return;
     if (
       deps.settingsOpen() ||
@@ -911,24 +904,7 @@ export function attachGlobalShortcutsAndLifecycle(
     ) {
       return;
     }
-    const target = e.target;
-    const active = document.activeElement;
-    if (
-      shouldPreventStripArrowScroll({
-        key: arrowKey,
-        altKey: e.altKey,
-        ctrlKey: e.ctrlKey,
-        metaKey: e.metaKey,
-        shiftKey: e.shiftKey,
-        defaultPrevented: e.defaultPrevented,
-        inEditableOrWidget:
-          isStripArrowEventInEditableOrWidget(target) ||
-          isStripArrowEventInEditableOrWidget(active),
-        hasScrollableInnerAncestor:
-          hasInnerHorizontalScrollRoom(target, null, arrowKey) ||
-          hasInnerHorizontalScrollRoom(active, null, arrowKey),
-      })
-    ) {
+    if (shouldPreventStripArrowEvent(e, null)) {
       e.preventDefault();
     }
   };
