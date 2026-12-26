@@ -390,6 +390,17 @@
   color: var(--text);
 }
 
+.kb-new-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.kb-new-group {
+  display: inline-flex;
+  align-items: stretch;
+}
+
 .kb-new-btn {
   display: inline-flex;
   align-items: center;
@@ -406,9 +417,45 @@
   transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
+.kb-new-group.has-menu .kb-new-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 9px;
+}
+
 .kb-new-btn:hover {
   background: rgba(125, 211, 252, 0.18);
   border-color: var(--accent);
+}
+
+.kb-new-caret-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  padding: 0;
+  margin-left: -1px;
+  border-radius: 0 8px 8px 0;
+  border: 1px solid var(--focus-border);
+  border-left-color: color-mix(in srgb, var(--focus-border) 60%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.kb-new-caret-btn:hover,
+.kb-new-caret-btn.open {
+  background: rgba(125, 211, 252, 0.18);
+  border-color: var(--accent);
+  z-index: 1;
+}
+
+.kb-new-ws-popover {
+  left: auto;
+  right: 0;
+  min-width: 176px;
 }
 
 /* Columns stage */
@@ -795,6 +842,12 @@
   background: var(--surface-3);
   border-color: var(--border-strong);
   color: var(--text);
+}
+
+.kb-ws-pill-caret {
+  opacity: 0.72;
+  flex-shrink: 0;
+  margin-left: 1px;
 }
 
 .kb-ws-popover {
@@ -1567,11 +1620,152 @@
   padding-bottom: 4px;
 }
 
+.kb-draft-ws-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 20px;
+  max-width: 440px;
+  width: 100%;
+}
+
+.kb-draft-ws-stage .empty-chat-mark {
+  opacity: 0.62;
+  gap: 8px;
+}
+
+.kb-draft-ws-stage .empty-chat-sub {
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-draft-ws-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.kb-draft-ws-picker-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+
+.kb-draft-ws-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+  padding: 2px;
+  width: 100%;
+}
+
+.kb-draft-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 190px;
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+
+.kb-draft-ws-chip > span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-draft-ws-chip:hover {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.kb-draft-ws-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--focus-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.kb-draft-ws-btn {
+  gap: 5px;
+  max-width: 148px;
+}
+
+.kb-draft-ws-btn > span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-draft-ws-popover {
+  min-width: 210px;
+}
+
+.kb-draft-ws-search-wrap {
+  padding: 4px 6px 6px;
+}
+
+.kb-draft-ws-search {
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.kb-draft-ws-search:focus {
+  border-color: var(--focus-border);
+}
+
+.kb-draft-ws-menu-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.kb-draft-ws-empty {
+  padding: 10px 10px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  text-align: center;
+}
+
+.kb-draft-ws-popover .menu-row.kb-ws-hi:not(.active) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
 .kb-draft-hint {
-  margin-top: 8px;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--text-dim);
-  max-width: 300px;
+  max-width: 310px;
   line-height: 1.45;
   text-align: center;
 }

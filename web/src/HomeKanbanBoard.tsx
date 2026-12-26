@@ -20,6 +20,7 @@ import {
 import {
   IconBranch,
   IconCheck,
+  IconChevronDown,
   IconClock,
   IconClose,
   IconFileCode,
@@ -222,6 +223,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const [peekAnimating, setPeekAnimating] = createSignal(false);
   const [wsMenuCardId, setWsMenuCardId] = createSignal<string | null>(null);
   const [peekWsMenuOpen, setPeekWsMenuOpen] = createSignal(false);
+  const [newWsMenuOpen, setNewWsMenuOpen] = createSignal(false);
   const [expandedSubsByCard, setExpandedSubsByCard] = createSignal<Record<string, boolean>>({});
   const [dragState, setDragState] = createSignal<BoardDragState | null>(null);
   const [arrivedIds, setArrivedIds] = createSignal<Set<string>>(new Set());
@@ -653,9 +655,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   const handleRootPointerDown = (e: PointerEvent) => {
     const target = e.target as HTMLElement | null;
-    if (!target?.closest(".kb-ws-popover, .kb-ws-pill-btn, .kb-peek-ws-wrap")) {
+    if (!target?.closest(".kb-ws-popover, .kb-ws-pill-btn, .kb-peek-ws-wrap, .kb-new-wrap")) {
       setWsMenuCardId(null);
       setPeekWsMenuOpen(false);
+      setNewWsMenuOpen(false);
     }
     if (!target?.closest(".kb-search-wrap")) {
       setSearchFocused(false);
@@ -664,6 +667,25 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       setColonOpen(false);
     }
   };
+
+  // Close open board workspace popovers on Escape before global Escape closes the peek drawer
+  createEffect(
+    () => Boolean(newWsMenuOpen() || peekWsMenuOpen() || wsMenuCardId()),
+    (hasOpenMenu) => {
+      if (!hasOpenMenu) return;
+      const onEsc = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setNewWsMenuOpen(false);
+          setPeekWsMenuOpen(false);
+          setWsMenuCardId(null);
+        }
+      };
+      window.addEventListener("keydown", onEsc, true);
+      return () => window.removeEventListener("keydown", onEsc, true);
+    },
+  );
 
   // Board-level keyboard navigation (`/` search, `:` command prompt, hjkl/arrows, Enter)
   createEffect(
@@ -1445,15 +1467,71 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               </Show>
             </button>
 
-            <button
-              type="button"
-              class="kb-new-btn"
-              title="New thread (Alt+N) — send now or save to Queued"
-              onClick={() => props.onNewDraft(props.workspaceFilter ?? undefined)}
-            >
-              <IconPlus size={12} />
-              <span>New</span>
-            </button>
+            <div class="kb-new-wrap">
+              <div class={`kb-new-group ${workspaceListForMenu().length > 1 ? "has-menu" : ""}`}>
+                <button
+                  type="button"
+                  class="kb-new-btn"
+                  title={
+                    props.workspaceFilter
+                      ? `New thread in ${props.workspaceFilter === HOME_WS ? "Home" : `/${props.workspaceFilter}`} (Alt+N)`
+                      : "New thread (Alt+N) — choose workspace inside or click ▾"
+                  }
+                  onClick={() => {
+                    setNewWsMenuOpen(false);
+                    props.onNewDraft(props.workspaceFilter ?? undefined);
+                  }}
+                >
+                  <IconPlus size={12} />
+                  <span>New</span>
+                </button>
+                <Show when={workspaceListForMenu().length > 1}>
+                  <button
+                    type="button"
+                    class={`kb-new-caret-btn ${newWsMenuOpen() ? "open" : ""}`}
+                    title="New thread in a specific workspace…"
+                    aria-label="Choose workspace for new thread"
+                    aria-haspopup="menu"
+                    aria-expanded={newWsMenuOpen() ? "true" : "false"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setWsMenuCardId(null);
+                      setPeekWsMenuOpen(false);
+                      setNewWsMenuOpen((v) => !v);
+                    }}
+                  >
+                    <IconChevronDown size={11} />
+                  </button>
+                </Show>
+              </div>
+              <Show when={newWsMenuOpen()}>
+                <div
+                  class="kb-ws-popover kb-new-ws-popover"
+                  role="menu"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div class="kb-ws-pop-head">New chat in workspace</div>
+                  <For each={workspaceListForMenu()} keyed={(w) => w}>
+                    {(w) => (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class={`kb-ws-pop-item ${
+                          (props.workspaceFilter ?? HOME_WS) === w() ? "active" : ""
+                        }`}
+                        onClick={() => {
+                          setNewWsMenuOpen(false);
+                          props.onNewDraft(w());
+                        }}
+                      >
+                        <span class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`} />
+                        <span>{w() === HOME_WS ? "Home" : `/${w()}`}</span>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+            </div>
           </div>
         </header>
 
@@ -1763,18 +1841,26 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                     <button
                       type="button"
                       class={`kb-ws-pill ws-accent-${wsAccent()}`}
-                      title="Workspace · click to move"
+                      title={
+                        target().kind === "draft"
+                          ? "Workspace · click to choose"
+                          : "Workspace · click to move"
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
+                        setNewWsMenuOpen(false);
                         setPeekWsMenuOpen((v) => !v);
                       }}
                     >
                       <span class={`kb-ws-dot ws-accent-${wsAccent()}`} />
                       <span>{ws() === HOME_WS ? "Home" : `/${ws()}`}</span>
+                      <IconChevronDown size={10} class="kb-ws-pill-caret" />
                     </button>
                     <Show when={peekWsMenuOpen()}>
                       <div class="kb-ws-popover" onPointerDown={(e) => e.stopPropagation()}>
-                        <div class="kb-ws-pop-head">Move to workspace</div>
+                        <div class="kb-ws-pop-head">
+                          {target().kind === "draft" ? "Choose workspace" : "Move to workspace"}
+                        </div>
                         <For each={workspaceListForMenu()} keyed={(w) => w}>
                           {(w) => (
                             <button

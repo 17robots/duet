@@ -1,6 +1,15 @@
-import { For, Show } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { useAppContext } from "./AppContext";
-import { IconBranch, IconFolder, IconHome, IconPaperclip, ProviderIcon } from "./icons";
+import { workspaceAccentIndex } from "./homeKanban";
+import {
+  IconBranch,
+  IconCheck,
+  IconChevronDown,
+  IconFolder,
+  IconHome,
+  IconPaperclip,
+  ProviderIcon,
+} from "./icons";
 import { formatChord } from "./keybinds";
 import { MentionComposer, tagsToParsedAttachments } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
@@ -41,6 +50,86 @@ export function DraftPane(props: DraftPaneProps) {
     const wsDir = (app.workspaceDirOf(props.ws) || "").trim();
     return Boolean(cur && cur !== "." && cur !== wsDir);
   };
+  const [wsPickerOpen, setWsPickerOpen] = createSignal(false);
+  const [wsPickerQuery, setWsPickerQuery] = createSignal("");
+  const [wsPickerIdx, setWsPickerIdx] = createSignal(0);
+  let articleRef: HTMLElement | undefined;
+  let wsPickerRef: HTMLDivElement | undefined;
+  let wsSearchInputRef: HTMLInputElement | undefined;
+
+  const isBoardNewDraft = () => Boolean(props.isBoardPeek && !props.draft.sideOf);
+  const workspaceOptions = createMemo(() => {
+    const set = new Set<string>([HOME_WS, ...app.workspaces()]);
+    if (props.ws) set.add(props.ws);
+    return Array.from(set);
+  });
+  const filteredWorkspaces = createMemo(() => {
+    const q = wsPickerQuery().trim().toLowerCase();
+    const list = workspaceOptions();
+    if (!q) return list;
+    return list.filter((w) => {
+      const label = w === HOME_WS ? "home" : w.toLowerCase();
+      const dir = (app.workspaceDirOf(w) || "").toLowerCase();
+      return label.includes(q) || dir.includes(q);
+    });
+  });
+
+  const focusDraftComposer = () => {
+    requestAnimationFrame(() => {
+      const ta = articleRef?.querySelector(
+        `textarea[data-draft-input="${CSS.escape(props.rid)}"]`,
+      ) as HTMLTextAreaElement | null;
+      if (ta && ta.isConnected && !ta.disabled) {
+        ta.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const selectWorkspace = (targetWs: string) => {
+    setWsPickerOpen(false);
+    setWsPickerQuery("");
+    setWsPickerIdx(0);
+    if (targetWs !== props.ws) {
+      if (props.onRetargetDraft) {
+        props.onRetargetDraft(targetWs);
+      } else {
+        app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs);
+      }
+    }
+    focusDraftComposer();
+  };
+
+  createEffect(
+    () => wsPickerOpen(),
+    (isOpen) => {
+      if (!isOpen) return;
+      setWsPickerQuery("");
+      setWsPickerIdx(0);
+      if (workspaceOptions().length > 6) {
+        requestAnimationFrame(() => wsSearchInputRef?.focus({ preventScroll: true }));
+      }
+      const onDocClick = (e: MouseEvent) => {
+        if (wsPickerRef && !wsPickerRef.contains(e.target as Node)) {
+          setWsPickerOpen(false);
+        }
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setWsPickerOpen(false);
+          focusDraftComposer();
+        }
+      };
+      window.addEventListener("mousedown", onDocClick);
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("mousedown", onDocClick);
+        window.removeEventListener("keydown", onKey, true);
+      };
+    },
+  );
+
   const updateDraft = (updater: (prev: DraftState) => DraftState) =>
     app.setDrafts((p) => (p[props.rid] ? { ...p, [props.rid]: updater(p[props.rid]) } : p));
   const launch = () => {
@@ -98,6 +187,7 @@ export function DraftPane(props: DraftPaneProps) {
 
   return (
     <article
+      ref={articleRef}
       class={`thread-pane draft-pane ${props.draft.sideOf ? "side-pane" : ""} ${props.isFocusedPane ? "focused" : ""} ${props.isZen ? "zen-pane" : ""}`}
     >
       <header class={`tp-header ${projMenuOpen() ? "has-menu" : ""}`}>
@@ -157,7 +247,7 @@ export function DraftPane(props: DraftPaneProps) {
               </>
             )}
           </Show>
-          <Show when={props.isBoardPeek || isHome() || projMenuOpen() || hasCustomCwd()}>
+          <Show when={(!props.isBoardPeek && isHome()) || projMenuOpen() || hasCustomCwd()}>
           <div class="menu-anchor">
             <button
               type="button"
@@ -317,19 +407,71 @@ export function DraftPane(props: DraftPaneProps) {
             <Show
               when={props.draft.sideOf}
               fallback={
-                <div class="empty-chat-mark">
-                  <span class="brand-glyph lg">
-                    {isHome() ? <IconHome size={20} /> : "d"}
-                  </span>
-                  <div class="empty-chat-sub">
-                    {isHome() ? "Home · no project" : `/${props.ws}`}
-                  </div>
-                  <Show when={props.isBoardPeek}>
+                <Show
+                  when={isBoardNewDraft()}
+                  fallback={
+                    <div class="empty-chat-mark">
+                      <span class="brand-glyph lg">
+                        {isHome() ? <IconHome size={20} /> : "d"}
+                      </span>
+                      <div class="empty-chat-sub">
+                        {isHome() ? "Home · no project" : `/${props.ws}`}
+                      </div>
+                    </div>
+                  }
+                >
+                  <div class="kb-draft-ws-stage">
+                    <div class="empty-chat-mark">
+                      <span class="brand-glyph lg">
+                        {isHome() ? <IconHome size={20} /> : "d"}
+                      </span>
+                      <div class="empty-chat-sub">
+                        {isHome()
+                          ? "Home · no project"
+                          : rawDir() && rawDir() !== "."
+                            ? `/${props.ws} · ${rawDir()}`
+                            : `/${props.ws}`}
+                      </div>
+                    </div>
+                    <Show when={workspaceOptions().length > 1}>
+                      <div class="kb-draft-ws-picker" role="group" aria-label="Choose workspace">
+                        <div class="kb-draft-ws-picker-label">Workspace</div>
+                        <div class="kb-draft-ws-chips">
+                          <For each={workspaceOptions()} keyed={(w) => w}>
+                            {(w) => {
+                              const isSel = () => w() === props.ws;
+                              const wsDir = () => app.workspaceDirOf(w());
+                              return (
+                                <button
+                                  type="button"
+                                  class={`kb-draft-ws-chip ${isSel() ? "active" : ""}`}
+                                  aria-pressed={isSel() ? "true" : "false"}
+                                  title={
+                                    w() === HOME_WS
+                                      ? "Home · no project folder"
+                                      : wsDir() || `/${w()}`
+                                  }
+                                  onClick={() => selectWorkspace(w())}
+                                >
+                                  <span
+                                    class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
+                                  />
+                                  <span>{w() === HOME_WS ? "Home" : `/${w()}`}</span>
+                                  <Show when={isSel()}>
+                                    <IconCheck size={11} />
+                                  </Show>
+                                </button>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
                     <div class="kb-draft-hint">
                       Type a prompt to <strong>Send now</strong>, or press <kbd>Esc</kbd> to save it in <strong>Queued</strong> for later.
                     </div>
-                  </Show>
-                </div>
+                  </div>
+                </Show>
               }
             >
               {(side) => (
@@ -446,6 +588,112 @@ export function DraftPane(props: DraftPaneProps) {
             onSubmit={launch}
           />
           <div class="tp-composer-foot">
+            <Show when={isBoardNewDraft()}>
+              <div ref={wsPickerRef} class="mp-anchor">
+                <button
+                  type="button"
+                  class={`composer-pill quiet kb-draft-ws-btn ${wsPickerOpen() ? "open" : ""} ${!isHome() ? "tinted" : ""}`}
+                  title={
+                    isHome()
+                      ? "Workspace: Home · click to choose workspace"
+                      : `Workspace: /${props.ws} · click to change`
+                  }
+                  aria-haspopup="listbox"
+                  aria-expanded={wsPickerOpen() ? "true" : "false"}
+                  onClick={() => setWsPickerOpen((v) => !v)}
+                >
+                  <span class={`kb-ws-dot ws-accent-${workspaceAccentIndex(props.ws)}`} />
+                  <span>{isHome() ? "Home" : `/${props.ws}`}</span>
+                  <IconChevronDown size={11} class="pill-caret" />
+                </button>
+
+                <Show when={wsPickerOpen()}>
+                  <div class="glass-menu mp-popover narrow kb-draft-ws-popover" role="listbox">
+                    <div class="menu-section-label">Send to Workspace</div>
+                    <Show when={workspaceOptions().length > 6}>
+                      <div class="kb-draft-ws-search-wrap">
+                        <input
+                          ref={wsSearchInputRef}
+                          type="text"
+                          class="kb-draft-ws-search"
+                          placeholder="Filter workspaces…"
+                          value={wsPickerQuery()}
+                          onInput={(e) => {
+                            setWsPickerQuery(e.currentTarget.value);
+                            setWsPickerIdx(0);
+                          }}
+                          onKeyDown={(e) => {
+                            const list = filteredWorkspaces();
+                            if (e.key === "ArrowDown" && list.length > 0) {
+                              e.preventDefault();
+                              setWsPickerIdx((i) => (i + 1) % list.length);
+                            } else if (e.key === "ArrowUp" && list.length > 0) {
+                              e.preventDefault();
+                              setWsPickerIdx((i) => (i - 1 + list.length) % list.length);
+                            } else if (e.key === "Enter" && list.length > 0) {
+                              e.preventDefault();
+                              const pick = list[Math.min(wsPickerIdx(), list.length - 1)];
+                              if (pick) selectWorkspace(pick);
+                            }
+                          }}
+                        />
+                      </div>
+                    </Show>
+                    <div class="menu-list kb-draft-ws-menu-list">
+                      <For
+                        each={filteredWorkspaces()}
+                        keyed={(w) => w}
+                        fallback={<div class="kb-draft-ws-empty">No matching workspaces</div>}
+                      >
+                        {(w, idx) => {
+                          const isSel = () => w() === props.ws;
+                          const isHi = () =>
+                            workspaceOptions().length > 6 && idx() === wsPickerIdx();
+                          return (
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isSel() ? "true" : "false"}
+                              class={`menu-row ${isSel() ? "active" : ""} ${isHi() ? "kb-ws-hi" : ""}`}
+                              title={w() === HOME_WS ? "Home" : app.workspaceDirOf(w()) || `/${w()}`}
+                              onClick={() => selectWorkspace(w())}
+                            >
+                              <span
+                                class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
+                              />
+                              <span class="menu-row-label">
+                                {w() === HOME_WS ? "Home" : `/${w()}`}
+                              </span>
+                              <span class="spacer" />
+                              <Show when={isSel()}>
+                                <span class="menu-check-slot">
+                                  <IconCheck size={12} />
+                                </span>
+                              </Show>
+                            </button>
+                          );
+                        }}
+                      </For>
+                    </div>
+                    <Show when={!isHome()}>
+                      <div class="menu-divider" />
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setWsPickerOpen(false);
+                          app.setEditingCwdDraft(props.rid);
+                        }}
+                      >
+                        <span class="menu-glyph">⌘</span>
+                        <span class="menu-row-label">Change folder…</span>
+                      </button>
+                    </Show>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+
             <Show when={!props.draft.compareMode}>
               <ModelPicker
                 providers={app.pickerProviders()}

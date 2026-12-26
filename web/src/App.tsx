@@ -8505,23 +8505,34 @@ function AppMain() {
   const retargetBoardDraft = (draftId: string, targetWs: string) => {
     const d = drafts()[draftId];
     if (!d) return;
-    ensureWorkspaceRegistered(targetWs);
-    const nextDir = workspaceDirOf(targetWs);
+    const prevWs = (d.workspace || HOME_WS).trim() || HOME_WS;
+    const nextWs = targetWs.trim() || HOME_WS;
+    if (prevWs === nextWs) return;
+    ensureWorkspaceRegistered(nextWs);
+    const nextDir = workspaceDirOf(nextWs);
+    const nextPref = wsDefaultModelPref(nextWs);
     setDrafts((prev) => {
       const cur = prev[draftId];
       if (!cur) return prev;
+      const curWs = (cur.workspace || HOME_WS).trim() || HOME_WS;
+      const nextUseWorktree =
+        nextWs === HOME_WS
+          ? false
+          : curWs === HOME_WS
+            ? Boolean(nextPref.defaultWorktree)
+            : cur.useWorktree;
       return {
         ...prev,
         [draftId]: {
           ...cur,
-          workspace: targetWs,
+          workspace: nextWs,
           cwd: nextDir,
-          useWorktree: targetWs === HOME_WS ? false : cur.useWorktree,
+          useWorktree: nextUseWorktree,
         },
       };
     });
     const stripLoc = findDraftStripLoc(draftId);
-    if (stripLoc && stripLoc.ws !== targetWs) {
+    if (stripLoc && stripLoc.ws !== nextWs) {
       setColumnsByWs((prev) => {
         const src = [...(prev[stripLoc.ws] ?? [])];
         const nextSrc: StripColumn[] = [];
@@ -8538,13 +8549,13 @@ function AppMain() {
           }
         }
         const dst = [
-          ...(prev[targetWs] ?? []),
+          ...(prev[nextWs] ?? []),
           { id: makeColId(), runIds: [draftId], activePane: 0, width: w },
         ];
-        return { ...prev, [stripLoc.ws]: nextSrc, [targetWs]: dst };
+        return { ...prev, [stripLoc.ws]: nextSrc, [nextWs]: dst };
       });
     }
-    showToast(`Draft assigned to ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`);
+    showToast(`Draft assigned to ${nextWs === HOME_WS ? "Home" : `/${nextWs}`}`);
   };
 
   const launchBoardDraft = (draftId: string) => {
