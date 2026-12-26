@@ -379,8 +379,12 @@ export function attachGlobalShortcutsAndLifecycle(
       if (document.querySelector('[data-recording-keybind="true"]')) {
         return;
       }
-      // Let inline rename inputs handle Escape first so blur never commits cancelled edits
-      if (targetEl?.closest(".tp-title-input, .nav-run-rename-input, .nav-ws-rename-input")) {
+      // Let inline rename inputs and board search handle Escape first so blur never commits cancelled edits
+      if (
+        targetEl?.closest(
+          ".tp-title-input, .nav-run-rename-input, .nav-ws-rename-input, .kb-search-input",
+        )
+      ) {
         return;
       }
       if (deps.ctxMenu()) {
@@ -966,6 +970,7 @@ export function attachGlobalShortcutsAndLifecycle(
   // `defaultPrevented = true`.
   const onStripArrowKeyDown = (e: KeyboardEvent) => {
     if (deps.overviewMode()) return;
+    if (deps.isHomeBoardActive?.()) return;
     if (
       deps.settingsOpen() ||
       deps.modalOpen() ||

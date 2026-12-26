@@ -264,6 +264,101 @@ describe("peek rail stepping & board selection", () => {
     expect(moveBoardSelection(snap.byColumn, cols, "w2", "right")).toBe("r1");
     expect(moveBoardSelection(snap.byColumn, cols, "r1", "left")).toBe("w1");
   });
+
+  test("treats each category column as its own independent vertical list and remembers per-column cursor", () => {
+    const snap = buildKanbanBoard({
+      runs: [
+        makeRun({ id: "w1", status: "running", updated_at: 300 }),
+        makeRun({ id: "w2", status: "running", updated_at: 200 }),
+        makeRun({ id: "w3", status: "running", updated_at: 100 }),
+        makeRun({ id: "r1", status: "completed", updated_at: 300 }),
+        makeRun({ id: "r2", status: "completed", updated_at: 200 }),
+        makeRun({ id: "r3", status: "completed", updated_at: 100 }),
+        makeRun({ id: "d1", status: "completed", archived: true, updated_at: 200 }),
+        makeRun({ id: "d2", status: "completed", archived: true, updated_at: 100 }),
+      ],
+      drafts: {},
+      columnsByWs: {},
+      unreadRunIds: new Set(),
+      liveStatusById: {},
+      showDone: true,
+    });
+    const cols: KanbanColumnId[] = ["queued", "working", "needs_you", "ready", "done"];
+    const remembered: Partial<Record<KanbanColumnId, string>> = {};
+
+    // Move down inside Working to w3 (index 2)
+    let cur = moveBoardSelection(snap.byColumn, cols, null, "down", { rememberedByColumn: remembered });
+    expect(cur).toBe("w1");
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "down", { rememberedByColumn: remembered });
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "down", { rememberedByColumn: remembered });
+    expect(cur).toBe("w3");
+    remembered.working = cur!;
+
+    // Shifting right into unvisited Ready lands on Ready's top card (r1), not index 2 (r3)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "right", { rememberedByColumn: remembered });
+    expect(cur).toBe("r1");
+
+    // Move down inside Ready to r2 and remember it
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "down", { rememberedByColumn: remembered });
+    expect(cur).toBe("r2");
+    remembered.ready = cur!;
+
+    // Shift left back to Working -> restores Working's remembered card (w3)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "left", { rememberedByColumn: remembered });
+    expect(cur).toBe("w3");
+
+    // Pressing left at leftmost non-empty column stays on w3 (doesn't jump to top)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "left", { rememberedByColumn: remembered });
+    expect(cur).toBe("w3");
+
+    // Shift right back to Ready -> restores Ready's remembered card (r2)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "right", { rememberedByColumn: remembered });
+    expect(cur).toBe("r2");
+
+    // Shift right to Done -> lands at Done's top card (d1)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "right", { rememberedByColumn: remembered });
+    expect(cur).toBe("d1");
+  });
+
+  test("follows visual swimlane order for j/k and stays on the same workspace row for h/l in Lanes mode", () => {
+    const snap = buildKanbanBoard({
+      runs: [
+        // Timestamps intentionally interleaved across workspaces
+        makeRun({ id: "w-beta", workspace: "beta", status: "running", updated_at: 500 }),
+        makeRun({ id: "w-alpha-1", workspace: "alpha", status: "running", updated_at: 400 }),
+        makeRun({ id: "w-alpha-2", workspace: "alpha", status: "running", updated_at: 200 }),
+        makeRun({ id: "r-alpha", workspace: "alpha", status: "completed", updated_at: 100 }),
+        makeRun({ id: "r-beta", workspace: "beta", status: "completed", updated_at: 300 }),
+      ],
+      drafts: {},
+      columnsByWs: {},
+      unreadRunIds: new Set(),
+      liveStatusById: {},
+      showDone: false,
+    });
+    const cols: KanbanColumnId[] = ["queued", "working", "needs_you", "ready"];
+    const lanes = ["alpha", "beta"];
+
+    // Visual order in Working column is alpha lane first (w-alpha-1, w-alpha-2), then beta lane (w-beta)
+    let cur = moveBoardSelection(snap.byColumn, cols, null, "down", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("w-alpha-1");
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "down", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("w-alpha-2");
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "down", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("w-beta");
+
+    // Shifting right from beta lane lands on beta lane in Ready (r-beta)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "right", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("r-beta");
+
+    // Moving up in Ready moves to alpha lane (r-alpha)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "up", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("r-alpha");
+
+    // Shifting left from alpha lane lands in alpha lane in Working (w-alpha-1)
+    cur = moveBoardSelection(snap.byColumn, cols, cur, "left", { swimlaneWorkspaces: lanes });
+    expect(cur).toBe("w-alpha-1");
+  });
 });
 
 describe("helpers", () => {

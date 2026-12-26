@@ -1124,7 +1124,59 @@ function AppMain() {
   const [boardWorkspaceFilter, setBoardWorkspaceFilter] = createSignal<string | null>(null);
   const isHomeBoardActive = () =>
     activeWorkspace() === HOME_WS && homeViewMode() === "board" && !overviewMode();
+  let boardPeekFocusSeq = 0;
+
+  // WebKitGTK (duet-desktop) can wedge document/IM focus if a focused <textarea> or
+  // <input> inside the side-peek drawer is unmounted directly during a keydown handler.
+  // Always blur any active element inside the closing scope and shift focus to a live
+  // connected element BEFORE clearing the Solid signal that unmounts the drawer.
+  const releaseBoardPeekFocus = (
+    scope: "drawer" | "companion" = "drawer",
+    restoreToBoard = true,
+  ) => {
+    const seq = ++boardPeekFocusSeq;
+    const ae = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const containerSel = scope === "companion" ? ".kb-peek-pane-companion" : ".kb-peek-drawer";
+    const inScope = Boolean(ae && ae.closest(containerSel));
+    if (inScope && ae) {
+      ae.blur();
+    }
+    if (scope === "companion") {
+      const parentRoot = document.querySelector(".kb-peek-pane-parent") as HTMLElement | null;
+      const parentTarget = (parentRoot?.querySelector("textarea.tp-input:not(:disabled)") ??
+        parentRoot?.querySelector(".xterm-helper-textarea")) as HTMLElement | null;
+      if (parentTarget && parentTarget.isConnected) {
+        parentTarget.focus({ preventScroll: true });
+      } else if (inScope) {
+        const boardRoot = document.querySelector(".kb-root") as HTMLElement | null;
+        if (boardRoot && boardRoot.isConnected) {
+          boardRoot.focus({ preventScroll: true });
+        }
+      }
+      return;
+    }
+    if (!restoreToBoard) return;
+    const focusBoardRoot = () => {
+      const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (cur && cur !== document.body && cur.isConnected && !cur.closest(".kb-peek-drawer")) {
+        return;
+      }
+      const boardRoot = document.querySelector(".kb-root") as HTMLElement | null;
+      if (boardRoot && boardRoot.isConnected) {
+        boardRoot.focus({ preventScroll: true });
+      }
+    };
+    focusBoardRoot();
+    requestAnimationFrame(() => {
+      if (seq !== boardPeekFocusSeq || boardPeekTarget()) return;
+      focusBoardRoot();
+    });
+  };
+
   const setHomeViewModeValue = (next: HomeViewMode, announce = false) => {
+    if (next !== "board" && boardPeekTarget()) {
+      releaseBoardPeekFocus("drawer", false);
+    }
     setHomeViewMode(next);
     setZenFocusMode(false);
     try {
@@ -1360,9 +1412,9 @@ function AppMain() {
   const blurStaleColumnInput = (targetColId: string) => {
     const ae = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
     if (!ae || ae === document.body) return;
-    const aeCol = ae.closest(".strip-col, .strip-col-warm");
+    const aeCol = ae.closest(".strip-col, .strip-col-warm, .kb-peek-drawer");
     if (!aeCol) return;
-    const targetEl = colElementRefs.get(targetColId);
+    const targetEl = targetColId ? colElementRefs.get(targetColId) : null;
     if (targetEl && aeCol === targetEl) return;
     ae.blur();
   };
@@ -1399,11 +1451,15 @@ function AppMain() {
 
   const focusColumnComposer = (colId: string, ws = activeWorkspace()) => {
     if (!colId || ws !== activeWorkspace() || overviewMode()) return;
+    if (isHomeBoardActive()) {
+      blurStaleColumnInput("");
+      return;
+    }
     blurStaleColumnInput(colId);
     const seq = ++focusComposerSeq;
     const tryFocus = (attempt = 0) => {
       if (seq !== focusComposerSeq) return;
-      if (ws !== activeWorkspace() || overviewMode()) return;
+      if (ws !== activeWorkspace() || overviewMode() || isHomeBoardActive()) return;
       if (focusedColId() !== colId) return;
       if (document.querySelector(".modal-backdrop")) return;
       const ae = document.activeElement as HTMLElement | null;
@@ -2788,6 +2844,9 @@ function AppMain() {
           noteViewedRun(activeId);
         }
       }
+    }
+    if (isHomeBoardActive() && ws !== HOME_WS && boardPeekTarget()) {
+      releaseBoardPeekFocus("drawer", false);
     }
     setActiveWorkspace(ws);
     recordNavVisit(ws, targetColId);
@@ -7905,10 +7964,13 @@ function AppMain() {
 
   const focusBoardPeekSlot = (slot: "parent" | "companion") => {
     setBoardPeekFocusSlot(slot);
+    const seq = ++boardPeekFocusSeq;
     requestAnimationFrame(() => {
+      if (seq !== boardPeekFocusSeq || !boardPeekTarget()) return;
+      if (slot === "companion" && !boardPeekCompanion()) return;
       const rootSel = slot === "companion" ? ".kb-peek-pane-companion" : ".kb-peek-pane-parent";
       const root = document.querySelector(rootSel) as HTMLElement | null;
-      if (!root) return;
+      if (!root || !root.isConnected) return;
       const ta = root.querySelector("textarea.tp-input") as HTMLTextAreaElement | null;
       if (ta && !ta.disabled) {
         ta.focus({ preventScroll: true });
@@ -7923,6 +7985,9 @@ function AppMain() {
 
   const openBoardPeek = (target: BoardPeekTarget) => {
     const switchingCard = boardPeekTarget()?.id !== target.id;
+    if (switchingCard && boardPeekCompanion()) {
+      releaseBoardPeekFocus("companion");
+    }
     setBoardSelectedCardId(target.id);
     setBoardPeekTarget(target);
     if (switchingCard) {
@@ -7957,6 +8022,7 @@ function AppMain() {
 
   const detachBoardCompanion = (parentId: string, kind: KanbanSubItemKind, compId: string) => {
     if (boardPeekCompanion()?.id === compId) {
+      releaseBoardPeekFocus("companion");
       setBoardPeekCompanion(null);
       focusBoardPeekSlot("parent");
     }
@@ -8030,6 +8096,7 @@ function AppMain() {
         });
       }
     }
+    releaseBoardPeekFocus("companion");
     setBoardPeekCompanion(null);
     focusBoardPeekSlot("parent");
   };
@@ -8037,6 +8104,7 @@ function AppMain() {
   const closeBoardPeek = (announceQueued = false) => {
     const cur = boardPeekTarget();
     const comp = boardPeekCompanion();
+    releaseBoardPeekFocus("drawer", true);
     if (comp?.kind === "side_draft") {
       const d = drafts()[comp.id];
       if (d && !d.prompt.trim() && d.tags.length === 0) {
@@ -8516,7 +8584,10 @@ function AppMain() {
         return { ...prev, [stripLoc.ws]: list };
       });
     }
-    if (boardPeekTarget()?.id === draftId) setBoardPeekTarget(null);
+    if (boardPeekTarget()?.id === draftId) {
+      releaseBoardPeekFocus("drawer", true);
+      setBoardPeekTarget(null);
+    }
     if (boardSelectedCardId() === draftId) setBoardSelectedCardId(null);
     showToast("Discarded queued draft", {
       undoLabel: "Undo",
@@ -8551,7 +8622,10 @@ function AppMain() {
       return changed ? next : prev;
     });
     void api.archiveRun(runId).catch(() => {});
-    if (boardPeekTarget()?.id === runId) setBoardPeekTarget(null);
+    if (boardPeekTarget()?.id === runId) {
+      releaseBoardPeekFocus("drawer", true);
+      setBoardPeekTarget(null);
+    }
     showToast(`Moved "${label}" to Done`, {
       undoLabel: "Undo",
       onUndo: () => restoreBoardRun(runId),
@@ -8592,6 +8666,7 @@ function AppMain() {
 
   const openBoardCardInStrip = (card: KanbanCard) => {
     if (card.kind === "run" && card.run) {
+      releaseBoardPeekFocus("drawer", false);
       setBoardPeekTarget(null);
       if (card.workspace === HOME_WS) {
         setHomeViewModeValue("strip", false);
@@ -8600,7 +8675,13 @@ function AppMain() {
     }
   };
 
+  let boardNavFn: ((dir: "left" | "right" | "up" | "down") => void) | null = null;
+
   const moveBoardSelectionDir = (dir: "left" | "right" | "up" | "down") => {
+    if (boardNavFn) {
+      boardNavFn(dir);
+      return;
+    }
     const snap = buildKanbanBoard({
       runs: runs(),
       drafts: drafts(),
@@ -8664,6 +8745,7 @@ function AppMain() {
     if (!id || id.startsWith("draft-")) return;
     const rec = runsById().get(id);
     if (!rec) return;
+    releaseBoardPeekFocus("drawer", false);
     setBoardPeekTarget(null);
     if ((rec.workspace || HOME_WS) === HOME_WS) {
       setHomeViewModeValue("strip", false);
@@ -9424,6 +9506,7 @@ function AppMain() {
                             const r = getRunDetail(rid())?.run ?? runsById().get(rid());
                             if (r) {
                               if (isBoardPeek()) {
+                                releaseBoardPeekFocus("drawer", false);
                                 setBoardPeekTarget(null);
                                 if ((r.workspace || HOME_WS) === HOME_WS) {
                                   setHomeViewModeValue("strip", false);
@@ -10641,6 +10724,9 @@ function AppMain() {
                 nowMs={nowMs()}
                 selectedCardId={boardSelectedCardId()}
                 onSelectCard={(id) => setBoardSelectedCardId(id)}
+                onRegisterNav={(fn) => {
+                  boardNavFn = fn;
+                }}
                 peekTarget={boardPeekTarget()}
                 peekCompanion={boardPeekCompanion()}
                 peekFocusSlot={boardPeekFocusSlot()}
@@ -10653,6 +10739,7 @@ function AppMain() {
                 onSpawnCompanion={(kind) => void spawnBoardCompanion(kind)}
                 onCardContextMenu={openBoardCardContextMenu}
                 onJumpToWorkspace={(ws) => {
+                  releaseBoardPeekFocus("drawer", false);
                   setBoardPeekTarget(null);
                   setBoardPeekCompanion(null);
                   if (ws === HOME_WS) {

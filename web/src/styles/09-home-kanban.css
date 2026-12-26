@@ -1,15 +1,19 @@
 /* Home Kanban Board Mode + Card Sub-Item Trees + 2-Pane Split Side-Peek */
 
 .kb-root {
-  position: relative;
+  position: absolute;
+  inset: 0;
   display: flex;
-  flex: 1;
   width: 100%;
   height: 100%;
   min-width: 0;
   min-height: 0;
   background: var(--canvas);
   overflow: hidden;
+}
+
+.kb-root:focus {
+  outline: none;
 }
 
 .kb-main {
@@ -39,6 +43,10 @@
 /* Reserve top-left breathing room for floating ☰/⊞ nav trigger when unpinned */
 .strip-stage:not(.nav-pinned) .kb-topbar {
   padding-left: 78px;
+}
+
+.strip-stage:not(.nav-pinned).has-float-badge .kb-topbar {
+  padding-left: 96px;
 }
 
 .kb-topbar-left,
@@ -407,8 +415,9 @@
 .kb-columns-scroll {
   display: flex;
   flex: 1;
-  gap: 12px;
-  padding: 14px 16px 16px;
+  width: 100%;
+  gap: 10px;
+  padding: 10px 12px 12px;
   overflow-x: auto;
   overflow-y: hidden;
   min-height: 0;
@@ -418,9 +427,9 @@
 .kb-column {
   display: flex;
   flex-direction: column;
-  flex: 1 0 252px;
-  min-width: 240px;
-  max-width: 360px;
+  flex: 1 1 0;
+  min-width: 220px;
+  max-width: none;
   min-height: 0;
   border-radius: 12px;
   background: var(--surface);
@@ -434,6 +443,10 @@
 
 .kb-column.col-working {
   border-color: rgba(125, 211, 252, 0.15);
+}
+
+.kb-column.is-active-col {
+  border-color: var(--focus-border);
 }
 
 .kb-column.is-drop-target {
@@ -1099,12 +1112,13 @@
 /* Workspace Swimlanes mode */
 .kb-swimlanes-scroll {
   flex: 1;
+  width: 100%;
   overflow: auto;
-  padding: 12px 16px 20px;
+  padding: 10px 12px 16px;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .kb-swim-col-header-row {
@@ -1196,33 +1210,85 @@
   background: var(--accent-soft);
 }
 
-/* Right-hand Side-Peek Drawer (1-pane or 2-pane Split Peek) */
-@keyframes kbPeekSlideIn {
-  from {
-    opacity: 0.72;
-    transform: translateX(18px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
+/* Subtle depth scrim over board when side-peek is open (board stays fully interactive) */
+.kb-peek-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 18;
+  background: rgba(0, 0, 0, 0.24);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms var(--ease);
 }
 
+.kb-peek-scrim.is-animating {
+  will-change: opacity;
+}
+
+.kb-peek-scrim.is-open {
+  opacity: 1;
+}
+
+[data-theme="paper"] .kb-peek-scrim {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+/* Right-hand Side-Peek Drawer (GPU-composited slide-over; zero board reflow) */
 .kb-peek-drawer {
-  position: relative;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
   display: flex;
   flex-direction: column;
   width: 46%;
-  min-width: 380px;
-  max-width: 86%;
+  min-width: 400px;
+  max-width: 88%;
   height: 100%;
-  flex-shrink: 0;
   background: var(--surface);
   border-left: 1px solid var(--border-strong);
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.28);
-  z-index: 10;
+  box-shadow:
+    -18px 0 48px rgba(0, 0, 0, 0.42),
+    -1px 0 0 rgba(255, 255, 255, 0.04);
+  z-index: 20;
   overflow: hidden;
-  animation: kbPeekSlideIn 140ms var(--ease);
+  contain: layout style;
+  transform: translate3d(100%, 0, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 260ms var(--ease-neovide),
+    opacity 160ms var(--ease),
+    width 240ms var(--ease-neovide);
+}
+
+[data-theme="paper"] .kb-peek-drawer {
+  box-shadow:
+    -16px 0 42px rgba(15, 23, 42, 0.14),
+    -1px 0 0 rgba(15, 23, 42, 0.06);
+}
+
+.kb-peek-drawer.is-animating {
+  will-change: transform, opacity;
+}
+
+.kb-peek-drawer.is-open {
+  transform: translate3d(0, 0, 0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.kb-peek-drawer.is-closing {
+  transform: translate3d(100%, 0, 0);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 200ms cubic-bezier(0.32, 0, 0.67, 0),
+    opacity 150ms ease-out;
+}
+
+.kb-peek-drawer.is-resizing {
+  transition: none;
 }
 
 .kb-peek-drawer.is-wide {
@@ -1238,10 +1304,11 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  width: 7px;
+  left: 0;
+  width: 6px;
   cursor: col-resize;
   z-index: 15;
+  transition: background-color var(--dur-fast) var(--ease);
 }
 
 .kb-peek-resize-handle:hover {
@@ -1415,9 +1482,21 @@
   border-top-color: var(--accent);
 }
 
+@keyframes kbCompanionSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .kb-peek-pane-companion {
   border-left: 1px solid var(--border-strong);
   background: var(--surface);
+  animation: kbCompanionSlideIn 210ms var(--ease-neovide) both;
 }
 
 .kb-comp-bar {
@@ -1553,11 +1632,12 @@
 }
 
 @media (max-width: 900px) {
-  .kb-main.has-peek-open {
-    display: none;
+  .kb-main.has-peek-settled {
+    visibility: hidden;
   }
 
   .kb-peek-drawer,
+  .kb-peek-drawer.is-wide,
   .kb-peek-drawer.is-split {
     position: absolute;
     inset: 0;
@@ -1610,11 +1690,21 @@
   }
 }
 
+[data-motion="reduced"] .kb-peek-drawer,
+[data-motion="reduced"] .kb-peek-scrim,
+[data-motion="reduced"] .kb-peek-pane-companion {
+  transition: none !important;
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .kb-card-arrived,
   .kb-status-dot.is-live,
   .kb-sub-glyph.is-live,
-  .kb-peek-drawer {
+  .kb-peek-drawer,
+  .kb-peek-scrim,
+  .kb-peek-pane-companion {
     animation: none;
+    transition: none;
   }
 }

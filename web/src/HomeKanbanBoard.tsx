@@ -65,6 +65,7 @@ export interface HomeKanbanBoardProps {
   nowMs: number;
   selectedCardId: string | null;
   onSelectCard: (id: string | null) => void;
+  onRegisterNav?: (fn: ((dir: "left" | "right" | "up" | "down") => void) | null) => void;
   peekTarget: BoardPeekTarget | null;
   peekCompanion: BoardPeekCompanion | null;
   peekFocusSlot: "parent" | "companion";
@@ -114,6 +115,16 @@ function readBoolPref(key: string, fallback: boolean): boolean {
     if (raw === "false") return false;
   } catch {}
   return fallback;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof document !== "undefined" && document.documentElement.dataset.motion === "reduced") {
+    return true;
+  }
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  return false;
 }
 
 function shortModelName(model: string): string {
@@ -198,6 +209,17 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const [doneLimit, setDoneLimit] = createSignal(25);
   const [peekWidthPx, setPeekWidthPx] = createSignal<number | null>(null);
   const [peekWide, setPeekWide] = createSignal(false);
+  const [peekResizing, setPeekResizing] = createSignal(false);
+  const [displayedTarget, setDisplayedTarget] = createSignal<BoardPeekTarget | null>(
+    props.peekTarget,
+  );
+  const [displayedCompanion, setDisplayedCompanion] = createSignal<BoardPeekCompanion | null>(
+    props.peekCompanion,
+  );
+  const [peekPhase, setPeekPhase] = createSignal<"closed" | "entering" | "open" | "closing">(
+    props.peekTarget ? "open" : "closed",
+  );
+  const [peekAnimating, setPeekAnimating] = createSignal(false);
   const [wsMenuCardId, setWsMenuCardId] = createSignal<string | null>(null);
   const [peekWsMenuOpen, setPeekWsMenuOpen] = createSignal(false);
   const [expandedSubsByCard, setExpandedSubsByCard] = createSignal<Record<string, boolean>>({});
@@ -207,8 +229,36 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   let searchInputRef: HTMLInputElement | undefined;
   let colonInputRef: HTMLInputElement | undefined;
   let rootRef: HTMLDivElement | undefined;
+  let peekParentPaneRef: HTMLDivElement | undefined;
+  let peekEnterRaf1: number | null = null;
+  let peekEnterRaf2: number | null = null;
+  let peekSettleTimer: number | null = null;
+  let peekCloseTimer: number | null = null;
+  let lastOpenedTargetKey = props.peekTarget
+    ? `${props.peekTarget.kind}:${props.peekTarget.id}`
+    : "";
   const prevColumnById = new Map<string, KanbanColumnId>();
   const arrivalTimers = new Map<string, number>();
+  const lastSelectedByCol: Partial<Record<KanbanColumnId, string>> = {};
+
+  const clearPeekTimers = () => {
+    if (peekEnterRaf1 !== null) {
+      cancelAnimationFrame(peekEnterRaf1);
+      peekEnterRaf1 = null;
+    }
+    if (peekEnterRaf2 !== null) {
+      cancelAnimationFrame(peekEnterRaf2);
+      peekEnterRaf2 = null;
+    }
+    if (peekSettleTimer !== null) {
+      window.clearTimeout(peekSettleTimer);
+      peekSettleTimer = null;
+    }
+    if (peekCloseTimer !== null) {
+      window.clearTimeout(peekCloseTimer);
+      peekCloseTimer = null;
+    }
+  };
 
   const toggleShowDone = () => {
     const next = !showDone();
@@ -264,6 +314,59 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     }
     return map;
   });
+
+  const swimlaneWorkspaces = createMemo(() => {
+    if (props.workspaceFilter) return [props.workspaceFilter];
+    const all = snapshot().allWorkspaces;
+    return all.length > 0 ? all : [HOME_WS];
+  });
+
+  const selectedColumnId = createMemo<KanbanColumnId | null>(() => {
+    const id = props.selectedCardId;
+    if (!id) return null;
+    return cardById().get(id)?.column ?? null;
+  });
+
+  const moveSelection = (dir: "left" | "right" | "up" | "down") => {
+    const curId = props.selectedCardId;
+    if (curId) {
+      const curCard = cardById().get(curId);
+      if (curCard) {
+        lastSelectedByCol[curCard.column] = curCard.id;
+      }
+    }
+    const next = moveBoardSelection(snapshot().byColumn, visibleColumns(), curId, dir, {
+      rememberedByColumn: lastSelectedByCol,
+      swimlaneWorkspaces: groupByWs() ? swimlaneWorkspaces() : undefined,
+    });
+    if (next) {
+      const nextCard = cardById().get(next);
+      if (nextCard) {
+        lastSelectedByCol[nextCard.column] = nextCard.id;
+      }
+      props.onSelectCard(next);
+    }
+  };
+
+  createEffect(
+    () => props.selectedCardId,
+    (id) => {
+      if (!id) return;
+      const card = cardById().get(id);
+      if (card) {
+        lastSelectedByCol[card.column] = card.id;
+      }
+    },
+  );
+
+  createEffect(
+    () => props.onRegisterNav,
+    (register) => {
+      if (!register) return;
+      register(moveSelection);
+      return () => register(null);
+    },
+  );
 
   const wsCandidates = createMemo<OverviewWorkspaceCandidate[]>(() => {
     const list = props.workspaces.length > 0 ? props.workspaces : [HOME_WS];
@@ -433,7 +536,117 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     },
   );
 
+  // Smooth GPU-composited side-peek enter / switch / exit choreography
+  createEffect(
+    () => props.peekTarget,
+    (next) => {
+      clearPeekTimers();
+      const reduced = prefersReducedMotion();
+
+      if (next) {
+        const nextKey = `${next.kind}:${next.id}`;
+        const prevDisplayed = displayedTarget();
+        const phase = peekPhase();
+
+        setDisplayedTarget(next);
+        setDisplayedCompanion(props.peekCompanion);
+
+        if (reduced) {
+          lastOpenedTargetKey = nextKey;
+          setPeekAnimating(false);
+          setPeekPhase("open");
+          return;
+        }
+
+        if (!prevDisplayed || phase === "closed") {
+          // Mount offscreen first so thread DOM completes layout/paint before frame 1 of slide
+          lastOpenedTargetKey = nextKey;
+          setPeekAnimating(true);
+          setPeekPhase("entering");
+          peekEnterRaf1 = requestAnimationFrame(() => {
+            peekEnterRaf1 = null;
+            peekEnterRaf2 = requestAnimationFrame(() => {
+              peekEnterRaf2 = null;
+              if (!props.peekTarget) return;
+              setPeekPhase("open");
+              peekSettleTimer = window.setTimeout(() => {
+                peekSettleTimer = null;
+                setPeekAnimating(false);
+              }, 300);
+            });
+          });
+          return;
+        }
+
+        if (phase === "closing") {
+          // Reverse an in-flight close smoothly back into open
+          lastOpenedTargetKey = nextKey;
+          setPeekAnimating(true);
+          peekEnterRaf1 = requestAnimationFrame(() => {
+            peekEnterRaf1 = null;
+            if (!props.peekTarget) return;
+            setPeekPhase("open");
+            peekSettleTimer = window.setTimeout(() => {
+              peekSettleTimer = null;
+              setPeekAnimating(false);
+            }, 300);
+          });
+          return;
+        }
+
+        if (nextKey !== lastOpenedTargetKey) {
+          lastOpenedTargetKey = nextKey;
+          if (
+            phase === "open" &&
+            peekParentPaneRef &&
+            typeof peekParentPaneRef.animate === "function"
+          ) {
+            peekParentPaneRef.animate(
+              [
+                { opacity: 0.68, transform: "translate3d(0, 5px, 0)" },
+                { opacity: 1, transform: "translate3d(0, 0, 0)" },
+              ],
+              { duration: 165, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+            );
+          }
+        }
+        return;
+      }
+
+      lastOpenedTargetKey = "";
+      if (!displayedTarget() || reduced) {
+        setPeekAnimating(false);
+        setPeekPhase("closed");
+        setDisplayedTarget(null);
+        setDisplayedCompanion(null);
+        return;
+      }
+
+      setPeekAnimating(true);
+      setPeekPhase("closing");
+      peekCloseTimer = window.setTimeout(() => {
+        peekCloseTimer = null;
+        if (props.peekTarget) return;
+        setPeekAnimating(false);
+        setPeekPhase("closed");
+        setDisplayedTarget(null);
+        setDisplayedCompanion(null);
+      }, 220);
+    },
+  );
+
+  // Sync companion pane while drawer is open (keep snapshot intact during drawer exit slide)
+  createEffect(
+    () => props.peekCompanion,
+    (comp) => {
+      if (props.peekTarget) {
+        setDisplayedCompanion(comp);
+      }
+    },
+  );
+
   onCleanup(() => {
+    clearPeekTimers();
     for (const t of arrivalTimers.values()) window.clearTimeout(t);
     arrivalTimers.clear();
   });
@@ -454,7 +667,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   // Board-level keyboard navigation (`/` search, `:` command prompt, hjkl/arrows, Enter)
   createEffect(
-    () => [props.peekTarget?.id ?? "", colonOpen()] as const,
+    () => true,
     () => {
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -498,49 +711,25 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         if (e.key === "ArrowDown" || e.key === "j") {
           if (props.peekTarget && e.key === "j") return;
           e.preventDefault();
-          const next = moveBoardSelection(
-            snapshot().byColumn,
-            visibleColumns(),
-            props.selectedCardId,
-            "down",
-          );
-          if (next) props.onSelectCard(next);
+          moveSelection("down");
           return;
         }
         if (e.key === "ArrowUp" || e.key === "k") {
           if (props.peekTarget && e.key === "k") return;
           e.preventDefault();
-          const next = moveBoardSelection(
-            snapshot().byColumn,
-            visibleColumns(),
-            props.selectedCardId,
-            "up",
-          );
-          if (next) props.onSelectCard(next);
+          moveSelection("up");
           return;
         }
         if (e.key === "ArrowLeft" || e.key === "h") {
           if (props.peekTarget) return;
           e.preventDefault();
-          const next = moveBoardSelection(
-            snapshot().byColumn,
-            visibleColumns(),
-            props.selectedCardId,
-            "left",
-          );
-          if (next) props.onSelectCard(next);
+          moveSelection("left");
           return;
         }
         if (e.key === "ArrowRight" || e.key === "l") {
           if (props.peekTarget) return;
           e.preventDefault();
-          const next = moveBoardSelection(
-            snapshot().byColumn,
-            visibleColumns(),
-            props.selectedCardId,
-            "right",
-          );
-          if (next) props.onSelectCard(next);
+          moveSelection("right");
           return;
         }
         if (e.key === "Enter" && !props.peekTarget && props.selectedCardId) {
@@ -552,7 +741,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         }
       };
       window.addEventListener("keydown", onKeyDown);
-      onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+      return () => window.removeEventListener("keydown", onKeyDown);
     },
   );
 
@@ -674,6 +863,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       peekWidthPx() ?? Math.round(rootW * (hasSplit ? 0.72 : peekWide() ? 0.62 : 0.46));
     const prevSelect = document.body.style.userSelect;
     document.body.style.userSelect = "none";
+    setPeekResizing(true);
 
     const onMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
@@ -684,14 +874,17 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     const onUp = () => {
       window.removeEventListener("pointermove", onMove, true);
       window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
       document.body.style.userSelect = prevSelect;
+      setPeekResizing(false);
     };
     window.addEventListener("pointermove", onMove, true);
     window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
   };
 
   const peekCard = createMemo(() => {
-    const t = props.peekTarget;
+    const t = displayedTarget();
     if (!t) return null;
     return cardById().get(t.id) ?? null;
   });
@@ -716,19 +909,13 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const peekWorkspace = createMemo(() => {
     const card = peekCard();
     if (card) return card.workspace;
-    const t = props.peekTarget;
+    const t = displayedTarget();
     if (!t) return HOME_WS;
     if (t.kind === "draft") {
       return props.drafts[t.id]?.workspace || HOME_WS;
     }
     const r = props.runs.find((x) => x.id === t.id);
     return (r?.workspace || HOME_WS).trim() || HOME_WS;
-  });
-
-  const swimlaneWorkspaces = createMemo(() => {
-    if (props.workspaceFilter) return [props.workspaceFilter];
-    const all = snapshot().allWorkspaces;
-    return all.length > 0 ? all : [HOME_WS];
   });
 
   const renderCard = (card: KanbanCard) => {
@@ -1029,13 +1216,18 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       class={`kb-root ${props.peekTarget ? "has-peek" : ""} ${
         props.peekCompanion ? "has-split" : ""
       }`}
+      tabindex={-1}
       ref={(el) => {
         rootRef = el;
       }}
       onPointerDown={handleRootPointerDown}
     >
       {/* Main board surface (stays live and visible when side-peek opens) */}
-      <div class={`kb-main ${props.peekTarget ? "has-peek-open" : ""}`}>
+      <div
+        class={`kb-main ${props.peekTarget ? "has-peek-open" : ""} ${
+          peekPhase() === "open" && !peekAnimating() ? "has-peek-settled" : ""
+        }`}
+      >
         <header class="kb-topbar">
           <div class="kb-topbar-left">
             <div class="kb-brand">
@@ -1360,9 +1552,13 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                     ? describeDropAction(dragState()!.card, col().id, null)
                     : "";
 
+                const isActiveCol = () => selectedColumnId() === col().id;
+
                 return (
                   <section
                     class={`kb-column col-${col().id} ${
+                      isActiveCol() ? "is-active-col" : ""
+                    } ${
                       isDropHover() && dropHint() ? "is-drop-target" : ""
                     }`}
                     data-kanban-col={col().id}
@@ -1490,8 +1686,18 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         </Show>
       </div>
 
+      {/* Subtle depth scrim over board when side-peek is open (board stays interactive) */}
+      <Show when={displayedTarget()}>
+        <div
+          class={`kb-peek-scrim ${peekPhase() === "open" ? "is-open" : ""} ${
+            peekAnimating() ? "is-animating" : ""
+          }`}
+          aria-hidden="true"
+        />
+      </Show>
+
       {/* Right-hand Side-Peek Drawer (1 pane or 2-pane Split Peek) */}
-      <Show when={props.peekTarget}>
+      <Show when={displayedTarget()}>
         {(target) => {
           const card = () => peekCard();
           const ws = () => peekWorkspace();
@@ -1503,7 +1709,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             return colList().findIndex((x) => x.id === c.id);
           };
           const subItems = () => card()?.subItems ?? [];
-          const hasSplit = () => Boolean(props.peekCompanion);
+          const hasSplit = () => Boolean(displayedCompanion());
           const drawerStyle = () =>
             peekWidthPx()
               ? { width: `${peekWidthPx()}px` }
@@ -1513,9 +1719,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             <aside
               class={`kb-peek-drawer ${hasSplit() ? "is-split" : ""} ${
                 peekWide() ? "is-wide" : ""
+              } ${peekPhase() === "open" ? "is-open" : ""} ${
+                peekPhase() === "closing" ? "is-closing" : ""
+              } ${peekAnimating() ? "is-animating" : ""} ${
+                peekResizing() ? "is-resizing" : ""
               }`}
               style={drawerStyle()}
               aria-label="Thread side peek"
+              aria-hidden={peekPhase() === "closing" ? "true" : undefined}
             >
               <div
                 class="kb-peek-resize-handle"
@@ -1738,6 +1949,9 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
               <div class={`kb-peek-split ${hasSplit() ? "is-two-pane" : ""}`}>
                 <div
+                  ref={(el) => {
+                    peekParentPaneRef = el;
+                  }}
                   class={`kb-peek-pane kb-peek-pane-parent ${
                     !hasSplit() || props.peekFocusSlot === "parent" ? "is-focused-pane" : ""
                   }`}
@@ -1753,7 +1967,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   </Show>
                 </div>
 
-                <Show when={props.peekCompanion}>
+                <Show when={displayedCompanion()}>
                   {(comp) => (
                     <div
                       class={`kb-peek-pane kb-peek-pane-companion ${

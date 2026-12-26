@@ -2,7 +2,7 @@
   "expo": {
     "name": "Duet",
     "slug": "duet-mobile",
-    "version": "0.1.46",
+    "version": "0.1.47",
     "scheme": "duet",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
