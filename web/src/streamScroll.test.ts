@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateStreamScroll, shouldPreventStripArrowScroll } from "./streamScroll";
+import {
+  doesTextCaretArrowLeakToStrip,
+  evaluateStreamScroll,
+  shouldPreventStripArrowScroll,
+} from "./streamScroll";
 
 describe("evaluateStreamScroll", () => {
   test("immediately unsticks on small upward trackpad/wheel scroll even within bottom zone", () => {
@@ -252,6 +256,19 @@ describe("shouldPreventStripArrowScroll", () => {
     ).toBe(false);
     expect(
       shouldPreventStripArrowScroll({
+        key: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        inEditableOrWidget: true,
+        editableArrowLeaksToStrip: true,
+        hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldPreventStripArrowScroll({
         key: "ArrowDown",
         altKey: false,
         ctrlKey: false,
@@ -260,6 +277,164 @@ describe("shouldPreventStripArrowScroll", () => {
         defaultPrevented: false,
         inEditableOrWidget: false,
         hasScrollableInnerAncestor: false,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("doesTextCaretArrowLeakToStrip", () => {
+  test("blocks plain Left at start and plain Right at end (including empty inputs), allows mid-text caret movement", () => {
+    // Empty input: both directions leak in WebKitGTK
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: true,
+        atEnd: true,
+      }),
+    ).toBe(true);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: true,
+        atEnd: true,
+      }),
+    ).toBe(true);
+    // Caret in middle (or non-collapsed selection): neither leaks
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: false,
+        atEnd: false,
+      }),
+    ).toBe(false);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: false,
+        atEnd: false,
+      }),
+    ).toBe(false);
+    // At start of non-empty text: Left leaks, Right moves caret
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: true,
+        atEnd: false,
+      }),
+    ).toBe(true);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowRight",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: true,
+        atEnd: false,
+      }),
+    ).toBe(false);
+  });
+
+  test("blocks non-macOS Alt+Arrow (even mid-text) while preserving Ctrl/Shift+Arrow and macOS Option+Arrow", () => {
+    // Linux/Windows Alt+Arrow always leaks in WebKitGTK even mid-text
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: false,
+        atEnd: false,
+      }),
+    ).toBe(true);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowRight",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: true,
+        isMac: false,
+        atStart: false,
+        atEnd: false,
+      }),
+    ).toBe(true);
+    // macOS Option+Arrow mid-text moves by word (allowed), at boundary leaks (blocked)
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: true,
+        atStart: false,
+        atEnd: false,
+      }),
+    ).toBe(false);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: true,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isMac: true,
+        atStart: true,
+        atEnd: false,
+      }),
+    ).toBe(true);
+    // Ctrl+Arrow (word jump) and Shift+Arrow (selection) stay allowed
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: false,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+        isMac: false,
+        atStart: true,
+        atEnd: false,
+      }),
+    ).toBe(false);
+    expect(
+      doesTextCaretArrowLeakToStrip({
+        direction: "ArrowLeft",
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: true,
+        isMac: false,
+        atStart: true,
+        atEnd: false,
       }),
     ).toBe(false);
   });
