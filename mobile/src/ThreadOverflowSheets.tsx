@@ -1,3 +1,4 @@
+import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, {
   forwardRef,
@@ -11,31 +12,37 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
-  Image,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
+  TextInput,
   useWindowDimensions,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
-  authImageSource,
   duetApi,
-  fetchWithTimeout,
-  openSafeExternalUrl,
   type AuthImageSource,
 } from "./api";
+import { HighlightedCodeLines, renderInlineNodes, type MarkdownTableData } from "./MarkdownView";
+import {
+  MobileHtmlFullscreenModal,
+  type MobileHtmlFullscreenPayload,
+} from "./MobileHtmlRenderCard";
 import { useMobileActions, useThreadActions } from "./MobileContexts";
 import { isRunSettled } from "./runFilters";
+import { isShellLang } from "./syntaxHighlight";
+import { computeTableColumnWidths, formatTableAsCsv, formatTableAsMarkdown } from "./tableUtils";
 import { MONO_FONT, useTheme } from "./theme";
+import type { TurnActionTarget } from "./ThreadTurnList";
 import type { RunRecord } from "./types";
 import { ChipPill, deferModal, SheetActionRow, SheetModal } from "./ui";
+import { ZoomableImage } from "./ZoomableImage";
 
-const HTML_PREVIEW_PATH_RE = /^\/api\/(?:html|uploads)\/[A-Za-z0-9._-]+$/;
-const MAX_HTML_PREVIEW_BYTES = 512 * 1024;
 const SNOOZE_CHIPS = [
   { lbl: "30m", mins: 30 },
   { lbl: "2h", mins: 120 },
@@ -43,8 +50,11 @@ const SNOOZE_CHIPS = [
 ] as const;
 
 export interface ThreadOverflowSheetsHandle {
-  openHtmlPreview: (titleText: string, rawUrl: string) => void;
+  openHtmlPreview: (titleOrPayload: string | MobileHtmlFullscreenPayload, rawUrl?: string) => void;
   openLightbox: (source: AuthImageSource, name: string) => void;
+  openCodeViewer: (lang: string, code: string) => void;
+  openTableViewer: (table: MarkdownTableData) => void;
+  openTurnActions: (target: TurnActionTarget) => void;
 }
 
 export interface ThreadOverflowSheetsProps {
@@ -55,16 +65,46 @@ export interface ThreadOverflowSheetsProps {
   workspaces: string[];
   isParked: boolean;
   isUnread: boolean;
+  ttsSupported?: boolean;
+  onCopyTurn?: (key: string, text: string) => void;
+  onSpeakTurn?: (stepId: string, text: string) => void;
+  onToggleBookmark?: (stepId: string) => void;
+  onQuoteAssistant?: (text: string) => void;
+  onEditBranch?: (target: TurnActionTarget) => void;
+  onSaveSnippet?: (userText: string) => void;
+  onBranchSideFromTurn?: (turnOutput: string) => void;
+  onRunCommand?: (cmd: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenThread?: (runId: string) => void;
 }
 
 export const ThreadOverflowSheets = memo(
   forwardRef<ThreadOverflowSheetsHandle, ThreadOverflowSheetsProps>(function ThreadOverflowSheets(
-    { run, title, stepCount, menuOpen, workspaces, isParked, isUnread },
+    {
+      run,
+      title,
+      stepCount,
+      menuOpen,
+      workspaces,
+      isParked,
+      isUnread,
+      ttsSupported = false,
+      onCopyTurn,
+      onSpeakTurn,
+      onToggleBookmark,
+      onQuoteAssistant,
+      onEditBranch,
+      onSaveSnippet,
+      onBranchSideFromTurn,
+      onRunCommand,
+      onOpenFile,
+      onOpenThread,
+    },
     ref,
   ) {
-    const { theme } = useTheme();
+    const { theme, readingScale } = useTheme();
     const insets = useSafeAreaInsets();
-    const { height: winHeight } = useWindowDimensions();
+    const { width: winWidth, height: winHeight } = useWindowDimensions();
     const {
       host,
       openPalette,
@@ -104,180 +144,69 @@ export const ThreadOverflowSheets = memo(
     const [moveWsExpanded, setMoveWsExpanded] = useState(false);
     const [menuBusy, setMenuBusy] = useState(false);
     const [lightbox, setLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
-    const htmlPreviewAbortRef = useRef<AbortController | null>(null);
-    const [htmlPreview, setHtmlPreview] = useState<{
-      title: string;
-      url: string;
-      html: string;
-      loading: boolean;
-      viewMode: "visual" | "reader" | "source";
-      renderImgUrl?: string;
-      renderingImg?: boolean;
+    const [lightboxScale, setLightboxScale] = useState(1);
+    const [codeViewer, setCodeViewer] = useState<{
+      lang: string;
+      code: string;
+      wrapped: boolean;
+      lineNums: boolean;
+      copied: boolean;
     } | null>(null);
+    const [tableViewer, setTableViewer] = useState<{
+      table: MarkdownTableData;
+      compact: boolean;
+      copiedMode: "" | "md" | "csv";
+    } | null>(null);
+    const [turnActionsTarget, setTurnActionsTarget] = useState<TurnActionTarget | null>(null);
+    const [selectTextModal, setSelectTextModal] = useState<{ title: string; text: string } | null>(null);
+    const [htmlModalPayload, setHtmlModalPayload] = useState<MobileHtmlFullscreenPayload | null>(null);
 
     const closeHtmlPreview = useCallback(() => {
-      htmlPreviewAbortRef.current?.abort();
-      htmlPreviewAbortRef.current = null;
-      setHtmlPreview(null);
-    }, []);
-
-    useEffect(() => {
-      return () => {
-        htmlPreviewAbortRef.current?.abort();
-        htmlPreviewAbortRef.current = null;
-      };
+      setHtmlModalPayload(null);
     }, []);
 
     const openHtmlPreview = useCallback(
-      async (titleText: string, rawUrl: string) => {
-        htmlPreviewAbortRef.current?.abort();
-        const cleanPath = (rawUrl || "").trim();
-        let validatedUrl = "";
-        try {
-          if (
-            !cleanPath ||
-            cleanPath.includes("\\") ||
-            cleanPath.startsWith("//") ||
-            /^[a-z][a-z0-9+.-]*:/i.test(cleanPath)
-          ) {
-            throw new Error("Invalid preview path");
-          }
-          const normPath = cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
-          const rawSegments = normPath.split("?")[0].split("#")[0].split("/");
-          if (rawSegments.some((s) => s === ".." || s === "." || /%2e%2e|%2f|%5c/i.test(s))) {
-            throw new Error("Path traversal blocked");
-          }
-          const baseParsed = new URL(host.activeUrl);
-          const basePath = baseParsed.pathname.replace(/\/+$/, "");
-          const resolved = new URL(`${basePath}${normPath}`, baseParsed.origin);
-          const relPathname =
-            basePath && resolved.pathname.startsWith(basePath)
-              ? resolved.pathname.slice(basePath.length)
-              : resolved.pathname;
-          if (
-            resolved.origin !== baseParsed.origin ||
-            !HTML_PREVIEW_PATH_RE.test(relPathname) ||
-            resolved.pathname.includes("..")
-          ) {
-            throw new Error("Disallowed preview path");
-          }
-          validatedUrl = resolved.toString();
-        } catch {
-          htmlPreviewAbortRef.current = null;
-          setHtmlPreview({
-            title: titleText,
-            url: "",
-            html: "Preview blocked: only host /api/html/ and /api/uploads/ artifacts are allowed.",
-            loading: false,
-            viewMode: "reader",
+      (titleOrPayload: string | MobileHtmlFullscreenPayload, rawUrl?: string) => {
+        if (typeof titleOrPayload === "string") {
+          setHtmlModalPayload({
+            title: titleOrPayload || "Interactive HTML",
+            url: rawUrl || "",
           });
-          return;
-        }
-        const ctrl = new AbortController();
-        htmlPreviewAbortRef.current = ctrl;
-        setHtmlPreview({
-          title: titleText,
-          url: validatedUrl,
-          html: "",
-          loading: true,
-          viewMode: "visual",
-          renderingImg: true,
-        });
-        try {
-          const res = await fetchWithTimeout(
-            validatedUrl,
-            {
-              headers: { Authorization: `Bearer ${host.token}` },
-              redirect: "error",
-              signal: ctrl.signal,
-            },
-            10_000,
-          );
-          const contentLen = Number(res.headers.get("content-length") || "0");
-          if (contentLen > MAX_HTML_PREVIEW_BYTES) {
-            ctrl.abort();
-            setHtmlPreview((cur) =>
-              cur
-                ? {
-                    ...cur,
-                    html: `Preview exceeds 512 KB limit (${Math.round(contentLen / 1024)} KB). Open in Browser ↗ to view.`,
-                    loading: false,
-                    renderingImg: false,
-                    viewMode: "reader",
-                  }
-                : null,
-            );
-            return;
-          }
-          const txt = await res.text();
-          if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
-          if (!res.ok) {
-            setHtmlPreview((cur) =>
-              cur
-                ? {
-                    ...cur,
-                    html: `Failed to load preview (HTTP ${res.status}).`,
-                    loading: false,
-                    renderingImg: false,
-                    viewMode: "reader",
-                  }
-                : null,
-            );
-            return;
-          }
-          const capped =
-            txt.length > MAX_HTML_PREVIEW_BYTES
-              ? `${txt.slice(0, MAX_HTML_PREVIEW_BYTES)}\n\n<!-- Truncated at 512 KB -->`
-              : txt;
-          setHtmlPreview((cur) => (cur ? { ...cur, html: capped, loading: false } : null));
-          try {
-            const previewRes = await duetApi.htmlPreview(host, {
-              html: capped,
-              width: 640,
-              appearance: theme.mode === "light" ? "light" : "dark",
-            });
-            if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
-            setHtmlPreview((cur) =>
-              cur
-                ? {
-                    ...cur,
-                    renderingImg: false,
-                    renderImgUrl: previewRes.ok ? previewRes.screenshot_url : "",
-                    viewMode: previewRes.ok && previewRes.screenshot_url ? "visual" : "reader",
-                  }
-                : null,
-            );
-          } catch {
-            if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
-            setHtmlPreview((cur) =>
-              cur ? { ...cur, renderingImg: false, viewMode: "reader" } : null,
-            );
-          }
-        } catch (err) {
-          if (ctrl.signal.aborted || htmlPreviewAbortRef.current !== ctrl) return;
-          const msg = err instanceof Error ? err.message : "Failed to load preview";
-          setHtmlPreview((cur) =>
-            cur
-              ? { ...cur, html: msg, loading: false, renderingImg: false, viewMode: "reader" }
-              : null,
-          );
-        } finally {
-          if (htmlPreviewAbortRef.current === ctrl) {
-            htmlPreviewAbortRef.current = null;
-          }
+        } else {
+          setHtmlModalPayload(titleOrPayload);
         }
       },
-      [host, theme.mode],
+      [],
     );
 
     useImperativeHandle(
       ref,
       () => ({
-        openHtmlPreview: (titleText: string, rawUrl: string) => {
-          void openHtmlPreview(titleText, rawUrl);
+        openHtmlPreview: (titleOrPayload: string | MobileHtmlFullscreenPayload, rawUrl?: string) => {
+          openHtmlPreview(titleOrPayload, rawUrl);
         },
         openLightbox: (source: AuthImageSource, name: string) => {
+          setLightboxScale(1);
           setLightbox({ source, name });
+        },
+        openCodeViewer: (lang: string, code: string) => {
+          setCodeViewer({
+            lang: lang || "code",
+            code,
+            wrapped: false,
+            lineNums: true,
+            copied: false,
+          });
+        },
+        openTableViewer: (table: MarkdownTableData) => {
+          setTableViewer({
+            table,
+            compact: false,
+            copiedMode: "",
+          });
+        },
+        openTurnActions: (target: TurnActionTarget) => {
+          setTurnActionsTarget(target);
         },
       }),
       [openHtmlPreview],
@@ -294,94 +223,561 @@ export const ThreadOverflowSheets = memo(
       else fn();
     };
 
+    const runTurnAction = (fn: () => void, deferred = false) => {
+      setTurnActionsTarget(null);
+      if (deferred) deferModal(fn);
+      else fn();
+    };
+
     const snoozedActive = Boolean(run?.snoozed_until && run.snoozed_until > Date.now());
     const settled = run ? isRunSettled(run) : false;
 
     return (
       <>
-        {/* In-App HTML Preview Sheet */}
+        {/* Fullscreen Interactive HTML Viewer (Live WebView + Zoom/Fit + Source + PNG Snapshot) */}
+        <MobileHtmlFullscreenModal
+          payload={htmlModalPayload}
+          host={host}
+          onClose={closeHtmlPreview}
+          onPreviewImage={(source, name) => {
+            setLightboxScale(1);
+            setLightbox({ source, name });
+          }}
+        />
+
+        {/* Fullscreen Syntax-Highlighted Code Viewer Modal */}
         <Modal
-          visible={!!htmlPreview}
+          visible={Boolean(codeViewer)}
           transparent
           animationType="slide"
-          onRequestClose={closeHtmlPreview}
+          onRequestClose={() => setCodeViewer(null)}
         >
-          <View style={{ flex: 1, backgroundColor: theme.bg, paddingTop: Math.max(12, insets.top + 8) }}>
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: theme.bgCode,
+              paddingTop: Math.max(12, insets.top + 8),
+              paddingBottom: Math.max(8, insets.bottom),
+            }}
+          >
             <View style={[styles.htmlHead, { borderBottomColor: theme.border }]}>
-              <Text style={{ flex: 1, fontSize: 14, fontWeight: "600", color: theme.text }} numberOfLines={1}>
-                {htmlPreview?.title || "Interactive HTML"}
+              <Text
+                style={{
+                  flex: 1,
+                  fontFamily: MONO_FONT,
+                  fontSize: 13,
+                  fontWeight: "700",
+                  color: theme.text,
+                  textTransform: "uppercase",
+                }}
+                numberOfLines={1}
+              >
+                {codeViewer?.lang || "code"} ·{" "}
+                {codeViewer ? `${codeViewer.code.split("\n").length}L` : ""}
               </Text>
+              {codeViewer && onRunCommand && isShellLang(codeViewer.lang) && (
+                <Pressable
+                  style={[styles.retryBtn, { borderColor: theme.ok, backgroundColor: theme.okBg }]}
+                  onPress={() => {
+                    const cmd = codeViewer.code.trim();
+                    setCodeViewer(null);
+                    if (cmd) deferModal(() => onRunCommand(cmd));
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "700", color: theme.ok }}>▶ Run</Text>
+                </Pressable>
+              )}
               <Pressable
-                style={[styles.retryBtn, { borderColor: theme.border }]}
+                style={[styles.retryBtn, { borderColor: codeViewer?.lineNums ? theme.accent : theme.border }]}
                 onPress={() =>
-                  setHtmlPreview((cur) => {
-                    if (!cur) return null;
-                    const next =
-                      cur.viewMode === "visual"
-                        ? "reader"
-                        : cur.viewMode === "reader"
-                          ? "source"
-                          : cur.renderImgUrl
-                            ? "visual"
-                            : "reader";
-                    return { ...cur, viewMode: next };
-                  })
+                  setCodeViewer((cur) => (cur ? { ...cur, lineNums: !cur.lineNums } : null))
                 }
               >
-                <Text style={{ fontSize: 12, color: theme.textSoft }}>
-                  {htmlPreview?.viewMode === "visual"
-                    ? "Visual"
-                    : htmlPreview?.viewMode === "source"
-                      ? "Source"
-                      : "Reader"}
+                <Text style={{ fontSize: 12, color: codeViewer?.lineNums ? theme.accent : theme.textSoft }}>
+                  #
                 </Text>
               </Pressable>
               <Pressable
-                style={[styles.retryBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
-                onPress={() => {
-                  if (htmlPreview?.url) void openSafeExternalUrl(htmlPreview.url, host.activeUrl);
-                }}
+                style={[styles.retryBtn, { borderColor: codeViewer?.wrapped ? theme.accent : theme.border }]}
+                onPress={() =>
+                  setCodeViewer((cur) => (cur ? { ...cur, wrapped: !cur.wrapped } : null))
+                }
               >
-                <Text style={{ fontSize: 12, fontWeight: "600", color: theme.accentText }}>
-                  Browser ↗
+                <Text style={{ fontSize: 12, color: codeViewer?.wrapped ? theme.accent : theme.textSoft }}>
+                  Wrap
                 </Text>
               </Pressable>
-              <Pressable hitSlop={8} onPress={closeHtmlPreview}>
+              <Pressable
+                style={[styles.retryBtn, { borderColor: theme.border }]}
+                onPress={() => {
+                  if (!codeViewer) return;
+                  void Clipboard.setStringAsync(codeViewer.code);
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setCodeViewer((cur) => (cur ? { ...cur, copied: true } : null));
+                }}
+              >
+                <Text style={{ fontSize: 12, color: codeViewer?.copied ? theme.ok : theme.textSoft }}>
+                  {codeViewer?.copied ? "Copied" : "Copy"}
+                </Text>
+              </Pressable>
+              <Pressable hitSlop={8} onPress={() => setCodeViewer(null)}>
                 <Text style={{ fontSize: 16, color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
               </Pressable>
             </View>
-            <ScrollView contentContainerStyle={{ padding: 14 }}>
-              {htmlPreview?.loading ||
-              (htmlPreview?.viewMode === "visual" && htmlPreview?.renderingImg) ? (
-                <ActivityIndicator color={theme.accent} style={{ marginVertical: 20 }} />
-              ) : htmlPreview?.viewMode === "visual" && htmlPreview?.renderImgUrl ? (
-                (() => {
-                  const imgSrc = authImageSource(host, htmlPreview.renderImgUrl);
-                  return imgSrc ? (
-                    <Image
-                      source={imgSrc}
-                      style={{ width: "100%", height: Math.max(360, winHeight * 0.65), borderRadius: 10 }}
-                      resizeMode="contain"
+            {codeViewer && (
+              <ScrollView style={{ flex: 1 }}>
+                {codeViewer.wrapped ? (
+                  <HighlightedCodeLines
+                    code={codeViewer.code}
+                    lang={codeViewer.lang}
+                    theme={theme}
+                    codeSize={readingScale.codeSize + 0.5}
+                    codeLineHeight={readingScale.codeLineHeight + 1}
+                    showLineNumbers={codeViewer.lineNums}
+                    selectable
+                  />
+                ) : (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator
+                    indicatorStyle={theme.mode === "light" ? "black" : "white"}
+                  >
+                    <HighlightedCodeLines
+                      code={codeViewer.code}
+                      lang={codeViewer.lang}
+                      theme={theme}
+                      codeSize={readingScale.codeSize + 0.5}
+                      codeLineHeight={readingScale.codeLineHeight + 1}
+                      showLineNumbers={codeViewer.lineNums}
+                      selectable
                     />
-                  ) : (
-                    <Text style={{ color: theme.textMuted }}>Could not load rendered image.</Text>
-                  );
-                })()
-              ) : htmlPreview?.viewMode === "source" ? (
-                <Text selectable style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
-                  {htmlPreview?.html || "(empty)"}
+                  </ScrollView>
+                )}
+              </ScrollView>
+            )}
+          </View>
+        </Modal>
+
+        {/* Fullscreen 2D Sticky-Header Table Viewer Modal */}
+        <Modal
+          visible={Boolean(tableViewer)}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setTableViewer(null)}
+        >
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: theme.bg,
+              paddingTop: Math.max(12, insets.top + 8),
+              paddingBottom: Math.max(8, insets.bottom),
+            }}
+          >
+            <View style={[styles.htmlHead, { borderBottomColor: theme.border }]}>
+              <Text
+                style={{
+                  flex: 1,
+                  fontFamily: MONO_FONT,
+                  fontSize: 12.5,
+                  fontWeight: "700",
+                  color: theme.text,
+                  textTransform: "uppercase",
+                }}
+                numberOfLines={1}
+              >
+                TABLE ·{" "}
+                {tableViewer
+                  ? `${tableViewer.table.headers.length}×${tableViewer.table.rows.length}`
+                  : ""}
+              </Text>
+              <Pressable
+                style={[
+                  styles.retryBtn,
+                  { borderColor: tableViewer?.compact ? theme.accent : theme.border },
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setTableViewer((cur) => (cur ? { ...cur, compact: !cur.compact } : null));
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: tableViewer?.compact ? theme.accent : theme.textSoft,
+                  }}
+                >
+                  {tableViewer?.compact ? "Compact" : "Comfy"}
                 </Text>
-              ) : (
-                <Text selectable style={{ fontSize: 13.5, lineHeight: 20, color: theme.text }}>
-                  {(htmlPreview?.html || "")
-                    .replace(/<style[\s\S]*?<\/style>/gi, "")
-                    .replace(/<script[\s\S]*?<\/script>/gi, "")
-                    .replace(/<[^>]+>/g, "\n")
-                    .replace(/\n{3,}/g, "\n\n")
-                    .trim() || "Tap Browser ↗ above to view full interactive visuals."}
+              </Pressable>
+              <Pressable
+                style={[styles.retryBtn, { borderColor: theme.border }]}
+                onPress={() => {
+                  if (!tableViewer) return;
+                  const { headers, aligns, rows } = tableViewer.table;
+                  void Clipboard.setStringAsync(formatTableAsMarkdown(headers, aligns, rows));
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setTableViewer((cur) => (cur ? { ...cur, copiedMode: "md" } : null));
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: tableViewer?.copiedMode === "md" ? theme.ok : theme.textSoft,
+                  }}
+                >
+                  {tableViewer?.copiedMode === "md" ? "✓ MD" : "MD"}
                 </Text>
+              </Pressable>
+              <Pressable
+                style={[styles.retryBtn, { borderColor: theme.border }]}
+                onPress={() => {
+                  if (!tableViewer) return;
+                  const { headers, rows } = tableViewer.table;
+                  void Clipboard.setStringAsync(formatTableAsCsv(headers, rows));
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  setTableViewer((cur) => (cur ? { ...cur, copiedMode: "csv" } : null));
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    color: tableViewer?.copiedMode === "csv" ? theme.ok : theme.textSoft,
+                  }}
+                >
+                  {tableViewer?.copiedMode === "csv" ? "✓ CSV" : "CSV"}
+                </Text>
+              </Pressable>
+              <Pressable hitSlop={8} onPress={() => setTableViewer(null)}>
+                <Text style={{ fontSize: 16, color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
+              </Pressable>
+            </View>
+            {tableViewer &&
+              (() => {
+                const { headers, aligns, rows } = tableViewer.table;
+                const fontSize = tableViewer.compact
+                  ? Math.max(11, readingScale.bodySize - 3)
+                  : Math.max(12.5, readingScale.bodySize - 1);
+                const lineHeight = Math.round(fontSize * 1.44);
+                const colWidths = computeTableColumnWidths(headers, rows, {
+                  fontSize,
+                  containerWidth: winWidth,
+                  minColWidth: tableViewer.compact ? 64 : 84,
+                  maxColWidth: tableViewer.compact ? 190 : 300,
+                  horizontalPadding: tableViewer.compact ? 16 : 24,
+                });
+                const totalWidth = colWidths.reduce((sum, w) => sum + w, 0);
+                const zebraBg =
+                  theme.mode === "light"
+                    ? "rgba(15, 23, 42, 0.03)"
+                    : "rgba(255, 255, 255, 0.025)";
+                const colDiv =
+                  theme.mode === "light"
+                    ? "rgba(15, 23, 42, 0.08)"
+                    : "rgba(255, 255, 255, 0.06)";
+                const cellPadH = tableViewer.compact ? 8 : 12;
+                const cellPadV = tableViewer.compact ? 6 : 9;
+                const handleCellFile = onOpenFile
+                  ? (path: string, line?: number) => {
+                      setTableViewer(null);
+                      deferModal(() => onOpenFile(path, line));
+                    }
+                  : undefined;
+                const handleCellThread = onOpenThread
+                  ? (rid: string) => {
+                      setTableViewer(null);
+                      deferModal(() => onOpenThread(rid));
+                    }
+                  : undefined;
+
+                return (
+                  <View style={{ flex: 1 }}>
+                    <ScrollView
+                      horizontal
+                      directionalLockEnabled
+                      bounces={Platform.OS === "ios"}
+                      showsHorizontalScrollIndicator
+                      indicatorStyle={theme.mode === "light" ? "black" : "white"}
+                      style={{ flex: 1 }}
+                      contentContainerStyle={{ minWidth: winWidth }}
+                    >
+                      <View style={{ width: totalWidth, flex: 1 }}>
+                        {/* Sticky Header Row: pinned vertically, glides horizontally in lockstep */}
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            backgroundColor: theme.bgElevated,
+                            borderBottomWidth: 1,
+                            borderBottomColor: theme.borderStrong,
+                          }}
+                        >
+                          {headers.map((h, hi) => (
+                            <View
+                              key={hi}
+                              style={{
+                                width: colWidths[hi],
+                                paddingHorizontal: cellPadH,
+                                paddingVertical: cellPadV + 1,
+                                justifyContent: "center",
+                                borderRightWidth: hi < headers.length - 1 ? StyleSheet.hairlineWidth : 0,
+                                borderRightColor: colDiv,
+                              }}
+                            >
+                              <Text
+                                selectable
+                                style={{
+                                  color: theme.text,
+                                  fontSize,
+                                  lineHeight,
+                                  fontWeight: "700",
+                                  textAlign: aligns[hi] ?? "left",
+                                }}
+                              >
+                                {renderInlineNodes(
+                                  h,
+                                  theme,
+                                  handleCellFile,
+                                  handleCellThread,
+                                  host.activeUrl,
+                                )}
+                              </Text>
+                            </View>
+                          ))}
+                        </View>
+
+                        {/* Vertically Scrollable Body Rows */}
+                        <ScrollView
+                          style={{ flex: 1 }}
+                          showsVerticalScrollIndicator
+                          indicatorStyle={theme.mode === "light" ? "black" : "white"}
+                          contentContainerStyle={{ paddingBottom: 24 }}
+                        >
+                          {rows.map((row, ri) => (
+                            <View
+                              key={ri}
+                              style={{
+                                flexDirection: "row",
+                                backgroundColor: ri % 2 === 1 ? zebraBg : "transparent",
+                                borderBottomWidth: StyleSheet.hairlineWidth,
+                                borderBottomColor: theme.border,
+                              }}
+                            >
+                              {headers.map((_h, ci) => (
+                                <View
+                                  key={ci}
+                                  style={{
+                                    width: colWidths[ci],
+                                    paddingHorizontal: cellPadH,
+                                    paddingVertical: cellPadV,
+                                    justifyContent: "center",
+                                    borderRightWidth:
+                                      ci < headers.length - 1 ? StyleSheet.hairlineWidth : 0,
+                                    borderRightColor: colDiv,
+                                  }}
+                                >
+                                  <Text
+                                    selectable
+                                    style={{
+                                      color: theme.textSoft,
+                                      fontSize,
+                                      lineHeight,
+                                      textAlign: aligns[ci] ?? "left",
+                                    }}
+                                  >
+                                    {renderInlineNodes(
+                                      row[ci] ?? "",
+                                      theme,
+                                      handleCellFile,
+                                      handleCellThread,
+                                      host.activeUrl,
+                                    )}
+                                  </Text>
+                                </View>
+                              ))}
+                            </View>
+                          ))}
+                        </ScrollView>
+                      </View>
+                    </ScrollView>
+                  </View>
+                );
+              })()}
+          </View>
+        </Modal>
+
+        {/* Calm Turn Action Sheet (Long-press or ··· on any turn) */}
+        <SheetModal
+          visible={Boolean(turnActionsTarget)}
+          onClose={() => setTurnActionsTarget(null)}
+          sheetStyle={{ paddingHorizontal: 0, paddingBottom: 16 }}
+        >
+          {turnActionsTarget && (
+            <View>
+              <View style={[styles.turnSheetHead, { borderBottomColor: theme.border }]}>
+                <Text style={{ fontSize: 12, fontWeight: "700", color: theme.textMuted, textTransform: "uppercase" }}>
+                  {turnActionsTarget.role === "user" ? "Your Message" : "Assistant Reply"}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: theme.textSoft }} numberOfLines={2}>
+                  {turnActionsTarget.text.replace(/\s+/g, " ").trim().slice(0, 120)}
+                </Text>
+              </View>
+              <SheetActionRow
+                variant="list"
+                label="Copy Text"
+                onPress={() =>
+                  runTurnAction(() =>
+                    onCopyTurn?.(
+                      `${turnActionsTarget.role === "user" ? "u" : "a"}:${turnActionsTarget.step.step_id}`,
+                      turnActionsTarget.text,
+                    ),
+                  )
+                }
+              />
+              <SheetActionRow
+                variant="list"
+                label="Select Text…"
+                onPress={() =>
+                  runTurnAction(
+                    () =>
+                      setSelectTextModal({
+                        title: turnActionsTarget.role === "user" ? "Your Message" : "Assistant Reply",
+                        text: turnActionsTarget.text,
+                      }),
+                    true,
+                  )
+                }
+              />
+              {turnActionsTarget.role === "assistant" && (
+                <>
+                  {onQuoteAssistant && (
+                    <SheetActionRow
+                      variant="list"
+                      tone="accent"
+                      label="Quote in Reply"
+                      onPress={() => runTurnAction(() => onQuoteAssistant(turnActionsTarget.text))}
+                    />
+                  )}
+                  {onBranchSideFromTurn && (
+                    <SheetActionRow
+                      variant="list"
+                      tone="accent"
+                      label="Start Side Chat from Turn ↳"
+                      onPress={() => runTurnAction(() => onBranchSideFromTurn(turnActionsTarget.text))}
+                    />
+                  )}
+                  {onToggleBookmark && (
+                    <SheetActionRow
+                      variant="list"
+                      label={turnActionsTarget.bookmarked ? "Remove Bookmark ★" : "Bookmark Turn ☆"}
+                      onPress={() => runTurnAction(() => onToggleBookmark(turnActionsTarget.step.step_id))}
+                    />
+                  )}
+                  {ttsSupported && onSpeakTurn && (
+                    <SheetActionRow
+                      variant="list"
+                      label={turnActionsTarget.speaking ? "Stop Reading ■" : "Read Aloud 🔊"}
+                      onPress={() =>
+                        runTurnAction(() =>
+                          onSpeakTurn(turnActionsTarget.step.step_id, turnActionsTarget.text),
+                        )
+                      }
+                    />
+                  )}
+                </>
               )}
-            </ScrollView>
+              {turnActionsTarget.role === "user" && (
+                <>
+                  {onEditBranch && (
+                    <SheetActionRow
+                      variant="list"
+                      tone="accent"
+                      label="Edit & Branch from Here"
+                      onPress={() => runTurnAction(() => onEditBranch(turnActionsTarget), true)}
+                    />
+                  )}
+                  {onSaveSnippet && (
+                    <SheetActionRow
+                      variant="list"
+                      label="Save as Reusable /snip"
+                      onPress={() => runTurnAction(() => onSaveSnippet(turnActionsTarget.text))}
+                    />
+                  )}
+                </>
+              )}
+              <SheetActionRow
+                variant="list"
+                last
+                label="Share…"
+                onPress={() =>
+                  runTurnAction(() => {
+                    void Share.share({ message: turnActionsTarget.text }).catch(() => {});
+                  })
+                }
+              />
+            </View>
+          )}
+        </SheetModal>
+
+        {/* Dedicated Select Text Modal (rock-solid partial copy on iOS & Android) */}
+        <Modal
+          visible={Boolean(selectTextModal)}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setSelectTextModal(null)}
+        >
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: theme.bg,
+              paddingTop: Math.max(12, insets.top + 8),
+              paddingBottom: Math.max(12, insets.bottom),
+            }}
+          >
+            <View style={[styles.htmlHead, { borderBottomColor: theme.border }]}>
+              <Text style={{ flex: 1, fontSize: 14, fontWeight: "600", color: theme.text }} numberOfLines={1}>
+                Select Text · {selectTextModal?.title}
+              </Text>
+              <Pressable
+                style={[styles.retryBtn, { borderColor: theme.border }]}
+                onPress={() => {
+                  if (!selectTextModal) return;
+                  void Clipboard.setStringAsync(selectTextModal.text);
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                }}
+              >
+                <Text style={{ fontSize: 12, color: theme.textSoft }}>Copy All</Text>
+              </Pressable>
+              <Pressable hitSlop={8} onPress={() => setSelectTextModal(null)}>
+                <Text style={{ fontSize: 16, color: theme.textMuted, paddingHorizontal: 6 }}>✕</Text>
+              </Pressable>
+            </View>
+            {Platform.OS === "ios" ? (
+              <TextInput
+                editable={false}
+                multiline
+                scrollEnabled
+                value={selectTextModal?.text || ""}
+                style={{
+                  flex: 1,
+                  padding: 16,
+                  color: theme.text,
+                  fontSize: readingScale.bodySize,
+                  lineHeight: readingScale.bodyLineHeight,
+                }}
+              />
+            ) : (
+              <ScrollView contentContainerStyle={{ padding: 16 }}>
+                <Text
+                  selectable
+                  style={{
+                    color: theme.text,
+                    fontSize: readingScale.bodySize,
+                    lineHeight: readingScale.bodyLineHeight,
+                  }}
+                >
+                  {selectTextModal?.text || ""}
+                </Text>
+              </ScrollView>
+            )}
           </View>
         </Modal>
 
@@ -645,7 +1041,7 @@ export const ThreadOverflowSheets = memo(
           </ScrollView>
         </SheetModal>
 
-        {/* Fullscreen Image Lightbox */}
+        {/* Fullscreen Zoomable Image Lightbox (Pinch / Double-tap / Pan / Swipe-down / Share) */}
         <Modal
           visible={Boolean(lightbox)}
           transparent
@@ -656,14 +1052,37 @@ export const ThreadOverflowSheets = memo(
             <View style={[styles.lightboxHead, { top: Math.max(12, insets.top + 8) }]}>
               <Text style={styles.lightboxTitle} numberOfLines={1}>
                 {lightbox?.name || "Image"}
+                {lightboxScale > 1.05 ? ` · ${lightboxScale.toFixed(1)}×` : ""}
               </Text>
+              {lightbox?.source?.uri ? (
+                <Pressable
+                  hitSlop={8}
+                  style={styles.lightboxClose}
+                  onPress={() => {
+                    void Share.share({
+                      title: lightbox.name || "Image",
+                      url: lightbox.source.uri,
+                      message: lightbox.source.uri,
+                    }).catch(() => {});
+                  }}
+                >
+                  <Text style={styles.lightboxCloseTxt}>Share</Text>
+                </Pressable>
+              ) : null}
               <Pressable hitSlop={8} style={styles.lightboxClose} onPress={() => setLightbox(null)}>
                 <Text style={styles.lightboxCloseTxt}>Done</Text>
               </Pressable>
             </View>
             {lightbox && (
-              <Image source={lightbox.source} style={styles.lightboxImg} resizeMode="contain" />
+              <ZoomableImage
+                source={lightbox.source}
+                onSwipeDismiss={() => setLightbox(null)}
+                onScaleChange={setLightboxScale}
+              />
             )}
+            <Text style={[styles.lightboxHint, { bottom: Math.max(14, insets.bottom + 8) }]}>
+              Pinch or double-tap to zoom · Swipe down to close
+            </Text>
           </View>
         </Modal>
       </>
@@ -682,6 +1101,12 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   retryBtn: { alignSelf: "flex-start", paddingHorizontal: 10, paddingVertical: 5, borderRadius: 7, borderWidth: 1 },
+  turnSheetHead: {
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 3,
+  },
   moveWsWrap: { flexDirection: "row", flexWrap: "wrap", gap: 7, paddingHorizontal: 16, paddingBottom: 14 },
   snoozeRow: {
     flexDirection: "row",
@@ -693,7 +1118,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   snoozeRowTxt: { fontSize: 15, fontWeight: "500", marginRight: "auto" },
-  lightboxBg: { flex: 1, backgroundColor: "rgba(0,0,0,0.95)", justifyContent: "center" },
+  lightboxBg: { flex: 1, backgroundColor: "rgba(0,0,0,0.96)", justifyContent: "center" },
   lightboxHead: {
     position: "absolute",
     left: 16,
@@ -702,10 +1127,17 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 12,
+    gap: 8,
   },
   lightboxTitle: { color: "#e4e4e7", fontSize: 13.5, fontFamily: MONO_FONT, flex: 1 },
-  lightboxClose: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 999, backgroundColor: "rgba(255,255,255,0.14)" },
-  lightboxCloseTxt: { color: "#ffffff", fontSize: 13, fontWeight: "600" },
-  lightboxImg: { width: "100%", height: "78%" },
+  lightboxClose: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 999, backgroundColor: "rgba(255,255,255,0.14)" },
+  lightboxCloseTxt: { color: "#ffffff", fontSize: 12.5, fontWeight: "600" },
+  lightboxHint: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    textAlign: "center",
+    color: "rgba(255,255,255,0.48)",
+    fontSize: 11.5,
+  },
 });

@@ -150,6 +150,8 @@ export interface AppContextValue {
   goHome: () => void;
   homeFeedScope: () => "live" | "all";
   toggleHomeFeedScope: () => void;
+  homeViewMode: () => "strip" | "board";
+  toggleHomeViewMode: () => void;
   goToWorkspace: (ws: string) => void;
   switchWorkspacePalette: (ws: string) => void;
   toggleCollapseColumn: (colId: string, ws?: string) => void;

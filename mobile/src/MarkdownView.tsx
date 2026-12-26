@@ -2,40 +2,47 @@ import { parsePromptSpec } from "@duet/core/prompts";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import React, { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { type AuthImageSource, authImageSource, duetApi, openSafeExternalUrl } from "./api";
+import {
+  Image,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
+import { type AuthImageSource, authImageSource, openSafeExternalUrl } from "./api";
+import { MobileHtmlRenderCard, type MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
 import { MobilePromptCard } from "./MobilePromptCard";
-import { MONO_FONT, useTheme } from "./theme";
-import { formatInlinePillText } from "./threadUtils";
+import { isShellLang, tokenizeCode, type SyntaxTokenKind } from "./syntaxHighlight";
+import {
+  computeTableColumnWidths,
+  formatTableAsMarkdown,
+  HORIZONTAL_SWIPE_LOCK_PROPS,
+  isHorizontalSwipeLocked,
+  lockHorizontalSwipe,
+  type MarkdownTableData,
+  type TableAlign,
+} from "./tableUtils";
+import { MONO_FONT, type ReadingScale, type ThemePalette, useTheme } from "./theme";
+import { formatInlinePillText, parseThreadRefHref, splitSearchHighlights } from "./threadUtils";
 import type { PairedHost } from "./types";
+import { animateLayoutEase, pressStyle } from "./ui";
 
-let swipeLockUntil = 0;
-
-export function lockHorizontalSwipe(locked: boolean) {
-  swipeLockUntil = locked ? Date.now() + 900 : 0;
-}
-
-export function isHorizontalSwipeLocked(): boolean {
-  return Date.now() < swipeLockUntil;
-}
-
-/** Shared gesture props for nested horizontal ScrollViews to suppress parent column swipe. */
-export const HORIZONTAL_SWIPE_LOCK_PROPS = {
-  onTouchStart: () => lockHorizontalSwipe(true),
-  onTouchEnd: () => lockHorizontalSwipe(false),
-  onTouchCancel: () => lockHorizontalSwipe(false),
-  onScrollBeginDrag: () => lockHorizontalSwipe(true),
-  onScrollEndDrag: () => lockHorizontalSwipe(false),
-} as const;
+export type { MarkdownTableData, TableAlign };
+export { HORIZONTAL_SWIPE_LOCK_PROPS, isHorizontalSwipeLocked, lockHorizontalSwipe };
 
 type ListItem = { depth: number; marker: string; text: string };
+type CalloutKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
 
 type Block =
   | { type: "code"; lang?: string; text: string }
   | { type: "duet_ask"; specJson: string; title: string; questions: string[] }
-  | { type: "visual_card"; label: string; lang: string; code: string }
-  | { type: "table"; headers: string[]; rows: string[][] }
+  | { type: "visual_card"; label: string; lang: string; code: string; closed: boolean }
+  | { type: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] }
   | { type: "heading"; level: number; text: string }
+  | { type: "callout"; kind: CalloutKind; text: string }
   | { type: "quote"; text: string }
   | { type: "hr" }
   | { type: "list"; items: ListItem[] }
@@ -47,10 +54,26 @@ const FILE_REF_RE =
 
 const IMG_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+const CALLOUT_HEAD_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i;
+const COLLAPSE_CODE_LINES = 24;
+const COLLAPSE_TABLE_ROWS = 10;
+const COLLAPSE_TABLE_PREVIEW_ROWS = 8;
 
 function parseTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
   return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function parseTableAligns(sepLine: string, count: number): TableAlign[] {
+  const rawCells = parseTableRow(sepLine);
+  const out: TableAlign[] = [];
+  for (let i = 0; i < count; i++) {
+    const cell = (rawCells[i] || "").trim();
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    out.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return out;
 }
 
 function parseLocalHref(rawHref: string): { path: string; line: number } | null {
@@ -116,7 +139,8 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
         buf.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1;
+      const closed = i < lines.length;
+      if (closed) i += 1;
       const body = buf.join("\n");
       if (lang === "duet-ask" || lang === "question" || lang === "ask-question") {
         const parsedAsk = parseDuetAskBlock(body);
@@ -130,12 +154,24 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
           continue;
         }
       }
-      if (lang === "html-render" || lang === "html-preview" || lang === "duet-html" || lang === "svg") {
+      if (
+        lang === "html-render" ||
+        lang === "html-preview" ||
+        lang === "duet-html" ||
+        lang === "svg" ||
+        lang === "mermaid"
+      ) {
         blocks.push({
           type: "visual_card",
-          label: lang === "svg" ? "SVG Graphic" : "Interactive HTML Visual",
+          label:
+            lang === "svg"
+              ? "SVG Graphic"
+              : lang === "mermaid"
+                ? "Mermaid Diagram"
+                : "Interactive HTML Visual",
           lang,
           code: body,
+          closed,
         });
         continue;
       }
@@ -156,9 +192,9 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
       continue;
     }
 
-    const hMatch = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+    const hMatch = /^(#{1,6})\s+(.*)$/.exec(trimmed);
     if (hMatch) {
-      blocks.push({ type: "heading", level: Math.min(3, hMatch[1].length), text: hMatch[2] });
+      blocks.push({ type: "heading", level: Math.min(4, hMatch[1].length), text: hMatch[2] });
       i += 1;
       continue;
     }
@@ -166,13 +202,14 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
     // GFM Markdown table: header row + separator row + body rows
     if (trimmed.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
       const headers = parseTableRow(line);
+      const aligns = parseTableAligns(lines[i + 1], headers.length);
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().includes("|") && !lines[i].trimStart().startsWith("```")) {
         rows.push(parseTableRow(lines[i]));
         i += 1;
       }
-      blocks.push({ type: "table", headers, rows });
+      blocks.push({ type: "table", headers, aligns, rows });
       continue;
     }
 
@@ -182,7 +219,16 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
         qLines.push(lines[i].trim().replace(/^>\s?/, ""));
         i += 1;
       }
-      blocks.push({ type: "quote", text: qLines.join("\n") });
+      const firstLine = (qLines[0] || "").trim();
+      const calloutMatch = CALLOUT_HEAD_RE.exec(firstLine);
+      if (calloutMatch) {
+        const kind = calloutMatch[1].toUpperCase() as CalloutKind;
+        const restFirst = calloutMatch[2].trim();
+        const bodyLines = restFirst ? [restFirst, ...qLines.slice(1)] : qLines.slice(1);
+        blocks.push({ type: "callout", kind, text: bodyLines.join("\n").trim() });
+      } else {
+        blocks.push({ type: "quote", text: qLines.join("\n") });
+      }
       continue;
     }
 
@@ -220,7 +266,7 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
       if (!ct) break;
       if (ct.startsWith("```")) break;
       if (IMG_LINE_RE.test(ct)) break;
-      if (/^#{1,4}\s+/.test(ct)) break;
+      if (/^#{1,6}\s+/.test(ct)) break;
       if (/^([-*_])\1{2,}$/.test(ct)) break;
       if (ct.startsWith(">")) break;
       if (/^\s*[-*+•]\s+/.test(cur) || /^\s*\d+\.\s+/.test(cur)) break;
@@ -228,7 +274,6 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
       pBuf.push(cur);
       i += 1;
     }
-    // Guarantee forward progress even on unexpected edge-case lines
     if (i === startI) {
       pBuf.push(lines[i]);
       i += 1;
@@ -238,17 +283,222 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
   return blocks;
 }
 
+export function syntaxColorForKind(kind: SyntaxTokenKind, theme: ThemePalette): string {
+  switch (kind) {
+    case "keyword":
+      return theme.synKeyword;
+    case "string":
+      return theme.synString;
+    case "number":
+      return theme.synNumber;
+    case "comment":
+      return theme.synComment;
+    case "type":
+      return theme.synType;
+    case "func":
+      return theme.synFunc;
+    case "punct":
+      return theme.synPunct;
+    case "add":
+      return theme.ok;
+    case "del":
+      return theme.err;
+    case "hunk":
+      return theme.accent;
+    default:
+      return theme.text;
+  }
+}
+
+export function countCodeLines(code: string): number {
+  if (!code) return 0;
+  let count = 1;
+  let pos = 0;
+  while ((pos = code.indexOf("\n", pos)) !== -1) {
+    count += 1;
+    pos += 1;
+  }
+  return count;
+}
+
+function sliceFirstLines(code: string, maxLines?: number): string {
+  if (!maxLines || maxLines <= 0 || !code) return code;
+  let seen = 0;
+  let pos = 0;
+  while ((pos = code.indexOf("\n", pos)) !== -1) {
+    seen += 1;
+    if (seen >= maxLines) return code.slice(0, pos);
+    pos += 1;
+  }
+  return code;
+}
+
+export const HighlightedCodeLines = memo(function HighlightedCodeLines({
+  code,
+  lang,
+  theme,
+  codeSize,
+  codeLineHeight,
+  showLineNumbers,
+  maxLines,
+  selectable = true,
+  highlightQuery = "",
+}: {
+  code: string;
+  lang?: string;
+  theme: ThemePalette;
+  codeSize: number;
+  codeLineHeight: number;
+  showLineNumbers: boolean;
+  maxLines?: number;
+  selectable?: boolean;
+  highlightQuery?: string;
+}) {
+  // Slice before tokenizing so collapsed large code blocks do not tokenize hidden lines
+  const visibleCode = useMemo(() => sliceFirstLines(code, maxLines), [code, maxLines]);
+  const visible = useMemo(() => tokenizeCode(visibleCode, lang), [visibleCode, lang]);
+  const numWidth = showLineNumbers ? Math.max(22, String(visible.length).length * 8 + 10) : 0;
+
+  const renderTokenText = (text: string, color: string, key: string) => {
+    if (!highlightQuery) {
+      return (
+        <Text key={key} style={{ color }}>
+          {text}
+        </Text>
+      );
+    }
+    const segs = splitSearchHighlights(text, highlightQuery);
+    if (segs.length === 1 && !segs[0].match) {
+      return (
+        <Text key={key} style={{ color }}>
+          {text}
+        </Text>
+      );
+    }
+    return segs.map((seg, si) =>
+      seg.match ? (
+        <Text
+          key={`${key}-${si}`}
+          style={{
+            color: theme.accentText,
+            backgroundColor: theme.warn,
+            fontWeight: "700",
+          }}
+        >
+          {seg.text}
+        </Text>
+      ) : (
+        <Text key={`${key}-${si}`} style={{ color }}>
+          {seg.text}
+        </Text>
+      ),
+    );
+  };
+
+  if (!showLineNumbers) {
+    return (
+      <Text
+        selectable={selectable}
+        style={[
+          styles.codeText,
+          { color: theme.text, fontSize: codeSize, lineHeight: codeLineHeight },
+        ]}
+      >
+        {visible.map((tokens, li) => (
+          <React.Fragment key={li}>
+            {li > 0 ? "\n" : null}
+            {tokens.map((tok, ti) =>
+              renderTokenText(tok.text, syntaxColorForKind(tok.kind, theme), `${li}-${ti}`),
+            )}
+          </React.Fragment>
+        ))}
+      </Text>
+    );
+  }
+
+  return (
+    <View style={{ paddingVertical: 8, paddingHorizontal: 8 }}>
+      {visible.map((tokens, li) => (
+        <View key={li} style={styles.codeNumRow}>
+          <Text
+            style={[
+              styles.codeLineNum,
+              {
+                width: numWidth,
+                color: theme.textDim,
+                fontSize: Math.max(10, codeSize - 1),
+                lineHeight: codeLineHeight,
+              },
+            ]}
+          >
+            {li + 1}
+          </Text>
+          <Text
+            selectable={selectable}
+            style={{
+              fontFamily: MONO_FONT,
+              fontSize: codeSize,
+              lineHeight: codeLineHeight,
+              color: theme.text,
+              flexShrink: 1,
+            }}
+          >
+            {tokens.length === 1 && tokens[0].text === ""
+              ? " "
+              : tokens.map((tok, ti) =>
+                  renderTokenText(tok.text, syntaxColorForKind(tok.kind, theme), `${li}-${ti}`),
+                )}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+});
+
 const CodeBlock = memo(function CodeBlock({
   lang,
   code,
+  host,
+  selectable = true,
+  highlightQuery = "",
+  onExpandCode,
+  onRunCommand,
+  onPreviewImage,
+  onOpenHtmlFullscreen,
 }: {
   lang?: string;
   code: string;
+  host?: PairedHost;
+  selectable?: boolean;
+  highlightQuery?: string;
+  onExpandCode?: (lang: string, code: string) => void;
+  onRunCommand?: (cmd: string) => void;
+  onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  onOpenHtmlFullscreen?: (payload: MobileHtmlFullscreenPayload) => void;
 }) {
-  const { theme } = useTheme();
+  const { theme, readingScale } = useTheme();
   const [copied, setCopied] = useState(false);
   const [wrapped, setWrapped] = useState(false);
+  const [showLineNums, setShowLineNums] = useState(false);
+  const [htmlPreviewOpen, setHtmlPreviewOpen] = useState(false);
+  const normLang = (lang || "").trim().toLowerCase();
+  const isHtmlPreviewable = (normLang === "html" || normLang === "htm") && code.trim().length > 0;
+  const lineCount = useMemo(() => countCodeLines(code), [code]);
+  const isCollapsible = lineCount > COLLAPSE_CODE_LINES;
+  const [expanded, setExpanded] = useState(false);
+  const scrollDimsRef = useRef({ viewport: 0, content: 0, x: 0 });
+  const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shellRunnable = Boolean(onRunCommand && isShellLang(lang) && code.trim().length > 0);
+  const canScrollLeft = !wrapped && scrollEdges.left;
+  const canScrollRight = !wrapped && scrollEdges.right;
+
+  const syncScrollEdges = () => {
+    const { viewport, content, x } = scrollDimsRef.current;
+    const left = x > 6;
+    const right = content > viewport + 8 && x < content - viewport - 6;
+    setScrollEdges((cur) => (cur.left === left && cur.right === right ? cur : { left, right }));
+  };
 
   useEffect(() => {
     return () => {
@@ -258,6 +508,12 @@ const CodeBlock = memo(function CodeBlock({
       }
     };
   }, []);
+
+  // Auto-expand collapsed code blocks when active Find query matches inside them
+  const queryMatchesCode = Boolean(
+    highlightQuery && code.toLowerCase().includes(highlightQuery.toLowerCase()),
+  );
+  const isExpanded = !isCollapsible || expanded || queryMatchesCode;
 
   const onCopy = async () => {
     await Clipboard.setStringAsync(code);
@@ -270,40 +526,199 @@ const CodeBlock = memo(function CodeBlock({
     }, 1400);
   };
 
+  const contentNode = (
+    <HighlightedCodeLines
+      code={code}
+      lang={lang}
+      theme={theme}
+      codeSize={readingScale.codeSize}
+      codeLineHeight={readingScale.codeLineHeight}
+      showLineNumbers={showLineNums}
+      maxLines={isExpanded ? undefined : COLLAPSE_CODE_LINES}
+      selectable={selectable}
+      highlightQuery={highlightQuery}
+    />
+  );
+
   return (
     <View
       style={[styles.codeBox, { borderColor: theme.border, backgroundColor: theme.bgCode }]}
-      onTouchStart={() => lockHorizontalSwipe(true)}
-      onTouchEnd={() => lockHorizontalSwipe(false)}
-      onTouchCancel={() => lockHorizontalSwipe(false)}
+      onTouchStart={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchStart}
+      onTouchEnd={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchEnd}
+      onTouchCancel={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchCancel}
     >
       <View style={[styles.codeHeader, { borderBottomColor: theme.border }]}>
-        <Text style={[styles.codeLang, { color: theme.textMuted }]}>{lang || "code"}</Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-          <Pressable onPress={() => setWrapped((v) => !v)} hitSlop={8}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+          <Text style={[styles.codeLang, { color: theme.textMuted }]} numberOfLines={1}>
+            {lang || "code"}
+          </Text>
+          {lineCount > 1 && (
+            <Text style={[styles.codeLineBadge, { color: theme.textDim }]}>
+              {lineCount}L
+            </Text>
+          )}
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 11 }}>
+          {isHtmlPreviewable && (
+            <Pressable
+              style={({ pressed }) => pressStyle(pressed, 0.92)}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setHtmlPreviewOpen((v) => !v);
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: htmlPreviewOpen ? theme.accent : theme.ok }]}>
+                {htmlPreviewOpen ? "Code" : "▶ Preview"}
+              </Text>
+            </Pressable>
+          )}
+          {shellRunnable && (
+            <Pressable
+              style={({ pressed }) => pressStyle(pressed, 0.92)}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onRunCommand?.(code.trim());
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: theme.ok }]}>▶ Run</Text>
+            </Pressable>
+          )}
+          {lineCount > 3 && (
+            <Pressable
+              style={({ pressed }) => pressStyle(pressed, 0.92)}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                animateLayoutEase(160);
+                setShowLineNums((v) => !v);
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: showLineNums ? theme.accent : theme.textMuted }]}>
+                #
+              </Text>
+            </Pressable>
+          )}
+          <Pressable
+            style={({ pressed }) => pressStyle(pressed, 0.92)}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              animateLayoutEase(170);
+              setWrapped((v) => !v);
+            }}
+            hitSlop={8}
+          >
             <Text style={[styles.codeCopy, { color: wrapped ? theme.accent : theme.textMuted }]}>
               Wrap
             </Text>
           </Pressable>
-          <Pressable onPress={() => void onCopy()} hitSlop={8}>
+          {onExpandCode && (
+            <Pressable
+              style={({ pressed }) => pressStyle(pressed, 0.92)}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onExpandCode(lang || "code", code);
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: theme.textMuted }]}>⤢</Text>
+            </Pressable>
+          )}
+          <Pressable
+            style={({ pressed }) => pressStyle(pressed, 0.92)}
+            onPress={() => void onCopy()}
+            hitSlop={8}
+          >
             <Text style={[styles.codeCopy, { color: copied ? theme.ok : theme.textSoft }]}>
               {copied ? "Copied" : "Copy"}
             </Text>
           </Pressable>
         </View>
       </View>
-      {wrapped ? (
-        <Text style={[styles.codeText, { color: theme.text }]}>{code}</Text>
+      {htmlPreviewOpen ? (
+        <View style={{ padding: 6 }}>
+          <MobileHtmlRenderCard
+            title="HTML Preview"
+            lang="html"
+            html={code}
+            host={host}
+            onExpandFullscreen={onOpenHtmlFullscreen}
+            onPreviewImage={onPreviewImage}
+            onExpandCode={onExpandCode}
+          />
+        </View>
+      ) : wrapped ? (
+        contentNode
       ) : (
-        <ScrollView
-          horizontal
-          nestedScrollEnabled
-          showsHorizontalScrollIndicator={false}
-          onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-          onScrollEndDrag={() => lockHorizontalSwipe(false)}
+        <View
+          style={{ position: "relative" }}
+          onLayout={(e) => {
+            const w = Math.round(e.nativeEvent.layout.width);
+            if (scrollDimsRef.current.viewport !== w) {
+              scrollDimsRef.current.viewport = w;
+              syncScrollEdges();
+            }
+          }}
         >
-          <Text style={[styles.codeText, { color: theme.text }]}>{code}</Text>
-        </ScrollView>
+          <ScrollView
+            horizontal
+            nestedScrollEnabled
+            directionalLockEnabled
+            bounces={Platform.OS === "ios"}
+            decelerationRate="normal"
+            showsHorizontalScrollIndicator
+            indicatorStyle={theme.mode === "light" ? "black" : "white"}
+            scrollEventThrottle={32}
+            style={styles.codeScroll}
+            onContentSizeChange={(w) => {
+              const rw = Math.round(w);
+              if (scrollDimsRef.current.content !== rw) {
+                scrollDimsRef.current.content = rw;
+                syncScrollEdges();
+              }
+            }}
+            onScroll={(e) => {
+              scrollDimsRef.current.x = Math.round(e.nativeEvent.contentOffset.x);
+              syncScrollEdges();
+            }}
+            {...HORIZONTAL_SWIPE_LOCK_PROPS}
+          >
+            {contentNode}
+          </ScrollView>
+          {canScrollLeft && (
+            <View
+              pointerEvents="none"
+              style={[styles.scrollEdgeIndicatorLeft, { backgroundColor: theme.accent }]}
+            />
+          )}
+          {canScrollRight && (
+            <View
+              pointerEvents="none"
+              style={[styles.scrollEdgeIndicatorRight, { backgroundColor: theme.accent }]}
+            />
+          )}
+        </View>
+      )}
+      {isCollapsible && !queryMatchesCode && (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            animateLayoutEase(200);
+            setExpanded((v) => !v);
+          }}
+          style={({ pressed }) => [
+            styles.codeCollapseBar,
+            { borderTopColor: theme.border, backgroundColor: theme.bgElevated },
+            pressStyle(pressed, 0.99),
+          ]}
+        >
+          <Text style={[styles.codeCollapseTxt, { color: theme.accent }]}>
+            {isExpanded
+              ? "Collapse code ▴"
+              : `Show all ${lineCount} lines (${lineCount - COLLAPSE_CODE_LINES} more) ▾`}
+          </Text>
+        </Pressable>
       )}
     </View>
   );
@@ -313,100 +728,42 @@ const VisualCardBlock = memo(function VisualCardBlock({
   label,
   lang,
   code,
+  closed,
   host,
   onPreviewImage,
+  onOpenHtmlFullscreen,
+  onExpandCode,
 }: {
   label: string;
   lang: string;
   code: string;
+  closed: boolean;
   host?: PairedHost;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  onOpenHtmlFullscreen?: (payload: MobileHtmlFullscreenPayload) => void;
+  onExpandCode?: (lang: string, code: string) => void;
 }) {
   const { theme } = useTheme();
-  const [showCode, setShowCode] = useState(false);
-  const [rendering, setRendering] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState("");
-  const [previewErr, setPreviewErr] = useState("");
-
-  useEffect(() => {
-    setPreviewUrl("");
-    setPreviewErr("");
-  }, [code, lang]);
-
-  const renderVisual = async () => {
-    if (!host || rendering) return;
-    setRendering(true);
-    setPreviewErr("");
-    try {
-      const htmlDoc =
-        lang === "svg"
-          ? `<!doctype html><html><body style="margin:0;padding:12px;background:transparent;display:flex;justify-content:center;">${code}</body></html>`
-          : code;
-      const res = await duetApi.htmlPreview(host, {
-        html: htmlDoc,
-        width: 640,
-        appearance: theme.mode === "light" ? "light" : "dark",
-      });
-      if (!res.ok || !res.screenshot_url) {
-        throw new Error(res.error || "Preview render unavailable");
-      }
-      setPreviewUrl(res.screenshot_url);
-    } catch (e) {
-      setPreviewErr(e instanceof Error ? e.message : "Could not render visual");
-    } finally {
-      setRendering(false);
-    }
-  };
-
-  const imgSrc = previewUrl ? authImageSource(host, previewUrl) : null;
-
-  return (
-    <View style={[styles.visualCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-      <View style={styles.visualHead}>
-        <Pressable style={{ flex: 1 }} onPress={() => setShowCode((v) => !v)}>
-          <Text style={[styles.visualTitle, { color: theme.accent }]}>◇ {label}</Text>
-        </Pressable>
-        {host && (
-          <Pressable
-            onPress={() => void renderVisual()}
-            disabled={rendering}
-            hitSlop={6}
-            style={{
-              paddingHorizontal: 8,
-              paddingVertical: 3,
-              borderRadius: 6,
-              backgroundColor: theme.accentBg,
-              borderWidth: 1,
-              borderColor: theme.accentBorder,
-            }}
-          >
-            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.accent }}>
-              {rendering ? "…" : previewUrl ? "↻ Render" : "Render"}
-            </Text>
-          </Pressable>
-        )}
-        <Pressable onPress={() => setShowCode((v) => !v)} hitSlop={6}>
-          <Text style={{ fontSize: 11.5, color: theme.textMuted }}>
-            {showCode ? "Hide ▾" : "Source ›"}
-          </Text>
-        </Pressable>
+  if (!closed) {
+    return (
+      <View style={[styles.visualCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+        <View style={styles.visualHead}>
+          <Text style={[styles.visualTitle, { color: theme.accent }]}>◇ {label}…</Text>
+        </View>
+        <CodeBlock lang={lang} code={code} onExpandCode={onExpandCode} />
       </View>
-      {rendering ? <ActivityIndicator color={theme.accent} style={{ paddingVertical: 12 }} /> : null}
-      {previewErr ? (
-        <Text style={{ color: theme.err, fontSize: 11, paddingHorizontal: 10, paddingBottom: 8 }}>
-          {previewErr}
-        </Text>
-      ) : null}
-      {imgSrc ? (
-        <Pressable
-          onPress={() => onPreviewImage?.(imgSrc, label)}
-          style={{ padding: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}
-        >
-          <Image source={imgSrc} style={{ width: "100%", height: 220, borderRadius: 6 }} resizeMode="contain" />
-        </Pressable>
-      ) : null}
-      {showCode && <CodeBlock lang={lang} code={code} />}
-    </View>
+    );
+  }
+  return (
+    <MobileHtmlRenderCard
+      title={label}
+      lang={lang}
+      html={code}
+      host={host}
+      onExpandFullscreen={onOpenHtmlFullscreen}
+      onPreviewImage={onPreviewImage}
+      onExpandCode={onExpandCode}
+    />
   );
 });
 
@@ -419,9 +776,17 @@ function blockEqual(a: Block, b: Block): boolean {
     case "code":
       return b.type === "code" && a.lang === b.lang && a.text === b.text;
     case "visual_card":
-      return b.type === "visual_card" && a.label === b.label && a.lang === b.lang && a.code === b.code;
+      return (
+        b.type === "visual_card" &&
+        a.label === b.label &&
+        a.lang === b.lang &&
+        a.code === b.code &&
+        a.closed === b.closed
+      );
     case "heading":
       return b.type === "heading" && a.level === b.level && a.text === b.text;
+    case "callout":
+      return b.type === "callout" && a.kind === b.kind && a.text === b.text;
     case "quote":
       return b.type === "quote" && a.text === b.text;
     case "paragraph":
@@ -461,26 +826,76 @@ function blockEqual(a: Block, b: Block): boolean {
   }
 }
 
-function renderInlineNodes(
-  input: string,
-  theme: ReturnType<typeof useTheme>["theme"],
-  onOpenFile?: (path: string, line?: number) => void,
-  hostActiveUrl?: string,
-): React.ReactNode[] {
-  const parts = input.split(
-    /(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*(?!\s)[^*]+(?<!\s)\*)/g,
+function renderPlainWithHighlight(
+  text: string,
+  theme: ThemePalette,
+  highlightQuery: string,
+  keyPrefix: string,
+): React.ReactNode {
+  if (!highlightQuery) return text;
+  const segs = splitSearchHighlights(text, highlightQuery);
+  if (segs.length === 1 && !segs[0].match) return text;
+  return segs.map((seg, i) =>
+    seg.match ? (
+      <Text
+        key={`${keyPrefix}-h-${i}`}
+        style={{
+          backgroundColor: theme.warn,
+          color: "#09090b",
+          fontWeight: "700",
+        }}
+      >
+        {seg.text}
+      </Text>
+    ) : (
+      <React.Fragment key={`${keyPrefix}-t-${i}`}>{seg.text}</React.Fragment>
+    ),
   );
+}
+
+const INLINE_TOKEN_RE =
+  /(\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*(?:[^*]|(?:\*(?!\*)))+\*\*|~~[^~]+~~|\*(?!\s)[^*\n]+(?<!\s)\*|https?:\/\/[^\s<>()[\]]+(?:\([^\s<>()]*\))?)/g;
+
+export function renderInlineNodes(
+  input: string,
+  theme: ThemePalette,
+  onOpenFile?: (path: string, line?: number) => void,
+  onOpenThread?: (runId: string) => void,
+  hostActiveUrl?: string,
+  highlightQuery = "",
+  depth = 0,
+): React.ReactNode[] {
+  if (!input) return [];
+  const parts = input.split(INLINE_TOKEN_RE);
   return parts.map((part, idx) => {
     if (!part) return null;
+    const keyPrefix = `${depth}-${idx}`;
+
     const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);
     if (linkMatch) {
-      const label = linkMatch[1].replace(/^`|`$/g, "");
+      const rawLabel = linkMatch[1];
+      const label = rawLabel.replace(/^`|`$/g, "");
       const href = linkMatch[2];
+      const threadId = parseThreadRefHref(href);
+      if (threadId && onOpenThread) {
+        return (
+          <Text
+            key={keyPrefix}
+            style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenThread(threadId);
+            }}
+          >
+            {formatInlinePillText(`↳ ${label}`)}
+          </Text>
+        );
+      }
       const local = parseLocalHref(href);
       if (local && onOpenFile) {
         return (
           <Text
-            key={idx}
+            key={keyPrefix}
             style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
             onPress={() => {
               void Haptics.selectionAsync();
@@ -494,30 +909,69 @@ function renderInlineNodes(
       if (/^https?:\/\//i.test(href.trim())) {
         return (
           <Text
-            key={idx}
+            key={keyPrefix}
             style={[styles.linkText, { color: theme.accent }]}
             onPress={() => {
               void Haptics.selectionAsync();
               void openSafeExternalUrl(href, hostActiveUrl);
             }}
           >
-            {label}
+            {depth < 2
+              ? renderInlineNodes(rawLabel, theme, onOpenFile, onOpenThread, hostActiveUrl, highlightQuery, depth + 1)
+              : renderPlainWithHighlight(label, theme, highlightQuery, keyPrefix)}
           </Text>
         );
       }
       return (
-        <Text key={idx} style={[styles.linkText, { color: theme.accent }]}>
-          {label}
+        <Text key={keyPrefix} style={[styles.linkText, { color: theme.accent }]}>
+          {renderPlainWithHighlight(label, theme, highlightQuery, keyPrefix)}
         </Text>
       );
     }
+
+    if (/^https?:\/\//i.test(part)) {
+      const cleaned = part.replace(/[.,!?;:]+$/, "");
+      const trailing = part.slice(cleaned.length);
+      const threadId = parseThreadRefHref(cleaned);
+      if (threadId && onOpenThread) {
+        return (
+          <React.Fragment key={keyPrefix}>
+            <Text
+              style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onOpenThread(threadId);
+              }}
+            >
+              {formatInlinePillText(`↳ ${cleaned}`)}
+            </Text>
+            {trailing || null}
+          </React.Fragment>
+        );
+      }
+      return (
+        <React.Fragment key={keyPrefix}>
+          <Text
+            style={[styles.linkText, { color: theme.accent }]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              void openSafeExternalUrl(cleaned, hostActiveUrl);
+            }}
+          >
+            {renderPlainWithHighlight(cleaned, theme, highlightQuery, keyPrefix)}
+          </Text>
+          {trailing || null}
+        </React.Fragment>
+      );
+    }
+
     if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
       const inner = part.slice(1, -1);
       const fm = FILE_REF_RE.exec(inner.trim());
       if (fm && onOpenFile) {
         return (
           <Text
-            key={idx}
+            key={keyPrefix}
             style={[styles.fileLink, { color: theme.accent, backgroundColor: theme.accentBg }]}
             onPress={() => {
               void Haptics.selectionAsync();
@@ -530,7 +984,7 @@ function renderInlineNodes(
       }
       return (
         <Text
-          key={idx}
+          key={keyPrefix}
           style={[
             styles.inlineCode,
             {
@@ -540,32 +994,43 @@ function renderInlineNodes(
             },
           ]}
         >
-          {inner}
+          {renderPlainWithHighlight(inner, theme, highlightQuery, keyPrefix)}
         </Text>
       );
     }
+
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      const inner = part.slice(2, -2);
       return (
-        <Text key={idx} style={[styles.bold, { color: theme.text }]}>
-          {part.slice(2, -2)}
+        <Text key={keyPrefix} style={[styles.bold, { color: theme.text }]}>
+          {depth < 2
+            ? renderInlineNodes(inner, theme, onOpenFile, onOpenThread, hostActiveUrl, highlightQuery, depth + 1)
+            : renderPlainWithHighlight(inner, theme, highlightQuery, keyPrefix)}
         </Text>
       );
     }
+
     if (part.startsWith("~~") && part.endsWith("~~") && part.length > 4) {
+      const inner = part.slice(2, -2);
       return (
-        <Text key={idx} style={{ textDecorationLine: "line-through", color: theme.textMuted }}>
-          {part.slice(2, -2)}
+        <Text key={keyPrefix} style={{ textDecorationLine: "line-through", color: theme.textMuted }}>
+          {renderPlainWithHighlight(inner, theme, highlightQuery, keyPrefix)}
         </Text>
       );
     }
+
     if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      const inner = part.slice(1, -1);
       return (
-        <Text key={idx} style={{ fontStyle: "italic" }}>
-          {part.slice(1, -1)}
+        <Text key={keyPrefix} style={{ fontStyle: "italic" }}>
+          {depth < 2
+            ? renderInlineNodes(inner, theme, onOpenFile, onOpenThread, hostActiveUrl, highlightQuery, depth + 1)
+            : renderPlainWithHighlight(inner, theme, highlightQuery, keyPrefix)}
         </Text>
       );
     }
-    return <Text key={idx}>{part}</Text>;
+
+    return <Text key={keyPrefix}>{renderPlainWithHighlight(part, theme, highlightQuery, keyPrefix)}</Text>;
   });
 }
 
@@ -578,27 +1043,414 @@ function formatExternalImageHost(rawUrl: string): string {
   }
 }
 
+function calloutPalette(kind: CalloutKind, theme: ThemePalette): { color: string; bg: string; icon: string } {
+  switch (kind) {
+    case "TIP":
+      return { color: theme.ok, bg: theme.okBg, icon: "✦" };
+    case "WARNING":
+      return { color: theme.warn, bg: theme.warnBg, icon: "⚠" };
+    case "CAUTION":
+      return { color: theme.err, bg: theme.errBg, icon: "⛔" };
+    case "IMPORTANT":
+      return { color: theme.synKeyword, bg: theme.accentBg, icon: "!" };
+    case "NOTE":
+    default:
+      return { color: theme.accent, bg: theme.accentBg, icon: "ℹ" };
+  }
+}
+
+const MarkdownTable = memo(function MarkdownTable({
+  headers,
+  aligns,
+  rows,
+  theme,
+  readingScale,
+  selectable,
+  highlightQuery,
+  hostActiveUrl,
+  onOpenFile,
+  onOpenThread,
+  onExpandTable,
+}: {
+  headers: string[];
+  aligns: TableAlign[];
+  rows: string[][];
+  theme: ThemePalette;
+  readingScale: ReadingScale;
+  selectable: boolean;
+  highlightQuery: string;
+  hostActiveUrl?: string;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenThread?: (runId: string) => void;
+  onExpandTable?: (table: MarkdownTableData) => void;
+}) {
+  const { width: winWidth } = useWindowDimensions();
+  const [cardWidth, setCardWidth] = useState(() => Math.max(240, winWidth - 30));
+  const scrollXRef = useRef(0);
+  const [scrollEdges, setScrollEdges] = useState({ left: false, right: false });
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const tableFontSize = Math.max(11.5, Math.round((readingScale.bodySize - 2) * 10) / 10);
+  const tableLineHeight = Math.round(tableFontSize * 1.42);
+
+  const colWidths = useMemo(
+    () =>
+      computeTableColumnWidths(headers, rows, {
+        fontSize: tableFontSize,
+        containerWidth: Math.max(0, cardWidth - 2),
+        minColWidth: 66,
+        maxColWidth: 228,
+        horizontalPadding: 20,
+      }),
+    [headers, rows, tableFontSize, cardWidth],
+  );
+
+  const totalTableWidth = useMemo(
+    () => colWidths.reduce((sum, w) => sum + w, 0),
+    [colWidths],
+  );
+
+  const isScrollable = totalTableWidth > cardWidth + 6;
+  const maxScrollX = Math.max(0, totalTableWidth - cardWidth);
+  const syncTableScrollEdges = (x: number, scrollable: boolean, maxX: number) => {
+    const left = scrollable && x > 6;
+    const right = scrollable && x < maxX - 6;
+    setScrollEdges((cur) => (cur.left === left && cur.right === right ? cur : { left, right }));
+  };
+
+  useEffect(() => {
+    syncTableScrollEdges(scrollXRef.current, isScrollable, maxScrollX);
+  }, [isScrollable, maxScrollX]);
+
+  const canScrollLeft = isScrollable && scrollEdges.left;
+  const canScrollRight = isScrollable && scrollEdges.right;
+
+  const queryMatchesTable = useMemo(() => {
+    if (!highlightQuery) return false;
+    const q = highlightQuery.toLowerCase();
+    return (
+      headers.some((h) => h.toLowerCase().includes(q)) ||
+      rows.some((r) => r.some((c) => c.toLowerCase().includes(q)))
+    );
+  }, [highlightQuery, headers, rows]);
+
+  const isCollapsible = rows.length > COLLAPSE_TABLE_ROWS;
+  const isExpanded = !isCollapsible || expanded || queryMatchesTable;
+  const visibleRows = useMemo(
+    () => (isExpanded ? rows : rows.slice(0, COLLAPSE_TABLE_PREVIEW_ROWS)),
+    [isExpanded, rows],
+  );
+
+  const zebraBg =
+    theme.mode === "light" ? "rgba(15, 23, 42, 0.028)" : "rgba(255, 255, 255, 0.025)";
+  const colDividerColor =
+    theme.mode === "light" ? "rgba(15, 23, 42, 0.07)" : "rgba(255, 255, 255, 0.055)";
+
+  const tableGridNode = useMemo(() => {
+    const renderCellInline = (input: string) =>
+      renderInlineNodes(input, theme, onOpenFile, onOpenThread, hostActiveUrl, highlightQuery);
+    return (
+      <View style={{ width: totalTableWidth }}>
+        {/* Column Header Row */}
+        <View
+          style={[
+            styles.tableRow,
+            {
+              backgroundColor: theme.bgElevated,
+              borderBottomColor: theme.borderStrong,
+            },
+          ]}
+        >
+          {headers.map((h, hi) => (
+            <View
+              key={hi}
+              style={[
+                styles.tableCellWrap,
+                { width: colWidths[hi] },
+                hi < headers.length - 1 && {
+                  borderRightWidth: StyleSheet.hairlineWidth,
+                  borderRightColor: colDividerColor,
+                },
+              ]}
+            >
+              <Text
+                selectable={selectable}
+                style={[
+                  styles.tableHeadTxt,
+                  {
+                    color: theme.text,
+                    fontSize: tableFontSize,
+                    lineHeight: tableLineHeight,
+                    textAlign: aligns[hi] ?? "left",
+                  },
+                ]}
+              >
+                {renderCellInline(h)}
+              </Text>
+            </View>
+          ))}
+        </View>
+
+        {/* Body Rows */}
+        {visibleRows.map((row, ri) => (
+          <View
+            key={ri}
+            style={[
+              styles.tableRow,
+              ri % 2 === 1 && { backgroundColor: zebraBg },
+              ri < visibleRows.length - 1
+                ? { borderBottomColor: theme.border }
+                : { borderBottomWidth: 0 },
+            ]}
+          >
+            {headers.map((_h, ci) => (
+              <View
+                key={ci}
+                style={[
+                  styles.tableCellWrap,
+                  { width: colWidths[ci] },
+                  ci < headers.length - 1 && {
+                    borderRightWidth: StyleSheet.hairlineWidth,
+                    borderRightColor: colDividerColor,
+                  },
+                ]}
+              >
+                <Text
+                  selectable={selectable}
+                  style={[
+                    styles.tableBodyTxt,
+                    {
+                      color: theme.textSoft,
+                      fontSize: tableFontSize,
+                      lineHeight: tableLineHeight,
+                      textAlign: aligns[ci] ?? "left",
+                    },
+                  ]}
+                >
+                  {renderCellInline(row[ci] ?? "")}
+                </Text>
+              </View>
+            ))}
+          </View>
+        ))}
+      </View>
+    );
+  }, [
+    totalTableWidth,
+    theme,
+    headers,
+    colWidths,
+    colDividerColor,
+    selectable,
+    tableFontSize,
+    tableLineHeight,
+    aligns,
+    visibleRows,
+    zebraBg,
+    onOpenFile,
+    onOpenThread,
+    hostActiveUrl,
+    highlightQuery,
+  ]);
+
+  const onCopyTable = async () => {
+    const md = formatTableAsMarkdown(headers, aligns, rows);
+    if (!md) return;
+    await Clipboard.setStringAsync(md);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1400);
+  };
+
+  return (
+    <View
+      style={[styles.tableCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+      onLayout={(e) => {
+        const w = Math.round(e.nativeEvent.layout.width);
+        if (w > 40 && Math.abs(w - cardWidth) > 2) setCardWidth(w);
+      }}
+      onTouchStart={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchStart}
+      onTouchEnd={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchEnd}
+      onTouchCancel={HORIZONTAL_SWIPE_LOCK_PROPS.onTouchCancel}
+    >
+      {/* Calm Table Header Bar */}
+      <View
+        style={[
+          styles.tableToolbar,
+          { borderBottomColor: theme.border, backgroundColor: theme.bgElevated },
+        ]}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+          <Text style={[styles.codeLang, { color: theme.textMuted }]}>TABLE</Text>
+          <Text style={[styles.codeLineBadge, { color: theme.textDim }]}>
+            {headers.length}×{rows.length}
+          </Text>
+          {isScrollable && (
+            <View
+              style={[
+                styles.tableScrollHintPill,
+                { backgroundColor: theme.accentBg, borderColor: theme.accentBorder },
+              ]}
+            >
+              <Text style={[styles.tableScrollHintTxt, { color: theme.accent }]}>
+                {canScrollLeft && canScrollRight
+                  ? "← Scroll →"
+                  : canScrollRight
+                    ? "Swipe →"
+                    : "← Start"}
+              </Text>
+            </View>
+          )}
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 11 }}>
+          {onExpandTable && (
+            <Pressable
+              style={({ pressed }) => pressStyle(pressed, 0.92)}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onExpandTable({ headers, aligns, rows });
+              }}
+              hitSlop={8}
+            >
+              <Text style={[styles.codeCopy, { color: theme.textMuted }]}>⤢</Text>
+            </Pressable>
+          )}
+          <Pressable
+            style={({ pressed }) => pressStyle(pressed, 0.92)}
+            onPress={() => void onCopyTable()}
+            hitSlop={8}
+          >
+            <Text style={[styles.codeCopy, { color: copied ? theme.ok : theme.textSoft }]}>
+              {copied ? "Copied" : "Copy"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Horizontally Scrollable Pixel-Aligned Grid */}
+      <View style={{ position: "relative" }}>
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          directionalLockEnabled
+          bounces={Platform.OS === "ios"}
+          decelerationRate="normal"
+          showsHorizontalScrollIndicator
+          indicatorStyle={theme.mode === "light" ? "black" : "white"}
+          scrollEventThrottle={32}
+          style={styles.tableInnerScroll}
+          onScroll={(e) => {
+            const x = Math.round(e.nativeEvent.contentOffset.x);
+            scrollXRef.current = x;
+            syncTableScrollEdges(x, isScrollable, maxScrollX);
+          }}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
+        >
+          {tableGridNode}
+        </ScrollView>
+
+        {canScrollLeft && (
+          <View
+            pointerEvents="none"
+            style={[styles.scrollEdgeIndicatorLeft, { backgroundColor: theme.accent }]}
+          />
+        )}
+        {canScrollRight && (
+          <View
+            pointerEvents="none"
+            style={[styles.scrollEdgeIndicatorRight, { backgroundColor: theme.accent }]}
+          />
+        )}
+      </View>
+
+      {isCollapsible && !queryMatchesTable && (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync();
+            animateLayoutEase(200);
+            setExpanded((v) => !v);
+          }}
+          style={({ pressed }) => [
+            styles.codeCollapseBar,
+            { borderTopColor: theme.border, backgroundColor: theme.bgElevated },
+            pressStyle(pressed, 0.99),
+          ]}
+        >
+          <Text style={[styles.codeCollapseTxt, { color: theme.accent }]}>
+            {isExpanded
+              ? "Collapse table ▴"
+              : `Show all ${rows.length} rows (${rows.length - COLLAPSE_TABLE_PREVIEW_ROWS} more) ▾`}
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+});
+
 const MarkdownBlockView = memo(
   function MarkdownBlockView({
     block: b,
     theme,
+    readingScale,
     host,
+    selectable,
+    highlightQuery,
     onOpenFile,
+    onOpenThread,
     onPreviewImage,
+    onOpenHtmlFullscreen,
     onSubmitInlinePrompt,
+    onExpandCode,
+    onExpandTable,
+    onRunCommand,
   }: {
     block: Block;
-    theme: ReturnType<typeof useTheme>["theme"];
+    theme: ThemePalette;
+    readingScale: ReadingScale;
     host?: PairedHost;
+    selectable: boolean;
+    highlightQuery: string;
     onOpenFile?: (path: string, line?: number) => void;
+    onOpenThread?: (runId: string) => void;
     onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+    onOpenHtmlFullscreen?: (payload: MobileHtmlFullscreenPayload) => void;
     onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
+    onExpandCode?: (lang: string, code: string) => void;
+    onExpandTable?: (table: MarkdownTableData) => void;
+    onRunCommand?: (cmd: string) => void;
   }) {
     const renderInline = (input: string) =>
-      renderInlineNodes(input, theme, onOpenFile, host?.activeUrl);
+      renderInlineNodes(input, theme, onOpenFile, onOpenThread, host?.activeUrl, highlightQuery);
 
     if (b.type === "code") {
-      return <CodeBlock lang={b.lang} code={b.text} />;
+      return (
+        <CodeBlock
+          lang={b.lang}
+          code={b.text}
+          host={host}
+          selectable={selectable}
+          highlightQuery={highlightQuery}
+          onExpandCode={onExpandCode}
+          onRunCommand={onRunCommand}
+          onPreviewImage={onPreviewImage}
+          onOpenHtmlFullscreen={onOpenHtmlFullscreen}
+        />
+      );
     }
     if (b.type === "duet_ask") {
       return (
@@ -621,58 +1473,76 @@ const MarkdownBlockView = memo(
           label={b.label}
           lang={b.lang}
           code={b.code}
+          closed={b.closed}
           host={host}
           onPreviewImage={onPreviewImage}
+          onOpenHtmlFullscreen={onOpenHtmlFullscreen}
+          onExpandCode={onExpandCode}
         />
       );
     }
     if (b.type === "table") {
       return (
-        <ScrollView
-          horizontal
-          nestedScrollEnabled
-          showsHorizontalScrollIndicator={false}
-          style={[styles.tableScroll, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-          onTouchStart={() => lockHorizontalSwipe(true)}
-          onTouchEnd={() => lockHorizontalSwipe(false)}
-          onTouchCancel={() => lockHorizontalSwipe(false)}
-          onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-          onScrollEndDrag={() => lockHorizontalSwipe(false)}
-        >
-          <View>
-            <View style={[styles.tableRow, { backgroundColor: theme.bgElevated, borderBottomColor: theme.border }]}>
-              {b.headers.map((h, hi) => (
-                <Text key={hi} style={[styles.tableHeadCell, { color: theme.text }]}>
-                  {renderInline(h)}
-                </Text>
-              ))}
-            </View>
-            {b.rows.map((row, ri) => (
-              <View
-                key={ri}
-                style={[
-                  styles.tableRow,
-                  ri < b.rows.length - 1 && { borderBottomColor: theme.border },
-                ]}
-              >
-                {b.headers.map((_h, ci) => (
-                  <Text key={ci} style={[styles.tableCell, { color: theme.textSoft }]}>
-                    {renderInline(row[ci] ?? "")}
-                  </Text>
-                ))}
-              </View>
-            ))}
-          </View>
-        </ScrollView>
+        <MarkdownTable
+          headers={b.headers}
+          aligns={b.aligns}
+          rows={b.rows}
+          theme={theme}
+          readingScale={readingScale}
+          selectable={selectable}
+          highlightQuery={highlightQuery}
+          hostActiveUrl={host?.activeUrl}
+          onOpenFile={onOpenFile}
+          onOpenThread={onOpenThread}
+          onExpandTable={onExpandTable}
+        />
       );
     }
     if (b.type === "hr") {
       return <View style={[styles.hr, { backgroundColor: theme.border }]} />;
     }
+    if (b.type === "callout") {
+      const pal = calloutPalette(b.kind, theme);
+      return (
+        <View
+          style={[
+            styles.calloutBox,
+            {
+              borderLeftColor: pal.color,
+              borderColor: theme.border,
+              backgroundColor: pal.bg,
+            },
+          ]}
+        >
+          <Text style={[styles.calloutLabel, { color: pal.color }]}>
+            {pal.icon} {b.kind}
+          </Text>
+          {b.text ? (
+            <Text
+              selectable={selectable}
+              style={{
+                fontSize: readingScale.quoteSize,
+                lineHeight: readingScale.quoteLineHeight,
+                color: theme.text,
+              }}
+            >
+              {renderInline(b.text)}
+            </Text>
+          ) : null}
+        </View>
+      );
+    }
     if (b.type === "quote") {
       return (
         <View style={[styles.quoteBox, { borderLeftColor: theme.borderStrong }]}>
-          <Text style={[styles.quoteTxt, { color: theme.textSoft }]}>
+          <Text
+            selectable={selectable}
+            style={{
+              fontSize: readingScale.quoteSize,
+              lineHeight: readingScale.quoteLineHeight,
+              color: theme.textSoft,
+            }}
+          >
             {renderInline(b.text)}
           </Text>
         </View>
@@ -691,7 +1561,6 @@ const MarkdownBlockView = memo(
           </Pressable>
         );
       }
-      // Do not auto-fetch arbitrary external images; render a tap-to-open placeholder instead
       return (
         <Pressable
           style={[styles.extImgCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
@@ -700,7 +1569,7 @@ const MarkdownBlockView = memo(
             void openSafeExternalUrl(b.url, host?.activeUrl);
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, gap: 2 }}>
             <Text style={[styles.extImgTitle, { color: theme.text }]} numberOfLines={1}>
               {b.alt || "External Image"}
             </Text>
@@ -713,12 +1582,24 @@ const MarkdownBlockView = memo(
       );
     }
     if (b.type === "heading") {
+      const hSize =
+        b.level === 1
+          ? readingScale.h1Size
+          : b.level === 2
+            ? readingScale.h2Size
+            : b.level === 3
+              ? readingScale.h3Size
+              : readingScale.bodySize;
       return (
         <Text
+          selectable={selectable}
           style={[
             styles.heading,
-            { color: theme.text },
-            b.level === 1 ? styles.h1 : b.level === 2 ? styles.h2 : styles.h3,
+            {
+              color: theme.text,
+              fontSize: hSize,
+              lineHeight: Math.round(hSize * 1.35),
+            },
           ]}
         >
           {renderInline(b.text)}
@@ -738,20 +1619,23 @@ const MarkdownBlockView = memo(
                 <Text
                   style={[
                     styles.bullet,
-                    { color: taskM ? (checked ? theme.ok : theme.textMuted) : theme.textMuted },
+                    {
+                      color: taskM ? (checked ? theme.ok : theme.textMuted) : theme.textMuted,
+                      lineHeight: readingScale.bodyLineHeight,
+                    },
                   ]}
                 >
                   {markerTxt}
                 </Text>
                 <Text
-                  style={[
-                    styles.body,
-                    {
-                      color: checked ? theme.textMuted : theme.text,
-                      textDecorationLine: checked ? "line-through" : "none",
-                      flex: 1,
-                    },
-                  ]}
+                  selectable={selectable}
+                  style={{
+                    fontSize: readingScale.bodySize,
+                    lineHeight: readingScale.bodyLineHeight,
+                    color: checked ? theme.textMuted : theme.text,
+                    textDecorationLine: checked ? "line-through" : "none",
+                    flexShrink: 1,
+                  }}
                 >
                   {renderInline(bodyText)}
                 </Text>
@@ -762,19 +1646,34 @@ const MarkdownBlockView = memo(
       );
     }
     return (
-      <Text style={[styles.body, { color: theme.text }]}>
+      <Text
+        selectable={selectable}
+        style={{
+          fontSize: readingScale.bodySize,
+          lineHeight: readingScale.bodyLineHeight,
+          color: theme.text,
+        }}
+      >
         {renderInline(b.text)}
       </Text>
     );
   },
   (prev, next) =>
     prev.theme === next.theme &&
+    prev.readingScale === next.readingScale &&
+    prev.selectable === next.selectable &&
+    prev.highlightQuery === next.highlightQuery &&
     prev.host?.id === next.host?.id &&
     prev.host?.activeUrl === next.host?.activeUrl &&
     prev.host?.token === next.host?.token &&
     prev.onOpenFile === next.onOpenFile &&
+    prev.onOpenThread === next.onOpenThread &&
     prev.onPreviewImage === next.onPreviewImage &&
+    prev.onOpenHtmlFullscreen === next.onOpenHtmlFullscreen &&
     prev.onSubmitInlinePrompt === next.onSubmitInlinePrompt &&
+    prev.onExpandCode === next.onExpandCode &&
+    prev.onExpandTable === next.onExpandTable &&
+    prev.onRunCommand === next.onRunCommand &&
     blockEqual(prev.block, next.block),
 );
 
@@ -798,20 +1697,105 @@ function findSafePrefixSplit(cleaned: string, startFrom = 0): number {
   return lastBlankSplit;
 }
 
+function stabilizeStreamingTail(md: string): string {
+  if (!md) return md;
+  const lastNl = md.lastIndexOf("\n");
+  const prefix = lastNl >= 0 ? md.slice(0, lastNl + 1) : "";
+  let tail = lastNl >= 0 ? md.slice(lastNl + 1) : md;
+  if (!tail) return md;
+  const incompleteImg = tail.match(/!\[[^\]]*\]\([^)\n]*$/);
+  if (incompleteImg && incompleteImg.index !== undefined) {
+    tail = tail.slice(0, incompleteImg.index);
+  }
+  const incompleteLink = tail.match(/(\[[^\]\n]+\])\([^)\n]*$/);
+  if (incompleteLink && incompleteLink.index !== undefined) {
+    tail = `${tail.slice(0, incompleteLink.index)}${incompleteLink[1]}(#)`;
+  }
+  let inCode = false;
+  let openCodePos = -1;
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail[i];
+    if (ch === "\\" && !inCode) {
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      if (tail[i + 1] === "`" && tail[i + 2] === "`") {
+        let j = i;
+        while (j < tail.length && tail[j] === "`") j++;
+        i = j - 1;
+        continue;
+      }
+      if (!inCode) {
+        inCode = true;
+        openCodePos = i;
+      } else {
+        inCode = false;
+        openCodePos = -1;
+      }
+    }
+  }
+  if (inCode) {
+    return prefix + (openCodePos === tail.length - 1 ? tail.slice(0, -1) : `${tail}\``);
+  }
+  for (const delim of ["**", "~~"] as const) {
+    let inside = false;
+    let count = 0;
+    let lastOpen = -1;
+    for (let i = 0; i < tail.length; i++) {
+      if (tail[i] === "\\" && !inside) {
+        i += 1;
+        continue;
+      }
+      if (tail[i] === "`") {
+        inside = !inside;
+        continue;
+      }
+      if (!inside && tail[i] === delim[0] && tail[i + 1] === delim[1]) {
+        count += 1;
+        lastOpen = i;
+        i += 1;
+      }
+    }
+    if (count % 2 === 1 && lastOpen >= 0) {
+      const after = tail.slice(lastOpen + 2);
+      if (after.length === 0) tail = tail.slice(0, lastOpen);
+      else if (after.trim().length > 0 && !/^\s/.test(after)) tail = `${tail.trimEnd()}${delim}`;
+    }
+  }
+  return prefix + tail;
+}
+
 export const MarkdownView = memo(function MarkdownView({
   text,
   host,
+  selectable = true,
+  streaming = false,
+  highlightQuery = "",
   onOpenFile,
+  onOpenThread,
   onPreviewImage,
+  onOpenHtmlFullscreen,
   onSubmitInlinePrompt,
+  onExpandCode,
+  onExpandTable,
+  onRunCommand,
 }: {
   text: string;
   host?: PairedHost;
+  selectable?: boolean;
+  streaming?: boolean;
+  highlightQuery?: string;
   onOpenFile?: (path: string, line?: number) => void;
+  onOpenThread?: (runId: string) => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  onOpenHtmlFullscreen?: (payload: MobileHtmlFullscreenPayload) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
+  onExpandCode?: (lang: string, code: string) => void;
+  onExpandTable?: (table: MarkdownTableData) => void;
+  onRunCommand?: (cmd: string) => void;
 }) {
-  const { theme } = useTheme();
+  const { theme, readingScale } = useTheme();
   const prefixCacheRef = useRef<{ prefix: string; blocks: Block[]; isSplitPrefix: boolean }>({
     prefix: "",
     blocks: [],
@@ -834,7 +1818,8 @@ export const MarkdownView = memo(function MarkdownView({
     const splitAt = findSafePrefixSplit(cleaned, scanFrom);
     if (splitAt > 0 && splitAt < cleaned.length) {
       const prefix = cleaned.slice(0, splitAt);
-      const tail = cleaned.slice(splitAt);
+      const rawTail = cleaned.slice(splitAt);
+      const tail = streaming ? stabilizeStreamingTail(rawTail) : rawTail;
       let prefixBlocks: Block[];
       if (canResume && splitAt === cache.prefix.length) {
         prefixBlocks = cache.blocks;
@@ -850,24 +1835,33 @@ export const MarkdownView = memo(function MarkdownView({
       const tailBlocks = parseBlocks(tail, true);
       return tailBlocks.length > 0 ? [...prefixBlocks, ...tailBlocks] : prefixBlocks;
     }
-    const all = parseBlocks(cleaned, true);
+    const effective = streaming ? stabilizeStreamingTail(cleaned) : cleaned;
+    const all = parseBlocks(effective, true);
     prefixCacheRef.current = { prefix: cleaned, blocks: all, isSplitPrefix: false };
     return all;
-  }, [text]);
+  }, [text, streaming]);
 
   if (blocks.length === 0) return null;
 
   return (
-    <View style={styles.container}>
+    <View style={{ gap: readingScale.blockGap }}>
       {blocks.map((b, idx) => (
         <MarkdownBlockView
           key={idx}
           block={b}
           theme={theme}
+          readingScale={readingScale}
           host={host}
+          selectable={selectable}
+          highlightQuery={highlightQuery}
           onOpenFile={onOpenFile}
+          onOpenThread={onOpenThread}
           onPreviewImage={onPreviewImage}
+          onOpenHtmlFullscreen={onOpenHtmlFullscreen}
           onSubmitInlinePrompt={onSubmitInlinePrompt}
+          onExpandCode={onExpandCode}
+          onExpandTable={onExpandTable}
+          onRunCommand={onRunCommand}
         />
       ))}
     </View>
@@ -875,11 +1869,6 @@ export const MarkdownView = memo(function MarkdownView({
 });
 
 const styles = StyleSheet.create({
-  container: { gap: 8 },
-  body: {
-    fontSize: 14.5,
-    lineHeight: 22,
-  },
   bold: {
     fontWeight: "600",
   },
@@ -899,27 +1888,41 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     marginTop: 4,
   },
-  h1: { fontSize: 17, lineHeight: 23 },
-  h2: { fontSize: 15.5, lineHeight: 21 },
-  h3: { fontSize: 14.5, lineHeight: 20 },
   list: { gap: 5 },
-  listRow: { flexDirection: "row", gap: 8, paddingLeft: 10 },
-  bullet: { fontSize: 14, lineHeight: 22, minWidth: 14 },
+  listRow: { flexDirection: "row", gap: 8, paddingLeft: 10, maxWidth: "100%" },
+  bullet: { fontSize: 14, minWidth: 14, flexShrink: 0 },
   hr: { height: StyleSheet.hairlineWidth, marginVertical: 4 },
   quoteBox: { borderLeftWidth: 2.5, paddingLeft: 10, paddingVertical: 2 },
-  quoteTxt: { fontSize: 13.5, lineHeight: 20 },
+  calloutBox: {
+    borderLeftWidth: 3,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  calloutLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.5,
+  },
   codeBox: {
     borderRadius: 10,
     borderWidth: 1,
     overflow: "hidden",
+  },
+  codeScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
   },
   codeHeader: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 6,
     borderBottomWidth: 1,
+    gap: 8,
   },
   codeLang: {
     fontSize: 10.5,
@@ -927,15 +1930,36 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     letterSpacing: 0.4,
   },
+  codeLineBadge: {
+    fontSize: 10,
+    fontFamily: MONO_FONT,
+  },
   codeCopy: {
     fontSize: 11.5,
-    fontWeight: "500",
+    fontWeight: "600",
   },
   codeText: {
     padding: 10,
     fontFamily: MONO_FONT,
-    fontSize: 12,
-    lineHeight: 18,
+  },
+  codeNumRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+  },
+  codeLineNum: {
+    fontFamily: MONO_FONT,
+    textAlign: "right",
+    paddingRight: 8,
+    userSelect: "none",
+  },
+  codeCollapseBar: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 6,
+    alignItems: "center",
+  },
+  codeCollapseTxt: {
+    fontSize: 11.5,
+    fontWeight: "600",
   },
   visualCard: {
     borderRadius: 10,
@@ -946,36 +1970,75 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
     paddingHorizontal: 11,
     paddingVertical: 9,
+    maxWidth: "100%",
   },
   visualTitle: {
     fontSize: 13,
     fontWeight: "600",
   },
-  tableScroll: {
+  tableCard: {
     borderRadius: 10,
     borderWidth: 1,
+    overflow: "hidden",
+  },
+  tableToolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  tableScrollHintPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  tableScrollHintTxt: {
+    fontSize: 9.5,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  tableInnerScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
   },
   tableRow: {
     flexDirection: "row",
+    alignItems: "stretch",
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  tableHeadCell: {
-    minWidth: 110,
-    maxWidth: 200,
+  tableCellWrap: {
     paddingHorizontal: 10,
     paddingVertical: 7,
-    fontSize: 12,
+    justifyContent: "center",
+  },
+  tableHeadTxt: {
     fontWeight: "600",
   },
-  tableCell: {
-    minWidth: 110,
-    maxWidth: 200,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    fontSize: 12,
-    lineHeight: 17,
+  tableBodyTxt: {
+    fontWeight: "400",
+  },
+  scrollEdgeIndicatorLeft: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    width: 2.5,
+    opacity: 0.48,
+  },
+  scrollEdgeIndicatorRight: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    right: 0,
+    width: 2.5,
+    opacity: 0.48,
   },
   imgCard: {
     borderRadius: 10,
@@ -994,6 +2057,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+    maxWidth: "100%",
   },
   extImgTitle: {
     fontSize: 13,
@@ -1006,5 +2070,6 @@ const styles = StyleSheet.create({
   extImgAction: {
     fontSize: 12,
     fontWeight: "600",
+    flexShrink: 0,
   },
 });

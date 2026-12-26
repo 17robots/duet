@@ -47,6 +47,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   activeColumns: () => StripColumn[];
   activeWorkspace: () => string;
   visibleWorkspaces: () => string[];
+  navigableWorkspaces: () => string[];
   liveStatusById: () => Record<string, string>;
   keybinds: () => KeybindMap;
 
@@ -84,6 +85,17 @@ export interface GlobalShortcutsAndLifecycleDeps {
   goHome: () => void;
   toggleLiveHome: () => void;
   toggleHomeFeedScope: () => void;
+  isHomeBoardActive?: () => boolean;
+  hasBoardPeekOpen?: () => boolean;
+  closeBoardPeek?: () => void;
+  spawnBoardDraft?: () => void;
+  spawnBoardCompanion?: (kind: "side" | "term" | "diff" | "files") => Promise<void> | void;
+  stepBoardPeekRail?: (dir: "left" | "right") => void;
+  moveBoardSelectionDir?: (dir: "left" | "right" | "up" | "down") => void;
+  archiveBoardFocused?: () => void;
+  approveBoardFocused?: (andNext: boolean) => Promise<void> | void;
+  snoozeBoardFocused?: () => void;
+  openBoardFocusedInStrip?: () => void;
   getSidebarJumpFn: () => ((idx1Based: number) => boolean) | null;
   focusColumn: (colId: string, ws?: string, smooth?: boolean) => void;
   goToWorkspace: (ws: string) => void;
@@ -428,6 +440,12 @@ export function attachGlobalShortcutsAndLifecycle(
         deps.dismissUnpinnedInbox(320);
         return;
       }
+      if (deps.isHomeBoardActive?.() && deps.hasBoardPeekOpen?.()) {
+        e.preventDefault();
+        e.stopPropagation();
+        deps.closeBoardPeek?.();
+        return;
+      }
       if (deps.zenFocusMode()) {
         e.preventDefault();
         e.stopPropagation();
@@ -594,7 +612,7 @@ export function attachGlobalShortcutsAndLifecycle(
         ? [String(e.keyCode - 48), String(e.keyCode - 48)]
         : null);
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && altDigitMatch) {
-      const list = deps.visibleWorkspaces();
+      const list = deps.navigableWorkspaces();
       const hasHomeFirst = list[0] === HOME_WS;
       const targetIdx = hasHomeFirst ? Number(altDigitMatch[1]) : Number(altDigitMatch[1]) - 1;
       if (targetIdx < list.length) {
@@ -633,7 +651,11 @@ export function attachGlobalShortcutsAndLifecycle(
       void deps.settleFocusedThread(false);
     } else if (matchAct("snoozeFocused")) {
       e.preventDefault();
-      deps.snoozeFocusedThread();
+      if (deps.isHomeBoardActive?.()) {
+        deps.snoozeBoardFocused?.();
+      } else {
+        deps.snoozeFocusedThread();
+      }
     } else if (matchAct("renameThread")) {
       e.preventDefault();
       deps.renameFocusedThread();
@@ -650,10 +672,18 @@ export function attachGlobalShortcutsAndLifecycle(
       deps.navigateHistory(1);
     } else if (matchAct("approveAndNext")) {
       e.preventDefault();
-      void deps.approveFocusedGate(true);
+      if (deps.isHomeBoardActive?.()) {
+        void deps.approveBoardFocused?.(true);
+      } else {
+        void deps.approveFocusedGate(true);
+      }
     } else if (matchAct("approveFocused")) {
       e.preventDefault();
-      void deps.approveFocusedGate(false);
+      if (deps.isHomeBoardActive?.()) {
+        void deps.approveBoardFocused?.(false);
+      } else {
+        void deps.approveFocusedGate(false);
+      }
     } else if (matchAct("toggleCollapse")) {
       e.preventDefault();
       if (idx >= 0) deps.toggleCollapseColumn(cols[idx].id);
@@ -667,28 +697,56 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("toggleFocus")) {
       e.preventDefault();
       deps.setOverviewMode(false);
-      if (deps.focusedCol()) deps.setZenFocusMode((v) => !v);
+      if (deps.isHomeBoardActive?.()) {
+        deps.openBoardFocusedInStrip?.();
+      } else if (deps.focusedCol()) {
+        deps.setZenFocusMode((v) => !v);
+      }
     } else if (matchAct("newChat")) {
       e.preventDefault();
-      deps.spawnDraftColumn("quick");
+      if (deps.isHomeBoardActive?.()) {
+        deps.spawnBoardDraft?.();
+      } else {
+        deps.spawnDraftColumn("quick");
+      }
     } else if (matchAct("stackNewChat")) {
       e.preventDefault();
       deps.spawnStackedDraftBelow();
     } else if (matchAct("sideChat")) {
       e.preventDefault();
-      deps.spawnSideChatForRun();
+      if (deps.isHomeBoardActive?.()) {
+        void deps.spawnBoardCompanion?.("side");
+      } else {
+        deps.spawnSideChatForRun();
+      }
     } else if (matchAct("newTerminal")) {
       e.preventDefault();
-      void deps.spawnTerminalColumn();
+      if (deps.isHomeBoardActive?.()) {
+        void deps.spawnBoardCompanion?.("term");
+      } else {
+        void deps.spawnTerminalColumn();
+      }
     } else if (matchAct("toggleTerminalDrawer")) {
       e.preventDefault();
-      deps.toggleFocusedThreadTerminal();
+      if (deps.isHomeBoardActive?.()) {
+        void deps.spawnBoardCompanion?.("term");
+      } else {
+        deps.toggleFocusedThreadTerminal();
+      }
     } else if (matchAct("openFiles")) {
       e.preventDefault();
-      deps.spawnFilesColumn();
+      if (deps.isHomeBoardActive?.()) {
+        void deps.spawnBoardCompanion?.("files");
+      } else {
+        deps.spawnFilesColumn();
+      }
     } else if (matchAct("openDiff")) {
       e.preventDefault();
-      deps.spawnDiffColumn();
+      if (deps.isHomeBoardActive?.()) {
+        void deps.spawnBoardCompanion?.("diff");
+      } else {
+        deps.spawnDiffColumn();
+      }
     } else if (matchAct("openPreview")) {
       e.preventDefault();
       deps.spawnPreviewColumn();
@@ -740,10 +798,26 @@ export function attachGlobalShortcutsAndLifecycle(
       if (idx >= 0 && idx < cols.length - 1) deps.moveColumn(cols[idx].id, 1);
     } else if (matchAct("focusLeft")) {
       e.preventDefault();
-      if (idx > 0) deps.focusColumn(cols[idx - 1].id);
+      if (deps.isHomeBoardActive?.()) {
+        if (deps.hasBoardPeekOpen?.()) {
+          deps.stepBoardPeekRail?.("left");
+        } else {
+          deps.moveBoardSelectionDir?.("left");
+        }
+      } else if (idx > 0) {
+        deps.focusColumn(cols[idx - 1].id);
+      }
     } else if (matchAct("focusRight")) {
       e.preventDefault();
-      if (idx >= 0 && idx < cols.length - 1) deps.focusColumn(cols[idx + 1].id);
+      if (deps.isHomeBoardActive?.()) {
+        if (deps.hasBoardPeekOpen?.()) {
+          deps.stepBoardPeekRail?.("right");
+        } else {
+          deps.moveBoardSelectionDir?.("right");
+        }
+      } else if (idx >= 0 && idx < cols.length - 1) {
+        deps.focusColumn(cols[idx + 1].id);
+      }
     } else if (matchAct("cycleWidth")) {
       e.preventDefault();
       if (idx >= 0) deps.cycleColumnWidth(cols[idx].id);
@@ -778,7 +852,9 @@ export function attachGlobalShortcutsAndLifecycle(
       }
     } else if (matchAct("closePane")) {
       e.preventDefault();
-      if (idx >= 0) {
+      if (deps.isHomeBoardActive?.()) {
+        deps.archiveBoardFocused?.();
+      } else if (idx >= 0) {
         const col = cols[idx];
         const paneRunId = col.runIds[col.activePane] ?? col.runIds[0];
         if (paneRunId) {

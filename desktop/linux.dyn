@@ -1249,8 +1249,12 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
 
     web_view_set_bg(child_view, &st.bg_rgba)
     settings := web_view_settings(child_view)
-    // Disable unrestricted JS clipboard access on child/popout/guest views (only main trusted window enables it).
-    settings_clipboard(settings, 0)
+    // Allow clipboard on trusted local Duet popout windows, but keep guest share views strictly disabled.
+    if guest_popup {
+      settings_clipboard(settings, 0)
+    } else {
+      settings_clipboard(settings, 1)
+    }
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)
     if !st.media_enabled {

@@ -56,6 +56,9 @@ export interface DraftState {
   tags: ContextTag[];
   cwd: string;
   launching: boolean;
+  workspace?: string;
+  queued?: boolean;
+  createdAt?: number;
   submittedPrompt?: string;
   submittedTags?: ContextTag[];
   compareMode?: boolean;
@@ -102,6 +105,9 @@ export function loadSavedDrafts(machineId?: string | null): Record<string, Draft
           tags: Array.isArray(v.tags) ? v.tags : [],
           cwd: typeof v.cwd === "string" ? v.cwd : "",
           launching: false,
+          workspace: typeof v.workspace === "string" ? v.workspace : undefined,
+          queued: Boolean(v.queued),
+          createdAt: typeof v.createdAt === "number" ? v.createdAt : undefined,
           sideOf: v.sideOf,
         };
       }

@@ -54,6 +54,8 @@ export interface MobileActionsContextValue {
   openConnect: () => void;
   openPalette: () => void;
   openOverview: () => void;
+  openHomeBoard: () => void;
+  toggleHomeViewMode: () => void;
   openControls: (tab: ControlsTab) => void;
   openSettings: () => void;
   openToolsSheet: (mode?: "new" | "drawer") => void;

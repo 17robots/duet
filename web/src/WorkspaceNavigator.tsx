@@ -39,6 +39,7 @@ import {
 } from "./overviewNav";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
 import {
+  NAV_SCOPE_KEY,
   TILE_JUMP_KEYS,
   classifyRunState,
   filterItemsByScope,
@@ -46,6 +47,7 @@ import {
   isItemWaitingThread,
   isRunSettled,
   kindBadgeLabel,
+  loadNavScope,
   wsDigitForIndex,
   type NavItemKind,
   type NavItemState,
@@ -87,6 +89,9 @@ export interface WorkspaceNavigatorProps {
   /** Home strip feed scope: live-only vs all open threads across workspaces */
   homeFeedScope?: "live" | "all";
   onToggleHomeFeedScope?: () => void;
+  /** Home view mode: scrollable horizontal strip vs live Kanban board */
+  homeViewMode?: "strip" | "board";
+  onToggleHomeViewMode?: () => void;
   /** Alt key held (reveals 0..9 workspace jump badges and peeks sidebar when hidden) */
   altPeek: boolean;
   /** Ctrl key held (reveals 1..9 item jump badges and peeks sidebar when hidden) */
@@ -188,12 +193,6 @@ export interface WorkspaceNavigatorProps {
 
 const OVERVIEW_DENSITY_KEY = "duet.ui.ovDensity";
 const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
-const NAV_SCOPE_KEY = "duet.ui.navScopeFilter";
-
-function loadNavScope(): NavScopeFilter {
-  const v = safeGet(NAV_SCOPE_KEY);
-  return v === "active" || v === "waiting" ? v : "all";
-}
 
 function safeGet(key: string): string | null {
   try {
@@ -1723,8 +1722,21 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       .sort((a, b2) => (a.snoozed_until || 0) - (b2.snoozed_until || 0));
   });
 
-  const digitForWsIdx = (idx: number): number | null =>
-    wsDigitForIndex(idx, props.workspaces[0] === HOME_WS);
+  // Map each currently listed sidebar workspace to its Alt+0..9 digit (matches filtered Alt+1..9 jumps)
+  const sidebarDigitMap = createMemo(() => {
+    const scope = navScope();
+    const map = itemsByWs();
+    const listed =
+      scope === "all"
+        ? props.workspaces
+        : props.workspaces.filter((ws) => filterItemsForScope(map.get(ws) ?? [], scope).length > 0);
+    const hasHomeFirst = listed[0] === HOME_WS;
+    const digits = new Map<string, number | null>();
+    listed.forEach((ws, i) => {
+      digits.set(ws, wsDigitForIndex(i, hasHomeFirst));
+    });
+    return digits;
+  });
 
   // Build quick lookup for Ctrl+1..9 index in sidebar
   const ctrlIndexMap = createMemo(() => {
@@ -2096,7 +2108,25 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           >
                             <IconPlus size={11} />
                           </button>
-                          <Show when={isHome() && props.onToggleHomeFeedScope}>
+                          <Show when={isHome() && props.onToggleHomeViewMode}>
+                            <button
+                              type="button"
+                              class={`nav-home-scope-pill ${props.homeViewMode === "board" ? "is-all" : ""}`}
+                              title={
+                                props.homeViewMode === "board"
+                                  ? "Home is in Kanban Board mode · click to switch back to Strip"
+                                  : "Switch Home to Kanban Board mode (auto-moving status columns + side-peek chat)"
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onToggleHomeViewMode?.();
+                                props.onCloseOverview();
+                              }}
+                            >
+                              {props.homeViewMode === "board" ? "Board" : "Strip"}
+                            </button>
+                          </Show>
+                          <Show when={isHome() && props.onToggleHomeFeedScope && props.homeViewMode !== "board"}>
                             <button
                               type="button"
                               class={`nav-home-scope-pill ${props.homeFeedScope === "all" ? "is-all" : ""}`}
@@ -2665,14 +2695,14 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                 </div>
               </Show>
               <For each={props.workspaces} keyed={(ws) => ws}>
-                {(ws, idx) => {
+                {(ws) => {
                   const isHome = () => ws() === HOME_WS;
                   const isActiveWs = () => ws() === props.activeWorkspace;
                   const items = createMemo(() =>
                     filterItemsForScope(itemsByWs().get(ws()) ?? [], navScope()),
                   );
                   const isCollapsed = () => navScope() === "all" && collapsedWs().has(ws());
-                  const digit = () => digitForWsIdx(idx());
+                  const digit = () => sidebarDigitMap().get(ws()) ?? null;
                   const hasUrgent = () => items().some((i) => i.state === "input" || i.state === "woke" || i.state === "failed");
                   const hasWorking = () => items().some((i) => i.state === "working");
                   const hasDone = () => items().some((i) => i.state === "done" && Boolean(i.run));

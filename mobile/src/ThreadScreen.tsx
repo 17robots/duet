@@ -2,11 +2,13 @@ import { formatFriendlyToolSummary } from "@duet/core/activity";
 import { isPromptPending, partitionResolvedPromptsByStep } from "@duet/core/prompts";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
+import * as SecureStore from "expo-secure-store";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Animated,
+  Easing,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
@@ -24,7 +26,12 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { type AuthImageSource, duetApi } from "./api";
-import { HORIZONTAL_SWIPE_LOCK_PROPS, isHorizontalSwipeLocked } from "./MarkdownView";
+import {
+  HORIZONTAL_SWIPE_LOCK_PROPS,
+  isHorizontalSwipeLocked,
+  type MarkdownTableData,
+} from "./MarkdownView";
+import type { MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
 import { computeRunStatusTone, isRunSettled, runStatusToneColor } from "./runFilters";
 import {
   getCachedDetailPrs,
@@ -34,7 +41,15 @@ import {
   parseUserTextAndImages,
   TurnRow,
   type HtmlRenderCardItem,
+  type TurnActionTarget,
 } from "./ThreadTurnList";
+import {
+  computeNextShowJumpBottom,
+  computeNextStripAutoHidden,
+  parseBookmarksMap,
+  toggleRunStepBookmark,
+  type PersistedBookmarksMap,
+} from "./threadUtils";
 import { ThreadComposer, type ThreadComposerHandle } from "./ThreadComposer";
 import {
   ThreadOverflowSheets,
@@ -130,9 +145,11 @@ interface ThreadScreenProps {
   isUnread?: boolean;
   queuedMsgs?: QueuedFollowUpItem[];
   queuedMsgsByRun?: Record<string, QueuedFollowUpItem[]>;
+  showBoardBack?: boolean;
 }
 
 const EMPTY_QUEUED_MSGS: QueuedFollowUpItem[] = [];
+const BOOKMARKS_STORE_KEY = "duet.mobile.bookmarks.v1";
 
 export const ThreadScreen = memo(function ThreadScreen({
   connected,
@@ -161,6 +178,7 @@ export const ThreadScreen = memo(function ThreadScreen({
   isUnread = false,
   queuedMsgs = EMPTY_QUEUED_MSGS,
   queuedMsgsByRun,
+  showBoardBack = false,
 }: ThreadScreenProps) {
   const { theme } = useTheme();
   const actions = useMobileActions();
@@ -177,6 +195,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     adoptRaceWinner: onAdoptRaceWinner,
     openDrawer: onOpenDrawer,
     openOverview: onOpenOverview,
+    openHomeBoard: onOpenHomeBoard,
     startBlankChat: onNewChat,
     openToolsSheet: onOpenTools,
     selectTool: onSelectTool,
@@ -226,7 +245,19 @@ export const ThreadScreen = memo(function ThreadScreen({
     prevStepId: string;
     userText: string;
   } | null>(null);
-  const [bookmarkedSteps, setBookmarkedSteps] = useState<Record<string, boolean>>({});
+  const [bookmarksByRun, setBookmarksByRun] = useState<PersistedBookmarksMap>({});
+  const [stripAutoHidden, setStripAutoHidden] = useState(false);
+  const stripAutoHiddenRef = useRef(false);
+  stripAutoHiddenRef.current = stripAutoHidden;
+  const stripAnim = useRef(new Animated.Value(1)).current;
+  const stripToggleAtRef = useRef(0);
+  const lastScrollYRef = useRef(0);
+  const lastContentHeightRef = useRef(0);
+  const scrollEndRafRef = useRef<number | null>(null);
+  const kbMeasureRafRef = useRef<number | null>(null);
+  const kbScrollGraceUntilRef = useRef(0);
+  const findAutoJumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAutoJumpedQueryRef = useRef("");
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatchIdx, setFindMatchIdx] = useState(0);
@@ -331,6 +362,12 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   useEffect(() => {
     void loadSnippets().then(setSavedSnippets);
+    void SecureStore.getItemAsync(BOOKMARKS_STORE_KEY)
+      .then((raw) => {
+        const parsed = parseBookmarksMap(raw);
+        if (Object.keys(parsed).length > 0) setBookmarksByRun(parsed);
+      })
+      .catch(() => {});
   }, []);
 
   const wrapRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -357,6 +394,9 @@ export const ThreadScreen = memo(function ThreadScreen({
   useEffect(() => {
     return () => {
       if (jumpTimerRef.current) clearTimeout(jumpTimerRef.current);
+      if (findAutoJumpTimerRef.current) clearTimeout(findAutoJumpTimerRef.current);
+      if (scrollEndRafRef.current !== null) cancelAnimationFrame(scrollEndRafRef.current);
+      if (kbMeasureRafRef.current !== null) cancelAnimationFrame(kbMeasureRafRef.current);
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -369,10 +409,22 @@ export const ThreadScreen = memo(function ThreadScreen({
     return steps.length > visibleTurnCount ? steps.slice(steps.length - visibleTurnCount) : steps;
   }, [detail?.steps, visibleTurnCount]);
 
+  const prevActiveTasksRef = useRef<Array<{ text: string; status: string }>>([]);
   const activeTasks = useMemo(() => {
+    const shareTasks = (next: Array<{ text: string; status: string }>) => {
+      const prev = prevActiveTasksRef.current;
+      if (
+        prev.length === next.length &&
+        prev.every((t, i) => t.text === next[i].text && t.status === next[i].status)
+      ) {
+        return prev;
+      }
+      prevActiveTasksRef.current = next;
+      return next;
+    };
     const runStatus = detail?.run?.status;
     if (runStatus === "cancelled" || runStatus === "failed" || runStatus === "rejected") {
-      return [] as Array<{ text: string; status: string }>;
+      return shareTasks([]);
     }
     const stoppedStepIds = new Set<string>();
     for (const s of detail?.steps ?? []) {
@@ -389,13 +441,13 @@ export const ThreadScreen = memo(function ThreadScreen({
         ev.kind === "run_failed" ||
         ev.kind === "step_failed"
       ) {
-        return [] as Array<{ text: string; status: string }>;
+        return shareTasks([]);
       }
       if (ev.kind === "tasks") {
         if (ev.step_id && stoppedStepIds.has(ev.step_id)) {
-          return [] as Array<{ text: string; status: string }>;
+          return shareTasks([]);
         }
-        if (!ev.text) return [] as Array<{ text: string; status: string }>;
+        if (!ev.text) return shareTasks([]);
         try {
           const parsed = JSON.parse(ev.text) as unknown;
           const arr = Array.isArray(parsed)
@@ -405,7 +457,7 @@ export const ThreadScreen = memo(function ThreadScreen({
               : parsed && typeof parsed === "object" && Array.isArray((parsed as { todos?: unknown }).todos)
                 ? ((parsed as { todos: unknown[] }).todos)
                 : [];
-          return arr
+          const next = arr
             .filter(
               (t): t is { text?: string; title?: string; content?: string; activeForm?: string; status?: string } =>
                 Boolean(t && typeof t === "object"),
@@ -415,12 +467,13 @@ export const ThreadScreen = memo(function ThreadScreen({
               status: String(t.status ?? "pending").toLowerCase(),
             }))
             .filter((t) => t.text.length > 0);
+          return shareTasks(next);
         } catch {
-          return [] as Array<{ text: string; status: string }>;
+          return shareTasks([]);
         }
       }
     }
-    return [] as Array<{ text: string; status: string }>;
+    return shareTasks([]);
   }, [detail?.events, detail?.run?.status, detail?.steps]);
 
 
@@ -435,7 +488,11 @@ export const ThreadScreen = memo(function ThreadScreen({
       if (Platform.OS === "android") {
         const kbTop = e.endCoordinates?.screenY ?? 0;
         const kbH = e.endCoordinates?.height ?? 0;
-        const measureOverlap = () => {
+        if (kbMeasureRafRef.current !== null) {
+          cancelAnimationFrame(kbMeasureRafRef.current);
+        }
+        kbMeasureRafRef.current = requestAnimationFrame(() => {
+          kbMeasureRafRef.current = null;
           wrapRef.current?.measureInWindow((_x: number, y: number, _w: number, h: number) => {
             if (!h) return;
             const bottomEdge = y + h;
@@ -446,19 +503,31 @@ export const ThreadScreen = memo(function ThreadScreen({
               const winH = winHeightRef.current;
               if (h > winH - kbH + 40) overlap = kbH;
             }
-            setAndroidKbPad(Math.max(0, Math.round(overlap)));
+            const nextPad = Math.max(0, Math.round(overlap));
+            setAndroidKbPad((prev) => (Math.abs(prev - nextPad) <= 2 ? prev : nextPad));
           });
-        };
-        measureOverlap();
-        requestAnimationFrame(measureOverlap);
+        });
       }
       if (isNearBottomRef.current) {
-        requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
+        kbScrollGraceUntilRef.current = Date.now() + 280;
+        if (scrollEndRafRef.current !== null) {
+          cancelAnimationFrame(scrollEndRafRef.current);
+        }
+        scrollEndRafRef.current = requestAnimationFrame(() => {
+          scrollEndRafRef.current = null;
+          if (isNearBottomRef.current && !userDraggingRef.current) {
+            scrollRef.current?.scrollToEnd({ animated: true });
+          }
+        });
       }
     });
 
     const subHide = Keyboard.addListener(hideEv, () => {
       setKeyboardVisible(false);
+      if (kbMeasureRafRef.current !== null) {
+        cancelAnimationFrame(kbMeasureRafRef.current);
+        kbMeasureRafRef.current = null;
+      }
       if (Platform.OS === "android") {
         setAndroidKbPad(0);
       }
@@ -607,6 +676,16 @@ export const ThreadScreen = memo(function ThreadScreen({
     }).start();
   }, [Boolean(swipePeek), peekAnim]);
 
+  // Silky height + opacity glide for auto-hiding workspace column strip
+  useEffect(() => {
+    Animated.timing(stripAnim, {
+      toValue: stripAutoHidden ? 0 : 1,
+      duration: 185,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  }, [stripAutoHidden, stripAnim]);
+
   // Auto-center active thread pill inside horizontal workspace column strip
   useEffect(() => {
     const curId = detail?.run?.id;
@@ -659,7 +738,7 @@ export const ThreadScreen = memo(function ThreadScreen({
         if (fromLeftEdge) {
           return absX > absY * 1.15;
         }
-        return absX > 16 && absX > absY * 1.4;
+        return absX > 22 && absX > absY * 1.65;
       },
       onPanResponderGrant: (_evt, gs) => {
         if (keyboardVisibleRef.current) Keyboard.dismiss();
@@ -770,6 +849,10 @@ export const ThreadScreen = memo(function ThreadScreen({
     isNearBottomRef.current = true;
     userDraggingRef.current = false;
     needsInitialPinRef.current = Boolean(detail?.run.id);
+    lastScrollYRef.current = 0;
+    lastContentHeightRef.current = 0;
+    stripAutoHiddenRef.current = false;
+    setStripAutoHidden(false);
     setShowJumpBottom(false);
     setVisibleTurnCount(12);
     if (detail?.run.id) {
@@ -828,8 +911,8 @@ export const ThreadScreen = memo(function ThreadScreen({
     requestAnimationFrame(() => scrollRef.current?.scrollToEnd({ animated: true }));
   }, []);
 
-  const openHtmlPreview = useCallback((titleText: string, rawUrl: string) => {
-    overflowSheetsRef.current?.openHtmlPreview(titleText, rawUrl);
+  const openHtmlPreview = useCallback((payload: MobileHtmlFullscreenPayload) => {
+    overflowSheetsRef.current?.openHtmlPreview(payload);
   }, []);
 
   const stepsRef = useRef<StepRecord[]>([]);
@@ -895,47 +978,82 @@ export const ThreadScreen = memo(function ThreadScreen({
     return out;
   }, [detail?.events]);
 
+  const prevHtmlRendersByStepRef = useRef<Record<string, HtmlRenderCardItem[]>>({});
   const htmlRendersByStep = useMemo(() => {
     const byStep: Record<string, HtmlRenderCardItem[]> = {};
     const steps = stepsRef.current;
-    if (steps.length === 0) return byStep;
-    const stepIds = new Set(steps.map((s) => s.step_id));
-    const seen = new Set<string>();
-    for (const ev of detail?.events ?? []) {
-      if (ev.kind !== "html_render") continue;
-      let titleText = "Interactive HTML";
-      let url = "";
-      try {
-        const p = JSON.parse(ev.text) as { title?: string; url?: string };
-        if (p.title) titleText = p.title;
-        if (p.url) url = p.url;
-      } catch {
-        continue;
-      }
-      if (!url) continue;
-      let targetStepId = ev.step_id && stepIds.has(ev.step_id) ? ev.step_id : "";
-      if (!targetStepId) {
-        // Attach unmatched/legacy html_render events to the turn active at ev.ts so old visuals never pin to the bottom
-        let matched = steps[0].step_id;
-        if (ev.ts > 0) {
-          for (const s of steps) {
-            if (s.started_at > 0 && s.started_at <= ev.ts + 2000) {
-              matched = s.step_id;
+    if (steps.length > 0) {
+      const stepIds = new Set(steps.map((s) => s.step_id));
+      const seen = new Set<string>();
+      for (const ev of detail?.events ?? []) {
+        if (ev.kind !== "html_render") continue;
+        let titleText = "Interactive HTML";
+        let url = "";
+        let height: number | undefined;
+        try {
+          const p = JSON.parse(ev.text) as { title?: string; url?: string; height?: number };
+          if (p.title) titleText = p.title;
+          if (p.url) url = p.url;
+          if (typeof p.height === "number" && Number.isFinite(p.height) && p.height > 0) {
+            height = p.height;
+          }
+        } catch {
+          continue;
+        }
+        if (!url) continue;
+        let targetStepId = ev.step_id && stepIds.has(ev.step_id) ? ev.step_id : "";
+        if (!targetStepId) {
+          // Attach unmatched/legacy html_render events to the turn active at ev.ts so old visuals never pin to the bottom
+          let matched = steps[0].step_id;
+          if (ev.ts > 0) {
+            for (const s of steps) {
+              if (s.started_at > 0 && s.started_at <= ev.ts + 2000) {
+                matched = s.step_id;
+              }
             }
           }
+          targetStepId = matched;
         }
-        targetStepId = matched;
+        const dedupeKey = `${targetStepId}|${url}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        (byStep[targetStepId] ??= []).push({
+          id: `hr-${ev.id}`,
+          title: titleText,
+          url,
+          height,
+        });
       }
-      const dedupeKey = `${targetStepId}|${url}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      (byStep[targetStepId] ??= []).push({
-        id: `hr-${ev.id}`,
-        title: titleText,
-        url,
-      });
     }
-    return byStep;
+    // Structural sharing so streaming events don't allocate new objects/arrays and invalidate renderTurnItem
+    const prev = prevHtmlRendersByStepRef.current;
+    const prevKeys = Object.keys(prev);
+    const nextKeys = Object.keys(byStep);
+    let anyChanged = prevKeys.length !== nextKeys.length;
+    const shared: Record<string, HtmlRenderCardItem[]> = {};
+    for (const k of nextKeys) {
+      const nextList = byStep[k];
+      const prevList = prev[k];
+      if (
+        prevList &&
+        prevList.length === nextList.length &&
+        prevList.every(
+          (item, i) =>
+            item.id === nextList[i].id &&
+            item.url === nextList[i].url &&
+            item.title === nextList[i].title &&
+            item.height === nextList[i].height,
+        )
+      ) {
+        shared[k] = prevList;
+      } else {
+        shared[k] = nextList;
+        anyChanged = true;
+      }
+    }
+    if (!anyChanged) return prev;
+    prevHtmlRendersByStepRef.current = shared;
+    return shared;
   }, [detail?.events, stepStructureSig]);
 
   const EMPTY_PRS: PrReference[] = useMemo(() => [], []);
@@ -1134,9 +1252,25 @@ export const ThreadScreen = memo(function ThreadScreen({
     [onHydrateRun],
   );
 
+  const bookmarkedSteps = useMemo<Record<string, boolean>>(() => {
+    const rid = run?.id;
+    if (!rid) return {};
+    const list = bookmarksByRun[rid];
+    if (!list || list.length === 0) return {};
+    const map: Record<string, boolean> = {};
+    for (const sid of list) map[sid] = true;
+    return map;
+  }, [bookmarksByRun, run?.id]);
+
   const handleToggleBookmark = useCallback((stepId: string) => {
+    const rid = runIdRef.current;
+    if (!rid) return;
     void Haptics.selectionAsync();
-    setBookmarkedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
+    setBookmarksByRun((prev) => {
+      const next = toggleRunStepBookmark(prev, rid, stepId);
+      void SecureStore.setItemAsync(BOOKMARKS_STORE_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
   }, []);
 
   const handleQuoteAssistant = useCallback((text: string) => {
@@ -1278,6 +1412,53 @@ export const ThreadScreen = memo(function ThreadScreen({
   const handlePreviewImage = useCallback((source: AuthImageSource, name: string) => {
     overflowSheetsRef.current?.openLightbox(source, name);
   }, []);
+
+  const handleExpandCode = useCallback((lang: string, code: string) => {
+    overflowSheetsRef.current?.openCodeViewer(lang, code);
+  }, []);
+
+  const handleOpenTurnActions = useCallback((target: TurnActionTarget) => {
+    overflowSheetsRef.current?.openTurnActions(target);
+  }, []);
+
+  const handleExpandTable = useCallback((table: MarkdownTableData) => {
+    overflowSheetsRef.current?.openTableViewer(table);
+  }, []);
+
+  const handleRunCodeCommand = useCallback(
+    (cmd: string) => {
+      const clean = (cmd || "").trim();
+      if (!clean) return;
+      const preview = clean.length > 180 ? `${clean.slice(0, 180)}…` : clean;
+      Alert.alert("Run in Terminal?", preview, [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Run",
+          onPress: () => {
+            void (async () => {
+              try {
+                const key = runIdRef.current || draftWorkspace;
+                let termId = termDrawerIdByThreadRef.current[key];
+                if (!termId) {
+                  const curRun = runRef.current;
+                  const cwd = curRun?.worktree_path || curRun?.cwd || ".";
+                  const created = await duetApi.createTerminal(host, cwd);
+                  termId = created.id;
+                  termDrawerIdByThreadRef.current[key] = termId;
+                }
+                setTermDrawerOpen(true);
+                await duetApi.terminalInput(host, termId, `${clean}\n`);
+                void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+              } catch (e) {
+                setActionErr(e instanceof Error ? e.message : "Failed running command in terminal");
+              }
+            })();
+          },
+        },
+      ]);
+    },
+    [draftWorkspace, host],
+  );
 
   const threadActions = useMemo<ThreadActionsContextValue>(
     () => ({
@@ -1447,8 +1628,8 @@ export const ThreadScreen = memo(function ThreadScreen({
     () => (detail?.prompts ?? []).filter((prm) => isPromptPending(prm) && !isMobileToolApprovalPrompt(prm)),
     [detail?.prompts],
   );
-  const showInputNeededPill = Boolean(
-    detail && run && showJumpBottom && !pendingToolApproval && pendingNonToolPrompts.length > 0,
+  const hasPendingNonToolPrompt = Boolean(
+    detail && run && !pendingToolApproval && pendingNonToolPrompts.length > 0,
   );
 
   const hiddenTurnCount = Math.max(0, (detail?.steps.length ?? 0) - visibleTurnCount);
@@ -1501,27 +1682,34 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
   }, [runIdForRender, allStepsForTracker]);
 
-  const dismissKeyboardIfOpen = useCallback(() => {
-    if (keyboardVisibleRef.current) Keyboard.dismiss();
-  }, []);
-
   const findMatches = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
-    if (!findOpen || !q) return [] as string[];
-    return (detail?.steps ?? [])
-      .filter(
-        (st) =>
-          (st.prompt || "").toLowerCase().includes(q) ||
-          (st.output || "").toLowerCase().includes(q),
-      )
-      .map((st) => st.step_id);
-  }, [findOpen, findQuery, detail?.steps]);
+    if (!findOpen || !q) return [] as Array<{ stepId: string; inActivityOnly: boolean }>;
+    const out: Array<{ stepId: string; inActivityOnly: boolean }> = [];
+    for (const st of detail?.steps ?? []) {
+      const inMain =
+        (st.prompt || "").toLowerCase().includes(q) ||
+        (st.output || "").toLowerCase().includes(q);
+      if (inMain) {
+        out.push({ stepId: st.step_id, inActivityOnly: false });
+        continue;
+      }
+      const evs = activityByStep[st.step_id];
+      if (evs && evs.some((ev) => (ev.text || "").toLowerCase().includes(q))) {
+        out.push({ stepId: st.step_id, inActivityOnly: true });
+      }
+    }
+    return out;
+  }, [findOpen, findQuery, detail?.steps, activityByStep]);
 
   const jumpToStepById = useCallback(
-    (stepId: string) => {
-      const allSteps = detail?.steps ?? [];
+    (stepId: string, expandActivity = false) => {
+      const allSteps = stepsRef.current;
       const absIdx = allSteps.findIndex((st) => st.step_id === stepId);
       if (absIdx < 0) return;
+      if (expandActivity) {
+        setExpandedSteps((prev) => (prev[stepId] ? prev : { ...prev, [stepId]: true }));
+      }
       const neededVisible = allSteps.length - absIdx;
       const nextVisible = neededVisible > visibleTurnCount ? neededVisible + 2 : visibleTurnCount;
       if (nextVisible > visibleTurnCount) {
@@ -1539,14 +1727,50 @@ export const ThreadScreen = memo(function ThreadScreen({
         }
       }, 80);
     },
-    [detail?.steps, visibleTurnCount],
+    [visibleTurnCount],
   );
 
-  const findMatchesSet = useMemo(() => new Set(findMatches), [findMatches]);
+  // Auto-jump to the first match once per distinct Find query
+  useEffect(() => {
+    if (findAutoJumpTimerRef.current) {
+      clearTimeout(findAutoJumpTimerRef.current);
+      findAutoJumpTimerRef.current = null;
+    }
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q) {
+      lastAutoJumpedQueryRef.current = "";
+      return;
+    }
+    if (findMatches.length === 0 || lastAutoJumpedQueryRef.current === q) return;
+    const first = findMatches[0];
+    findAutoJumpTimerRef.current = setTimeout(() => {
+      findAutoJumpTimerRef.current = null;
+      lastAutoJumpedQueryRef.current = q;
+      jumpToStepById(first.stepId, first.inActivityOnly);
+    }, 160);
+  }, [findOpen, findQuery, findMatches, jumpToStepById]);
+
+  const findMatchesSet = useMemo(() => new Set(findMatches.map((m) => m.stepId)), [findMatches]);
+  const activeFindStepId =
+    findOpen && findMatches.length > 0
+      ? findMatches[findMatchIdx % findMatches.length].stepId
+      : "";
+  const activeFindQuery = findOpen ? findQuery.trim() : "";
 
   const handleEditBranchTurn = useCallback(
     (st: StepRecord, prevStepId: string, txt: string) => {
       setEditBranchTarget({ step: st, prevStepId, userText: txt });
+    },
+    [],
+  );
+
+  const handleEditBranchFromSheet = useCallback(
+    (target: TurnActionTarget) => {
+      setEditBranchTarget({
+        step: target.step,
+        prevStepId: target.prevStepId,
+        userText: target.text,
+      });
     },
     [],
   );
@@ -1593,7 +1817,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     ({ item: step, index: localIdx }: { item: StepRecord; index: number }) => {
       if (!runIdForRender) return null;
       const absIdx = hiddenTurnCount + localIdx;
-      const prevStepId = absIdx > 0 ? detail?.steps?.[absIdx - 1]?.step_id || "" : "";
+      const prevStepId = absIdx > 0 ? stepsRef.current[absIdx - 1]?.step_id || "" : "";
       const tracker = initialStepsTrackerRef.current;
       const shouldAnimateEntrance =
         step.step_id.startsWith("opt-") ||
@@ -1603,50 +1827,55 @@ export const ThreadScreen = memo(function ThreadScreen({
           (absIdx >= tracker.initialCount ||
             (step.started_at > 0 && step.started_at >= tracker.seededAt - 2000)));
       return (
-        <Pressable onPress={dismissKeyboardIfOpen}>
-          <TurnRow
-            runId={runIdForRender}
-            runDir={runDirForRender}
-            step={step}
-            prevStepId={prevStepId}
-            animateEntrance={shouldAnimateEntrance}
-            fallbackPrompt={!hasEarlierStepsForRender && absIdx === 0 ? runPromptForRender : ""}
-            isFirstStepOfRun={!hasEarlierStepsForRender && absIdx === 0}
-            workflowName={runWorkflowNameForRender}
-            acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
-            approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
-            prompts={resolvedPromptsByStep[step.step_id] ?? EMPTY_PROMPTS}
-            htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
-            prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
-            expanded={Boolean(expandedSteps[step.step_id])}
-            copiedUser={copiedKey === `u:${step.step_id}`}
-            copiedAssistant={copiedKey === `a:${step.step_id}`}
-            speakingAssistant={tts.speaking && tts.activeId === step.step_id}
-            ttsSupported={tts.supported}
-            hasNextWaiting={hasNextWaitingCol}
-            host={host}
-            onToggleExpand={handleToggleExpandStep}
-            onCopy={copySnippet}
-            onSpeak={handleSpeakTurn}
-            onImplementPlan={handleImplementPlan}
-            onSubmitInlinePrompt={handleSubmitInlinePrompt}
-            onApprove={handleApprove}
-            onRetry={handleRetry}
-            onOpenFile={onOpenFile}
-            onPreviewImage={handlePreviewImage}
-            onOpenHtmlPreview={openHtmlPreview}
-            onOpenPr={openThreadInfoSheet}
-            bookmarked={Boolean(bookmarkedSteps[step.step_id])}
-            isFindMatch={findMatchesSet.has(step.step_id)}
-            onToggleBookmark={handleToggleBookmark}
-            onQuoteAssistant={handleQuoteAssistant}
-            onEditBranch={handleEditBranchTurn}
-            onSaveSnippet={handleSaveSnippet}
-            onBranchSideFromTurn={handleBranchSideFromTurn}
-            onRewindCheckpoint={handleRewindCheckpoint}
-            onOpenDiff={onOpenDiff}
-          />
-        </Pressable>
+        <TurnRow
+          runId={runIdForRender}
+          runDir={runDirForRender}
+          step={step}
+          prevStepId={prevStepId}
+          animateEntrance={shouldAnimateEntrance}
+          fallbackPrompt={!hasEarlierStepsForRender && absIdx === 0 ? runPromptForRender : ""}
+          isFirstStepOfRun={!hasEarlierStepsForRender && absIdx === 0}
+          workflowName={runWorkflowNameForRender}
+          acts={activityByStep[step.step_id] ?? EMPTY_ACTS}
+          approvals={resolvedApprovalsByStep[step.step_id] ?? EMPTY_APPROVALS}
+          prompts={resolvedPromptsByStep[step.step_id] ?? EMPTY_PROMPTS}
+          htmlRenders={htmlRendersByStep[step.step_id] ?? EMPTY_HTML_RENDERS}
+          prs={prsByStep.byStep[step.step_id] ?? EMPTY_PRS}
+          expanded={Boolean(expandedSteps[step.step_id])}
+          copiedUser={copiedKey === `u:${step.step_id}`}
+          copiedAssistant={copiedKey === `a:${step.step_id}`}
+          speakingAssistant={tts.speaking && tts.activeId === step.step_id}
+          ttsSupported={tts.supported}
+          hasNextWaiting={hasNextWaitingCol}
+          host={host}
+          onToggleExpand={handleToggleExpandStep}
+          onCopy={copySnippet}
+          onSpeak={handleSpeakTurn}
+          onImplementPlan={handleImplementPlan}
+          onSubmitInlinePrompt={handleSubmitInlinePrompt}
+          onApprove={handleApprove}
+          onRetry={handleRetry}
+          onOpenFile={onOpenFile}
+          onOpenThread={onOpenRunById}
+          onPreviewImage={handlePreviewImage}
+          onOpenHtmlPreview={openHtmlPreview}
+          onOpenPr={openThreadInfoSheet}
+          onExpandCode={handleExpandCode}
+          onExpandTable={handleExpandTable}
+          onRunCommand={handleRunCodeCommand}
+          onOpenTurnActions={handleOpenTurnActions}
+          bookmarked={Boolean(bookmarkedSteps[step.step_id])}
+          isFindMatch={findMatchesSet.has(step.step_id)}
+          isActiveFindMatch={activeFindStepId === step.step_id}
+          highlightQuery={activeFindQuery}
+          onToggleBookmark={handleToggleBookmark}
+          onQuoteAssistant={handleQuoteAssistant}
+          onEditBranch={handleEditBranchTurn}
+          onSaveSnippet={handleSaveSnippet}
+          onBranchSideFromTurn={handleBranchSideFromTurn}
+          onRewindCheckpoint={handleRewindCheckpoint}
+          onOpenDiff={onOpenDiff}
+        />
       );
     },
     [
@@ -1656,8 +1885,6 @@ export const ThreadScreen = memo(function ThreadScreen({
       runWorkflowNameForRender,
       hasEarlierStepsForRender,
       hiddenTurnCount,
-      detail?.steps,
-      dismissKeyboardIfOpen,
       activityByStep,
       EMPTY_ACTS,
       resolvedApprovalsByStep,
@@ -1683,11 +1910,18 @@ export const ThreadScreen = memo(function ThreadScreen({
       handleApprove,
       handleRetry,
       onOpenFile,
+      onOpenRunById,
       handlePreviewImage,
       openHtmlPreview,
       openThreadInfoSheet,
+      handleExpandCode,
+      handleExpandTable,
+      handleRunCodeCommand,
+      handleOpenTurnActions,
       bookmarkedSteps,
       findMatchesSet,
+      activeFindStepId,
+      activeFindQuery,
       handleToggleBookmark,
       handleQuoteAssistant,
       handleEditBranchTurn,
@@ -1722,11 +1956,33 @@ export const ThreadScreen = memo(function ThreadScreen({
       };
     }) => {
       const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
-      const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+      const y = contentOffset.y;
+      const distFromBottom = contentSize.height - (y + layoutMeasurement.height);
       isNearBottomRef.current = distFromBottom < 96;
-      const canScroll = contentSize.height > layoutMeasurement.height + 100;
-      const shouldShow = canScroll && distFromBottom > 150;
-      setShowJumpBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+      const canScroll = contentSize.height > layoutMeasurement.height + 120;
+      setShowJumpBottom((prev) =>
+        computeNextShowJumpBottom(prev, distFromBottom, contentSize.height, layoutMeasurement.height),
+      );
+
+      // Smoothly auto-hide secondary workspace column strip while actively reading down
+      const dy = y - lastScrollYRef.current;
+      lastScrollYRef.current = y;
+      const now = Date.now();
+      const nextStrip = computeNextStripAutoHidden({
+        prevHidden: stripAutoHiddenRef.current,
+        y,
+        dy,
+        canScroll,
+        userDragging: userDraggingRef.current,
+        keyboardVisible: keyboardVisibleRef.current,
+        now,
+        lastToggleAt: stripToggleAtRef.current,
+      });
+      if (nextStrip.toggled) {
+        stripToggleAtRef.current = now;
+        stripAutoHiddenRef.current = nextStrip.hidden;
+        setStripAutoHidden(nextStrip.hidden);
+      }
     },
     [],
   );
@@ -1739,15 +1995,29 @@ export const ThreadScreen = memo(function ThreadScreen({
     userDraggingRef.current = false;
   }, []);
 
-  const handleListContentSizeChange = useCallback(() => {
+  const handleListContentSizeChange = useCallback((_w: number, h: number) => {
     if (needsInitialPinRef.current) {
       needsInitialPinRef.current = false;
+      lastContentHeightRef.current = h;
       scrollRef.current?.scrollToEnd({ animated: false });
       return;
     }
+    if (Math.abs(h - lastContentHeightRef.current) < 2) return;
+    lastContentHeightRef.current = h;
     // Stay pinned to bottom when near bottom, unless the user is actively dragging upward
-    if (isNearBottomRef.current && !userDraggingRef.current) {
-      scrollRef.current?.scrollToEnd({ animated: false });
+    // or an animated keyboard-open scroll is already in flight.
+    if (
+      isNearBottomRef.current &&
+      !userDraggingRef.current &&
+      Date.now() >= kbScrollGraceUntilRef.current
+    ) {
+      if (scrollEndRafRef.current !== null) return;
+      scrollEndRafRef.current = requestAnimationFrame(() => {
+        scrollEndRafRef.current = null;
+        if (isNearBottomRef.current && !userDraggingRef.current) {
+          scrollRef.current?.scrollToEnd({ animated: false });
+        }
+      });
     }
   }, []);
 
@@ -2228,8 +2498,15 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Pressable>
         <Pressable
           style={styles.headerMid}
-          disabled={!keyboardVisible}
-          onPress={() => Keyboard.dismiss()}
+          disabled={!keyboardVisible && !run}
+          onPress={() => {
+            if (keyboardVisible) {
+              Keyboard.dismiss();
+            } else if (run) {
+              void Haptics.selectionAsync();
+              setOutlineModalOpen(true);
+            }
+          }}
         >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
             {title}
@@ -2246,7 +2523,9 @@ export const ThreadScreen = memo(function ThreadScreen({
                     run.workflow_name && run.workflow_name !== "quick" && run.workflow_name !== "imported"
                       ? ` · ⑂ ${run.workflow_name}`
                       : ""
-                  }${headerStatus.label ? ` · ${headerStatus.label}` : ""}`
+                  }${headerStatus.label ? ` · ${headerStatus.label}` : ""}${
+                    detailTotalSteps > 1 ? ` · ${detailTotalSteps}t ▾` : ""
+                  }`
                 : connected
                   ? host.name
                   : `${host.name} · Reconnecting…`}
@@ -2270,6 +2549,26 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Pressable>
 
         <View style={styles.headerRight}>
+          {showBoardBack && (
+            <Pressable
+              style={({ pressed }) => [
+                styles.hdrInfoPill,
+                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                pressStyle(pressed, 0.94),
+              ]}
+              hitSlop={6}
+              accessibilityLabel="Back to Kanban Board"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                Keyboard.dismiss();
+                onOpenHomeBoard();
+              }}
+            >
+              <Text style={[styles.hdrInfoTxt, { color: theme.accent, fontWeight: "700" }]}>
+                ← Board
+              </Text>
+            </Pressable>
+          )}
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
@@ -2367,9 +2666,32 @@ export const ThreadScreen = memo(function ThreadScreen({
       {/* Live Thinking / Streaming Progress Shimmer */}
       {isRunning && <ThinkingBar color={theme.accent} trackColor={theme.border} />}
 
-      {/* Horizontal Workspace Column Strip (threads + open workspace panes) */}
+      {/* Horizontal Workspace Column Strip (smoothly glides out while reading down) */}
       {wsColumns.length + activeWsPanes.length > 1 && (
-        <View style={[styles.stripColBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+        <Animated.View
+          pointerEvents={stripAutoHidden ? "none" : "auto"}
+          style={[
+            styles.stripColBar,
+            {
+              borderBottomColor: theme.border,
+              backgroundColor: theme.bg,
+              overflow: "hidden",
+              opacity: stripAnim,
+              maxHeight: stripAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0, 40],
+              }),
+              paddingVertical: stripAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0, 6],
+              }),
+              borderBottomWidth: stripAnim.interpolate({
+                inputRange: [0, 0.2, 1],
+                outputRange: [0, StyleSheet.hairlineWidth, StyleSheet.hairlineWidth],
+              }),
+            },
+          ]}
+        >
           <ScrollView
             ref={stripScrollRef}
             horizontal
@@ -2461,7 +2783,7 @@ export const ThreadScreen = memo(function ThreadScreen({
               <Text style={{ fontSize: 13, fontWeight: "600", color: theme.textMuted }}>+</Text>
             </Pressable>
           </ScrollView>
-        </View>
+        </Animated.View>
       )}
 
       {/* Multi-Model Race Arena Scorecard Bar (when viewing a Race contender) */}
@@ -2498,6 +2820,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={{ gap: 6, paddingTop: 6 }}
+            {...HORIZONTAL_SWIPE_LOCK_PROPS}
           >
             {activeRace.runIds.map((rid) => {
               const entry = activeRace.entries.find((e) => e.run_id === rid);
@@ -2648,6 +2971,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            {...HORIZONTAL_SWIPE_LOCK_PROPS}
             style={{
               maxHeight: 36,
               borderBottomWidth: StyleSheet.hairlineWidth,
@@ -2741,7 +3065,8 @@ export const ThreadScreen = memo(function ThreadScreen({
                 if (findMatches.length === 0) return;
                 const next = (findMatchIdx + nav.delta + findMatches.length) % findMatches.length;
                 setFindMatchIdx(next);
-                jumpToStepById(findMatches[next]);
+                const hit = findMatches[next];
+                jumpToStepById(hit.stepId, hit.inActivityOnly);
               }}
               style={[styles.toolBtn, { borderColor: theme.border }]}
             >
@@ -2904,8 +3229,8 @@ export const ThreadScreen = memo(function ThreadScreen({
       />
       )}
 
-      {/* Floating Jump-to-Bottom Button (smooth spring slide+fade; hidden when sticky Input Needed pill is shown) */}
-      {Boolean(detail && run) && !showInputNeededPill && (
+      {/* Floating Jump-to-Bottom Button (smooth spring slide+fade; replaced by floating Input Needed pill when prompt awaits response) */}
+      {Boolean(detail && run) && !hasPendingNonToolPrompt && (
         <Animated.View
           pointerEvents={showJumpBottom ? "auto" : "none"}
           style={[
@@ -2955,6 +3280,72 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Animated.View>
       )}
 
+      {/* Floating "Input needed" jump pill overlaid inside streamStage (zero layout shift on scroll) */}
+      {hasPendingNonToolPrompt && (() => {
+        const firstPrompt = pendingNonToolPrompts[0];
+        const count = pendingNonToolPrompts.length;
+        const preview = (firstPrompt?.title || "").trim();
+        const label =
+          count > 1
+            ? `${count} inputs needed`
+            : preview
+              ? `Input needed · ${preview}`
+              : "Input needed";
+        return (
+          <Animated.View
+            pointerEvents={showJumpBottom ? "auto" : "none"}
+            style={[
+              styles.inputNeededPillWrap,
+              {
+                opacity: jumpAnim,
+                transform: [
+                  {
+                    translateY: jumpAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [16, 0],
+                    }),
+                  },
+                  {
+                    scale: jumpAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [0.94, 1],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <Pressable
+              style={({ pressed }) => [
+                styles.inputNeededPill,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderColor: theme.accent,
+                },
+                pressStyle(pressed, 0.96),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                isNearBottomRef.current = true;
+                setShowJumpBottom(false);
+                scrollRef.current?.scrollToEnd({ animated: true });
+              }}
+            >
+              <PulseDot color={theme.accent} size={7} active />
+              <Text
+                style={[styles.inputNeededPillTxt, { color: theme.text }]}
+                numberOfLines={1}
+              >
+                {label}
+              </Text>
+              <Text style={[styles.inputNeededPillCta, { color: theme.accent }]}>
+                Answer ↓
+              </Text>
+            </Pressable>
+          </Animated.View>
+        );
+      })()}
+
       {/* Live Swipe Neighbor Peek Pill (spring pop-in) */}
       {swipePeek && (
         <Animated.View
@@ -2997,50 +3388,6 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Animated.View>
       )}
       </View>
-
-      {/* Sticky "Input needed" jump pill above composer when scrolled up while a non-tool prompt awaits response */}
-      {showInputNeededPill && (() => {
-        const firstPrompt = pendingNonToolPrompts[0];
-        const count = pendingNonToolPrompts.length;
-        const preview = (firstPrompt?.title || "").trim();
-        const label =
-          count > 1
-            ? `${count} inputs needed`
-            : preview
-              ? `Input needed · ${preview}`
-              : "Input needed";
-        return (
-          <View style={styles.inputNeededPillWrap}>
-            <Pressable
-              style={({ pressed }) => [
-                styles.inputNeededPill,
-                {
-                  backgroundColor: theme.accentBg,
-                  borderColor: theme.accent,
-                },
-                pressStyle(pressed, 0.96),
-              ]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                isNearBottomRef.current = true;
-                setShowJumpBottom(false);
-                scrollRef.current?.scrollToEnd({ animated: true });
-              }}
-            >
-              <PulseDot color={theme.accent} size={7} active />
-              <Text
-                style={[styles.inputNeededPillTxt, { color: theme.text }]}
-                numberOfLines={1}
-              >
-                {label}
-              </Text>
-              <Text style={[styles.inputNeededPillCta, { color: theme.accent }]}>
-                Answer ↓
-              </Text>
-            </Pressable>
-          </View>
-        );
-      })()}
 
       {/* Sticky 1-Tap Live Tool Approval Banner (from duet hook-approve) */}
       {pendingToolApproval && run && (() => {
@@ -3194,7 +3541,7 @@ export const ThreadScreen = memo(function ThreadScreen({
         </View>
       )}
 
-      {/* HTML Preview Modal, Overflow Actions Sheet & Image Lightbox */}
+      {/* HTML Preview Modal, Fullscreen Code Viewer, Turn Action Sheet, Overflow Sheet & Zoomable Lightbox */}
       <ThreadOverflowSheets
         ref={overflowSheetsRef}
         run={run}
@@ -3204,6 +3551,17 @@ export const ThreadScreen = memo(function ThreadScreen({
         workspaces={workspaces}
         isParked={isParked}
         isUnread={isUnread}
+        ttsSupported={tts.supported}
+        onCopyTurn={copySnippet}
+        onSpeakTurn={handleSpeakTurn}
+        onToggleBookmark={handleToggleBookmark}
+        onQuoteAssistant={handleQuoteAssistant}
+        onEditBranch={handleEditBranchFromSheet}
+        onSaveSnippet={handleSaveSnippet}
+        onBranchSideFromTurn={handleBranchSideFromTurn}
+        onRunCommand={handleRunCodeCommand}
+        onOpenFile={onOpenFile}
+        onOpenThread={onOpenRunById}
       />
       </ThreadActionsContext.Provider>
 
@@ -3407,9 +3765,11 @@ const styles = StyleSheet.create({
   jumpBottomArrow: { fontSize: 13.5, fontWeight: "700", lineHeight: 15 },
   jumpBottomTxt: { fontSize: 12, fontWeight: "600" },
   inputNeededPillWrap: {
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    paddingBottom: 2,
+    position: "absolute",
+    left: 12,
+    right: 12,
+    bottom: 10,
+    zIndex: 13,
   },
   inputNeededPill: {
     flexDirection: "row",
@@ -3419,6 +3779,11 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 999,
     borderWidth: 1,
+    shadowColor: "#000",
+    shadowOpacity: 0.28,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 5,
   },
   inputNeededPillTxt: {
     flex: 1,

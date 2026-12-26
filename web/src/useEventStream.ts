@@ -112,6 +112,7 @@ export interface EventStreamDeps {
     fn: (prev: Record<string, StripColumn[]>) => Record<string, StripColumn[]>,
   ) => void;
   focusedCol: () => StripColumn | null | undefined;
+  activePeekRunIds?: () => Set<string>;
   soundEnabled: () => boolean;
   notifyEnabled: () => boolean;
   appearance: () => AppearancePrefs;
@@ -989,11 +990,14 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         return;
       }
       // Direct SSE delta patching: coalesce high-frequency streaming frames at ~30fps!
+      // Include `tasks` so mid-turn checklist updates patch events[] cleanly without triggering
+      // full GET /api/runs/:id refetches that interrupt live token streaming.
       const isStreamingDelta =
         ev.kind === "chunk" ||
         ev.kind === "thought" ||
         ev.kind === "command" ||
         ev.kind === "tool" ||
+        ev.kind === "tasks" ||
         ev.kind === "info" ||
         ev.kind === "log";
       if (isStreamingDelta) {
@@ -1284,8 +1288,9 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
           const curC = deps.focusedCol();
           const curPaneId =
             curC && !curC.collapsed ? curC.runIds[curC.activePane] ?? curC.runIds[0] : "";
+          const isPeekedNow = Boolean(deps.activePeekRunIds?.().has(ev.run_id));
           const isViewingNow =
-            !document.hidden && !deps.overviewMode() && curPaneId === ev.run_id;
+            !document.hidden && !deps.overviewMode() && (curPaneId === ev.run_id || isPeekedNow);
           if (!isViewingNow && rec?.thread_kind !== "subagent") {
             deps.markRunUnread(ev.run_id);
           }
@@ -1323,11 +1328,12 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
           const curC = deps.focusedCol();
           const curPaneId =
             curC && !curC.collapsed ? curC.runIds[curC.activePane] ?? curC.runIds[0] : "";
+          const isPeekedNow = Boolean(deps.activePeekRunIds?.().has(ev.run_id));
           const activelyWatching =
             !document.hidden &&
             document.hasFocus() &&
             !deps.overviewMode() &&
-            curPaneId === ev.run_id;
+            (curPaneId === ev.run_id || isPeekedNow);
           if (!activelyWatching) {
             const title =
               ev.kind === "approval_needed"

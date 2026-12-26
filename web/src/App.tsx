@@ -55,7 +55,25 @@ import {
   computeHomeMirrorRuns,
   orderHomeColumns,
 } from "./homeFeed";
-import { isRunSettled } from "./triageModel";
+import {
+  type AttachedCompanionEntry,
+  HOME_VIEW_MODE_STORAGE_KEY,
+  type HomeViewMode,
+  type KanbanCard,
+  type KanbanColumnId,
+  type KanbanSubItemKind,
+  buildKanbanBoard,
+  moveBoardSelection,
+  stepPeekRail,
+} from "./homeKanban";
+import { type BoardPeekCompanion, type BoardPeekTarget, HomeKanbanBoard } from "./HomeKanbanBoard";
+import {
+  filterWorkspacesByScope,
+  findScopedColumnInWorkspace,
+  isRunSettled,
+  loadNavScope,
+  stepWorkspaceInScope,
+} from "./triageModel";
 import {
   BASE_WORKSPACES,
   type ClosedPaneEntry,
@@ -1093,6 +1111,41 @@ function AppMain() {
     const next: HomeFeedScope = homeFeedScope() === "all" ? "live" : "all";
     setHomeFeedScopeValue(next, true);
   };
+  const [homeViewMode, setHomeViewMode] = createSignal<HomeViewMode>(
+    safeStorageGet(HOME_VIEW_MODE_STORAGE_KEY) === "board" ? "board" : "strip",
+  );
+  const [boardSelectedCardId, setBoardSelectedCardId] = createSignal<string | null>(null);
+  const [boardPeekTarget, setBoardPeekTarget] = createSignal<BoardPeekTarget | null>(null);
+  const [boardPeekCompanion, setBoardPeekCompanion] = createSignal<BoardPeekCompanion | null>(null);
+  const [boardPeekFocusSlot, setBoardPeekFocusSlot] = createSignal<"parent" | "companion">("parent");
+  const [boardAttachedCompanions, setBoardAttachedCompanions] = createSignal<
+    Record<string, AttachedCompanionEntry[]>
+  >({});
+  const [boardWorkspaceFilter, setBoardWorkspaceFilter] = createSignal<string | null>(null);
+  const isHomeBoardActive = () =>
+    activeWorkspace() === HOME_WS && homeViewMode() === "board" && !overviewMode();
+  const setHomeViewModeValue = (next: HomeViewMode, announce = false) => {
+    setHomeViewMode(next);
+    setZenFocusMode(false);
+    try {
+      localStorage.setItem(HOME_VIEW_MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+    if (announce) {
+      showToast(next === "board" ? "Home: Kanban Board mode" : "Home: Horizontal Strip mode");
+    }
+  };
+  const toggleHomeViewMode = () => {
+    if (!isHomeWorkspace(activeWorkspace())) {
+      setHomeViewModeValue("board", false);
+      goToWorkspace(HOME_WS);
+      showToast("Home: Kanban Board mode");
+      return;
+    }
+    const next: HomeViewMode = homeViewMode() === "board" ? "strip" : "board";
+    setHomeViewModeValue(next, true);
+  };
   const [autoTileWorkers, setAutoTileWorkers] = createSignal<boolean>(
     safeStorageGet("duet.conductor.autoTile") === "1",
   );
@@ -1153,7 +1206,7 @@ function AppMain() {
   const [altPeek, setAltPeek] = createSignal(false);
   let sidebarJumpFn: ((idx1Based: number) => boolean) | null = null;
   let toggleActiveScopeFn: (() => "all" | "active" | "waiting") | null = null;
-  const [navScopeState, setNavScopeState] = createSignal<"all" | "active" | "waiting">("all");
+  const [navScopeState, setNavScopeState] = createSignal<"all" | "active" | "waiting">(loadNavScope());
 
   // Command Palette / Code Lab modal
   const [modalOpen, setModalOpen] = createSignal(false);
@@ -1316,6 +1369,17 @@ function AppMain() {
 
   const findFocusedComposerTextarea = (colId = focusedColId()): HTMLTextAreaElement | null => {
     if (overviewMode()) return null;
+    if (isHomeBoardActive()) {
+      if (!boardPeekTarget()) return null;
+      const scopeSel =
+        boardPeekFocusSlot() === "companion" && boardPeekCompanion()
+          ? ".kb-peek-pane-companion textarea.tp-input"
+          : ".kb-peek-pane-parent textarea.tp-input";
+      const peekTa = (document.querySelector(scopeSel) ??
+        document.querySelector(".kb-peek-drawer textarea.tp-input")) as HTMLTextAreaElement | null;
+      if (!peekTa || peekTa.disabled || peekTa.readOnly) return null;
+      return peekTa;
+    }
     const rootEl = zenFocusMode()
       ? (document.querySelector(".zen-column") as HTMLElement | null)
       : colId
@@ -1610,6 +1674,63 @@ function AppMain() {
   );
 
   const unreadRunIdSet = createMemo(() => new Set(unreadRunIds()));
+
+  // Workspaces currently listed under the active sidebar scope (All / Active / Waiting).
+  // Used by Alt+J / Alt+K, Alt+1..9, and adjacent-workspace prefetching so keyboard navigation
+  // matches the filtered sidebar list instead of jumping through hidden idle workspaces.
+  const navigableWorkspaces = createMemo<string[]>(
+    () =>
+      filterWorkspacesByScope({
+        workspaces: visibleWorkspaces(),
+        scope: navScopeState(),
+        columnsByWs: columnsByWs(),
+        runs: runs(),
+        runsById: runsById(),
+        liveStatusById: liveStatusById(),
+        unreadRunIds: unreadRunIdSet(),
+      }),
+    {
+      equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+    },
+  );
+
+  const resolveWorkspaceEntryCol = (ws: string, cols: StripColumn[]) => {
+    const savedColId = focusedColByWs()[ws] ?? cols[cols.length - 1]?.id ?? "";
+    const scope = navScopeState();
+    if (scope === "all" || ws === HOME_WS || cols.length === 0) {
+      return { colId: savedColId, switched: false };
+    }
+    const scoped = findScopedColumnInWorkspace(
+      cols,
+      scope,
+      runsById(),
+      liveStatusById(),
+      unreadRunIdSet(),
+      savedColId,
+    );
+    if (!scoped) {
+      return { colId: savedColId, switched: false };
+    }
+    const matchedCol = cols.find((c) => c.id === scoped.colId);
+    const paneChanged = Boolean(
+      matchedCol && matchedCol.runIds.length > 1 && (matchedCol.activePane ?? 0) !== scoped.paneIdx,
+    );
+    const colChanged = scoped.colId !== savedColId;
+    if (paneChanged || matchedCol?.collapsed) {
+      setColumnsByWs((prev) => ({
+        ...prev,
+        [ws]: (prev[ws] ?? []).map((c) =>
+          c.id === scoped.colId
+            ? { ...c, activePane: paneChanged ? scoped.paneIdx : c.activePane, collapsed: false }
+            : c,
+        ),
+      }));
+    }
+    if (colChanged) {
+      setFocusedColByWs((prev) => ({ ...prev, [ws]: scoped.colId }));
+    }
+    return { colId: scoped.colId, switched: colChanged || paneChanged };
+  };
 
   const [rapidJumping, setRapidJumping] = createSignal(false);
   let lastJumpAt = 0;
@@ -2001,6 +2122,13 @@ function AppMain() {
 
   const activeWsOpenRunIds = createMemo(() => {
     const s = new Set<string>();
+    if (isHomeBoardActive()) {
+      const pt = boardPeekTarget();
+      if (pt && pt.kind === "run") s.add(pt.id);
+      const pc = boardPeekCompanion();
+      if (pc && (pc.kind === "side" || pc.kind === "subagent")) s.add(pc.id);
+      return s;
+    }
     for (const c of activeColumns()) {
       for (const id of c.runIds) {
         if (!isVirtualPaneId(id)) s.add(id);
@@ -2009,11 +2137,18 @@ function AppMain() {
     return s;
   });
 
-  // Exact set of run IDs currently hydrated in the visible viewport (or focused in Zen mode).
+  // Exact set of run IDs currently hydrated in the visible viewport (or focused in Zen mode / Board peek).
   // Keeps LRU eviction & SSE run_synced refetches strictly O(visible columns) instead of O(all 100+ columns).
   const hydratedRunIds = createMemo<Set<string>>(
     () => {
       const s = new Set<string>();
+      if (isHomeBoardActive()) {
+        const pt = boardPeekTarget();
+        if (pt && pt.kind === "run") s.add(pt.id);
+        const pc = boardPeekCompanion();
+        if (pc && (pc.kind === "side" || pc.kind === "subagent")) s.add(pc.id);
+        return s;
+      }
       if (zenFocusMode()) {
         const fc = focusedCol();
         if (fc) {
@@ -2324,7 +2459,7 @@ function AppMain() {
         resizeGlideTimer = window.setTimeout(() => {
           resizeGlideTimer = null;
           const cur = focusedColId();
-          if (cur && !overviewMode() && !zenFocusMode()) {
+          if (cur && !overviewMode() && !zenFocusMode() && !isHomeBoardActive()) {
             glideToColumn(cur, true);
           }
         }, 70);
@@ -2541,6 +2676,10 @@ function AppMain() {
     forceGlide = false,
     focusInput = true,
   ) => {
+    if (colId === "board-peek" || colId === "board-peek-companion") {
+      setBoardPeekFocusSlot(colId === "board-peek-companion" ? "companion" : "parent");
+      return;
+    }
     if (colId.startsWith("live-")) {
       focusColumn(colId, ws, forceGlide, focusInput);
       return;
@@ -2636,7 +2775,7 @@ function AppMain() {
   const goToWorkspace = (ws: string) => {
     ensureWorkspaceRegistered(ws);
     const cols = columnsForWorkspace(ws);
-    const targetColId = cols.length > 0 ? (focusedColByWs()[ws] ?? cols[cols.length - 1].id) : "";
+    const { colId: targetColId } = resolveWorkspaceEntryCol(ws, cols);
     if (targetColId) {
       const tCol = cols.find((c) => c.id === targetColId);
       if (tCol) {
@@ -3080,13 +3219,12 @@ function AppMain() {
               return os;
             }
             // Backend persists step.output on step completion, while live SSE chunks stream in RAM.
-            // Never wipe in-progress streamed assistant output back to "" during a mid-turn refetch.
+            // Never wipe or shorten in-progress streamed assistant output during a mid-turn refetch.
             const keepLiveOutput =
-              ns.status === "running" &&
+              (ns.status === "running" || ns.status === "pending") &&
               os &&
-              (os.status === "running" || osTerminal) &&
-              os.output.length > ns.output.length &&
-              (!ns.output || os.output.startsWith(ns.output));
+              (os.status === "running" || os.status === "pending" || osTerminal) &&
+              os.output.length > ns.output.length;
             const effectiveOutput = keepLiveOutput ? os.output : ns.output;
             if (
               os &&
@@ -5600,6 +5738,15 @@ function AppMain() {
         columnsByWs,
         setColumnsByWs,
         focusedCol,
+        activePeekRunIds: () => {
+          const s = new Set<string>();
+          if (!isHomeBoardActive()) return s;
+          const pt = boardPeekTarget();
+          if (pt && pt.kind === "run") s.add(pt.id);
+          const pc = boardPeekCompanion();
+          if (pc && (pc.kind === "side" || pc.kind === "subagent")) s.add(pc.id);
+          return s;
+        },
         soundEnabled,
         notifyEnabled,
         appearance,
@@ -5676,6 +5823,7 @@ function AppMain() {
         activeColumns,
         activeWorkspace,
         visibleWorkspaces,
+        navigableWorkspaces,
         liveStatusById,
         keybinds,
         settingsOpen,
@@ -5709,6 +5857,23 @@ function AppMain() {
         goHome,
         toggleLiveHome,
         toggleHomeFeedScope,
+        isHomeBoardActive,
+        hasBoardPeekOpen: () => Boolean(boardPeekTarget()),
+        closeBoardPeek: () => {
+          if (boardPeekCompanion()) {
+            closeBoardCompanion(false);
+          } else {
+            closeBoardPeek(true);
+          }
+        },
+        spawnBoardDraft: () => spawnBoardDraft(boardWorkspaceFilter() ?? undefined),
+        spawnBoardCompanion,
+        stepBoardPeekRail,
+        moveBoardSelectionDir,
+        archiveBoardFocused,
+        approveBoardFocused,
+        snoozeBoardFocused,
+        openBoardFocusedInStrip,
         getSidebarJumpFn: () => sidebarJumpFn,
         focusColumn,
         goToWorkspace,
@@ -5752,13 +5917,14 @@ function AppMain() {
   // Quietly prefetch the focused thread of adjacent workspaces (above & below) 160ms after
   // landing on a workspace so Alt+J / Alt+K always hits a warm in-memory detailsMap.
   createEffect(
-    () => [activeWorkspace(), visibleWorkspaces()] as const,
-    ([curWs, list]) => {
-      const idx = list.indexOf(curWs);
-      if (idx < 0) return;
+    () => [activeWorkspace(), visibleWorkspaces(), navigableWorkspaces()] as const,
+    ([curWs, allList, navList]) => {
+      const prevWs = stepWorkspaceInScope(allList, navList, curWs, -1);
+      const nextWs = stepWorkspaceInScope(allList, navList, curWs, 1);
+      const neighbors = [prevWs, nextWs].filter((w): w is string => Boolean(w));
+      if (neighbors.length === 0) return;
       const timer = window.setTimeout(() => {
         if (document.hidden) return;
-        const neighbors = [list[idx - 1], list[idx + 1]].filter((w): w is string => Boolean(w));
         const curDetails = detailsMap();
         for (const nWs of neighbors) {
           const cols = columnsForWorkspace(nWs);
@@ -5777,14 +5943,23 @@ function AppMain() {
   );
 
   const switchWorkspaceByDelta = (delta: number) => {
-    const list = visibleWorkspaces();
-    const cur = list.indexOf(activeWorkspace());
-    const nextIdx = Math.max(0, Math.min(list.length - 1, cur + delta));
-    const targetWs = list[nextIdx];
-    if (targetWs === activeWorkspace()) return;
+    const allList = visibleWorkspaces();
+    const navList = navigableWorkspaces();
+    const scope = navScopeState();
+    const targetWs = stepWorkspaceInScope(allList, navList, activeWorkspace(), delta > 0 ? 1 : -1);
+    if (!targetWs || targetWs === activeWorkspace()) {
+      if (scope !== "all" && navList.length === 0) {
+        showToast(
+          scope === "waiting"
+            ? "No waiting workspaces right now (Alt+A for All)"
+            : "No active workspaces right now (Alt+A for All)",
+        );
+      }
+      return;
+    }
     ensureWorkspaceRegistered(targetWs);
     const cols = columnsForWorkspace(targetWs);
-    const targetColId = focusedColByWs()[targetWs] ?? cols[cols.length - 1]?.id ?? "";
+    const { colId: targetColId, switched } = resolveWorkspaceEntryCol(targetWs, cols);
     if (targetColId) {
       const tCol = cols.find((c) => c.id === targetColId);
       if (tCol && !tCol.collapsed) {
@@ -5799,7 +5974,7 @@ function AppMain() {
     if (overviewMode()) {
       scrollOvToTarget(targetWs, targetColId);
     } else if (cols.length > 0 && targetColId) {
-      if (!zenFocusMode() && !wasWarm) {
+      if (!zenFocusMode() && (!wasWarm || switched)) {
         glideToColumn(targetColId, true);
       }
       focusColumnComposer(targetColId, targetWs);
@@ -6844,7 +7019,12 @@ function AppMain() {
         });
         const gid = `cmp-${Date.now()}`;
         setCompareGroups((prev) => ({ ...prev, [gid]: created.map((r) => r.run.id) }));
-        if (newCols[0]) focusColumn(newCols[0].id, ws);
+        if (boardPeekTarget()?.id === draftId && created[0]) {
+          setBoardPeekTarget({ kind: "run", id: created[0].run.id, openedColumn: "working" });
+          setBoardSelectedCardId(created[0].run.id);
+        } else if (newCols[0]) {
+          focusColumn(newCols[0].id, ws);
+        }
         await refreshRunsAndUsage();
         return;
       }
@@ -6904,10 +7084,12 @@ function AppMain() {
       setRuns((prev) => [detail.run, ...prev.filter((r) => r.id !== newRunId)]);
       setColumnsByWs((prev) => {
         const next: Record<string, StripColumn[]> = {};
+        let placed = false;
         for (const [k, cols] of Object.entries(prev)) {
           const cleaned: StripColumn[] = [];
           for (const c of cols) {
-            if (k === ws && c.id === colId) {
+            if (colId && k === ws && c.id === colId) {
+              placed = true;
               const mapped = Array.from(
                 new Set(c.runIds.map((id) => (id === draftId ? newRunId : id))),
               );
@@ -6924,6 +7106,16 @@ function AppMain() {
           }
           next[k] = cleaned;
         }
+        if (!placed) {
+          const list = [...(next[ws] ?? [])];
+          list.push({
+            id: makeColId(),
+            runIds: [newRunId],
+            activePane: 0,
+            width: appearance().defaultChatWidth,
+          });
+          next[ws] = list;
+        }
         return next;
       });
       setDrafts((prev) => {
@@ -6931,9 +7123,21 @@ function AppMain() {
         delete next[draftId];
         return next;
       });
-      // Only refocus the promoted column's composer if the user is still on that column;
-      // never yank focus or scroll the strip back if they already moved to another chat.
-      if (activeWorkspace() === ws && focusedColByWs()[ws] === colId) {
+      if (boardPeekCompanion()?.id === draftId) {
+        const prevComp = boardPeekCompanion()!;
+        setBoardPeekCompanion({
+          kind: "side",
+          id: newRunId,
+          parentId: prevComp.parentId,
+        });
+        setBoardPeekFocusSlot("companion");
+      } else if (boardPeekTarget()?.id === draftId) {
+        setBoardPeekTarget({ kind: "run", id: newRunId, openedColumn: "working" });
+        setBoardSelectedCardId(newRunId);
+        setBoardPeekFocusSlot("parent");
+      } else if (activeWorkspace() === ws && focusedColByWs()[ws] === colId) {
+        // Only refocus the promoted column's composer if the user is still on that column;
+        // never yank focus or scroll the strip back if they already moved to another chat.
         focusColumn(colId, ws, false, true, true);
       }
     } catch (err) {
@@ -7689,6 +7893,784 @@ function AppMain() {
     return { label: label.slice(0, 36), status: r?.status || "completed" };
   };
 
+  // --- Home Kanban Board actions & peek lifecycle ---
+  const findDraftStripLoc = (draftId: string): { ws: string; colId: string } | null => {
+    for (const [w, cols] of Object.entries(columnsByWs())) {
+      for (const c of cols) {
+        if (c.runIds.includes(draftId)) return { ws: w, colId: c.id };
+      }
+    }
+    return null;
+  };
+
+  const focusBoardPeekSlot = (slot: "parent" | "companion") => {
+    setBoardPeekFocusSlot(slot);
+    requestAnimationFrame(() => {
+      const rootSel = slot === "companion" ? ".kb-peek-pane-companion" : ".kb-peek-pane-parent";
+      const root = document.querySelector(rootSel) as HTMLElement | null;
+      if (!root) return;
+      const ta = root.querySelector("textarea.tp-input") as HTMLTextAreaElement | null;
+      if (ta && !ta.disabled) {
+        ta.focus({ preventScroll: true });
+        return;
+      }
+      const xtermTa = root.querySelector(".xterm-helper-textarea") as HTMLTextAreaElement | null;
+      if (xtermTa) {
+        xtermTa.focus({ preventScroll: true });
+      }
+    });
+  };
+
+  const openBoardPeek = (target: BoardPeekTarget) => {
+    const switchingCard = boardPeekTarget()?.id !== target.id;
+    setBoardSelectedCardId(target.id);
+    setBoardPeekTarget(target);
+    if (switchingCard) {
+      setBoardPeekCompanion(null);
+    }
+    setBoardPeekFocusSlot("parent");
+    if (target.kind === "run") {
+      markRunRead(target.id);
+      if (!detailsMap()[target.id]) {
+        void ensureRunDetail(target.id, false);
+      }
+    }
+    focusBoardPeekSlot("parent");
+  };
+
+  const openBoardCompanion = (comp: BoardPeekCompanion, parentTarget?: BoardPeekTarget) => {
+    if (parentTarget && boardPeekTarget()?.id !== parentTarget.id) {
+      setBoardSelectedCardId(parentTarget.id);
+      setBoardPeekTarget(parentTarget);
+      if (parentTarget.kind === "run") {
+        markRunRead(parentTarget.id);
+        if (!detailsMap()[parentTarget.id]) void ensureRunDetail(parentTarget.id, false);
+      }
+    }
+    setBoardPeekCompanion(comp);
+    if (comp.kind === "side" || comp.kind === "subagent") {
+      markRunRead(comp.id);
+      if (!detailsMap()[comp.id]) void ensureRunDetail(comp.id, false);
+    }
+    focusBoardPeekSlot("companion");
+  };
+
+  const detachBoardCompanion = (parentId: string, kind: KanbanSubItemKind, compId: string) => {
+    if (boardPeekCompanion()?.id === compId) {
+      setBoardPeekCompanion(null);
+      focusBoardPeekSlot("parent");
+    }
+    if (kind === "side_draft") {
+      discardBoardDraft(compId);
+      return;
+    }
+    if (kind === "term" || kind === "diff" || kind === "files") {
+      setBoardAttachedCompanions((prev) => {
+        const list = (prev[parentId] ?? []).filter((x) => x.id !== compId);
+        if (list.length === 0) {
+          const next = { ...prev };
+          delete next[parentId];
+          return next;
+        }
+        return { ...prev, [parentId]: list };
+      });
+      if (kind === "term") {
+        void api.closeTerminal(compId).catch(() => {});
+        setTerminalsMap((prev) => {
+          const next = { ...prev };
+          delete next[compId];
+          return next;
+        });
+        setColumnsByWs((prev) => {
+          let changed = false;
+          const next: Record<string, StripColumn[]> = { ...prev };
+          for (const [k, cols] of Object.entries(prev)) {
+            const filtered = cols
+              .map((c) => {
+                if (!c.runIds.includes(compId)) return c;
+                changed = true;
+                const rem = c.runIds.filter((id) => id !== compId);
+                return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
+              })
+              .filter((c): c is StripColumn => c !== null);
+            if (changed) next[k] = filtered;
+          }
+          return changed ? next : prev;
+        });
+      } else if (kind === "diff") {
+        setDiffPanesMap((prev) => {
+          const next = { ...prev };
+          delete next[compId];
+          return next;
+        });
+      } else if (kind === "files") {
+        setFilesPanesMap((prev) => {
+          const next = { ...prev };
+          delete next[compId];
+          return next;
+        });
+      }
+    }
+  };
+
+  const closeBoardCompanion = (destroyAttached = false) => {
+    const comp = boardPeekCompanion();
+    if (!comp) return;
+    if (destroyAttached && (comp.kind === "term" || comp.kind === "diff" || comp.kind === "files")) {
+      detachBoardCompanion(comp.parentId, comp.kind, comp.id);
+      return;
+    }
+    if (comp.kind === "side_draft") {
+      const d = drafts()[comp.id];
+      if (d && !d.prompt.trim() && d.tags.length === 0) {
+        setDrafts((prev) => {
+          const next = { ...prev };
+          delete next[comp.id];
+          return next;
+        });
+      }
+    }
+    setBoardPeekCompanion(null);
+    focusBoardPeekSlot("parent");
+  };
+
+  const closeBoardPeek = (announceQueued = false) => {
+    const cur = boardPeekTarget();
+    const comp = boardPeekCompanion();
+    if (comp?.kind === "side_draft") {
+      const d = drafts()[comp.id];
+      if (d && !d.prompt.trim() && d.tags.length === 0) {
+        setDrafts((prev) => {
+          const next = { ...prev };
+          delete next[comp.id];
+          return next;
+        });
+      }
+    }
+    setBoardPeekCompanion(null);
+    setBoardPeekFocusSlot("parent");
+    setBoardPeekTarget(null);
+    if (cur?.kind === "draft") {
+      const d = drafts()[cur.id];
+      const stripLoc = findDraftStripLoc(cur.id);
+      if (d) {
+        const hasContent = d.prompt.trim().length > 0 || d.tags.length > 0;
+        if (!hasContent && !stripLoc) {
+          setDrafts((prev) => {
+            const next = { ...prev };
+            delete next[cur.id];
+            return next;
+          });
+        } else if (hasContent) {
+          setDrafts((prev) =>
+            prev[cur.id] ? { ...prev, [cur.id]: { ...prev[cur.id], queued: true } } : prev,
+          );
+          if (announceQueued) {
+            showToast("Saved draft in Queued");
+          }
+        }
+      }
+    }
+  };
+
+  const resolveBoardContextForParent = (parentId?: string): { parentId: string; ws: string; cwd: string } => {
+    const resolvedId = parentId || boardPeekTarget()?.id || boardSelectedCardId() || "";
+    if (resolvedId && !resolvedId.startsWith("draft-")) {
+      const det = detailsMap()[resolvedId];
+      const rec = det?.run ?? runsById().get(resolvedId);
+      const ws = (rec?.workspace || boardWorkspaceFilter() || HOME_WS).trim() || HOME_WS;
+      const cwd = rec?.worktree_path || rec?.cwd || workspaceDirOf(ws) || ".";
+      return { parentId: resolvedId, ws, cwd };
+    }
+    if (resolvedId && resolvedId.startsWith("draft-")) {
+      const d = drafts()[resolvedId];
+      const ws = (d?.workspace || boardWorkspaceFilter() || HOME_WS).trim() || HOME_WS;
+      const cwd = d?.cwd || workspaceDirOf(ws) || ".";
+      return { parentId: resolvedId, ws, cwd };
+    }
+    const ws = (boardWorkspaceFilter() || HOME_WS).trim() || HOME_WS;
+    return { parentId: "", ws, cwd: workspaceDirOf(ws) || "." };
+  };
+
+  const attachCompanionToParent = (parentId: string, entry: AttachedCompanionEntry) => {
+    if (!parentId) return;
+    setBoardAttachedCompanions((prev) => {
+      const cur = prev[parentId] ?? [];
+      if (cur.some((x) => x.id === entry.id)) return prev;
+      return { ...prev, [parentId]: [...cur, entry] };
+    });
+  };
+
+  const openBoardCompanionTerminal = async (parentId?: string, dirOverride?: string, initCmd = "") => {
+    const ctx = resolveBoardContextForParent(parentId);
+    if (!ctx.parentId) {
+      await spawnTerminalColumn(ctx.ws, dirOverride || ctx.cwd, "", initCmd);
+      return;
+    }
+    // Reuse an already-attached live terminal on this card unless running a fresh command
+    if (!initCmd.trim()) {
+      const existing = (boardAttachedCompanions()[ctx.parentId] ?? []).find(
+        (c) => c.kind === "term" && terminalsMap()[c.id] && !terminalsMap()[c.id].exited,
+      );
+      if (existing) {
+        openBoardCompanion({ kind: "term", id: existing.id, parentId: ctx.parentId });
+        return;
+      }
+    }
+    preloadTerminalPaneAndXterm();
+    ensureWorkspaceRegistered(ctx.ws);
+    const dir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
+    const { cols, rows } = estimateInitialTerminalSize();
+    try {
+      const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: "" });
+      setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+      // Silently register in target workspace strip too so running shells are never orphaned
+      setColumnsByWs((prev) => {
+        const list = [...(prev[ctx.ws] ?? [])];
+        list.push({
+          id: makeColId(),
+          runIds: [info.id],
+          activePane: 0,
+          width: appearance().defaultToolWidth,
+        });
+        return { ...prev, [ctx.ws]: list };
+      });
+      const shortDir = ctx.ws === HOME_WS ? "home" : `/${ctx.ws}`;
+      attachCompanionToParent(ctx.parentId, {
+        kind: "term",
+        id: info.id,
+        label: `term · ${shortDir}`,
+      });
+      openBoardCompanion({ kind: "term", id: info.id, parentId: ctx.parentId });
+      if (initCmd.trim()) {
+        window.setTimeout(() => {
+          void api.terminalInput(info.id, `${initCmd.trim()}\n`).catch(() => {});
+        }, 320);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed to open terminal");
+    }
+  };
+
+  const openBoardCompanionDiff = (parentId?: string, dirOverride?: string) => {
+    const ctx = resolveBoardContextForParent(parentId);
+    if (!ctx.parentId) {
+      spawnDiffColumn(ctx.ws, dirOverride || ctx.cwd);
+      return;
+    }
+    const existing = (boardAttachedCompanions()[ctx.parentId] ?? []).find(
+      (c) => c.kind === "diff" && diffPanesMap()[c.id],
+    );
+    if (existing) {
+      openBoardCompanion({ kind: "diff", id: existing.id, parentId: ctx.parentId });
+      return;
+    }
+    const resolvedDir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
+    const paneId = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setDiffPanesMap((prev) => ({ ...prev, [paneId]: { dir: resolvedDir } }));
+    attachCompanionToParent(ctx.parentId, {
+      kind: "diff",
+      id: paneId,
+      label: `diff · ${ctx.ws === HOME_WS ? "home" : `/${ctx.ws}`}`,
+    });
+    openBoardCompanion({ kind: "diff", id: paneId, parentId: ctx.parentId });
+  };
+
+  const openBoardCompanionFiles = (
+    parentId?: string,
+    dirOverride?: string,
+    initialPath = "",
+    initialLine = 0,
+  ) => {
+    const ctx = resolveBoardContextForParent(parentId);
+    if (!ctx.parentId) {
+      spawnFilesColumn(ctx.ws, dirOverride || ctx.cwd, initialPath, initialLine);
+      return;
+    }
+    const resolvedDir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
+    const existing = (boardAttachedCompanions()[ctx.parentId] ?? []).find(
+      (c) => c.kind === "files" && filesPanesMap()[c.id],
+    );
+    if (existing) {
+      if (initialPath) {
+        setFilesPanesMap((prev) => ({
+          ...prev,
+          [existing.id]: { dir: resolvedDir, path: initialPath, line: initialLine || undefined },
+        }));
+      }
+      openBoardCompanion({ kind: "files", id: existing.id, parentId: ctx.parentId });
+      return;
+    }
+    const paneId = `files-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setFilesPanesMap((prev) => ({
+      ...prev,
+      [paneId]: { dir: resolvedDir, path: initialPath || undefined, line: initialLine || undefined },
+    }));
+    const labelName = initialPath ? initialPath.split("/").pop() || "files" : "files";
+    attachCompanionToParent(ctx.parentId, {
+      kind: "files",
+      id: paneId,
+      label: labelName,
+    });
+    openBoardCompanion({ kind: "files", id: paneId, parentId: ctx.parentId });
+  };
+
+  const openBoardCompanionSideChat = (parentId?: string, prefill = "", turnContext = "") => {
+    const ctx = resolveBoardContextForParent(parentId);
+    if (!ctx.parentId || ctx.parentId.startsWith("draft-")) {
+      spawnBoardDraft(ctx.ws);
+      return;
+    }
+    const detail = detailsMap()[ctx.parentId];
+    const runRec = detail?.run ?? runsById().get(ctx.parentId);
+    const title = (
+      (runRec?.title || "").trim() ||
+      cleanPromptText(runRec?.prompt || "", runRec?.workflow_name || "Parent thread")
+    ).slice(0, 72);
+    const latestStep = detail?.steps
+      ? [...detail.steps].reverse().find((s) => s.output.trim().length > 0)
+      : null;
+    const excerptParts: string[] = [];
+    const cleanParentPrompt = cleanPromptText(runRec?.prompt || "");
+    if (cleanParentPrompt) excerptParts.push(`Parent prompt: ${cleanParentPrompt.slice(0, 800)}`);
+    if (turnContext) excerptParts.push(`Selected turn excerpt:\n${turnContext.slice(0, 3200)}`);
+    else if (latestStep?.output) excerptParts.push(`Latest response:\n${latestStep.output.slice(0, 3200)}`);
+
+    const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pref = wsDefaultModelPref(ctx.ws);
+    ensureWorkspaceRegistered(ctx.ws);
+    setDrafts((prev) => ({
+      ...prev,
+      [draftId]: {
+        workflow: "quick",
+        provider: pref.provider || defaultProvider(),
+        model: pref.model || "",
+        effort: pref.effort || defaultEffortSetting(),
+        mode: pref.mode || defaultModeSetting(),
+        useWorktree: false,
+        prompt: prefill,
+        tags: [],
+        cwd: ctx.cwd,
+        launching: false,
+        workspace: ctx.ws,
+        queued: false,
+        createdAt: Date.now(),
+        sideOf: {
+          parentRunId: ctx.parentId,
+          parentTitle: title,
+          parentContext: excerptParts.join("\n\n"),
+        },
+      },
+    }));
+    openBoardCompanion({ kind: "side_draft", id: draftId, parentId: ctx.parentId });
+  };
+
+  const openBoardCompanionSubagent = (parentId: string, subRunId: string) => {
+    const childSummary = detailsMap()[parentId]?.children?.find((c) => c.run.id === subRunId);
+    if (childSummary && !detailsMap()[subRunId]) {
+      setDetailsMap((prev) => ({
+        ...prev,
+        [subRunId]: {
+          run: childSummary.run,
+          steps: childSummary.steps,
+          events: childSummary.events,
+          children: [],
+          prompts: [],
+        },
+      }));
+    }
+    openBoardCompanion({ kind: "subagent", id: subRunId, parentId });
+  };
+
+  const spawnBoardCompanion = async (kind: "side" | "term" | "diff" | "files") => {
+    const target = boardPeekTarget();
+    const selectedId = target?.id ?? boardSelectedCardId();
+    if (!target && selectedId && !selectedId.startsWith("draft-")) {
+      const rec = runsById().get(selectedId);
+      if (rec) {
+        openBoardPeek({ kind: "run", id: rec.id, openedColumn: "ready" });
+      }
+    }
+    const parentId = boardPeekTarget()?.id ?? selectedId ?? undefined;
+    if (kind === "side") {
+      openBoardCompanionSideChat(parentId);
+    } else if (kind === "term") {
+      await openBoardCompanionTerminal(parentId);
+    } else if (kind === "diff") {
+      openBoardCompanionDiff(parentId);
+    } else if (kind === "files") {
+      openBoardCompanionFiles(parentId);
+    }
+  };
+
+  const stepBoardPeekRail = (dir: "left" | "right") => {
+    const target = boardPeekTarget();
+    if (!target) return;
+    const snap = buildKanbanBoard({
+      runs: runs(),
+      drafts: drafts(),
+      columnsByWs: columnsByWs(),
+      unreadRunIds: unreadRunIdSet(),
+      liveStatusById: liveStatusById(),
+      liveActivityById: liveActivityById(),
+      detailsMap: detailsMap(),
+      attachedCompanionsByParent: boardAttachedCompanions(),
+      pinnedPeekCard: { id: target.id, column: target.openedColumn },
+      nowMs: nowMs(),
+    });
+    let parentCard: KanbanCard | undefined;
+    for (const list of Object.values(snap.byColumn)) {
+      const hit = list.find((c) => c.id === target.id);
+      if (hit) {
+        parentCard = hit;
+        break;
+      }
+    }
+    if (!parentCard || parentCard.subItems.length === 0) return;
+    const step = stepPeekRail(
+      parentCard.subItems,
+      boardPeekFocusSlot(),
+      boardPeekCompanion()?.id ?? null,
+      dir,
+    );
+    if (!step) return;
+    if (step.focusSlot === "parent") {
+      focusBoardPeekSlot("parent");
+    } else if (step.companion) {
+      openBoardCompanion({
+        kind: step.companion.kind,
+        id: step.companion.id,
+        parentId: target.id,
+      });
+    }
+  };
+
+  const openBoardCardContextMenu = (e: MouseEvent, card: KanbanCard) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: Array<{
+      label: string;
+      hint?: string;
+      danger?: boolean;
+      divider?: boolean;
+      onSelect: () => void;
+    }> = [];
+    if (card.kind === "draft") {
+      items.push(
+        { label: "Open in side-peek", onSelect: () => openBoardPeek({ kind: "draft", id: card.id, openedColumn: card.column }) },
+        { label: "Send & launch now", onSelect: () => launchBoardDraft(card.id) },
+        { label: "Discard draft", danger: true, divider: true, onSelect: () => discardBoardDraft(card.id) },
+      );
+    } else if (card.run) {
+      const r = card.run;
+      items.push(
+        { label: "Open in side-peek", onSelect: () => openBoardPeek({ kind: "run", id: r.id, openedColumn: card.column }) },
+        {
+          label: `Open in ${card.workspace === HOME_WS ? "Home strip" : `/${card.workspace} strip`}`,
+          hint: "Alt+F",
+          onSelect: () => openBoardCardInStrip(card),
+        },
+        {
+          label: "Side chat in split peek",
+          hint: "Alt+S",
+          divider: true,
+          onSelect: () => {
+            openBoardPeek({ kind: "run", id: r.id, openedColumn: card.column });
+            openBoardCompanionSideChat(r.id);
+          },
+        },
+        {
+          label: "Terminal in split peek",
+          hint: "Alt+T",
+          onSelect: () => {
+            openBoardPeek({ kind: "run", id: r.id, openedColumn: card.column });
+            void openBoardCompanionTerminal(r.id);
+          },
+        },
+        {
+          label: card.pinned ? "Unpin thread" : "Pin thread",
+          divider: true,
+          onSelect: () => updateRunMetaAction(r.id, { pinned: !card.pinned }),
+        },
+      );
+      if (card.isSnoozed) {
+        items.push({ label: "Wake thread", onSelect: () => wakeBoardRun(r.id) });
+      } else if (card.column !== "done") {
+        items.push({ label: "Snooze…", hint: "Alt+Shift+S", onSelect: () => snoozeBoardRun(r) });
+      }
+      if (card.column === "done") {
+        items.push({ label: "Restore from Done", divider: true, onSelect: () => restoreBoardRun(r.id) });
+      } else {
+        items.push({ label: "Move to Done (archive)", hint: "Alt+W", danger: true, divider: true, onSelect: () => archiveBoardRun(r.id) });
+      }
+    }
+    openContextMenu(e, card.title.slice(0, 36), items);
+  };
+
+  const spawnBoardDraft = (wsOverride?: string) => {
+    const targetWs = (wsOverride || boardWorkspaceFilter() || HOME_WS).trim() || HOME_WS;
+    ensureWorkspaceRegistered(targetWs);
+    const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pref = wsDefaultModelPref(targetWs);
+    const draftCwd = workspaceDirOf(targetWs);
+    setDrafts((prev) => ({
+      ...prev,
+      [draftId]: {
+        workflow: "quick",
+        provider: pref.provider || defaultProvider(),
+        model: pref.model || "",
+        effort: pref.effort || defaultEffortSetting(),
+        mode: pref.mode || defaultModeSetting(),
+        useWorktree: targetWs !== HOME_WS && Boolean(pref.defaultWorktree),
+        prompt: "",
+        tags: [],
+        cwd: draftCwd,
+        launching: false,
+        workspace: targetWs,
+        queued: true,
+        createdAt: Date.now(),
+      },
+    }));
+    openBoardPeek({ kind: "draft", id: draftId, openedColumn: "queued" });
+  };
+
+  const retargetBoardDraft = (draftId: string, targetWs: string) => {
+    const d = drafts()[draftId];
+    if (!d) return;
+    ensureWorkspaceRegistered(targetWs);
+    const nextDir = workspaceDirOf(targetWs);
+    setDrafts((prev) => {
+      const cur = prev[draftId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [draftId]: {
+          ...cur,
+          workspace: targetWs,
+          cwd: nextDir,
+          useWorktree: targetWs === HOME_WS ? false : cur.useWorktree,
+        },
+      };
+    });
+    const stripLoc = findDraftStripLoc(draftId);
+    if (stripLoc && stripLoc.ws !== targetWs) {
+      setColumnsByWs((prev) => {
+        const src = [...(prev[stripLoc.ws] ?? [])];
+        const nextSrc: StripColumn[] = [];
+        let w: ColumnWidthPreset = appearance().defaultChatWidth;
+        for (const c of src) {
+          if (c.id === stripLoc.colId && c.runIds.includes(draftId)) {
+            w = c.width;
+            const rem = c.runIds.filter((id) => id !== draftId);
+            if (rem.length > 0) {
+              nextSrc.push({ ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) });
+            }
+          } else {
+            nextSrc.push(c);
+          }
+        }
+        const dst = [
+          ...(prev[targetWs] ?? []),
+          { id: makeColId(), runIds: [draftId], activePane: 0, width: w },
+        ];
+        return { ...prev, [stripLoc.ws]: nextSrc, [targetWs]: dst };
+      });
+    }
+    showToast(`Draft assigned to ${targetWs === HOME_WS ? "Home" : `/${targetWs}`}`);
+  };
+
+  const launchBoardDraft = (draftId: string) => {
+    const d = drafts()[draftId];
+    if (!d || d.launching) return;
+    const hasPrompt = d.prompt.trim().length > 0 || d.workflow !== "quick" || d.tags.length > 0;
+    if (!hasPrompt) {
+      openBoardPeek({ kind: "draft", id: draftId, openedColumn: "queued" });
+      showToast("Add a prompt to launch this draft");
+      return;
+    }
+    const stripLoc = findDraftStripLoc(draftId);
+    const targetWs = (d.workspace || stripLoc?.ws || HOME_WS).trim() || HOME_WS;
+    ensureWorkspaceRegistered(targetWs);
+    void launchDraftInPlace(stripLoc?.colId ?? "", draftId, targetWs);
+  };
+
+  const discardBoardDraft = (draftId: string) => {
+    const d = drafts()[draftId];
+    if (!d) return;
+    const stripLoc = findDraftStripLoc(draftId);
+    const savedCopy: DraftState = { ...d, launching: false };
+    setDrafts((prev) => {
+      const next = { ...prev };
+      delete next[draftId];
+      return next;
+    });
+    if (stripLoc) {
+      setColumnsByWs((prev) => {
+        const list = (prev[stripLoc.ws] ?? [])
+          .map((c) =>
+            c.id === stripLoc.colId
+              ? { ...c, runIds: c.runIds.filter((id) => id !== draftId), activePane: 0 }
+              : c,
+          )
+          .filter((c) => c.runIds.length > 0);
+        return { ...prev, [stripLoc.ws]: list };
+      });
+    }
+    if (boardPeekTarget()?.id === draftId) setBoardPeekTarget(null);
+    if (boardSelectedCardId() === draftId) setBoardSelectedCardId(null);
+    showToast("Discarded queued draft", {
+      undoLabel: "Undo",
+      onUndo: () => {
+        setDrafts((prev) => ({ ...prev, [draftId]: savedCopy }));
+      },
+    });
+  };
+
+  const archiveBoardRun = (runId: string) => {
+    const rec = runsById().get(runId);
+    const label = (
+      (rec?.title || "").trim() ||
+      cleanPromptText(rec?.prompt || "", "Thread")
+    ).slice(0, 36);
+    markRunRead(runId);
+    setRuns((prev) => prev.map((r) => (r.id === runId ? { ...r, archived: true } : r)));
+    setColumnsByWs((prev) => {
+      let changed = false;
+      const next: Record<string, StripColumn[]> = { ...prev };
+      for (const [k, cols] of Object.entries(prev)) {
+        const filtered = cols
+          .map((c) => {
+            if (!c.runIds.includes(runId)) return c;
+            changed = true;
+            const rem = c.runIds.filter((id) => id !== runId);
+            return rem.length > 0 ? { ...c, runIds: rem, activePane: 0 } : null;
+          })
+          .filter((c): c is StripColumn => c !== null);
+        if (changed) next[k] = filtered;
+      }
+      return changed ? next : prev;
+    });
+    void api.archiveRun(runId).catch(() => {});
+    if (boardPeekTarget()?.id === runId) setBoardPeekTarget(null);
+    showToast(`Moved "${label}" to Done`, {
+      undoLabel: "Undo",
+      onUndo: () => restoreBoardRun(runId),
+    });
+  };
+
+  const restoreBoardRun = (runId: string) => {
+    setRuns((prev) =>
+      prev.map((r) => (r.id === runId ? { ...r, archived: false, settled_at: 0 } : r)),
+    );
+    void api
+      .unarchiveRun(runId)
+      .then(() => refreshRunsAndUsage())
+      .catch((err) => showError(err instanceof Error ? err.message : "Restore failed"));
+    showToast("Restored thread");
+  };
+
+  const wakeBoardRun = (runId: string) => {
+    setRuns((prev) =>
+      prev.map((r) => (r.id === runId ? { ...r, snoozed_until: 0 } : r)),
+    );
+    void api
+      .wakeRun(runId)
+      .then(() => refreshRunsAndUsage())
+      .catch((err) => showError(err instanceof Error ? err.message : "Wake failed"));
+    showToast("Woke snoozed thread");
+  };
+
+  const snoozeBoardRun = (run: RunRecord) => {
+    const title = (run.title || "").trim() || cleanPromptText(run.prompt || "", "Thread");
+    const st = liveStatusById()[run.id] ?? run.status ?? "";
+    setQuickSnoozeTarget({
+      runId: run.id,
+      title,
+      isRateLimited: st === "rate_limited",
+    });
+  };
+
+  const openBoardCardInStrip = (card: KanbanCard) => {
+    if (card.kind === "run" && card.run) {
+      setBoardPeekTarget(null);
+      if (card.workspace === HOME_WS) {
+        setHomeViewModeValue("strip", false);
+      }
+      jumpToRun(card.run);
+    }
+  };
+
+  const moveBoardSelectionDir = (dir: "left" | "right" | "up" | "down") => {
+    const snap = buildKanbanBoard({
+      runs: runs(),
+      drafts: drafts(),
+      columnsByWs: columnsByWs(),
+      unreadRunIds: unreadRunIdSet(),
+      liveStatusById: liveStatusById(),
+      liveActivityById: liveActivityById(),
+      pinnedPeekCard: boardPeekTarget()
+        ? { id: boardPeekTarget()!.id, column: boardPeekTarget()!.openedColumn }
+        : null,
+      workspaceFilter: boardWorkspaceFilter(),
+      nowMs: nowMs(),
+    });
+    const cols: KanbanColumnId[] = ["queued", "working", "needs_you", "ready", "done"];
+    const next = moveBoardSelection(snap.byColumn, cols, boardSelectedCardId(), dir);
+    if (next) setBoardSelectedCardId(next);
+  };
+
+  const boardFocusedCardId = () => boardPeekTarget()?.id ?? boardSelectedCardId();
+
+  const archiveBoardFocused = () => {
+    if (boardPeekTarget() && boardPeekCompanion() && boardPeekFocusSlot() === "companion") {
+      closeBoardCompanion(true);
+      return;
+    }
+    const id = boardFocusedCardId();
+    if (!id) return;
+    if (id.startsWith("draft-")) {
+      discardBoardDraft(id);
+    } else {
+      archiveBoardRun(id);
+    }
+  };
+
+  const approveBoardFocused = async (andNext: boolean) => {
+    const id = boardFocusedCardId();
+    if (id && !id.startsWith("draft-")) {
+      await approveRunGate(id, andNext);
+      return;
+    }
+    const waiting = runs().find((r) => {
+      const st = liveStatusById()[r.id] ?? r.status;
+      return !isRunSettled(r) && st === "waiting_approval";
+    });
+    if (waiting) {
+      await approveRunGate(waiting.id, andNext);
+    } else {
+      showToast("No waiting approval on the board.");
+    }
+  };
+
+  const snoozeBoardFocused = () => {
+    const id = boardFocusedCardId();
+    if (!id || id.startsWith("draft-")) return;
+    const rec = runsById().get(id);
+    if (rec) snoozeBoardRun(rec);
+  };
+
+  const openBoardFocusedInStrip = () => {
+    const id = boardFocusedCardId();
+    if (!id || id.startsWith("draft-")) return;
+    const rec = runsById().get(id);
+    if (!rec) return;
+    setBoardPeekTarget(null);
+    if ((rec.workspace || HOME_WS) === HOME_WS) {
+      setHomeViewModeValue("strip", false);
+    }
+    jumpToRun(rec);
+  };
+
   const renderColumnInner = (
     col: () => StripColumn,
     ws: () => string,
@@ -7697,7 +8679,11 @@ function AppMain() {
     isZen: () => boolean = () => false,
     isVisibleWs: () => boolean = () => true,
   ) => {
-    const isFocusedCol = () => isZen() || (activeWorkspace() === ws() && focusedColId() === col().id);
+    const isFocusedCol = () =>
+      isZen() ||
+      (col().id === "board-peek" && (!boardPeekCompanion() || boardPeekFocusSlot() === "parent")) ||
+      (col().id === "board-peek-companion" && boardPeekFocusSlot() === "companion") ||
+      (activeWorkspace() === ws() && focusedColId() === col().id);
     const activeIdx = () =>
       Math.max(0, Math.min(col().activePane ?? 0, Math.max(0, col().runIds.length - 1)));
     const isTabbed = () => Boolean(col().tabbed);
@@ -8099,7 +9085,11 @@ function AppMain() {
                                 }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
-                                  closePane(col().id, rid(), ws());
+                                  if (col().id === "board-peek-companion") {
+                                    closeBoardCompanion(true);
+                                  } else {
+                                    closePane(col().id, rid(), ws());
+                                  }
                                 }}
                               />
                             </Loading>
@@ -8188,7 +9178,11 @@ function AppMain() {
                                 }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
-                                  closePane(col().id, rid(), ws());
+                                  if (col().id === "board-peek-companion") {
+                                    closeBoardCompanion(true);
+                                  } else {
+                                    closePane(col().id, rid(), ws());
+                                  }
                                 }}
                               />
                             </Loading>
@@ -8227,25 +9221,60 @@ function AppMain() {
                                 onSendToAgent={(snippet) => {
                                   const block = `Terminal output from \`${tinfo().cwd}\`:\n\`\`\`\n${snippet.slice(0, 4500)}\n\`\`\`\n\n`;
                                   setZenFocusMode(false);
+                                  if (col().id === "board-peek-companion") {
+                                    const parentId = boardPeekTarget()?.id;
+                                    if (parentId && !parentId.startsWith("draft-")) {
+                                      void api
+                                        .steerRun(
+                                          parentId,
+                                          block,
+                                          wsDefaultModelPref(ws()).provider || defaultProvider(),
+                                        )
+                                        .then(() => {
+                                          showToast("Sent terminal output to parent thread");
+                                          void ensureRunDetail(parentId, true);
+                                        })
+                                        .catch((err) => showError(String(err)));
+                                      return;
+                                    }
+                                  }
                                   spawnDraftColumn("quick", ws(), block);
                                 }}
                                 onOpenFileRef={(path, line) => {
                                   const target = resolveFileOpenTarget(path, tinfo().cwd || workspaceDirOf(ws()));
                                   setZenFocusMode(false);
+                                  if (col().id === "board-peek-companion") {
+                                    openBoardCompanionFiles(boardPeekTarget()?.id, target.dir, target.path, line ?? 0);
+                                    return;
+                                  }
                                   spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
                                 }}
                                 onRestart={() => {
                                   const dir = tinfo().cwd || workspaceDirOf(ws());
+                                  if (col().id === "board-peek-companion") {
+                                    const pid = boardPeekTarget()?.id;
+                                    closeBoardCompanion(true);
+                                    void openBoardCompanionTerminal(pid, dir);
+                                    return;
+                                  }
                                   closePane(col().id, rid(), ws());
                                   void spawnTerminalColumn(ws(), dir);
                                 }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
-                                  closePane(col().id, rid(), ws());
+                                  if (col().id === "board-peek-companion") {
+                                    closeBoardCompanion(true);
+                                  } else {
+                                    closePane(col().id, rid(), ws());
+                                  }
                                 }}
                                 onExited={() => {
                                   setZenFocusMode(false);
-                                  closePane(col().id, rid(), ws());
+                                  if (col().id === "board-peek-companion") {
+                                    closeBoardCompanion(true);
+                                  } else {
+                                    closePane(col().id, rid(), ws());
+                                  }
                                 }}
                               />
                             </Loading>
@@ -8272,8 +9301,11 @@ function AppMain() {
                       }
             >
               {(() => {
+                const isBoardPeek = () =>
+                  col().id === "board-peek" || col().id === "board-peek-companion";
+                const isBoardCompanion = () => col().id === "board-peek-companion";
                 const shouldHydrate = () =>
-                  isZen() || hydratedColIds().has(col().id);
+                  isZen() || isBoardPeek() || hydratedColIds().has(col().id);
                 const hydratedDetail = createMemo(() =>
                   shouldHydrate() ? getRunDetail(rid()) : undefined,
                 );
@@ -8385,12 +9417,20 @@ function AppMain() {
                     hidden={!isVisibleWs() || overviewMode() || (!isZen() && zenFocusMode())}
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
-                    isLiveMirror={col().id.startsWith("live-")}
+                    isLiveMirror={col().id.startsWith("live-") || isBoardPeek()}
                     onJumpToProject={
-                      col().id.startsWith("live-")
+                      col().id.startsWith("live-") || isBoardPeek()
                         ? () => {
                             const r = getRunDetail(rid())?.run ?? runsById().get(rid());
-                            if (r) jumpToRun(r);
+                            if (r) {
+                              if (isBoardPeek()) {
+                                setBoardPeekTarget(null);
+                                if ((r.workspace || HOME_WS) === HOME_WS) {
+                                  setHomeViewModeValue("strip", false);
+                                }
+                              }
+                              jumpToRun(r);
+                            }
                           }
                         : undefined
                     }
@@ -8431,14 +9471,26 @@ function AppMain() {
                       setZenFocusMode(false);
                       const fallback = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws());
                       const target = resolveFileOpenTarget(path, fallback);
+                      if (isBoardPeek()) {
+                        openBoardCompanionFiles(boardPeekTarget()?.id ?? rid(), target.dir, target.path, line ?? 0);
+                        return;
+                      }
                       spawnFilesColumn(ws(), target.dir, target.path, line ?? 0);
                     }}
                     onOpenProjectFiles={(dir) => {
                       setZenFocusMode(false);
+                      if (isBoardPeek()) {
+                        openBoardCompanionFiles(boardPeekTarget()?.id ?? rid(), dir);
+                        return;
+                      }
                       spawnFilesColumn(ws(), dir);
                     }}
                     onOpenDiff={(dir) => {
                       setZenFocusMode(false);
+                      if (isBoardPeek()) {
+                        openBoardCompanionDiff(boardPeekTarget()?.id ?? rid(), dir);
+                        return;
+                      }
                       spawnDiffColumn(ws(), dir, col().id);
                     }}
                     onOpenPrColumn={(pr, dir) => {
@@ -8478,6 +9530,10 @@ function AppMain() {
                     onRunInTerminal={(cmd) => {
                       setZenFocusMode(false);
                       const dir = detail().run.worktree_path || detail().run.cwd || workspaceDirOf(ws()) || ".";
+                      if (isBoardPeek()) {
+                        void openBoardCompanionTerminal(boardPeekTarget()?.id ?? rid(), dir, cmd);
+                        return;
+                      }
                       void spawnTerminalColumn(ws(), dir, "", cmd);
                     }}
                     isCompareCandidate={Boolean(findCompareGroupForRun(rid()))}
@@ -8499,9 +9555,13 @@ function AppMain() {
                       setZenFocusMode(false);
                       spawnDraftColumn("quick", ws());
                     }}
-                    onSpawnSideChat={(prefill, turnCtx) =>
-                      spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "")
-                    }
+                    onSpawnSideChat={(prefill, turnCtx) => {
+                      if (isBoardPeek()) {
+                        openBoardCompanionSideChat(boardPeekTarget()?.id ?? rid(), prefill ?? "", turnCtx ?? "");
+                        return;
+                      }
+                      spawnSideChatForRun(rid(), prefill ?? "", ws(), turnCtx ?? "");
+                    }}
                     onSecondOpinion={(out, prm, prov) =>
                       void launchSecondOpinion(rid(), ws(), out, prm, prov)
                     }
@@ -8560,6 +9620,10 @@ function AppMain() {
                       if (parent) jumpToRun(parent);
                     }}
                     onOpenSubagentColumn={(subRunId) => {
+                      if (isBoardPeek()) {
+                        openBoardCompanionSubagent(boardPeekTarget()?.id ?? rid(), subRunId);
+                        return;
+                      }
                       // Pre-seed detailsMap from parent.children[] so the next chat column mounts at 0ms
                       const childSummary = detailsMap()[rid()]?.children?.find(
                         (c) => c.run.id === subRunId,
@@ -8791,7 +9855,13 @@ function AppMain() {
                     onBuiltinCommand={(cmd, arg) => executeSlashCommand(cmd, arg, rid(), ws())}
                     onClosePane={() => {
                       setZenFocusMode(false);
-                      closePane(col().id, rid(), ws());
+                      if (isBoardCompanion()) {
+                        closeBoardCompanion(false);
+                      } else if (isBoardPeek()) {
+                        closeBoardPeek(false);
+                      } else {
+                        closePane(col().id, rid(), ws());
+                      }
                     }}
                     onCancel={() =>
                       void api
@@ -9122,7 +10192,7 @@ function AppMain() {
     },
     ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
     workspaceDirOf, rememberWsModelPref, executeSlashCommand,
-    jumpToRun, focusRunById, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, goToWorkspace,
+    jumpToRun, focusRunById, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, homeViewMode, toggleHomeViewMode, goToWorkspace,
     switchWorkspacePalette: (ws) => {
       ensureWorkspaceRegistered(ws);
       setActiveWorkspace(ws);
@@ -9253,6 +10323,8 @@ function AppMain() {
           overviewClosing={overviewClosing()}
           homeFeedScope={homeFeedScope()}
           onToggleHomeFeedScope={toggleHomeFeedScope}
+          homeViewMode={homeViewMode()}
+          onToggleHomeViewMode={toggleHomeViewMode}
           altPeek={altPeek()}
           ctrlPeek={ctrlPeek()}
           connected={connected()}
@@ -9555,9 +10627,150 @@ function AppMain() {
               }}
             </Show>
             <div class="ws-strip-stage">
+            <Show when={isHomeWorkspace(activeWorkspace()) && homeViewMode() === "board"}>
+              <HomeKanbanBoard
+                runs={runs()}
+                drafts={drafts()}
+                columnsByWs={columnsByWs()}
+                workspaces={visibleWorkspaces()}
+                unreadRunIds={unreadRunIdSet()}
+                liveStatusById={liveStatusById()}
+                liveActivityById={liveActivityById()}
+                detailsMap={detailsMap()}
+                attachedCompanionsByParent={boardAttachedCompanions()}
+                nowMs={nowMs()}
+                selectedCardId={boardSelectedCardId()}
+                onSelectCard={(id) => setBoardSelectedCardId(id)}
+                peekTarget={boardPeekTarget()}
+                peekCompanion={boardPeekCompanion()}
+                peekFocusSlot={boardPeekFocusSlot()}
+                onOpenPeek={openBoardPeek}
+                onClosePeek={() => closeBoardPeek(true)}
+                onOpenCompanion={openBoardCompanion}
+                onFocusPeekSlot={focusBoardPeekSlot}
+                onCloseCompanion={(destroy) => closeBoardCompanion(Boolean(destroy))}
+                onDetachCompanion={detachBoardCompanion}
+                onSpawnCompanion={(kind) => void spawnBoardCompanion(kind)}
+                onCardContextMenu={openBoardCardContextMenu}
+                onJumpToWorkspace={(ws) => {
+                  setBoardPeekTarget(null);
+                  setBoardPeekCompanion(null);
+                  if (ws === HOME_WS) {
+                    setHomeViewModeValue("strip", false);
+                  } else {
+                    goToWorkspace(ws);
+                  }
+                }}
+                workspaceFilter={boardWorkspaceFilter()}
+                onWorkspaceFilterChange={(ws) => setBoardWorkspaceFilter(ws)}
+                onSwitchToStrip={() => setHomeViewModeValue("strip", false)}
+                onNewDraft={(ws) => spawnBoardDraft(ws)}
+                onLaunchDraft={(draftId) => launchBoardDraft(draftId)}
+                onDiscardDraft={(draftId) => discardBoardDraft(draftId)}
+                onRetargetDraft={(draftId, targetWs) => retargetBoardDraft(draftId, targetWs)}
+                onMoveRunWorkspace={(runId, fromWs, targetWs) =>
+                  moveRunToWorkspaceAction(runId, "", fromWs, targetWs)
+                }
+                onArchiveRun={(runId) => archiveBoardRun(runId)}
+                onRestoreRun={(runId) => restoreBoardRun(runId)}
+                onSnoozeRun={(run) => snoozeBoardRun(run)}
+                onWakeRun={(runId) => wakeBoardRun(runId)}
+                onApproveRun={(runId) => void approveRunGate(runId, false)}
+                onOpenInWorkspaceStrip={(card) => openBoardCardInStrip(card)}
+                renderRunPeek={(runId) => {
+                  const rec = () => runsById().get(runId);
+                  const runWs = () => (rec()?.workspace || HOME_WS).trim() || HOME_WS;
+                  const syntheticCol = (): StripColumn => ({
+                    id: "board-peek",
+                    runIds: [runId],
+                    activePane: 0,
+                    width: "half",
+                  });
+                  return renderColumnInner(
+                    syntheticCol,
+                    runWs,
+                    () => 0,
+                    () => 1,
+                    () => false,
+                    () => true,
+                  );
+                }}
+                renderCompanionPeek={(comp) => {
+                  if (comp.kind === "side_draft") {
+                    return (
+                      <Show when={drafts()[comp.id]}>
+                        {(draft) => {
+                          const draftWs = () =>
+                            (draft().workspace || HOME_WS).trim() || HOME_WS;
+                          return (
+                            <DraftPane
+                              draft={draft()}
+                              rid={comp.id}
+                              colId=""
+                              colWidth="half"
+                              ws={draftWs()}
+                              isFocusedPane={boardPeekFocusSlot() === "companion"}
+                              isZen={false}
+                              isBoardPeek={true}
+                              onLaunchDraft={() => launchBoardDraft(comp.id)}
+                              onRetargetDraft={(targetWs) => retargetBoardDraft(comp.id, targetWs)}
+                              onDiscardDraft={() => closeBoardCompanion(true)}
+                            />
+                          );
+                        }}
+                      </Show>
+                    );
+                  }
+                  const parentRec = () => runsById().get(comp.parentId);
+                  const compWs = () =>
+                    (runsById().get(comp.id)?.workspace || parentRec()?.workspace || HOME_WS).trim() || HOME_WS;
+                  const syntheticCol = (): StripColumn => ({
+                    id: "board-peek-companion",
+                    runIds: [comp.id],
+                    activePane: 0,
+                    width: "half",
+                  });
+                  return renderColumnInner(
+                    syntheticCol,
+                    compWs,
+                    () => 0,
+                    () => 1,
+                    () => false,
+                    () => true,
+                  );
+                }}
+                renderDraftPeek={(draftId) => (
+                  <Show when={drafts()[draftId]}>
+                    {(draft) => {
+                      const stripLoc = () => findDraftStripLoc(draftId);
+                      const draftWs = () =>
+                        (draft().workspace || stripLoc()?.ws || HOME_WS).trim() || HOME_WS;
+                      return (
+                        <DraftPane
+                          draft={draft()}
+                          rid={draftId}
+                          colId={stripLoc()?.colId ?? ""}
+                          colWidth="half"
+                          ws={draftWs()}
+                          isFocusedPane={true}
+                          isZen={false}
+                          isBoardPeek={true}
+                          onLaunchDraft={() => launchBoardDraft(draftId)}
+                          onRetargetDraft={(targetWs) => retargetBoardDraft(draftId, targetWs)}
+                          onQueueAndClose={() => closeBoardPeek(true)}
+                          onDiscardDraft={() => discardBoardDraft(draftId)}
+                        />
+                      );
+                    }}
+                  </Show>
+                )}
+              />
+            </Show>
             <For each={warmWorkspaces()} keyed={(w) => w}>
               {(stripWs) => {
-                const isWsActive = () => activeWorkspace() === stripWs();
+                const isWsActive = () =>
+                  activeWorkspace() === stripWs() &&
+                  !(isHomeWorkspace(stripWs()) && homeViewMode() === "board");
                 const wsCols = () => columnsForWorkspace(stripWs());
                 const wsFocusedId = () => {
                   const cols = wsCols();
@@ -9678,6 +10891,14 @@ function AppMain() {
                             </h2>
                           </div>
                           <div class="seg-group slim">
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              title="Switch Home to live Kanban Board view"
+                              onClick={() => setHomeViewModeValue("board", false)}
+                            >
+                              Board
+                            </button>
                             <button
                               type="button"
                               class={`seg-btn ${homeMode() === "conductor" ? "active" : ""}`}
@@ -10030,16 +11251,35 @@ function AppMain() {
             </div>
             </div>
 
-            {/* Whisper-quiet Floating Pill Minimap — hidden when single-column */}
+            {/* Whisper-quiet Floating Pill Minimap — hidden when single-column (except Home where Strip/Board toggle lives) */}
             <Show
               when={
                 !overviewMode() &&
                 !zenFocusMode() &&
-                activeColumns().length > 1
+                !isHomeBoardActive() &&
+                (activeColumns().length > 1 || isHomeWorkspace(activeWorkspace()))
               }
             >
               <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
                 <Show when={isHomeWorkspace(activeWorkspace())}>
+                  <div class="mini-home-scope" role="group" aria-label="Home layout mode">
+                    <button
+                      type="button"
+                      class="mini-scope-btn active"
+                      title="Home horizontal Strip layout"
+                      onClick={() => setHomeViewModeValue("strip", false)}
+                    >
+                      Strip
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-scope-btn"
+                      title="Switch Home to live Kanban Board view"
+                      onClick={() => setHomeViewModeValue("board", false)}
+                    >
+                      Board
+                    </button>
+                  </div>
                   <div class="mini-home-scope" role="group" aria-label="Home strip threads">
                     <button
                       type="button"

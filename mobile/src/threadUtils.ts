@@ -24,11 +24,26 @@ export interface ParsedAttachment {
   path?: string;
 }
 
+export type ParsedUserChip =
+  | { kind: "file"; path: string; label: string }
+  | { kind: "thread"; runId: string; title: string; workspace?: string }
+  | { kind: "attachment"; name: string; size?: string; path?: string; url?: string }
+  | { kind: "paste"; label: string; lines: number; content: string }
+  | { kind: "skill"; name: string; label: string }
+  | { kind: "command"; name: string; label: string };
+
 export interface MobileTurnDiffFile {
   path: string;
   added: number;
   removed: number;
   patch: string;
+}
+
+export interface NumberedDiffLine {
+  kind: "meta" | "hunk" | "add" | "del" | "ctx";
+  text: string;
+  oldNum: number | null;
+  newNum: number | null;
 }
 
 /** Parse a unified diff snapshot into per-file sections with line counts. */
@@ -74,6 +89,57 @@ export function parseTurnDiffFiles(diffText: string): MobileTurnDiffFile[] {
   return files;
 }
 
+/** Annotate a unified diff patch with old/new line numbers and semantic line kinds. */
+export function annotateDiffLines(patch: string, maxLines = 180): NumberedDiffLine[] {
+  if (!patch) return [];
+  const raw = patch.split("\n").slice(0, maxLines);
+  const out: NumberedDiffLine[] = [];
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+
+  for (const ln of raw) {
+    if (
+      ln.startsWith("diff --git ") ||
+      ln.startsWith("index ") ||
+      ln.startsWith("--- ") ||
+      ln.startsWith("+++ ") ||
+      ln.startsWith("new file ") ||
+      ln.startsWith("deleted file ")
+    ) {
+      out.push({ kind: "meta", text: ln, oldNum: null, newNum: null });
+      continue;
+    }
+    const hm = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(ln);
+    if (hm) {
+      oldLine = Number(hm[1]);
+      newLine = Number(hm[2]);
+      inHunk = true;
+      out.push({ kind: "hunk", text: ln, oldNum: null, newNum: null });
+      continue;
+    }
+    if (ln.startsWith("+")) {
+      out.push({ kind: "add", text: ln, oldNum: null, newNum: inHunk ? newLine : null });
+      if (inHunk) newLine += 1;
+    } else if (ln.startsWith("-")) {
+      out.push({ kind: "del", text: ln, oldNum: inHunk ? oldLine : null, newNum: null });
+      if (inHunk) oldLine += 1;
+    } else {
+      out.push({
+        kind: "ctx",
+        text: ln,
+        oldNum: inHunk ? oldLine : null,
+        newNum: inHunk ? newLine : null,
+      });
+      if (inHunk && !ln.startsWith("\\")) {
+        oldLine += 1;
+        newLine += 1;
+      }
+    }
+  }
+  return out;
+}
+
 /** Guard workspace file links against path traversal or escaping the workspace root. */
 export function validateWorkspaceFilePath(rawPath: string, workspaceRoot: string): string | null {
   const p = (rawPath || "").trim();
@@ -97,6 +163,60 @@ export function validateHtmlPreviewUrl(rawUrl: string): boolean {
   if (!s) return false;
   if (s.startsWith("/")) return !s.startsWith("//");
   return /^https?:\/\/[^\s]+$/i.test(s);
+}
+
+/**
+ * Parse a markdown link href pointing to a Duet / T3 thread or subagent
+ * (duet://thread/..., t3://thread/..., conversation://..., thread:..., subagent:..., or /?run=<id>).
+ */
+export function parseThreadRefHref(rawHref: string): string | null {
+  const href = (rawHref || "").trim();
+  if (!href) return null;
+  const m = /^(?:t3(?:code)?:\/\/thread\/|duet:\/\/(?:thread|run)\/|conversation:\/\/|thread:|subagent:)([^\s?#]+)/i.exec(
+    href,
+  );
+  if (m && m[1]) {
+    try {
+      return decodeURIComponent(m[1]).trim() || null;
+    } catch {
+      return m[1].trim() || null;
+    }
+  }
+  if (href.includes("run=")) {
+    try {
+      const u = new URL(href, "http://127.0.0.1:4321");
+      const runId = (u.searchParams.get("run") || "").trim();
+      if (runId) return runId;
+    } catch {}
+  }
+  return null;
+}
+
+/** Split text into alternating normal and search-highlighted segments (case-insensitive). */
+export function splitSearchHighlights(
+  text: string,
+  query: string,
+): Array<{ text: string; match: boolean }> {
+  if (!text) return [];
+  const q = (query || "").trim();
+  if (!q) return [{ text, match: false }];
+  const lower = text.toLowerCase();
+  const qLower = q.toLowerCase();
+  const out: Array<{ text: string; match: boolean }> = [];
+  let cursor = 0;
+  let idx = lower.indexOf(qLower, cursor);
+  while (idx >= 0) {
+    if (idx > cursor) {
+      out.push({ text: text.slice(cursor, idx), match: false });
+    }
+    out.push({ text: text.slice(idx, idx + q.length), match: true });
+    cursor = idx + q.length;
+    idx = lower.indexOf(qLower, cursor);
+  }
+  if (cursor < text.length) {
+    out.push({ text: text.slice(cursor), match: false });
+  }
+  return out;
 }
 
 /** Extract fenced markdown code blocks (including currently-unclosed ones) from a draft string. */
@@ -150,11 +270,24 @@ function uploadUrlFromSavedPath(p: string): string {
   return m ? `/api/uploads/${encodeURIComponent(m[1])}` : "";
 }
 
-const PARSE_USER_CACHE_MAX = 250;
-const parseUserTextCache = new Map<string, { text: string; images: ParsedAttachment[] }>();
+function readAttr(attrs: string, name: string): string {
+  const re = new RegExp(`\\b${name}="([^"]*)"`, "i");
+  const m = re.exec(attrs);
+  return m ? m[1] : "";
+}
 
-/** Strip injected system/context wrappers and extract image attachments from a user prompt. */
-export function parseUserTextAndImages(raw: string): { text: string; images: ParsedAttachment[] } {
+const PARSE_USER_CACHE_MAX = 250;
+const parseUserTextCache = new Map<
+  string,
+  { text: string; images: ParsedAttachment[]; chips: ParsedUserChip[] }
+>();
+
+/** Strip injected system/context wrappers and extract image attachments + interactive chips from a user prompt. */
+export function parseUserTextAndImages(raw: string): {
+  text: string;
+  images: ParsedAttachment[];
+  chips: ParsedUserChip[];
+} {
   const key = raw || "";
   const hit = parseUserTextCache.get(key);
   if (hit) {
@@ -163,6 +296,14 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
     return hit;
   }
   const images: ParsedAttachment[] = [];
+  const chips: ParsedUserChip[] = [];
+  const seenChipKeys = new Set<string>();
+  const pushChip = (chipKey: string, chip: ParsedUserChip) => {
+    if (seenChipKeys.has(chipKey)) return;
+    seenChipKeys.add(chipKey);
+    chips.push(chip);
+  };
+
   let cleaned = key
     .replace(/!?\[Attached image:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
       images.push({ name: name.trim(), url: url.trim() });
@@ -174,15 +315,76 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
       if (url) images.push({ name: name.trim(), url, path: p });
       return "";
     })
-    .replace(/\[Attached file "([^"]+)" \([^)]+\) saved at:\s*([^\]]+)\]/g, "")
-    .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, "")
-    .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
-    // Strip Duet / agent injected context & system wrapper tags so user bubbles only show human text
     .replace(
-      /<(?:duet_context|side_chat|referenced_thread|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|referenced_thread|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
+      /\[Attached file "([^"]+)" \(([^)]+)\) saved at:\s*([^\]]+)\]/g,
+      (_m, name: string, size: string, savedPath: string) => {
+        const cleanName = name.trim();
+        const p = savedPath.trim();
+        pushChip(`att:${cleanName}:${p}`, {
+          kind: "attachment",
+          name: cleanName,
+          size: size.trim(),
+          path: p,
+          url: uploadUrlFromSavedPath(p) || undefined,
+        });
+        return "";
+      },
+    )
+    .replace(/\[Attached file:\s*([^\]]+)\]\(([^)]+)\)/gi, (_m, name: string, url: string) => {
+      const cleanName = name.trim();
+      pushChip(`att:${cleanName}:${url}`, {
+        kind: "attachment",
+        name: cleanName,
+        url: url.trim(),
+      });
+      return "";
+    })
+    .replace(/!\[[^\]]*\]\(t3-context:\/\/[^)]+\)/gi, "")
+    .replace(/<file\b([^>]*)>[\s\S]*?<\/file>/gi, (_m, attrs: string) => {
+      const p = (readAttr(attrs, "path") || readAttr(attrs, "name")).trim();
+      if (p) {
+        const label = p.split("/").pop() || p;
+        pushChip(`file:${p}`, { kind: "file", path: p, label });
+      }
+      return "";
+    })
+    .replace(/<referenced_thread\b([^>]*)(?:\/>|>[\s\S]*?<\/referenced_thread>)/gi, (_m, attrs: string) => {
+      const runId = (readAttr(attrs, "id") || readAttr(attrs, "run_id")).trim();
+      const title = (readAttr(attrs, "title") || "Referenced thread").trim();
+      const workspace = readAttr(attrs, "workspace").trim() || undefined;
+      if (runId) {
+        pushChip(`thread:${runId}`, { kind: "thread", runId, title, workspace });
+      }
+      return "";
+    })
+    .replace(/<pasted_snippet\b[^>]*>([\s\S]*?)<\/pasted_snippet>/gi, (_m, body: string) => {
+      const content = body.replace(/^\n|\n$/g, "");
+      if (content.trim()) {
+        const lines = content.split("\n").length;
+        chips.push({
+          kind: "paste",
+          label: `Pasted · ${lines} ${lines === 1 ? "line" : "lines"}`,
+          lines,
+          content,
+        });
+      }
+      return "";
+    })
+    .replace(/<skill\b([^>]*)>[\s\S]*?<\/skill>/gi, (_m, attrs: string) => {
+      const name = readAttr(attrs, "name").trim();
+      if (name) pushChip(`skill:${name}`, { kind: "skill", name, label: `/${name}` });
+      return "";
+    })
+    .replace(/<command\b([^>]*)>[\s\S]*?<\/command>/gi, (_m, attrs: string) => {
+      const name = readAttr(attrs, "name").trim();
+      if (name) pushChip(`cmd:${name}`, { kind: "command", name, label: `/${name}` });
+      return "";
+    })
+    // Strip remaining Duet / agent injected context & system wrapper tags so user bubbles only show human text
+    .replace(
+      /<(?:duet_context|side_chat|git_diff|terminal_tail|open_prs|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|git_diff|terminal_tail|open_prs|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi,
       "",
     )
-    .replace(/<referenced_thread\b[^>]*\/>/gi, "")
     .replace(/<\/?USER_REQUEST>/gi, "")
     .replace(
       /<(?:command-message|command-name|command-args)\b[^>]*>([^<]*)<\/(?:command-message|command-name|command-args)>/gi,
@@ -195,7 +397,7 @@ export function parseUserTextAndImages(raw: string): { text: string; images: Par
     const end = cleaned.indexOf("</duet_context>");
     cleaned = end >= 0 ? cleaned.slice(end + "</duet_context>".length).trim() : "";
   }
-  const result = { text: cleaned, images };
+  const result = { text: cleaned, images, chips };
   if (key.length <= 24_000) {
     parseUserTextCache.set(key, result);
     if (parseUserTextCache.size > PARSE_USER_CACHE_MAX) {
@@ -251,6 +453,108 @@ export function formatInlinePillText(text: string): string {
   return `\u00A0${(text || "").replace(/ /g, "\u00A0")}\u00A0`;
 }
 
+export type PersistedBookmarksMap = Record<string, string[]>;
 
+const MAX_BOOKMARK_RUNS = 40;
 
+/** Parse persisted per-run step bookmarks JSON safely. */
+export function parseBookmarksMap(raw: string | null | undefined): PersistedBookmarksMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: PersistedBookmarksMap = {};
+    for (const [runId, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!runId || !Array.isArray(list)) continue;
+      const ids = list.filter((x): x is string => typeof x === "string" && x.length > 0);
+      if (ids.length > 0) out[runId] = Array.from(new Set(ids));
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
+/** Toggle a single step bookmark for a run, capping stored runs for SecureStore size safety. */
+export function toggleRunStepBookmark(
+  prev: PersistedBookmarksMap,
+  runId: string,
+  stepId: string,
+): PersistedBookmarksMap {
+  if (!runId || !stepId) return prev;
+  const cur = prev[runId] ?? [];
+  const exists = cur.includes(stepId);
+  const nextList = exists ? cur.filter((id) => id !== stepId) : [...cur, stepId];
+  const next: PersistedBookmarksMap = { ...prev };
+  if (nextList.length === 0) {
+    delete next[runId];
+  } else {
+    // Move updated run to the end so eviction drops oldest runs first
+    delete next[runId];
+    next[runId] = nextList;
+  }
+  const keys = Object.keys(next);
+  if (keys.length > MAX_BOOKMARK_RUNS) {
+    for (const k of keys.slice(0, keys.length - MAX_BOOKMARK_RUNS)) {
+      delete next[k];
+    }
+  }
+  return next;
+}
+
+/**
+ * Hysteresis for showing/hiding the floating jump-to-bottom / input-needed pill.
+ * Prevents single-threshold flicker while scrolling near the bottom of a thread.
+ */
+export function computeNextShowJumpBottom(
+  prevShow: boolean,
+  distFromBottom: number,
+  contentHeight: number,
+  layoutHeight: number,
+): boolean {
+  const canScroll = contentHeight > layoutHeight + 120;
+  if (!canScroll) return false;
+  if (prevShow) return distFromBottom > 90;
+  return distFromBottom > 180;
+}
+
+export interface StripAutoHideSample {
+  prevHidden: boolean;
+  y: number;
+  dy: number;
+  canScroll: boolean;
+  userDragging: boolean;
+  keyboardVisible: boolean;
+  now: number;
+  lastToggleAt: number;
+}
+
+/**
+ * Pure transition for auto-hiding the secondary workspace column strip during scroll.
+ * - Never pops back open solely because the user reached the bottom (where prompt cards sit).
+ * - Stays frozen while the software keyboard is open or during the post-toggle animation cooldown.
+ */
+export function computeNextStripAutoHidden(s: StripAutoHideSample): {
+  hidden: boolean;
+  toggled: boolean;
+} {
+  if (!s.canScroll || s.y < 24) {
+    if (s.prevHidden && s.now - s.lastToggleAt > 260) {
+      return { hidden: false, toggled: true };
+    }
+    return { hidden: s.prevHidden, toggled: false };
+  }
+  if (s.keyboardVisible) {
+    return { hidden: s.prevHidden, toggled: false };
+  }
+  if (!s.userDragging || s.now - s.lastToggleAt <= 320) {
+    return { hidden: s.prevHidden, toggled: false };
+  }
+  if (!s.prevHidden && s.dy > 28 && s.y > 96) {
+    return { hidden: true, toggled: true };
+  }
+  if (s.prevHidden && s.dy < -28) {
+    return { hidden: false, toggled: true };
+  }
+  return { hidden: s.prevHidden, toggled: false };
+}

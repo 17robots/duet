@@ -467,8 +467,12 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
   const [height, setHeight] = createSignal<number>(
     Math.max(48, Math.min(2600, initialHeightVal)),
   );
+  const [manualHeight, setManualHeight] = createSignal<number | null>(null);
+  const [resizingInline, setResizingInline] = createSignal(false);
   const [frameReady, setFrameReady] = createSignal<boolean>(Boolean(cachedHeight));
   const [expandedModal, setExpandedModal] = createSignal(false);
+  const [modalZoom, setModalZoom] = createSignal(100);
+  const [modalSplitSource, setModalSplitSource] = createSignal(false);
   const [copiedHtml, setCopiedHtml] = createSignal(false);
   const [pngState, setPngState] = createSignal<"idle" | "busy" | "done" | "err">("idle");
   const [reloadNonce, setReloadNonce] = createSignal(0);
@@ -602,7 +606,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
         const nextH = Number(d.height);
         if (Number.isFinite(nextH) && nextH >= 24) {
           const clamped = Math.max(48, Math.min(2600, Math.ceil(nextH)));
-          if (Math.abs(clamped - height()) >= 3) {
+          if (manualHeight() === null && Math.abs(clamped - height()) >= 3) {
             setHeight(clamped);
             const ck = cacheKey();
             if (ck) setBoundedMap(htmlHeightCache, ck, clamped, MAX_HTML_HEIGHT_CACHE);
@@ -834,9 +838,42 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                   sandbox="allow-scripts"
                   referrerpolicy="no-referrer"
                   srcdoc={srcDoc()}
-                  style={{ height: `${height()}px` }}
+                  style={{
+                    height: `${manualHeight() ?? height()}px`,
+                    "pointer-events": resizingInline() ? "none" : "auto",
+                  }}
                   onLoad={() => setFrameReady(true)}
                 />
+                <div
+                  class={`html-resize-handle ${resizingInline() ? "is-active" : ""}`}
+                  title={
+                    manualHeight() !== null
+                      ? "Drag to resize height · Double-click to reset auto-height"
+                      : "Drag to resize height"
+                  }
+                  onDblClick={() => setManualHeight(null)}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    const startY = e.clientY;
+                    const startH = manualHeight() ?? height();
+                    setResizingInline(true);
+                    const onMove = (me: PointerEvent) => {
+                      const next = Math.max(120, Math.min(1800, Math.round(startH + (me.clientY - startY))));
+                      setManualHeight(next);
+                    };
+                    const onUp = () => {
+                      setResizingInline(false);
+                      window.removeEventListener("pointermove", onMove);
+                      window.removeEventListener("pointerup", onUp);
+                      window.removeEventListener("pointercancel", onUp);
+                    };
+                    window.addEventListener("pointermove", onMove);
+                    window.addEventListener("pointerup", onUp);
+                    window.addEventListener("pointercancel", onUp);
+                  }}
+                >
+                  <span class="html-resize-pill" />
+                </div>
               </div>
             </Show>
           </Show>
@@ -863,6 +900,39 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                 <button
                   type="button"
                   class="mini-btn"
+                  title="Zoom out"
+                  onClick={() => setModalZoom((z) => Math.max(50, z - 15))}
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Reset zoom to 100%"
+                  onClick={() => setModalZoom(100)}
+                  style="min-width:44px;text-align:center;"
+                >
+                  {modalZoom()}%
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
+                  title="Zoom in"
+                  onClick={() => setModalZoom((z) => Math.min(200, z + 15))}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  class={`mini-btn ${modalSplitSource() ? "active" : ""}`}
+                  title="Toggle side-by-side HTML source"
+                  onClick={() => setModalSplitSource((v) => !v)}
+                >
+                  Source
+                </button>
+                <button
+                  type="button"
+                  class="mini-btn"
                   disabled={pngState() === "busy"}
                   onClick={() => void copyPngSnapshot()}
                 >
@@ -879,17 +949,41 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                   Close
                 </button>
               </div>
-              <div class="html-modal-body">
-                <iframe
-                  ref={(el) => {
-                    modalIframeRef = el;
-                  }}
-                  class="html-modal-iframe"
-                  title={props.title || "Interactive HTML"}
-                  sandbox="allow-scripts"
-                  referrerpolicy="no-referrer"
-                  srcdoc={modalSrcDoc()}
-                />
+              <div class={`html-modal-body ${modalSplitSource() ? "is-split" : ""}`}>
+                <div class="html-modal-canvas-wrap">
+                  <div
+                    class="html-modal-zoom-stage"
+                    style={
+                      modalZoom() === 100
+                        ? "width:100%;height:100%;"
+                        : `width:${Math.round(10000 / modalZoom())}%;height:${Math.round(10000 / modalZoom())}%;transform:scale(${modalZoom() / 100});transform-origin:0 0;`
+                    }
+                  >
+                    <iframe
+                      ref={(el) => {
+                        modalIframeRef = el;
+                      }}
+                      class="html-modal-iframe"
+                      title={props.title || "Interactive HTML"}
+                      sandbox="allow-scripts"
+                      referrerpolicy="no-referrer"
+                      srcdoc={modalSrcDoc()}
+                    />
+                  </div>
+                </div>
+                <Show when={modalSplitSource()}>
+                  <div class="html-modal-source-pane">
+                    <div class="html-modal-source-bar">
+                      <span>HTML Source</span>
+                      <button type="button" class="mini-btn" onClick={copySource}>
+                        {copiedHtml() ? "Copied ✓" : "Copy"}
+                      </button>
+                    </div>
+                    <pre class="md-code-pre html-modal-source-pre">
+                      <code>{rawSource()}</code>
+                    </pre>
+                  </div>
+                </Show>
               </div>
             </div>
           </div>

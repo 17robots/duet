@@ -17,6 +17,11 @@ export interface DraftPaneProps {
   ws: string;
   isFocusedPane: boolean;
   isZen: boolean;
+  isBoardPeek?: boolean;
+  onLaunchDraft?: () => void;
+  onRetargetDraft?: (targetWs: string) => void;
+  onQueueAndClose?: () => void;
+  onDiscardDraft?: () => void;
 }
 
 export function DraftPane(props: DraftPaneProps) {
@@ -38,7 +43,13 @@ export function DraftPane(props: DraftPaneProps) {
   };
   const updateDraft = (updater: (prev: DraftState) => DraftState) =>
     app.setDrafts((p) => (p[props.rid] ? { ...p, [props.rid]: updater(p[props.rid]) } : p));
-  const launch = () => void app.launchDraftInPlace(props.colId, props.rid, props.ws);
+  const launch = () => {
+    if (props.onLaunchDraft) {
+      props.onLaunchDraft();
+    } else {
+      void app.launchDraftInPlace(props.colId, props.rid, props.ws);
+    }
+  };
 
   const toggleRaceMode = () => {
     const presets = app.comparePresets();
@@ -91,7 +102,7 @@ export function DraftPane(props: DraftPaneProps) {
     >
       <header class={`tp-header ${projMenuOpen() ? "has-menu" : ""}`}>
         <div class="tp-header-left">
-          <Show when={!props.isZen}>
+          <Show when={!props.isZen && !props.isBoardPeek}>
             <span
               class="tp-drag-grip"
               title="Drag to reorder or drop onto a workspace"
@@ -146,7 +157,7 @@ export function DraftPane(props: DraftPaneProps) {
               </>
             )}
           </Show>
-          <Show when={isHome() || projMenuOpen() || hasCustomCwd()}>
+          <Show when={props.isBoardPeek || isHome() || projMenuOpen() || hasCustomCwd()}>
           <div class="menu-anchor">
             <button
               type="button"
@@ -205,7 +216,11 @@ export function DraftPane(props: DraftPaneProps) {
                         class="menu-row"
                         onClick={() => {
                           app.setDraftProjMenuId(null);
-                          app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs());
+                          if (props.onRetargetDraft) {
+                            props.onRetargetDraft(targetWs());
+                          } else {
+                            app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs());
+                          }
                         }}
                       >
                         <span class="menu-glyph">
@@ -237,7 +252,7 @@ export function DraftPane(props: DraftPaneProps) {
               Race
             </button>
           </Show>
-          <Show when={!props.isZen}>
+          <Show when={!props.isZen && !props.isBoardPeek}>
             <button
               type="button"
               class="icon-btn tp-hover-only"
@@ -247,15 +262,17 @@ export function DraftPane(props: DraftPaneProps) {
               —
             </button>
           </Show>
-          <button
-            type="button"
-            class={`icon-btn tp-hover-only ${props.isZen ? "active" : ""}`}
-            title="Toggle focus mode (Alt+F)"
-            onClick={() => app.setZenFocusMode((v) => !v)}
-          >
-            {props.isZen ? "⤡" : "⤢"}
-          </button>
-          <Show when={!props.isZen}>
+          <Show when={!props.isBoardPeek}>
+            <button
+              type="button"
+              class={`icon-btn tp-hover-only ${props.isZen ? "active" : ""}`}
+              title="Toggle focus mode (Alt+F)"
+              onClick={() => app.setZenFocusMode((v) => !v)}
+            >
+              {props.isZen ? "⤡" : "⤢"}
+            </button>
+          </Show>
+          <Show when={!props.isZen && !props.isBoardPeek}>
             <button
               type="button"
               class="icon-btn tp-hover-only"
@@ -279,6 +296,16 @@ export function DraftPane(props: DraftPaneProps) {
               ×
             </button>
           </Show>
+          <Show when={props.isBoardPeek && props.onDiscardDraft}>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Discard queued draft"
+              onClick={() => props.onDiscardDraft?.()}
+            >
+              Discard
+            </button>
+          </Show>
         </div>
       </header>
 
@@ -297,6 +324,11 @@ export function DraftPane(props: DraftPaneProps) {
                   <div class="empty-chat-sub">
                     {isHome() ? "Home · no project" : `/${props.ws}`}
                   </div>
+                  <Show when={props.isBoardPeek}>
+                    <div class="kb-draft-hint">
+                      Type a prompt to <strong>Send now</strong>, or press <kbd>Esc</kbd> to save it in <strong>Queued</strong> for later.
+                    </div>
+                  </Show>
                 </div>
               }
             >
@@ -538,6 +570,17 @@ export function DraftPane(props: DraftPaneProps) {
               }
               onError={(msg) => app.showToast(msg)}
             />
+            <Show when={props.isBoardPeek && props.onQueueAndClose}>
+              <button
+                type="button"
+                class="composer-pill quiet kb-queue-save-btn"
+                disabled={props.draft.launching}
+                title="Save in Queued column without sending yet (Esc)"
+                onClick={() => props.onQueueAndClose?.()}
+              >
+                Queue
+              </button>
+            </Show>
             <button
               type="submit"
               class="send-btn primary"

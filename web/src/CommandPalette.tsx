@@ -37,6 +37,8 @@ export interface CommandPaletteProps {
   onGoHome?: () => void;
   homeFeedScope?: "live" | "all";
   onToggleHomeFeedScope?: () => void;
+  homeViewMode?: "strip" | "board";
+  onToggleHomeViewMode?: () => void;
   onToggleCollapse?: () => void;
   onQuickLaunch?: () => void;
   onOpenProjectCreator?: () => void;
@@ -322,6 +324,26 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onToggleHomeFeedScope?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleHomeViewMode
+        ? [
+            {
+              id: "act-toggle-home-view-mode",
+              group: "Actions",
+              title:
+                props.homeViewMode === "board"
+                  ? "Home: Switch to Horizontal Strip"
+                  : "Home: Switch to Kanban Board",
+              sub:
+                props.homeViewMode === "board"
+                  ? "Return Home to the scrollable horizontal thread strip"
+                  : "View all threads across workspaces as live auto-moving Kanban columns with side-peek chat",
+              run: () => {
+                props.onClose();
+                props.onToggleHomeViewMode?.();
               },
             },
           ]

@@ -17,7 +17,12 @@ import { duetApi } from "./api";
 import { ConnectionsImportPanel } from "./ConnectionsImportPanel";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { SecretsVaultPanel } from "./SecretsVaultPanel";
-import { MONO_FONT, useTheme } from "./theme";
+import {
+  MOBILE_THEME_LIST,
+  MONO_FONT,
+  type ReadingDensity,
+  useTheme,
+} from "./theme";
 import { ChipPill, SheetHeader } from "./ui";
 import { UsagePanel } from "./UsagePanel";
 import { WorkflowsPanel } from "./WorkflowsPanel";
@@ -70,7 +75,15 @@ export function ControlsModal({
   onRunTriggered,
   onImported,
 }: ControlsModalProps) {
-  const { theme } = useTheme();
+  const {
+    theme,
+    themeId,
+    setThemeId,
+    density,
+    setDensity,
+    toolVisibility,
+    setToolVisibility,
+  } = useTheme();
   const [activeTab, setActiveTab] = useState<ControlsTab>(initialTab);
   useEffect(() => {
     setActiveTab(initialTab);
@@ -361,6 +374,71 @@ export function ControlsModal({
         </View>
       ) : (
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+          {/* Section 0: Mobile Reading & Display */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>MOBILE READING &amp; DISPLAY</Text>
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
+            <View>
+              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Theme</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                {MOBILE_THEME_LIST.map((t) => (
+                  <ChipPill
+                    key={t.id}
+                    label={t.name}
+                    active={themeId === t.id}
+                    size="sm"
+                    haptic
+                    style={{ borderRadius: 8, paddingVertical: 5 }}
+                    onPress={() => setThemeId(t.id)}
+                  />
+                ))}
+              </ScrollView>
+            </View>
+            <View>
+              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Text Size &amp; Density</Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                {(
+                  [
+                    { id: "compact", label: "Compact" },
+                    { id: "default", label: "Default" },
+                    { id: "large", label: "Large" },
+                  ] as ReadonlyArray<{ id: ReadingDensity; label: string }>
+                ).map((opt) => (
+                  <ChipPill
+                    key={opt.id}
+                    label={opt.label}
+                    active={density === opt.id}
+                    size="sm"
+                    haptic
+                    style={{ borderRadius: 8, paddingVertical: 5 }}
+                    onPress={() => setDensity(opt.id)}
+                  />
+                ))}
+              </View>
+            </View>
+            <View>
+              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Tool Activity Display</Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                {(
+                  [
+                    { id: "all", label: "All tools" },
+                    { id: "hide_ok", label: "Hide OK" },
+                    { id: "zen", label: "Zen" },
+                  ] as const
+                ).map((opt) => (
+                  <ChipPill
+                    key={opt.id}
+                    label={opt.label}
+                    active={toolVisibility === opt.id}
+                    size="sm"
+                    haptic
+                    style={{ borderRadius: 8, paddingVertical: 5 }}
+                    onPress={() => setToolVisibility(opt.id)}
+                  />
+                ))}
+              </View>
+            </View>
+          </View>
+
           {/* Section 1: Permissions & Safety */}
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>PERMISSIONS &amp; SAFETY</Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>

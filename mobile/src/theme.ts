@@ -1,3 +1,4 @@
+import type { ActivityVisibilityMode } from "@duet/core/activity";
 import * as SecureStore from "expo-secure-store";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
@@ -16,6 +17,76 @@ export type MobileThemeId =
   | "rose-pine"
   | "nord"
   | "paper";
+
+export type ReadingDensity = "compact" | "default" | "large";
+
+export interface ReadingScale {
+  density: ReadingDensity;
+  bodySize: number;
+  bodyLineHeight: number;
+  userSize: number;
+  userLineHeight: number;
+  codeSize: number;
+  codeLineHeight: number;
+  h1Size: number;
+  h2Size: number;
+  h3Size: number;
+  quoteSize: number;
+  quoteLineHeight: number;
+  turnGap: number;
+  blockGap: number;
+}
+
+export const READING_SCALES: Record<ReadingDensity, ReadingScale> = {
+  compact: {
+    density: "compact",
+    bodySize: 13.5,
+    bodyLineHeight: 19.5,
+    userSize: 13,
+    userLineHeight: 18.5,
+    codeSize: 11.2,
+    codeLineHeight: 16.5,
+    h1Size: 16,
+    h2Size: 14.5,
+    h3Size: 13.5,
+    quoteSize: 12.5,
+    quoteLineHeight: 18,
+    turnGap: 11,
+    blockGap: 6,
+  },
+  default: {
+    density: "default",
+    bodySize: 14.5,
+    bodyLineHeight: 22,
+    userSize: 14,
+    userLineHeight: 20,
+    codeSize: 12,
+    codeLineHeight: 18,
+    h1Size: 17,
+    h2Size: 15.5,
+    h3Size: 14.5,
+    quoteSize: 13.5,
+    quoteLineHeight: 20,
+    turnGap: 14,
+    blockGap: 8,
+  },
+  large: {
+    density: "large",
+    bodySize: 16,
+    bodyLineHeight: 24.5,
+    userSize: 15.5,
+    userLineHeight: 22.5,
+    codeSize: 13,
+    codeLineHeight: 19.5,
+    h1Size: 19,
+    h2Size: 17,
+    h3Size: 16,
+    quoteSize: 15,
+    quoteLineHeight: 22.5,
+    turnGap: 17,
+    blockGap: 10,
+  },
+};
 
 export interface ThemePalette {
   id: MobileThemeId;
@@ -43,6 +114,13 @@ export interface ThemePalette {
   warnBg: string;
   err: string;
   errBg: string;
+  synKeyword: string;
+  synString: string;
+  synNumber: string;
+  synComment: string;
+  synType: string;
+  synFunc: string;
+  synPunct: string;
 }
 
 export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
@@ -72,6 +150,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(251, 191, 36, 0.12)",
     err: "#f87171",
     errBg: "rgba(248, 113, 113, 0.12)",
+    synKeyword: "#c084fc",
+    synString: "#86efac",
+    synNumber: "#fdba74",
+    synComment: "#64748b",
+    synType: "#67e8f9",
+    synFunc: "#93c5fd",
+    synPunct: "#94a3b8",
   },
   obsidian: {
     id: "obsidian",
@@ -99,6 +184,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(251, 191, 36, 0.12)",
     err: "#fb7185",
     errBg: "rgba(251, 113, 133, 0.12)",
+    synKeyword: "#c4b5fd",
+    synString: "#6ee7b7",
+    synNumber: "#fcd34d",
+    synComment: "#64748b",
+    synType: "#67e8f9",
+    synFunc: "#7dd3fc",
+    synPunct: "#9ca3af",
   },
   "tokyo-night": {
     id: "tokyo-night",
@@ -126,6 +218,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(224, 175, 104, 0.12)",
     err: "#f7768e",
     errBg: "rgba(247, 118, 142, 0.12)",
+    synKeyword: "#bb9af7",
+    synString: "#9ece6a",
+    synNumber: "#ff9e64",
+    synComment: "#565f89",
+    synType: "#2ac3de",
+    synFunc: "#7aa2f7",
+    synPunct: "#89ddff",
   },
   catppuccin: {
     id: "catppuccin",
@@ -153,6 +252,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(249, 226, 175, 0.12)",
     err: "#f38ba8",
     errBg: "rgba(243, 139, 168, 0.12)",
+    synKeyword: "#cba6f7",
+    synString: "#a6e3a1",
+    synNumber: "#fab387",
+    synComment: "#6c7086",
+    synType: "#94e2d5",
+    synFunc: "#89b4fa",
+    synPunct: "#9399b2",
   },
   "rose-pine": {
     id: "rose-pine",
@@ -180,6 +286,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(246, 193, 119, 0.14)",
     err: "#eb6f92",
     errBg: "rgba(235, 111, 146, 0.15)",
+    synKeyword: "#c4a7e7",
+    synString: "#f6c177",
+    synNumber: "#ebbcba",
+    synComment: "#6e6a86",
+    synType: "#9ccfd8",
+    synFunc: "#31748f",
+    synPunct: "#908caa",
   },
   nord: {
     id: "nord",
@@ -207,6 +320,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(235, 203, 139, 0.14)",
     err: "#bf616a",
     errBg: "rgba(191, 97, 106, 0.16)",
+    synKeyword: "#81a1c1",
+    synString: "#a3be8c",
+    synNumber: "#b48ead",
+    synComment: "#616e88",
+    synType: "#8fbcbb",
+    synFunc: "#88c0d0",
+    synPunct: "#81a1c1",
   },
   paper: {
     id: "paper",
@@ -234,6 +354,13 @@ export const MOBILE_THEMES: Record<MobileThemeId, ThemePalette> = {
     warnBg: "rgba(217, 119, 6, 0.1)",
     err: "#dc2626",
     errBg: "rgba(220, 38, 38, 0.1)",
+    synKeyword: "#7c3aed",
+    synString: "#047857",
+    synNumber: "#c2410c",
+    synComment: "#64748b",
+    synType: "#0369a1",
+    synFunc: "#1d4ed8",
+    synPunct: "#475569",
   },
 };
 
@@ -251,30 +378,52 @@ export const MOBILE_THEME_LIST: ThemePalette[] = [
 export const COLORS: ThemePalette = MOBILE_THEMES.codex;
 
 const THEME_KEY = "duet.mobile.theme.v1";
+const DENSITY_KEY = "duet.mobile.density.v1";
+const TOOL_VIS_KEY = "duet.mobile.toolVis.v1";
 
 interface ThemeCtxValue {
   theme: ThemePalette;
   themeId: MobileThemeId;
   setThemeId: (id: MobileThemeId) => void;
+  density: ReadingDensity;
+  readingScale: ReadingScale;
+  setDensity: (d: ReadingDensity) => void;
+  toolVisibility: ActivityVisibilityMode;
+  setToolVisibility: (m: ActivityVisibilityMode) => void;
 }
 
 const ThemeCtx = createContext<ThemeCtxValue>({
   theme: MOBILE_THEMES.codex,
   themeId: "codex",
   setThemeId: () => {},
+  density: "default",
+  readingScale: READING_SCALES.default,
+  setDensity: () => {},
+  toolVisibility: "all",
+  setToolVisibility: () => {},
 });
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [themeId, setThemeIdState] = useState<MobileThemeId>("codex");
+  const [density, setDensityState] = useState<ReadingDensity>("default");
+  const [toolVisibility, setToolVisibilityState] = useState<ActivityVisibilityMode>("all");
 
   useEffect(() => {
-    void SecureStore.getItemAsync(THEME_KEY)
-      .then((saved) => {
-        if (saved && saved in MOBILE_THEMES) {
-          setThemeIdState(saved as MobileThemeId);
-        }
-      })
-      .catch(() => {});
+    void Promise.all([
+      SecureStore.getItemAsync(THEME_KEY).catch(() => null),
+      SecureStore.getItemAsync(DENSITY_KEY).catch(() => null),
+      SecureStore.getItemAsync(TOOL_VIS_KEY).catch(() => null),
+    ]).then(([savedTheme, savedDensity, savedToolVis]) => {
+      if (savedTheme && savedTheme in MOBILE_THEMES) {
+        setThemeIdState(savedTheme as MobileThemeId);
+      }
+      if (savedDensity === "compact" || savedDensity === "default" || savedDensity === "large") {
+        setDensityState(savedDensity);
+      }
+      if (savedToolVis === "all" || savedToolVis === "hide_ok" || savedToolVis === "zen") {
+        setToolVisibilityState(savedToolVis);
+      }
+    });
   }, []);
 
   const setThemeId = useCallback((id: MobileThemeId) => {
@@ -282,9 +431,28 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     void SecureStore.setItemAsync(THEME_KEY, id).catch(() => {});
   }, []);
 
+  const setDensity = useCallback((d: ReadingDensity) => {
+    setDensityState(d);
+    void SecureStore.setItemAsync(DENSITY_KEY, d).catch(() => {});
+  }, []);
+
+  const setToolVisibility = useCallback((m: ActivityVisibilityMode) => {
+    setToolVisibilityState(m);
+    void SecureStore.setItemAsync(TOOL_VIS_KEY, m).catch(() => {});
+  }, []);
+
   const ctxValue = useMemo(
-    () => ({ theme: MOBILE_THEMES[themeId], themeId, setThemeId }),
-    [themeId, setThemeId],
+    () => ({
+      theme: MOBILE_THEMES[themeId],
+      themeId,
+      setThemeId,
+      density,
+      readingScale: READING_SCALES[density],
+      setDensity,
+      toolVisibility,
+      setToolVisibility,
+    }),
+    [themeId, setThemeId, density, setDensity, toolVisibility, setToolVisibility],
   );
 
   return React.createElement(ThemeCtx.Provider, { value: ctxValue }, children);

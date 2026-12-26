@@ -1619,7 +1619,10 @@ export function ThreadPane(props: ThreadPaneProps) {
         if (performance.now() < userScrollIntentUntil) return;
         if (isSpringScrolling(streamRef, "top")) return;
         if (stickBottom() && streamRef.clientHeight > 0) {
-          schedulePinBottom();
+          // ResizeObserver runs pre-paint in the current frame; pin synchronously so
+          // growing prose, live activity peek lines, or task card height changes never
+          // paint a 1-frame misaligned scroll jump before snapping to the bottom.
+          pinStreamToBottom();
         }
       });
       ro.observe(streamInnerRef);
@@ -4996,7 +4999,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       projectFree={props.projectFree}
                       onRewind={(opId) => props.onRewind(opId)}
                       onCommit={() => void openShipDrawer()}
-                      onOpenFile={(path) => props.onOpenFileRef?.(path, 0)}
+                      onOpenFile={(path, line) => props.onOpenFileRef?.(path, line ?? 0)}
                       onOpenDiff={
                         props.onOpenDiff
                           ? () => props.onOpenDiff?.(run().worktree_path || run().cwd || ".")

@@ -1,10 +1,5 @@
-import {
-  formatClockTime,
-  formatFriendlyToolSummary,
-  summarizeActivityNatural,
-} from "@duet/core/activity";
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -20,8 +15,10 @@ import {
   Text,
   View,
 } from "react-native";
+import { ActivityDrawer, formatDuration } from "./ActivityDrawer";
 import { type AuthImageSource, authImageSource } from "./api";
-import { lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
+import { HORIZONTAL_SWIPE_LOCK_PROPS, MarkdownView, type MarkdownTableData } from "./MarkdownView";
+import { MobileHtmlRenderCard, type MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
 import { MobilePromptCard } from "./MobilePromptCard";
 import { extractProposedPlan, ProposedPlanCard } from "./ProposedPlanCard";
 import {
@@ -33,26 +30,29 @@ import {
   prStateLabel,
   usePrInspect,
 } from "./prUtils";
-import { MONO_FONT, useTheme } from "./theme";
+import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import {
+  annotateDiffLines,
   isMobileToolApprovalPrompt,
-  normalizeMobileActivityTimeline,
   parseTurnDiffFiles,
   parseUserTextAndImages,
   resolveStepUserPrompt,
+  splitSearchHighlights,
   summarizeMobileApproval,
-  type MobileActivityItem,
   type MobileTurnDiffFile,
   type ParsedAttachment,
+  type ParsedUserChip,
 } from "./threadUtils";
 export {
+  formatDuration,
   isMobileToolApprovalPrompt,
   MobilePromptCard,
   parseUserTextAndImages,
   summarizeMobileApproval,
   type ParsedAttachment,
+  type ParsedUserChip,
 };
-import { pressStyle, PulseDot, ShimmerText } from "./ui";
+import { animateLayoutEase, pressStyle } from "./ui";
 import type {
   EventRecord,
   PairedHost,
@@ -65,6 +65,16 @@ export interface HtmlRenderCardItem {
   id: string;
   title: string;
   url: string;
+  height?: number;
+}
+
+export interface TurnActionTarget {
+  role: "user" | "assistant";
+  step: StepRecord;
+  prevStepId: string;
+  text: string;
+  bookmarked: boolean;
+  speaking: boolean;
 }
 
 const detailPrsMemo = new WeakMap<RunDetailResponse, PrReference[]>();
@@ -81,25 +91,16 @@ export function hasRichMarkdown(text: string): boolean {
   if (!text) return false;
   if (/(?:^|\n)\s*```/.test(text)) return true;
   if (/(?:^|\n)\s*(?:[-*+]|\d+\.)\s+\S/.test(text)) return true;
-  if (/(?:^|\n)\s*(?:#{1,4}|>)\s+\S/.test(text)) return true;
+  if (/(?:^|\n)\s*(?:#{1,6}|>)\s+\S/.test(text)) return true;
   if (/`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/.test(text)) return true;
   if (/(?:^|[\s(])\*[^\s*\n][^*\n]*\*(?=[\s).,!?:;]|$)/.test(text)) return true;
   if (/\[[^\]\n]+\]\(https?:\/\/[^)\n]+\)/.test(text)) return true;
   return false;
 }
 
-export function formatDuration(startMs: number, endMs: number): string {
-  if (!startMs) return "";
-  const diff = Math.max(0, (endMs > 0 ? endMs : Date.now()) - startMs);
-  const secs = Math.floor(diff / 1000);
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  return `${mins}m ${secs % 60}s`;
-}
-
-const EMPTY_NORM_ACTS: MobileActivityItem[] = [];
-const EMPTY_DIFF_FILES: MobileTurnDiffFile[] = [];
 const EMPTY_PROMPTS: RunPromptRecord[] = [];
+const LONG_USER_CHAR_LIMIT = 650;
+const LONG_USER_LINE_LIMIT = 10;
 
 const InlinePrCard = memo(function InlinePrCard({
   host,
@@ -203,6 +204,279 @@ const InlinePrCard = memo(function InlinePrCard({
   );
 });
 
+const TurnDiffFileRow = memo(function TurnDiffFileRow({
+  file,
+  isFileOpen,
+  onToggleFile,
+  onOpenFile,
+  theme,
+  addBg,
+  delBg,
+  hunkBg,
+}: {
+  file: MobileTurnDiffFile;
+  isFileOpen: boolean;
+  onToggleFile: (path: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  theme: ThemePalette;
+  addBg: string;
+  delBg: string;
+  hunkBg: string;
+}) {
+  const numbered = useMemo(
+    () => (isFileOpen ? annotateDiffLines(file.patch, 160) : []),
+    [file.patch, isFileOpen],
+  );
+  const canOpenFile = Boolean(onOpenFile && file.path && file.path !== "changes.patch");
+
+  return (
+    <View
+      style={[styles.diffFileBlock, { borderColor: theme.border, backgroundColor: theme.bgCode }]}
+    >
+      <View style={styles.diffFileBar}>
+        <Pressable
+          style={styles.diffFileToggle}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            animateLayoutEase(180);
+            onToggleFile(file.path);
+          }}
+        >
+          <Text style={{ color: theme.textDim, fontSize: 10 }}>
+            {isFileOpen ? "▾" : "▸"}
+          </Text>
+          <Text
+            style={[styles.diffFilePath, { color: theme.textSoft }]}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {file.path}
+          </Text>
+          <Text style={[styles.diffFileChipNum, { color: theme.ok }]}>+{file.added}</Text>
+          <Text style={[styles.diffFileChipNum, { color: theme.err }]}>-{file.removed}</Text>
+        </Pressable>
+        {canOpenFile && (
+          <Pressable
+            hitSlop={6}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onOpenFile?.(file.path, 1);
+            }}
+            style={[styles.diffOpenBtn, { borderColor: theme.border }]}
+          >
+            <Text style={{ fontSize: 10.5, fontWeight: "600", color: theme.accent }}>
+              Open
+            </Text>
+          </Pressable>
+        )}
+      </View>
+
+      {isFileOpen && (
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          directionalLockEnabled
+          bounces={Platform.OS === "ios"}
+          decelerationRate="normal"
+          showsHorizontalScrollIndicator
+          indicatorStyle={theme.mode === "light" ? "black" : "white"}
+          style={{ flexGrow: 0, flexShrink: 0, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border }}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
+        >
+          <View style={{ paddingVertical: 4, minWidth: "100%" }}>
+            {numbered.map((ln, idx) => {
+              const rowBg =
+                ln.kind === "add"
+                  ? addBg
+                  : ln.kind === "del"
+                    ? delBg
+                    : ln.kind === "hunk"
+                      ? hunkBg
+                      : "transparent";
+              const txtCol =
+                ln.kind === "add"
+                  ? theme.ok
+                  : ln.kind === "del"
+                    ? theme.err
+                    : ln.kind === "hunk"
+                      ? theme.accent
+                      : ln.kind === "meta"
+                        ? theme.textDim
+                        : theme.textSoft;
+              return (
+                <View
+                  key={idx}
+                  style={[styles.diffLineRow, { backgroundColor: rowBg }]}
+                >
+                  <Text style={[styles.diffLineNum, { color: theme.textDim }]}>
+                    {ln.oldNum ?? ""}
+                  </Text>
+                  <Text style={[styles.diffLineNum, { color: theme.textDim }]}>
+                    {ln.newNum ?? ""}
+                  </Text>
+                  <Text
+                    selectable
+                    style={[styles.diffLineTxt, { color: txtCol }]}
+                  >
+                    {ln.text || " "}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        </ScrollView>
+      )}
+    </View>
+  );
+});
+
+const TurnDiffCard = memo(function TurnDiffCard({
+  diffSnapshot,
+  opId,
+  onOpenFile,
+  onRewindCheckpoint,
+  onOpenDiff,
+}: {
+  diffSnapshot: string;
+  opId?: string;
+  onOpenFile?: (path: string, line?: number) => void;
+  onRewindCheckpoint?: (opId: string) => void;
+  onOpenDiff?: () => void;
+}) {
+  const { theme } = useTheme();
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const handleToggleFile = useCallback((path: string) => {
+    setExpandedFile((cur) => (cur === path ? null : path));
+  }, []);
+
+  const files = useMemo<MobileTurnDiffFile[]>(
+    () => parseTurnDiffFiles(diffSnapshot),
+    [diffSnapshot],
+  );
+
+  const totals = useMemo(() => {
+    let add = 0;
+    let del = 0;
+    for (const f of files) {
+      add += f.added;
+      del += f.removed;
+    }
+    return { add, del, count: files.length };
+  }, [files]);
+
+  if (files.length === 0) return null;
+
+  const basenameOf = (p: string) => p.split("/").filter(Boolean).pop() || p;
+
+  const addBg = theme.mode === "light" ? "rgba(5, 150, 105, 0.11)" : "rgba(52, 211, 153, 0.11)";
+  const delBg = theme.mode === "light" ? "rgba(220, 38, 38, 0.10)" : "rgba(248, 113, 113, 0.11)";
+  const hunkBg = theme.mode === "light" ? "rgba(15, 23, 42, 0.05)" : "rgba(255, 255, 255, 0.04)";
+
+  return (
+    <View style={[styles.diffCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+      <Pressable
+        onPress={() => {
+          void Haptics.selectionAsync();
+          animateLayoutEase(190);
+          setDiffOpen((v) => !v);
+        }}
+        style={({ pressed }) => [styles.diffHeadRow, pressStyle(pressed, 0.99)]}
+      >
+        <Text style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
+          ± {totals.count} {totals.count === 1 ? "file" : "files"} ·{" "}
+          <Text style={{ color: theme.ok }}>+{totals.add}</Text>{" "}
+          <Text style={{ color: theme.err }}>−{totals.del}</Text>
+        </Text>
+        <Text style={{ fontSize: 11, color: theme.textMuted }}>
+          {diffOpen ? "Hide diff ▾" : "View diff ›"}
+        </Text>
+      </Pressable>
+
+      {/* Tappable per-file quick chips when collapsed */}
+      {!diffOpen && files.length > 0 && files[0].path !== "changes.patch" && (
+        <ScrollView
+          horizontal
+          nestedScrollEnabled
+          showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0, flexShrink: 0 }}
+          contentContainerStyle={styles.diffCollapsedChips}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
+        >
+          {files.slice(0, 6).map((df) => (
+            <Pressable
+              key={df.path}
+              style={({ pressed }) => [
+                styles.diffFileChip,
+                { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                pressStyle(pressed, 0.96),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                animateLayoutEase(190);
+                setExpandedFile(df.path);
+                setDiffOpen(true);
+              }}
+            >
+              <Text style={[styles.diffFileChipName, { color: theme.textSoft }]} numberOfLines={1}>
+                {basenameOf(df.path)}
+              </Text>
+              <Text style={[styles.diffFileChipNum, { color: theme.ok }]}>+{df.added}</Text>
+              <Text style={[styles.diffFileChipNum, { color: theme.err }]}>-{df.removed}</Text>
+            </Pressable>
+          ))}
+          {files.length > 6 && (
+            <Text style={{ fontSize: 10.5, color: theme.textMuted, alignSelf: "center" }}>
+              +{files.length - 6} more
+            </Text>
+          )}
+        </ScrollView>
+      )}
+
+      {/* Expanded per-file interactive accordions */}
+      {diffOpen && (
+        <View style={[styles.diffBody, { borderTopColor: theme.border }]}>
+          {files.map((df) => {
+            const isFileOpen = expandedFile === df.path || (expandedFile === null && files.length === 1);
+            return (
+              <TurnDiffFileRow
+                key={df.path}
+                file={df}
+                isFileOpen={isFileOpen}
+                onToggleFile={handleToggleFile}
+                onOpenFile={onOpenFile}
+                theme={theme}
+                addBg={addBg}
+                delBg={delBg}
+                hunkBg={hunkBg}
+              />
+            );
+          })}
+
+          <View style={styles.diffFooterRow}>
+            {opId && onRewindCheckpoint ? (
+              <Pressable
+                onPress={() => onRewindCheckpoint(opId)}
+                style={[styles.copyChipBtn, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}
+              >
+                <Text style={[styles.copyChipTxt, { color: theme.warn }]}>↺ Rewind to here</Text>
+              </Pressable>
+            ) : null}
+            {onOpenDiff ? (
+              <Pressable
+                onPress={onOpenDiff}
+                style={[styles.copyChipBtn, { borderColor: theme.border }]}
+              >
+                <Text style={[styles.copyChipTxt, { color: theme.accent }]}>Open Diff →</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      )}
+    </View>
+  );
+});
+
 export interface TurnRowProps {
   runId: string;
   runDir?: string;
@@ -232,11 +506,18 @@ export interface TurnRowProps {
   onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
   onRetry: (stepId: string) => void | Promise<void>;
   onOpenFile: (path: string, line?: number) => void;
+  onOpenThread?: (runId: string) => void;
   onPreviewImage: (source: AuthImageSource, name: string) => void;
-  onOpenHtmlPreview: (title: string, url: string) => void;
+  onOpenHtmlPreview: (payload: MobileHtmlFullscreenPayload) => void;
   onOpenPr: (pr: PrReference) => void;
+  onExpandCode?: (lang: string, code: string) => void;
+  onExpandTable?: (table: MarkdownTableData) => void;
+  onRunCommand?: (cmd: string) => void;
+  onOpenTurnActions?: (target: TurnActionTarget) => void;
   bookmarked?: boolean;
   isFindMatch?: boolean;
+  isActiveFindMatch?: boolean;
+  highlightQuery?: string;
   onToggleBookmark?: (stepId: string) => void;
   onQuoteAssistant?: (text: string) => void;
   onEditBranch?: (step: StepRecord, prevStepId: string, userText: string) => void;
@@ -275,43 +556,30 @@ export const TurnRow = memo(function TurnRow({
   onApprove,
   onRetry,
   onOpenFile,
+  onOpenThread,
   onPreviewImage,
   onOpenHtmlPreview,
   onOpenPr,
+  onExpandCode,
+  onExpandTable,
+  onRunCommand,
+  onOpenTurnActions,
   bookmarked = false,
   isFindMatch = false,
+  isActiveFindMatch = false,
+  highlightQuery = "",
   onToggleBookmark,
-  onQuoteAssistant,
-  onEditBranch,
-  onSaveSnippet,
-  onBranchSideFromTurn,
   onRewindCheckpoint,
   onOpenDiff,
 }: TurnRowProps) {
-  const { theme } = useTheme();
-  const [diffOpen, setDiffOpen] = useState(false);
-  const diffStats = useMemo(() => {
-    const raw = (step.diff_snapshot || "").trim();
-    if (!raw) return null;
-    const lines = raw.split("\n");
-    let add = 0;
-    let del = 0;
-    const files = new Set<string>();
-    for (const ln of lines) {
-      if (ln.startsWith("+++ b/")) files.add(ln.slice(6).trim());
-      else if (ln.startsWith("+") && !ln.startsWith("+++")) add += 1;
-      else if (ln.startsWith("-") && !ln.startsWith("---")) del += 1;
-    }
-    return { add, del, fileCount: Math.max(files.size, 1), lines: lines.slice(0, 140) };
-  }, [step.diff_snapshot]);
-  const diffFiles = useMemo(
-    () => (diffOpen && step.diff_snapshot ? parseTurnDiffFiles(step.diff_snapshot) : EMPTY_DIFF_FILES),
-    [diffOpen, step.diff_snapshot],
-  );
+  const { theme, readingScale } = useTheme();
+  const [userExpanded, setUserExpanded] = useState(false);
+  const [expandedPasteIdx, setExpandedPasteIdx] = useState<number | null>(null);
+
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
   const rawPrompt = resolveStepUserPrompt(step, fallbackPrompt, isFirstStepOfRun, workflowName);
   const parsedUser = useMemo(
-    () => (isCompact ? { text: "", images: [] } : parseUserTextAndImages(rawPrompt)),
+    () => (isCompact ? { text: "", images: [], chips: [] } : parseUserTextAndImages(rawPrompt)),
     [isCompact, rawPrompt],
   );
   const stepRunning = step.status === "running" || step.status === "pending";
@@ -332,23 +600,6 @@ export const TurnRow = memo(function TurnRow({
     }).start();
   }, [enterProgress]);
 
-  const [nowTick, setNowTick] = useState(0);
-  useEffect(() => {
-    if (!stepRunning) return;
-    const t = setInterval(() => setNowTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
-  }, [stepRunning]);
-
-  const shouldShowActs = expanded || (stepRunning && acts.length > 0);
-  const normActs = useMemo(
-    () => (shouldShowActs ? normalizeMobileActivityTimeline(acts) : EMPTY_NORM_ACTS),
-    [shouldShowActs, acts],
-  );
-  const workSummary = useMemo(() => {
-    if (stepRunning || acts.length === 0) return "";
-    const flat = normalizeMobileActivityTimeline(acts, { collapseToolRuns: false });
-    return summarizeActivityNatural(flat);
-  }, [stepRunning, acts]);
   const extractedPlan = useMemo(() => {
     if (!step.output || isCompact) return null;
     if (
@@ -360,24 +611,23 @@ export const TurnRow = memo(function TurnRow({
     }
     return extractProposedPlan(step.output);
   }, [step.output, isCompact, stepRunning]);
-  void nowTick;
-  const dur = formatDuration(step.started_at, step.finished_at);
-  const finishedClock = !stepRunning && step.finished_at > 0 ? formatClockTime(step.finished_at) : "";
-  const latestAct = normActs.length > 0 ? normActs[normActs.length - 1] : null;
-  const activeVerb = useMemo(() => {
-    if (!stepRunning) return "";
-    if (!latestAct) return "Working";
-    if (latestAct.category === "command") return "Running command";
-    if (latestAct.category === "tool") {
-      const low = (latestAct.summary || "").trim().toLowerCase();
-      if (/^(?:read|read_file|view|view_file|inspect|open|cat)\b/.test(low)) return "Reading";
-      if (/^(?:search|search_web|grep|rg|find|glob|list|ls)\b/.test(low)) return "Searching";
-      if (/^(?:edit|edit_file|write|write_file|patch|create|update|replace)\b/.test(low)) return "Editing";
-      if (/^(?:invoke_subagent|delegate_task)\b/.test(low)) return "Delegating";
-      return "Working";
-    }
-    return "Working";
-  }, [stepRunning, latestAct]);
+
+  const userLineCount = useMemo(
+    () => (parsedUser.text ? parsedUser.text.split("\n").length : 0),
+    [parsedUser.text],
+  );
+  const isLongUserPrompt =
+    parsedUser.text.length > LONG_USER_CHAR_LIMIT || userLineCount > LONG_USER_LINE_LIMIT;
+  const userMatchesFind = Boolean(
+    highlightQuery && parsedUser.text.toLowerCase().includes(highlightQuery.toLowerCase()),
+  );
+  const effectiveUserExpanded = userExpanded || userMatchesFind || !isLongUserPrompt;
+  const displayUserText = useMemo(() => {
+    if (effectiveUserExpanded) return parsedUser.text;
+    const lines = parsedUser.text.split("\n");
+    const clippedLines = lines.slice(0, 7).join("\n");
+    return clippedLines.length > 440 ? `${clippedLines.slice(0, 440)}…` : `${clippedLines}…`;
+  }, [effectiveUserExpanded, parsedUser.text]);
 
   if (isCompact) {
     const estK = Math.max(0.1, Math.round(((step.output?.length || 0) / 4000) * 10) / 10);
@@ -385,7 +635,10 @@ export const TurnRow = memo(function TurnRow({
       <View style={styles.compactCardWrap}>
         <Pressable
           style={styles.compactDividerRow}
-          onPress={() => onToggleExpand(step.step_id)}
+          onPress={() => {
+            animateLayoutEase(190);
+            onToggleExpand(step.step_id);
+          }}
         >
           <View style={[styles.compactLine, { backgroundColor: theme.border }]} />
           <View
@@ -408,8 +661,13 @@ export const TurnRow = memo(function TurnRow({
             <MarkdownView
               text={step.output}
               host={host}
+              highlightQuery={highlightQuery}
               onOpenFile={onOpenFile}
+              onOpenThread={onOpenThread}
               onPreviewImage={onPreviewImage}
+              onExpandCode={onExpandCode}
+              onExpandTable={onExpandTable}
+              onRunCommand={onRunCommand}
             />
           </View>
         ) : null}
@@ -417,7 +675,6 @@ export const TurnRow = memo(function TurnRow({
     );
   }
 
-  const shownActs = expanded ? normActs.slice(-40) : normActs.slice(-3);
   const entranceAnimStyle = shouldAnimateOnMountRef.current
     ? {
         opacity: enterProgress,
@@ -432,16 +689,37 @@ export const TurnRow = memo(function TurnRow({
       }
     : undefined;
 
+  const renderPlainUserText = (txt: string) => {
+    if (!highlightQuery) return txt;
+    const segs = splitSearchHighlights(txt, highlightQuery);
+    if (segs.length === 1 && !segs[0].match) return txt;
+    return segs.map((seg, i) =>
+      seg.match ? (
+        <Text key={i} style={{ backgroundColor: theme.warn, color: "#09090b", fontWeight: "700" }}>
+          {seg.text}
+        </Text>
+      ) : (
+        <React.Fragment key={i}>{seg.text}</React.Fragment>
+      ),
+    );
+  };
+
+  const modelBadge = (step.model || step.provider || "").trim();
+
   return (
     <Animated.View
       style={[
         styles.turnBlock,
-        isFindMatch && { borderLeftWidth: 2, borderLeftColor: theme.accent, paddingLeft: 8 },
+        isFindMatch && {
+          borderLeftWidth: isActiveFindMatch ? 3 : 2,
+          borderLeftColor: isActiveFindMatch ? theme.warn : theme.accent,
+          paddingLeft: 8,
+        },
         entranceAnimStyle,
       ]}
     >
-      {/* Right-aligned User Bubble + Inline Uploaded Images */}
-      {Boolean(parsedUser.text || parsedUser.images.length > 0) && (
+      {/* Right-aligned User Bubble + Uploaded Images + Attachment Chips */}
+      {Boolean(parsedUser.text || parsedUser.images.length > 0 || parsedUser.chips.length > 0) && (
         <View style={styles.userRow}>
           {parsedUser.images.length > 0 && (
             <View style={styles.userImgList}>
@@ -461,59 +739,230 @@ export const TurnRow = memo(function TurnRow({
               })}
             </View>
           )}
+
+          {parsedUser.chips.length > 0 && (
+            <View style={styles.userChipRow}>
+              {parsedUser.chips.map((chip, ci) => {
+                if (chip.kind === "file") {
+                  return (
+                    <Pressable
+                      key={`f-${chip.path}-${ci}`}
+                      style={[
+                        styles.userCtxChip,
+                        { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onOpenFile(chip.path, 1);
+                      }}
+                    >
+                      <Text style={[styles.userCtxChipTxt, { color: theme.accent }]} numberOfLines={1}>
+                        @{chip.label}
+                      </Text>
+                    </Pressable>
+                  );
+                }
+                if (chip.kind === "thread") {
+                  return (
+                    <Pressable
+                      key={`t-${chip.runId}-${ci}`}
+                      style={[
+                        styles.userCtxChip,
+                        { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onOpenThread?.(chip.runId);
+                      }}
+                    >
+                      <Text style={[styles.userCtxChipTxt, { color: theme.accent }]} numberOfLines={1}>
+                        ↳ {chip.title}
+                      </Text>
+                    </Pressable>
+                  );
+                }
+                if (chip.kind === "paste") {
+                  const open = expandedPasteIdx === ci;
+                  return (
+                    <Pressable
+                      key={`p-${ci}`}
+                      style={[
+                        styles.userCtxChip,
+                        {
+                          borderColor: open ? theme.accent : theme.borderStrong,
+                          backgroundColor: open ? theme.accentBg : theme.bgElevated,
+                        },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        animateLayoutEase(180);
+                        setExpandedPasteIdx(open ? null : ci);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.userCtxChipTxt,
+                          { color: open ? theme.accent : theme.textSoft },
+                        ]}
+                      >
+                        📋 {chip.label} {open ? "▾" : "▸"}
+                      </Text>
+                    </Pressable>
+                  );
+                }
+                if (chip.kind === "attachment") {
+                  return (
+                    <Pressable
+                      key={`a-${chip.name}-${ci}`}
+                      disabled={!chip.path}
+                      style={[
+                        styles.userCtxChip,
+                        { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                      ]}
+                      onPress={() => {
+                        if (chip.path) {
+                          void Haptics.selectionAsync();
+                          onOpenFile(chip.path, 1);
+                        }
+                      }}
+                    >
+                      <Text style={[styles.userCtxChipTxt, { color: theme.textSoft }]} numberOfLines={1}>
+                        📎 {chip.name}
+                        {chip.size ? ` (${chip.size})` : ""}
+                      </Text>
+                    </Pressable>
+                  );
+                }
+                return (
+                  <View
+                    key={`sc-${chip.name}-${ci}`}
+                    style={[
+                      styles.userCtxChip,
+                      { borderColor: theme.border, backgroundColor: theme.bgElevated },
+                    ]}
+                  >
+                    <Text style={[styles.userCtxChipTxt, { color: theme.textMuted }]}>
+                      {chip.label}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+
+          {expandedPasteIdx !== null &&
+            parsedUser.chips[expandedPasteIdx]?.kind === "paste" && (
+              <View
+                style={[
+                  styles.pastePreviewBox,
+                  { borderColor: theme.border, backgroundColor: theme.bgCode },
+                ]}
+              >
+                <Text selectable style={[styles.pastePreviewTxt, { color: theme.textSoft }]}>
+                  {(
+                    parsedUser.chips[expandedPasteIdx] as Extract<ParsedUserChip, { kind: "paste" }>
+                  ).content.slice(0, 2000)}
+                </Text>
+              </View>
+            )}
+
           {parsedUser.text ? (
             <>
-              <View
+              <Pressable
+                delayLongPress={320}
+                onLongPress={() => {
+                  if (!onOpenTurnActions) return;
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                  onOpenTurnActions({
+                    role: "user",
+                    step,
+                    prevStepId,
+                    text: parsedUser.text,
+                    bookmarked,
+                    speaking: false,
+                  });
+                }}
                 style={[
                   styles.userBubble,
                   { backgroundColor: theme.bgBubble, borderColor: theme.border },
                   /(?:^|\n)\s*```/.test(parsedUser.text) && styles.userBubbleWide,
                 ]}
               >
-                {hasRichMarkdown(parsedUser.text) ? (
+                {hasRichMarkdown(displayUserText) ? (
                   <MarkdownView
-                    text={parsedUser.text}
+                    text={displayUserText}
                     host={host}
+                    selectable
+                    highlightQuery={highlightQuery}
                     onOpenFile={onOpenFile}
+                    onOpenThread={onOpenThread}
                     onPreviewImage={onPreviewImage}
+                    onExpandCode={onExpandCode}
+                    onExpandTable={onExpandTable}
+                    onRunCommand={onRunCommand}
                   />
                 ) : (
-                  <Text style={[styles.userText, { color: theme.text }]}>
-                    {parsedUser.text}
+                  <Text
+                    selectable
+                    style={{
+                      fontSize: readingScale.userSize,
+                      lineHeight: readingScale.userLineHeight,
+                      color: theme.text,
+                    }}
+                  >
+                    {renderPlainUserText(displayUserText)}
                   </Text>
                 )}
-              </View>
-              <View style={styles.userActionsRow}>
+                {isLongUserPrompt && !userMatchesFind && (
+                  <Pressable
+                    hitSlop={6}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      animateLayoutEase(190);
+                      setUserExpanded((v) => !v);
+                    }}
+                    style={styles.showMoreUserBtn}
+                  >
+                    <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>
+                      {userExpanded ? "Show less ▴" : `Show more (${userLineCount} lines) ▾`}
+                    </Text>
+                  </Pressable>
+                )}
+              </Pressable>
+
+              {/* Calm minimal user footer: Copy + overflow sheet trigger */}
+              <View style={styles.quietActionsRowRight}>
                 <Pressable
-                  hitSlop={6}
-                  style={[styles.copyChipBtn, { borderColor: theme.border }]}
+                  hitSlop={8}
+                  style={styles.quietActionBtn}
                   onPress={() => onCopy(`u:${step.step_id}`, parsedUser.text)}
                 >
                   <Text
                     style={[
-                      styles.copyChipTxt,
-                      { color: copiedUser ? theme.ok : theme.textMuted },
+                      styles.quietActionTxt,
+                      { color: copiedUser ? theme.ok : theme.textDim },
                     ]}
                   >
-                    {copiedUser ? "Copied" : "Copy"}
+                    {copiedUser ? "✓ Copied" : "Copy"}
                   </Text>
                 </Pressable>
-                {onEditBranch && (
+                {onOpenTurnActions && (
                   <Pressable
-                    hitSlop={6}
-                    style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                    onPress={() => onEditBranch(step, prevStepId, parsedUser.text)}
+                    hitSlop={8}
+                    style={styles.quietActionBtn}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      onOpenTurnActions({
+                        role: "user",
+                        step,
+                        prevStepId,
+                        text: parsedUser.text,
+                        bookmarked,
+                        speaking: false,
+                      });
+                    }}
                   >
-                    <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>Edit</Text>
-                  </Pressable>
-                )}
-                {onSaveSnippet && (
-                  <Pressable
-                    hitSlop={6}
-                    style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                    onPress={() => onSaveSnippet(parsedUser.text)}
-                  >
-                    <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>/snip</Text>
+                    <Text style={[styles.quietActionTxt, { color: theme.textDim }]}>···</Text>
                   </Pressable>
                 )}
               </View>
@@ -522,182 +971,17 @@ export const TurnRow = memo(function TurnRow({
         </View>
       )}
 
-      {/* Collapsible Thinking / Tool Drawer (T3-style work header + calm summary) */}
-      {(acts.length > 0 || approvals.length > 0 || stepRunning) && (
-        <View style={styles.activityWrap}>
-          <View style={styles.activityHeaderRow}>
-            <Pressable
-              style={({ pressed }) => [
-                styles.activityToggle,
-                !stepRunning && [
-                  styles.workedPill,
-                  { borderColor: theme.border, backgroundColor: theme.bgCard },
-                ],
-                pressStyle(pressed, 0.98),
-              ]}
-              onPress={() => onToggleExpand(step.step_id)}
-            >
-              {stepRunning ? (
-                <>
-                  <PulseDot color={theme.accent} size={7} active style={{ marginRight: 2 }} />
-                  <ShimmerText style={[styles.activityLabel, { color: theme.accent }]}>
-                    {`${activeVerb}${dur ? ` for ${dur}` : ""}…`}
-                    {acts.length > 0 ? ` · ${acts.length} ${acts.length === 1 ? "step" : "steps"}` : ""}
-                  </ShimmerText>
-                  <Text style={[styles.activityChevron, { color: theme.textMuted }]}>
-                    {expanded ? "⌃" : "⌄"}
-                  </Text>
-                </>
-              ) : (
-                <Text style={[styles.activityLabel, { color: theme.textMuted }]}>
-                  {`Worked${dur ? ` for ${dur}` : ""}`}
-                  {approvals.length > 0
-                    ? ` · ${approvals.length} ${approvals.length === 1 ? "approval" : "approvals"}`
-                    : ""}{" "}
-                  {expanded ? "⌃" : "⌄"}
-                </Text>
-              )}
-            </Pressable>
-            {finishedClock ? (
-              <Text style={[styles.activityTimestamp, { color: theme.textDim }]}>
-                {finishedClock}
-              </Text>
-            ) : null}
-          </View>
-
-          {!stepRunning && !expanded && workSummary ? (
-            <Pressable
-              onPress={() => onToggleExpand(step.step_id)}
-              style={({ pressed }) => [
-                styles.activitySummaryWrap,
-                { borderTopColor: theme.border },
-                pressStyle(pressed, 0.98),
-              ]}
-            >
-              <Text
-                style={[styles.activitySummaryTxt, { color: theme.textMuted }]}
-                numberOfLines={1}
-              >
-                {workSummary}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {shouldShowActs && (
-            <View style={[styles.activityDrawer, { borderLeftColor: theme.borderStrong }]}>
-              {shownActs.map((item, idx) => {
-                const isLivePeek = stepRunning && idx === shownActs.length - 1;
-                const rawSummary =
-                  item.category === "thought" && expanded ? item.text.trim() : item.summary;
-                const displaySummary =
-                  item.category === "tool" ? formatFriendlyToolSummary(rawSummary) : rawSummary;
-                const lineText = `${
-                  item.category === "command" ? "$ " : item.category === "tool" && !item.groupLabel ? "› " : ""
-                }${displaySummary}`;
-                const lineColor = item.failed
-                  ? theme.err
-                  : item.category === "thought"
-                    ? theme.textMuted
-                    : theme.textSoft;
-                return (
-                <View key={item.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 5 }}>
-                  {item.groupLabel ? (
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: "700",
-                        color: theme.accent,
-                        backgroundColor: theme.accentBg,
-                        paddingHorizontal: 5,
-                        paddingVertical: 1,
-                        borderRadius: 4,
-                        overflow: "hidden",
-                      }}
-                    >
-                      {item.groupLabel}
-                    </Text>
-                  ) : null}
-                  {item.mcpServer ? (
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: "700",
-                        color: theme.accent,
-                      }}
-                    >
-                      [{item.mcpServer}]
-                    </Text>
-                  ) : null}
-                  {isLivePeek ? (
-                    <ShimmerText
-                      style={[styles.activityLine, { flex: 1, color: lineColor }]}
-                      numberOfLines={expanded ? 5 : 2}
-                    >
-                      {lineText}
-                    </ShimmerText>
-                  ) : (
-                    <Text
-                      style={[styles.activityLine, { flex: 1, color: lineColor }]}
-                      numberOfLines={expanded ? 5 : 2}
-                    >
-                      {lineText}
-                    </Text>
-                  )}
-                  {item.exitCode !== null && item.exitCode !== 0 ? (
-                    <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>
-                      exit {item.exitCode}
-                    </Text>
-                  ) : item.failed ? (
-                    <Text style={{ fontSize: 10, fontWeight: "700", color: theme.err }}>fail</Text>
-                  ) : null}
-                </View>
-                );
-              })}
-              {expanded &&
-                approvals.map((prm) => {
-                  const { badge, tone } = summarizeMobileApproval(prm);
-                  const badgeCol =
-                    tone === "err" ? theme.err : tone === "muted" ? theme.textMuted : theme.ok;
-                  return (
-                    <View
-                      key={`apr-${prm.id}`}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 6,
-                        paddingVertical: 2,
-                      }}
-                    >
-                      <View
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: 3,
-                          backgroundColor: badgeCol,
-                        }}
-                      />
-                      <Text
-                        style={[styles.activityLine, { color: theme.textSoft, flex: 1 }]}
-                        numberOfLines={2}
-                      >
-                        {(prm.description || prm.title || "Tool approval").trim()}
-                      </Text>
-                      <Text
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: "600",
-                          color: badgeCol,
-                        }}
-                      >
-                        {badge}
-                      </Text>
-                    </View>
-                  );
-                })}
-            </View>
-          )}
-        </View>
-      )}
+      {/* Collapsible Activity / Tool Trace Drawer (isolated 1s timer + filters + Zen mode) */}
+      <ActivityDrawer
+        stepId={step.step_id}
+        acts={acts}
+        approvals={approvals}
+        stepRunning={stepRunning}
+        startedAt={step.started_at}
+        finishedAt={step.finished_at}
+        expanded={expanded}
+        onToggleExpand={onToggleExpand}
+      />
 
       {/* Approval Bar */}
       {step.status === "waiting_approval" && (
@@ -745,25 +1029,24 @@ export const TurnRow = memo(function TurnRow({
 
       {/* Interactive HTML Render Cards produced on this turn */}
       {htmlRenders.length > 0 && (
-        <View style={{ gap: 6 }}>
+        <View style={{ gap: 8 }}>
           {htmlRenders.map((hr) => (
-            <Pressable
+            <MobileHtmlRenderCard
               key={hr.id}
-              style={[styles.promptCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-              onPress={() => onOpenHtmlPreview(hr.title, hr.url)}
-            >
-              <Text style={[styles.promptTitle, { color: theme.accent }]}>
-                HTML · {hr.title} ↗
-              </Text>
-              <Text style={{ fontSize: 12, color: theme.textMuted }}>
-                Tap to preview or open in browser
-              </Text>
-            </Pressable>
+              id={hr.id}
+              title={hr.title}
+              url={hr.url}
+              initialHeight={hr.height}
+              host={host}
+              onExpandFullscreen={onOpenHtmlPreview}
+              onPreviewImage={onPreviewImage}
+              onExpandCode={onExpandCode}
+            />
           ))}
         </View>
       )}
 
-      {/* Assistant Prose + Structured Proposed Plan Card + Copy / Read-Aloud */}
+      {/* Assistant Prose + Proposed Plan + Calm Quiet Action Bar + Interactive Diff */}
       {step.output ? (
         <View style={styles.assistantWrap}>
           {extractedPlan ? (
@@ -772,9 +1055,16 @@ export const TurnRow = memo(function TurnRow({
                 <MarkdownView
                   text={extractedPlan.before}
                   host={host}
+                  selectable
+                  highlightQuery={highlightQuery}
                   onOpenFile={onOpenFile}
+                  onOpenThread={onOpenThread}
                   onPreviewImage={onPreviewImage}
+                  onOpenHtmlFullscreen={onOpenHtmlPreview}
                   onSubmitInlinePrompt={onSubmitInlinePrompt}
+                  onExpandCode={onExpandCode}
+                  onExpandTable={onExpandTable}
+                  onRunCommand={onRunCommand}
                 />
               ) : null}
               <ProposedPlanCard
@@ -789,9 +1079,16 @@ export const TurnRow = memo(function TurnRow({
                 <MarkdownView
                   text={extractedPlan.after}
                   host={host}
+                  selectable
+                  highlightQuery={highlightQuery}
                   onOpenFile={onOpenFile}
+                  onOpenThread={onOpenThread}
                   onPreviewImage={onPreviewImage}
+                  onOpenHtmlFullscreen={onOpenHtmlPreview}
                   onSubmitInlinePrompt={onSubmitInlinePrompt}
+                  onExpandCode={onExpandCode}
+                  onExpandTable={onExpandTable}
+                  onRunCommand={onRunCommand}
                 />
               ) : null}
             </>
@@ -799,210 +1096,104 @@ export const TurnRow = memo(function TurnRow({
             <MarkdownView
               text={step.output}
               host={host}
+              selectable
+              streaming={stepRunning}
+              highlightQuery={highlightQuery}
               onOpenFile={onOpenFile}
+              onOpenThread={onOpenThread}
               onPreviewImage={onPreviewImage}
+              onOpenHtmlFullscreen={onOpenHtmlPreview}
               onSubmitInlinePrompt={onSubmitInlinePrompt}
+              onExpandCode={onExpandCode}
+              onExpandTable={onExpandTable}
+              onRunCommand={onRunCommand}
             />
           )}
-          <View style={styles.msgCopyRow}>
-            {ttsSupported && (
-              <Pressable
-                hitSlop={8}
-                style={[
-                  styles.copyChipBtn,
-                  {
-                    borderColor: speakingAssistant ? theme.accent : theme.border,
-                    backgroundColor: speakingAssistant ? theme.accentBg : "transparent",
-                  },
-                ]}
-                onPress={() => onSpeak(step.step_id, step.output)}
-              >
-                <Text
-                  style={[
-                    styles.copyChipTxt,
-                    { color: speakingAssistant ? theme.accent : theme.textMuted },
-                  ]}
-                >
-                  {speakingAssistant ? "■ Stop" : "🔊 Listen"}
-                </Text>
-              </Pressable>
-            )}
-            {onToggleBookmark && (
-              <Pressable
-                hitSlop={8}
-                style={[
-                  styles.copyChipBtn,
-                  {
-                    borderColor: bookmarked ? theme.warn : theme.border,
-                    backgroundColor: bookmarked ? theme.warnBg : "transparent",
-                  },
-                ]}
-                onPress={() => onToggleBookmark(step.step_id)}
-              >
-                <Text style={[styles.copyChipTxt, { color: bookmarked ? theme.warn : theme.textMuted }]}>
-                  {bookmarked ? "★" : "☆"}
-                </Text>
-              </Pressable>
-            )}
-            {onBranchSideFromTurn && (
-              <Pressable
-                hitSlop={8}
-                style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                onPress={() => onBranchSideFromTurn(step.output)}
-              >
-                <Text style={[styles.copyChipTxt, { color: theme.accent }]}>↳ Side</Text>
-              </Pressable>
-            )}
-            {onQuoteAssistant && (
-              <Pressable
-                hitSlop={8}
-                style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                onPress={() => onQuoteAssistant(step.output)}
-              >
-                <Text style={[styles.copyChipTxt, { color: theme.textMuted }]}>Quote</Text>
-              </Pressable>
-            )}
+
+          {/* Calm Quiet Assistant Footer (secondary actions in long-press / ··· sheet) */}
+          <View style={styles.quietActionsRow}>
             <Pressable
               hitSlop={8}
-              style={[styles.copyChipBtn, { borderColor: theme.border }]}
+              style={styles.quietActionBtn}
               onPress={() => onCopy(`a:${step.step_id}`, step.output)}
             >
               <Text
                 style={[
-                  styles.copyChipTxt,
+                  styles.quietActionTxt,
                   { color: copiedAssistant ? theme.ok : theme.textMuted },
                 ]}
               >
-                {copiedAssistant ? "Copied" : "Copy"}
+                {copiedAssistant ? "✓ Copied" : "Copy"}
               </Text>
             </Pressable>
-          </View>
 
-          {/* Per-Turn Diff Snapshot & Checkpoint Rewind */}
-          {diffStats && (
-            <View
-              style={{
-                marginTop: 8,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.border,
-                backgroundColor: theme.bgCard,
-                overflow: "hidden",
-              }}
-            >
+            {ttsSupported && (
               <Pressable
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  setDiffOpen((v) => !v);
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  gap: 8,
-                }}
+                hitSlop={8}
+                style={styles.quietActionBtn}
+                onPress={() => onSpeak(step.step_id, step.output)}
               >
-                <Text style={{ fontFamily: MONO_FONT, fontSize: 11.5, color: theme.textSoft }}>
-                  ± {diffStats.fileCount} {diffStats.fileCount === 1 ? "file" : "files"} ·{" "}
-                  <Text style={{ color: theme.ok }}>+{diffStats.add}</Text>{" "}
-                  <Text style={{ color: theme.err }}>-{diffStats.del}</Text>
-                </Text>
-                <Text style={{ fontSize: 11, color: theme.textMuted }}>
-                  {diffOpen ? "Hide diff ▾" : "View diff ›"}
+                <Text
+                  style={[
+                    styles.quietActionTxt,
+                    { color: speakingAssistant ? theme.accent : theme.textMuted },
+                  ]}
+                >
+                  {speakingAssistant ? "■ Stop" : "🔊"}
                 </Text>
               </Pressable>
-              {diffOpen && (
-                <View style={{ borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border, padding: 8, gap: 6 }}>
-                  {diffFiles.length > 0 && (
-                    <ScrollView
-                      horizontal
-                      nestedScrollEnabled
-                      showsHorizontalScrollIndicator={false}
-                      onTouchStart={() => lockHorizontalSwipe(true)}
-                      onTouchEnd={() => lockHorizontalSwipe(false)}
-                      onTouchCancel={() => lockHorizontalSwipe(false)}
-                      contentContainerStyle={{ gap: 6, paddingBottom: 2 }}
-                    >
-                      {diffFiles.map((df) => (
-                        <View
-                          key={df.path}
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 4,
-                            paddingHorizontal: 7,
-                            paddingVertical: 2,
-                            borderRadius: 6,
-                            borderWidth: StyleSheet.hairlineWidth,
-                            borderColor: theme.border,
-                            backgroundColor: theme.bgElevated,
-                          }}
-                        >
-                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.textSoft }} numberOfLines={1}>
-                            {df.path.split("/").pop() || df.path}
-                          </Text>
-                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.ok }}>+{df.added}</Text>
-                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.err }}>-{df.removed}</Text>
-                        </View>
-                      ))}
-                    </ScrollView>
-                  )}
-                  <ScrollView
-                    horizontal
-                    nestedScrollEnabled
-                    showsHorizontalScrollIndicator={false}
-                    onTouchStart={() => lockHorizontalSwipe(true)}
-                    onTouchEnd={() => lockHorizontalSwipe(false)}
-                    onTouchCancel={() => lockHorizontalSwipe(false)}
-                    onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-                    onScrollEndDrag={() => lockHorizontalSwipe(false)}
-                  >
-                    <View>
-                      {diffStats.lines.map((ln, idx) => (
-                        <Text
-                          key={idx}
-                          style={{
-                            fontFamily: MONO_FONT,
-                            fontSize: 10.5,
-                            lineHeight: 15,
-                            color: ln.startsWith("+") && !ln.startsWith("+++")
-                              ? theme.ok
-                              : ln.startsWith("-") && !ln.startsWith("---")
-                                ? theme.err
-                                : ln.startsWith("@@")
-                                  ? theme.accent
-                                  : theme.textMuted,
-                          }}
-                        >
-                          {ln || " "}
-                        </Text>
-                      ))}
-                    </View>
-                  </ScrollView>
-                  <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
-                    {step.op_id && onRewindCheckpoint ? (
-                      <Pressable
-                        onPress={() => onRewindCheckpoint(step.op_id!)}
-                        style={[styles.copyChipBtn, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}
-                      >
-                        <Text style={[styles.copyChipTxt, { color: theme.warn }]}>↺ Rewind to here</Text>
-                      </Pressable>
-                    ) : null}
-                    {onOpenDiff ? (
-                      <Pressable
-                        onPress={onOpenDiff}
-                        style={[styles.copyChipBtn, { borderColor: theme.border }]}
-                      >
-                        <Text style={[styles.copyChipTxt, { color: theme.accent }]}>Open Diff →</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </View>
-              )}
-            </View>
-          )}
+            )}
+
+            {bookmarked && onToggleBookmark && (
+              <Pressable
+                hitSlop={8}
+                style={styles.quietActionBtn}
+                onPress={() => onToggleBookmark(step.step_id)}
+              >
+                <Text style={[styles.quietActionTxt, { color: theme.warn }]}>★</Text>
+              </Pressable>
+            )}
+
+            {onOpenTurnActions && (
+              <Pressable
+                hitSlop={8}
+                style={styles.quietActionBtn}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onOpenTurnActions({
+                    role: "assistant",
+                    step,
+                    prevStepId,
+                    text: step.output,
+                    bookmarked,
+                    speaking: speakingAssistant,
+                  });
+                }}
+              >
+                <Text style={[styles.quietActionTxt, { color: theme.textMuted }]}>···</Text>
+              </Pressable>
+            )}
+
+            {modelBadge ? (
+              <Text
+                style={[styles.modelTag, { color: theme.textDim }]}
+                numberOfLines={1}
+              >
+                {modelBadge}
+              </Text>
+            ) : null}
+          </View>
+
+          {/* Interactive Per-File Turn Diff & Checkpoint Rewind */}
+          {step.diff_snapshot?.trim() ? (
+            <TurnDiffCard
+              diffSnapshot={step.diff_snapshot}
+              opId={step.op_id}
+              onOpenFile={onOpenFile}
+              onRewindCheckpoint={onRewindCheckpoint}
+              onOpenDiff={onOpenDiff}
+            />
+          ) : null}
         </View>
       ) : null}
 
@@ -1022,7 +1213,7 @@ export const TurnRow = memo(function TurnRow({
       {/* Step Error + Retry */}
       {step.error ? (
         <View style={[styles.stepErrBox, { borderColor: theme.err, backgroundColor: theme.errBg }]}>
-          <Text style={[styles.stepErrTxt, { color: theme.err }]}>
+          <Text selectable style={[styles.stepErrTxt, { color: theme.err }]}>
             {step.error}
           </Text>
           <Pressable
@@ -1056,7 +1247,7 @@ export interface MemoizedTurnListProps {
   onScrollBeginDrag?: () => void;
   onScrollEndDrag?: () => void;
   onMomentumScrollEnd?: () => void;
-  onContentSizeChange: () => void;
+  onContentSizeChange: (w: number, h: number) => void;
   listHeader: React.ReactElement | undefined;
   listFooter: React.ReactElement;
 }
@@ -1064,6 +1255,7 @@ export interface MemoizedTurnListProps {
 export const keyExtractorStep = (step: StepRecord) => step.step_id;
 
 const MAINTAIN_VISIBLE_CONTENT_POSITION = { minIndexForVisible: 0 } as const;
+const LIST_FOOTER_STYLE = { flexGrow: 1 } as const;
 
 export const MemoizedTurnList = memo(function MemoizedTurnList({
   listRef,
@@ -1082,50 +1274,74 @@ export const MemoizedTurnList = memo(function MemoizedTurnList({
   listHeader,
   listFooter,
 }: MemoizedTurnListProps) {
+  const { readingScale } = useTheme();
+  const dataLenRef = useRef(data.length);
+  dataLenRef.current = data.length;
+
+  const contentStyle = useMemo(
+    () => [styles.scrollContent, { gap: readingScale.turnGap }],
+    [readingScale.turnGap],
+  );
+
+  const handleScrollBeginDrag = useCallback(() => {
+    onScrollBeginDrag?.();
+    if (keyboardVisibleRef.current) Keyboard.dismiss();
+  }, [onScrollBeginDrag, keyboardVisibleRef]);
+
+  const handleScrollToIndexFailed = useCallback(
+    (info: { index: number; averageItemLength: number }) => {
+      const offset = Math.max(0, info.averageItemLength * info.index);
+      listRef.current?.scrollToOffset({ offset, animated: true });
+      setTimeout(() => {
+        if (info.index < dataLenRef.current) {
+          listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.2 });
+        }
+      }, 120);
+    },
+    [listRef],
+  );
+
+  const refreshControlNode = useMemo(
+    () => (
+      <RefreshControl
+        refreshing={refreshing}
+        tintColor={tintColor}
+        colors={[tintColor]}
+        onRefresh={onPullRefresh}
+      />
+    ),
+    [refreshing, tintColor, onPullRefresh],
+  );
+
   return (
     <FlatList
       ref={listRef}
       style={styles.scroll}
-      contentContainerStyle={styles.scrollContent}
+      contentContainerStyle={contentStyle}
       scrollEnabled={!scrollLocked}
-      scrollEventThrottle={48}
+      scrollEventThrottle={16}
+      decelerationRate="normal"
+      showsVerticalScrollIndicator
       keyboardShouldPersistTaps="handled"
       keyboardDismissMode="on-drag"
       maintainVisibleContentPosition={MAINTAIN_VISIBLE_CONTENT_POSITION}
-      onScrollBeginDrag={() => {
-        onScrollBeginDrag?.();
-        if (keyboardVisibleRef.current) Keyboard.dismiss();
-      }}
+      onScrollBeginDrag={handleScrollBeginDrag}
       onScrollEndDrag={onScrollEndDrag}
       onMomentumScrollEnd={onMomentumScrollEnd}
-      windowSize={7}
+      windowSize={9}
       initialNumToRender={8}
-      maxToRenderPerBatch={6}
+      maxToRenderPerBatch={5}
+      updateCellsBatchingPeriod={30}
       removeClippedSubviews={Platform.OS === "android"}
       data={data}
       keyExtractor={keyExtractorStep}
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          tintColor={tintColor}
-          colors={[tintColor]}
-          onRefresh={onPullRefresh}
-        />
-      }
+      refreshControl={refreshControlNode}
       onScroll={onScroll}
       onContentSizeChange={onContentSizeChange}
-      onScrollToIndexFailed={(info) => {
-        const offset = Math.max(0, info.averageItemLength * info.index);
-        listRef.current?.scrollToOffset({ offset, animated: true });
-        setTimeout(() => {
-          if (info.index < data.length) {
-            listRef.current?.scrollToIndex({ index: info.index, animated: true, viewPosition: 0.2 });
-          }
-        }, 120);
-      }}
+      onScrollToIndexFailed={handleScrollToIndexFailed}
       ListHeaderComponent={listHeader}
       renderItem={renderItem}
-      ListFooterComponentStyle={{ flexGrow: 1 }}
+      ListFooterComponentStyle={LIST_FOOTER_STYLE}
       ListFooterComponent={listFooter}
     />
   );
@@ -1133,21 +1349,24 @@ export const MemoizedTurnList = memo(function MemoizedTurnList({
 
 const styles = StyleSheet.create({
   scroll: { flex: 1 },
-  scrollContent: { flexGrow: 1, paddingHorizontal: 14, paddingVertical: 12, gap: 14 },
+  scrollContent: { flexGrow: 1, paddingHorizontal: 14, paddingVertical: 12 },
   turnBlock: { gap: 8 },
   userRow: { alignItems: "flex-end", gap: 5 },
   userBubble: {
-    maxWidth: "85%",
-    borderRadius: 13,
+    maxWidth: "87%",
+    borderRadius: 14,
     borderWidth: 0,
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
   userBubbleWide: {
     minWidth: "65%",
-    maxWidth: "90%",
+    maxWidth: "92%",
   },
-  userText: { fontSize: 14, lineHeight: 20 },
+  showMoreUserBtn: {
+    marginTop: 6,
+    alignSelf: "flex-start",
+  },
   userImgList: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6 },
   userImgCard: {
     width: 168,
@@ -1157,61 +1376,170 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   userImg: { width: "100%", height: "100%" },
-  activityWrap: { gap: 4 },
-  activityHeaderRow: {
+  userChipRow: {
     flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    gap: 5,
+    maxWidth: "90%",
   },
-  activityToggle: { flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 2 },
-  workedPill: {
-    paddingHorizontal: 9,
+  userCtxChip: {
+    paddingHorizontal: 8,
     paddingVertical: 3,
     borderRadius: 999,
     borderWidth: StyleSheet.hairlineWidth,
+    maxWidth: 210,
   },
-  activityLabel: { fontSize: 12.5, fontWeight: "500" },
-  activityChevron: { fontSize: 12, fontWeight: "600" },
-  activityTimestamp: { fontSize: 11, fontFamily: MONO_FONT },
-  activitySummaryWrap: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 5,
-    marginTop: 1,
+  userCtxChipTxt: {
+    fontSize: 11,
+    fontFamily: MONO_FONT,
+    fontWeight: "600",
   },
-  activitySummaryTxt: { fontSize: 12, lineHeight: 16 },
-  activityDrawer: {
-    borderLeftWidth: 2,
-    paddingLeft: 10,
-    paddingVertical: 3,
-    gap: 4,
+  pastePreviewBox: {
+    maxWidth: "90%",
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 8,
   },
-  activityLine: { fontSize: 12, fontFamily: MONO_FONT, lineHeight: 17 },
+  pastePreviewTxt: {
+    fontFamily: MONO_FONT,
+    fontSize: 11,
+    lineHeight: 16,
+  },
   assistantWrap: { paddingVertical: 2 },
-  userActionsRow: {
+  quietActionsRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 12,
+    marginTop: 5,
+  },
+  quietActionsRowRight: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "flex-end",
-    gap: 6,
-    marginTop: 4,
+    gap: 12,
+    marginTop: 1,
+    paddingRight: 2,
   },
-  msgCopyRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 4,
+  quietActionBtn: {
+    paddingVertical: 2,
+    paddingHorizontal: 2,
+  },
+  quietActionTxt: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  modelTag: {
+    marginLeft: "auto",
+    fontSize: 10,
+    fontFamily: MONO_FONT,
+    maxWidth: 140,
   },
   copyChipBtn: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
     borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,
   },
   copyChipTxt: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  diffCard: {
+    marginTop: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  diffHeadRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    gap: 8,
+  },
+  diffCollapsedChips: {
+    paddingHorizontal: 10,
+    paddingBottom: 8,
+    gap: 6,
+  },
+  diffFileChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  diffFileChipName: {
+    fontFamily: MONO_FONT,
+    fontSize: 10.5,
+    maxWidth: 130,
+  },
+  diffFileChipNum: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  diffBody: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    padding: 8,
+    gap: 7,
+  },
+  diffFileBlock: {
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden",
+  },
+  diffFileBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 6,
+  },
+  diffFileToggle: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  diffFilePath: {
+    flex: 1,
+    fontFamily: MONO_FONT,
+    fontSize: 11,
+  },
+  diffOpenBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  diffLineRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    paddingRight: 10,
+  },
+  diffLineNum: {
+    width: 28,
+    fontFamily: MONO_FONT,
+    fontSize: 9.5,
+    lineHeight: 15.5,
+    textAlign: "right",
+    paddingRight: 5,
+  },
+  diffLineTxt: {
+    fontFamily: MONO_FONT,
+    fontSize: 10.8,
+    lineHeight: 15.5,
+  },
+  diffFooterRow: {
+    flexDirection: "row",
+    gap: 8,
+    justifyContent: "flex-end",
   },
   approvalBox: {
     borderRadius: 12,

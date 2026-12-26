@@ -1285,15 +1285,61 @@
 }
 
 .turn-diff-box {
-  max-height: 220px;
+  max-height: 260px;
   overflow: auto;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--code-bg, #111215);
-  padding: 6px 0;
+  padding: 5px 0;
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.5;
+}
+.turn-diff-box.is-uncapped {
+  max-height: 520px;
+}
+.turn-diff-row {
+  display: flex;
+  align-items: flex-start;
+  padding-left: 0 !important;
+  padding-right: 10px;
+}
+.turn-diff-row.is-jumpable {
+  cursor: pointer;
+}
+.turn-diff-row.is-jumpable:hover {
+  filter: brightness(1.12);
+}
+.turn-diff-ln {
+  flex: 0 0 34px;
+  padding-right: 6px;
+  text-align: right;
+  color: var(--text-dim);
+  opacity: 0.72;
+  user-select: none;
+  font-size: 10.5px;
+}
+.turn-diff-code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre;
+}
+.turn-diff-more-btn {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 5px 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2, rgba(255, 255, 255, 0.03));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+.turn-diff-more-btn:hover {
+  background: rgba(125, 211, 252, 0.08);
 }
 
 .settings-path-input.tiny {
@@ -2250,7 +2296,9 @@ button.conn-badge.clickable:hover {
 
 .t3-peek-line {
   font-size: 11.5px;
-  line-height: 1.45;
+  height: 18px;
+  line-height: 18px;
+  flex-shrink: 0;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;

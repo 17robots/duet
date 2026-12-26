@@ -56,6 +56,7 @@ interface OverviewScreenProps {
   onSweepWorkspace?: (ws: string) => void;
   onNewInWorkspace: (ws: string) => void;
   onOpenToolForWorkspace: (ws: string, tool: "files" | "diff" | "terminal") => void;
+  onOpenHomeBoard?: () => void;
   onClose: () => void;
   onPinchOutProgress?: (progress: number) => void;
   onPinchOutEnd?: (commit: boolean, velocity: number) => void;
@@ -377,6 +378,7 @@ export const OverviewScreen = memo(
     onSweepWorkspace,
     onNewInWorkspace,
     onOpenToolForWorkspace,
+    onOpenHomeBoard,
     onClose,
     onPinchOutProgress,
     onPinchOutEnd,
@@ -886,6 +888,18 @@ export const OverviewScreen = memo(
           >
             <Text style={[styles.densityTxt, { color: !compactMode ? theme.text : theme.textMuted }]}>Cards</Text>
           </Pressable>
+          {onOpenHomeBoard && (
+            <Pressable
+              style={({ pressed }) => [styles.densityBtn, pressStyle(pressed, 0.94)]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onOpenHomeBoard();
+              }}
+              accessibilityLabel="Switch to Home Kanban Board"
+            >
+              <Text style={[styles.densityTxt, { color: theme.accent }]}>Board</Text>
+            </Pressable>
+          )}
         </View>
         <Pressable
           style={({ pressed }) => [

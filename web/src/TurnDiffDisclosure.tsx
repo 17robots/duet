@@ -1,6 +1,12 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
-import { type ParsedDiffFile, parseUnifiedDiffFiles } from "./diffParse";
+import {
+  type ParsedDiffFile,
+  parseNumberedDiffLines,
+  parseUnifiedDiffFiles,
+} from "./diffParse";
 export { type ParsedDiffFile, parseUnifiedDiffFiles };
+
+const INITIAL_DIFF_LINE_CAP = 140;
 
 export function TurnDiffDisclosure(props: {
   diff: string;
@@ -8,11 +14,12 @@ export function TurnDiffDisclosure(props: {
   projectFree?: boolean;
   onRewind: (opId?: string) => void;
   onCommit?: () => void;
-  onOpenFile?: (path: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: () => void;
 }) {
   const [open, setOpen] = createSignal(false);
   const [expandedFile, setExpandedFile] = createSignal<string | null>(null);
+  const [uncappedFiles, setUncappedFiles] = createSignal<Record<string, boolean>>({});
   const parsedFiles = createMemo(() => parseUnifiedDiffFiles(props.diff));
   const stats = createMemo(() => {
     let adds = 0;
@@ -141,27 +148,51 @@ export function TurnDiffDisclosure(props: {
                       </Show>
                     </div>
                     <Show when={isOpen()}>
-                      <div class="turn-diff-box">
-                        <For each={f.lines.slice(0, 140)}>
-                          {(line) => (
-                            <div
-                              class={`diff-line ${
-                                line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
-                                  ? "dl-file"
-                                  : line.startsWith("@@")
-                                    ? "dl-hunk"
-                                    : line.startsWith("+")
-                                      ? "dl-add"
-                                      : line.startsWith("-")
-                                        ? "dl-del"
-                                        : "dl-ctx"
-                              }`}
-                            >
-                              {line || " "}
-                            </div>
-                          )}
-                        </For>
-                      </div>
+                      {(() => {
+                        const numbered = createMemo(() => parseNumberedDiffLines(f.lines));
+                        const isUncapped = () => Boolean(uncappedFiles()[f.path]);
+                        const visibleLines = () =>
+                          isUncapped() ? numbered() : numbered().slice(0, INITIAL_DIFF_LINE_CAP);
+                        const hiddenCount = () =>
+                          Math.max(0, numbered().length - visibleLines().length);
+                        const canJumpLine = () => Boolean(props.onOpenFile && f.path !== "changes");
+                        return (
+                          <div class={`turn-diff-box ${isUncapped() ? "is-uncapped" : ""}`}>
+                            <For each={visibleLines()}>
+                              {(ln) => {
+                                const targetLine = ln.newLine ?? ln.oldLine;
+                                const clickable = canJumpLine() && targetLine !== null;
+                                return (
+                                  <div
+                                    class={`diff-line turn-diff-row dl-${ln.kind} ${clickable ? "is-jumpable" : ""}`}
+                                    title={clickable ? `Open ${f.path}:${targetLine}` : undefined}
+                                    onClick={() => {
+                                      if (clickable && targetLine !== null) {
+                                        props.onOpenFile?.(f.path, targetLine);
+                                      }
+                                    }}
+                                  >
+                                    <span class="turn-diff-ln">{ln.oldLine ?? ""}</span>
+                                    <span class="turn-diff-ln">{ln.newLine ?? ""}</span>
+                                    <span class="turn-diff-code">{ln.raw || " "}</span>
+                                  </div>
+                                );
+                              }}
+                            </For>
+                            <Show when={hiddenCount() > 0}>
+                              <button
+                                type="button"
+                                class="turn-diff-more-btn"
+                                onClick={() =>
+                                  setUncappedFiles((prev) => ({ ...prev, [f.path]: true }))
+                                }
+                              >
+                                Show all {numbered().length} lines (+{hiddenCount()} more) ▾
+                              </button>
+                            </Show>
+                          </div>
+                        );
+                      })()}
                     </Show>
                   </div>
                 );

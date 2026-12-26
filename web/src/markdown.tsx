@@ -24,6 +24,7 @@ import {
   IconWrapText,
 } from "./icons";
 import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
+import { patchStreamingDom, stabilizeStreamingMarkdown } from "./streamingMarkdown";
 import type { LabRunResponse } from "./types";
 
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
@@ -449,18 +450,37 @@ function extractMathTokens(md: string): { text: string; tokens: Map<string, stri
   return { text: out, tokens, pending: false };
 }
 
-function buildTableToolbarHtml(): string {
-  const btnStyle =
-    "background:transparent;border:1px solid var(--border);color:var(--text-muted);font-size:10.5px;padding:1px 6px;border-radius:4px;cursor:pointer;line-height:1.4;";
+export function compareTableCells(a: string, b: string): number {
+  const sa = a.trim();
+  const sb = b.trim();
+  if (sa === sb) return 0;
+  const numRe = /^[+-]?[$€£¥]?\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:%|ms|s|kb|mb|gb|tb|px|k|m|b))?$/i;
+  if (numRe.test(sa) && numRe.test(sb)) {
+    const na = Number(sa.replace(/[^0-9.+-]/g, ""));
+    const nb = Number(sb.replace(/[^0-9.+-]/g, ""));
+    if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+      return na - nb;
+    }
+  }
+  return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function buildTableToolbarHtml(colCount: number, rowCount: number): string {
+  const filterHtml =
+    rowCount >= 6
+      ? `<input type="search" class="md-table-filter" placeholder="Filter ${rowCount} rows…" aria-label="Filter table rows" />`
+      : "";
   return (
-    `<div class="md-table-toolbar" style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;background:var(--surface-2);border-bottom:1px solid var(--border);font-size:11px;color:var(--text-muted);">` +
-    `<span class="md-table-label" style="font-weight:500;letter-spacing:0.01em;">Table</span>` +
-    `<div class="md-table-acts" style="display:flex;align-items:center;gap:4px;">` +
-    `<button type="button" class="md-table-btn" data-table-fmt="md" data-orig="MD" title="Copy table as Markdown" style="${btnStyle}">MD</button>` +
-    `<button type="button" class="md-table-btn" data-table-fmt="csv" data-orig="CSV" title="Copy table as CSV" style="${btnStyle}">CSV</button>` +
-    `<button type="button" class="md-table-btn" data-table-fmt="html" data-orig="HTML" title="Copy table as HTML" style="${btnStyle}">HTML</button>` +
-    `<button type="button" class="md-table-btn" data-table-fmt="chat" data-orig="Chat" title="Copy table as aligned plain text / Slack" style="${btnStyle}">Chat</button>` +
-    `<button type="button" class="md-table-btn" data-table-fmt="png" data-orig="PNG" title="Copy table as PNG image" style="${btnStyle}">PNG</button>` +
+    `<div class="md-table-toolbar">` +
+    `<span class="md-table-label" data-total-rows="${rowCount}" data-total-cols="${colCount}">Table · ${colCount}×${rowCount}</span>` +
+    `<div class="md-table-acts">` +
+    filterHtml +
+    `<button type="button" class="md-table-btn md-table-expand-btn" data-table-fmt="expand" data-orig="⤢" title="Open fullscreen table viewer">⤢</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="md" data-orig="MD" title="Copy table as Markdown">MD</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="csv" data-orig="CSV" title="Copy table as CSV">CSV</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="html" data-orig="HTML" title="Copy table as HTML">HTML</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="chat" data-orig="Chat" title="Copy table as aligned plain text / Slack">Chat</button>` +
+    `<button type="button" class="md-table-btn" data-table-fmt="png" data-orig="PNG" title="Copy table as PNG image">PNG</button>` +
     `</div></div>`
   );
 }
@@ -738,6 +758,39 @@ function rewriteLocalImageSrc(rawSrc: string, baseDir?: string): string | null {
   return api.fileRawUrl(dir, cleanPath);
 }
 
+const CALLOUT_META: Record<string, { label: string; icon: string }> = {
+  NOTE: { label: "Note", icon: "ℹ" },
+  TIP: { label: "Tip", icon: "✦" },
+  IMPORTANT: { label: "Important", icon: "!" },
+  WARNING: { label: "Warning", icon: "⚠" },
+  CAUTION: { label: "Caution", icon: "⛔" },
+};
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  let pos = 0;
+  while ((pos = text.indexOf("\n", pos)) !== -1) {
+    count += 1;
+    pos += 1;
+  }
+  return count;
+}
+
+function sliceFirstLines(text: string, maxLines: number): string {
+  if (maxLines <= 0 || !text) return "";
+  let seen = 0;
+  let pos = 0;
+  while ((pos = text.indexOf("\n", pos)) !== -1) {
+    seen += 1;
+    if (seen >= maxLines) return text.slice(0, pos);
+    pos += 1;
+  }
+  return text;
+}
+
+const FOLDED_CODE_PREVIEW_LINES = 44;
+
 function renderProseHtml(
   md: string,
   linkifyFiles: boolean,
@@ -872,14 +925,24 @@ function renderProseHtml(
   });
   if (!frag) return "";
 
+  const rawLower = raw.toLowerCase();
+  const hasInput = rawLower.includes("<input");
+  const hasAnchor = rawLower.includes("<a");
+  const hasUploadUrl = raw.includes("/api/uploads/");
+  let createdMedia = false;
+
   // Strip non-task inputs, spoofed internal UI classes, and enforce safe link attributes
-  for (const inp of Array.from(frag.querySelectorAll("input"))) {
-    if (inp.getAttribute("type") !== "checkbox" || !inp.closest("li")) {
-      inp.remove();
+  if (hasInput) {
+    for (const inp of Array.from(frag.querySelectorAll("input"))) {
+      if (inp.getAttribute("type") !== "checkbox" || !inp.closest("li")) {
+        inp.remove();
+      }
     }
   }
-  for (const el of Array.from(frag.querySelectorAll(".md-table-btn, .md-task-cb, .md-file-ref, .md-thread-ref"))) {
-    el.classList.remove("md-table-btn", "md-task-cb", "md-file-ref", "md-thread-ref");
+  if (rawLower.includes("md-")) {
+    for (const el of Array.from(frag.querySelectorAll(".md-table-btn, .md-task-cb, .md-file-ref, .md-thread-ref"))) {
+      el.classList.remove("md-table-btn", "md-task-cb", "md-file-ref", "md-thread-ref");
+    }
   }
 
   // Restore trusted thread/file ref buttons post-sanitization
@@ -959,20 +1022,22 @@ function renderProseHtml(
       }
     }
   }
-  for (const anchor of Array.from(frag.querySelectorAll("a[href]"))) {
-    const href = (anchor.getAttribute("href") || "").trim();
-    if (/^\/[\\/]/.test(href)) {
-      anchor.removeAttribute("href");
-      continue;
-    }
-    if (href && !href.startsWith("#") && !href.startsWith("/") && !safeHttpUrl(href)) {
-      anchor.removeAttribute("href");
-      continue;
-    }
-    anchor.setAttribute("rel", "noopener noreferrer");
-    if (/^https?:\/\//i.test(href)) {
-      anchor.setAttribute("target", "_blank");
-      anchor.setAttribute("referrerpolicy", "no-referrer");
+  if (hasAnchor) {
+    for (const anchor of Array.from(frag.querySelectorAll("a[href]"))) {
+      const href = (anchor.getAttribute("href") || "").trim();
+      if (/^\/[\\/]/.test(href)) {
+        anchor.removeAttribute("href");
+        continue;
+      }
+      if (href && !href.startsWith("#") && !href.startsWith("/") && !safeHttpUrl(href)) {
+        anchor.removeAttribute("href");
+        continue;
+      }
+      anchor.setAttribute("rel", "noopener noreferrer");
+      if (/^https?:\/\//i.test(href)) {
+        anchor.setAttribute("target", "_blank");
+        anchor.setAttribute("referrerpolicy", "no-referrer");
+      }
     }
   }
 
@@ -1016,142 +1081,210 @@ function renderProseHtml(
   }
 
   // Upgrade media links (<a href="...mp4|webm|mov|mp3|wav|ogg|m4a">) into inline <video>/<audio> players
-  for (const a of Array.from(frag.querySelectorAll("a[href]"))) {
-    const href = (a.getAttribute("href") || "").trim();
-    if (!href || href.includes("*") || !isAllowedMediaHref(href)) continue;
-    const label = (a.textContent || "").trim();
-    const embed = createMediaEmbedEl(href, label);
-    if (embed) {
-      a.replaceWith(embed);
+  if (hasAnchor) {
+    for (const a of Array.from(frag.querySelectorAll("a[href]"))) {
+      const href = (a.getAttribute("href") || "").trim();
+      if (!href || href.includes("*") || !isAllowedMediaHref(href)) continue;
+      const label = (a.textContent || "").trim();
+      const embed = createMediaEmbedEl(href, label);
+      if (embed) {
+        a.replaceWith(embed);
+        createdMedia = true;
+      }
     }
   }
 
   // Also detect bare local upload media URLs in prose text nodes only (never inside <code>/<pre>/<a>/etc.)
-  const mediaTextNodes: Text[] = [];
-  {
-    const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
-    let n: Node | null;
-    while ((n = walker.nextNode())) {
-      const txt = n.nodeValue || "";
-      if (txt.includes("/api/uploads/") && !hasSkippedAncestor(n, SKIP_TEXT_TRANSFORM_TAGS)) {
-        mediaTextNodes.push(n as Text);
+  if (hasUploadUrl) {
+    const mediaTextNodes: Text[] = [];
+    {
+      const walker = document.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+      let n: Node | null;
+      while ((n = walker.nextNode())) {
+        const txt = n.nodeValue || "";
+        if (txt.includes("/api/uploads/") && !hasSkippedAncestor(n, SKIP_TEXT_TRANSFORM_TAGS)) {
+          mediaTextNodes.push(n as Text);
+        }
       }
     }
-  }
-  for (const textNode of mediaTextNodes) {
-    const txt = textNode.nodeValue || "";
-    BARE_UPLOAD_MEDIA_RE.lastIndex = 0;
-    const repl = document.createDocumentFragment();
-    let lastIdx = 0;
-    let m: RegExpExecArray | null;
-    let changed = false;
-    while ((m = BARE_UPLOAD_MEDIA_RE.exec(txt)) !== null) {
-      const pre = m[1];
-      const url = m[2];
-      const embed = createMediaEmbedEl(url);
-      if (!embed) continue;
-      const beforeEnd = m.index + pre.length;
-      if (beforeEnd > lastIdx) {
-        repl.appendChild(document.createTextNode(txt.slice(lastIdx, beforeEnd)));
+    for (const textNode of mediaTextNodes) {
+      const txt = textNode.nodeValue || "";
+      BARE_UPLOAD_MEDIA_RE.lastIndex = 0;
+      const repl = document.createDocumentFragment();
+      let lastIdx = 0;
+      let m: RegExpExecArray | null;
+      let changed = false;
+      while ((m = BARE_UPLOAD_MEDIA_RE.exec(txt)) !== null) {
+        const pre = m[1];
+        const url = m[2];
+        const embed = createMediaEmbedEl(url);
+        if (!embed) continue;
+        const beforeEnd = m.index + pre.length;
+        if (beforeEnd > lastIdx) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx, beforeEnd)));
+        }
+        repl.appendChild(embed);
+        lastIdx = m.index + m[0].length;
+        changed = true;
+        createdMedia = true;
       }
-      repl.appendChild(embed);
-      lastIdx = m.index + m[0].length;
-      changed = true;
-    }
-    if (changed) {
-      if (lastIdx < txt.length) {
-        repl.appendChild(document.createTextNode(txt.slice(lastIdx)));
+      if (changed) {
+        if (lastIdx < txt.length) {
+          repl.appendChild(document.createTextNode(txt.slice(lastIdx)));
+        }
+        textNode.parentNode?.replaceChild(repl, textNode);
       }
-      textNode.parentNode?.replaceChild(repl, textNode);
     }
   }
 
   // Make task-list checkboxes interactive (remove disabled attribute and annotate index)
-  let taskIdx = 0;
-  for (const cb of Array.from(frag.querySelectorAll('input[type="checkbox"]'))) {
-    cb.removeAttribute("disabled");
-    cb.classList.add("md-task-cb");
-    cb.setAttribute("data-task-idx", String(taskIdx++));
-    cb.setAttribute(
-      "style",
-      "cursor:pointer;accent-color:var(--accent);vertical-align:middle;margin-right:6px;",
-    );
+  if (hasInput) {
+    let taskIdx = 0;
+    for (const cb of Array.from(frag.querySelectorAll('input[type="checkbox"]'))) {
+      cb.removeAttribute("disabled");
+      cb.classList.add("md-task-cb");
+      cb.setAttribute("data-task-idx", String(taskIdx++));
+      cb.setAttribute(
+        "style",
+        "cursor:pointer;accent-color:var(--accent);vertical-align:middle;margin-right:6px;",
+      );
+    }
   }
 
-  // Attach 5-format table copy toolbar to every top-level rendered <table>
-  for (const table of Array.from(frag.querySelectorAll("table"))) {
-    if (table.parentElement?.closest("table, .md-table-wrap")) continue;
-    const wrap = document.createElement("div");
-    wrap.className = "md-table-wrap";
-    wrap.setAttribute(
-      "style",
-      "margin:10px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface);",
-    );
-    const tpl = document.createElement("template");
-    tpl.innerHTML = buildTableToolbarHtml();
-    wrap.appendChild(tpl.content);
-    const scroll = document.createElement("div");
-    scroll.className = "md-table-scroll";
-    scroll.setAttribute("style", "overflow-x:auto;");
-    table.replaceWith(wrap);
-    scroll.appendChild(table);
-    wrap.appendChild(scroll);
+  // Transform GitHub-style alert blockquotes (> [!NOTE] / TIP / IMPORTANT / WARNING / CAUTION)
+  if (rawLower.includes("<blockquote") && raw.includes("[!")) {
+    for (const bq of Array.from(frag.querySelectorAll("blockquote"))) {
+      const firstP = bq.firstElementChild;
+      if (!firstP || firstP.tagName !== "P") continue;
+      const rawFirst = firstP.innerHTML || "";
+      const m = rawFirst.match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(?:<br\s*\/?>\s*|\r?\n\s*)?([\s\S]*)$/i);
+      if (!m) continue;
+      const kind = m[1].toUpperCase();
+      const meta = CALLOUT_META[kind];
+      if (!meta) continue;
+      const rest = m[2] || "";
+      const callout = document.createElement("div");
+      callout.className = `md-callout md-callout-${kind.toLowerCase()}`;
+      const head = document.createElement("div");
+      head.className = "md-callout-head";
+      const iconSpan = document.createElement("span");
+      iconSpan.className = "md-callout-icon";
+      iconSpan.textContent = meta.icon;
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "md-callout-title";
+      titleSpan.textContent = meta.label;
+      head.appendChild(iconSpan);
+      head.appendChild(titleSpan);
+      callout.appendChild(head);
+      const body = document.createElement("div");
+      body.className = "md-callout-body";
+      if (rest.trim()) {
+        firstP.innerHTML = rest;
+        body.appendChild(firstP);
+      } else {
+        firstP.remove();
+      }
+      while (bq.firstChild) {
+        body.appendChild(bq.firstChild);
+      }
+      callout.appendChild(body);
+      bq.replaceWith(callout);
+    }
+  }
+
+  // Attach interactive sortable/filterable/expandable table card to every top-level rendered <table>
+  if (rawLower.includes("<table")) {
+    for (const table of Array.from(frag.querySelectorAll("table"))) {
+      if (table.parentElement?.closest("table, .md-table-wrap")) continue;
+      const headCells = Array.from(table.querySelectorAll("thead th, thead td"));
+      const bodyRows = Array.from(table.querySelectorAll("tbody tr"));
+      const colCount =
+        headCells.length ||
+        (table.querySelector("tr")?.querySelectorAll("th, td").length ?? 0);
+      const rowCount = bodyRows.length;
+      headCells.forEach((th, ci) => {
+        th.classList.add("md-th-sortable");
+        th.setAttribute("data-sort-col", String(ci));
+        th.setAttribute("title", "Click to sort column");
+      });
+      bodyRows.forEach((tr, ri) => {
+        tr.setAttribute("data-orig-idx", String(ri));
+      });
+      const wrap = document.createElement("div");
+      wrap.className = "md-table-wrap";
+      const tpl = document.createElement("template");
+      tpl.innerHTML = buildTableToolbarHtml(colCount, rowCount);
+      wrap.appendChild(tpl.content);
+      const scroll = document.createElement("div");
+      scroll.className = "md-table-scroll";
+      table.replaceWith(wrap);
+      scroll.appendChild(table);
+      wrap.appendChild(scroll);
+    }
   }
 
   // Serve compact WebP thumbnails (?w=800) inline to save ~10x decoded image RAM while preserving full-res on click.
   // Always strip data-full-src on any <img> that isn't a verified /api/uploads/ or /api/files/raw path.
   // When a remote bearer token is active, defer loading via data-auth-src so ProseSegment hydrates blob URLs without 401s.
-  const activeTargetUrl = getApiTarget()?.url || "";
-  const isApiMediaPath = (s: string) =>
-    s.startsWith("/api/uploads/") ||
-    s.startsWith("/api/files/raw") ||
-    (activeTargetUrl !== "" &&
-      (s.startsWith(`${activeTargetUrl}/api/uploads/`) || s.startsWith(`${activeTargetUrl}/api/files/raw`)));
+  const hasImg = rawLower.includes("<img");
+  const hasMediaTag = createdMedia || rawLower.includes("<video") || rawLower.includes("<audio");
+  if (hasImg || hasMediaTag) {
+    const activeTargetUrl = getApiTarget()?.url || "";
+    const isApiMediaPath = (s: string) =>
+      s.startsWith("/api/uploads/") ||
+      s.startsWith("/api/files/raw") ||
+      (activeTargetUrl !== "" &&
+        (s.startsWith(`${activeTargetUrl}/api/uploads/`) || s.startsWith(`${activeTargetUrl}/api/files/raw`)));
 
-  for (const img of Array.from(frag.querySelectorAll("img"))) {
-    img.removeAttribute("data-full-src");
-    img.removeAttribute("data-auth-src");
-    const src = (img.getAttribute("src") || "").trim();
-    if (UPLOAD_THUMB_IMG_RE.test(src)) {
-      const fullResolved = resolveAssetUrl(src);
-      const thumbResolved = resolveAssetUrl(`${src}?w=800`);
-      img.setAttribute("data-full-src", fullResolved);
-      if (needsAuthorizedFetch(thumbResolved)) {
-        img.removeAttribute("src");
-        img.setAttribute("data-auth-src", thumbResolved);
-      } else {
-        img.setAttribute("src", thumbResolved);
+    if (hasImg) {
+      for (const img of Array.from(frag.querySelectorAll("img"))) {
+        img.removeAttribute("data-full-src");
+        img.removeAttribute("data-auth-src");
+        const src = (img.getAttribute("src") || "").trim();
+        if (UPLOAD_THUMB_IMG_RE.test(src)) {
+          const fullResolved = resolveAssetUrl(src);
+          const thumbResolved = resolveAssetUrl(`${src}?w=800`);
+          img.setAttribute("data-full-src", fullResolved);
+          if (needsAuthorizedFetch(thumbResolved)) {
+            img.removeAttribute("src");
+            img.setAttribute("data-auth-src", thumbResolved);
+          } else {
+            img.setAttribute("src", thumbResolved);
+          }
+          img.setAttribute("loading", "lazy");
+          img.setAttribute("decoding", "async");
+        } else if (isApiMediaPath(src)) {
+          const resolved = resolveAssetUrl(src);
+          const isSvgApi = /\.svg(?:[?#]|$)/i.test(resolved);
+          img.setAttribute("data-full-src", resolved);
+          if (needsAuthorizedFetch(resolved) || isSvgApi) {
+            img.removeAttribute("src");
+            img.setAttribute("data-auth-src", resolved);
+          } else {
+            img.setAttribute("src", resolved);
+          }
+          img.setAttribute("loading", "lazy");
+          img.setAttribute("decoding", "async");
+        }
       }
-      img.setAttribute("loading", "lazy");
-      img.setAttribute("decoding", "async");
-    } else if (isApiMediaPath(src)) {
-      const resolved = resolveAssetUrl(src);
-      const isSvgApi = /\.svg(?:[?#]|$)/i.test(resolved);
-      img.setAttribute("data-full-src", resolved);
-      if (needsAuthorizedFetch(resolved) || isSvgApi) {
-        img.removeAttribute("src");
-        img.setAttribute("data-auth-src", resolved);
-      } else {
-        img.setAttribute("src", resolved);
+    }
+
+    if (hasMediaTag) {
+      for (const media of Array.from(frag.querySelectorAll("video[src], audio[src]"))) {
+        const src = (media.getAttribute("src") || "").trim();
+        if (!isApiMediaPath(src)) continue;
+        const resolved = resolveAssetUrl(src);
+        if (needsAuthorizedFetch(resolved)) {
+          media.removeAttribute("src");
+          media.setAttribute("data-auth-src", resolved);
+        } else {
+          media.setAttribute("src", resolved);
+        }
       }
-      img.setAttribute("loading", "lazy");
-      img.setAttribute("decoding", "async");
     }
   }
 
-  for (const media of Array.from(frag.querySelectorAll("video[src], audio[src]"))) {
-    const src = (media.getAttribute("src") || "").trim();
-    if (!isApiMediaPath(src)) continue;
-    const resolved = resolveAssetUrl(src);
-    if (needsAuthorizedFetch(resolved)) {
-      media.removeAttribute("src");
-      media.setAttribute("data-auth-src", resolved);
-    } else {
-      media.setAttribute("src", resolved);
-    }
-  }
-
-  if (linkifyFiles) {
+  if (linkifyFiles && rawLower.includes("<code")) {
     for (const code of Array.from(frag.querySelectorAll("code"))) {
       if (code.childElementCount > 0) continue;
       if (code.parentElement?.closest("pre, a, button")) continue;
@@ -1184,9 +1317,24 @@ function renderProseHtml(
 }
 
 let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
+let mermaidInitMode: "dark" | "light" | null = null;
 let mermaidSeq = 0;
 const MAX_MERMAID_SVG_CACHE = 64;
 const mermaidSvgCache = new Map<string, string>();
+
+const [docThemeMode, setDocThemeMode] = createSignal<"dark" | "light">(
+  typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "paper"
+    ? "light"
+    : "dark",
+);
+
+if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+  const themeObs = new MutationObserver(() => {
+    const next = document.documentElement.getAttribute("data-theme") === "paper" ? "light" : "dark";
+    if (docThemeMode() !== next) setDocThemeMode(next);
+  });
+  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+}
 
 /** Rejects dangerous scripting/click-href directives before passing Mermaid code to the renderer. */
 function isUnsafeMermaid(code: string): string | null {
@@ -1202,63 +1350,140 @@ function isUnsafeMermaid(code: string): string | null {
   return null;
 }
 
-function getMermaid() {
+function configureMermaidTheme(m: typeof import("mermaid").default, mode: "dark" | "light") {
+  if (mermaidInitMode === mode) return;
+  mermaidInitMode = mode;
+  const isLight = mode === "light";
+  m.initialize({
+    startOnLoad: false,
+    theme: isLight ? "default" : "dark",
+    securityLevel: "strict",
+    secure: [
+      "secure",
+      "securityLevel",
+      "startOnLoad",
+      "maxTextSize",
+      "suppressErrorRendering",
+      "themeCSS",
+      "fontFamily",
+      "altFontFamily",
+    ],
+    fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+    themeVariables: isLight
+      ? {
+          darkMode: false,
+          background: "#f8f9fb",
+          primaryColor: "#e8eef7",
+          primaryTextColor: "#111318",
+          primaryBorderColor: "#64748b",
+          secondaryColor: "#eef2f6",
+          secondaryTextColor: "#1e293b",
+          tertiaryColor: "#f1f5f9",
+          lineColor: "#0284c7",
+          textColor: "#111318",
+          mainBkg: "#ffffff",
+          nodeBorder: "#94a3b8",
+          clusterBkg: "#f1f5f9",
+          clusterBorder: "#cbd5e1",
+          edgeLabelBackground: "#f8fafc",
+          actorBkg: "#ffffff",
+          actorBorder: "#0284c7",
+          actorTextColor: "#111318",
+          signalColor: "#475569",
+          signalTextColor: "#111318",
+        }
+      : {
+          darkMode: true,
+          background: "#0c0e13",
+          primaryColor: "#1a2232",
+          primaryTextColor: "#eceef2",
+          primaryBorderColor: "#4f6b8a",
+          secondaryColor: "#181d2b",
+          secondaryTextColor: "#dbe7f5",
+          tertiaryColor: "#141822",
+          lineColor: "#7dd3fc",
+          textColor: "#eceef2",
+          mainBkg: "#161c28",
+          nodeBorder: "#4e6b8a",
+          clusterBkg: "#111520",
+          clusterBorder: "#334155",
+          edgeLabelBackground: "#111318",
+          actorBkg: "#161c28",
+          actorBorder: "#7dd3fc",
+          actorTextColor: "#eceef2",
+          signalColor: "#94a3b8",
+          signalTextColor: "#eceef2",
+        },
+  });
+}
+
+function getMermaid(mode: "dark" | "light") {
   if (!mermaidLoader) {
     mermaidLoader = import("mermaid")
-      .then((mod) => {
-        const m = mod.default;
-        m.initialize({
-          startOnLoad: false,
-          theme: "dark",
-          securityLevel: "strict",
-          secure: [
-            "secure",
-            "securityLevel",
-            "startOnLoad",
-            "maxTextSize",
-            "suppressErrorRendering",
-            "themeCSS",
-            "fontFamily",
-            "altFontFamily",
-          ],
-          fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-          themeVariables: {
-            darkMode: true,
-            background: "#0c0e13",
-            primaryColor: "#1a2232",
-            primaryTextColor: "#eceef2",
-            primaryBorderColor: "#4f6b8a",
-            secondaryColor: "#181d2b",
-            secondaryTextColor: "#dbe7f5",
-            tertiaryColor: "#141822",
-            lineColor: "#7dd3fc",
-            textColor: "#eceef2",
-            mainBkg: "#161c28",
-            nodeBorder: "#4e6b8a",
-            clusterBkg: "#111520",
-            clusterBorder: "#334155",
-            edgeLabelBackground: "#111318",
-            actorBkg: "#161c28",
-            actorBorder: "#7dd3fc",
-            actorTextColor: "#eceef2",
-            signalColor: "#94a3b8",
-            signalTextColor: "#eceef2",
-          },
-        });
-        return m;
-      })
+      .then((mod) => mod.default)
       .catch((err) => {
         mermaidLoader = null;
         throw err;
       });
   }
-  return mermaidLoader;
+  return mermaidLoader.then((m) => {
+    configureMermaidTheme(m, mode);
+    return m;
+  });
 }
 
-function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
+function downloadSvgAsPng(svgHtml: string, filename = "diagram.png") {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svgHtml, "image/svg+xml");
+  const svgEl = doc.querySelector("svg");
+  if (!svgEl) return;
+  const vb = svgEl.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
+  const w = Math.max(
+    320,
+    Math.min(2400, vb && vb.length === 4 && vb[2] > 0 ? vb[2] : Number(svgEl.getAttribute("width")) || 900),
+  );
+  const h = Math.max(
+    200,
+    Math.min(2400, vb && vb.length === 4 && vb[3] > 0 ? vb[3] : Number(svgEl.getAttribute("height")) || 600),
+  );
+  svgEl.setAttribute("width", String(w));
+  svgEl.setAttribute("height", String(h));
+  const serialized = new XMLSerializer().serializeToString(svgEl);
+  const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.onload = () => {
+    const scale = 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = docThemeMode() === "light" ? "#f8f9fb" : "#0c0e13";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0, w, h);
+      canvas.toBlob((pngBlob) => {
+        if (!pngBlob) return;
+        const a = document.createElement("a");
+        const pngUrl = URL.createObjectURL(pngBlob);
+        a.href = pngUrl;
+        a.download = filename;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(pngUrl), 1500);
+      }, "image/png");
+    }
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => URL.revokeObjectURL(url);
+  img.src = url;
+}
+
+function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: () => void }) {
   const [scale, setScale] = createSignal(1);
   const [offset, setOffset] = createSignal({ x: 0, y: 0 });
   const [dragging, setDragging] = createSignal(false);
+  const [copiedSvg, setCopiedSvg] = createSignal(false);
   let dragStart = { x: 0, y: 0, ox: 0, oy: 0 };
 
   const clampScale = (s: number) => Math.max(0.25, Math.min(4, Math.round(s * 100) / 100));
@@ -1294,7 +1519,7 @@ function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
     <Portal mount={document.body}>
       <div
         class="modal-backdrop lightbox-backdrop"
-        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.88);display:flex;align-items:center;justify-content:center;padding:20px;"
+        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.82);display:flex;align-items:center;justify-content:center;padding:20px;"
         onMouseDown={() => props.onClose()}
       >
         <div
@@ -1307,9 +1532,30 @@ function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
             style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
           >
             <span class="lightbox-title" style="font-weight:600;font-size:13px;">
-              Mermaid Diagram
+              {props.title || "Mermaid Diagram"}
             </span>
             <span class="spacer" />
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(props.svg).then(() => {
+                  setCopiedSvg(true);
+                  window.setTimeout(() => setCopiedSvg(false), 1300);
+                });
+              }}
+              title="Copy SVG markup"
+            >
+              {copiedSvg() ? "Copied SVG ✓" : "Copy SVG"}
+            </button>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => downloadSvgAsPng(props.svg)}
+              title="Download high-res PNG"
+            >
+              PNG ↓
+            </button>
             <button
               type="button"
               class="mini-btn"
@@ -1337,7 +1583,7 @@ function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
             </button>
           </div>
           <div
-            style={`flex:1;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background:#0c0e13;`}
+            style={`flex:1;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background:var(--code-bg, #0c0e13);`}
             onWheel={(e) => {
               e.preventDefault();
               const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
@@ -1365,7 +1611,7 @@ function MermaidFullscreenModal(props: { svg: string; onClose: () => void }) {
           >
             <div
               class="md-diagram-svg"
-              style={`transform:translate(${offset().x}px, ${offset().y}px) scale(${scale()});transform-origin:center center;`}
+              style={`background:transparent;transform:translate(${offset().x}px, ${offset().y}px) scale(${scale()});transform-origin:center center;`}
               innerHTML={props.svg}
             />
           </div>
@@ -1383,8 +1629,8 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
   const [fullscreen, setFullscreen] = createSignal(false);
 
   createEffect(
-    () => (props.closed ? props.code.trim() : ""),
-    (code) => {
+    () => [props.closed ? props.code.trim() : "", docThemeMode()] as const,
+    ([code, mode]) => {
       if (!code) return;
       const unsafeMsg = isUnsafeMermaid(code);
       if (unsafeMsg) {
@@ -1392,17 +1638,18 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
         setError(unsafeMsg);
         return;
       }
-      const cachedSvg = mermaidSvgCache.get(code);
+      const cacheKey = `${mode}::${code}`;
+      const cachedSvg = mermaidSvgCache.get(cacheKey);
       if (cachedSvg !== undefined) {
-        mermaidSvgCache.delete(code);
-        mermaidSvgCache.set(code, cachedSvg);
+        mermaidSvgCache.delete(cacheKey);
+        mermaidSvgCache.set(cacheKey, cachedSvg);
         setSvg(cachedSvg);
         setError("");
         return;
       }
       let cancelled = false;
       const renderId = `duet-mmd-${++mermaidSeq}`;
-      void getMermaid()
+      void getMermaid(mode)
         .then((m) => m.render(renderId, code))
         .then((res) => {
           document.getElementById(`d${renderId}`)?.remove();
@@ -1415,12 +1662,11 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
             const oldest = mermaidSvgCache.keys().next().value;
             if (oldest !== undefined) mermaidSvgCache.delete(oldest);
           }
-          mermaidSvgCache.set(code, clean);
+          mermaidSvgCache.set(cacheKey, clean);
           setSvg(clean);
           setError("");
         })
         .catch((err) => {
-          // Clean up any stray error element mermaid may have appended, even if cancelled
           document.getElementById(`d${renderId}`)?.remove();
           if (cancelled) return;
           setError(err instanceof Error ? err.message : "Invalid Mermaid syntax");
@@ -1492,7 +1738,12 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
             </div>
           }
         >
-          <div class="md-diagram-svg" innerHTML={svg()} />
+          <div
+            class="md-diagram-svg is-zoomable"
+            title="Click to zoom & pan"
+            onClick={() => setFullscreen(true)}
+            innerHTML={svg()}
+          />
         </Show>
       </Show>
 
@@ -1506,6 +1757,7 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
 function SvgPreview(props: { code: string }) {
   const [view, setView] = createSignal<"preview" | "source">("preview");
   const [copied, setCopied] = createSignal(false);
+  const [fullscreen, setFullscreen] = createSignal(false);
   const safeSvg = createMemo(() =>
     DOMPurify.sanitize(props.code, {
       USE_PROFILES: { svg: true, svgFilters: true },
@@ -1538,6 +1790,16 @@ function SvgPreview(props: { code: string }) {
           >
             Source
           </button>
+          <Show when={safeSvg()}>
+            <button
+              type="button"
+              class="md-copy-btn"
+              title="Open fullscreen zoom & pan viewer"
+              onClick={() => setFullscreen(true)}
+            >
+              <IconFocus size={11} /> Expand
+            </button>
+          </Show>
           <button type="button" class="md-copy-btn" onClick={copy}>
             {copied() ? "Copied ✓" : "Copy"}
           </button>
@@ -1551,9 +1813,292 @@ function SvgPreview(props: { code: string }) {
           </pre>
         }
       >
-        <div class="md-diagram-svg" innerHTML={safeSvg()} />
+        <div
+          class="md-diagram-svg is-zoomable"
+          title="Click to zoom & pan"
+          onClick={() => setFullscreen(true)}
+          innerHTML={safeSvg()}
+        />
+      </Show>
+      <Show when={fullscreen() && safeSvg()}>
+        <MermaidFullscreenModal
+          svg={safeSvg()}
+          title="SVG Graphic"
+          onClose={() => setFullscreen(false)}
+        />
       </Show>
     </div>
+  );
+}
+
+function CodeFullscreenModal(props: {
+  lang: string;
+  text: string;
+  highlightedHtml: string;
+  onClose: () => void;
+}) {
+  const [wrapped, setWrapped] = createSignal(false);
+  const [showLineNums, setShowLineNums] = createSignal(true);
+  const [copied, setCopied] = createSignal(false);
+  const lineCount = createMemo(() => countLines(props.text));
+  const lineNumsText = createMemo(() =>
+    Array.from({ length: lineCount() }, (_, i) => String(i + 1)).join("\n"),
+  );
+
+  createEffect(
+    () => true,
+    () => {
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    },
+  );
+
+  const wrapStyle = () =>
+    wrapped() ? "white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;" : undefined;
+
+  return (
+    <Portal mount={document.body}>
+      <div
+        class="modal-backdrop lightbox-backdrop"
+        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.82);display:flex;align-items:center;justify-content:center;padding:20px;"
+        onMouseDown={() => props.onClose()}
+      >
+        <div
+          class="lightbox-frame"
+          style="width:92vw;height:88vh;max-width:1400px;display:flex;flex-direction:column;background:var(--code-bg, var(--surface));border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div
+            class="lightbox-head"
+            style="display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
+          >
+            <span class="lightbox-title" style="font-family:var(--mono);font-weight:600;font-size:12.5px;text-transform:uppercase;">
+              {props.lang || "code"} · {lineCount()}L
+            </span>
+            <span class="spacer" />
+            <button
+              type="button"
+              class={`mini-btn ${showLineNums() ? "active" : ""}`}
+              onClick={() => setShowLineNums((v) => !v)}
+              title="Toggle line numbers"
+            >
+              #
+            </button>
+            <button
+              type="button"
+              class={`mini-btn ${wrapped() ? "active" : ""}`}
+              onClick={() => setWrapped((v) => !v)}
+              title="Toggle word wrap"
+            >
+              Wrap
+            </button>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(props.text).then(() => {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 1300);
+                });
+              }}
+            >
+              {copied() ? "Copied ✓" : "Copy"}
+            </button>
+            <button type="button" class="settings-close-btn" onClick={() => props.onClose()} title="Close (Esc)">
+              ×
+            </button>
+          </div>
+          <div style="flex:1;overflow:auto;display:flex;align-items:flex-start;">
+            <Show when={showLineNums() && !wrapped()}>
+              <pre class="md-code-gutter" aria-hidden="true">
+                {lineNumsText()}
+              </pre>
+            </Show>
+            <Show
+              when={props.highlightedHtml}
+              fallback={
+                <pre
+                  class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}
+                  style={`flex:1;overflow:visible;font-size:13px;line-height:1.58;${wrapStyle() || ""}`}
+                >
+                  <code>{props.text}</code>
+                </pre>
+              }
+            >
+              <pre
+                class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`}
+                style={`flex:1;overflow:visible;font-size:13px;line-height:1.58;${wrapStyle() || ""}`}
+              >
+                <code class="hljs" innerHTML={props.highlightedHtml} />
+              </pre>
+            </Show>
+          </div>
+        </div>
+      </div>
+    </Portal>
+  );
+}
+
+interface FullscreenTableData {
+  headers: string[];
+  rows: string[][];
+}
+
+function TableFullscreenModal(props: { data: FullscreenTableData; onClose: () => void }) {
+  const [filter, setFilter] = createSignal("");
+  const [sortCol, setSortCol] = createSignal<number | null>(null);
+  const [sortDir, setSortDir] = createSignal<"asc" | "desc">("asc");
+  const [compact, setCompact] = createSignal(false);
+  const [copiedFmt, setCopiedFmt] = createSignal("");
+  let tableRef: HTMLTableElement | undefined;
+
+  createEffect(
+    () => true,
+    () => {
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    },
+  );
+
+  const visibleRows = createMemo(() => {
+    const q = filter().trim().toLowerCase();
+    let list = props.data.rows;
+    if (q) {
+      list = list.filter((row) => row.some((cell) => cell.toLowerCase().includes(q)));
+    }
+    const sc = sortCol();
+    if (sc !== null) {
+      const dir = sortDir() === "asc" ? 1 : -1;
+      list = [...list].sort((a, b) => compareTableCells(a[sc] ?? "", b[sc] ?? "") * dir);
+    }
+    return list;
+  });
+
+  const toggleSort = (ci: number) => {
+    if (sortCol() === ci) {
+      if (sortDir() === "asc") setSortDir("desc");
+      else setSortCol(null);
+    } else {
+      setSortCol(ci);
+      setSortDir("asc");
+    }
+  };
+
+  const copyFormat = (fmt: "md" | "csv" | "html" | "chat" | "png") => {
+    const tbl = tableRef;
+    if (!tbl) return;
+    const flash = () => {
+      setCopiedFmt(fmt);
+      window.setTimeout(() => setCopiedFmt((cur) => (cur === fmt ? "" : cur)), 1300);
+    };
+    if (fmt === "png") {
+      void copyTableAsPng(tbl).then(flash);
+      return;
+    }
+    const payload =
+      fmt === "md"
+        ? tableToMarkdown(tbl)
+        : fmt === "csv"
+          ? tableToCsv(tbl)
+          : fmt === "html"
+            ? tbl.outerHTML
+            : tableToChat(tbl);
+    if (payload) void navigator.clipboard?.writeText(payload).then(flash);
+  };
+
+  return (
+    <Portal mount={document.body}>
+      <div
+        class="modal-backdrop lightbox-backdrop"
+        style="position:fixed;inset:0;z-index:1200;background:rgba(6,8,12,0.82);display:flex;align-items:center;justify-content:center;padding:20px;"
+        onMouseDown={() => props.onClose()}
+      >
+        <div
+          class="lightbox-frame"
+          style="width:94vw;height:90vh;max-width:1600px;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--border-strong);border-radius:12px;overflow:hidden;"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div
+            class="lightbox-head"
+            style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);background:var(--surface-elevated);"
+          >
+            <span class="lightbox-title" style="font-weight:600;font-size:13px;">
+              Table · {props.data.headers.length}×{visibleRows().length}
+              {visibleRows().length !== props.data.rows.length ? ` of ${props.data.rows.length}` : ""}
+            </span>
+            <input
+              type="search"
+              class="md-table-filter is-modal"
+              placeholder="Filter rows…"
+              value={filter()}
+              onInput={(e) => setFilter(e.currentTarget.value)}
+            />
+            <span class="spacer" />
+            <button
+              type="button"
+              class={`mini-btn ${compact() ? "active" : ""}`}
+              onClick={() => setCompact((v) => !v)}
+            >
+              {compact() ? "Compact" : "Comfy"}
+            </button>
+            {(["md", "csv", "html", "chat", "png"] as const).map((fmt) => (
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => copyFormat(fmt)}
+              >
+                {copiedFmt() === fmt ? "Copied ✓" : fmt.toUpperCase()}
+              </button>
+            ))}
+            <button type="button" class="settings-close-btn" onClick={() => props.onClose()} title="Close (Esc)">
+              ×
+            </button>
+          </div>
+          <div class={`md-table-modal-scroll ${compact() ? "is-compact" : ""}`}>
+            <table ref={tableRef} class="md-modal-table">
+              <thead>
+                <tr>
+                  <For each={props.data.headers}>
+                    {(h, ci) => (
+                      <th
+                        class={`md-th-sortable ${sortCol() === ci() ? (sortDir() === "asc" ? "is-sort-asc" : "is-sort-desc") : ""}`}
+                        onClick={() => toggleSort(ci())}
+                        title="Click to sort"
+                      >
+                        {h}
+                      </th>
+                    )}
+                  </For>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={visibleRows()}>
+                  {(row) => (
+                    <tr>
+                      <For each={props.data.headers}>
+                        {(_h, ci) => <td>{row[ci()] ?? ""}</td>}
+                      </For>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </Portal>
   );
 }
 
@@ -1571,10 +2116,19 @@ function CodeBlock(props: {
   const [htmlPreviewOpen, setHtmlPreviewOpen] = createSignal(false);
   const [wrapped, setWrapped] = createSignal(false);
   const [expanded, setExpanded] = createSignal(false);
+  const [showLineNums, setShowLineNums] = createSignal(false);
+  const [fullscreen, setFullscreen] = createSignal(false);
 
-  const lineCount = createMemo(() => (props.text ? props.text.split("\n").length : 0));
+  const lineCount = createMemo(() => countLines(props.text));
   const isLongCode = () => props.closed !== false && lineCount() > 40;
   const isFolded = () => isLongCode() && !expanded();
+  const visibleLineCount = () =>
+    isFolded() && !fullscreen() ? Math.min(lineCount(), FOLDED_CODE_PREVIEW_LINES) : lineCount();
+  const lineNumsText = createMemo(() =>
+    showLineNums() && !wrapped()
+      ? Array.from({ length: visibleLineCount() }, (_, i) => String(i + 1)).join("\n")
+      : "",
+  );
 
   createEffect(
     () => hlReady(),
@@ -1598,7 +2152,12 @@ function CodeBlock(props: {
     if (props.closed === false) return "";
     if (!hlReady() || !cachedHl) return "";
     void cachedHl.highlighterGrammarVersion();
-    return cachedHl.highlightCode(props.text, props.lang);
+    // While a long code block (>40L) is folded inline, highlight only the visible top slice until expanded or opened fullscreen
+    const src =
+      isFolded() && !fullscreen()
+        ? sliceFirstLines(props.text, FOLDED_CODE_PREVIEW_LINES)
+        : props.text;
+    return cachedHl.highlightCode(src, props.lang);
   });
 
   const copy = () => {
@@ -1667,18 +2226,25 @@ function CodeBlock(props: {
                 <Show when={isLongCode()}> · {lineCount()}L</Show>
               </span>
             </Show>
-            <Show
-              when={highlightedHtml()}
-              fallback={
-                <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
-                  <code>{props.text}</code>
+            <div class={`md-code-scroller ${showLineNums() && !wrapped() ? "has-gutter" : ""}`}>
+              <Show when={showLineNums() && !wrapped()}>
+                <pre class="md-code-gutter" aria-hidden="true">
+                  {lineNumsText()}
                 </pre>
-              }
-            >
-              <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
-                <code class="hljs" innerHTML={highlightedHtml()} />
-              </pre>
-            </Show>
+              </Show>
+              <Show
+                when={highlightedHtml()}
+                fallback={
+                  <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
+                    <code>{props.text}</code>
+                  </pre>
+                }
+              >
+                <pre class={`md-code-pre ${wrapped() ? "is-wrapped" : ""}`} style={wrapStyle()}>
+                  <code class="hljs" innerHTML={highlightedHtml()} />
+                </pre>
+              </Show>
+            </div>
             <Show when={isFolded()}>
               <button
                 type="button"
@@ -1768,6 +2334,21 @@ function CodeBlock(props: {
             </Show>
           </button>
         </Show>
+        <Show when={lineCount() >= 3}>
+          <button
+            type="button"
+            class={`md-code-icon-btn md-code-icon-hover ${showLineNums() ? "active" : ""}`}
+            onClick={() => {
+              setShowLineNums((v) => !v);
+              if (wrapped()) setWrapped(false);
+            }}
+            title={showLineNums() ? "Hide line numbers" : "Show line numbers"}
+            aria-label={showLineNums() ? "Hide line numbers" : "Show line numbers"}
+            style="font-family:var(--mono);font-size:11px;font-weight:700;"
+          >
+            #
+          </button>
+        </Show>
         <button
           type="button"
           class={`md-code-icon-btn md-code-icon-hover ${wrapped() ? "active" : ""}`}
@@ -1777,6 +2358,17 @@ function CodeBlock(props: {
         >
           <IconWrapText size={12} />
         </button>
+        <Show when={lineCount() >= 3}>
+          <button
+            type="button"
+            class="md-code-icon-btn md-code-icon-hover"
+            onClick={() => setFullscreen(true)}
+            title="Open fullscreen code viewer"
+            aria-label="Open fullscreen code viewer"
+          >
+            <IconFocus size={12} />
+          </button>
+        </Show>
         <Show when={isLongCode()}>
           <button
             type="button"
@@ -1791,6 +2383,14 @@ function CodeBlock(props: {
           </button>
         </Show>
       </div>
+      <Show when={fullscreen()}>
+        <CodeFullscreenModal
+          lang={props.lang}
+          text={props.text}
+          highlightedHtml={highlightedHtml()}
+          onClose={() => setFullscreen(false)}
+        />
+      </Show>
     </div>
   );
 }
@@ -1800,26 +2400,41 @@ function ProseSegment(props: {
   hasFileOpener: boolean;
   hasThreadOpener: boolean;
   imageBaseDir?: string;
-  skipCache?: boolean;
+  isLiveTail?: boolean;
   onClick: (e: MouseEvent) => void;
+  onInput?: (e: InputEvent) => void;
 }) {
   let containerRef: HTMLDivElement | undefined;
+  let lastAppliedHtml = "";
+
+  // Stabilize incomplete inline syntax (**, `, ~~, half-typed links) on the live streaming tail
+  // so text never flashes raw delimiters or wraps/collapses long partial URLs mid-token.
+  // Because `effectiveText` is a memo, finalizing an already-balanced paragraph is a zero-work no-op.
+  const effectiveText = createMemo(() =>
+    props.isLiveTail ? stabilizeStreamingMarkdown(props.text) : props.text,
+  );
+
   const html = createMemo(() => {
-    if (hasMathSyntax(props.text)) void katexReady();
+    const txt = effectiveText();
+    if (hasMathSyntax(txt)) void katexReady();
     return renderProseHtml(
-      props.text,
+      txt,
       props.hasFileOpener,
       props.hasThreadOpener,
-      Boolean(props.skipCache),
+      Boolean(props.isLiveTail),
       props.imageBaseDir || "",
     );
   });
 
   createEffect(
     () => html(),
-    () => {
+    (nextHtml) => {
       const root = containerRef;
       if (!root) return;
+      if (nextHtml !== lastAppliedHtml) {
+        patchStreamingDom(root, nextHtml);
+        lastAppliedHtml = nextHtml;
+      }
       const mediaEls = Array.from(
         root.querySelectorAll<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>(
           "img[data-auth-src], video[data-auth-src], audio[data-auth-src]",
@@ -1841,6 +2456,7 @@ function ProseSegment(props: {
 
       const byUrl = new Map<string, Array<HTMLImageElement | HTMLVideoElement | HTMLAudioElement>>();
       for (const el of mediaEls) {
+        if ((el.getAttribute("src") || "").startsWith("blob:")) continue;
         const authSrc = (el.getAttribute("data-auth-src") || "").trim();
         const isSvg = /\.svg(?:[?#]|$)/i.test(authSrc);
         if (!authSrc || (!needsAuthorizedFetch(authSrc) && !isSvg)) continue;
@@ -1848,6 +2464,8 @@ function ProseSegment(props: {
         if (list) list.push(el);
         else byUrl.set(authSrc, [el]);
       }
+
+      if (byUrl.size === 0) return;
 
       for (const [authSrc, els] of byUrl) {
         void fetchAuthorizedBlobUrl(authSrc, { signal: ctrl?.signal })
@@ -1876,7 +2494,21 @@ function ProseSegment(props: {
     },
   );
 
-  return <div ref={containerRef} class="md-html" onClick={props.onClick} innerHTML={html()} />;
+  return (
+    <div
+      ref={(el) => {
+        containerRef = el;
+        const initial = html();
+        if (initial !== lastAppliedHtml) {
+          patchStreamingDom(el, initial);
+          lastAppliedHtml = initial;
+        }
+      }}
+      class="md-html"
+      onClick={props.onClick}
+      onInput={props.onInput}
+    />
+  );
 }
 
 export function RichText(props: {
@@ -1900,6 +2532,7 @@ export function RichText(props: {
 }) {
   const [showSource, setShowSource] = createSignal(Boolean(props.defaultShowSource));
   const [sourceCopied, setSourceCopied] = createSignal(false);
+  const [expandedTable, setExpandedTable] = createSignal<FullscreenTableData | null>(null);
 
   // Structural sharing across streaming chunks so unchanged completed paragraphs,
   // code blocks, SVGs, and Mermaid diagrams retain identical Segment object references
@@ -1983,14 +2616,83 @@ export function RichText(props: {
     if (props.mono) return false;
     if (props.showSourceToggle === false) return false;
     if (props.showSourceToggle === true) return true;
+    if (props.streaming) return false;
     return props.text.length >= 60;
+  };
+
+  const handleProseInput = (e: InputEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (!target || !(target instanceof HTMLInputElement) || !target.classList.contains("md-table-filter")) {
+      return;
+    }
+    const wrap = target.closest(".md-table-wrap");
+    const table = wrap?.querySelector("table") as HTMLTableElement | null;
+    if (!wrap || !table) return;
+    const q = target.value.trim().toLowerCase();
+    const tbody = table.querySelector("tbody");
+    const rows = Array.from((tbody ?? table).querySelectorAll("tr"));
+    let shown = 0;
+    for (const tr of rows) {
+      if (!tbody && tr.querySelector("th")) continue;
+      const match = !q || (tr.textContent || "").toLowerCase().includes(q);
+      tr.style.display = match ? "" : "none";
+      if (match) shown += 1;
+    }
+    const lbl = wrap.querySelector(".md-table-label");
+    if (lbl) {
+      const totalRows = lbl.getAttribute("data-total-rows") || String(rows.length);
+      const totalCols = lbl.getAttribute("data-total-cols") || "";
+      lbl.textContent = q
+        ? `Table · ${shown}/${totalRows} rows`
+        : totalCols
+          ? `Table · ${totalCols}×${totalRows}`
+          : "Table";
+    }
   };
 
   const handleProseClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
-    // 5-format table copy toolbar buttons
+    // Clickable sortable table column headers (asc -> desc -> original)
+    const sortTh = target.closest("th.md-th-sortable") as HTMLTableCellElement | null;
+    if (sortTh && !target.closest("a, button, input")) {
+      const table = sortTh.closest("table") as HTMLTableElement | null;
+      const tbody = table?.querySelector("tbody");
+      const colIdx = Number(sortTh.getAttribute("data-sort-col") ?? "-1");
+      if (table && tbody && colIdx >= 0) {
+        e.preventDefault();
+        const prevDir = sortTh.getAttribute("data-sort-dir") || "";
+        const nextDir = prevDir === "asc" ? "desc" : prevDir === "desc" ? "" : "asc";
+        for (const th of Array.from(table.querySelectorAll("thead th.md-th-sortable"))) {
+          th.removeAttribute("data-sort-dir");
+          th.classList.remove("is-sort-asc", "is-sort-desc");
+        }
+        const rows = Array.from(tbody.querySelectorAll("tr"));
+        if (!nextDir) {
+          rows.sort(
+            (a, b) =>
+              Number(a.getAttribute("data-orig-idx") || "0") -
+              Number(b.getAttribute("data-orig-idx") || "0"),
+          );
+        } else {
+          sortTh.setAttribute("data-sort-dir", nextDir);
+          sortTh.classList.add(nextDir === "asc" ? "is-sort-asc" : "is-sort-desc");
+          const mult = nextDir === "asc" ? 1 : -1;
+          rows.sort((a, b) => {
+            const ca = a.children[colIdx]?.textContent || "";
+            const cb = b.children[colIdx]?.textContent || "";
+            return compareTableCells(ca, cb) * mult;
+          });
+        }
+        const frag = document.createDocumentFragment();
+        for (const r of rows) frag.appendChild(r);
+        tbody.appendChild(frag);
+      }
+      return;
+    }
+
+    // Interactive table toolbar buttons (expand + 5 copy formats)
     const tableBtn = target.closest(".md-table-btn") as HTMLButtonElement | null;
     if (tableBtn) {
       e.preventDefault();
@@ -1999,6 +2701,10 @@ export function RichText(props: {
       const table = wrap?.querySelector("table") as HTMLTableElement | null;
       const fmt = tableBtn.getAttribute("data-table-fmt") || "";
       if (table && fmt) {
+        if (fmt === "expand") {
+          setExpandedTable(extractTableMatrix(table));
+          return;
+        }
         const orig = tableBtn.getAttribute("data-orig") || fmt.toUpperCase();
         const flashCopied = () => {
           tableBtn.textContent = "Copied!";
@@ -2006,8 +2712,8 @@ export function RichText(props: {
           tableBtn.style.borderColor = "var(--ok)";
           window.setTimeout(() => {
             tableBtn.textContent = orig;
-            tableBtn.style.color = "var(--text-muted)";
-            tableBtn.style.borderColor = "var(--border)";
+            tableBtn.style.color = "";
+            tableBtn.style.borderColor = "";
           }, 1300);
         };
         if (fmt === "png") {
@@ -2201,8 +2907,9 @@ export function RichText(props: {
                       hasFileOpener={Boolean(props.onOpenFile)}
                       hasThreadOpener={Boolean(props.onOpenThreadRef)}
                       imageBaseDir={resolvedImageBaseDir()}
-                      skipCache={Boolean(props.streaming) && idx === segmentCount() - 1}
+                      isLiveTail={Boolean(props.streaming) && idx === segmentCount() - 1}
                       onClick={handleProseClick}
+                      onInput={handleProseInput}
                     />
                   }
                 >
@@ -2288,6 +2995,9 @@ export function RichText(props: {
             );
           }}
         </For>
+      </Show>
+      <Show when={expandedTable()}>
+        {(tbl) => <TableFullscreenModal data={tbl()} onClose={() => setExpandedTable(null)} />}
       </Show>
     </div>
     </Show>

@@ -8,6 +8,7 @@ import {
   Easing,
   Keyboard,
   KeyboardAvoidingView,
+  LayoutAnimation,
   Modal,
   PanResponder,
   Platform,
@@ -56,6 +57,32 @@ export function contrastOnFill(hex: string): string {
 
 /** Shared hook that pauses decorative animations when app is backgrounded or Reduce Motion is enabled. */
 let cachedReduceMotion = false;
+
+/**
+ * Trigger a silky native layout transition for disclosure expand/collapse
+ * (tables, code blocks, diffs, long prompts, activity drawers). Respects Reduce Motion.
+ */
+export function animateLayoutEase(durationMs = 190): void {
+  if (cachedReduceMotion) return;
+  try {
+    LayoutAnimation.configureNext({
+      duration: durationMs,
+      create: {
+        type: LayoutAnimation.Types.easeInEaseOut,
+        property: LayoutAnimation.Properties.opacity,
+      },
+      update: {
+        type: LayoutAnimation.Types.easeInEaseOut,
+      },
+      delete: {
+        type: LayoutAnimation.Types.easeInEaseOut,
+        property: LayoutAnimation.Properties.opacity,
+      },
+    });
+  } catch {
+    // Ignore on environments where LayoutAnimation is unavailable
+  }
+}
 function useAnimationMotionAllowed(active: boolean): boolean {
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [reduceMotion, setReduceMotion] = useState(cachedReduceMotion);

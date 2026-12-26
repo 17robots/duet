@@ -9,6 +9,15 @@ import {
   stripAuthTokenFromUrl,
 } from "./api";
 import { RichText } from "./markdown";
+import { openInExternalBrowser } from "./PrCard";
+import { safeExternalOpenUrl } from "./urlSafety";
+import {
+  computeCanvasBounds,
+  computeCanvasEdgeGeometry,
+  computeFitViewport,
+  parseJsonCanvas,
+  resolveCanvasColor,
+} from "./canvasUtils";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "avif", "bmp"]);
 const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "mkv", "m4v"]);
@@ -25,6 +34,7 @@ const EPUB_EXTS = new Set(["epub"]);
 const MARKDOWN_EXTS = new Set(["md", "markdown"]);
 const MERMAID_EXTS = new Set(["mmd", "mermaid"]);
 const HTML_EXTS = new Set(["html", "htm"]);
+const CANVAS_EXTS = new Set(["canvas"]);
 
 export type RichPreviewKind =
   | "image"
@@ -42,6 +52,7 @@ export type RichPreviewKind =
   | "markdown"
   | "mermaid"
   | "html"
+  | "canvas"
   | null;
 
 function extOf(path: string): string {
@@ -70,6 +81,7 @@ export function getRichPreviewKind(path: string): RichPreviewKind {
   if (MARKDOWN_EXTS.has(ext)) return "markdown";
   if (MERMAID_EXTS.has(ext)) return "mermaid";
   if (HTML_EXTS.has(ext)) return "html";
+  if (CANVAS_EXTS.has(ext)) return "canvas";
   return null;
 }
 
@@ -87,7 +99,8 @@ export function isDualModePreviewable(path: string): boolean {
     ext === "svg" ||
     ext === "csv" ||
     ext === "tsv" ||
-    ext === "ipynb"
+    ext === "ipynb" ||
+    CANVAS_EXTS.has(ext)
   );
 }
 
@@ -1779,6 +1792,345 @@ function MarkdownMermaidHtmlPreview(props: {
   );
 }
 
+function JsonCanvasPreview(props: {
+  dir: string;
+  path: string;
+  content?: string;
+  onOpenFile?: (path: string, line?: number) => void;
+}) {
+  const [rawText, setRawText] = createSignal<string>(props.content ?? "");
+  const [loading, setLoading] = createSignal(props.content === undefined);
+  const [fetchErr, setFetchErr] = createSignal("");
+  const [scale, setScale] = createSignal(1);
+  const [tx, setTx] = createSignal(0);
+  const [ty, setTy] = createSignal(0);
+  const [dragging, setDragging] = createSignal(false);
+  let stageRef: HTMLDivElement | undefined;
+  let dragOrigin = { x: 0, y: 0, tx: 0, ty: 0 };
+
+  createEffect(
+    () => [props.dir, props.path, props.content] as const,
+    ([dir, path, content]) => {
+      if (content !== undefined) {
+        setRawText(content);
+        setLoading(false);
+        setFetchErr("");
+        return;
+      }
+      let cancelled = false;
+      setLoading(true);
+      setFetchErr("");
+      void fetchAuthenticatedText(api.fileRawUrl(dir, path))
+        .then((txt) => {
+          if (cancelled) return;
+          setRawText(txt);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setFetchErr(err instanceof Error ? err.message : "Failed loading canvas");
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  const parsed = createMemo(() => parseJsonCanvas(rawText()));
+  const bounds = createMemo(() => computeCanvasBounds(parsed().nodes));
+  const nodeById = createMemo(() => {
+    const map = new Map<string, (typeof parsed extends () => infer R ? R extends { nodes: (infer N)[] } ? N : never : never)>();
+    for (const n of parsed().nodes) map.set(n.id, n);
+    return map;
+  });
+  const groupNodes = createMemo(() => parsed().nodes.filter((n) => n.type === "group"));
+  const cardNodes = createMemo(() => parsed().nodes.filter((n) => n.type !== "group"));
+
+  const fitView = () => {
+    const rect = stageRef?.getBoundingClientRect();
+    const w = rect && rect.width > 40 ? rect.width : 820;
+    const h = rect && rect.height > 40 ? rect.height : 560;
+    const fit = computeFitViewport(bounds(), w, h, 48);
+    setScale(fit.scale);
+    setTx(fit.tx);
+    setTy(fit.ty);
+  };
+
+  createEffect(
+    () => [bounds(), loading()] as const,
+    ([b, isLoading]) => {
+      if (isLoading || !b) return;
+      requestAnimationFrame(() => fitView());
+    },
+  );
+
+  const clampZoom = (s: number) => Math.max(0.15, Math.min(3, Math.round(s * 1000) / 1000));
+
+  const zoomAtCenter = (factor: number) => {
+    const rect = stageRef?.getBoundingClientRect();
+    const cx = (rect?.width ?? 800) / 2;
+    const cy = (rect?.height ?? 560) / 2;
+    const prevS = scale();
+    const nextS = clampZoom(prevS * factor);
+    const ratio = nextS / prevS;
+    setTx((x) => Math.round(cx - (cx - x) * ratio));
+    setTy((y) => Math.round(cy - (cy - y) * ratio));
+    setScale(nextS);
+  };
+
+  const resolveCanvasFilePath = (fileRef: string): string => {
+    const clean = fileRef.replace(/^\/+/, "");
+    const slash = props.path.lastIndexOf("/");
+    if (slash < 0 || clean.includes("/")) return clean;
+    return `${props.path.slice(0, slash)}/${clean}`;
+  };
+
+  return (
+    <div style="height:100%;min-height:0;display:flex;flex-direction:column;background:var(--canvas);">
+      <div
+        style="display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11.5px;color:var(--text-muted);flex-shrink:0;"
+      >
+        <span style="font-family:var(--mono);font-weight:600;color:var(--text-soft);">
+          Canvas · {parsed().nodes.length} nodes · {parsed().edges.length} edges
+        </span>
+        <span class="spacer" />
+        <button type="button" class="mini-btn" onClick={() => zoomAtCenter(1 / 1.2)} title="Zoom out">
+          −
+        </button>
+        <button
+          type="button"
+          class="mini-btn"
+          style="min-width:46px;text-align:center;"
+          onClick={() => {
+            setScale(1);
+            fitView();
+          }}
+          title="Fit all nodes"
+        >
+          {Math.round(scale() * 100)}%
+        </button>
+        <button type="button" class="mini-btn" onClick={() => zoomAtCenter(1.2)} title="Zoom in">
+          +
+        </button>
+        <button type="button" class="mini-btn" onClick={fitView} title="Fit canvas to viewport">
+          Fit
+        </button>
+      </div>
+
+      <Show
+        when={!loading()}
+        fallback={<div class="files-empty">Loading canvas…</div>}
+      >
+        <Show
+          when={!fetchErr() && !parsed().error}
+          fallback={
+            <div class="turn-error" style="margin:14px;">
+              {fetchErr() || parsed().error}
+            </div>
+          }
+        >
+          <Show
+            when={parsed().nodes.length > 0}
+            fallback={<div class="files-empty">Empty JSON Canvas</div>}
+          >
+            <div
+              ref={stageRef}
+              style={`flex:1;min-height:0;position:relative;overflow:hidden;cursor:${dragging() ? "grabbing" : "grab"};user-select:none;background-color:var(--canvas);background-image:radial-gradient(circle, var(--border-strong) 1px, transparent 1px);background-size:${Math.max(12, Math.round(24 * scale()))}px ${Math.max(12, Math.round(24 * scale()))}px;background-position:${tx()}px ${ty()}px;`}
+              onWheel={(e) => {
+                e.preventDefault();
+                const rect = stageRef?.getBoundingClientRect();
+                const mx = rect ? e.clientX - rect.left : 0;
+                const my = rect ? e.clientY - rect.top : 0;
+                const prevS = scale();
+                const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+                const nextS = clampZoom(prevS * factor);
+                const ratio = nextS / prevS;
+                setTx((x) => Math.round(mx - (mx - x) * ratio));
+                setTy((y) => Math.round(my - (my - y) * ratio));
+                setScale(nextS);
+              }}
+              onPointerDown={(e) => {
+                if ((e.target as HTMLElement | null)?.closest("a, button, .jc-interactive")) return;
+                setDragging(true);
+                dragOrigin = { x: e.clientX, y: e.clientY, tx: tx(), ty: ty() };
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (!dragging()) return;
+                setTx(Math.round(dragOrigin.tx + (e.clientX - dragOrigin.x)));
+                setTy(Math.round(dragOrigin.ty + (e.clientY - dragOrigin.y)));
+              }}
+              onPointerUp={(e) => {
+                setDragging(false);
+                try {
+                  (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+                } catch {}
+              }}
+            >
+              <div
+                style={`position:absolute;left:0;top:0;transform-origin:0 0;transform:translate(${tx()}px, ${ty()}px) scale(${scale()});`}
+              >
+                {/* Group Containers (behind edges & cards) */}
+                <For each={groupNodes()}>
+                  {(g) => {
+                    const col = resolveCanvasColor(g.color);
+                    return (
+                      <div
+                        style={`position:absolute;left:${g.x}px;top:${g.y}px;width:${g.width}px;height:${g.height}px;border-radius:12px;border:1.5px dashed ${col || "var(--border-strong)"};background:${col ? `${col}14` : "rgba(255,255,255,0.025)"};box-sizing:border-box;`}
+                      >
+                        <Show when={g.label}>
+                          <div
+                            style={`position:absolute;top:-24px;left:6px;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:600;color:${col || "var(--text-soft)"};background:var(--surface-elevated);border:1px solid ${col || "var(--border)"};white-space:nowrap;`}
+                          >
+                            {g.label}
+                          </div>
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+
+                {/* Cubic Bezier Edges + Arrowheads + Labels */}
+                <svg
+                  style="position:absolute;left:0;top:0;overflow:visible;pointer-events:none;width:1px;height:1px;"
+                >
+                  <defs>
+                    <marker
+                      id="jc-arrow-default"
+                      viewBox="0 0 10 10"
+                      refX="8.5"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--text-muted)" />
+                    </marker>
+                  </defs>
+                  <For each={parsed().edges}>
+                    {(edge) => {
+                      const from = () => nodeById().get(edge.fromNode);
+                      const to = () => nodeById().get(edge.toNode);
+                      const geom = () => {
+                        const a = from();
+                        const b = to();
+                        return a && b ? computeCanvasEdgeGeometry(edge, a, b) : null;
+                      };
+                      const stroke = resolveCanvasColor(edge.color) || "var(--text-muted)";
+                      return (
+                        <Show when={geom()}>
+                          {(g) => (
+                            <g>
+                              <path
+                                d={g().path}
+                                fill="none"
+                                stroke={stroke}
+                                stroke-width="2"
+                                stroke-opacity="0.78"
+                                marker-start={edge.fromEnd === "arrow" ? "url(#jc-arrow-default)" : undefined}
+                                marker-end={edge.toEnd === "arrow" ? "url(#jc-arrow-default)" : undefined}
+                              />
+                            </g>
+                          )}
+                        </Show>
+                      );
+                    }}
+                  </For>
+                </svg>
+
+                {/* Edge Labels */}
+                <For each={parsed().edges}>
+                  {(edge) => {
+                    const geom = () => {
+                      const a = nodeById().get(edge.fromNode);
+                      const b = nodeById().get(edge.toNode);
+                      return a && b && edge.label ? computeCanvasEdgeGeometry(edge, a, b) : null;
+                    };
+                    return (
+                      <Show when={geom()}>
+                        {(g) => (
+                          <div
+                            style={`position:absolute;left:${g().midX}px;top:${g().midY}px;transform:translate(-50%,-50%);padding:2px 7px;border-radius:999px;background:var(--surface-elevated);border:1px solid var(--border);font-size:11px;color:var(--text-soft);white-space:nowrap;pointer-events:none;`}
+                          >
+                            {edge.label}
+                          </div>
+                        )}
+                      </Show>
+                    );
+                  }}
+                </For>
+
+                {/* Text, File, and Link Cards */}
+                <For each={cardNodes()}>
+                  {(node) => {
+                    const accent = resolveCanvasColor(node.color);
+                    const borderColor = accent || "var(--border-strong)";
+                    return (
+                      <div
+                        class="jc-interactive"
+                        style={`position:absolute;left:${node.x}px;top:${node.y}px;width:${node.width}px;height:${node.height}px;border-radius:10px;border:1.5px solid ${borderColor};background:var(--surface);box-shadow:0 4px 16px rgba(0,0,0,0.22);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;user-select:text;`}
+                      >
+                        <Show when={accent}>
+                          <div style={`height:3px;width:100%;background:${accent};flex-shrink:0;`} />
+                        </Show>
+                        <Show when={node.type === "text"}>
+                          <div style="flex:1;overflow:auto;padding:10px 12px;font-size:13px;line-height:1.48;color:var(--text);">
+                            <RichText
+                              text={node.text || ""}
+                              showSourceToggle={false}
+                              onOpenFile={props.onOpenFile}
+                            />
+                          </div>
+                        </Show>
+                        <Show when={node.type === "file"}>
+                          <button
+                            type="button"
+                            style="flex:1;border:none;background:transparent;text-align:left;padding:12px;cursor:pointer;display:flex;flex-direction:column;justify-content:center;gap:4px;color:var(--text);"
+                            onClick={() => {
+                              if (node.file) props.onOpenFile?.(resolveCanvasFilePath(node.file), 1);
+                            }}
+                          >
+                            <span style="font-size:10.5px;font-family:var(--mono);color:var(--text-muted);text-transform:uppercase;">
+                              File
+                            </span>
+                            <span style="font-size:13px;font-weight:600;color:var(--accent);word-break:break-word;">
+                              {node.file || "(file)"}
+                              {node.subpath || ""}
+                            </span>
+                          </button>
+                        </Show>
+                        <Show when={node.type === "link"}>
+                          <button
+                            type="button"
+                            style="flex:1;border:none;background:transparent;text-align:left;padding:12px;cursor:pointer;display:flex;flex-direction:column;justify-content:center;gap:4px;color:var(--text);"
+                            onClick={() => {
+                              const safe = safeExternalOpenUrl(node.url || "");
+                              if (safe) openInExternalBrowser(safe);
+                            }}
+                          >
+                            <span style="font-size:10.5px;font-family:var(--mono);color:var(--text-muted);text-transform:uppercase;">
+                              Link ↗
+                            </span>
+                            <span style="font-size:12.5px;color:var(--accent);word-break:break-all;">
+                              {node.url || ""}
+                            </span>
+                          </button>
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+          </Show>
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
 export function RichFilePreview(props: RichFilePreviewProps) {
   const kind = createMemo(() => getRichPreviewKind(props.path));
 
@@ -1830,6 +2182,14 @@ export function RichFilePreview(props: RichFilePreviewProps) {
           kind={kind() as "markdown" | "mermaid" | "html"}
           content={props.content}
           onOpenInPreview={props.onOpenInPreview}
+          onOpenFile={props.onOpenFile}
+        />
+      </Show>
+      <Show when={kind() === "canvas"}>
+        <JsonCanvasPreview
+          dir={props.dir}
+          path={props.path}
+          content={props.content}
           onOpenFile={props.onOpenFile}
         />
       </Show>

@@ -78,6 +78,7 @@ export function TaskProgressCard(props: { tasks: TaskStepItem[]; running?: boole
                   </span>
                   <span
                     class={`task-text ${task().status === "in_progress" && props.running !== false ? "shimmer-text" : ""}`}
+                    title={task().text}
                   >
                     {task().text}
                   </span>

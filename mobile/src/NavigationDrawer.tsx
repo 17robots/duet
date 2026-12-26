@@ -202,6 +202,7 @@ export interface NavigationDrawerProps {
   defaultProvider: string;
   nowTick: number;
   refreshing: boolean;
+  homeViewMode?: "strip" | "board";
 }
 
 interface DrawerThreadRowProps {
@@ -393,6 +394,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
   activePaneId,
   nowTick,
   refreshing,
+  homeViewMode = "strip",
 }: NavigationDrawerProps) {
   const { theme } = useTheme();
   const actions = useMobileActions();
@@ -402,6 +404,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     openConnect: onOpenConnect,
     openPalette: onOpenPalette,
     openOverview: onOpenOverview,
+    toggleHomeViewMode: onToggleHomeViewMode,
     openToolsSheet: onOpenToolsSheet,
     openSettings: onOpenSettings,
     startBlankChat: onStartBlankChat,
@@ -962,6 +965,39 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 <View style={[styles.wsDot, { backgroundColor: theme.accent }]} />
               )}
             </Pressable>
+
+            {isHome && (
+              <Pressable
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.wsModePill,
+                  {
+                    borderColor: homeViewMode === "board" ? theme.accentBorder : theme.border,
+                    backgroundColor: homeViewMode === "board" ? theme.accentBg : theme.bgCard,
+                  },
+                  pressStyle(pressed, 0.94),
+                ]}
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  onToggleHomeViewMode();
+                  onClose();
+                }}
+                accessibilityLabel={
+                  homeViewMode === "board"
+                    ? "Home is in Kanban Board mode, tap for Strip"
+                    : "Switch Home to Kanban Board mode"
+                }
+              >
+                <Text
+                  style={[
+                    styles.wsModePillTxt,
+                    { color: homeViewMode === "board" ? theme.accent : theme.textMuted },
+                  ]}
+                >
+                  {homeViewMode === "board" ? "Board" : "Strip"}
+                </Text>
+              </Pressable>
+            )}
 
             {shelf.hasDone && (
               <Pressable
@@ -1952,6 +1988,17 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     alignItems: "center",
     justifyContent: "center",
+  },
+  wsModePill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginRight: 4,
+  },
+  wsModePillTxt: {
+    fontSize: 10.5,
+    fontWeight: "700",
   },
   wsSweepTxt: {
     fontSize: 12.5,
