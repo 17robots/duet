@@ -1,4 +1,4 @@
-import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, flush, lazy, onCleanup } from "solid-js";
 import { api, setApiTarget } from "./api";
 import {
   IconGrid,
@@ -113,7 +113,7 @@ import {
   saveAndApplyAppearance,
 } from "./themes";
 import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMeta } from "./ThreadColumn";
-import { AppContext, type AppContextValue } from "./AppContext";
+import { AppContext, type AppContextValue, type ProjectCreatorOptions } from "./AppContext";
 import { DraftPane } from "./DraftPane";
 import { AppModalsDock } from "./AppModalsDock";
 import { attachGlobalShortcutsAndLifecycle } from "./useGlobalShortcuts";
@@ -165,12 +165,18 @@ if (typeof window !== "undefined") {
 import type { BroadcastTarget } from "./BroadcastModal";
 import { safeHttpUrl } from "./urlSafety";
 import {
+  type TerminalSurfaceState,
+  collectSurfaceTerminalIds,
+  makeTabGroup,
+} from "./terminalState";
+import {
   importSourceLabel,
   type BudgetStatusResponse,
   type ColumnWidthPreset,
   ConnectionRecord,
   type IssueSummary,
   type LinkedRemoteHost,
+  type RemoteSessionResponse,
   StripColumn,
   ProviderStatus,
   type RaceEntryResult,
@@ -188,6 +194,9 @@ export function App() {
 }
 
 function AppMain() {
+  let machineSwitchSeq = 0;
+  let switchingMachine = false;
+  let pendingSwitchHostId: string | null | undefined = undefined;
   const [connected, setConnected] = createSignal(false);
   const [initialBootDone, setInitialBootDone] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
@@ -206,9 +215,13 @@ function AppMain() {
   const [repoConfigByDir, setRepoConfigByDir] = createSignal<Record<string, RepoDuetConfig>>({});
 
   const refreshBudgetStatus = () => {
+    const seq = machineSwitchSeq;
     void api
       .budgetStatus()
-      .then((b) => setBudgetStatus(b))
+      .then((b) => {
+        if (seq !== machineSwitchSeq) return;
+        setBudgetStatus(b);
+      })
       .catch(() => {});
   };
 
@@ -465,6 +478,7 @@ function AppMain() {
 
   const [projectCreatorOpen, setProjectCreatorOpen] = createSignal(false);
   const [projectCreatorTab, setProjectCreatorTab] = createSignal<"open" | "create" | "clone">("open");
+  const [projectCreatorOpts, setProjectCreatorOpts] = createSignal<ProjectCreatorOptions | null>(null);
   const [importModalOpen, setImportModalOpen] = createSignal(false);
   const [threadInfoOpenByRun, setThreadInfoOpenByRun] = createSignal<Record<string, boolean>>({});
   const [importModalSource, setImportModalSource] = createSignal<ImportInitialSource | undefined>(
@@ -625,9 +639,11 @@ function AppMain() {
   };
 
   const bootstrapSyncFromServer = (isInitialBoot = true) => {
+    const seq = machineSwitchSeq;
     void api
       .syncStateGet()
       .then((remote) => {
+        if (seq !== machineSwitchSeq) return;
         const hasRemoteWs =
           remote.version > 0 && Boolean(remote.workspaces_json) && remote.workspaces_json !== "[]";
         let applied: { ws: string[]; dirs: Record<string, string>; activeWs: string } | null = null;
@@ -637,6 +653,7 @@ function AppMain() {
           // do not enable sync writes or overwrite server state with local defaults.
           if (!applied) return;
         }
+        if (seq !== machineSwitchSeq) return;
         syncBootstrapped = true;
         // Solid 2.0 defers signal writes until flush, so read the applied values directly
         // instead of re-reading workspaces()/workspaceDirs() synchronously after setters.
@@ -653,6 +670,7 @@ function AppMain() {
             : {};
         } catch {}
         if (remote.version === 0 || !sameWorkspaceState(ws, dirs, remoteWs, remoteDirs)) {
+          if (seq !== machineSwitchSeq) return;
           void api
             .syncStateSave({
               version: remote.version,
@@ -674,12 +692,14 @@ function AppMain() {
     () => ({ ws: workspaces(), dirs: workspaceDirs() }),
     ({ ws, dirs }) => {
       const sig = JSON.stringify({ ws, dirs });
-      if (!syncBootstrapped) return;
+      if (!syncBootstrapped || switchingMachine) return;
       if (sig === lastSyncedSig) return;
       lastSyncedSig = sig;
       if (syncSaveTimer) clearTimeout(syncSaveTimer);
+      const seq = machineSwitchSeq;
       syncSaveTimer = setTimeout(() => {
         syncSaveTimer = null;
+        if (seq !== machineSwitchSeq || switchingMachine || !syncBootstrapped) return;
         void api
           .syncStateSave({
             version: 0,
@@ -701,9 +721,18 @@ function AppMain() {
     },
   );
 
-  const openProjectCreator = (initialTab: "open" | "create" = "open") => {
+  const openProjectCreator = (
+    initialTab: "open" | "create" | "clone" = "open",
+    opts?: ProjectCreatorOptions,
+  ) => {
     setProjectCreatorTab(initialTab);
+    setProjectCreatorOpts(opts ?? null);
     setProjectCreatorOpen(true);
+  };
+
+  const closeProjectCreator = () => {
+    setProjectCreatorOpen(false);
+    setProjectCreatorOpts(null);
   };
 
   const openImportModal = (category?: ImportCategory, source?: ImportInitialSource) => {
@@ -1010,6 +1039,53 @@ function AppMain() {
   );
   const [drafts, setDrafts] = createSignal<Record<string, DraftState>>(loadSavedDrafts());
   const [terminalsMap, setTerminalsMap] = createSignal<Record<string, TerminalInfo>>({});
+  const [terminalSurfaces, setTerminalSurfaces] = createSignal<
+    Record<string, TerminalSurfaceState>
+  >({});
+  const closeTerminalPaneSessions = (paneId: string) => {
+    const surface = terminalSurfaces()[paneId];
+    if (surface) {
+      for (const tid of collectSurfaceTerminalIds(surface)) {
+        void api.closeTerminal(tid).catch(() => {});
+      }
+      setTerminalSurfaces((prev) => {
+        if (!(paneId in prev)) return prev;
+        const next = { ...prev };
+        delete next[paneId];
+        return next;
+      });
+    } else {
+      void api.closeTerminal(paneId).catch(() => {});
+    }
+    setTerminalsMap((prev) => {
+      if (!(paneId in prev)) return prev;
+      const next = { ...prev };
+      delete next[paneId];
+      return next;
+    });
+  };
+  const closeAllActiveHostTerminals = () => {
+    const idsToClose = new Set<string>();
+    const surfaces = terminalSurfaces();
+    for (const paneId of Object.keys(terminalsMap())) {
+      const surface = surfaces[paneId];
+      if (surface) {
+        for (const tid of collectSurfaceTerminalIds(surface)) {
+          idsToClose.add(tid);
+        }
+      } else {
+        idsToClose.add(paneId);
+      }
+    }
+    for (const surface of Object.values(surfaces)) {
+      for (const tid of collectSurfaceTerminalIds(surface)) {
+        idsToClose.add(tid);
+      }
+    }
+    for (const tid of idsToClose) {
+      void api.closeTerminal(tid).catch(() => {});
+    }
+  };
   const [filesPanesMap, setFilesPanesMap] = createSignal<
     Record<string, { dir: string; path?: string; line?: number }>
   >({});
@@ -1173,6 +1249,28 @@ function AppMain() {
     });
   };
 
+  const pruneBoardCompanionById = (paneId: string) => {
+    if (boardPeekCompanion()?.id === paneId) {
+      releaseBoardPeekFocus("companion");
+      setBoardPeekCompanion(null);
+      setBoardPeekFocusSlot("parent");
+    }
+    setBoardAttachedCompanions((prev) => {
+      let changed = false;
+      const next: Record<string, AttachedCompanionEntry[]> = {};
+      for (const [parentId, list] of Object.entries(prev)) {
+        const filtered = list.filter((x) => x.id !== paneId);
+        if (filtered.length !== list.length) {
+          changed = true;
+        }
+        if (filtered.length > 0) {
+          next[parentId] = filtered;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
   const setHomeViewModeValue = (next: HomeViewMode, announce = false) => {
     if (next !== "board" && boardPeekTarget()) {
       releaseBoardPeekFocus("drawer", false);
@@ -1218,6 +1316,12 @@ function AppMain() {
   // Settings Modal + Customizable Keybinds
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [settingsTab, setSettingsTab] = createSignal<SettingsTabId>("general");
+  const [settingsFocusWorkspace, setSettingsFocusWorkspace] = createSignal("");
+  const openWorkspaceSettings = (ws = "") => {
+    setSettingsFocusWorkspace(ws && ws !== HOME_WS ? ws : "");
+    setSettingsTab("projects");
+    setSettingsOpen(true);
+  };
   const [defaultEffortSetting, setDefaultEffortSetting] = createSignal("");
   const [defaultModeSetting, setDefaultModeSetting] = createSignal("default");
   const [keybinds, setKeybinds] = createSignal<KeybindMap>(loadKeybinds());
@@ -2860,7 +2964,7 @@ function AppMain() {
 
   const goHome = () => goToWorkspace(HOME_WS);
 
-  const createAndSwitchWorkspace = (rawName: string, rawDir = "") => {
+  const registerWorkspace = (rawName: string, rawDir = ""): { name: string; dir: string } => {
     const clean = rawName
       .trim()
       .toLowerCase()
@@ -2872,6 +2976,11 @@ function AppMain() {
     if (cleanDir) {
       setWorkspaceDirs((prev) => ({ ...prev, [name]: cleanDir }));
     }
+    return { name, dir: cleanDir };
+  };
+
+  const createAndSwitchWorkspace = (rawName: string, rawDir = "") => {
+    const { name, dir: cleanDir } = registerWorkspace(rawName, rawDir);
     setActiveWorkspace(name);
     setOverviewMode(false);
     setZenFocusMode(false);
@@ -2881,6 +2990,28 @@ function AppMain() {
       spawnDraftColumn("quick", name, "", undefined, cleanDir || undefined);
     } else {
       focusColumn(existing[existing.length - 1].id, name);
+    }
+  };
+
+  const handleProjectCreatorOpenProject = (name: string, dir: string) => {
+    const onSelect = projectCreatorOpts()?.onSelectWorkspace;
+    closeProjectCreator();
+    if (onSelect) {
+      const { name: wsName, dir: cleanDir } = registerWorkspace(name, dir);
+      onSelect(wsName, cleanDir || undefined);
+    } else {
+      createAndSwitchWorkspace(name, dir);
+    }
+  };
+
+  const handleProjectCreatorSwitchWorkspace = (ws: string) => {
+    const onSelect = projectCreatorOpts()?.onSelectWorkspace;
+    closeProjectCreator();
+    if (onSelect) {
+      ensureWorkspaceRegistered(ws);
+      onSelect(ws, workspaceDirOf(ws) || undefined);
+    } else {
+      goToWorkspace(ws);
     }
   };
 
@@ -2945,6 +3076,29 @@ function AppMain() {
     if (activeWorkspace() === oldWs) {
       setActiveWorkspace(nextWs);
     }
+    if (boardWorkspaceFilter() === oldWs) {
+      setBoardWorkspaceFilter(nextWs);
+    }
+    setDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, DraftState> = { ...prev };
+      for (const [did, d] of Object.entries(prev)) {
+        if (d.workspace === oldWs) {
+          changed = true;
+          next[did] = { ...d, workspace: nextWs };
+        }
+      }
+      return changed ? next : prev;
+    });
+    void api
+      .projectMetaList()
+      .then((res) => {
+        const prevMeta = (res.projects ?? []).find((p) => p.workspace === oldWs);
+        if (prevMeta) {
+          return api.projectMetaUpsert({ ...prevMeta, workspace: nextWs });
+        }
+      })
+      .catch(() => {});
 
     // Retarget runs assigned to oldWs both locally and on the server
     const affectedRunIds: string[] = [];
@@ -2979,9 +3133,12 @@ function AppMain() {
       return;
     }
     const curList = workspaces();
-    if (curList.length <= 2) {
-      showError("Keep at least one project workspace.");
+    if (curList.length <= 1) {
+      showError("Home workspace cannot be removed.");
       return;
+    }
+    if (boardWorkspaceFilter() === ws) {
+      setBoardWorkspaceFilter(null);
     }
     const idx = curList.indexOf(ws);
     if (idx < 0) return;
@@ -3006,24 +3163,22 @@ function AppMain() {
             return next;
           });
         } else if (id.startsWith("term-")) {
-          void api.closeTerminal(id).catch(() => {});
-          setTerminalsMap((prev) => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          });
+          closeTerminalPaneSessions(id);
+          pruneBoardCompanionById(id);
         } else if (id.startsWith("files-")) {
           setFilesPanesMap((prev) => {
             const next = { ...prev };
             delete next[id];
             return next;
           });
+          pruneBoardCompanionById(id);
         } else if (id.startsWith("diff-")) {
           setDiffPanesMap((prev) => {
             const next = { ...prev };
             delete next[id];
             return next;
           });
+          pruneBoardCompanionById(id);
         } else if (id.startsWith("pr-")) {
           setPrPanesMap((prev) => {
             const next = { ...prev };
@@ -3042,7 +3197,9 @@ function AppMain() {
             delete next[id];
             return next;
           });
-        } else if (!activeRunIds.includes(id)) {
+        } else if (id.startsWith("computer-") || id.startsWith("device-")) {
+          // Virtual desktop/device panes have no separate pane map or server run record
+        } else if (!isVirtualPaneId(id) && !activeRunIds.includes(id)) {
           activeRunIds.push(id);
         }
       }
@@ -3056,6 +3213,31 @@ function AppMain() {
       const archivedSet = new Set(activeRunIds);
       setRuns((prev) => prev.map((r) => (archivedSet.has(r.id) ? { ...r, archived: true } : r)));
     }
+
+    // Retarget any remaining open/queued drafts (e.g. Home Board peek drafts) away from the removed workspace
+    // so the user never loses typed prompt text or attachments.
+    const retargetedDrafts: Array<{ id: string; prevCwd: string; prevUseWorktree: boolean }> = [];
+    setDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, DraftState> = { ...prev };
+      for (const [did, d] of Object.entries(prev)) {
+        if (d.workspace === ws) {
+          changed = true;
+          retargetedDrafts.push({
+            id: did,
+            prevCwd: d.cwd || "",
+            prevUseWorktree: Boolean(d.useWorktree),
+          });
+          next[did] = {
+            ...d,
+            workspace: HOME_WS,
+            cwd: ".",
+            useWorktree: false,
+          };
+        }
+      }
+      return changed ? next : prev;
+    });
 
     const nextList = curList.filter((w) => w !== ws);
     const nextDirs = { ...workspaceDirs() };
@@ -3172,7 +3354,28 @@ function AppMain() {
             () => void refreshRunsAndUsage(),
           );
         }
-        setActiveWorkspace(ws);
+        if (retargetedDrafts.length > 0) {
+          setDrafts((prev) => {
+            let changed = false;
+            const next: Record<string, DraftState> = { ...prev };
+            for (const entry of retargetedDrafts) {
+              const cur = prev[entry.id];
+              if (cur && cur.workspace === HOME_WS) {
+                changed = true;
+                next[entry.id] = {
+                  ...cur,
+                  workspace: ws,
+                  cwd: entry.prevCwd || prevDir || ".",
+                  useWorktree: entry.prevUseWorktree,
+                };
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+        if (prevActive === ws) {
+          setActiveWorkspace(ws);
+        }
       },
     });
   };
@@ -3639,10 +3842,17 @@ function AppMain() {
     ensureWorkspaceRegistered(ws);
     const dir = (cwd ?? workspaceDirOf(ws)) || ".";
     const { cols, rows } = estimateInitialTerminalSize();
+    const seq = machineSwitchSeq;
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: sshTarget });
+      if (seq !== machineSwitchSeq) return;
       const colId = makeColId();
+      const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+      setTerminalSurfaces((prev) => ({
+        ...prev,
+        [info.id]: { tabs: [initialTab], activeTabId: initialTab.id },
+      }));
       insertColumnsAfterFocused(ws, [
         {
           id: colId,
@@ -3657,10 +3867,12 @@ function AppMain() {
       focusColumn(colId, ws);
       if (initCmd.trim()) {
         window.setTimeout(() => {
+          if (seq !== machineSwitchSeq) return;
           void api.terminalInput(info.id, `${initCmd.trim()}\n`).catch(() => {});
         }, 320);
       }
     } catch (err) {
+      if (seq !== machineSwitchSeq) return;
       showError(err instanceof Error ? err.message : "Failed to open terminal");
     }
   };
@@ -3856,6 +4068,9 @@ function AppMain() {
         (id) => id.startsWith("pr-") && curMap[id] && prCacheKey(curMap[id].pr) === targetKey,
       );
       if (hitIdx >= 0) {
+        if (isHomeWorkspace(ws) && homeViewMode() === "board") {
+          setHomeViewModeValue("strip", false);
+        }
         setActiveWorkspace(ws);
         setOverviewMode(false);
         setZenFocusMode(false);
@@ -3883,6 +4098,9 @@ function AppMain() {
       });
     } else {
       insertColumnsAfterFocused(ws, [newCol]);
+    }
+    if (isHomeWorkspace(ws) && homeViewMode() === "board") {
+      setHomeViewModeValue("strip", false);
     }
     setActiveWorkspace(ws);
     setOverviewMode(false);
@@ -5349,17 +5567,20 @@ function AppMain() {
 
   const loadHomeIssues = async () => {
     if (homeIssuesLoading()) return;
+    const seq = machineSwitchSeq;
     setHomeIssuesLoading(true);
     setHomeIssuesErr("");
     try {
       const res = await api.issuesList();
+      if (seq !== machineSwitchSeq) return;
       setHomeIssues(res.items || []);
       if (res.error && (!res.items || res.items.length === 0)) setHomeIssuesErr(res.error);
       setHomeIssuesLoaded(true);
     } catch (err) {
+      if (seq !== machineSwitchSeq) return;
       setHomeIssuesErr(err instanceof Error ? err.message : "Could not load GitHub issues");
     } finally {
-      setHomeIssuesLoading(false);
+      if (seq === machineSwitchSeq) setHomeIssuesLoading(false);
     }
   };
 
@@ -5418,6 +5639,7 @@ function AppMain() {
   createEffect(
     () => [queuedByRun(), activeRemote()?.id ?? "local"] as const,
     ([map, machineId]) => {
+      if (switchingMachine) return;
       saveQueuedByRun(map, queuedStorageKeyFor(machineId));
     },
   );
@@ -5440,9 +5662,18 @@ function AppMain() {
       machineId: activeRemote()?.id ?? "local",
     }),
     (state) => {
+      if (switchingMachine) {
+        if (layoutPersistTimer) {
+          clearTimeout(layoutPersistTimer);
+          layoutPersistTimer = null;
+        }
+        flushLayoutPersistNow = null;
+        return;
+      }
       const doPersist = () => {
         layoutPersistTimer = null;
         flushLayoutPersistNow = null;
+        if (switchingMachine) return;
         try {
           const draftMap = state.drafts;
           const persistedDrafts: Record<string, DraftState> = {};
@@ -5497,7 +5728,6 @@ function AppMain() {
     onCleanup(() => window.removeEventListener("pagehide", onPageHidePersist));
   }
 
-  let machineSwitchSeq = 0;
   let bootstrapSucceeded = false;
   let lastApiRunsRef: RunRecord[] | null = null;
   // BUG-2: Hoisted outside streamEpoch effect so SSE reconnects don't lose dedup high-water marks; cleared on switchActiveMachine() & server restart
@@ -5646,10 +5876,56 @@ function AppMain() {
   const eventStreamSession = createEventStreamSessionState();
 
   const switchActiveMachine = async (hostId: string | null) => {
-    if (hostId === (activeRemote()?.id ?? null)) return;
+    const activeHostId = activeRemote()?.id ?? null;
+    if (hostId === activeHostId) {
+      if (pendingSwitchHostId !== undefined && pendingSwitchHostId !== hostId) {
+        machineSwitchSeq += 1;
+        pendingSwitchHostId = undefined;
+      }
+      return;
+    }
     const seq = ++machineSwitchSeq;
-    setConnected(false);
+    pendingSwitchHostId = hostId;
+
+    // Establish the remote session BEFORE mutating any outgoing host-scoped signals or localStorage.
+    // If connectRemoteSession fails, the previous host remains completely intact.
+    let sess: RemoteSessionResponse | null = null;
     try {
+      if (hostId) {
+        try {
+          sess = await api.connectRemoteSession(hostId);
+        } catch (err) {
+          if (seq !== machineSwitchSeq) return;
+          showError(err instanceof Error ? err.message : "Failed to switch machine");
+          return;
+        }
+        if (seq !== machineSwitchSeq) return;
+      }
+    } finally {
+      if (seq === machineSwitchSeq) {
+        pendingSwitchHostId = undefined;
+      }
+    }
+
+    // Flush outgoing host's pending layout/draft persistence before pausing persistence & mutating signals.
+    if (layoutPersistTimer) {
+      clearTimeout(layoutPersistTimer);
+      layoutPersistTimer = null;
+    }
+    flushLayoutPersistNow?.();
+
+    // Close all open terminal PTYs (primary + secondary tabs/splits) on the outgoing host
+    // BEFORE switching activeApiTarget so no DELETEs go to the destination host and no PTYs orphan.
+    closeAllActiveHostTerminals();
+
+    switchingMachine = true;
+    try {
+      if (layoutPersistTimer) {
+        clearTimeout(layoutPersistTimer);
+        layoutPersistTimer = null;
+      }
+      flushLayoutPersistNow = null;
+      setConnected(false);
       resetEventStreamSessionState(eventStreamSession);
       // Pause outgoing sync writes while swapping host workspace state so placeholder defaults
       // never overwrite the destination host's saved sync_state before we fetch it.
@@ -5672,14 +5948,31 @@ function AppMain() {
       pendingDbConfirmAfterComplete.clear();
       setLiveActivityHints({});
       clearThreadColumnCaches();
-      // Reset per-machine transient state & virtual pane maps so zero data leaks across machines
-      flushLayoutPersistNow?.();
       for (const t of idleDrainTimers.values()) clearTimeout(t);
       idleDrainTimers.clear();
       drainingQueuedRunIds.clear();
-      setQueuedByRun(loadQueuedByRun(queuedStorageKeyFor(hostId ?? "local")));
-      setDrafts(loadSavedDrafts(hostId ?? "local"));
-      setSideMeta({});
+
+      const targetMachineId = sess ? sess.id : "local";
+      const restored = sess ? null : loadSavedLayout();
+
+      // Atomically swap API target, activeRemote, persisted per-host state, and reset all host-scoped signals.
+      if (sess) {
+        setApiTarget({
+          id: sess.id,
+          name: sess.name,
+          url: sess.url,
+          token: sess.token,
+        });
+        setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
+      } else {
+        setApiTarget(null);
+        setActiveRemote(null);
+      }
+
+      setQueuedByRun(loadQueuedByRun(queuedStorageKeyFor(targetMachineId)));
+      setDrafts(loadSavedDrafts(targetMachineId));
+      setSideMeta(restored?.sideMeta ?? {});
+      setRemovedWorkspaces(Array.isArray(restored?.removedWorkspaces) ? restored.removedWorkspaces : []);
       setUnreadRunIds([]);
       setUnreadStartIdxByRun({});
       setRecentRunIds([]);
@@ -5687,21 +5980,43 @@ function AppMain() {
       setRepoConfigByDir({});
       setQuoteInbox({});
       setTerminalsMap({});
+      setTerminalSurfaces({});
       setFilesPanesMap({});
       setDiffPanesMap({});
       setPreviewPanesMap({});
       setImagePanesMap({});
       setPrPanesMap({});
+      setBoardSelectedCardId(null);
+      setBoardPeekTarget(null);
+      setBoardPeekCompanion(null);
+      setBoardPeekFocusSlot("parent");
+      setBoardAttachedCompanions({});
+      setBoardWorkspaceFilter(null);
+      setSharedBrowser(null);
+      setHomeIssues([]);
+      setHomeIssuesLoaded(false);
+      setHomeIssuesErr("");
+      setHomeIssuesLoading(false);
+      setBudgetStatus(null);
+      setRemoteConnections([]);
+      setWorkspacePresets({});
+      setUsageSummary(null);
       bootstrapSucceeded = false;
       lastApiRunsRef = null;
       setDetailsMap({});
       // Reset signal values without deleting entries so any mounted warm columns stay subscribed
       for (const sig of runDetailSignals.values()) sig[1](undefined);
       detailsCache.clear();
-      if (!hostId) {
-        setApiTarget(null);
-        setActiveRemote(null);
-        const restored = loadSavedLayout();
+
+      if (sess) {
+        setHomeColOrder([]);
+        setRuns([]);
+        setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
+        setActiveWorkspace("main");
+        setColumnsByWs({ [HOME_WS]: [], main: [] });
+        setFocusedColByWs({});
+        setWorkspaceDirs({ [HOME_WS]: "", main: "." });
+      } else {
         setHomeColOrder(Array.isArray(restored?.homeColOrder) ? restored.homeColOrder : []);
         setRuns([]);
         setWorkspaces(
@@ -5711,42 +6026,20 @@ function AppMain() {
         setColumnsByWs({ [HOME_WS]: [], ...(restored?.columnsByWs ?? { main: [], review: [] }) });
         setFocusedColByWs(restored?.focusedColByWs ?? {});
         setWorkspaceDirs({ ...(restored?.workspaceDirs ?? { main: ".", review: "." }), [HOME_WS]: "" });
-        setStreamEpoch((n) => n + 1);
-        await loadBootstrap(seq);
-        if (seq !== machineSwitchSeq) return;
-        bootstrapSyncFromServer(true);
-        showToast("Switched back to Local machine");
-      } else {
-        const sess = await api.connectRemoteSession(hostId);
-        if (seq !== machineSwitchSeq) return;
-        setApiTarget({
-          id: sess.id,
-          name: sess.name,
-          url: sess.url,
-          token: sess.token,
-        });
-        setActiveRemote({ id: sess.id, name: sess.name, url: sess.url });
-        setHomeColOrder([]);
-        setRuns([]);
-        setWorkspaces(ensureHomeAtTop([HOME_WS, "main"]));
-        setActiveWorkspace("main");
-        setColumnsByWs({ [HOME_WS]: [], main: [] });
-        setFocusedColByWs({});
-        setWorkspaceDirs({ [HOME_WS]: "", main: "." });
-        setStreamEpoch((n) => n + 1);
-        await loadBootstrap(seq);
-        if (seq !== machineSwitchSeq) return;
-        bootstrapSyncFromServer(false);
-        showToast(`Connected to ${sess.name}`);
       }
-    } catch (err) {
-      if (seq !== machineSwitchSeq) return;
-      setApiTarget(null);
-      setActiveRemote(null);
       setStreamEpoch((n) => n + 1);
-      bootstrapSyncFromServer(true);
-      showError(err instanceof Error ? err.message : "Failed to switch machine");
+      // Flush reactive updates while switchingMachine is true so persistence effects do not write intermediate state.
+      flush();
+    } finally {
+      if (seq === machineSwitchSeq) {
+        switchingMachine = false;
+      }
     }
+
+    await loadBootstrap(seq);
+    if (seq !== machineSwitchSeq) return;
+    bootstrapSyncFromServer(!sess);
+    showToast(sess ? `Connected to ${sess.name}` : "Switched back to Local machine");
   };
 
   // Live SSE stream bound to active machine (Local or Remote) — reconnects whenever streamEpoch bumps
@@ -5896,7 +6189,10 @@ function AppMain() {
         broadcastOpen,
         setBroadcastOpen,
         projectCreatorOpen,
-        setProjectCreatorOpen,
+        setProjectCreatorOpen: (v) => {
+          if (!v) setProjectCreatorOpts(null);
+          setProjectCreatorOpen(v);
+        },
         lightboxImage,
         setLightboxImage,
         ctxMenu,
@@ -6240,6 +6536,7 @@ function AppMain() {
 
   const openWorkspaceContextMenu = (e: MouseEvent, ws: string) => {
     const isHome = isHomeWorkspace(ws);
+    const onBoard = isHomeBoardActive();
     const list = visibleWorkspaces();
     const pos = list.indexOf(ws);
     const items: Array<{
@@ -6253,10 +6550,22 @@ function AppMain() {
         label: isHome ? "New scratch chat in Home" : `New chat in /${ws}`,
         hint: formatChord(keybinds().newChat),
         onSelect: () => {
-          goToWorkspace(ws);
-          spawnDraftColumn("quick", ws);
+          if (onBoard) {
+            spawnBoardDraft(ws);
+          } else {
+            goToWorkspace(ws);
+            spawnDraftColumn("quick", ws);
+          }
         },
       },
+      ...(onBoard && !isHome
+        ? [
+            {
+              label: `Open /${ws} workspace`,
+              onSelect: () => goToWorkspace(ws),
+            },
+          ]
+        : []),
       {
         label: isHome ? "Settle finished (all rows)" : `Settle finished in /${ws}`,
         onSelect: () => void settleAllAction(isHome ? "" : ws),
@@ -6270,11 +6579,26 @@ function AppMain() {
           setOverviewMode(true);
         },
       },
+      {
+        label: "Add workspace…",
+        onSelect: () =>
+          openProjectCreator(
+            "open",
+            onBoard
+              ? {
+                  onSelectWorkspace: (newWs) => {
+                    showToast(`Added workspace /${newWs}`);
+                  },
+                }
+              : undefined,
+          ),
+      },
     ];
     if (!isHome && pos > 1) {
       items.push({
         label: "Move row up",
         hint: formatChord(keybinds().moveWsUp),
+        sep: true,
         onSelect: () => moveWorkspaceOrder(ws, -1),
       });
     }
@@ -6282,6 +6606,7 @@ function AppMain() {
       items.push({
         label: "Move row down",
         hint: formatChord(keybinds().moveWsDown),
+        sep: pos <= 1,
         onSelect: () => moveWorkspaceOrder(ws, 1),
       });
     }
@@ -6290,7 +6615,7 @@ function AppMain() {
         label: `Rename /${ws}…`,
         sep: true,
         onSelect: () => {
-          if (startNavRenameWsFn) {
+          if (startNavRenameWsFn && (inboxVisible() || overviewMode())) {
             startNavRenameWsFn(ws);
           } else {
             const next = window.prompt(`Rename workspace /${ws}`, ws);
@@ -6298,7 +6623,11 @@ function AppMain() {
           }
         },
       });
-      if (workspaces().length > 2) {
+      items.push({
+        label: "Workspace settings…",
+        onSelect: () => openWorkspaceSettings(ws),
+      });
+      if (workspaces().length > 1) {
         items.push({
           label: `Remove /${ws}`,
           danger: true,
@@ -6788,10 +7117,11 @@ function AppMain() {
     colId: string,
     fromWs: string,
     targetWs: string,
+    overrideDir?: string,
   ) => {
     if (fromWs === targetWs) return;
     ensureWorkspaceRegistered(targetWs);
-    const nextDir = workspaceDirOf(targetWs);
+    const nextDir = (overrideDir ?? "").trim() || workspaceDirOf(targetWs);
     setDrafts((prev) => {
       const d = prev[draftId];
       if (!d) return prev;
@@ -6893,24 +7223,22 @@ function AppMain() {
         return next;
       });
     } else if (runId.startsWith("term-")) {
-      void api.closeTerminal(runId).catch(() => {});
-      setTerminalsMap((prev) => {
-        const next = { ...prev };
-        delete next[runId];
-        return next;
-      });
+      closeTerminalPaneSessions(runId);
+      pruneBoardCompanionById(runId);
     } else if (runId.startsWith("files-")) {
       setFilesPanesMap((prev) => {
         const next = { ...prev };
         delete next[runId];
         return next;
       });
+      pruneBoardCompanionById(runId);
     } else if (runId.startsWith("diff-")) {
       setDiffPanesMap((prev) => {
         const next = { ...prev };
         delete next[runId];
         return next;
       });
+      pruneBoardCompanionById(runId);
     } else if (runId.startsWith("pr-")) {
       setPrPanesMap((prev) => {
         const next = { ...prev };
@@ -6929,7 +7257,9 @@ function AppMain() {
         delete next[runId];
         return next;
       });
-    } else {
+    } else if (runId.startsWith("computer-") || runId.startsWith("device-")) {
+      // Virtual desktop/device panes have no separate pane map or server run record
+    } else if (!isVirtualPaneId(runId)) {
       const rec = detailsMap()[runId]?.run ?? runsById().get(runId);
       const tLabel =
         (rec?.title || "").trim() ||
@@ -6989,6 +7319,7 @@ function AppMain() {
   };
 
   const launchDraftInPlace = async (colId: string, draftId: string, ws: string) => {
+    const seq = machineSwitchSeq;
     const draft = drafts()[draftId];
     if (!draft || draft.launching) return;
     const prompt = draft.prompt.trim();
@@ -7016,6 +7347,7 @@ function AppMain() {
       const wsDir = ws === HOME_WS ? "." : workspaceDirOf(ws);
       const cwd = rawDraftCwd && rawDraftCwd !== "." ? rawDraftCwd : wsDir || ".";
       let finalPrompt = await buildTaggedPrompt(basePrompt, prevTags, cwd);
+      if (seq !== machineSwitchSeq) return;
       if (draft.sideOf?.parentContext) {
         finalPrompt = `<side_chat parent="${draft.sideOf.parentTitle}">\n${draft.sideOf.parentContext}\n</side_chat>\n\n${finalPrompt}`;
       }
@@ -7046,6 +7378,7 @@ function AppMain() {
             }),
           ),
         );
+        if (seq !== machineSwitchSeq) return;
         const colW: ColumnWidthPreset = created.length >= 3 ? "narrow" : "half";
         const newCols: StripColumn[] = created.map((r) => ({
           id: makeColId(),
@@ -7101,6 +7434,7 @@ function AppMain() {
         effort: draft.effort,
         mode: draft.mode,
       });
+      if (seq !== machineSwitchSeq) return;
       const newRunId = detail.run.id;
       setJustLaunchedRunIds((prev) => {
         const next = new Set(prev);
@@ -7108,6 +7442,7 @@ function AppMain() {
         return next;
       });
       window.setTimeout(() => {
+        if (seq !== machineSwitchSeq) return;
         setJustLaunchedRunIds((prev) => {
           if (!prev.has(newRunId)) return prev;
           const next = new Set(prev);
@@ -7200,6 +7535,7 @@ function AppMain() {
         focusColumn(colId, ws, false, true, true);
       }
     } catch (err) {
+      if (seq !== machineSwitchSeq) return;
       setDrafts((prev) => ({
         ...prev,
         [draftId]: {
@@ -8030,7 +8366,7 @@ function AppMain() {
       discardBoardDraft(compId);
       return;
     }
-    if (kind === "term" || kind === "diff" || kind === "files") {
+    if (kind === "term" || kind === "diff" || kind === "files" || kind === "pr") {
       setBoardAttachedCompanions((prev) => {
         const list = (prev[parentId] ?? []).filter((x) => x.id !== compId);
         if (list.length === 0) {
@@ -8041,12 +8377,7 @@ function AppMain() {
         return { ...prev, [parentId]: list };
       });
       if (kind === "term") {
-        void api.closeTerminal(compId).catch(() => {});
-        setTerminalsMap((prev) => {
-          const next = { ...prev };
-          delete next[compId];
-          return next;
-        });
+        closeTerminalPaneSessions(compId);
         setColumnsByWs((prev) => {
           let changed = false;
           const next: Record<string, StripColumn[]> = { ...prev };
@@ -8075,6 +8406,12 @@ function AppMain() {
           delete next[compId];
           return next;
         });
+      } else if (kind === "pr") {
+        setPrPanesMap((prev) => {
+          const next = { ...prev };
+          delete next[compId];
+          return next;
+        });
       }
     }
   };
@@ -8082,7 +8419,10 @@ function AppMain() {
   const closeBoardCompanion = (destroyAttached = false) => {
     const comp = boardPeekCompanion();
     if (!comp) return;
-    if (destroyAttached && (comp.kind === "term" || comp.kind === "diff" || comp.kind === "files")) {
+    if (
+      destroyAttached &&
+      (comp.kind === "term" || comp.kind === "diff" || comp.kind === "files" || comp.kind === "pr")
+    ) {
       detachBoardCompanion(comp.parentId, comp.kind, comp.id);
       return;
     }
@@ -8189,9 +8529,16 @@ function AppMain() {
     ensureWorkspaceRegistered(ctx.ws);
     const dir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
     const { cols, rows } = estimateInitialTerminalSize();
+    const seq = machineSwitchSeq;
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: "" });
+      if (seq !== machineSwitchSeq) return;
+      const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
+      setTerminalSurfaces((prev) => ({
+        ...prev,
+        [info.id]: { tabs: [initialTab], activeTabId: initialTab.id },
+      }));
       // Silently register in target workspace strip too so running shells are never orphaned
       setColumnsByWs((prev) => {
         const list = [...(prev[ctx.ws] ?? [])];
@@ -8212,10 +8559,12 @@ function AppMain() {
       openBoardCompanion({ kind: "term", id: info.id, parentId: ctx.parentId });
       if (initCmd.trim()) {
         window.setTimeout(() => {
+          if (seq !== machineSwitchSeq) return;
           void api.terminalInput(info.id, `${initCmd.trim()}\n`).catch(() => {});
         }, 320);
       }
     } catch (err) {
+      if (seq !== machineSwitchSeq) return;
       showError(err instanceof Error ? err.message : "Failed to open terminal");
     }
   };
@@ -8281,6 +8630,41 @@ function AppMain() {
       label: labelName,
     });
     openBoardCompanion({ kind: "files", id: paneId, parentId: ctx.parentId });
+  };
+
+  const openBoardCompanionPr = (
+    parentId: string | undefined,
+    pr: PrReference,
+    dirOverride?: string,
+    sourceRunId?: string,
+  ) => {
+    const ctx = resolveBoardContextForParent(parentId);
+    if (!ctx.parentId) {
+      spawnPrColumn(pr, dirOverride || ctx.cwd, ctx.ws, sourceRunId);
+      return;
+    }
+    const targetKey = prCacheKey(pr);
+    const existing = (boardAttachedCompanions()[ctx.parentId] ?? []).find(
+      (c) => c.kind === "pr" && prPanesMap()[c.id] && prCacheKey(prPanesMap()[c.id].pr) === targetKey,
+    );
+    if (existing) {
+      openBoardCompanion({ kind: "pr", id: existing.id, parentId: ctx.parentId });
+      return;
+    }
+    const resolvedDir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
+    const resolvedSourceRunId =
+      sourceRunId || (ctx.parentId && !ctx.parentId.startsWith("draft-") ? ctx.parentId : undefined);
+    const paneId = `pr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setPrPanesMap((prev) => ({
+      ...prev,
+      [paneId]: { pr, dir: resolvedDir, sourceRunId: resolvedSourceRunId },
+    }));
+    attachCompanionToParent(ctx.parentId, {
+      kind: "pr",
+      id: paneId,
+      label: `PR #${pr.number}`,
+    });
+    openBoardCompanion({ kind: "pr", id: paneId, parentId: ctx.parentId });
   };
 
   const openBoardCompanionSideChat = (parentId?: string, prefill = "", turnContext = "") => {
@@ -8475,12 +8859,12 @@ function AppMain() {
     openContextMenu(e, card.title.slice(0, 36), items);
   };
 
-  const spawnBoardDraft = (wsOverride?: string) => {
+  const spawnBoardDraft = (wsOverride?: string, overrideDir?: string) => {
     const targetWs = (wsOverride || boardWorkspaceFilter() || HOME_WS).trim() || HOME_WS;
     ensureWorkspaceRegistered(targetWs);
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const pref = wsDefaultModelPref(targetWs);
-    const draftCwd = workspaceDirOf(targetWs);
+    const draftCwd = (overrideDir ?? "").trim() || workspaceDirOf(targetWs);
     setDrafts((prev) => ({
       ...prev,
       [draftId]: {
@@ -8502,14 +8886,15 @@ function AppMain() {
     openBoardPeek({ kind: "draft", id: draftId, openedColumn: "queued" });
   };
 
-  const retargetBoardDraft = (draftId: string, targetWs: string) => {
+  const retargetBoardDraft = (draftId: string, targetWs: string, overrideDir?: string) => {
     const d = drafts()[draftId];
     if (!d) return;
     const prevWs = (d.workspace || HOME_WS).trim() || HOME_WS;
     const nextWs = targetWs.trim() || HOME_WS;
-    if (prevWs === nextWs) return;
+    const cleanOverrideDir = (overrideDir ?? "").trim();
+    if (prevWs === nextWs && (!cleanOverrideDir || (d.cwd || "").trim() === cleanOverrideDir)) return;
     ensureWorkspaceRegistered(nextWs);
-    const nextDir = workspaceDirOf(nextWs);
+    const nextDir = cleanOverrideDir || workspaceDirOf(nextWs);
     const nextPref = wsDefaultModelPref(nextWs);
     setDrafts((prev) => {
       const cur = prev[draftId];
@@ -8918,15 +9303,25 @@ function AppMain() {
                                 onExpel={() => expelPane(col().id, rid(), ws())}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
-                                  closePane(col().id, rid(), ws());
+                                  if (col().id === "board-peek-companion") {
+                                    closeBoardCompanion(true);
+                                  } else {
+                                    closePane(col().id, rid(), ws());
+                                  }
                                 }}
                                 onOpenDiffColumn={(dir) => {
                                   setZenFocusMode(false);
+                                  if (col().id === "board-peek-companion") {
+                                    openBoardCompanionDiff(boardPeekTarget()?.id, dir);
+                                    return;
+                                  }
                                   spawnDiffColumn(ws(), dir, col().id);
                                 }}
                                 onFixCi={(prompt) => {
                                   setZenFocusMode(false);
-                                  const srcId = prInfo().sourceRunId;
+                                  const srcId =
+                                    prInfo().sourceRunId ||
+                                    (col().id === "board-peek-companion" ? boardPeekTarget()?.id : undefined);
                                   const targetRunId =
                                     srcId && !isVirtualPaneId(srcId)
                                       ? srcId
@@ -9135,6 +9530,7 @@ function AppMain() {
                           {(finfo) => (
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <FilesPane
+                                paneId={rid()}
                                 dir={finfo().dir}
                                 initialPath={finfo().path}
                                 initialLine={finfo().line}
@@ -9291,6 +9687,11 @@ function AppMain() {
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <TerminalPane
                                 info={tinfo()}
+                                surfaceState={terminalSurfaces()[rid()]}
+                                onSurfaceStateChange={(next) => {
+                                  const paneId = rid();
+                                  setTerminalSurfaces((prev) => ({ ...prev, [paneId]: next }));
+                                }}
                                 focused={isFocusedPane()}
                                 hidden={!isVisibleWs() || (!isZen() && zenFocusMode())}
                                 zenFocused={isZen()}
@@ -9589,6 +9990,10 @@ function AppMain() {
                     }}
                     onOpenPrColumn={(pr, dir) => {
                       setZenFocusMode(false);
+                      if (isBoardPeek()) {
+                        openBoardCompanionPr(boardPeekTarget()?.id ?? rid(), pr, dir, rid());
+                        return;
+                      }
                       spawnPrColumn(pr, dir, ws(), rid(), col().id);
                     }}
                     autoTileWorkers={autoTileWorkers()}
@@ -10265,10 +10670,15 @@ function AppMain() {
     draftAttachPulse, setDraftAttachPulse, draftVoiceInterim, setDraftVoiceInterim, comparePresets,
     modalOpen, setModalOpen, modalMode, setModalMode, quickSnoozeTarget, setQuickSnoozeTarget,
     projectCreatorOpen, setProjectCreatorOpen,
-    projectCreatorTab, setProjectCreatorTab, importModalOpen, setImportModalOpen,
+    projectCreatorTab, setProjectCreatorTab,
+    projectCreatorSelectMode: () => Boolean(projectCreatorOpts()?.onSelectWorkspace),
+    projectCreatorInitialQuery: () => projectCreatorOpts()?.initialQuery ?? "",
+    closeProjectCreator, handleProjectCreatorOpenProject, handleProjectCreatorSwitchWorkspace,
+    importModalOpen, setImportModalOpen,
     importModalSource, importModalCategory,
     connectModalOpen, setConnectModalOpen,
     settingsOpen, setSettingsOpen, settingsTab, setSettingsTab,
+    settingsFocusWorkspace, setSettingsFocusWorkspace, openWorkspaceSettings, openWorkspaceContextMenu,
     broadcastOpen, setBroadcastOpen, lightboxImage, setLightboxImage,
     usageDashOpen, setUsageDashOpen, prInboxOpen, setPrInboxOpen,
     issuesOpen, setIssuesOpen, themeEditorOpen, setThemeEditorOpen,
@@ -10308,13 +10718,8 @@ function AppMain() {
     },
     toggleThreadInfoForRun, settleAllAction, snoozeFocusedThread, renameFocusedThread,
     refreshRunsAndUsage, refreshBudgetStatus, refreshLinkedRemotes, switchActiveMachine,
-    openProjectCreator: (tab) => {
-      if (tab === "clone") {
-        setProjectCreatorTab("clone");
-        setProjectCreatorOpen(true);
-      } else {
-        openProjectCreator(tab);
-      }
+    openProjectCreator: (tab, opts) => {
+      openProjectCreator(tab, opts);
     },
     openImportModal, handleImportProjects, handleThreadsImported, openRunByExternalRef,
     handleImportAndOpen, openRunStackedBelow, updateAppearance,
@@ -10325,7 +10730,7 @@ function AppMain() {
         void Notification.requestPermission();
       }
     },
-    createAndSwitchWorkspace, removeWorkspace, moveWorkspaceOrder,
+    createAndSwitchWorkspace, renameWorkspace, removeWorkspace, moveWorkspaceOrder,
     updateKeybind, resetKeybinds, launchWorkspacePreset, applyWidthToOpenChats, applyWidthToOpenTools,
     applySettingsChanged: (s) => {
       setDefaultEffortSetting(s.default_effort || "");
@@ -10487,8 +10892,7 @@ function AppMain() {
             spawnDraftColumn("quick", ws);
           }}
           onNewWorkspace={() => {
-            setProjectCreatorTab("open");
-            setProjectCreatorOpen(true);
+            openProjectCreator("open");
           }}
           onSettleRun={(id) => {
             const r = runsById().get(id);
@@ -10521,6 +10925,12 @@ function AppMain() {
             if (paneId.startsWith("term-")) {
               const evt = new CustomEvent("duet:request-close-terminal", {
                 detail: { termId: paneId },
+                cancelable: true,
+              });
+              if (!window.dispatchEvent(evt)) return;
+            } else if (paneId.startsWith("files-")) {
+              const evt = new CustomEvent("duet:request-close-files", {
+                detail: { paneId },
                 cancelable: true,
               });
               if (!window.dispatchEvent(evt)) return;
@@ -10749,6 +11159,8 @@ function AppMain() {
                 onDetachCompanion={detachBoardCompanion}
                 onSpawnCompanion={(kind) => void spawnBoardCompanion(kind)}
                 onCardContextMenu={openBoardCardContextMenu}
+                onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
+                onOpenWorkspaceSettings={(ws) => openWorkspaceSettings(ws)}
                 onJumpToWorkspace={(ws) => {
                   releaseBoardPeekFocus("drawer", false);
                   setBoardPeekTarget(null);
@@ -10762,10 +11174,13 @@ function AppMain() {
                 workspaceFilter={boardWorkspaceFilter()}
                 onWorkspaceFilterChange={(ws) => setBoardWorkspaceFilter(ws)}
                 onSwitchToStrip={() => setHomeViewModeValue("strip", false)}
-                onNewDraft={(ws) => spawnBoardDraft(ws)}
+                onNewDraft={(ws, dir) => spawnBoardDraft(ws, dir)}
+                onAddWorkspace={(onSelected) =>
+                  openProjectCreator("open", { onSelectWorkspace: onSelected })
+                }
                 onLaunchDraft={(draftId) => launchBoardDraft(draftId)}
                 onDiscardDraft={(draftId) => discardBoardDraft(draftId)}
-                onRetargetDraft={(draftId, targetWs) => retargetBoardDraft(draftId, targetWs)}
+                onRetargetDraft={(draftId, targetWs, dir) => retargetBoardDraft(draftId, targetWs, dir)}
                 onMoveRunWorkspace={(runId, fromWs, targetWs) =>
                   moveRunToWorkspaceAction(runId, "", fromWs, targetWs)
                 }
@@ -10811,7 +11226,7 @@ function AppMain() {
                               isZen={false}
                               isBoardPeek={true}
                               onLaunchDraft={() => launchBoardDraft(comp.id)}
-                              onRetargetDraft={(targetWs) => retargetBoardDraft(comp.id, targetWs)}
+                              onRetargetDraft={(targetWs, dir) => retargetBoardDraft(comp.id, targetWs, dir)}
                               onDiscardDraft={() => closeBoardCompanion(true)}
                             />
                           );
@@ -10854,7 +11269,7 @@ function AppMain() {
                           isZen={false}
                           isBoardPeek={true}
                           onLaunchDraft={() => launchBoardDraft(draftId)}
-                          onRetargetDraft={(targetWs) => retargetBoardDraft(draftId, targetWs)}
+                          onRetargetDraft={(targetWs, dir) => retargetBoardDraft(draftId, targetWs, dir)}
                           onQueueAndClose={() => closeBoardPeek(true)}
                           onDiscardDraft={() => discardBoardDraft(draftId)}
                         />

@@ -5,6 +5,24 @@ use "core/strings"
 use "std/sync"
 use "vendor/sqlite"
 
+fn event_match_fingerprint(step_id: str, kind: str, text: str) u64 {
+  h: u64 = 0xcbf29ce484222325
+  h = fnv_mix_u64(h, step_id.len)
+  h = fnv_mix_u64(h, kind.len)
+  h = fnv_mix_u64(h, text.len)
+  for b in step_id { h = fnv_mix_u64(h, b) }
+  for b in kind { h = fnv_mix_u64(h, b) }
+  if text.len <= 32 {
+    for b in text { h = fnv_mix_u64(h, b) }
+  } else {
+    for i in 0..16 { h = fnv_mix_u64(h, text[i]) }
+    mid := text.len / 2
+    for i in 0..8 { h = fnv_mix_u64(h, text[mid - 4 + i]) }
+    for i in (text.len - 16)..text.len { h = fnv_mix_u64(h, text[i]) }
+  }
+  return h
+}
+
 // ============================================================
 // IMPORT DEDUPLICATION & INSERTION HELPERS
 // ============================================================
@@ -12,28 +30,18 @@ fn has_imported_external_ref_db(eng: *Engine, ext_ref: str, session_id: str) boo
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   if ext_ref.len > 0 {
-    prep := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+    acq := eng_stmt_acquire(eng, StmtImportHasExtRef, "SELECT 1 FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
       return false
     }
-    stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    sqlite.query(&stmt, ext_ref) catch {
-      return false
-    }
-    defer sqlite.done(&stmt)
-    if sqlite.next(&stmt) catch false { return true }
+    defer eng_stmt_release(eng, &acq)
+    if sqlite.first(&acq.stmt, ext_ref) catch false { return true }
   }
   if session_id.len > 0 {
-    prep := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE session_id = ?1 LIMIT 1") catch {
+    acq := eng_stmt_acquire(eng, StmtImportHasSessId, "SELECT 1 FROM runs WHERE session_id = ?1 LIMIT 1") catch {
       return false
     }
-    stmt := prep.statement
-    defer sqlite.finalize(&stmt)
-    sqlite.query(&stmt, session_id) catch {
-      return false
-    }
-    defer sqlite.done(&stmt)
-    if sqlite.next(&stmt) catch false { return true }
+    defer eng_stmt_release(eng, &acq)
+    if sqlite.first(&acq.stmt, session_id) catch false { return true }
   }
   return false
 }
@@ -42,12 +50,11 @@ fn find_run_id_by_external_ref_db(eng: *Engine, ext_ref: str) str in region {
   if ext_ref.len == 0 { return "" }
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(eng.db, "SELECT id FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
+  acq := eng_stmt_acquire(eng, StmtImportFindExtRef, "SELECT id FROM runs WHERE external_ref = ?1 LIMIT 1") catch {
     return ""
   }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, ext_ref) catch false { return sq_text(&stmt, 0) }
+  defer eng_stmt_release(eng, &acq)
+  if sqlite.first(&acq.stmt, ext_ref) catch false { return sq_text(&acq.stmt, 0) }
   return ""
 }
 
@@ -331,15 +338,46 @@ fn insert_imported_run_db(
       try sqlite.run(&stmt, run.session_id, external_ref, arch_val, run.settled_at, run.settle_note, run.id)
     }
     if activities.len > 0 {
-      prep_ev := sq_prepare(
-        eng.db,
-        "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-      ) catch { return }
-      stmt_ev := prep_ev.statement
-      defer sqlite.finalize(&stmt_ev)
-      for ev in activities {
-        ev_id := next_event_id(eng)
-        sqlite.run(&stmt_ev, ev_id, run.id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+      region imp_evs(label: "store.imp_insert_evs", limit: 2 * MiB) {
+        prep_ev := sq_prepare(
+          eng.db,
+          "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        ) catch { return }
+        stmt_ev := prep_ev.statement
+        defer sqlite.finalize(&stmt_ev)
+        tx_buf: [64]u8
+        in_tx := true
+        sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { in_tx = false }
+        base_ev_id := reserve_event_id_batch(eng, activities.len)
+        reserved_batch := true
+        defer {
+          if reserved_batch {
+            abort_event_id_batch(eng)
+          }
+        }
+        pushed_ids := #alloc([]i64, activities.len)
+        pushed_count: usize = 0
+        for ev in activities {
+          ev_id := base_ev_id + #cast(i64, pushed_count + 1)
+          sqlite.run(&stmt_ev, ev_id, run.id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+          pushed_ids[pushed_count] = ev_id
+          pushed_count += 1
+        }
+        if in_tx {
+          sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+            sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+            return
+          }
+        }
+        sync.lock(&eng.lock)
+        for j in 0..pushed_count {
+          ev := activities[j]
+          push_event_ring_locked(eng, pushed_ids[j], run.id, ev.step_id, ev.kind, ev.text, ev.ts)
+        }
+        release_event_id_batch_locked(eng)
+        reserved_batch = false
+        sync.condition_broadcast(&eng.event_cond)
+        sync.unlock(&eng.lock)
       }
     }
   }
@@ -469,22 +507,29 @@ fn replace_imported_steps_db(
       new_step_ids[ns.step_id] = true
     }
 
-    // Delete any removed step-% rows
+    // Delete any removed step-% rows (hoisted cached statement, acquired only if needed)
+    acq_ds: AcquiredStmt
+    defer eng_stmt_release(eng, &acq_ds)
     for os in old_steps {
       if !(os.step_id in new_step_ids) {
-        prep_ds := sq_prepare(eng.db, "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2") catch err {
-          sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
-          fail err
+        if acq_ds.stmt.handle == nil {
+          acq_ds = eng_stmt_acquire(
+            eng,
+            StmtImportDeleteStep,
+            "DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2",
+          ) catch err {
+            sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+            fail err
+          }
         }
-        stmt_ds := prep_ds.statement
-        sqlite.run(&stmt_ds, run_id, os.step_id) catch {}
-        sqlite.finalize(&stmt_ds)
+        sqlite.run(&acq_ds.stmt, run_id, os.step_id) catch {}
       }
     }
 
     // Upsert only new or modified steps
-    prep_step_ins := sq_prepare(
-      eng.db,
+    acq_step_ins := eng_stmt_acquire(
+      eng,
+      StmtImportInsertStep,
       `INSERT INTO run_steps(
         run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
         command, status, approval_required, approved, retry_max, attempt, output, error,
@@ -494,11 +539,11 @@ fn replace_imported_steps_db(
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
-    stmt_step_ins := prep_step_ins.statement
-    defer sqlite.finalize(&stmt_step_ins)
+    defer eng_stmt_release(eng, &acq_step_ins)
 
-    prep_step_upd := sq_prepare(
-      eng.db,
+    acq_step_upd := eng_stmt_acquire(
+      eng,
+      StmtImportUpdateStep,
       `UPDATE run_steps
        SET title = ?1, kind = ?2, provider = ?3, model = ?4, prompt = ?5, status = ?6,
            output = ?7, error = ?8, started_at = ?9, finished_at = ?10, seq = ?11
@@ -507,8 +552,7 @@ fn replace_imported_steps_db(
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
-    stmt_step_upd := prep_step_upd.statement
-    defer sqlite.finalize(&stmt_step_upd)
+    defer eng_stmt_release(eng, &acq_step_upd)
 
     ins_ok := true
     for step in steps {
@@ -529,7 +573,7 @@ fn replace_imported_steps_db(
           continue
         }
         sqlite.run(
-          &stmt_step_upd,
+          &acq_step_upd.stmt,
           step.title,
           step.kind,
           step.provider,
@@ -549,7 +593,7 @@ fn replace_imported_steps_db(
         }
       } else {
         sqlite.run(
-          &stmt_step_ins,
+          &acq_step_ins.stmt,
           step.run_id,
           step.step_id,
           step.title,
@@ -626,15 +670,26 @@ fn replace_imported_steps_db(
     best_shift: usize = 0
     best_matched: usize = 0
     if old_evs.len > 0 && activities.len > 0 {
+      old_hashes := #alloc([]u64, old_evs.len)
+      for i in 0..old_evs.len {
+        old_hashes[i] = event_match_fingerprint(old_evs[i].step_id, old_evs[i].kind, old_evs[i].text)
+      }
+      new_hashes := #alloc([]u64, activities.len)
+      for i in 0..activities.len {
+        new_hashes[i] = event_match_fingerprint(activities[i].step_id, activities[i].kind, activities[i].text)
+      }
+      nh0 := new_hashes[0]
+      ne0 := activities[0]
       for s in 0..old_evs.len {
         if old_evs.len - s <= best_matched { break }
+        if old_hashes[s] != nh0 { continue }
         oe0 := old_evs[s]
-        ne0 := activities[0]
         if oe0.step_id != ne0.step_id || oe0.kind != ne0.kind || oe0.text != ne0.text { continue }
         max_m := old_evs.len - s
         if activities.len < max_m { max_m = activities.len }
         m: usize = 1
         for m < max_m {
+          if old_hashes[s + m] != new_hashes[m] { break }
           oe := old_evs[s + m]
           ne := activities[m]
           if oe.step_id != ne.step_id || oe.kind != ne.kind || oe.text != ne.text { break }
@@ -696,14 +751,14 @@ fn replace_imported_steps_db(
       return
     }
     has_active_steer := false
-    p_st := sq_prepare(
-      eng.db,
+    a_st := eng_stmt_acquire(
+      eng,
+      StmtImportHasActiveSteer,
       "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'steer_%' AND status IN ('pending', 'running') LIMIT 1",
     ) catch (.{})
-    if p_st.statement.handle != nil {
-      s_st := p_st.statement
-      has_active_steer = sqlite.first(&s_st, run_id) catch false
-      sqlite.finalize(&s_st)
+    if a_st.stmt.handle != nil {
+      has_active_steer = sqlite.first(&a_st.stmt, run_id) catch false
+      eng_stmt_release(eng, &a_st)
     }
     if has_active_steer {
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
@@ -712,31 +767,41 @@ fn replace_imported_steps_db(
 
     pushed_ids: []i64
     pushed_count: usize = 0
+    reserved_batch := false
+    defer {
+      if reserved_batch {
+        abort_event_id_batch(eng)
+      }
+    }
     if best_matched < activities.len {
-      pushed_ids = #alloc([]i64, activities.len - best_matched)
-      prep_ev_ins := sq_prepare(
-        eng.db,
+      need_cnt := activities.len - best_matched
+      pushed_ids = #alloc([]i64, need_cnt)
+      acq_ev_ins := eng_stmt_acquire(
+        eng,
+        StmtEmitInsert,
         "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
       ) catch err {
         sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
         fail err
       }
-      stmt_ev_ins := prep_ev_ins.statement
+      base_ev_id := reserve_event_id_batch(eng, need_cnt)
+      reserved_batch = true
       for i in best_matched..activities.len {
         ev := activities[i]
-        ev_id := next_event_id(eng)
-        sqlite.run(&stmt_ev_ins, ev_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
+        ev_id := base_ev_id + #cast(i64, pushed_count + 1)
+        sqlite.run(&acq_ev_ins.stmt, ev_id, run_id, ev.step_id, ev.kind, ev.text, ev.ts) catch {}
         pushed_ids[pushed_count] = ev_id
         pushed_count += 1
       }
-      sqlite.finalize(&stmt_ev_ins)
+      eng_stmt_release(eng, &acq_ev_ins)
     }
 
     finished_val := updated_at
     if run_status == "running" { finished_val = 0 }
 
-    prep_upd := sq_prepare(
-      eng.db,
+    acq_upd := eng_stmt_acquire(
+      eng,
+      StmtImportUpdateRun,
       `UPDATE runs
        SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
            role = CASE WHEN thread_kind = 'subagent' AND ?1 != '' THEN ?1 ELSE role END,
@@ -750,10 +815,9 @@ fn replace_imported_steps_db(
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
-    stmt_upd := prep_upd.statement
     upd_ok := true
-    sqlite.run(&stmt_upd, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
-    sqlite.finalize(&stmt_upd)
+    sqlite.run(&acq_upd.stmt, title, prompt, session_id, run_status, updated_at, finished_val, run_id) catch { upd_ok = false }
+    eng_stmt_release(eng, &acq_upd)
     if !upd_ok {
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail .InvalidInput
@@ -763,13 +827,15 @@ fn replace_imported_steps_db(
       sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       fail err
     }
-    // Mirror newly committed imported activity events into the live SSE ring buffer so SSE fast-path never skips them.
-    if pushed_count > 0 {
+    // Mirror newly committed imported activity events into the live SSE ring buffer and release the reservation floor.
+    if reserved_batch {
       sync.lock(&eng.lock)
       for j in 0..pushed_count {
         ev := activities[best_matched + j]
         push_event_ring_locked(eng, pushed_ids[j], run_id, ev.step_id, ev.kind, ev.text, ev.ts)
       }
+      release_event_id_batch_locked(eng)
+      reserved_batch = false
       sync.condition_broadcast(&eng.event_cond)
       sync.unlock(&eng.lock)
     }

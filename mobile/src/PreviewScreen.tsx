@@ -44,7 +44,8 @@ export function PreviewScreen({
   const [err, setErr] = useState("");
   const appActiveRef = useRef((AppState.currentState || "active") === "active");
   const mountedRef = useRef(true);
-  const inFlightRef = useRef(false);
+  const inFlightCountRef = useRef(0);
+  const interactiveInFlightRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -100,10 +101,13 @@ export function PreviewScreen({
       extra?: { url?: string; target?: string; value?: string; expression?: string },
       silent = false,
     ) => {
-      if (silent && inFlightRef.current) return;
-      inFlightRef.current = true;
-      if (!silent) setLoading(true);
-      setErr("");
+      if (silent && inFlightCountRef.current > 0) return;
+      inFlightCountRef.current += 1;
+      if (!silent) {
+        interactiveInFlightRef.current += 1;
+        setLoading(true);
+        setErr("");
+      }
       try {
         const res = await duetApi.browserCommand(host, { action, ...extra });
         if (!mountedRef.current) return;
@@ -139,14 +143,19 @@ export function PreviewScreen({
           setErrorsText(formatted);
         }
         if (action === "evaluate") setEvalOut(res.value_json || res.text || "(undefined)");
-        if (!res.ok && res.error) setErr(res.error);
+        if (!silent && !res.ok && res.error) setErr(res.error);
       } catch (e) {
-        if (mountedRef.current) {
+        if (mountedRef.current && !silent) {
           setErr(e instanceof Error ? e.message : "Browser command failed");
         }
       } finally {
-        inFlightRef.current = false;
-        if (mountedRef.current && !silent) setLoading(false);
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (!silent) {
+          interactiveInFlightRef.current = Math.max(0, interactiveInFlightRef.current - 1);
+          if (mountedRef.current && interactiveInFlightRef.current === 0) {
+            setLoading(false);
+          }
+        }
       }
     },
     [host],

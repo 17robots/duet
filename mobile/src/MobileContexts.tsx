@@ -1,7 +1,7 @@
 import React, { createContext, useContext } from "react";
 import type { ControlsTab } from "./ControlsModal";
 import type { QueuedFollowUpItem } from "./composerState";
-import type { PairedHost, RunRecord, WorkspacePaneItem } from "./types";
+import type { PairedHost, RunRecord, TerminalInfo, WorkspacePaneItem } from "./types";
 
 export type ToolId = "files" | "diff" | "terminal" | "preview" | "screen" | "devices";
 export type ThreadMode = "default" | "plan" | "auto" | "conductor";
@@ -58,10 +58,16 @@ export interface MobileActionsContextValue {
   toggleHomeViewMode: () => void;
   openControls: (tab: ControlsTab) => void;
   openSettings: () => void;
+  openWorkspaceManager: (
+    tab?: "manage" | "open" | "create",
+    onSelect?: (ws: string) => void,
+    focusWorkspace?: string,
+  ) => void;
   openToolsSheet: (mode?: "new" | "drawer") => void;
   openDiffTool: () => void;
   openUsageControls: () => void;
   selectTool: (tool: ToolId) => void;
+  openTerminalPane: (info: TerminalInfo, ws?: string) => void;
   openFile: (path: string, line?: number) => void;
   startBlankChat: (ws?: string) => void;
   selectWorkspace: (ws: string) => void;

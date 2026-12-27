@@ -596,6 +596,7 @@ export const ChipPill = memo(function ChipPill({
   label,
   active = false,
   onPress,
+  onLongPress,
   disabled = false,
   tone = "accent",
   size = "md",
@@ -606,6 +607,7 @@ export const ChipPill = memo(function ChipPill({
   label: string;
   active?: boolean;
   onPress: () => void;
+  onLongPress?: () => void;
   disabled?: boolean;
   tone?: "accent" | "warn" | "neutral";
   size?: "sm" | "md";
@@ -635,6 +637,15 @@ export const ChipPill = memo(function ChipPill({
         if (haptic) void Haptics.selectionAsync();
         onPress();
       }}
+      onLongPress={
+        onLongPress
+          ? () => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              onLongPress();
+            }
+          : undefined
+      }
+      delayLongPress={onLongPress ? 320 : undefined}
     >
       <Text style={[size === "sm" ? styles.chipTxtSm : styles.chipTxtMd, { color }, textStyle]}>
         {label}

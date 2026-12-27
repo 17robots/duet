@@ -1329,6 +1329,19 @@ button.msg-att-chip:hover,
   cursor: not-allowed;
 }
 
+.tp-composer .send-btn {
+  position: relative;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tp-composer .send-btn:not(:disabled)::after {
+  content: "";
+  position: absolute;
+  inset: -6px -10px -7px -2px;
+  border-radius: 10px;
+}
+
 .mini-btn {
   height: 22px;
   padding: 0 8px;

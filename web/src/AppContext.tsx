@@ -45,6 +45,11 @@ export interface ToastState {
 import type { PointerDragSpec } from "./pointerDrag";
 export type { PointerDragSpec };
 
+export interface ProjectCreatorOptions {
+  onSelectWorkspace?: (ws: string, dir?: string) => void;
+  initialQuery?: string;
+}
+
 export interface AppContextValue {
   // Core reactive state
   workspaces: Accessor<string[]>;
@@ -104,6 +109,11 @@ export interface AppContextValue {
   setProjectCreatorOpen: Setter<boolean>;
   projectCreatorTab: Accessor<"open" | "create" | "clone">;
   setProjectCreatorTab: Setter<"open" | "create" | "clone">;
+  projectCreatorSelectMode: Accessor<boolean>;
+  projectCreatorInitialQuery: Accessor<string>;
+  closeProjectCreator: () => void;
+  handleProjectCreatorOpenProject: (name: string, dir: string) => void;
+  handleProjectCreatorSwitchWorkspace: (ws: string) => void;
   importModalOpen: Accessor<boolean>;
   setImportModalOpen: Setter<boolean>;
   importModalSource: Accessor<ImportInitialSource | undefined>;
@@ -114,6 +124,10 @@ export interface AppContextValue {
   setSettingsOpen: Setter<boolean>;
   settingsTab: Accessor<SettingsTabId>;
   setSettingsTab: Setter<SettingsTabId>;
+  settingsFocusWorkspace: Accessor<string>;
+  setSettingsFocusWorkspace: Setter<string>;
+  openWorkspaceSettings: (ws?: string) => void;
+  openWorkspaceContextMenu: (e: MouseEvent, ws: string) => void;
   broadcastOpen: Accessor<boolean>;
   setBroadcastOpen: Setter<boolean>;
   lightboxImage: Accessor<{ url: string; name: string; images?: string[]; initialIndex?: number } | null>;
@@ -175,7 +189,13 @@ export interface AppContextValue {
   spawnPreviewColumn: () => void;
   spawnDeviceColumn: (ws?: string) => void;
   spawnImageColumn: (url: string, name: string) => void;
-  retargetDraftWorkspace: (rid: string, colId: string, fromWs: string, targetWs: string) => void;
+  retargetDraftWorkspace: (
+    rid: string,
+    colId: string,
+    fromWs: string,
+    targetWs: string,
+    overrideDir?: string,
+  ) => void;
   launchDraftInPlace: (colId: string, rid: string, ws: string) => Promise<void> | void;
   startDesktopPointerDrag: (e: PointerEvent, spec: PointerDragSpec) => void;
   toggleVtabsPinned: () => void;
@@ -188,7 +208,7 @@ export interface AppContextValue {
   refreshBudgetStatus: () => void;
   refreshLinkedRemotes: () => void;
   switchActiveMachine: (hostId: string | null) => Promise<void> | void;
-  openProjectCreator: (tab: "open" | "create" | "clone") => void;
+  openProjectCreator: (tab: "open" | "create" | "clone", opts?: ProjectCreatorOptions) => void;
   openImportModal: (cat?: ImportCategory) => void;
   handleImportProjects: (projects: Array<{ name: string; path: string }>) => void;
   handleThreadsImported: (runsInfo: ImportedRunInfo[], openInStrip: boolean) => void;
@@ -198,6 +218,7 @@ export interface AppContextValue {
   updateAppearance: (patch: Partial<AppearancePrefs>) => void;
   toggleNotify: (enabled: boolean) => void;
   createAndSwitchWorkspace: (name: string, dir: string) => void;
+  renameWorkspace: (oldWs: string, nextName: string) => void;
   removeWorkspace: (ws: string) => void;
   moveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
   updateKeybind: (action: KeybindActionId, chord: string) => void;

@@ -7,12 +7,15 @@ import {
   extractTrustedApiImageSrcs,
   inlineApiImagesInHtml,
   isAllowedWebViewNavigationUrl,
+  isTrustedApiImageSrc,
   MOBILE_HTML_MERMAID_CSP,
   MOBILE_HTML_SANDBOX_CSP,
   parseMobileHtmlBridgeMessage,
   prepareVisualHtmlDocument,
   resolveHtmlArtifactUrl,
+  SAFE_DATA_IMAGE_URL_RE,
   sanitizeCssVarValue,
+  validateSafeExternalLinkUrl,
 } from "./htmlRenderUtils";
 
 const DARK_PALETTE = {
@@ -255,13 +258,74 @@ describe("mobile htmlRenderUtils", () => {
     });
   });
 
-  test("isAllowedWebViewNavigationUrl only allows local HTML document origins", () => {
+  test("isTrustedApiImageSrc enforces exact /api/files/raw and rejects path traversal and encoded separators", () => {
+    expect(isTrustedApiImageSrc("/api/uploads/shot1.png")).toBe(true);
+    expect(isTrustedApiImageSrc("/api/files/raw?path=a.png")).toBe(true);
+    expect(isTrustedApiImageSrc("https://myhost.local/api/files/raw?path=a.png", "https://myhost.local")).toBe(true);
+    expect(isTrustedApiImageSrc("https://myhost.local/base/api/uploads/x.png", "https://myhost.local/base")).toBe(true);
+
+    // Reject prefix spoofing on /api/files/raw
+    expect(isTrustedApiImageSrc("/api/files/raw_extra?path=a.png")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/files/raw/extra.png")).toBe(false);
+    expect(isTrustedApiImageSrc("https://myhost.local/api/files/raw2", "https://myhost.local")).toBe(false);
+    // Reject empty uploads path & traversal segments (raw and percent-encoded)
+    expect(isTrustedApiImageSrc("/api/uploads/")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/uploads/../secret.png")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/uploads/%2e%2e/secret.png")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/uploads/a%2fb.png")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/uploads/a%5cb.png")).toBe(false);
+    expect(isTrustedApiImageSrc("/api/uploads/./a.png")).toBe(false);
+    expect(isTrustedApiImageSrc("https://myhost.local/api/uploads/%2e%2e/secret.png", "https://myhost.local")).toBe(false);
+    // Reject cross-origin and non-http schemes
+    expect(isTrustedApiImageSrc("https://myhost.local.evil.com/api/uploads/a.png", "https://myhost.local")).toBe(false);
+    expect(isTrustedApiImageSrc("javascript:alert(1)", "https://myhost.local")).toBe(false);
+    expect(isTrustedApiImageSrc("file:///api/uploads/a.png", "https://myhost.local")).toBe(false);
+  });
+
+  test("buildMobileSandboxedHtml guarantees CSP is first in <head> even with commented <head>/<html> attacks", () => {
+    const attack = `<!-- <head> --><script>fetch("https://evil.example")</script><html><head><title>X</title></head><body>ok</body></html>`;
+    const built = buildMobileSandboxedHtml({
+      rawHtml: attack,
+      frameId: "attack-1",
+      themeVars: buildMobileHtmlThemeVars(DARK_PALETTE),
+    });
+
+    const expectedPrefix = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${MOBILE_HTML_SANDBOX_CSP}" />`;
+    expect(built.startsWith(expectedPrefix)).toBe(true);
+    // CSP meta must appear strictly before the untrusted comment and script
+    expect(built.indexOf("Content-Security-Policy")).toBeLessThan(built.indexOf("<!-- <head> -->"));
+    expect(built.indexOf("Content-Security-Policy")).toBeLessThan(built.indexOf("evil.example"));
+    // Leading doctype should not be duplicated
+    const withDoctype = buildMobileSandboxedHtml({
+      rawHtml: `<!DOCTYPE html><!-- <head> --><div>hi</div>`,
+      frameId: "attack-2",
+      themeVars: buildMobileHtmlThemeVars(DARK_PALETTE),
+    });
+    expect(withDoctype.startsWith(expectedPrefix)).toBe(true);
+    expect(withDoctype.match(/<!doctype/gi)?.length).toBe(1);
+  });
+
+  test("isAllowedWebViewNavigationUrl blocks data:text/html and allows only about:blank and about:srcdoc", () => {
     expect(isAllowedWebViewNavigationUrl("about:blank")).toBe(true);
     expect(isAllowedWebViewNavigationUrl("about:srcdoc")).toBe(true);
-    expect(isAllowedWebViewNavigationUrl("data:text/html;charset=utf-8,<h1>Hi</h1>")).toBe(true);
+    expect(isAllowedWebViewNavigationUrl("data:text/html;charset=utf-8,<h1>Hi</h1>")).toBe(false);
+    expect(isAllowedWebViewNavigationUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
     expect(isAllowedWebViewNavigationUrl("https://evil.example")).toBe(false);
     expect(isAllowedWebViewNavigationUrl("file:///etc/passwd")).toBe(false);
     expect(isAllowedWebViewNavigationUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  test("validateSafeExternalLinkUrl and SAFE_DATA_IMAGE_URL_RE validate external links and data images", () => {
+    expect(validateSafeExternalLinkUrl("https://example.com/docs")).toBe("https://example.com/docs");
+    expect(validateSafeExternalLinkUrl("http://192.168.1.5:4321/a", "http://192.168.1.5:4321")).toBe(
+      "http://192.168.1.5:4321/a",
+    );
+    expect(validateSafeExternalLinkUrl("http://evil.example/a", "http://192.168.1.5:4321")).toBeNull();
+    expect(validateSafeExternalLinkUrl("javascript:alert(1)")).toBeNull();
+    expect(validateSafeExternalLinkUrl("file:///etc/passwd")).toBeNull();
+    expect(SAFE_DATA_IMAGE_URL_RE.test("data:image/png;base64,AAAA")).toBe(true);
+    expect(SAFE_DATA_IMAGE_URL_RE.test("data:text/html,<script>1</script>")).toBe(false);
+    expect(SAFE_DATA_IMAGE_URL_RE.test("javascript:alert(1)")).toBe(false);
   });
 
   test("computeFitZoomPct scales wide layouts proportionally within [30, 100]", () => {

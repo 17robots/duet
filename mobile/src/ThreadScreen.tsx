@@ -2,7 +2,6 @@ import { formatFriendlyToolSummary } from "@duet/core/activity";
 import { isPromptPending, partitionResolvedPromptsByStep } from "@duet/core/prompts";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import * as SecureStore from "expo-secure-store";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -46,10 +45,10 @@ import {
 import {
   computeNextShowJumpBottom,
   computeNextStripAutoHidden,
-  parseBookmarksMap,
   toggleRunStepBookmark,
   type PersistedBookmarksMap,
 } from "./threadUtils";
+import { loadBookmarksMap, saveBookmarksMap } from "./localFileStorage";
 import { ThreadComposer, type ThreadComposerHandle } from "./ThreadComposer";
 import {
   ThreadOverflowSheets,
@@ -149,7 +148,6 @@ interface ThreadScreenProps {
 }
 
 const EMPTY_QUEUED_MSGS: QueuedFollowUpItem[] = [];
-const BOOKMARKS_STORE_KEY = "duet.mobile.bookmarks.v1";
 
 export const ThreadScreen = memo(function ThreadScreen({
   connected,
@@ -199,6 +197,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     startBlankChat: onNewChat,
     openToolsSheet: onOpenTools,
     selectTool: onSelectTool,
+    openTerminalPane: onOpenTerminalPane,
     openRunById: onOpenRunById,
     openDiffTool: onOpenDiff,
     optimisticSteer: onOptimisticSteer,
@@ -229,6 +228,7 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [infoInitialPr, setInfoInitialPr] = useState<PrReference | null>(null);
   const [termDrawerOpen, setTermDrawerOpen] = useState(false);
   const [termDrawerExpanded, setTermDrawerExpanded] = useState(false);
+  const [termDrawerGen, setTermDrawerGen] = useState(0);
   const termDrawerIdByThreadRef = useRef<Record<string, string>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
@@ -362,9 +362,8 @@ export const ThreadScreen = memo(function ThreadScreen({
 
   useEffect(() => {
     void loadSnippets().then(setSavedSnippets);
-    void SecureStore.getItemAsync(BOOKMARKS_STORE_KEY)
-      .then((raw) => {
-        const parsed = parseBookmarksMap(raw);
+    void loadBookmarksMap()
+      .then((parsed) => {
         if (Object.keys(parsed).length > 0) setBookmarksByRun(parsed);
       })
       .catch(() => {});
@@ -1268,7 +1267,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     void Haptics.selectionAsync();
     setBookmarksByRun((prev) => {
       const next = toggleRunStepBookmark(prev, rid, stepId);
-      void SecureStore.setItemAsync(BOOKMARKS_STORE_KEY, JSON.stringify(next)).catch(() => {});
+      void saveBookmarksMap(next);
       return next;
     });
   }, []);
@@ -1438,16 +1437,36 @@ export const ThreadScreen = memo(function ThreadScreen({
             void (async () => {
               try {
                 const key = runIdRef.current || draftWorkspace;
+                const curRun = runRef.current;
+                const cwd =
+                  curRun?.worktree_path ||
+                  curRun?.cwd ||
+                  (draftWorkspace && draftWorkspace !== "home"
+                    ? workspaceDirs[draftWorkspace] || "."
+                    : ".");
                 let termId = termDrawerIdByThreadRef.current[key];
+                const reusedCached = Boolean(termId);
                 if (!termId) {
-                  const curRun = runRef.current;
-                  const cwd = curRun?.worktree_path || curRun?.cwd || ".";
                   const created = await duetApi.createTerminal(host, cwd);
                   termId = created.id;
                   termDrawerIdByThreadRef.current[key] = termId;
                 }
-                setTermDrawerOpen(true);
-                await duetApi.terminalInput(host, termId, `${clean}\n`);
+                try {
+                  await duetApi.terminalInput(host, termId, `${clean}\n`);
+                  if (!reusedCached) {
+                    setTermDrawerGen((n) => n + 1);
+                  }
+                  setTermDrawerOpen(true);
+                } catch (inputErr) {
+                  if (!reusedCached) throw inputErr;
+                  delete termDrawerIdByThreadRef.current[key];
+                  const created = await duetApi.createTerminal(host, cwd);
+                  termId = created.id;
+                  termDrawerIdByThreadRef.current[key] = termId;
+                  setTermDrawerGen((n) => n + 1);
+                  setTermDrawerOpen(true);
+                  await duetApi.terminalInput(host, termId, `${clean}\n`);
+                }
                 void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
               } catch (e) {
                 setActionErr(e instanceof Error ? e.message : "Failed running command in terminal");
@@ -1457,7 +1476,7 @@ export const ThreadScreen = memo(function ThreadScreen({
         },
       ]);
     },
-    [draftWorkspace, host],
+    [draftWorkspace, workspaceDirs, host],
   );
 
   const threadActions = useMemo<ThreadActionsContextValue>(
@@ -2520,7 +2539,10 @@ export const ThreadScreen = memo(function ThreadScreen({
             <Text style={[styles.headerWs, { color: theme.textMuted }]} numberOfLines={1}>
               {run
                 ? `${run.workspace === "home" ? "Home" : `/${run.workspace}`}${
-                    run.workflow_name && run.workflow_name !== "quick" && run.workflow_name !== "imported"
+                    run.workflow_name &&
+                    run.workflow_name !== "quick" &&
+                    run.workflow_name !== "import" &&
+                    run.workflow_name !== "imported"
                       ? ` · ⑂ ${run.workflow_name}`
                       : ""
                   }${headerStatus.label ? ` · ${headerStatus.label}` : ""}${
@@ -2534,14 +2556,22 @@ export const ThreadScreen = memo(function ThreadScreen({
               <Pressable
                 style={({ pressed }) => [
                   styles.syncPill,
+                  showBoardBack && styles.syncPillCompact,
                   { borderColor: theme.border, backgroundColor: theme.bgCard },
                   pressStyle(pressed, 0.95),
                 ]}
+                accessibilityLabel={syncing ? `Syncing ${sourceLabel} thread` : `Sync ${sourceLabel} thread`}
                 onPress={() => void handleSync()}
               >
                 <StatusDot color={isRunning ? theme.warn : theme.ok} size={5} />
-                <Text style={[styles.syncTxt, { color: theme.textSoft }]}>
-                  {syncing ? "Syncing…" : `${sourceLabel} ↻`}
+                <Text style={[styles.syncTxt, { color: theme.textSoft }]} numberOfLines={1}>
+                  {showBoardBack
+                    ? syncing
+                      ? "…"
+                      : "↻"
+                    : syncing
+                      ? "Syncing…"
+                      : `${sourceLabel} ↻`}
                 </Text>
               </Pressable>
             ) : null}
@@ -2564,7 +2594,10 @@ export const ThreadScreen = memo(function ThreadScreen({
                 onOpenHomeBoard();
               }}
             >
-              <Text style={[styles.hdrInfoTxt, { color: theme.accent, fontWeight: "700" }]}>
+              <Text
+                style={[styles.hdrInfoTxt, { color: theme.accent, fontWeight: "700" }]}
+                numberOfLines={1}
+              >
                 ← Board
               </Text>
             </Pressable>
@@ -2612,7 +2645,9 @@ export const ThreadScreen = memo(function ThreadScreen({
               {hasLiveSubagents && (
                 <PulseDot color={theme.accent} size={6} active />
               )}
-              <Text style={[styles.hdrInfoTxt, { color: theme.textSoft }]}>Info</Text>
+              <Text style={[styles.hdrInfoTxt, { color: theme.textSoft }]} numberOfLines={1}>
+                Info
+              </Text>
             </Pressable>
           )}
           <Pressable
@@ -3129,8 +3164,29 @@ export const ThreadScreen = memo(function ThreadScreen({
                   onChangeDraftWorkspace(ws);
                   if (ws === "home") setSelectedMode("conductor");
                 }}
+                onLongPress={() => {
+                  actions.openWorkspaceManager(
+                    "manage",
+                    (pickedWs) => {
+                      onChangeDraftWorkspace(pickedWs);
+                      if (pickedWs === "home") setSelectedMode("conductor");
+                    },
+                    ws === "home" ? "" : ws,
+                  );
+                }}
               />
             ))}
+            <ChipPill
+              label="+ Workspace"
+              active={false}
+              haptic
+              onPress={() => {
+                actions.openWorkspaceManager("open", (newWs) => {
+                  onChangeDraftWorkspace(newWs);
+                  if (newWs === "home") setSelectedMode("conductor");
+                });
+              }}
+            />
           </ScrollView>
 
           <View style={styles.blankHero}>
@@ -3481,6 +3537,9 @@ export const ThreadScreen = memo(function ThreadScreen({
         isRunning={isRunning}
         isT3Synced={isT3Synced}
         draftWorkspace={draftWorkspace}
+        draftDir={
+          draftWorkspace && draftWorkspace !== "home" ? workspaceDirs[draftWorkspace] || "." : "."
+        }
         providers={providers}
         workflows={workflows}
         defaultProvider={defaultProvider}
@@ -3514,7 +3573,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           }}
         >
           <TerminalScreen
-            key={`drawer-${host.id}-${run?.id || draftWorkspace}`}
+            key={`drawer-${host.id}-${run?.id || draftWorkspace}-${termDrawerGen}`}
             host={host}
             workspaces={workspaces}
             workspaceDirs={workspaceDirs}
@@ -3526,12 +3585,22 @@ export const ThreadScreen = memo(function ThreadScreen({
             drawerExpanded={termDrawerExpanded}
             onToggleExpandDrawer={() => setTermDrawerExpanded((v) => !v)}
             onCloseDrawer={() => setTermDrawerOpen(false)}
-            onPopOutToPane={() => {
+            onPopOutToPane={(info) => {
               setTermDrawerOpen(false);
-              onSelectTool("terminal");
+              onOpenTerminalPane(
+                info,
+                run?.workspace || draftWorkspace || activeWorkspace || "home",
+              );
             }}
             onTerminalReady={(info) => {
               termDrawerIdByThreadRef.current[run?.id || draftWorkspace] = info.id;
+            }}
+            onTerminalClosed={(termId) => {
+              const k = run?.id || draftWorkspace;
+              if (termDrawerIdByThreadRef.current[k] === termId) {
+                delete termDrawerIdByThreadRef.current[k];
+              }
+              setTermDrawerOpen(false);
             }}
             onSendToChat={(snippet) => {
               composerRef.current?.appendQuote(snippet);
@@ -3713,10 +3782,17 @@ const styles = StyleSheet.create({
   },
   backBtn: { width: 28, height: 30, alignItems: "center", justifyContent: "center", position: "relative" },
   drawerAlertBadge: { position: "absolute", top: 3, right: 1 },
-  headerMid: { flex: 1, minWidth: 0 },
+  headerMid: { flex: 1, minWidth: 0, overflow: "hidden" },
   headerTitle: { fontSize: 14, fontWeight: "500" },
-  headerMetaRow: { flexDirection: "row", alignItems: "center", gap: 5, marginTop: 1 },
-  headerWs: { fontSize: 11, fontFamily: MONO_FONT },
+  headerMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginTop: 1,
+    minWidth: 0,
+    overflow: "hidden",
+  },
+  headerWs: { fontSize: 11, fontFamily: MONO_FONT, flexShrink: 1, minWidth: 0 },
   syncPill: {
     flexDirection: "row",
     alignItems: "center",
@@ -3725,8 +3801,16 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     borderRadius: 6,
     borderWidth: 0,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "55%",
+    overflow: "hidden",
   },
-  syncTxt: { fontSize: 10.5, fontWeight: "500" },
+  syncPillCompact: {
+    flexShrink: 0,
+    maxWidth: undefined,
+  },
+  syncTxt: { fontSize: 10.5, fontWeight: "500", flexShrink: 1 },
   moreBtn: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
   moreGlyph: { fontSize: 18, fontWeight: "700", letterSpacing: 1 },
   errBanner: { paddingHorizontal: 14, paddingVertical: 8 },
@@ -3892,7 +3976,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   drawerGlyph: { fontSize: 22, lineHeight: 24, fontWeight: "400" },
-  headerRight: { flexDirection: "row", alignItems: "center", gap: 6 },
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 },
   hdrIconBtn: {
     width: 30,
     height: 30,

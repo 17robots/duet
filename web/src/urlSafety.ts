@@ -122,3 +122,51 @@ export function safeCssColor(raw: string | undefined | null): string | null {
   if (/^var\(--[a-zA-Z0-9_-]+\)$/.test(s)) return s;
   return null;
 }
+
+function normalizedOriginPort(u: URL): string {
+  if (u.port) return u.port;
+  return u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "";
+}
+
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+}
+
+function sameOriginOrLoopbackPort(a: URL, b: URL): boolean {
+  if (a.protocol !== b.protocol) return false;
+  if (normalizedOriginPort(a) !== normalizedOriginPort(b)) return false;
+  if (a.hostname.toLowerCase() === b.hostname.toLowerCase()) return true;
+  return isLoopbackHost(a.hostname) && isLoopbackHost(b.hostname);
+}
+
+/**
+ * Returns true if `parsed` points to Duet's own origin (matching either `windowHref` or
+ * `targetUrl`), normalizing default ports (80/443) and treating all loopback hostnames
+ * (`127.0.0.1`, `localhost`, `[::1]`, `*.localhost`) on the same port as equivalent.
+ */
+export function isDuetOriginUrl(
+  parsed: URL,
+  windowHref: string | null = typeof window !== "undefined" ? window.location.href : null,
+  targetUrl: string | null = null,
+): boolean {
+  if (windowHref) {
+    try {
+      if (sameOriginOrLoopbackPort(parsed, new URL(windowHref))) {
+        return true;
+      }
+    } catch {
+      // ignore invalid windowHref
+    }
+  }
+  if (targetUrl) {
+    try {
+      if (sameOriginOrLoopbackPort(parsed, new URL(targetUrl))) {
+        return true;
+      }
+    } catch {
+      // ignore invalid targetUrl
+    }
+  }
+  return false;
+}

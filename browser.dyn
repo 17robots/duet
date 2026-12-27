@@ -240,8 +240,16 @@ fn is_safe_browser_nav_url(raw_url: str, duet_port: u16) bool in region {
     } else if strings.starts_with(u, "https://") {
       eff_port = 443
     }
+    cdp_port: u16 = 9229
+    cdp_env := strings.trim(process.environment_or("DUET_BROWSER_PORT", ""))
+    if cdp_env.len > 0 {
+      parsed_cdp := parse.value<i64>(cdp_env) catch 0
+      if parsed_cdp > 0 && parsed_cdp <= 65535 {
+        cdp_port = #cast(u16, parsed_cdp)
+      }
+    }
     if duet_port > 0 && eff_port == duet_port { return false }
-    if eff_port == 4321 || eff_port == 9229 { return false }
+    if eff_port == 4321 || eff_port == cdp_port { return false }
   }
   return true
 }

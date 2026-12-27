@@ -709,6 +709,9 @@ export interface ScheduleRecord {
   thread_mode?: string;
   target_run_id?: string;
   workspace_mode?: string;
+  webhook_filter?: string;
+  coalesce_secs?: number;
+  has_webhook_secret?: boolean;
   enabled: boolean;
   last_run_at: number;
   next_run_at: number;

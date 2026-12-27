@@ -78,14 +78,17 @@ export interface HomeKanbanBoardProps {
   onDetachCompanion: (parentId: string, kind: KanbanSubItemKind, id: string) => void;
   onSpawnCompanion: (kind: "side" | "term" | "diff" | "files") => void;
   onCardContextMenu: (e: MouseEvent, card: KanbanCard) => void;
+  onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
+  onOpenWorkspaceSettings?: (ws?: string) => void;
   onJumpToWorkspace: (ws: string) => void;
   workspaceFilter: string | null;
   onWorkspaceFilterChange: (ws: string | null) => void;
   onSwitchToStrip: () => void;
-  onNewDraft: (workspace?: string) => void;
+  onNewDraft: (workspace?: string, dir?: string) => void;
+  onAddWorkspace: (onSelected: (ws: string, dir?: string) => void) => void;
   onLaunchDraft: (draftId: string) => void;
   onDiscardDraft: (draftId: string) => void;
-  onRetargetDraft: (draftId: string, targetWs: string) => void;
+  onRetargetDraft: (draftId: string, targetWs: string, targetDir?: string) => void;
   onMoveRunWorkspace: (runId: string, fromWs: string, targetWs: string) => void;
   onArchiveRun: (runId: string) => void;
   onRestoreRun: (runId: string) => void;
@@ -191,6 +194,8 @@ function subItemGlyph(kind: KanbanSubItemKind): string {
       return "±";
     case "files":
       return "⊞";
+    case "pr":
+      return "⎇";
     default:
       return "◉";
   }
@@ -1038,6 +1043,26 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                     </button>
                   )}
                 </For>
+                <div class="kb-ws-pop-divider" />
+                <button
+                  type="button"
+                  class="kb-ws-pop-item kb-ws-pop-add"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setWsMenuCardId(null);
+                    props.onAddWorkspace((newWs, newDir) => {
+                      if (newWs === card.workspace && (!newDir || card.kind !== "draft")) return;
+                      if (card.kind === "draft") {
+                        props.onRetargetDraft(card.id, newWs, newDir);
+                      } else {
+                        props.onMoveRunWorkspace(card.id, card.workspace, newWs);
+                      }
+                    });
+                  }}
+                >
+                  <IconPlus size={12} />
+                  <span>Add workspace…</span>
+                </button>
               </div>
             </Show>
           </div>
@@ -1308,10 +1333,16 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                       class={`kb-ws-chip ${props.workspaceFilter === w() ? "active" : ""} ${
                         isDropHover() ? "is-drop-target" : ""
                       }`}
-                      title={`Filter to ${w() === HOME_WS ? "Home" : `/${w()}`} · or drop a card here to move it`}
+                      title={`Filter to ${w() === HOME_WS ? "Home" : `/${w()}`} · right-click to manage · drop a card to move`}
                       onClick={() =>
                         props.onWorkspaceFilterChange(props.workspaceFilter === w() ? null : w())
                       }
+                      onContextMenu={(e) => {
+                        if (!props.onWorkspaceContextMenu) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        props.onWorkspaceContextMenu(e, w());
+                      }}
                     >
                       <span class={`kb-ws-dot ws-accent-${accent()}`} />
                       <span>{w() === HOME_WS ? "Home" : w()}</span>
@@ -1322,6 +1353,30 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   );
                 }}
               </For>
+              <button
+                type="button"
+                class="kb-ws-chip kb-ws-add-chip"
+                title="Add workspace (open folder, create project, or clone repo)"
+                aria-label="Add workspace"
+                onClick={() =>
+                  props.onAddWorkspace((newWs) => {
+                    props.onWorkspaceFilterChange(newWs);
+                  })
+                }
+              >
+                <IconPlus size={11} />
+              </button>
+              <Show when={props.onOpenWorkspaceSettings}>
+                <button
+                  type="button"
+                  class="kb-ws-chip kb-ws-manage-chip"
+                  title="Manage workspaces (rename, folders, presets, icons)"
+                  aria-label="Manage workspaces"
+                  onClick={() => props.onOpenWorkspaceSettings?.(props.workspaceFilter ?? undefined)}
+                >
+                  <span>Manage</span>
+                </button>
+              </Show>
             </div>
           </div>
 
@@ -1468,7 +1523,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             </button>
 
             <div class="kb-new-wrap">
-              <div class={`kb-new-group ${workspaceListForMenu().length > 1 ? "has-menu" : ""}`}>
+              <div class="kb-new-group has-menu">
                 <button
                   type="button"
                   class="kb-new-btn"
@@ -1485,24 +1540,22 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   <IconPlus size={12} />
                   <span>New</span>
                 </button>
-                <Show when={workspaceListForMenu().length > 1}>
-                  <button
-                    type="button"
-                    class={`kb-new-caret-btn ${newWsMenuOpen() ? "open" : ""}`}
-                    title="New thread in a specific workspace…"
-                    aria-label="Choose workspace for new thread"
-                    aria-haspopup="menu"
-                    aria-expanded={newWsMenuOpen() ? "true" : "false"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setWsMenuCardId(null);
-                      setPeekWsMenuOpen(false);
-                      setNewWsMenuOpen((v) => !v);
-                    }}
-                  >
-                    <IconChevronDown size={11} />
-                  </button>
-                </Show>
+                <button
+                  type="button"
+                  class={`kb-new-caret-btn ${newWsMenuOpen() ? "open" : ""}`}
+                  title="New thread in a specific workspace…"
+                  aria-label="Choose workspace for new thread"
+                  aria-haspopup="menu"
+                  aria-expanded={newWsMenuOpen() ? "true" : "false"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setWsMenuCardId(null);
+                    setPeekWsMenuOpen(false);
+                    setNewWsMenuOpen((v) => !v);
+                  }}
+                >
+                  <IconChevronDown size={11} />
+                </button>
               </div>
               <Show when={newWsMenuOpen()}>
                 <div
@@ -1529,6 +1582,19 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                       </button>
                     )}
                   </For>
+                  <div class="kb-ws-pop-divider" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="kb-ws-pop-item kb-ws-pop-add"
+                    onClick={() => {
+                      setNewWsMenuOpen(false);
+                      props.onAddWorkspace((ws, dir) => props.onNewDraft(ws, dir));
+                    }}
+                  >
+                    <IconPlus size={12} />
+                    <span>Add workspace…</span>
+                  </button>
                 </div>
               </Show>
             </div>
@@ -1566,11 +1632,33 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                       class={`kb-swimlane ${wsDrop() ? "is-drop-target" : ""}`}
                       data-kanban-ws={ws()}
                     >
-                      <div class="kb-swimlane-head">
+                      <div
+                        class="kb-swimlane-head"
+                        onContextMenu={(e) => {
+                          if (!props.onWorkspaceContextMenu) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          props.onWorkspaceContextMenu(e, ws());
+                        }}
+                      >
                         <span class={`kb-ws-dot ws-accent-${accent()}`} />
                         <span class="kb-swimlane-title">
                           {ws() === HOME_WS ? "Home" : `/${ws()}`}
                         </span>
+                        <Show when={ws() !== HOME_WS && props.onWorkspaceContextMenu}>
+                          <button
+                            type="button"
+                            class="kb-swimlane-add"
+                            title={`Manage /${ws()}`}
+                            aria-label={`Manage ${ws()}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onWorkspaceContextMenu?.(e, ws());
+                            }}
+                          >
+                            ⋯
+                          </button>
+                        </Show>
                         <button
                           type="button"
                           class="kb-swimlane-add"
@@ -1881,6 +1969,27 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                             </button>
                           )}
                         </For>
+                        <div class="kb-ws-pop-divider" />
+                        <button
+                          type="button"
+                          class="kb-ws-pop-item kb-ws-pop-add"
+                          onClick={() => {
+                            setPeekWsMenuOpen(false);
+                            const cur = target();
+                            const fromWs = ws();
+                            props.onAddWorkspace((newWs, newDir) => {
+                              if (newWs === fromWs && (!newDir || cur.kind !== "draft")) return;
+                              if (cur.kind === "draft") {
+                                props.onRetargetDraft(cur.id, newWs, newDir);
+                              } else {
+                                props.onMoveRunWorkspace(cur.id, fromWs, newWs);
+                              }
+                            });
+                          }}
+                        >
+                          <IconPlus size={12} />
+                          <span>Add workspace…</span>
+                        </button>
                       </div>
                     </Show>
                   </div>

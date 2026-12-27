@@ -61,6 +61,63 @@ fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region
   return cfg
 }
 
+fn validate_workflow_needs(wf: *const WorkflowDef) str in region {
+  n := wf.steps.len
+  if n == 0 { return "" }
+  // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = visited (acyclic)
+  state := #alloc([]u8, n)
+  for i in 0..n { state[i] = 0 }
+  stack_node := #alloc([]usize, n)
+  stack_need := #alloc([]usize, n)
+
+  for start in 0..n {
+    if state[start] != 0 { continue }
+    stack_node[0] = start
+    stack_need[0] = 0
+    state[start] = 1
+    top: usize = 1
+    for top > 0 {
+      u := stack_node[top - 1]
+      ni := stack_need[top - 1]
+      if ni >= wf.steps[u].needs.len {
+        state[u] = 2
+        top -= 1
+        continue
+      }
+      stack_need[top - 1] = ni + 1
+      dep_id := wf.steps[u].needs[ni]
+      if dep_id == wf.steps[u].id {
+        return strings.format("cyclic workflow step dependency: step '{}' depends on itself", dep_id)
+      }
+      dep_idx: isize = -1
+      for k in 0..n {
+        if wf.steps[k].id == dep_id {
+          dep_idx = #cast(isize, k)
+          break
+        }
+      }
+      if dep_idx < 0 {
+        return strings.format("workflow step '{}' depends on unknown step '{}'", wf.steps[u].id, dep_id)
+      }
+      v := #cast(usize, dep_idx)
+      if state[v] == 1 {
+        return strings.format(
+          "cyclic workflow step dependency involving '{}' -> '{}'",
+          wf.steps[u].id,
+          dep_id,
+        )
+      }
+      if state[v] == 0 {
+        state[v] = 1
+        stack_node[top] = v
+        stack_need[top] = 0
+        top += 1
+      }
+    }
+  }
+  return ""
+}
+
 fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in region {
   resolved := resolve_dcf_file(file_path, schema_path)
   if !resolved.ok { return .{ file: #clone(file_path), valid: false, error: resolved.error } }
@@ -71,13 +128,23 @@ fn load_workflow_file(file_path: str, schema_path: str) WorkflowFileInfo in regi
       error: "failed to decode resolved DCF JSON into WorkflowDef",
     }
   }
+  dep_err := validate_workflow_needs(&wf)
+  if dep_err.len > 0 {
+    return .{
+      file: #clone(file_path),
+      valid: false,
+      error: dep_err,
+      workflow: wf,
+    }
+  }
   return .{ file: #clone(file_path), valid: true, workflow: wf }
 }
 
 fn validate_workflow_source(source: str, schema_path: str) ValidateWorkflowResponse in region {
-  fs.make_directory_all(".duet") catch {}
+  state_dir := duet_state_dir()
+  fs.make_directory_all(state_dir) catch {}
   now := time.monotonic_ns()
-  tmp_path := strings.format(".duet/validate-{}.dcf", now)
+  tmp_path := strings.format("{}/validate-{}.dcf", state_dir, now)
   fs.write_text(tmp_path, source) catch err {
     return .{ valid: false, error: strings.format("failed writing temp file: {}", err) }
   }

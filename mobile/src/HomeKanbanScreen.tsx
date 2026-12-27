@@ -107,6 +107,8 @@ function subItemGlyph(kind: KanbanSubItem["kind"]): string {
       return "±";
     case "files":
       return "▤";
+    case "pr":
+      return "⎇";
   }
 }
 
@@ -455,7 +457,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
   onSwitchToStrip,
 }: HomeKanbanScreenProps) {
   const { theme } = useTheme();
-  const { openDrawer, openOverview, openTriageRun } = useMobileActions();
+  const { openDrawer, openOverview, openTriageRun, openWorkspaceManager } = useMobileActions();
   const { width: winWidth } = useWindowDimensions();
 
   const [query, setQuery] = useState("");
@@ -809,9 +811,28 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
                 haptic
                 style={!active ? { backgroundColor: theme.bgCard } : undefined}
                 onPress={() => setWsFilter(active ? null : ws)}
+                onLongPress={() =>
+                  openWorkspaceManager(
+                    "manage",
+                    undefined,
+                    ws === HOME_WORKSPACE ? "" : ws,
+                  )
+                }
               />
             );
           })}
+          <ChipPill
+            label="+ Workspace"
+            active={false}
+            size="sm"
+            haptic
+            style={{ backgroundColor: theme.bgCard }}
+            onPress={() =>
+              openWorkspaceManager("open", (newWs) => {
+                setWsFilter(newWs);
+              })
+            }
+          />
           <ChipPill
             label={
               snapshot.doneTotal > 0

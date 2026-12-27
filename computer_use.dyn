@@ -22,12 +22,11 @@ nocopy struct CuBinCacheEntry {
 }
 
 nocopy struct CuBinCache {
-  lock: sync.Mutex,
   count: usize,
   entries: [16]CuBinCacheEntry,
 }
 
-g_cu_bin_cache: CuBinCache
+g_cu_bin_cache: sync.Locked<CuBinCache>
 
 fn cu_discover_binary(name: str) str in region {
   if name.len == 0 || name.len > 32 { return discover_binary(name) }
@@ -36,9 +35,9 @@ fn cu_discover_binary(name: str) str in region {
   copy_len: usize = 0
   found_hit := false
 
-  sync.lock(&g_cu_bin_cache.lock)
-  for i in 0..g_cu_bin_cache.count {
-    ent := &g_cu_bin_cache.entries[i]
+  cache := sync.acquire(&g_cu_bin_cache)
+  for i in 0..cache.count {
+    ent := &cache.entries[i]
     if ent.name_len == name.len && strings.from_bytes(ent.name_buf[..ent.name_len]) == name {
       if now - ent.checked_ms < 60_000 {
         copy_len = ent.path_len
@@ -48,33 +47,33 @@ fn cu_discover_binary(name: str) str in region {
       break
     }
   }
-  sync.unlock(&g_cu_bin_cache.lock)
+  sync.release(&g_cu_bin_cache)
   if found_hit { return #clone(strings.from_bytes(path_copy[..copy_len])) }
 
   resolved := discover_binary(name)
   if resolved.len <= 256 {
-    sync.lock(&g_cu_bin_cache.lock)
+    c2 := sync.acquire(&g_cu_bin_cache)
     slot_idx: isize = -1
-    for i in 0..g_cu_bin_cache.count {
-      ent := &g_cu_bin_cache.entries[i]
+    for i in 0..c2.count {
+      ent := &c2.entries[i]
       if ent.name_len == name.len && strings.from_bytes(ent.name_buf[..ent.name_len]) == name {
         slot_idx = #cast(isize, i)
         break
       }
     }
-    if slot_idx < 0 && g_cu_bin_cache.count < g_cu_bin_cache.entries.len {
-      slot_idx = #cast(isize, g_cu_bin_cache.count)
-      g_cu_bin_cache.count += 1
+    if slot_idx < 0 && c2.count < c2.entries.len {
+      slot_idx = #cast(isize, c2.count)
+      c2.count += 1
     }
     if slot_idx >= 0 {
-      ent := &g_cu_bin_cache.entries[#cast(usize, slot_idx)]
+      ent := &c2.entries[#cast(usize, slot_idx)]
       for k in 0..name.len { ent.name_buf[k] = name[k] }
       ent.name_len = name.len
       for k in 0..resolved.len { ent.path_buf[k] = resolved[k] }
       ent.path_len = resolved.len
       ent.checked_ms = now
     }
-    sync.unlock(&g_cu_bin_cache.lock)
+    sync.release(&g_cu_bin_cache)
   }
   return resolved
 }
@@ -117,11 +116,81 @@ fn cu_detect_input_backend() str in region {
 }
 
 fn cu_detect_clipboard_backend() str in region {
-  if cu_discover_binary("wl-copy").len > 0 && cu_discover_binary("wl-paste").len > 0 {
-    return "wl-clipboard"
-  }
-  if cu_discover_binary("xclip").len > 0 { return "xclip" }
+  has_wayland := process.environment_or("WAYLAND_DISPLAY", "").len > 0
+  has_x11 := process.environment_or("DISPLAY", "").len > 0
+  has_wl := cu_discover_binary("wl-copy").len > 0 && cu_discover_binary("wl-paste").len > 0
+  has_xclip := cu_discover_binary("xclip").len > 0
+  if has_wayland && has_wl { return "wl-clipboard" }
+  if has_x11 && has_xclip { return "xclip" }
+  if has_wl { return "wl-clipboard" }
+  if has_xclip { return "xclip" }
   return ""
+}
+
+fn cu_run_cmd_with_stdin(exe: str, argv: []str, stdin_text: str) bool in region {
+  in_pipe := process.open_pipe(.{}) catch { return false }
+  dev_null_open := false
+  dev_null := fs.append("/dev/null") catch (.{})
+  if fs.is_open(&dev_null) { dev_null_open = true }
+  defer {
+    if dev_null_open { fs.close(&dev_null) }
+  }
+  out_redir := process.Redirect{}
+  if dev_null_open { out_redir = process.redirect(dev_null.descriptor) }
+  env := inherit_environment()
+  child := process.spawn(
+    exe,
+    argv,
+    .{
+      input: process.redirect(in_pipe.input),
+      output: out_redir,
+      error: out_redir,
+      environment: env,
+      directory: ".",
+      group: false,
+    },
+  ) catch {
+    close_pipe_input(&in_pipe)
+    close_pipe_output(&in_pipe)
+    return false
+  }
+  close_pipe_input(&in_pipe)
+  raw := #cast([]const u8, stdin_text)
+  written: usize = 0
+  write_ok := true
+  for written < raw.len {
+    n := process.write_pipe(in_pipe.output, raw[written..]) catch {
+      write_ok = false
+      break
+    }
+    if n == 0 {
+      write_ok = false
+      break
+    }
+    written += n
+  }
+  close_pipe_output(&in_pipe)
+  exited := process.Exit{ code: 1, finished: false }
+  for _ in 0..250 {
+    ex := process.wait(child, true) catch { break }
+    if ex.finished {
+      exited = ex
+      break
+    }
+    time.sleep(20 * time.Millisecond)
+  }
+  if !exited.finished {
+    process.terminate(child) catch {}
+    for _ in 0..25 {
+      reaped := process.wait(child, true) catch { break }
+      if reaped.finished { break }
+      time.sleep(20 * time.Millisecond)
+    }
+    process.close(child)
+    return false
+  }
+  process.close(child)
+  return write_ok && exited.code == 0 && exited.signal == 0
 }
 
 fn cu_load_logs(eng: *Engine) []ComputerActionLog in region {
@@ -212,8 +281,12 @@ fn cu_list_niri_windows() []ComputerWindowInfo in region {
   if cap_n > 48 { cap_n = 48 }
   out := #alloc([]ComputerWindowInfo, cap_n)
   cnt: usize = 0
-  for i in 0..cap_n {
-    item := json.at(root, i)
+  seen: usize = 0
+  next_item := root.first
+  for next_item != nil && seen < cap_n {
+    item := next_item
+    next_item = next_item.next
+    seen += 1
     if !json.is_object(item) { continue }
     idv := json.object_get(item, "id")
     wsv := json.object_get(item, "workspace_id")
@@ -575,26 +648,68 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
     }
   } else if act == "clipboard_get" {
     wlp := cu_discover_binary("wl-paste")
+    xc := cu_discover_binary("xclip")
+    has_wayland := process.environment_or("WAYLAND_DISPLAY", "").len > 0
+    has_x11 := process.environment_or("DISPLAY", "").len > 0
     target = "clipboard"
-    if wlp.len > 0 {
+    if has_wayland && wlp.len > 0 {
       argv: [2]str = [wlp, "--no-newline"]
       cap := run_lab_cmd(wlp, argv[..], ".") catch (.{})
-      ok = cap.exit.code == 0
-      output = cap.output
-      if ok { detail = strings.format("Read {} bytes from clipboard", output.len) } else { err_msg = "Clipboard empty or unavailable" }
-    } else {
-      err_msg = "wl-paste not installed"
+      if cap.exit.code == 0 {
+        ok = true
+        output = cap.output
+        detail = strings.format("Read {} bytes from clipboard", output.len)
+      }
+    }
+    if !ok && xc.len > 0 && (has_x11 || !has_wayland) {
+      argv: [4]str = [xc, "-selection", "clipboard", "-o"]
+      cap := run_lab_cmd(xc, argv[..], ".") catch (.{})
+      if cap.exit.code == 0 {
+        ok = true
+        output = cap.output
+        detail = strings.format("Read {} bytes from clipboard", output.len)
+      }
+    }
+    if !ok {
+      if (has_wayland && wlp.len > 0) || xc.len > 0 {
+        err_msg = "Clipboard empty or unavailable"
+      } else {
+        err_msg = "Clipboard tool not installed (install wl-clipboard on Wayland or xclip on X11)"
+      }
     }
   } else if act == "clipboard_set" {
     wlc := cu_discover_binary("wl-copy")
+    xc := cu_discover_binary("xclip")
+    has_wayland := process.environment_or("WAYLAND_DISPLAY", "").len > 0
+    has_x11 := process.environment_or("DISPLAY", "").len > 0
     target = "clipboard"
-    if wlc.len > 0 {
+    tried_wl := false
+    tried_xc := false
+    if has_wayland && wlc.len > 0 {
+      tried_wl = true
       argv: [3]str = [wlc, "--", req.text]
       cap := run_lab_cmd(wlc, argv[..], ".") catch (.{})
-      ok = cap.exit.code == 0
-      if ok { detail = strings.format("Copied {} bytes to clipboard", req.text.len) } else { err_msg = "wl-copy failed" }
-    } else {
-      err_msg = "wl-copy not installed"
+      if cap.exit.code == 0 {
+        ok = true
+        detail = strings.format("Copied {} bytes to clipboard", req.text.len)
+      }
+    }
+    if !ok && xc.len > 0 && (has_x11 || !has_wayland) {
+      tried_xc = true
+      argv: [4]str = [xc, "-selection", "clipboard", "-i"]
+      if cu_run_cmd_with_stdin(xc, argv[..], req.text) {
+        ok = true
+        detail = strings.format("Copied {} bytes to clipboard", req.text.len)
+      }
+    }
+    if !ok {
+      if tried_xc {
+        err_msg = "xclip failed"
+      } else if tried_wl {
+        err_msg = "wl-copy failed"
+      } else {
+        err_msg = "Clipboard tool not installed (install wl-clipboard on Wayland or xclip on X11)"
+      }
     }
   } else if act == "click" || act == "double_click" || act == "right_click" || act == "move" {
     target = strings.format("({},{})", req.x, req.y)

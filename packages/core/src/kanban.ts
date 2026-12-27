@@ -59,7 +59,7 @@ export const KANBAN_COLUMNS: readonly KanbanColumnMeta[] = [
   },
 ] as const;
 
-export type KanbanSubItemKind = "subagent" | "side" | "side_draft" | "term" | "diff" | "files";
+export type KanbanSubItemKind = "subagent" | "side" | "side_draft" | "term" | "diff" | "files" | "pr";
 
 export interface KanbanDraftLike {
   prompt: string;
@@ -95,7 +95,7 @@ export interface KanbanSubItem<TDraft extends KanbanDraftLike = KanbanDraftLike>
 }
 
 export interface AttachedCompanionEntry {
-  kind: "term" | "diff" | "files";
+  kind: "term" | "diff" | "files" | "pr";
   id: string;
   label: string;
 }
@@ -383,9 +383,9 @@ export function getKanbanSearchSuggestions(
   if (!lower) {
     return [
       ...rootKeys,
-      { id: "q-waiting", label: "is:waiting", desc: "Needs You", insert: "is:waiting " },
-      { id: "q-working", label: "is:working", desc: "Running agents", insert: "is:working " },
-      { id: "q-draft", label: "is:draft", desc: "Queued drafts", insert: "is:draft " },
+      { id: "is:waiting", label: "is:waiting", desc: "Needs You", insert: "is:waiting " },
+      { id: "is:working", label: "is:working", desc: "Running agents", insert: "is:working " },
+      { id: "is:draft", label: "is:draft", desc: "Queued drafts", insert: "is:draft " },
     ].filter((s) => !committedSet.has(s.id));
   }
   return rootKeys.filter((k) => k.label.startsWith(lower));
@@ -453,7 +453,7 @@ function subItemRank<TDraft extends KanbanDraftLike>(item: KanbanSubItem<TDraft>
   if (item.kind !== "term" && item.isLive) return 1;
   if (item.kind === "side_draft" || item.kind === "side") return 2;
   if (item.kind === "term") return 3;
-  if (item.kind === "diff" || item.kind === "files") return 4;
+  if (item.kind === "diff" || item.kind === "files" || item.kind === "pr") return 4;
   return 5;
 }
 

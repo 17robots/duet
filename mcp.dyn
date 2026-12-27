@@ -204,9 +204,20 @@ fn mcp_wait_prompt_answer(
   return `{"ok":false,"error":"Timed out waiting for user answer"}`
 }
 
-fn secret_temp_dir() str {
-  ensure_secrets_dir()
-  return ".duet/secrets"
+fn secret_temp_dir() str in region {
+  state_dir := duet_state_dir()
+  sec_dir := strings.format("{}/secrets", state_dir)
+  if !fs.exists(state_dir) {
+    fs.make_directory_mode(state_dir, 0o700) catch {
+      fs.make_directory_all(state_dir) catch {}
+    }
+  }
+  if !fs.exists(sec_dir) {
+    fs.make_directory_mode(sec_dir, 0o700) catch {
+      fs.make_directory_all(sec_dir) catch {}
+    }
+  }
+  return sec_dir
 }
 
 fn write_secret_temp_file(secret_val: str) str in region out {
@@ -549,93 +560,143 @@ fn mcp_handle_tool_call(
   return mcp_tool_text_result(strings.format("Unknown Duet MCP tool: {}", name), true)
 }
 
+fn mcp_process_line(base_url: str, run_id: str, raw_line: str) {
+  region req_mem(label: "mcp.request", limit: 16 * MiB) {
+    trimmed := strings.trim(raw_line)
+    if trimmed.len == 0 { return }
+
+    req := json.parse_borrowed(trimmed) catch { return }
+    method := json_str(req, "method")
+    id_node := json.object_get(req, "id")
+    has_id := id_node != nil && id_node.kind != .Missing
+    id_json: str = "null"
+    if has_id {
+      id_json = json_value_to_string(id_node)
+    }
+
+    if method == "initialize" {
+      if has_id {
+        mcp_send_result(
+          id_json,
+          `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duet","version":"1.0.0"}}`,
+        )
+      }
+      return
+    }
+    if method == "notifications/initialized" || strings.starts_with(method, "notifications/") {
+      return
+    }
+    if method == "ping" {
+      if has_id { mcp_send_result(id_json, `{}`) }
+      return
+    }
+    if method == "tools/list" {
+      if has_id { mcp_send_result(id_json, mcp_tools_manifest()) }
+      return
+    }
+    if method == "tools/call" {
+      params := json.object_get(req, "params")
+      tname := json_str(params, "name")
+      targs := json.object_get(params, "arguments")
+      res := mcp_handle_tool_call(base_url, run_id, tname, targs)
+      if has_id { mcp_send_result(id_json, res) }
+      return
+    }
+    if has_id {
+      mcp_send_error(id_json, -32601, strings.format("Method not found: {}", method))
+    }
+  }
+}
+
 fn cmd_mcp_server() i32 in region {
   base_url := trim_trailing_slash(process.environment_or("DUET_URL", "http://127.0.0.1:4321"))
   run_id := process.environment_or("DUET_RUN_ID", "")
 
-  // Read raw bytes from stdin fd 0 so empty/blank lines (`\n`) never cause premature EOF exit.
-  pending := strings.make_builder(4096)
+  // Read raw bytes from stdin fd 0 into a reusable buffer so empty/blank lines (`\n`) never
+  // cause premature EOF exit and per-request lines never leak into the long-lived outer region.
+  const MaxMcpLineBytes: usize = 8 * MiB
+  const MaxPendingCap: usize = MaxMcpLineBytes + 4096
+  pending_buf := #alloc([]u8, 4096)
+  pending_len: usize = 0
   read_buf: [4096]u8
   eof := false
+  oversized_line := false
 
   for {
-    line: str = ""
-    has_line := false
-    for !has_line {
-      cur := strings.text(&pending)
-      nl_idx := strings.find_byte(cur, '\n') catch cur.len
-      if nl_idx < cur.len {
-        line = #clone(cur[..nl_idx])
-        rem := #clone(cur[(nl_idx + 1)..])
-        strings.clear(&pending)
-        if rem.len > 0 { strings.push(&pending, rem) }
-        has_line = true
-        break
-      }
-      if eof {
-        if cur.len > 0 {
-          line = #clone(cur)
-          strings.clear(&pending)
-          has_line = true
-        }
-        break
-      }
-      rn := io.read(console.stdin(), read_buf[..]) catch 0
-      if rn == 0 {
-        eof = true
+    cur := strings.from_bytes(pending_buf[..pending_len])
+    nl_idx := strings.find_byte(cur, '\n') catch cur.len
+    if nl_idx < cur.len {
+      if !oversized_line {
+        mcp_process_line(base_url, run_id, cur[..nl_idx])
       } else {
-        // Guard against unbounded single-line memory exhaustion (8 MiB max JSON-RPC message)
-        if strings.len(&pending) < 8 * MiB {
-          strings.push(&pending, strings.from_bytes(read_buf[..rn]))
+        oversized_line = false
+      }
+      rem_len := pending_len - (nl_idx + 1)
+      for k in 0..rem_len {
+        pending_buf[k] = pending_buf[nl_idx + 1 + k]
+      }
+      pending_len = rem_len
+      continue
+    }
+    if eof {
+      if !oversized_line && pending_len > 0 {
+        mcp_process_line(base_url, run_id, cur)
+      }
+      pending_len = 0
+      break
+    }
+    rn := io.read(console.stdin(), read_buf[..]) catch 0
+    if rn == 0 {
+      eof = true
+      continue
+    }
+    chunk := strings.from_bytes(read_buf[..rn])
+    if oversized_line {
+      // Discard oversized line bytes until '\n', then resume framing on the next line.
+      nl_in := strings.find_byte(chunk, '\n') catch chunk.len
+      if nl_in < chunk.len {
+        oversized_line = false
+        after_len := rn - (nl_in + 1)
+        for k in 0..after_len {
+          pending_buf[k] = read_buf[nl_in + 1 + k]
         }
+        pending_len = after_len
+      }
+      continue
+    }
+    // Guard against unbounded single-line memory exhaustion (8 MiB max JSON-RPC message).
+    if pending_len + rn > MaxMcpLineBytes {
+      nl_in := strings.find_byte(chunk, '\n') catch chunk.len
+      if nl_in >= chunk.len || pending_len + nl_in > MaxMcpLineBytes {
+        pending_len = 0
+        if nl_in < chunk.len {
+          after_len := rn - (nl_in + 1)
+          for k in 0..after_len {
+            pending_buf[k] = read_buf[nl_in + 1 + k]
+          }
+          pending_len = after_len
+        } else {
+          oversized_line = true
+        }
+        continue
       }
     }
-    if !has_line { break }
-    region req_mem(label: "mcp.request", limit: 16 * MiB) {
-      trimmed := strings.trim(line)
-      if trimmed.len == 0 { continue }
-
-      req := json.parse_borrowed(trimmed) catch { continue }
-      method := json_str(req, "method")
-      id_node := json.object_get(req, "id")
-      has_id := id_node != nil && id_node.kind != .Missing
-      id_json: str = "null"
-      if has_id {
-        id_json = json_value_to_string(id_node)
+    if pending_len + rn > pending_buf.len {
+      next_cap := pending_buf.len * 2
+      for next_cap < pending_len + rn {
+        next_cap *= 2
       }
-
-      if method == "initialize" {
-        if has_id {
-          mcp_send_result(
-            id_json,
-            `{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"duet","version":"1.0.0"}}`,
-          )
-        }
-        continue
+      if next_cap > MaxPendingCap { next_cap = MaxPendingCap }
+      next_buf := #alloc([]u8, next_cap)
+      for k in 0..pending_len {
+        next_buf[k] = pending_buf[k]
       }
-      if method == "notifications/initialized" || strings.starts_with(method, "notifications/") {
-        continue
-      }
-      if method == "ping" {
-        if has_id { mcp_send_result(id_json, `{}`) }
-        continue
-      }
-      if method == "tools/list" {
-        if has_id { mcp_send_result(id_json, mcp_tools_manifest()) }
-        continue
-      }
-      if method == "tools/call" {
-        params := json.object_get(req, "params")
-        tname := json_str(params, "name")
-        targs := json.object_get(params, "arguments")
-        res := mcp_handle_tool_call(base_url, run_id, tname, targs)
-        if has_id { mcp_send_result(id_json, res) }
-        continue
-      }
-      if has_id {
-        mcp_send_error(id_json, -32601, strings.format("Method not found: {}", method))
-      }
+      pending_buf = next_buf
     }
+    for k in 0..rn {
+      pending_buf[pending_len + k] = read_buf[k]
+    }
+    pending_len += rn
   }
   return 0
 }

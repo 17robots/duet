@@ -199,3 +199,26 @@ export function patchStreamingDom(root: HTMLElement, nextHtml: string): void {
   tpl.innerHTML = nextHtml;
   patchChildrenSafe(root, tpl.content);
 }
+
+/**
+ * Returns true when raw marked HTML requires the full DOM post-processing pass
+ * (links, inputs, tables, media, code, math/link tokens, upload/file URLs,
+ * classes, or GitHub alert blockquotes like `> [!NOTE]`).
+ */
+export function proseRawNeedsDomPass(
+  raw: string,
+  hasMathTokens = false,
+  hasLinkTokens = false,
+): boolean {
+  return (
+    hasMathTokens ||
+    hasLinkTokens ||
+    /<(?:a|input|table|img|video|audio|code)\b/i.test(raw) ||
+    (raw.includes("[!") && /<blockquote\b/i.test(raw)) ||
+    raw.includes("DUETMATHTOKEN") ||
+    raw.includes("DUETLINKTOKEN") ||
+    raw.includes("/api/uploads/") ||
+    raw.includes("/api/files/raw") ||
+    /\bclass\s*=/i.test(raw)
+  );
+}

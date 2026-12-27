@@ -64,12 +64,14 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const [typeInput, setTypeInput] = useState("");
   const [launchAppInput, setLaunchAppInput] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
+  const actionBusyRef = useRef(false);
   const [stageBox, setStageBox] = useState({ w: 1, h: 1 });
   const captureRef = useRef<(winId?: number, silent?: boolean) => Promise<void>>(async () => {});
 
   const runComputerAction = useCallback(
     async (payload: Parameters<typeof duetApi.computerAction>[1]) => {
-      if (actionBusy) return;
+      if (actionBusyRef.current) return;
+      actionBusyRef.current = true;
       setActionBusy(true);
       setErrMsg("");
       try {
@@ -79,6 +81,7 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           capture_after: payload.capture_after ?? true,
           confirmed: true,
         });
+        if (!mountedRef.current) return;
         if (!res.ok) {
           setErrMsg(res.error || "Action failed");
         } else {
@@ -91,16 +94,20 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           }
           if (payload.action === "clipboard_get" && res.output) {
             await Clipboard.setStringAsync(res.output);
+            if (!mountedRef.current) return;
             Alert.alert("Host Clipboard Copied", res.output.slice(0, 400));
           }
         }
       } catch (e) {
-        setErrMsg(e instanceof Error ? e.message : "Action failed");
+        if (mountedRef.current) {
+          setErrMsg(e instanceof Error ? e.message : "Action failed");
+        }
       } finally {
-        setActionBusy(false);
+        actionBusyRef.current = false;
+        if (mountedRef.current) setActionBusy(false);
       }
     },
-    [host, actionBusy],
+    [host],
   );
 
   const setSafety = useCallback(

@@ -236,3 +236,19 @@ export function pruneDeadTerminals(
     : (nextTabs[0]?.id ?? "");
   return { tabs: nextTabs, activeTabId };
 }
+
+export function collectSurfaceTerminalIds(state?: TerminalSurfaceState | null): string[] {
+  if (!state) return [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const tab of state.tabs) {
+    for (const split of tab.splits) {
+      const id = split.info.id;
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}

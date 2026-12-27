@@ -1,4 +1,5 @@
 // Linux desktop shell: GTK 3 + WebKitGTK 4.1 (matching Trackr's native Dyn window).
+#raw
 #target(kernel: linux)
 
 use "core/parse"
@@ -1276,6 +1277,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     connect_signal_safe(child_view, "create", #cast(rawptr, on_web_create), user_data)
     connect_signal_safe(child_view, "web-process-terminated", #cast(rawptr, on_web_process_terminated), user_data)
 
+    slot_found := false
     for i in 0..st.children.len {
       if !st.children[i].active {
         st.children[i] = .{
@@ -1293,8 +1295,13 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
         slot_ptr := #cast(rawptr, &st.children[i])
         connect_signal_safe(child_win, "destroy", #cast(rawptr, on_child_window_destroy), slot_ptr)
         connect_signal_safe(child_win, "key-press-event", #cast(rawptr, on_child_key_press), slot_ptr)
+        slot_found = true
         break
       }
+    }
+    if !slot_found {
+      widget_destroy(child_win)
+      return nil
     }
   }
   if guest_popup {

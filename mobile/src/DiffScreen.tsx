@@ -111,11 +111,15 @@ export function DiffScreen({
   const [errMsg, setErrMsg] = useState("");
   const [auditBusy, setAuditBusy] = useState(false);
   const [auditRes, setAuditRes] = useState<DiffAuditResponse | null>(null);
+  const [stashBusy, setStashBusy] = useState(false);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const fileDiffSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
+  const jjSeqRef = useRef(0);
+  const commitsSeqRef = useRef(0);
+  const stashBusyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -125,6 +129,9 @@ export function DiffScreen({
   }, []);
 
   const activeDir = workspaceDirs[selectedWs] || ".";
+  const workspaceKey = `${host.id}\0${activeDir}`;
+  const workspaceKeyRef = useRef(workspaceKey);
+  workspaceKeyRef.current = workspaceKey;
 
   const runAiAudit = async () => {
     if (auditBusy) return;
@@ -153,14 +160,20 @@ export function DiffScreen({
   const radarLoadedKeyRef = useRef("");
 
   const loadJj = useCallback(async () => {
+    const seq = ++jjSeqRef.current;
+    const wsKey = `${host.id}\0${activeDir}`;
     setJjBusy(true);
     try {
       const res = await duetApi.jjStatus(host, activeDir, "@");
-      if (mountedRef.current) setJjStatus(res);
+      if (!mountedRef.current || jjSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
+      setJjStatus(res);
     } catch {
-      if (mountedRef.current) setJjStatus(null);
+      if (!mountedRef.current || jjSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
+      setJjStatus(null);
     } finally {
-      if (mountedRef.current) setJjBusy(false);
+      if (mountedRef.current && jjSeqRef.current === seq && workspaceKeyRef.current === wsKey) {
+        setJjBusy(false);
+      }
     }
   }, [host, activeDir]);
 
@@ -193,15 +206,26 @@ export function DiffScreen({
   };
 
   const handleStash = async (action: "push" | "pop") => {
+    if (stashBusyRef.current) return;
+    const wsKey = workspaceKeyRef.current;
+    stashBusyRef.current = true;
+    setStashBusy(true);
+    setErrMsg("");
     try {
       const res = await duetApi.gitStashAction(host, activeDir, action);
+      if (!mountedRef.current || workspaceKeyRef.current !== wsKey) return;
       if (!res.ok) setErrMsg(res.error || `Stash ${action} failed`);
       else {
         setStatusMsg(action === "push" ? "Stashed working changes." : "Popped latest stash.");
         void loadAll();
       }
     } catch (e) {
-      setErrMsg(e instanceof Error ? e.message : "Stash failed");
+      if (mountedRef.current && workspaceKeyRef.current === wsKey) {
+        setErrMsg(e instanceof Error ? e.message : "Stash failed");
+      }
+    } finally {
+      stashBusyRef.current = false;
+      if (mountedRef.current) setStashBusy(false);
     }
   };
 
@@ -280,6 +304,8 @@ export function DiffScreen({
     const seq = ++loadSeqRef.current;
     fileDiffSeqRef.current += 1;
     auditSeqRef.current += 1;
+    jjSeqRef.current += 1;
+    commitsSeqRef.current += 1;
     setLoading(true);
     setErrMsg("");
     prsLoadedKeyRef.current = "";
@@ -868,26 +894,40 @@ export function DiffScreen({
                 </View>
                 <View style={[styles.syncBtnRow, { marginTop: 6 }]}>
                   <Pressable
-                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: stashBusy ? 0.55 : 1 }]}
+                    disabled={stashBusy}
                     onPress={() => void handleStash("push")}
                   >
-                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>Stash</Text>
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>{stashBusy ? "…" : "Stash"}</Text>
                   </Pressable>
                   <Pressable
-                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                    style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: stashBusy ? 0.55 : 1 }]}
+                    disabled={stashBusy}
                     onPress={() => void handleStash("pop")}
                   >
-                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>Stash Pop</Text>
+                    <Text style={[styles.syncBtnTxt, { color: theme.textSoft }]}>{stashBusy ? "…" : "Stash Pop"}</Text>
                   </Pressable>
                   <Pressable
                     style={[styles.syncBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                     onPress={() => {
-                      setCommitsOpen((v) => !v);
-                      if (!commitsOpen) {
+                      const nextOpen = !commitsOpen;
+                      setCommitsOpen(nextOpen);
+                      if (nextOpen) {
+                        const seq = ++commitsSeqRef.current;
+                        const wsKey = workspaceKeyRef.current;
+                        setErrMsg("");
                         void duetApi
                           .gitCommits(host, activeDir)
-                          .then((res) => setCommitsList(res.commits || []))
-                          .catch(() => {});
+                          .then((res) => {
+                            if (!mountedRef.current || commitsSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
+                            setCommitsList(res.commits || []);
+                          })
+                          .catch((e) => {
+                            if (!mountedRef.current || commitsSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
+                            setErrMsg(e instanceof Error ? e.message : "Failed to load commits");
+                          });
+                      } else {
+                        commitsSeqRef.current += 1;
                       }
                     }}
                   >
@@ -946,15 +986,24 @@ export function DiffScreen({
                       <Pressable
                         key={c.sha}
                         onPress={() => {
+                          const seq = ++fileDiffSeqRef.current;
+                          const wsKey = workspaceKeyRef.current;
+                          setErrMsg("");
                           void duetApi
                             .gitCommitDiff(host, { dir: activeDir, sha: c.sha })
                             .then((res) => {
+                              if (!mountedRef.current || fileDiffSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
                               if (res.ok) {
                                 setSelectedFile(`commit:${c.short}`);
                                 setFileDiff(res.diff || "");
+                              } else {
+                                setErrMsg(res.error || "Failed to load commit diff");
                               }
                             })
-                            .catch(() => {});
+                            .catch((e) => {
+                              if (!mountedRef.current || fileDiffSeqRef.current !== seq || workspaceKeyRef.current !== wsKey) return;
+                              setErrMsg(e instanceof Error ? e.message : "Failed to load commit diff");
+                            });
                         }}
                         style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4 }}
                       >

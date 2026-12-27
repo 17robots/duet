@@ -829,12 +829,16 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const isInactive = () => Boolean(props.overviewMode || props.hidden);
 
+  const ACTIVE_MODAL_SELECTOR =
+    '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop';
+
   createEffect(
     () => props.focused && !isInactive(),
     (active) => {
       if (!active) return;
       const onKey = (e: KeyboardEvent) => {
-        if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        if (document.querySelector(ACTIVE_MODAL_SELECTOR)) return;
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
           e.preventDefault();
           setFindOpen(true);
           requestAnimationFrame(() => {

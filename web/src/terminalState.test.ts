@@ -5,6 +5,7 @@ import {
   clampSplitRatio,
   closeSplitInTab,
   closeTabGroup,
+  collectSurfaceTerminalIds,
   formatTabLabel,
   makeTabGroup,
   markTerminalExitedInState,
@@ -80,5 +81,21 @@ describe("terminalState", () => {
     expect(closed.closedTermIds).toEqual(["term-exit-t1"]);
     expect(closed.next.tabs).toHaveLength(0);
     expect(closed.next.activeTabId).toBe("");
+    expect(collectSurfaceTerminalIds(closed.next)).toEqual([]);
+  });
+
+  test("collectSurfaceTerminalIds returns all primary, split, and restarted terminal IDs", () => {
+    expect(collectSurfaceTerminalIds(undefined)).toEqual([]);
+    const t1 = makeTerm("term-1");
+    const t2 = makeTerm("term-2");
+    const t3 = makeTerm("term-3");
+    const t1Restarted = makeTerm("term-1-restarted");
+
+    let state: TerminalSurfaceState = { tabs: [makeTabGroup(t1)], activeTabId: "tab-term-1" };
+    state = addTabGroup(state, t2);
+    state = addSplitToTab(state, "tab-term-2", t3, "right");
+    state = replaceTerminalInState(state, "term-1", t1Restarted);
+
+    expect(collectSurfaceTerminalIds(state)).toEqual(["term-1-restarted", "term-2", "term-3"]);
   });
 });

@@ -94,9 +94,10 @@ fn handle_claude_line(eng: *Engine, run_id: str, step_id: str, line: str, out: *
       msg := json.object_get(root, "message")
       content := json.object_get(msg, "content")
       if json.is_array(content) {
-        n := json.count(content)
-        for i in 0..n {
-          item := json.at(content, i)
+        next_item := content.first
+        for next_item != nil {
+          item := next_item
+          next_item = next_item.next
           item_type := json_str(item, "type")
           if item_type == "thinking" {
             th := json_str(item, "thinking")
@@ -525,9 +526,10 @@ fn handle_antigravity_line_with_state(
             if steps_arr != nil && steps_arr.kind == .Array {
               emit_event(eng, run_id, step_id, "tasks", json_value_to_string(steps_arr))
               // Also surface the active step title in the live activity peek
-              sn := json.count(steps_arr)
-              for si in 0..sn {
-                sitem := json.at(steps_arr, si)
+              next_sitem := steps_arr.first
+              for next_sitem != nil {
+                sitem := next_sitem
+                next_sitem = next_sitem.next
                 if json_str(sitem, "status") == "in_progress" {
                   stitle := strings.trim(json_str(sitem, "title"))
                   if stitle.len > 0 {
@@ -666,11 +668,12 @@ fn handle_antigravity_line_with_state(
           emit_event(eng, run_id, step_id, "chunk", res_err)
         } else {
           denied := json.object_get(res_obj, "denied_actions")
-          if json.is_array(denied) && json.count(denied) > 0 {
+          if json.is_array(denied) && denied.first != nil {
             names := strings.make_builder(64)
-            dn := json.count(denied)
-            for i in 0..dn {
-              item := json.at(denied, i)
+            next_item := denied.first
+            for next_item != nil {
+              item := next_item
+              next_item = next_item.next
               lbl := json_str(item, "display_name")
               if lbl.len == 0 { lbl = json_str(item, "action") }
               if lbl.len > 0 {
@@ -881,6 +884,7 @@ fn is_blocked_inherited_env_entry(entry: str) bool {
   return name == "CLAUDECODE" ||
     name == "DUET_RUN_ID" ||
     name == "DUET_URL" ||
+    name == "DUET_STATE_DIR" ||
     name == "DUET_PERM_POLICY" ||
     name == "DUET_DANGEROUS_GUARD" ||
     name == "DUET_RELAY_SECRET" ||
@@ -1073,6 +1077,27 @@ fn wait_child_bounded(child: *process.Child, max_wait_ms: i64) process.Exit {
   return .{ code: 0, signal: 15, finished: true }
 }
 
+fn poll_child_nonblocking(child: *process.Child) process.Exit {
+  return process.wait(child, true) catch (.{})
+}
+
+fn poll_and_unregister_child(eng: *Engine, child: *process.Child) process.Exit {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  // Non-blocking WNOHANG wait under eng.lock prevents kill_run_children from signaling a reaped/recycled PID.
+  polled := poll_child_nonblocking(child)
+  if polled.finished {
+    for *slot in eng.children[..] {
+      if slot.active && slot.child == child {
+        slot.active = false
+        slot.child = nil
+        break
+      }
+    }
+  }
+  return polled
+}
+
 fn is_json_object_line(line: str) bool {
   t := strings.trim(line)
   return t.len >= 2 && t[0] == '{' && t[t.len - 1] == '}'
@@ -1176,7 +1201,7 @@ fn run_streaming_process_with_perm(
     return .{ ok: false, error: strings.format("open_pipe failed: {}", err) }
   }
   env_base := inherit_environment()
-  env := #alloc([]str, env_base.len + 4)
+  env := #alloc([]str, env_base.len + 5)
   for e, i in env_base { env[i] = e }
   eff_pol := perm_policy
   if eff_pol.len == 0 { eff_pol = "accept_edits" }
@@ -1186,6 +1211,7 @@ fn run_streaming_process_with_perm(
   env[env_base.len + 1] = strings.format("DUET_URL=http://127.0.0.1:{}", eng_port(eng))
   env[env_base.len + 2] = strings.format("DUET_PERM_POLICY={}", eff_pol)
   env[env_base.len + 3] = strings.format("DUET_DANGEROUS_GUARD={}", guard_val)
+  env[env_base.len + 4] = strings.format("DUET_STATE_DIR={}", duet_state_dir())
   // Redirect child stdin to /dev/null so non-interactive CLIs (like `codex exec`)
   // never block waiting for additional input from an inherited pipe.
   dev_null_open := false
@@ -1249,7 +1275,7 @@ fn run_streaming_process_with_perm(
     // to the inherited pipe so `ready_ev != 0` can never starve exit detection.
     if child_exited_at == 0 && (ready_ev == 0 || now_ms - last_wait_poll_at >= 250) {
       last_wait_poll_at = now_ms
-      polled := process.wait(child, true) catch (.{})
+      polled := poll_and_unregister_child(eng, child)
       if polled.finished {
         child_exit_cached = polled
         child_exited_at = now_ms
@@ -1326,6 +1352,8 @@ fn run_streaming_process_with_perm(
   if child_exit_cached.finished {
     exit = child_exit_cached
   } else {
+    // Unregister before reaping so kill_run_children can never race with process.wait or signal a recycled PID.
+    unregister_child(eng, child)
     // Bounded wait so a CLI that closed stdout/stderr and stalled during teardown can never hang the step.
     exit = wait_child_bounded(child, 2000)
   }
@@ -1474,10 +1502,11 @@ fn write_claude_hook_settings(eng: *Engine) str in region {
   if duet_bin.len == 0 { return "" }
   hook_cfg_gate_enter(eng)
   defer hook_cfg_gate_leave(eng)
-  fs.make_directory_mode(".duet", 0o700) catch {
-    fs.make_directory_all(".duet") catch {}
+  state_dir := duet_state_dir()
+  fs.make_directory_mode(state_dir, 0o700) catch {
+    fs.make_directory_all(state_dir) catch {}
   }
-  path := ".duet/claude-hook-settings.json"
+  path := strings.format("{}/claude-hook-settings.json", state_dir)
   cmd_str := strings.format("{} hook-approve", duet_bin)
   body := strings.format(
     `{{"hooks":{{"PreToolUse":[{{"matcher":"","hooks":[{{"type":"command","command":{}}}]}}]}}}}`,
@@ -1485,6 +1514,10 @@ fn write_claude_hook_settings(eng: *Engine) str in region {
   )
   tmp := strings.format("{}.{}.tmp", path, generate_random_hex(6))
   fs.write_atomic_text(path, tmp, body) catch { return "" }
+  if path.len > 0 && path[0] != '/' {
+    abs := canonical_path(path)
+    if abs.len > 0 { return abs }
+  }
   return path
 }
 

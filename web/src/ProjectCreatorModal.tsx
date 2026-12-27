@@ -6,8 +6,8 @@ import type { DiscoveredProject } from "./types";
 
 const PARENT_DIR_KEY = "duet.projectParentDir.v1";
 
-const PROJECT_ICON_PRESETS = ["", "🚀", "⚡", "🛠️", "📦", "🌐", "🤖", "🔬", "🎨", "📱", "🔒", "📊"] as const;
-const PROJECT_COLOR_PRESETS = ["", "#6366f1", "#7dd3fc", "#34d399", "#fbbf24", "#fb7185", "#c084fc", "#f97316", "#14b8a6"] as const;
+export const PROJECT_ICON_PRESETS = ["", "🚀", "⚡", "🛠️", "📦", "🌐", "🤖", "🔬", "🎨", "📱", "🔒", "📊"] as const;
+export const PROJECT_COLOR_PRESETS = ["", "#6366f1", "#7dd3fc", "#34d399", "#fbbf24", "#fb7185", "#c084fc", "#f97316", "#14b8a6"] as const;
 
 function deriveSlugFromGitUrl(rawUrl: string): string {
   const clean = rawUrl.trim().replace(/\/+$/, "");
@@ -19,6 +19,8 @@ function deriveSlugFromGitUrl(rawUrl: string): string {
 export interface ProjectCreatorModalProps {
   open: boolean;
   initialTab?: "open" | "create" | "clone";
+  initialQuery?: string;
+  selectMode?: boolean;
   workspaces: string[];
   workspaceDirs: Record<string, string>;
   onClose: () => void;
@@ -117,9 +119,10 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
     (isOpen) => {
       if (!isOpen) return;
       const startTab = props.initialTab ?? "open";
+      const seed = (props.initialQuery ?? "").trim();
       setErrMsg("");
-      setQuery("");
-      setNewName("");
+      setQuery(seed);
+      setNewName(seed && !seed.includes("/") && !seed.startsWith("~") ? seed : "");
       setCloneUrl("");
       setCloneDest("");
       setCloneWs("");
@@ -184,12 +187,12 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
     const cleanPath = proj.path.replace(/\/+$/, "");
     const existingWs = existingByPath().get(cleanPath);
     if (existingWs) {
-      props.onClose();
       props.onSwitchWorkspace(existingWs);
+      props.onClose();
       return;
     }
-    props.onClose();
     props.onOpenProject(proj.name, cleanPath);
+    props.onClose();
   };
 
   const openTypedPath = () => {
@@ -202,13 +205,13 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
     }
     const existingWs = existingByPath().get(raw);
     if (existingWs) {
-      props.onClose();
       props.onSwitchWorkspace(existingWs);
+      props.onClose();
       return;
     }
     const base = raw.split("/").filter(Boolean).pop() || "project";
-    props.onClose();
     props.onOpenProject(base, raw);
+    props.onClose();
   };
 
   const handleCreateProject = async (e: Event) => {
@@ -237,9 +240,9 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
       }
       const wsName = res.name || name;
       await persistOptionalProjectMeta(wsName);
-      props.onClose();
       props.onCreated?.(wsName, res.path);
       props.onOpenProject(wsName, res.path);
+      props.onClose();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Failed creating project");
     } finally {
@@ -266,9 +269,9 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
       const wsName = res.workspace || ws || derivedCloneSlug() || "repo";
       const clonedPath = res.path || dest;
       await persistOptionalProjectMeta(wsName);
-      props.onClose();
       props.onCreated?.(wsName, clonedPath);
       props.onOpenProject(wsName, clonedPath);
+      props.onClose();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Git clone failed");
     } finally {
@@ -438,7 +441,7 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
                     class="send-btn primary"
                     onClick={() => openTypedPath()}
                   >
-                    Open ↵
+                    {props.selectMode ? "Select ↵" : "Open ↵"}
                   </button>
                 </Show>
               </div>
@@ -559,14 +562,16 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
 
               <div class="proj-create-foot">
                 <span class="proj-hint">
-                  Creates directory on disk and opens a fresh workspace row
+                  {props.selectMode
+                    ? "Creates directory on disk and selects it for this thread"
+                    : "Creates directory on disk and opens a fresh workspace row"}
                 </span>
                 <button
                   type="submit"
                   class="send-btn primary"
                   disabled={!newName().trim() || creating()}
                 >
-                  {creating() ? "Creating…" : "Create & Open ↵"}
+                  {creating() ? "Creating…" : props.selectMode ? "Create & Select ↵" : "Create & Open ↵"}
                 </button>
               </div>
             </form>
@@ -638,14 +643,16 @@ export function ProjectCreatorModal(props: ProjectCreatorModalProps) {
 
               <div class="proj-create-foot">
                 <span class="proj-hint">
-                  Clones via git and opens the repository as a workspace
+                  {props.selectMode
+                    ? "Clones via git and selects the repository workspace for this thread"
+                    : "Clones via git and opens the repository as a workspace"}
                 </span>
                 <button
                   type="submit"
                   class="send-btn primary"
                   disabled={!cloneUrl().trim() || cloning()}
                 >
-                  {cloning() ? "Cloning…" : "Clone & Open ↵"}
+                  {cloning() ? "Cloning…" : props.selectMode ? "Clone & Select ↵" : "Clone & Open ↵"}
                 </button>
               </div>
             </form>

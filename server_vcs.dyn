@@ -66,7 +66,7 @@ fn parse_diff_audit_output(raw_text: str) DiffAuditJsonPayload in region {
   }
   // Fallback: return clipped prose as summary
   clipped := trimmed
-  if clipped.len > 420 { clipped = clipped[..420] }
+  if clipped.len > 420 { clipped = truncate_utf8_bytes(clipped, 420) }
   return .{ summary: clipped, findings: empty_findings }
 }
 
@@ -126,7 +126,7 @@ fn api_diff_audit(response: *http.Response, request: *const http.Request, app: *
       return
     }
     if diff.len > 20480 {
-      diff = diff[..20480]
+      diff = truncate_utf8_bytes(diff, 20480)
     }
     reviewer := pick_audit_provider(app.eng, strings.trim(req.author_provider), strings.trim(req.provider))
     audit_prompt := strings.format(
@@ -658,7 +658,12 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
       try send_api_error(response, 403, "base_dir outside registered workspaces")
       return
     }
-    mres := apply_worktree_to_base(run.worktree_path, run.worktree_branch, base)
+    mres := WorktreeMergeResult{}
+    if run.vcs_kind == "jj" {
+      mres = apply_jj_workspace_to_base(run.worktree_path, run.worktree_branch, base)
+    } else {
+      mres = apply_worktree_to_base(run.worktree_path, run.worktree_branch, base)
+    }
     if !mres.ok {
       try send_json_value<MergeWorktreeResponse>(response, 200, .{
         ok: false,
@@ -758,7 +763,8 @@ fn api_git_file_action(response: *http.Response, request: *const http.Request, a
       return
     }
     if res.exit.code != 0 {
-      err_txt := strings.trim(res.output)
+      err_txt := strings.trim(res.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
       if err_txt.len == 0 { err_txt = "git command failed" }
       try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
@@ -877,7 +883,8 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
       res = run_lab_cmd(git_exe, argv[..], dir) catch (.{ exit: .{ code: 1 }, output: "git switch failed" })
     }
     if res.exit.code != 0 {
-      err_txt := strings.trim(res.output)
+      err_txt := strings.trim(res.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
       if err_txt.len == 0 { err_txt = "git switch failed" }
       try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
@@ -924,7 +931,8 @@ fn api_git_stash_action(response: *http.Response, request: *const http.Request, 
       return
     }
     if res.exit.code != 0 {
-      err_txt := strings.trim(res.output)
+      err_txt := strings.trim(res.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
       if err_txt.len == 0 { err_txt = "git stash failed" }
       try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
@@ -1062,7 +1070,8 @@ fn api_git_hunk_action(response: *http.Response, request: *const http.Request, a
       return
     }
     if res.exit.code != 0 {
-      err_txt := strings.trim(res.output)
+      err_txt := strings.trim(res.errors)
+      if err_txt.len == 0 { err_txt = strings.trim(res.output) }
       if err_txt.len == 0 { err_txt = "git apply failed" }
       try send_json_value<GitFileActionResponse>(response, 200, .{ ok: false, error: err_txt })
       return
@@ -1113,7 +1122,7 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
       try send_json_value<GitCommitMsgResponse>(response, 200, .{ ok: true, message: msg, provider: "fallback" })
       return
     }
-    if diff_txt.len > 12000 { diff_txt = diff_txt[..12000] }
+    if diff_txt.len > 12000 { diff_txt = truncate_utf8_bytes(diff_txt, 12000) }
     prov := pick_audit_provider(app.eng, "", strings.trim(req.provider))
     prompt := strings.format(
       "Write a single concise imperative git commit subject line (<= 68 chars, no quotes, no backticks, no prefix bullets, no trailing period) summarizing this diff:\n\n```diff\n{}\n```",
@@ -1150,7 +1159,7 @@ fn api_git_commit_message(response: *http.Response, request: *const http.Request
         cleaned = "Update repository files"
       }
     }
-    if cleaned.len > 90 { cleaned = cleaned[..90] }
+    if cleaned.len > 90 { cleaned = truncate_utf8_bytes(cleaned, 90) }
     try send_json_value<GitCommitMsgResponse>(response, 200, .{
       ok: true,
       message: cleaned,

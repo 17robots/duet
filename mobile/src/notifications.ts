@@ -104,14 +104,37 @@ function extractRunIdFromResponse(resp: Notifications.NotificationResponse | nul
 }
 
 export function subscribeNotificationTap(onOpenRun: (runId: string) => void): () => void {
-  const last = Notifications.getLastNotificationResponse();
-  const initialRid = extractRunIdFromResponse(last);
-  if (initialRid) {
-    setTimeout(() => onOpenRun(initialRid), 0);
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const last = Notifications.getLastNotificationResponse();
+    const initialRid = extractRunIdFromResponse(last);
+    if (initialRid) {
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        onOpenRun(initialRid);
+      }, 0);
+    }
+  } catch {
+    // UnavailabilityError on unsupported platforms
   }
-  const sub = Notifications.addNotificationResponseReceivedListener((resp) => {
-    const rid = extractRunIdFromResponse(resp);
-    if (rid) onOpenRun(rid);
-  });
-  return () => sub.remove();
+  let sub: { remove: () => void } | null = null;
+  try {
+    sub = Notifications.addNotificationResponseReceivedListener((resp) => {
+      const rid = extractRunIdFromResponse(resp);
+      if (rid) onOpenRun(rid);
+    });
+  } catch {
+    // UnavailabilityError on unsupported platforms
+  }
+  return () => {
+    if (initialTimer !== null) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    try {
+      sub?.remove();
+    } catch {
+      // ignore
+    }
+  };
 }

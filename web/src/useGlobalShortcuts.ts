@@ -870,6 +870,14 @@ export function attachGlobalShortcutsAndLifecycle(
             });
             const handled = !window.dispatchEvent(closeEvt);
             if (!handled) deps.closePane(col.id, paneRunId);
+          } else if (paneRunId.startsWith("files-")) {
+            // Route through FilesPane so dirty editors confirm before discarding unsaved edits
+            const closeEvt = new CustomEvent("duet:request-close-files", {
+              detail: { paneId: paneRunId },
+              cancelable: true,
+            });
+            const handled = !window.dispatchEvent(closeEvt);
+            if (!handled) deps.closePane(col.id, paneRunId);
           } else {
             deps.closePane(col.id, paneRunId);
           }

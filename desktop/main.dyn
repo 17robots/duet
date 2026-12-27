@@ -8,6 +8,7 @@
 
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -28,8 +29,7 @@ fn tell(message: str) {
   console.eprintln("duet-desktop: {}", message)
   n := message.len
   if n > told_buf.len { n = told_buf.len }
-  for i in 0..n { told_buf[i] = message[i] }
-  told_len = n
+  told_len = slice.copy<u8>(told_buf[..n], #cast([]const u8, message[..n]))
 }
 
 nocopy struct LocalServer {
@@ -259,7 +259,8 @@ fn directory_of(path: str) str {
 fn is_duet_home(dir: str) bool {
   if dir.len == 0 { return false }
   clean := trimmed_slashes(dir)
-  buf: [1024]u8
+  if clean.len == 0 || clean.len > 4000 { return false }
+  buf: [8192]u8
   region scratch(buf[..]) {
     return fs.exists(strings.format("{}/duet.dcf", clean)) &&
       fs.exists(strings.format("{}/schemas/providers.schema.dcf", clean))

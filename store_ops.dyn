@@ -800,7 +800,8 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
   sqlite.finalize(&s_tot)
 
   // By workspace
-  ws_rows: [..]UsageBucket
+  ws_rows := #alloc([]UsageBucket, 32)
+  ws_n: usize = 0
   p_ws := sq_prepare(
     eng.db,
     `SELECT workspace, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_micros), 0)
@@ -809,26 +810,28 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
      ORDER BY COALESCE(SUM(cost_micros), 0) DESC, (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC, COUNT(*) DESC
      LIMIT 32`,
   ) catch {
-    res.by_workspace = ws_rows[..]
+    res.by_workspace = ws_rows[..0]
     return res
   }
   s_ws := p_ws.statement
   sqlite.query(&s_ws) catch {}
-  for (sqlite.next(&s_ws) catch false) && ws_rows.len < 32 {
-    #push(&ws_rows, .{
+  for (sqlite.next(&s_ws) catch false) && ws_n < 32 {
+    ws_rows[ws_n] = .{
       key: sq_text(&s_ws, 0),
       runs: sqlite.integer(&s_ws, 1),
       input_tokens: sqlite.integer(&s_ws, 2),
       output_tokens: sqlite.integer(&s_ws, 3),
       cost_micros: sqlite.integer(&s_ws, 4),
-    })
+    }
+    ws_n += 1
   }
   sqlite.done(&s_ws)
   sqlite.finalize(&s_ws)
-  res.by_workspace = ws_rows[..]
+  res.by_workspace = ws_rows[..ws_n]
 
   // By provider (using first step's provider per run)
-  prov_rows: [..]UsageBucket
+  prov_rows := #alloc([]UsageBucket, 32)
+  prov_n: usize = 0
   p_pr := sq_prepare(
     eng.db,
     `SELECT COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown') AS prov,
@@ -841,23 +844,24 @@ fn get_usage_summary_db(eng: *Engine) UsageSummaryResponse in region {
      ORDER BY COALESCE(SUM(r.cost_micros), 0) DESC, (COALESCE(SUM(r.input_tokens), 0) + COALESCE(SUM(r.output_tokens), 0)) DESC, COUNT(*) DESC
      LIMIT 32`,
   ) catch {
-    res.by_provider = prov_rows[..]
+    res.by_provider = prov_rows[..0]
     return res
   }
   s_pr := p_pr.statement
   sqlite.query(&s_pr) catch {}
-  for (sqlite.next(&s_pr) catch false) && prov_rows.len < 32 {
-    #push(&prov_rows, .{
+  for (sqlite.next(&s_pr) catch false) && prov_n < 32 {
+    prov_rows[prov_n] = .{
       key: sq_text(&s_pr, 0),
       runs: sqlite.integer(&s_pr, 1),
       input_tokens: sqlite.integer(&s_pr, 2),
       output_tokens: sqlite.integer(&s_pr, 3),
       cost_micros: sqlite.integer(&s_pr, 4),
-    })
+    }
+    prov_n += 1
   }
   sqlite.done(&s_pr)
   sqlite.finalize(&s_pr)
-  res.by_provider = prov_rows[..]
+  res.by_provider = prov_rows[..prov_n]
 
   return res
 }

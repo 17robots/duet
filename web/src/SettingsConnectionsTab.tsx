@@ -1,6 +1,7 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { type JSX, Portal } from "@solidjs/web";
-import { api } from "./api";
+import { api, onApiTargetChange } from "./api";
+import { safeCssColor } from "./urlSafety";
 import {
   ConnGroup,
   SegmentedGroup,
@@ -73,7 +74,17 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   const [instColor, setInstColor] = createSignal("#38bdf8");
   const [instShadowHome, setInstShadowHome] = createSignal("");
   const [instCliArgs, setInstCliArgs] = createSignal("");
+  const [instEnvJson, setInstEnvJson] = createSignal("");
   const [instModel, setInstModel] = createSignal("");
+  const [sessionWebhookSecret, setSessionWebhookSecret] = createSignal("");
+  const unsubApiTargetChange = onApiTargetChange(() => {
+    setSessionWebhookSecret("");
+  });
+  onCleanup(() => unsubApiTargetChange());
+  const isMaskedSecret = (val: string): boolean => {
+    const trimmed = val.trim();
+    return trimmed === "••••••••" || /^•{4,}$/.test(trimmed);
+  };
   const [discoveredMcps, setDiscoveredMcps] = createSignal<DiscoveredMcpServer[]>([]);
   const [adoptingMcpKey, setAdoptingMcpKey] = createSignal("");
 
@@ -186,6 +197,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setInstColor("#38bdf8");
     setInstShadowHome("");
     setInstCliArgs("");
+    setInstEnvJson("");
     setInstModel("");
   };
 
@@ -197,6 +209,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
     setInstColor(inst.accent_color || "#38bdf8");
     setInstShadowHome(inst.shadow_home || "");
     setInstCliArgs(inst.cli_args || "");
+    setInstEnvJson(inst.env_json || "");
     setInstModel(inst.model || "");
     setAddingInstance(true);
   };
@@ -213,6 +226,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         accent_color: instColor().trim(),
         shadow_home: instShadowHome().trim(),
         cli_args: instCliArgs().trim(),
+        env_json: instEnvJson(),
         model: instModel().trim(),
       });
       notifyUser(
@@ -678,6 +692,14 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       if (!ok) {
         setIntegStatus(id, false, saveMsg()?.text || "Save failed");
         return;
+      }
+      if (id === "webhook-trigger" && "webhook_trigger_secret" in patch) {
+        const raw = (patch.webhook_trigger_secret || "").trim();
+        if (!raw) {
+          setSessionWebhookSecret("");
+        } else if (!isMaskedSecret(raw)) {
+          setSessionWebhookSecret(raw);
+        }
       }
       setIntegStatus(id, true, note);
       closeIntegrationDrawer();
@@ -1944,9 +1966,13 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                     <div class="conn-row-wrap">
                       <div class="conn-row">
                         <span
-                          style={`width:8px;height:8px;border-radius:999px;flex-shrink:0;background:${
-                            inst().accent_color || "var(--accent)"
-                          };`}
+                          style={{
+                            width: "8px",
+                            height: "8px",
+                            "border-radius": "999px",
+                            "flex-shrink": "0",
+                            background: safeCssColor(inst().accent_color) ?? "var(--accent)",
+                          }}
                         />
                         <ProviderIcon provider={inst().driver} model={inst().model} size={14} />
                         <strong class="conn-name">{inst().display_name}</strong>
@@ -1954,9 +1980,10 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                         <Show when={inst().instance_label}>
                           <span
                             class="conn-pill"
-                            style={`border-color:${inst().accent_color || "var(--border)"};color:${
-                              inst().accent_color || "var(--text-soft)"
-                            };`}
+                            style={{
+                              "border-color": safeCssColor(inst().accent_color) ?? "var(--border)",
+                              color: safeCssColor(inst().accent_color) ?? "var(--text-soft)",
+                            }}
                           >
                             {inst().instance_label}
                           </span>
@@ -2567,9 +2594,12 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321";
               return `${origin}/api/webhooks/trigger`;
             };
-            const secretHeaderLine = () => {
-              const sec = (s().webhook_trigger_secret || "").trim();
-              return sec ? `X-Duet-Secret: ${sec}` : "";
+            const savedSecret = () => (s().webhook_trigger_secret || "").trim();
+            const copyablePlainSecret = () => {
+              const sec = savedSecret();
+              if (!sec) return "";
+              if (!isMaskedSecret(sec)) return sec;
+              return sessionWebhookSecret();
             };
             return (
               <IntegrationRow
@@ -2577,7 +2607,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 glyph="WH"
                 glyphClass="src-webhook"
                 name="Inbound Triggers"
-                pill={s().webhook_trigger_secret?.trim() ? "secured" : "open"}
+                pill={savedSecret() ? "secured" : "open"}
                 isOn={true}
                 meta={`POST /api/webhooks/trigger · label: ${s().webhook_trigger_label || "duet"}`}
                 editLabel="Configure"
@@ -2593,14 +2623,28 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                     >
                       Copy URL
                     </button>
-                    <Show when={secretHeaderLine()}>
+                    <Show when={savedSecret()}>
                       <button
                         type="button"
                         class="conn-act-btn quiet"
-                        title="Copy X-Duet-Secret header"
+                        title={
+                          copyablePlainSecret()
+                            ? "Copy X-Duet-Secret header"
+                            : "Copy X-Duet-Secret header template (saved secret is masked)"
+                        }
                         onClick={() => {
-                          void navigator.clipboard?.writeText(secretHeaderLine());
-                          setIntegStatus("webhook-trigger", true, "Copied X-Duet-Secret header ✓");
+                          const plain = copyablePlainSecret();
+                          if (plain) {
+                            void navigator.clipboard?.writeText(`X-Duet-Secret: ${plain}`);
+                            setIntegStatus("webhook-trigger", true, "Copied X-Duet-Secret header ✓");
+                          } else {
+                            void navigator.clipboard?.writeText("X-Duet-Secret: <your-webhook-secret>");
+                            setIntegStatus(
+                              "webhook-trigger",
+                              true,
+                              "Copied header template — saved secret is masked and cannot be read back. Re-enter and save to copy the raw value.",
+                            );
+                          }
                         }}
                       >
                         Copy Header

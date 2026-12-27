@@ -5,15 +5,21 @@
 
 import dns from "node:dns";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const CDP_PORT = Number(process.env.DUET_BROWSER_PORT || 9229);
 const PROFILE_DIR = process.env.DUET_BROWSER_PROFILE || path.resolve(".duet/browser-profile");
 const PID_FILE = path.resolve(".duet/browser.pid");
+const LOCK_FILE = path.resolve(".duet/browser.lock");
+const PROXY_FILE = path.resolve(".duet/browser-proxy.json");
 const LAST_USED_FILE = path.resolve(".duet/browser-last-used.txt");
 const ERRORS_FILE = path.resolve(".duet/browser-errors.json");
+const LOCK_STALE_MS = 30_000;
+const PROXY_IDLE_LIMIT_MS = 5 * 60 * 1000;
 
 function loadStoredErrors() {
   try {
@@ -257,15 +263,22 @@ function isIpv6MappedOrSpecial(host) {
   if (host === "::") return true;
   const g = parseIpv6Groups(host);
   if (!g) return true;
-  // Block link-local fe80::/10 and AWS IPv6 IMDS fd00:ec2::254
-  if ((g[0] & 0xffc0) === 0xfe80) return true;
+  // Block unspecified :: and non-canonical loopback
+  if (g.every((x) => x === 0)) return true;
+  const isLoopback = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1;
+  if (isLoopback) return host !== "::1";
+  // Block link-local fe80::/10, deprecated site-local fec0::/10, and AWS IPv6 IMDS fd00:ec2::254
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
   if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
     return true;
   }
-  // Block all IPv4-mapped IPv6 (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6
-  if (host.includes(":ffff:") || host.startsWith("::ffff:") || host.includes(".")) return true;
-  // Block expanded IPv6 unspecified/loopback other than canonical "::1"
-  if (host !== "::1" && /^[0:]+1?$/.test(host)) return true;
+  // Block all IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), and IPv4-compatible (::/96)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0) {
+    if ((g[4] === 0 && g[5] === 0xffff) || (g[4] === 0xffff && g[5] === 0) || (g[4] === 0 && g[5] === 0)) {
+      return true;
+    }
+  }
+  if (host.includes(".")) return true;
   return false;
 }
 
@@ -325,31 +338,364 @@ function isSafeNavigationUrl(rawUrl) {
 }
 
 async function isSafeNavigationUrlAsync(rawUrl) {
-  if (!isSafeNavigationUrl(rawUrl)) return false;
+  const res = await resolveSafeTargetForProxy(rawUrl);
+  return res.ok;
+}
+
+async function resolveSafeTargetForProxy(rawUrl) {
+  if (!isSafeNavigationUrl(rawUrl)) return { ok: false };
   let parsed;
   try {
     parsed = new URL(String(rawUrl || "").trim());
   } catch {
-    return false;
+    return { ok: false };
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const effPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  if (!Number.isInteger(effPort) || effPort <= 0 || effPort > 65535) return { ok: false };
   if (net.isIP(host)) {
-    return !isBlockedResolvedAddress(host, effPort);
+    if (isBlockedResolvedAddress(host, effPort)) return { ok: false };
+    return { ok: true, ip: host, port: effPort, parsed };
   }
   if (host === "localhost") {
-    return !isBlockedResolvedAddress("127.0.0.1", effPort);
+    if (isBlockedResolvedAddress("127.0.0.1", effPort)) return { ok: false };
+    return { ok: true, ip: "127.0.0.1", port: effPort, parsed };
   }
   try {
     const addresses = await lookupHostAddresses(host);
-    if (addresses.length === 0) return false;
+    if (addresses.length === 0) return { ok: false };
     for (const addr of addresses) {
-      if (isBlockedResolvedAddress(addr, effPort)) return false;
+      if (isBlockedResolvedAddress(addr, effPort)) return { ok: false };
     }
-    return true;
+    return { ok: true, ip: addresses[0], port: effPort, parsed };
   } catch {
-    return false;
+    return { ok: false };
   }
+}
+
+function parseConnectAuthority(rawAuthority) {
+  const s = String(rawAuthority || "").trim();
+  if (!s) return null;
+  let host = "";
+  let portStr = "";
+  if (s.startsWith("[")) {
+    const rb = s.indexOf("]");
+    if (rb < 0) return null;
+    host = s.slice(1, rb);
+    if (rb + 1 < s.length) {
+      if (s[rb + 1] !== ":") return null;
+      portStr = s.slice(rb + 2);
+    }
+  } else {
+    const ci = s.lastIndexOf(":");
+    if (ci >= 0) {
+      host = s.slice(0, ci);
+      portStr = s.slice(ci + 1);
+    } else {
+      host = s;
+    }
+  }
+  const port = portStr ? Number(portStr) : 443;
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const hostForUrl = host.includes(":") ? `[${host}]` : host;
+  return { host, port, url: `https://${hostForUrl}:${port}/` };
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function isProxyPid(pid) {
+  if (!isProcessAlive(pid)) return false;
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").toLowerCase();
+    return cmdline.includes("duet-browser.mjs") && cmdline.includes("__egress_proxy");
+  } catch {
+    // Non-Linux fallback: trust liveness check when /proc is unavailable
+    return process.platform !== "linux";
+  }
+}
+
+function canConnectTcp(host, port, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port });
+    const done = (ok) => {
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+}
+
+function readProxyInfo() {
+  try {
+    if (!fs.existsSync(PROXY_FILE)) return null;
+    const info = JSON.parse(fs.readFileSync(PROXY_FILE, "utf8"));
+    if (!info || !Number.isInteger(info.pid) || !Number.isInteger(info.port) || info.port <= 0) {
+      return null;
+    }
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+function stopEgressProxy() {
+  try {
+    const info = readProxyInfo();
+    if (info && isProxyPid(info.pid)) {
+      try {
+        process.kill(info.pid, "SIGTERM");
+      } catch {}
+    }
+  } catch {}
+  try {
+    fs.rmSync(PROXY_FILE, { force: true });
+  } catch {}
+}
+
+async function ensureEgressProxy() {
+  const existing = readProxyInfo();
+  if (existing && isProxyPid(existing.pid)) {
+    if (await canConnectTcp("127.0.0.1", existing.port)) {
+      return existing.port;
+    }
+  }
+  stopEgressProxy();
+  fs.mkdirSync(path.dirname(PROXY_FILE), { recursive: true });
+  const scriptPath = fileURLToPath(import.meta.url);
+  const child = spawn(process.execPath, [scriptPath, "__egress_proxy"], {
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 75));
+    const info = readProxyInfo();
+    if (info && info.pid === child.pid && info.port > 0) {
+      if (await canConnectTcp("127.0.0.1", info.port)) {
+        return info.port;
+      }
+    }
+  }
+  try {
+    if (child.pid) process.kill(child.pid, "SIGTERM");
+  } catch {}
+  throw new Error("Timed out starting Duet browser egress validation proxy");
+}
+
+function runEgressProxy() {
+  const startedAt = Date.now();
+  const server = http.createServer(async (req, res) => {
+    let targetUrl = String(req.url || "");
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      const hostHdr = String(req.headers.host || "").trim();
+      if (!hostHdr) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("Bad proxy request");
+        return;
+      }
+      targetUrl = `http://${hostHdr}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+    }
+    const check = await resolveSafeTargetForProxy(targetUrl);
+    if (!check.ok) {
+      res.writeHead(403, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("Blocked by Duet browser egress guard");
+      return;
+    }
+    const headers = { ...req.headers };
+    delete headers["proxy-connection"];
+    delete headers["proxy-authorization"];
+    headers.host = check.parsed.host;
+    const upReq = http.request(
+      {
+        host: check.ip,
+        port: check.port,
+        method: req.method,
+        path: `${check.parsed.pathname || "/"}${check.parsed.search || ""}`,
+        headers,
+        timeout: 30_000,
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        upRes.pipe(res);
+      }
+    );
+    upReq.on("timeout", () => {
+      upReq.destroy(new Error("Upstream timeout"));
+    });
+    upReq.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "text/plain", Connection: "close" });
+      }
+      res.end("Upstream connection failed");
+    });
+    req.on("error", () => upReq.destroy());
+    req.pipe(upReq);
+  });
+
+  server.on("connect", async (req, clientSocket, head) => {
+    const auth = parseConnectAuthority(req.url);
+    if (!auth) {
+      clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    const check = await resolveSafeTargetForProxy(auth.url);
+    if (!check.ok) {
+      clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    const upstream = net.connect({ host: check.ip, port: check.port });
+    const cleanup = () => {
+      try {
+        clientSocket.destroy();
+      } catch {}
+      try {
+        upstream.destroy();
+      } catch {}
+    };
+    upstream.once("connect", () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => {
+      try {
+        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      } catch {}
+      cleanup();
+    });
+    clientSocket.on("error", cleanup);
+    clientSocket.on("close", () => {
+      try {
+        upstream.destroy();
+      } catch {}
+    });
+    upstream.on("close", () => {
+      try {
+        clientSocket.destroy();
+      } catch {}
+    });
+  });
+
+  const shutdown = () => {
+    try {
+      const info = readProxyInfo();
+      if (info && info.pid === process.pid) {
+        fs.rmSync(PROXY_FILE, { force: true });
+      }
+    } catch {}
+    try {
+      server.close();
+    } catch {}
+    process.exit(0);
+  };
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+
+  server.listen(0, "127.0.0.1", () => {
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    if (!port) shutdown();
+    try {
+      fs.mkdirSync(path.dirname(PROXY_FILE), { recursive: true });
+      const tmp = `${PROXY_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, port, ts: Date.now() }), { mode: 0o600 });
+      fs.renameSync(tmp, PROXY_FILE);
+    } catch {
+      shutdown();
+    }
+  });
+
+  // Self-reap when Chrome exits or after 5 minutes of inactivity.
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    try {
+      if (fs.existsSync(LAST_USED_FILE)) {
+        const lastUsed = Number(fs.readFileSync(LAST_USED_FILE, "utf8").trim());
+        if (Number.isFinite(lastUsed) && lastUsed > 0 && now - lastUsed > PROXY_IDLE_LIMIT_MS) {
+          shutdown();
+        }
+      }
+    } catch {}
+    if (now - startedAt > 15_000) {
+      try {
+        if (!fs.existsSync(PID_FILE)) {
+          shutdown();
+        }
+        const chromePid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+        if (!isProcessAlive(chromePid)) {
+          shutdown();
+        }
+      } catch {
+        shutdown();
+      }
+    }
+  }, 20_000);
+  watchdog.unref();
+}
+
+async function acquireBrowserLock(timeoutMs = 15_000) {
+  fs.mkdirSync(path.dirname(LOCK_FILE), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(LOCK_FILE, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      return;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let stale = false;
+      try {
+        const stat = fs.statSync(LOCK_FILE);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          stale = true;
+        } else {
+          const parsed = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
+          if (!parsed || !Number.isInteger(parsed.pid) || !isProcessAlive(parsed.pid)) {
+            stale = true;
+          }
+        }
+      } catch {
+        stale = true;
+      }
+      if (stale) {
+        try {
+          fs.unlinkSync(LOCK_FILE);
+        } catch {}
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  throw new Error("Timed out acquiring headless Chrome launch lock");
+}
+
+function releaseBrowserLock() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
+    if (parsed && parsed.pid === process.pid) {
+      fs.unlinkSync(LOCK_FILE);
+    }
+  } catch {}
 }
 
 function isBlockedEvaluateExpression(expr) {
@@ -386,6 +732,13 @@ function isBlockedEvaluateExpression(expr) {
 }
 
 async function attachNavigationGuard(cdp) {
+  await cdp
+    .send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    })
+    .catch(() => {});
   await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] }).catch(() => {});
   cdp.on("Fetch.requestPaused", (p) => {
     const reqUrl = String(p?.request?.url || "");
@@ -435,7 +788,7 @@ async function enforceCurrentPageSafe(cdp) {
   return href;
 }
 
-async function launchChromeProcess(chrome, noSandbox) {
+async function launchChromeProcess(chrome, noSandbox, proxyPort) {
   const args = [
     "--headless=new",
     ...(noSandbox ? ["--no-sandbox"] : []),
@@ -449,6 +802,8 @@ async function launchChromeProcess(chrome, noSandbox) {
     "--disable-sync",
     "--disable-default-apps",
     "--mute-audio",
+    `--proxy-server=http://127.0.0.1:${proxyPort}`,
+    "--proxy-bypass-list=<-loopback>",
     "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND, MAP *.metadata.google.internal ~NOTFOUND, MAP metadata.goog ~NOTFOUND, MAP *.metadata.goog ~NOTFOUND",
     "--js-flags=--max-old-space-size=256",
     `--remote-debugging-port=${CDP_PORT}`,
@@ -490,19 +845,28 @@ async function ensureChrome() {
   let pages = await getPages();
   if (pages !== null) return pages;
 
-  const chrome = findChrome();
-  if (!chrome) {
-    throw new Error("No Chrome/Chromium binary found (install google-chrome or chromium)");
+  await acquireBrowserLock();
+  try {
+    pages = await getPages();
+    if (pages !== null) return pages;
+
+    const chrome = findChrome();
+    if (!chrome) {
+      throw new Error("No Chrome/Chromium binary found (install google-chrome or chromium)");
+    }
+    fs.mkdirSync(PROFILE_DIR, { recursive: true });
+    const proxyPort = await ensureEgressProxy();
+    const useNoSandbox = shouldDefaultNoSandbox();
+    pages = await launchChromeProcess(chrome, useNoSandbox, proxyPort);
+    if (pages !== null) return pages;
+    throw new Error(
+      useNoSandbox
+        ? "Timed out starting headless Chrome CDP server"
+        : "Timed out starting sandboxed headless Chrome CDP server (set DUET_BROWSER_NO_SANDBOX=1 only if kernel user namespaces are disabled)"
+    );
+  } finally {
+    releaseBrowserLock();
   }
-  fs.mkdirSync(PROFILE_DIR, { recursive: true });
-  const useNoSandbox = shouldDefaultNoSandbox();
-  pages = await launchChromeProcess(chrome, useNoSandbox);
-  if (pages !== null) return pages;
-  throw new Error(
-    useNoSandbox
-      ? "Timed out starting headless Chrome CDP server"
-      : "Timed out starting sandboxed headless Chrome CDP server (set DUET_BROWSER_NO_SANDBOX=1 only if kernel user namespaces are disabled)"
-  );
 }
 
 class CdpSession {
@@ -511,13 +875,47 @@ class CdpSession {
     this.seq = 0;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closed = false;
+  }
+  rejectAllPending(reason) {
+    const err = new Error(reason);
+    for (const { reject } of this.pending.values()) {
+      try {
+        reject(err);
+      } catch {}
+    }
+    this.pending.clear();
   }
   async connect() {
     await new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
       this.ws = ws;
-      ws.addEventListener("open", () => resolve());
-      ws.addEventListener("error", (err) => reject(new Error(err?.message || "CDP WebSocket error")));
+      let settled = false;
+      ws.addEventListener("open", () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      ws.addEventListener("error", (err) => {
+        const msg = err?.message || "CDP WebSocket error";
+        if (!settled) {
+          settled = true;
+          reject(new Error(msg));
+        } else {
+          this.closed = true;
+          this.rejectAllPending(msg);
+        }
+      });
+      ws.addEventListener("close", (ev) => {
+        this.closed = true;
+        const msg = `CDP WebSocket closed (code ${ev?.code ?? "unknown"})`;
+        if (!settled) {
+          settled = true;
+          reject(new Error(msg));
+        }
+        this.rejectAllPending(msg);
+      });
       ws.addEventListener("message", (ev) => {
         let msg;
         try {
@@ -543,6 +941,9 @@ class CdpSession {
     this.listeners.set(method, arr);
   }
   send(method, params = {}) {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket is closed: ${method}`));
+    }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -559,10 +960,18 @@ class CdpSession {
           reject(e);
         },
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
   close() {
+    this.closed = true;
+    this.rejectAllPending("CDP session closed");
     try {
       this.ws?.close();
     } catch {}
@@ -791,10 +1200,26 @@ async function cmdStatus() {
     return { ok: true, running: false, url: "", title: "", tabCount: 0 };
   }
   const active = pages[0];
+  let safeUrl = active?.url || "";
+  if (active?.webSocketDebuggerUrl) {
+    const cdp = new CdpSession(active.webSocketDebuggerUrl);
+    try {
+      await cdp.connect();
+      const checked = await enforceCurrentPageSafe(cdp);
+      if (checked) safeUrl = checked;
+    } finally {
+      cdp.close();
+    }
+  } else if (safeUrl && safeUrl !== "about:blank") {
+    const safe = await isSafeNavigationUrlAsync(safeUrl);
+    if (!safe) {
+      throw new Error(`Blocked page URL: current page navigated to disallowed target (${safeUrl.slice(0, 120)})`);
+    }
+  }
   return {
     ok: true,
     running: true,
-    url: active?.url || "",
+    url: safeUrl,
     title: active?.title || "",
     tabCount: pages.length,
   };
@@ -1174,6 +1599,7 @@ async function cmdClose() {
       fs.rmSync(PID_FILE, { force: true });
     }
   } catch {}
+  stopEgressProxy();
   try {
     fs.rmSync(LAST_USED_FILE, { force: true });
   } catch {}
@@ -1182,6 +1608,10 @@ async function cmdClose() {
 
 async function main() {
   const cmd = process.argv[2] || "status";
+  if (cmd === "__egress_proxy") {
+    runEgressProxy();
+    return;
+  }
   const flags = parseFlags(process.argv.slice(3));
   let res;
   if (cmd === "html-preview") res = await cmdHtmlPreview(flags);

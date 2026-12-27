@@ -2739,6 +2739,101 @@ fn gpi_safe_file_op_target(root: str, raw_rel: str) str in region {
   return t_norm
 }
 
+fn gpi_safe_file_op_link_target(root: str, raw_rel: str) str in region {
+  rel := raw_rel
+  for rel.len > 0 && rel[0] == '/' { rel = rel[1..] }
+  rel = trim_trailing_slash(rel)
+  if rel.len == 0 || gpi_has_blocked_file_op_segment(rel) || is_sensitive_rel_path(rel) { return "" }
+  canon_root := canonical_path(root)
+  if canon_root.len == 0 { return "" }
+  r_norm := trim_trailing_slash(canon_root)
+
+  last_slash: isize = -1
+  for i in 0..rel.len {
+    if rel[i] == 0 || rel[i] == '\\' { return "" }
+    if rel[i] == '/' { last_slash = #cast(isize, i) }
+  }
+  parent_joined := r_norm
+  leaf := rel
+  if last_slash >= 0 {
+    parent_rel := rel[..#cast(usize, last_slash)]
+    leaf = rel[(#cast(usize, last_slash) + 1)..]
+    if parent_rel.len > 0 {
+      parent_joined = strings.format("{}/{}", r_norm, parent_rel)
+    }
+  }
+  if leaf.len == 0 || leaf == "." || leaf == ".." { return "" }
+  if gpi_has_blocked_file_op_segment(leaf) || is_sensitive_rel_path(leaf) { return "" }
+
+  canon_parent := canonical_path(parent_joined)
+  if canon_parent.len == 0 { return "" }
+  p_norm := trim_trailing_slash(canon_parent)
+  if p_norm != r_norm && !gpi_is_within(r_norm, p_norm) { return "" }
+  if is_sensitive_canon_path(p_norm) { return "" }
+
+  target := strings.format("{}/{}", p_norm, leaf)
+  if target == r_norm || !gpi_is_within(r_norm, target) { return "" }
+  if is_sensitive_canon_path(target) { return "" }
+  real_rel := target[r_norm.len + 1..]
+  if gpi_has_blocked_file_op_segment(real_rel) || is_sensitive_rel_path(real_rel) { return "" }
+  return target
+}
+
+fn gpi_safe_file_op_rename_dest(root: str, raw_rel: str) str in region {
+  rel := raw_rel
+  for rel.len > 0 && rel[0] == '/' { rel = rel[1..] }
+  rel = trim_trailing_slash(rel)
+  if rel.len == 0 || gpi_has_blocked_file_op_segment(rel) || is_sensitive_rel_path(rel) { return "" }
+  canon_root := canonical_path(root)
+  if canon_root.len == 0 { return "" }
+  r_norm := trim_trailing_slash(canon_root)
+
+  last_slash: isize = -1
+  for i in 0..rel.len {
+    if rel[i] == 0 || rel[i] == '\\' { return "" }
+    if rel[i] == '/' { last_slash = #cast(isize, i) }
+  }
+  parent_joined := r_norm
+  leaf := rel
+  if last_slash >= 0 {
+    parent_rel := rel[..#cast(usize, last_slash)]
+    leaf = rel[(#cast(usize, last_slash) + 1)..]
+    if parent_rel.len > 0 {
+      parent_joined = strings.format("{}/{}", r_norm, parent_rel)
+    }
+  }
+  if leaf.len == 0 || leaf == "." || leaf == ".." { return "" }
+  if gpi_has_blocked_file_op_segment(leaf) || is_sensitive_rel_path(leaf) { return "" }
+
+  resolved_parent := gpi_resolve_new_target_path(parent_joined)
+  if resolved_parent.len == 0 { return "" }
+  p_norm := trim_trailing_slash(resolved_parent)
+  if p_norm != r_norm && !gpi_is_within(r_norm, p_norm) { return "" }
+  if is_sensitive_canon_path(p_norm) { return "" }
+  if p_norm != r_norm {
+    parent_real_rel := p_norm[r_norm.len + 1..]
+    if gpi_has_blocked_file_op_segment(parent_real_rel) || is_sensitive_rel_path(parent_real_rel) { return "" }
+  }
+
+  target := strings.format("{}/{}", p_norm, leaf)
+  if target == r_norm || !gpi_is_within(r_norm, target) { return "" }
+  if is_sensitive_canon_path(target) { return "" }
+  real_rel := target[r_norm.len + 1..]
+  if gpi_has_blocked_file_op_segment(real_rel) || is_sensitive_rel_path(real_rel) { return "" }
+
+  has_lmeta := true
+  lmeta := fs.Metadata{}
+  for {
+    lmeta = fs.link_metadata(target) catch {
+      has_lmeta = false
+      break
+    }
+    break
+  }
+  if has_lmeta && fs.is_symbolic_link(lmeta) { return "" }
+  return target
+}
+
 fn api_files_ops(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<FileOpRequest>(request.body) catch {
@@ -2768,7 +2863,12 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
       try http.json(response, 200, `{"ok":false,"error":"invalid workspace root"}`)
       return
     }
-    full1 := gpi_safe_file_op_target(root, req.path)
+    full1 := ""
+    if req.action == "delete" || req.action == "rename" {
+      full1 = gpi_safe_file_op_link_target(root, req.path)
+    } else {
+      full1 = gpi_safe_file_op_target(root, req.path)
+    }
     if full1.len == 0 {
       try http.json(response, 200, `{"ok":false,"error":"path outside workspace"}`)
       return
@@ -2793,7 +2893,7 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
         err_msg = "failed to create directory"
       }
     } else if req.action == "rename" {
-      full2 := gpi_safe_file_op_target(root, req.new_path)
+      full2 := gpi_safe_file_op_rename_dest(root, req.new_path)
       if full2.len == 0 {
         try http.json(response, 200, `{"ok":false,"error":"new_path outside workspace"}`)
         return
@@ -2807,15 +2907,23 @@ fn api_files_ops(response: *http.Response, request: *const http.Request, app: *S
         err_msg = "failed to rename path"
       }
     } else if req.action == "delete" {
-      lmeta := fs.link_metadata(full1) catch (.{})
-      if fs.is_symbolic_link(lmeta) {
+      has_lmeta := true
+      lmeta := fs.Metadata{}
+      for {
+        lmeta = fs.link_metadata(full1) catch {
+          has_lmeta = false
+          break
+        }
+        break
+      }
+      if has_lmeta && fs.is_symbolic_link(lmeta) {
         fs.remove(full1) catch {
           ok = false
           err_msg = "failed to unlink symlink"
         }
-      } else if fs.is_directory(lmeta) {
+      } else if has_lmeta && fs.is_directory(lmeta) {
         remove_dir_recursive(full1, 0)
-      } else if fs.exists(full1) {
+      } else if has_lmeta || fs.exists(full1) {
         fs.remove(full1) catch {
           ok = false
           err_msg = "failed to remove file"
@@ -2875,23 +2983,43 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    full := strings.format("{}/{}", dir, rel)
-    if !is_path_within(dir, full) {
+    canon_root := canonical_path(dir)
+    if canon_root.len == 0 {
+      try send_api_error(response, 403, "path resolves outside workspace")
+      return
+    }
+    full := strings.format("{}/{}", canon_root, rel)
+    if !is_path_within(canon_root, full) {
       try send_api_error(response, 403, "path resolves outside workspace")
       return
     }
     canon_full := canonical_path(full)
+    if canon_full.len == 0 {
+      try send_api_error(response, 404, "file not found")
+      return
+    }
+    if !is_path_within_canonical(canon_root, canon_full) || canon_full.len <= canon_root.len + 1 {
+      try send_api_error(response, 403, "path resolves outside workspace")
+      return
+    }
     if is_sensitive_canon_path(canon_full) {
       try send_api_error(response, 403, "protected file path")
       return
     }
-    if !fs.exists(full) {
-      try send_api_error(response, 404, "file not found")
-      return
-    }
-    raw := fs.read_all(full, 64 * 1024 * 1024) catch {
-      try send_api_error(response, 500, "failed to read file")
-      return
+    canon_rel := canon_full[(canon_root.len + 1)..]
+    name_ok := true
+    fs.check_name(canon_rel) catch { name_ok = false }
+    raw: []u8
+    if name_ok {
+      raw = fs.read_in(fs.Root{ path: canon_root }, canon_rel, 64 * 1024 * 1024) catch {
+        try send_api_error(response, 500, "failed to read file")
+        return
+      }
+    } else {
+      raw = fs.read_all(canon_full, 64 * 1024 * 1024) catch {
+        try send_api_error(response, 500, "failed to read file")
+        return
+      }
     }
     lower_rel := strings.ascii_lower(rel)
     mime := guess_mime_type(lower_rel)

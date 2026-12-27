@@ -130,6 +130,31 @@ describe("buildKanbanBoard", () => {
     expect(snap.byColumn.done.map((c) => c.id)).toEqual(["run-done"]);
   });
 
+  test("attaches PR companions to Home thread cards and steps peek rail onto them", () => {
+    const snap = buildKanbanBoard({
+      runs: [makeRun({ id: "home-pr", workspace: "home", status: "completed", updated_at: 4000 })],
+      drafts: {},
+      columnsByWs: {},
+      unreadRunIds: new Set(),
+      liveStatusById: {},
+      attachedCompanionsByParent: {
+        "home-pr": [{ kind: "pr", id: "pr-1", label: "PR #99" }],
+      },
+      nowMs: 10_000,
+    });
+
+    const card = snap.byColumn.ready[0];
+    expect(card.id).toBe("home-pr");
+    expect(card.subItems).toHaveLength(1);
+    expect(card.subItems[0].kind).toBe("pr");
+    expect(card.subItems[0].label).toBe("PR #99");
+
+    const stepRight = stepPeekRail(card.subItems, "parent", null, "right");
+    expect(stepRight?.focusSlot).toBe("companion");
+    expect(stepRight?.companion?.kind).toBe("pr");
+    expect(stepRight?.companion?.id).toBe("pr-1");
+  });
+
   test("anchors an unread card in needs_you while peeked so reading it does not yank it away", () => {
     const snap = buildKanbanBoard({
       runs: [makeRun({ id: "run-1", status: "completed" })],

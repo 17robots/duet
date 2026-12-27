@@ -465,3 +465,25 @@ export function formatAttachmentLines(attachments: ParsedAttachment[]): string {
     )
     .join("\n");
 }
+
+/**
+ * Only auto-dispatch queued follow-ups when the run is idle and finished cleanly.
+ * Cancelled, failed, or rate-limited runs pause automatic queue dispatch until
+ * the user resumes or sends a queued item manually.
+ */
+export function canAutoDispatchQueuedFollowUp(runStatus: string, isBusy: boolean): boolean {
+  if (isBusy) return false;
+  return runStatus === "completed";
+}
+
+/**
+ * Resolve the effective directory for @mention / /slash autocomplete and
+ * send-time context resolution (falling back to draftWorkspace's directory on blank chats).
+ */
+export function resolveComposerContextDir(
+  runWorktreePath?: string | null,
+  runCwd?: string | null,
+  draftDir?: string | null,
+): string {
+  return (runWorktreePath || "").trim() || (runCwd || "").trim() || (draftDir || "").trim() || ".";
+}

@@ -35,8 +35,8 @@ validate_safe_path() {
     echo "error: ${label} must not be empty" >&2
     exit 1
   fi
-  if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* || "${val}" =~ [[:cntrl:]\"\'\`\\] ]]; then
-    echo "error: ${label} contains disallowed characters (control characters, quotes, or backslashes)" >&2
+  if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* || "${val}" =~ [[:cntrl:]\"\'\`\\\%] ]]; then
+    echo "error: ${label} contains disallowed characters (control characters, quotes, backslashes, or %)" >&2
     exit 1
   fi
 }
@@ -118,7 +118,7 @@ After=network-online.target
 [Service]
 Type=simple
 UMask=0077
-WorkingDirectory="${WORKDIR}"
+WorkingDirectory=${WORKDIR}
 Environment="PATH=${SAFE_PATH}"
 ExecStart="${PREFIX}/bin/duet" serve --port ${PORT}
 Restart=on-failure

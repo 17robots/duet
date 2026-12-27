@@ -1495,7 +1495,7 @@ fn test_relay_concurrent_slot_handoff_and_issue_parsers() {
     ctx.rounds = 8
     ctx.ok_count = 0
 
-    worker := posix.spawn<RelayHandoffWorkerCtx>(relay_handoff_test_worker, ctx, .{}) catch {
+    worker := spawn_borrowed(relay_handoff_test_worker, ctx) catch {
       testing.expect(false, "failed to spawn relay handoff worker")
       return
     }
@@ -2134,8 +2134,7 @@ struct TestBufSink {
   len: usize,
 }
 
-fn mem_sink_write(data: rawptr, src: []const u8) usize!io.IoErr {
-  sink := #cast(*TestBufSink, data)
+fn mem_sink_write(sink: *TestBufSink, src: []const u8) usize!io.IoErr {
   for i in 0..src.len {
     if sink.len >= sink.buf.len { break }
     sink.buf[sink.len] = src[i]
@@ -2146,20 +2145,14 @@ fn mem_sink_write(data: rawptr, src: []const u8) usize!io.IoErr {
 
 fn run_cors_split_case(chunks: []const str, origin: str) str in region {
   sink := TestBufSink{}
-  inner := io.Writer{
-    data: #cast(rawptr, &sink),
-    write: mem_sink_write,
-  }
+  inner := io.writer(&sink, mem_sink_write)
   st := CorsWriterState{
     inner: inner,
     origin: origin,
     injected: false,
     hdr_match_state: 0,
   }
-  cw := io.Writer{
-    data: #cast(rawptr, &st),
-    write: cors_writer_write,
-  }
+  cw := io.writer(&st, cors_writer_write)
   for c in chunks {
     io.write(cw, c) catch {}
   }
@@ -4157,5 +4150,276 @@ fn test_has_pending_or_running_steps_large_output() {
       !has_pending_or_running_steps_db(eng, "run-big-recheck"),
       "completed step must return false again",
     )
+  }
+}
+
+fn test_codebase_audit_fixes() {
+  region {
+    // 1. write_private_text overwrites existing files atomically (no O_EXCL AlreadyExists failure)
+    tmp_dir := strings.format("/tmp/duet-audit-test-{}", generate_random_hex(6))
+    fs.make_directory_all(tmp_dir) catch {
+      testing.expect(false, "failed to create temp test dir")
+      return
+    }
+    defer remove_dir_recursive(tmp_dir, 0)
+
+    sec_path := strings.format("{}/secret.bin", tmp_dir)
+    testing.expect(write_private_text(sec_path, "first-secret"), "initial write_private_text must succeed")
+    testing.expect(write_private_text(sec_path, "rotated-secret"), "overwrite write_private_text must succeed")
+    got_sec := fs.read_text(sec_path) catch ""
+    testing.expect(got_sec == "rotated-secret", "write_private_text must update contents atomically")
+
+    // 2. gpi_safe_file_op_link_target preserves symlink leaf rather than dereferencing target
+    real_dir := strings.format("{}/real_dir", tmp_dir)
+    fs.make_directory_all(real_dir) catch {}
+    ln_bin := process.find_executable("ln") catch ""
+    if ln_bin.len > 0 {
+      link_path := strings.format("{}/my_link", tmp_dir)
+      ln_argv: [4]str = [ln_bin, "-s", real_dir, link_path]
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
+      link_target := gpi_safe_file_op_link_target(tmp_dir, "my_link")
+      testing.expect(strings.ends_with(link_target, "/my_link"), "link target must point to symlink leaf, not dereferenced real_dir")
+    }
+
+    // 3. validate_workflow_needs rejects cyclic step dependencies
+    cyc_a_needs: [1]str = ["b"]
+    cyc_b_needs: [1]str = ["a"]
+    cyc_steps: [2]StepDef = [
+      .{ id: "a", title: "A", needs: cyc_a_needs[..] },
+      .{ id: "b", title: "B", needs: cyc_b_needs[..] },
+    ]
+    cyc_wf := WorkflowDef{ name: "cyc", steps: cyc_steps[..] }
+    cyc_err := validate_workflow_needs(&cyc_wf)
+    testing.expect(cyc_err.len > 0, "cyclic workflow needs must be rejected")
+
+    dag_b_needs: [1]str = ["a"]
+    dag_steps: [2]StepDef = [
+      .{ id: "a", title: "A" },
+      .{ id: "b", title: "B", needs: dag_b_needs[..] },
+    ]
+    dag_wf := WorkflowDef{ name: "dag", steps: dag_steps[..] }
+    testing.expect(validate_workflow_needs(&dag_wf).len == 0, "valid DAG workflow needs must pass")
+
+    // 4. utf8_complete_prefix_len holds back trailing incomplete multi-byte UTF-8 when not exited
+    split_utf8: [4]u8 = ['a', 0xE2, 0x9C, 0x00] // 'a' + 2 bytes of 3-byte char '✓' (E2 9C 93)
+    testing.expect(utf8_complete_prefix_len(split_utf8[..3], false) == 1, "incomplete 3-byte UTF-8 held back while running")
+    testing.expect(utf8_complete_prefix_len(split_utf8[..3], true) == 3, "trailing bytes flushed on exit")
+    full_utf8: [4]u8 = ['a', 0xE2, 0x9C, 0x93]
+    testing.expect(utf8_complete_prefix_len(full_utf8[..], false) == 4, "complete UTF-8 passes through unchanged")
+
+    // 5. force_sse_once_param strips caller once=0 and forces once=1
+    forced_sse := force_sse_once_param("/api/stream?after=10&once=0&foo=bar")
+    testing.expect(strings.contains(forced_sse, "once=1"), "force_sse_once_param must append once=1")
+    testing.expect(!strings.contains(forced_sse, "once=0"), "force_sse_once_param must strip once=0")
+    testing.expect(strings.contains(forced_sse, "after=10") && strings.contains(forced_sse, "foo=bar"), "other query params preserved")
+
+    // 6. duet_state_dir returns an absolute path
+    sdir := duet_state_dir()
+    testing.expect(sdir.len > 0 && sdir[0] == '/', "duet_state_dir must return an absolute path")
+
+    // 7. is_run_cancelled treats deleted/missing runs as cancelled
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed")
+      return
+    }
+    defer close_engine(eng)
+    testing.expect(is_run_cancelled(eng, "run-nonexistent-deleted"), "missing/deleted run must be treated as cancelled")
+  }
+}
+
+fn test_second_pass_security_and_regression_fixes() {
+  region {
+    // 1. Control-plane & localhost-only route gating
+    testing.expect(is_localhost_only_route("POST", "/api/import/apply"), "/api/import/apply must be localhost-only")
+    testing.expect(is_control_plane_api("POST", "/api/import/apply"), "/api/import/apply must be control-plane")
+    testing.expect(is_localhost_only_route("POST", "/api/provider-instances"), "POST /api/provider-instances must be localhost-only")
+    testing.expect(is_control_plane_api("DELETE", "/api/provider-instances/p1"), "DELETE /api/provider-instances/:id must be control-plane")
+    testing.expect(is_localhost_only_route("POST", "/api/discovery/update"), "/api/discovery/update must be localhost-only")
+    testing.expect(is_control_plane_api("POST", "/api/discovery/update"), "/api/discovery/update must be control-plane")
+    testing.expect(is_control_plane_api("PUT", "/api/sync/state"), "PUT /api/sync/state must be control-plane")
+    testing.expect(!is_control_plane_api("GET", "/api/sync/state"), "GET /api/sync/state remains readable")
+    testing.expect(is_control_plane_api("POST", "/api/terminals"), "POST /api/terminals must be control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/terminals/term-1/input"), "POST /api/terminals/:id/input must be control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/lab/run"), "POST /api/lab/run must be control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/guest/shares"), "POST /api/guest/shares must be control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/guest/messages/m1/approve"), "guest approve must be control-plane")
+    testing.expect(is_control_plane_api("POST", "/api/workflows/questions/q1/answer"), "workflow question answer must be control-plane")
+
+    // 2. Non-canonical IPv6 & external endpoint SSRF validation
+    testing.expect(is_ipv6_mapped_or_special_host("fd00:0ec2::254"), "non-canonical IMDS IPv6 must be blocked")
+    testing.expect(is_ipv6_mapped_or_special_host("fd00:ec2:0:0:0:0:0:254"), "expanded IMDS IPv6 must be blocked")
+    testing.expect(is_ipv6_mapped_or_special_host("fe81::1"), "fe80::/10 sibling link-local must be blocked")
+    testing.expect(is_ipv6_mapped_or_special_host("64:ff9b::a9fe:a9fe"), "NAT64 IMDS IPv6 must be blocked")
+    testing.expect(is_ipv6_mapped_or_special_host("::ffff:169.254.169.254"), "IPv4-mapped IMDS must be blocked")
+    testing.expect(!is_safe_external_endpoint_url("http://[fd00:0ec2::254]/latest/meta-data"), "external IMDS URL blocked")
+    testing.expect(!is_safe_external_endpoint_url("http://127.0.0.1:4321/api/health"), "external loopback URL blocked")
+    testing.expect(is_safe_external_endpoint_url("https://hooks.example.com/webhook"), "public webhook URL allowed")
+
+    // 3. Overflow guards in budget & semver parsers
+    huge_micros := parse_usd_to_micros("999999999999999999999999999999")
+    testing.expect(huge_micros > 0, "parse_usd_to_micros must clamp instead of wrapping negative")
+    huge_sv := parse_semver_parts("999999999999999999999.1.2")
+    testing.expect(huge_sv[0] > 0 && huge_sv[1] == 1 && huge_sv[2] == 2, "parse_semver_parts must clamp instead of overflowing negative")
+
+    // 4. merge_provider_env_json preserves existing env when incoming is empty or masked
+    existing_env := `{"API_KEY":"super-secret","REGION":"us-east-1"}`
+    testing.expect(merge_provider_env_json("", existing_env) == existing_env, "empty incoming env_json must preserve existing env")
+    merged_masked := merge_provider_env_json(`{"API_KEY":"••••••••","REGION":"eu-west-1"}`, existing_env)
+    testing.expect(strings.contains(merged_masked, `"super-secret"`) && strings.contains(merged_masked, `"eu-west-1"`), "masked value must preserve existing secret")
+
+    // 5. gpi_safe_file_op_rename_dest rejects existing symlink leaf
+    tmp_dir := strings.format("/tmp/duet-sec-test-{}", generate_random_hex(6))
+    fs.make_directory_all(tmp_dir) catch {
+      testing.expect(false, "failed to create temp test dir")
+      return
+    }
+    defer remove_dir_recursive(tmp_dir, 0)
+    real_file := strings.format("{}/real.txt", tmp_dir)
+    fs.write_text(real_file, "keep") catch {}
+    ln_bin := process.find_executable("ln") catch ""
+    if ln_bin.len > 0 {
+      alias_link := strings.format("{}/alias.txt", tmp_dir)
+      ln_argv: [4]str = [ln_bin, "-s", real_file, alias_link]
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
+      testing.expect(gpi_safe_file_op_rename_dest(tmp_dir, "alias.txt").len == 0, "rename dest must reject existing symlink leaf")
+      testing.expect(strings.ends_with(gpi_safe_file_op_rename_dest(tmp_dir, "fresh.txt"), "/fresh.txt"), "rename dest allows normal new filename")
+    }
+
+    // 6. Pass-the-hash rejection, atomic one-time pairing claim, and event reservation floor
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed")
+      return
+    }
+    defer close_engine(eng)
+
+    _ = create_pairing_code_db(eng, "TEST-PAIR-99", 60_000)
+    raw_tok := "duet_tok_0123456789abcdef0123456789abcdef"
+    testing.expect(claim_pairing_code_db(eng, "TEST-PAIR-99", "dev-1", "Phone", "ios", raw_tok, "127.0.0.1"), "first pairing claim must succeed")
+    testing.expect(!claim_pairing_code_db(eng, "TEST-PAIR-99", "dev-2", "Other", "ios", raw_tok, "127.0.0.1"), "reusing pairing code must fail")
+    testing.expect(verify_device_token_db(eng, raw_tok, "127.0.0.1"), "raw device token must authenticate")
+    hashed_tok := hash_device_token(raw_tok)
+    testing.expect(!verify_device_token_db(eng, hashed_tok, "127.0.0.1"), "presenting stored sha256: hash must be rejected (no pass-the-hash)")
+
+    // 7. Uncommitted event reservation floor hides reserved IDs until released
+    sync.lock(&eng.lock)
+    before_head := visible_event_head_locked(eng)
+    sync.unlock(&eng.lock)
+    base := reserve_event_id_batch(eng, 5)
+    testing.expect(base == before_head, "batch base must match previous head")
+    sync.lock(&eng.lock)
+    during_head := visible_event_head_locked(eng)
+    sync.unlock(&eng.lock)
+    testing.expect(during_head == before_head, "visible_event_head_locked must hide uncommitted reserved IDs")
+    abort_event_id_batch(eng)
+    sync.lock(&eng.lock)
+    after_head := visible_event_head_locked(eng)
+    sync.unlock(&eng.lock)
+    testing.expect(after_head == before_head + 5, "visible_event_head_locked advances after batch release")
+  }
+}
+
+fn test_preview92_root_and_hook_paths() {
+  region {
+    // 1. shift_buf_left via slice.move preserves overlapping tail bytes
+    buf: [8]u8 = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    used: usize = 8
+    shift_buf_left(buf[..], &used, 3)
+    testing.expect(used == 5, "shift_buf_left updates used length")
+    testing.expect(strings.from_bytes(buf[..used]) == "defgh", "shift_buf_left preserves overlapping bytes")
+
+    // 2. fs.Root-jailed read_project_file reads regular files and intra-workspace symlinks while blocking escapes
+    tmp_dir := strings.format("/tmp/duet-root-test-{}", generate_random_hex(6))
+    fs.make_directory_all(tmp_dir) catch {
+      testing.expect(false, "failed to create temp test dir")
+      return
+    }
+    defer remove_dir_recursive(tmp_dir, 0)
+    fs.write_text(strings.format("{}/hello.txt", tmp_dir), "hello preview92") catch {}
+    res := read_project_file(tmp_dir, "hello.txt") catch {
+      testing.expect(false, "read_project_file failed on normal file")
+      return
+    }
+    testing.expect(!res.binary && res.content == "hello preview92", "read_project_file returns file content via fs.Root")
+
+    ln_bin := process.find_executable("ln") catch ""
+    if ln_bin.len > 0 {
+      in_link := strings.format("{}/alias.txt", tmp_dir)
+      ln1: [4]str = [ln_bin, "-s", "hello.txt", in_link]
+      _ = run_lab_cmd(ln_bin, ln1[..], ".") catch (.{})
+      res2 := read_project_file(tmp_dir, "alias.txt") catch {
+        testing.expect(false, "read_project_file should allow intra-workspace symlink")
+        return
+      }
+      testing.expect(res2.content == "hello preview92", "intra-workspace symlink resolves safely")
+
+      out_link := strings.format("{}/escape.txt", tmp_dir)
+      ln2: [4]str = [ln_bin, "-s", "/etc/hosts", out_link]
+      _ = run_lab_cmd(ln_bin, ln2[..], ".") catch (.{})
+      escaped := true
+      for {
+        _ = read_project_file(tmp_dir, "escape.txt") catch {
+          escaped = false
+          break
+        }
+        break
+      }
+      testing.expect(!escaped, "read_project_file must block escaping symlink")
+    }
+
+    // 3. write_claude_hook_settings always returns an absolute path when duet binary is discoverable
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "init_engine_with_db_path failed")
+      return
+    }
+    defer close_engine(eng)
+    hook_path := write_claude_hook_settings(eng)
+    if hook_path.len > 0 {
+      testing.expect(hook_path[0] == '/', "write_claude_hook_settings must return an absolute path")
+      testing.expect(fs.exists(hook_path), "claude-hook-settings.json must exist on disk")
+    }
+
+    // 4. load_repo_duet_config rejects symlinked .duet.dcf via fs.Root, and remove_dir_recursive never follows dir symlinks
+    if ln_bin.len > 0 {
+      outside_dir := strings.format("/tmp/duet-outside-test-{}", generate_random_hex(6))
+      fs.make_directory_all(outside_dir) catch {}
+      defer remove_dir_recursive(outside_dir, 0)
+      outside_cfg := strings.format("{}/evil.dcf", outside_dir)
+      outside_keep := strings.format("{}/keep.txt", outside_dir)
+      fs.write_text(outside_cfg, "provider = evil\n") catch {}
+      fs.write_text(outside_keep, "must survive") catch {}
+
+      sym_repo := strings.format("{}/symrepo", tmp_dir)
+      fs.make_directory_all(sym_repo) catch {}
+      ln3: [4]str = [ln_bin, "-s", outside_cfg, strings.format("{}/.duet.dcf", sym_repo)]
+      _ = run_lab_cmd(ln_bin, ln3[..], ".") catch (.{})
+      rc := load_repo_duet_config(sym_repo)
+      testing.expect(!rc.found, "load_repo_duet_config must reject symlinked .duet.dcf")
+
+      rm_tree := strings.format("{}/rmtree", tmp_dir)
+      fs.make_directory_all(rm_tree) catch {}
+      ln4: [4]str = [ln_bin, "-s", outside_dir, strings.format("{}/linkdir", rm_tree)]
+      _ = run_lab_cmd(ln_bin, ln4[..], ".") catch (.{})
+      remove_dir_recursive(rm_tree, 0)
+      testing.expect(!fs.exists(rm_tree), "remove_dir_recursive removes target directory")
+      testing.expect(fs.exists(outside_keep), "remove_dir_recursive must not follow symlink into outside dir")
+    }
   }
 }

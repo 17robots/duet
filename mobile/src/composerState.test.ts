@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  canAutoDispatchQueuedFollowUp,
   DEFAULT_FOLLOW_UP_MODE,
   editQueuedItem,
   extractContextTokens,
@@ -11,6 +12,7 @@ import {
   parseQueuedListJson,
   removeContextToken,
   reorderQueuedItem,
+  resolveComposerContextDir,
   serializePersistedComposerState,
   swapComposerRunState,
 } from "./composerState";
@@ -180,5 +182,26 @@ describe("mobile composerState", () => {
       "run-sync",
     );
     expect(parsedList.map((x) => x.id)).toEqual(["q-2"]);
+  });
+
+  test("canAutoDispatchQueuedFollowUp only dispatches on idle completed runs", () => {
+    expect(canAutoDispatchQueuedFollowUp("completed", false)).toBe(true);
+    expect(canAutoDispatchQueuedFollowUp("completed", true)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("cancelled", false)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("failed", false)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("rate_limited", false)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("running", true)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("waiting_approval", true)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("waiting_input", true)).toBe(false);
+    expect(canAutoDispatchQueuedFollowUp("", false)).toBe(false);
+  });
+
+  test("resolveComposerContextDir prefers worktree, then run cwd, then draftDir, then dot", () => {
+    expect(resolveComposerContextDir("/wt/repo", "/repo", "/draft")).toBe("/wt/repo");
+    expect(resolveComposerContextDir("", "/repo", "/draft")).toBe("/repo");
+    expect(resolveComposerContextDir("", "", "/draft/app")).toBe("/draft/app");
+    expect(resolveComposerContextDir("  ", "", "  /draft/app  ")).toBe("/draft/app");
+    expect(resolveComposerContextDir("", "", "")).toBe(".");
+    expect(resolveComposerContextDir(undefined, undefined, undefined)).toBe(".");
   });
 });

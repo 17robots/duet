@@ -283,6 +283,28 @@ describe("mobile runFilters", () => {
     expect(resEmpty.next.duet.map((p) => p.id)).toEqual(["files-1", "term-local"]);
   });
 
+  test("reconcileHostTerminalPanes does not resurrect recently closed terminals while delete is in flight", () => {
+    const prev: Record<string, WorkspacePaneItem[]> = {
+      duet: [
+        { id: "files-1", kind: "files", workspace: "duet", title: "Files · duet" },
+        { id: "term-t2", kind: "term", workspace: "duet", title: "bash · duet", terminalId: "t2" },
+      ],
+    };
+    const res = reconcileHostTerminalPanes(
+      prev,
+      [
+        { id: "t1", cwd: "/repo/duet", shell: "/usr/bin/bash" },
+        { id: "t2", cwd: "/repo/duet", shell: "/usr/bin/bash" },
+        { id: "t3", cwd: "/repo/duet", shell: "/bin/zsh" },
+      ],
+      { duet: "/repo/duet" },
+      new Set(["t1", "t2"]),
+    );
+    expect(res.changed).toBe(true);
+    expect(res.prunedPaneIds).toEqual(["term-t2"]);
+    expect(res.next.duet.map((p) => p.id)).toEqual(["files-1", "term-t3"]);
+  });
+
   test("formatAgo handles zero/negative and human durations", () => {
     const now = 10_000_000;
     expect(formatAgo(0, now)).toBe("");

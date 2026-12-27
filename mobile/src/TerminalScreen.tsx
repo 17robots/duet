@@ -49,6 +49,7 @@ export interface TerminalScreenProps {
   onCloseDrawer?: () => void;
   onPopOutToPane?: (info: TerminalInfo) => void;
   onTerminalReady?: (info: TerminalInfo) => void;
+  onTerminalClosed?: (termId: string) => void;
   onSendToChat?: (snippet: string) => void;
 }
 
@@ -69,6 +70,7 @@ export function TerminalScreen({
   onCloseDrawer,
   onPopOutToPane,
   onTerminalReady,
+  onTerminalClosed,
   onSendToChat,
 }: TerminalScreenProps) {
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -142,8 +144,14 @@ export function TerminalScreen({
   workspaceDirsRef.current = workspaceDirs;
   const initialCwdRef = useRef(initialCwd);
   initialCwdRef.current = initialCwd;
+  const initialTerminalIdRef = useRef(initialTerminalId);
+  initialTerminalIdRef.current = initialTerminalId;
   const onCloseDrawerRef = useRef(onCloseDrawer);
   onCloseDrawerRef.current = onCloseDrawer;
+  const onTerminalReadyRef = useRef(onTerminalReady);
+  onTerminalReadyRef.current = onTerminalReady;
+  const onTerminalClosedRef = useRef(onTerminalClosed);
+  onTerminalClosedRef.current = onTerminalClosed;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -299,6 +307,7 @@ export function TerminalScreen({
           setAllTerms((prev) => prev.map((t) => (t.id === info.id ? { ...t, exited: true } : t)));
           if (isDrawer && onCloseDrawerRef.current) {
             void duetApi.closeTerminal(host, info.id).catch(() => {});
+            onTerminalClosedRef.current?.(info.id);
             onCloseDrawerRef.current();
             return;
           }
@@ -363,6 +372,8 @@ export function TerminalScreen({
     const rows = Math.max(10, Math.min(60, Math.floor(targetH / 18)));
     return { cols, rows };
   }, [winWidth, winHeight, isDrawer, drawerExpanded]);
+  const computePtySizeRef = useRef(computePtySize);
+  computePtySizeRef.current = computePtySize;
 
   const startTerminal = useCallback(
     async (wsOverride?: string, sshTarget = "", cwdOverride?: string) => {
@@ -381,7 +392,7 @@ export function TerminalScreen({
         const cwd =
           (cwdOverride || "").trim() ||
           (targetWs === "home" ? "." : workspaceDirsRef.current[targetWs] || ".");
-        const { cols, rows } = computePtySize();
+        const { cols, rows } = computePtySizeRef.current();
         const info = await duetApi.createTerminal(host, cwd, cols, rows, sshTarget);
         if (!mountedRef.current || startSeqRef.current !== seq) {
           void duetApi.deleteTerminal(host, info.id).catch(() => {});
@@ -390,7 +401,7 @@ export function TerminalScreen({
         lastResizeRef.current = { id: info.id, cols, rows };
         setAllTerms((prev) => [info, ...prev.filter((t) => t.id !== info.id)]);
         attachTerminal(info, targetWs);
-        onTerminalReady?.(info);
+        onTerminalReadyRef.current?.(info);
       } catch (err) {
         if (!mountedRef.current || startSeqRef.current !== seq) return;
         setTerm(null);
@@ -403,7 +414,7 @@ export function TerminalScreen({
         }
       }
     },
-    [host, attachTerminal, computePtySize, onTerminalReady],
+    [host, attachTerminal],
   );
 
   // Reattach to existing live shell on this host, or auto-start immediately when embedded/drawer
@@ -432,8 +443,9 @@ export function TerminalScreen({
     const wantDir =
       (initialCwdRef.current || "").trim() ||
       (targetWs === "home" ? "." : workspaceDirsRef.current[targetWs] || "");
+    const wantTerminalId = initialTerminalIdRef.current;
 
-    if (embedded && !isDrawer && !initialTerminalId) {
+    if (embedded && !isDrawer && !wantTerminalId) {
       void startTerminal(targetWs, "", wantDir);
     } else {
       void duetApi
@@ -443,7 +455,7 @@ export function TerminalScreen({
           setAllTerms(list);
           const alive = list.filter((t) => !t.exited);
           const match =
-            (initialTerminalId ? alive.find((t) => t.id === initialTerminalId) : undefined) ??
+            (wantTerminalId ? alive.find((t) => t.id === wantTerminalId) : undefined) ??
             (wantDir ? alive.find((t) => t.cwd === wantDir) : undefined) ??
             (!embedded && !isDrawer ? alive[alive.length - 1] : undefined);
           if (match) {
@@ -453,7 +465,7 @@ export function TerminalScreen({
                 (match.cwd === "." ? "home" : targetWs);
             setSelectedWs(matchedWs);
             attachTerminal(match, matchedWs);
-            onTerminalReady?.(match);
+            onTerminalReadyRef.current?.(match);
             return;
           }
           if (embedded || isDrawer) {
@@ -492,7 +504,7 @@ export function TerminalScreen({
       }
       pendingChunksRef.current = "";
     };
-  }, [host, initialWorkspace, initialCwd, initialTerminalId, embedded, isDrawer, attachTerminal, startTerminal]);
+  }, [host, initialWorkspace, initialCwd, embedded, isDrawer, attachTerminal, startTerminal]);
 
   // Auto-resize host PTY to match viewport
   useEffect(() => {
@@ -571,6 +583,7 @@ export function TerminalScreen({
     setErrMsg("");
     setActionsOpen(false);
     setAllTerms((prev) => prev.filter((t) => t.id !== id));
+    onTerminalClosedRef.current?.(id);
     await duetApi.deleteTerminal(host, id).catch(() => {});
   };
 
@@ -739,6 +752,7 @@ export function TerminalScreen({
                       workspaces.find((w) => workspaceDirs[w] && workspaceDirs[w] === t.cwd) ||
                       selectedWs;
                     attachTerminal(t, matchedWs);
+                    onTerminalReadyRef.current?.(t);
                   }}
                   style={[
                     styles.tabPill,
@@ -918,7 +932,13 @@ export function TerminalScreen({
               <Pressable
                 onPress={() => {
                   setActionsOpen(false);
-                  void startTerminal(selectedWs, "", initialCwd || term?.cwd);
+                  const oldId = term?.id;
+                  const targetCwd = initialCwd || term?.cwd;
+                  if (oldId) {
+                    setAllTerms((prev) => prev.filter((t) => t.id !== oldId));
+                    void duetApi.deleteTerminal(host, oldId).catch(() => {});
+                  }
+                  void startTerminal(selectedWs, "", targetCwd);
                 }}
                 style={[styles.trayChip, { borderColor: theme.border, backgroundColor: theme.bg }]}
               >

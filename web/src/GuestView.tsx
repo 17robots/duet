@@ -1,5 +1,5 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
-import { api, getApiTarget } from "./api";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { api, getApiTarget, setApiTarget } from "./api";
 import { IconCheck, IconGlobe, ProviderIcon } from "./icons";
 import { formatTimePref, t } from "./i18n";
 import type {
@@ -47,20 +47,35 @@ export function GuestShareModal(props: GuestShareModalProps) {
   const [revokingToken, setRevokingToken] = createSignal("");
   const [errorMsg, setErrorMsg] = createSignal("");
 
+  let refreshSeq = 0;
+  let copyResetTimer: number | undefined;
+
+  onCleanup(() => {
+    refreshSeq += 1;
+    if (copyResetTimer !== undefined) {
+      window.clearTimeout(copyResetTimer);
+      copyResetTimer = undefined;
+    }
+  });
+
   const refresh = async (silent = false) => {
-    if (!props.runId) return;
+    const targetRunId = props.runId;
+    if (!targetRunId || !props.open) return;
+    const seq = ++refreshSeq;
     if (!silent) setLoading(true);
     setErrorMsg("");
     try {
-      const res = await api.guestSharesList(props.runId);
+      const res = await api.guestSharesList(targetRunId);
+      if (seq !== refreshSeq || props.runId !== targetRunId || !props.open) return;
       setShares(res.shares ?? []);
       setPending((res.pending_messages ?? []).filter((m) => m.status === "pending" || !m.status));
     } catch (err) {
+      if (seq !== refreshSeq || props.runId !== targetRunId || !props.open) return;
       if (!silent) {
         setErrorMsg(err instanceof Error ? err.message : "Failed to load guest shares");
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === refreshSeq) setLoading(false);
     }
   };
 
@@ -107,7 +122,9 @@ export function GuestShareModal(props: GuestShareModalProps) {
     if (ok) {
       setCopiedToken(token);
       props.onToast?.("Copied guest share URL");
-      window.setTimeout(() => {
+      if (copyResetTimer !== undefined) window.clearTimeout(copyResetTimer);
+      copyResetTimer = window.setTimeout(() => {
+        copyResetTimer = undefined;
         setCopiedToken((prev) => (prev === token ? "" : prev));
       }, 2000);
     }
@@ -148,6 +165,7 @@ export function GuestShareModal(props: GuestShareModalProps) {
       };
       window.addEventListener("keydown", onKey);
       return () => {
+        refreshSeq += 1;
         window.clearInterval(timer);
         window.removeEventListener("keydown", onKey);
       };
@@ -398,6 +416,19 @@ function loadGuestName(): string {
 }
 
 export function GuestThreadPage(props: GuestThreadPageProps) {
+  if (typeof window !== "undefined" && !getApiTarget()) {
+    const relayMatch = /^\/m\/([^/]+)(?:\/|$)/.exec(window.location.pathname || "");
+    if (relayMatch?.[1]) {
+      const machineId = relayMatch[1];
+      setApiTarget({
+        id: machineId,
+        name: machineId,
+        url: `${window.location.origin}/m/${machineId}`,
+        token: "",
+      });
+    }
+  }
+
   const [detail, setDetail] = createSignal<RunDetailResponse | null>(null);
   const [allowMessages, setAllowMessages] = createSignal(false);
   const [revoked, setRevoked] = createSignal(false);

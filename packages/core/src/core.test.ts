@@ -360,6 +360,60 @@ describe("@duet/core api", () => {
     expect(calls[5].path).toContain("/api/prs/21/full?dir=%2Ftmp%2Frepo&skip_stack=1");
   });
 
+  test("createCoreApi preserves extra_args, env_json, and schedule webhook_secret semantics", async () => {
+    const calls: Array<{ path: string; opts?: CoreRequestOptions }> = [];
+    const transport = async <T>(path: string, opts?: CoreRequestOptions): Promise<T> => {
+      calls.push({ path, opts });
+      return { ok: true } as T;
+    };
+    const api = createCoreApi(transport);
+
+    // providerUpsert omits extra_args & replace_extra_args when not supplied
+    await api.providerUpsert({ id: "codex", label: "Codex", kind: "codex-cli", command: "codex" });
+    const upsertOmitBody = calls[0].opts?.body as Record<string, unknown>;
+    expect("extra_args" in upsertOmitBody).toBe(false);
+    expect("replace_extra_args" in upsertOmitBody).toBe(false);
+
+    // providerUpsert includes extra_args & replace_extra_args: true when explicitly supplied
+    await api.providerUpsert({
+      id: "codex",
+      label: "Codex",
+      kind: "codex-cli",
+      extra_args: ["--full-auto"],
+    });
+    const upsertSetBody = calls[1].opts?.body as Record<string, unknown>;
+    expect(upsertSetBody.extra_args).toEqual(["--full-auto"]);
+    expect(upsertSetBody.replace_extra_args).toBe(true);
+
+    // providerInstancesUpsert sends "" (not "{}") when env_json is omitted
+    await api.providerInstancesUpsert({ driver: "codex", display_name: "Work Codex" });
+    const instOmitBody = calls[2].opts?.body as Record<string, unknown>;
+    expect(instOmitBody.env_json).toBe("");
+
+    await api.providerInstancesUpsert({
+      driver: "codex",
+      display_name: "Work Codex",
+      env_json: '{"FOO":"bar"}',
+    });
+    const instSetBody = calls[3].opts?.body as Record<string, unknown>;
+    expect(instSetBody.env_json).toBe('{"FOO":"bar"}');
+
+    // scheduleUpdate omits clear_webhook_secret by default and includes it when true
+    await api.scheduleUpdate("sch-1", { name: "Test", prompt: "ping", webhook_secret: "" });
+    const schKeepBody = calls[4].opts?.body as Record<string, unknown>;
+    expect(schKeepBody.webhook_secret).toBe("");
+    expect("clear_webhook_secret" in schKeepBody).toBe(false);
+
+    await api.scheduleUpdate("sch-1", {
+      name: "Test",
+      prompt: "ping",
+      webhook_secret: "",
+      clear_webhook_secret: true,
+    });
+    const schClearBody = calls[5].opts?.body as Record<string, unknown>;
+    expect(schClearBody.clear_webhook_secret).toBe(true);
+  });
+
   test("summarizeActivityNatural, formatFriendlyToolSummary, and formatClockTime format T3 work summaries", async () => {
     const { summarizeActivityNatural, formatFriendlyToolSummary, formatClockTime } = await import("./activity");
     expect(

@@ -26,9 +26,20 @@ export function UsagePanel({ host }: { host: PairedHost }) {
   const [priceIn, setPriceIn] = useState("");
   const [priceOut, setPriceOut] = useState("");
   const [priceSavedMsg, setPriceSavedMsg] = useState("");
+  const [priceErr, setPriceErr] = useState("");
+  const [savingPricing, setSavingPricing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const savingPricingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(
     async (p: "24h" | "7d" | "30d") => {
@@ -41,19 +52,62 @@ export function UsagePanel({ host }: { host: PairedHost }) {
           duetApi.analyticsGet(host).catch(() => null),
           duetApi.budgetStatus(host).catch(() => null),
         ]);
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setData(res);
         setAnalytics(ana);
         setBudget(bud);
       } catch (e) {
-        if (reqId !== reqIdRef.current) return;
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
         setErr(e instanceof Error ? e.message : "Could not load usage");
       } finally {
-        if (reqId === reqIdRef.current) setLoading(false);
+        if (mountedRef.current && reqId === reqIdRef.current) setLoading(false);
       }
     },
     [host],
   );
+
+  const handleSavePricing = async () => {
+    if (savingPricingRef.current) return;
+    const modelId = priceModel.trim();
+    if (!modelId) {
+      setPriceErr("Enter a model ID.");
+      setPriceSavedMsg("");
+      return;
+    }
+    const rawIn = priceIn.trim();
+    const rawOut = priceOut.trim();
+    const inVal = rawIn === "" ? NaN : Number(rawIn);
+    const outVal = rawOut === "" ? NaN : Number(rawOut);
+    if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+      setPriceErr("Enter valid non-negative numbers for input and output $/1M.");
+      setPriceSavedMsg("");
+      return;
+    }
+    savingPricingRef.current = true;
+    setSavingPricing(true);
+    setPriceErr("");
+    setPriceSavedMsg("");
+    try {
+      await duetApi.usagePricingSave(host, {
+        model_id: modelId,
+        input_per_m: inVal,
+        output_per_m: outVal,
+      });
+      if (!mountedRef.current) return;
+      setPriceSavedMsg(`Saved pricing for ${modelId}`);
+      setPriceModel("");
+      setPriceIn("");
+      setPriceOut("");
+      void load(period);
+    } catch (e) {
+      if (mountedRef.current) {
+        setPriceErr(e instanceof Error ? e.message : "Save pricing failed");
+      }
+    } finally {
+      savingPricingRef.current = false;
+      if (mountedRef.current) setSavingPricing(false);
+    }
+  };
 
   useEffect(() => {
     void load(period);
@@ -368,28 +422,22 @@ export function UsagePanel({ host }: { host: PairedHost }) {
                 onChangeText={setPriceOut}
               />
               <Pressable
-                onPress={() => {
-                  if (!priceModel.trim()) return;
-                  void duetApi
-                    .usagePricingSave(host, {
-                      model_id: priceModel.trim(),
-                      input_per_m: Number(priceIn) || 0,
-                      output_per_m: Number(priceOut) || 0,
-                    })
-                    .then(() => {
-                      setPriceSavedMsg(`Saved pricing for ${priceModel.trim()}`);
-                      setPriceModel("");
-                      setPriceIn("");
-                      setPriceOut("");
-                      void load(period);
-                    })
-                    .catch((e) => setErr(e instanceof Error ? e.message : "Save pricing failed"));
+                disabled={savingPricing}
+                onPress={() => void handleSavePricing()}
+                style={{
+                  backgroundColor: theme.accent,
+                  borderRadius: 8,
+                  paddingHorizontal: 12,
+                  justifyContent: "center",
+                  opacity: savingPricing ? 0.55 : 1,
                 }}
-                style={{ backgroundColor: theme.accent, borderRadius: 8, paddingHorizontal: 12, justifyContent: "center" }}
               >
-                <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: "700" }}>Save</Text>
+                <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: "700" }}>
+                  {savingPricing ? "Saving…" : "Save"}
+                </Text>
               </Pressable>
             </View>
+            {priceErr ? <Text style={{ color: theme.err, fontSize: 11.5 }}>{priceErr}</Text> : null}
             {priceSavedMsg ? <Text style={{ color: theme.ok, fontSize: 11.5 }}>{priceSavedMsg}</Text> : null}
           </View>
 

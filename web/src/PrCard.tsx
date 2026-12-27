@@ -12,7 +12,7 @@ import {
   type PrReference,
   type PrStateKind,
 } from "@duet/core/pr";
-import { api } from "./api";
+import { api, onApiTargetChange } from "./api";
 import { IconGitPr } from "./icons";
 import { Spinner } from "./PrShared";
 import type { PrInspectResponse } from "./types";
@@ -55,6 +55,14 @@ interface PrCacheEntry {
 const prCache = new Map<string, PrCacheEntry>();
 const prInFlight = new Map<string, Promise<PrInspectResponse | null>>();
 const [prCacheTick, setPrCacheTick] = createSignal(0);
+let prCacheEpoch = 0;
+
+onApiTargetChange(() => {
+  prCacheEpoch += 1;
+  prCache.clear();
+  prInFlight.clear();
+  setPrCacheTick((v) => v + 1);
+});
 
 const PR_CACHE_TTL_MS = 45_000;
 const PR_CACHE_MAX_ENTRIES = 128;
@@ -205,6 +213,7 @@ export async function fetchPrInspectCached(
   const pending = prInFlight.get(inflightKey);
   if (pending) return pending;
 
+  const epoch = prCacheEpoch;
   const p = api
     .prInspect({
       url: ref.url,
@@ -214,6 +223,7 @@ export async function fetchPrInspectCached(
       logs: wantLogs,
     })
     .then((res) => {
+      if (epoch !== prCacheEpoch) return null;
       if (res && res.ok) {
         const prev = prCache.get(key)?.data;
         const merged: PrInspectResponse = {
@@ -229,7 +239,9 @@ export async function fetchPrInspectCached(
     })
     .catch(() => null)
     .finally(() => {
-      prInFlight.delete(inflightKey);
+      if (prInFlight.get(inflightKey) === p) {
+        prInFlight.delete(inflightKey);
+      }
     });
 
   prInFlight.set(inflightKey, p);

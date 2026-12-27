@@ -35,12 +35,14 @@ export function AppModalsDock() {
   };
 
   const openSettings = (tab: SettingsTabId) => {
+    app.setSettingsFocusWorkspace("");
     app.setSettingsTab(tab);
     app.setSettingsOpen(true);
   };
 
   const closeSettings = () => {
     app.setSettingsOpen(false);
+    app.setSettingsFocusWorkspace("");
     app.refreshBudgetStatus();
   };
 
@@ -188,21 +190,6 @@ export function AppModalsDock() {
         )}
       </Show>
 
-      <Show when={app.projectCreatorOpen()}>
-        <Loading fallback={null}>
-          <ProjectCreatorModal
-            open={app.projectCreatorOpen()}
-            initialTab={app.projectCreatorTab()}
-            workspaces={app.workspaces()}
-            workspaceDirs={app.workspaceDirs()}
-            onClose={() => app.setProjectCreatorOpen(false)}
-            onOpenProject={(name, dir) => app.createAndSwitchWorkspace(name, dir)}
-            onSwitchWorkspace={(ws) => app.goToWorkspace(ws)}
-            onOpenImport={() => app.openImportModal("projects")}
-          />
-        </Loading>
-      </Show>
-
       <Show when={app.importModalOpen()}>
         <Loading fallback={null}>
           <ImportModal
@@ -245,6 +232,7 @@ export function AppModalsDock() {
           <SettingsModal
             open={app.settingsOpen()}
             initialTab={app.settingsTab()}
+            focusWorkspace={app.settingsFocusWorkspace()}
             providers={app.providers()}
             defaultProvider={app.defaultProvider()}
             workspaces={app.workspaces()}
@@ -253,6 +241,9 @@ export function AppModalsDock() {
             appearance={app.appearance()}
             notifyEnabled={app.notifyEnabled()}
             onOpenImport={(cat) => app.openImportModal(cat)}
+            onOpenProjectCreator={(tab, onSelectWorkspace) =>
+              app.openProjectCreator(tab ?? "open", onSelectWorkspace ? { onSelectWorkspace } : undefined)
+            }
             onOpenThemeEditor={() => {
               closeSettings();
               app.setThemeEditorOpen(true);
@@ -272,6 +263,7 @@ export function AppModalsDock() {
             onClose={closeSettings}
             onSetWorkspaceDir={(ws, dir) => app.setWorkspaceDirs((prev) => ({ ...prev, [ws]: dir }))}
             onCreateWorkspace={(name, dir) => app.createAndSwitchWorkspace(name, dir)}
+            onRenameWorkspace={(oldWs, nextName) => app.renameWorkspace(oldWs, nextName)}
             onRemoveWorkspace={(ws) => app.removeWorkspace(ws)}
             onMoveWorkspaceOrder={(ws, delta) => app.moveWorkspaceOrder(ws, delta)}
             onUpdateKeybind={(action, chord) => app.updateKeybind(action, chord)}
@@ -350,6 +342,23 @@ export function AppModalsDock() {
       </Show>
 
       {/* Usage & Rate-Limits Dashboard */}
+      <Show when={app.projectCreatorOpen()}>
+        <Loading fallback={null}>
+          <ProjectCreatorModal
+            open={app.projectCreatorOpen()}
+            initialTab={app.projectCreatorTab()}
+            initialQuery={app.projectCreatorInitialQuery()}
+            selectMode={app.projectCreatorSelectMode()}
+            workspaces={app.workspaces()}
+            workspaceDirs={app.workspaceDirs()}
+            onClose={app.closeProjectCreator}
+            onOpenProject={app.handleProjectCreatorOpenProject}
+            onSwitchWorkspace={app.handleProjectCreatorSwitchWorkspace}
+            onOpenImport={() => app.openImportModal("projects")}
+          />
+        </Loading>
+      </Show>
+
       <Show when={app.usageDashOpen()}>
         <Loading fallback={null}>
           <UsageDashboardModal
