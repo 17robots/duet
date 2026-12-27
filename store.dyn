@@ -615,17 +615,169 @@ fn init_engine_with_db_path(
   return try init_engine_with_opts(config_path, providers_schema, workflow_schema, web_dir, db_path_override, true)
 }
 
-fn another_duet_serve_alive() bool {
+fn serve_pid_path_for_db(db_path: str) str in region {
+  trimmed := strings.trim(db_path)
+  if trimmed.len == 0 || trimmed == ":memory:" { return "" }
+  return strings.format("{}.serve.pid", trimmed)
+}
+
+fn resolve_abs_db_path(db_path: str) str in region {
+  trimmed := strings.trim(db_path)
+  if trimmed.len == 0 || trimmed == ":memory:" { return "" }
+  if strings.starts_with(trimmed, "/") { return trimmed }
+  rel := trimmed
+  if strings.starts_with(rel, "./") { rel = rel[2..] }
+  cwd := strings.trim(fs.read_link("/proc/self/cwd") catch "")
+  if cwd.len == 0 { return rel }
+  return strings.format("{}/{}", cwd, rel)
+}
+
+fn is_numeric_ascii(s: str) bool {
+  if s.len == 0 { return false }
+  for i in 0..s.len {
+    if s[i] < '0' || s[i] > '9' { return false }
+  }
+  return true
+}
+
+fn pid_is_other_duet_serve(pid_text: str, self_pid: str) bool {
+  if pid_text.len == 0 || !is_numeric_ascii(pid_text) { return false }
+  if self_pid.len > 0 && pid_text == self_pid { return false }
   region {
-    raw := strings.trim(read_text_capped(".duet/serve.pid", 64) catch "")
-    if raw.len == 0 { return false }
-    pid := parse.value<u64>(raw) catch 0
-    if pid == 0 { return false }
-    self_pid := strings.trim(fs.read_link("/proc/self") catch "")
-    if self_pid.len > 0 && self_pid == raw { return false }
-    cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid), 512) catch ""
+    cmdline := read_text_capped(strings.format("/proc/{}/cmdline", pid_text), 512) catch ""
     if cmdline.len == 0 { return false }
     return strings.contains(cmdline, "duet") && strings.contains(cmdline, "serve")
+  }
+}
+
+fn pid_file_has_live_duet_serve(pid_path: str, self_pid: str) bool {
+  if pid_path.len == 0 { return false }
+  region {
+    raw := strings.trim(read_text_capped(pid_path, 64) catch "")
+    return pid_is_other_duet_serve(raw, self_pid)
+  }
+}
+
+fn pid_holds_db_path(pid_text: str, abs_db_path: str, rel_db: bool, self_cwd: str) bool {
+  region {
+    fd_dir := strings.format("/proc/{}/fd", pid_text)
+    entries := fs.list(fd_dir) catch {
+      if rel_db && self_cwd.len > 0 {
+        other_cwd := strings.trim(fs.read_link(strings.format("/proc/{}/cwd", pid_text)) catch "")
+        return other_cwd.len > 0 && other_cwd == self_cwd
+      }
+      return false
+    }
+    wal_path := strings.format("{}-wal", abs_db_path)
+    shm_path := strings.format("{}-shm", abs_db_path)
+    for ent in entries {
+      region fd_scratch {
+        target := fs.read_link(strings.format("{}/{}", fd_dir, ent.name)) catch ""
+        if target == abs_db_path || target == wal_path || target == shm_path {
+          return true
+        }
+      }
+    }
+    return false
+  }
+}
+
+fn another_duet_serve_alive(db_path: str) bool {
+  trimmed := strings.trim(db_path)
+  if trimmed.len == 0 || trimmed == ":memory:" { return false }
+  region {
+    self_pid := strings.trim(fs.read_link("/proc/self") catch "")
+    db_pid_path := serve_pid_path_for_db(trimmed)
+    if pid_file_has_live_duet_serve(db_pid_path, self_pid) { return true }
+    if trimmed == ".duet/duet.sqlite3" || strings.ends_with(trimmed, "/.duet/duet.sqlite3") {
+      if pid_file_has_live_duet_serve(".duet/serve.pid", self_pid) { return true }
+    }
+    abs_db := resolve_abs_db_path(trimmed)
+    if abs_db.len == 0 { return false }
+    rel_db := !strings.starts_with(trimmed, "/")
+    self_cwd := strings.trim(fs.read_link("/proc/self/cwd") catch "")
+    proc_entries := fs.list("/proc") catch { return false }
+    for ent in proc_entries {
+      if !is_numeric_ascii(ent.name) { continue }
+      if !pid_is_other_duet_serve(ent.name, self_pid) { continue }
+      if pid_holds_db_path(ent.name, abs_db, rel_db, self_cwd) { return true }
+    }
+    return false
+  }
+}
+
+fn run_startup_orphan_recovery_sql(db: sqlite.Database) {
+  schema_buf: [2048]u8
+  sq_execute(
+    db,
+    "UPDATE run_steps SET status = 'failed', error = 'Interrupted by server restart — click Retry to continue' WHERE status = 'running';",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'waiting_input');",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending' AND id NOT LIKE 't3prm_%';",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+    schema_buf[..],
+  ) catch {}
+  // Reconcile any previously failed runs whose latest follow-up message succeeded.
+  sq_execute(
+    db,
+    `UPDATE runs SET status = 'completed', error = ''
+     WHERE status = 'failed'
+       AND EXISTS (
+         SELECT 1 FROM run_steps s
+         WHERE s.run_id = runs.id
+           AND s.seq = (SELECT MAX(s2.seq) FROM run_steps s2 WHERE s2.run_id = runs.id)
+           AND s.step_id LIKE 'steer_%'
+           AND s.status = 'completed'
+       );`,
+    schema_buf[..],
+  ) catch {}
+
+  // Storage hygiene: prune persisted streaming token chunks from finished runs and historical sync noise.
+  sq_execute(
+    db,
+    "DELETE FROM events WHERE kind = 'chunk' AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "DELETE FROM events WHERE kind = 'run_synced';",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "DELETE FROM events WHERE kind = 'queued_updated';",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(
+    db,
+    "DELETE FROM events WHERE kind = 'sync_state' AND id NOT IN (SELECT id FROM events WHERE kind = 'sync_state' ORDER BY id DESC LIMIT 1);",
+    schema_buf[..],
+  ) catch {}
+  sq_execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
+}
+
+fn recover_orphaned_runs_if_owner(eng: *Engine) bool {
+  region {
+    cfg := eng_config_clone(eng)
+    db_path := cfg.database
+    if db_path != ":memory:" && another_duet_serve_alive(db_path) {
+      return false
+    }
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    run_startup_orphan_recovery_sql(eng.db)
+    return true
   }
 }
 
@@ -1162,65 +1314,9 @@ fn init_engine_with_opts(
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_del AFTER DELETE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   // Startup crash recovery: only run when starting the primary `duet serve` daemon (or in-memory tests),
   // NEVER when invoking CLI subcommands (`duet providers`, `duet run`, etc.) while `duet serve` is live.
-  should_recover := recover_orphans && (db_path == ":memory:" || !another_duet_serve_alive())
+  should_recover := recover_orphans && (db_path == ":memory:" || !another_duet_serve_alive(db_path))
   if should_recover {
-    sq_execute(
-      db,
-      "UPDATE run_steps SET status = 'failed', error = 'Interrupted by server restart — click Retry to continue' WHERE status = 'running';",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "UPDATE runs SET status = 'failed', error = 'Interrupted by server restart' WHERE status IN ('running', 'waiting_input');",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "UPDATE run_prompts SET status = 'dismissed' WHERE status = 'pending' AND id NOT LIKE 't3prm_%';",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "UPDATE run_steps SET status = 'cancelled', error = 'Interrupted by server restart' WHERE status IN ('running', 'pending') AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
-      schema_buf[..],
-    ) catch {}
-    // Reconcile any previously failed runs whose latest follow-up message succeeded.
-    sq_execute(
-      db,
-      `UPDATE runs SET status = 'completed', error = ''
-       WHERE status = 'failed'
-         AND EXISTS (
-           SELECT 1 FROM run_steps s
-           WHERE s.run_id = runs.id
-             AND s.seq = (SELECT MAX(s2.seq) FROM run_steps s2 WHERE s2.run_id = runs.id)
-             AND s.step_id LIKE 'steer_%'
-             AND s.status = 'completed'
-         );`,
-      schema_buf[..],
-    ) catch {}
-
-    // Storage hygiene: prune persisted streaming token chunks from finished runs and historical sync noise.
-    sq_execute(
-      db,
-      "DELETE FROM events WHERE kind = 'chunk' AND run_id IN (SELECT id FROM runs WHERE status != 'running');",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "DELETE FROM events WHERE kind = 'run_synced';",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "DELETE FROM events WHERE kind = 'queued_updated';",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(
-      db,
-      "DELETE FROM events WHERE kind = 'sync_state' AND id NOT IN (SELECT id FROM events WHERE kind = 'sync_state' ORDER BY id DESC LIMIT 1);",
-      schema_buf[..],
-    ) catch {}
-    sq_execute(db, "PRAGMA optimize; PRAGMA shrink_memory;", schema_buf[..]) catch {}
+    run_startup_orphan_recovery_sql(db)
   }
 
   eng := #alloc(Engine)
@@ -1642,6 +1738,19 @@ fn kill_run_children(eng: *Engine, run_id: str) {
       process.terminate_tree(slot.child) catch {
         process.terminate(slot.child) catch {}
       }
+    }
+  }
+}
+
+fn kill_step_children(eng: *Engine, run_id: str, step_id: str) {
+  sync.lock(&eng.lock)
+  defer sync.unlock(&eng.lock)
+  for *slot in eng.children[..] {
+    if !slot.active || slot.child == nil { continue }
+    if strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) != run_id { continue }
+    if step_id.len > 0 && strings.from_bytes(slot.step_id_buf[..slot.step_id_len]) != step_id { continue }
+    process.terminate_tree(slot.child) catch {
+      process.terminate(slot.child) catch {}
     }
   }
 }

@@ -5101,7 +5101,6 @@ function DuetMobileInner() {
                 void handleReopenRun(run);
               }}
               onNewThread={(ws) => startBlankChat(ws)}
-              onSwitchToStrip={() => setHomeViewModeValue("strip", true)}
               scrollLocked={wsDeckOpen}
               onSuppressStageHold={suppressStageSingleHold}
               dockScrollHidden={boardDockHidden}

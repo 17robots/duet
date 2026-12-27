@@ -379,6 +379,17 @@ struct TerminalExitEvent {
   code: u32,
 }
 
+struct TerminalMuxChunkEvent {
+  id: str,
+  cursor: u64,
+  data: str,
+}
+
+struct TerminalMuxExitEvent {
+  id: str,
+  code: u32,
+}
+
 struct TerminalReadResponse {
   id: str,
   cursor: u64,

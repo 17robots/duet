@@ -464,7 +464,6 @@ export interface HomeKanbanScreenProps {
   onWakeRun: (run: RunRecord) => void;
   onReopenRun: (run: RunRecord) => void;
   onNewThread: (ws?: string) => void;
-  onSwitchToStrip: () => void;
   scrollLocked?: boolean;
   onSuppressStageHold?: () => void;
   dockScrollHidden?: boolean;
@@ -490,7 +489,6 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
   onWakeRun,
   onReopenRun,
   onNewThread,
-  onSwitchToStrip,
   scrollLocked = false,
   onSuppressStageHold,
   dockScrollHidden = false,
@@ -795,28 +793,6 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
         </Pressable>
 
         <View style={styles.headerRight}>
-          <View
-            style={[
-              styles.modeSwitch,
-              { borderColor: theme.border, backgroundColor: theme.bgCard },
-            ]}
-          >
-            <Pressable
-              style={styles.modeBtn}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onSwitchToStrip();
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Switch Home to Row mode"
-            >
-              <Text style={[styles.modeTxt, { color: theme.textMuted }]}>Row</Text>
-            </Pressable>
-            <View style={[styles.modeBtn, { backgroundColor: theme.bgElevated }]}>
-              <Text style={[styles.modeTxt, { color: theme.text, fontWeight: "700" }]}>Board</Text>
-            </View>
-          </View>
-
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
@@ -1221,22 +1197,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-  },
-  modeSwitch: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderRadius: 9,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: 2,
-  },
-  modeBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 7,
-  },
-  modeTxt: {
-    fontSize: 11.5,
-    fontWeight: "600",
   },
   hdrIconBtn: {
     width: 30,

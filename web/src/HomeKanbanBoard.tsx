@@ -17,6 +17,7 @@ import {
   parseKanbanCommand,
   workspaceAccentIndex,
 } from "./homeKanban";
+import { preloadXtermRuntime } from "./xtermRuntime";
 import {
   IconBranch,
   IconCheck,
@@ -77,6 +78,7 @@ export interface HomeKanbanBoardProps {
   onCloseCompanion: (destroy?: boolean) => void;
   onDetachCompanion: (parentId: string, kind: KanbanSubItemKind, id: string) => void;
   onSpawnCompanion: (kind: "side" | "term" | "diff" | "files") => void;
+  onPreloadTerminal?: () => void;
   onCardContextMenu: (e: MouseEvent, card: KanbanCard) => void;
   onWorkspaceContextMenu?: (e: MouseEvent, ws: string) => void;
   onOpenWorkspaceSettings?: (ws?: string) => void;
@@ -214,6 +216,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const [groupByWs, setGroupByWs] = createSignal(readBoolPref(HOME_BOARD_GROUP_WS_KEY, false));
   const [doneLimit, setDoneLimit] = createSignal(25);
   const [peekWidthPx, setPeekWidthPx] = createSignal<number | null>(null);
+  const [peekSplitWidthPx, setPeekSplitWidthPx] = createSignal<number | null>(null);
   const [peekWide, setPeekWide] = createSignal(false);
   const [peekResizing, setPeekResizing] = createSignal(false);
   const [displayedTarget, setDisplayedTarget] = createSignal<BoardPeekTarget | null>(
@@ -886,17 +889,19 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     const startX = e.clientX;
     const rootW = rootRef?.getBoundingClientRect().width ?? window.innerWidth;
     const hasSplit = Boolean(props.peekCompanion);
+    const activeSavedW = hasSplit ? peekSplitWidthPx() : peekWidthPx();
     const startW =
-      peekWidthPx() ?? Math.round(rootW * (hasSplit ? 0.72 : peekWide() ? 0.62 : 0.46));
+      activeSavedW ?? Math.round(rootW * (hasSplit ? 0.72 : peekWide() ? 0.62 : 0.46));
     const prevSelect = document.body.style.userSelect;
     document.body.style.userSelect = "none";
     setPeekResizing(true);
 
     const onMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const minW = hasSplit ? 580 : 360;
-      const next = Math.max(minW, Math.min(Math.round(rootW * 0.86), startW + delta));
-      setPeekWidthPx(next);
+      const minW = hasSplit ? 620 : 360;
+      const next = Math.max(minW, Math.min(Math.round(rootW * 0.88), startW + delta));
+      if (hasSplit) setPeekSplitWidthPx(next);
+      else setPeekWidthPx(next);
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove, true);
@@ -1876,10 +1881,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
           };
           const subItems = () => card()?.subItems ?? [];
           const hasSplit = () => Boolean(displayedCompanion());
-          const drawerStyle = () =>
-            peekWidthPx()
-              ? { width: `${peekWidthPx()}px` }
-              : undefined;
+          const drawerStyle = () => {
+            const w = hasSplit() ? peekSplitWidthPx() : peekWidthPx();
+            return w ? { width: `${w}px` } : undefined;
+          };
 
           return (
             <aside
@@ -1898,7 +1903,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                 class="kb-peek-resize-handle"
                 title="Drag to resize peek drawer · Double-click to reset"
                 onPointerDown={startPeekResize}
-                onDblClick={() => setPeekWidthPx(null)}
+                onDblClick={() => {
+                  if (hasSplit()) setPeekSplitWidthPx(null);
+                  else setPeekWidthPx(null);
+                }}
               />
               <header class="kb-peek-bar">
                 <div class="kb-peek-bar-left">
@@ -2051,6 +2059,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                         type="button"
                         class="kb-peek-btn icon"
                         title="Terminal in split peek (Alt+T)"
+                        onPointerEnter={() => {
+                          if (props.onPreloadTerminal) props.onPreloadTerminal();
+                          else void preloadXtermRuntime();
+                        }}
                         onClick={() => props.onSpawnCompanion("term")}
                       >
                         <IconTerminal size={12} />
@@ -2125,6 +2137,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                     title={peekWide() ? "Standard peek width" : "Wider peek"}
                     onClick={() => {
                       setPeekWidthPx(null);
+                      setPeekSplitWidthPx(null);
                       setPeekWide((v) => !v);
                     }}
                   >

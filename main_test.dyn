@@ -1256,6 +1256,13 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     sync.lock(&eng.term_lock)
     eng.terminals[0].active = false
     sync.unlock(&eng.term_lock)
+
+    // 4. Multiplexed terminal SSE events marshal cleanly and /api/terminals/stream is allowed for SSE token query
+    mux_data := json.marshal<TerminalMuxChunkEvent>(.{ id: "term-test-1", cursor: 12, data: "ok" }) catch ""
+    testing.expect(strings.contains(mux_data, `"id":"term-test-1"`) && strings.contains(mux_data, `"cursor":12`), "mux chunk event should marshal id and cursor")
+    mux_exit := json.marshal<TerminalMuxExitEvent>(.{ id: "term-test-1", code: 0 }) catch ""
+    testing.expect(strings.contains(mux_exit, `"id":"term-test-1"`) && strings.contains(mux_exit, `"code":0`), "mux exit event should marshal id and code")
+    testing.expect(is_sse_token_query_allowed("/api/terminals/stream"), "multiplexed terminal SSE route should allow SSE token query")
   }
 }
 
@@ -4496,5 +4503,56 @@ fn test_tailscale_lan_remote_urls_and_cli_helpers() {
     testing.expect(sub_has_help_flag("relay", help_args[..]), "relay --help detected")
     prompt_h_args: [2]str = ["--prompt", "-h"]
     testing.expect(!sub_has_help_flag("run", prompt_h_args[..]), "--prompt -h should not trigger help")
+  }
+}
+
+fn test_serve_db_pid_helpers() {
+  region {
+    testing.expect(serve_pid_path_for_db(":memory:") == "", "in-memory DB has no PID file")
+    testing.expect(serve_pid_path_for_db(".duet/duet.sqlite3") == ".duet/duet.sqlite3.serve.pid", "DB-scoped PID path matches DB")
+    testing.expect(serve_pid_path_for_db("/tmp/custom.sqlite3") == "/tmp/custom.sqlite3.serve.pid", "custom DB gets its own PID path")
+    testing.expect(!another_duet_serve_alive(":memory:"), "in-memory DB never has another live serve owner")
+    testing.expect(!another_duet_serve_alive("/tmp/definitely-unused-duet-db-999999.sqlite3"), "unused custom DB has no live serve owner")
+    testing.expect(is_numeric_ascii("12345"), "numeric ASCII PID accepted")
+    testing.expect(!is_numeric_ascii("12a45"), "non-numeric PID rejected")
+    testing.expect(!is_numeric_ascii(""), "empty PID rejected")
+  }
+}
+
+fn test_systemd_scope_wrapper_and_step_worker_dedup() {
+  region {
+    orig: [3]str = ["/usr/bin/antigravity", "--output-format", "stream-json"]
+    wrapped := build_systemd_scope_argv("/usr/bin/antigravity", orig[..])
+    testing.expect(wrapped.len == 10, "wrapped argv has 8 prefix items + 2 trailing args")
+    testing.expect(wrapped[0] == "/usr/bin/systemd-run", "argv[0] is systemd-run")
+    testing.expect(wrapped[1] == "--user", "runs in user systemd instance")
+    testing.expect(wrapped[2] == "--scope", "uses transient scope")
+    testing.expect(wrapped[5] == "--slice=app-duet-agents.slice", "isolates into app-duet-agents.slice")
+    testing.expect(wrapped[6] == "--", "terminates systemd-run flags before exe")
+    testing.expect(wrapped[7] == "/usr/bin/antigravity", "preserves executable path")
+    testing.expect(wrapped[8] == "--output-format", "preserves arg 1")
+    testing.expect(wrapped[9] == "stream-json", "preserves arg 2")
+
+    term_orig: [1]str = ["/usr/bin/bash"]
+    term_wrapped := build_systemd_scope_argv_for_slice(SystemdTerminalSliceArg, "/usr/bin/bash", term_orig[..])
+    testing.expect(term_wrapped.len == 8, "terminal wrapped argv has 8 items")
+    testing.expect(term_wrapped[5] == "--slice=app-duet-terminals.slice", "isolates PTY shells into app-duet-terminals.slice")
+    testing.expect(term_wrapped[7] == "/usr/bin/bash", "preserves shell path")
+
+    // Dedup check: an active step worker slot blocks spawning a second concurrent worker for the same (run_id, step_id).
+    eng := #alloc(Engine)
+    eng.worker_lock = sync.mutex()
+    eng.step_workers[0].active = true
+    eng.step_workers[0].run_id_len = copy_small(eng.step_workers[0].run_id[..], "run-dedup-1")
+    eng.step_workers[0].step_id_len = copy_small(eng.step_workers[0].step_id[..], "steer_1")
+    testing.expect(has_active_step_worker(eng, "run-dedup-1", "steer_1"), "active slot detected")
+    spawn_step_worker(eng, "run-dedup-1", "steer_1", ".") catch {
+      testing.expect(false, "duplicate spawn_step_worker should no-op cleanly")
+    }
+    active_count: usize = 0
+    for *slot in eng.step_workers[..] {
+      if slot.active || slot.starting { active_count += 1 }
+    }
+    testing.expect(active_count == 1, "spawn_step_worker must not allocate a duplicate slot")
   }
 }

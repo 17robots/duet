@@ -3561,22 +3561,6 @@ export const ThreadScreen = memo(function ThreadScreen({
                     ? "Home Conductor"
                     : `Chat in /${draftWorkspace}`}
               </Text>
-              {!draftParentRun && draftWorkspace === "home" && (
-                <Pressable
-                  style={({ pressed }) => [
-                    styles.hubBoardPill,
-                    { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
-                    pressStyle(pressed, 0.94),
-                  ]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    Keyboard.dismiss();
-                    onOpenHomeBoard();
-                  }}
-                >
-                  <Text style={[styles.hubBoardPillTxt, { color: theme.textSoft }]}>Board ⊞</Text>
-                </Pressable>
-              )}
             </View>
             <Text style={[styles.blankSub, { color: theme.textMuted }]}>
               {homeHubData.wsRuns.length > 0
@@ -4551,13 +4535,6 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     opacity: 0.65,
   },
-  hubBoardPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  hubBoardPillTxt: { fontSize: 12, fontWeight: "600" },
   hubCard: {
     borderRadius: 13,
     borderWidth: 1,

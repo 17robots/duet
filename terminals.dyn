@@ -160,11 +160,12 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
 
   if has_wait {
     exit := process.Exit{ code: 0, finished: false }
-    // Give the kernel up to 400ms to finish exiting after slave hangup so we reap cleanly without zombies
-    for _ in 0..8 {
+    // Reap exited child rapidly with short progressive backoff so slot reuse never stalls
+    reap_delays_ms: [10]i64 = [2, 5, 10, 15, 25, 40, 50, 50, 50, 50]
+    for delay_ms in reap_delays_ms {
       exit = pty.wait(wait_term_ptr, true) catch (.{ code: 0, finished: true })
       if exit.finished { break }
-      time.sleep(50 * time.Millisecond)
+      time.sleep(delay_ms * time.Millisecond)
     }
     should_close := false
     close_term := pty.Terminal{}
@@ -338,20 +339,30 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
     }
   }
   slot_idx: isize = -1
+  // First pass: prefer a clean free slot that does not need pthread_join so spawn never blocks on a reaping reader thread.
   for *slot, i in eng.terminals[..] {
-    if !slot.active && !slot.starting && !slot.closing {
-      if slot.needs_join && slot.thread != nil {
-        slot.starting = true
-        slot.needs_join = false
-        sync.unlock(&eng.term_lock)
-        posix.join(slot.thread) catch {}
-        sync.lock(&eng.term_lock)
-        slot.thread = nil
+    if !slot.active && !slot.starting && !slot.closing && !slot.needs_join {
+      slot_idx = #cast(isize, i)
+      break
+    }
+  }
+  // Second pass: reclaim an inactive slot whose reader thread still needs joining.
+  if slot_idx < 0 {
+    for *slot, i in eng.terminals[..] {
+      if !slot.active && !slot.starting && !slot.closing {
+        if slot.needs_join && slot.thread != nil {
+          slot.starting = true
+          slot.needs_join = false
+          sync.unlock(&eng.term_lock)
+          posix.join(slot.thread) catch {}
+          sync.lock(&eng.term_lock)
+          slot.thread = nil
+          slot_idx = #cast(isize, i)
+          break
+        }
         slot_idx = #cast(isize, i)
         break
       }
-      slot_idx = #cast(isize, i)
-      break
     }
   }
   // If all slots are active, evict the oldest already-exited slot immediately.
@@ -472,7 +483,13 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       spawn_bin = ssh_exe
       label_shell = strings.format("ssh {}", req.ssh_target)
       ssh_argv: [4]str = [ssh_exe, "-t", "--", req.ssh_target]
-      term_ptr = pty.spawn(spawn_bin, ssh_argv[..], opts) catch err {
+      eff_ssh_bin := spawn_bin
+      eff_ssh_argv := ssh_argv[..]
+      if should_use_systemd_agent_scope() {
+        eff_ssh_bin = SystemdRunPath
+        eff_ssh_argv = build_systemd_scope_argv_for_slice(SystemdTerminalSliceArg, spawn_bin, ssh_argv[..])
+      }
+      term_ptr = pty.spawn(eff_ssh_bin, eff_ssh_argv, opts) catch err {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
         eng.terminals[idx].starting = false
@@ -481,7 +498,13 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       }
     } else {
       argv: [1]str = [shell]
-      term_ptr = pty.spawn(spawn_bin, argv[..], opts) catch err {
+      eff_bin := spawn_bin
+      eff_argv := argv[..]
+      if should_use_systemd_agent_scope() {
+        eff_bin = SystemdRunPath
+        eff_argv = build_systemd_scope_argv_for_slice(SystemdTerminalSliceArg, spawn_bin, argv[..])
+      }
+      term_ptr = pty.spawn(eff_bin, eff_argv, opts) catch err {
         sync.lock(&eng.term_lock)
         eng.terminals[idx].active = false
         eng.terminals[idx].starting = false

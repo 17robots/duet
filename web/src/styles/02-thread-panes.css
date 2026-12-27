@@ -1380,6 +1380,7 @@ button.msg-att-chip:hover,
 /* Native PTY Terminal Pane & T3 Code-Style Terminal Surface + Thread Drawer */
 .terminal-pane {
   background: var(--surface);
+  contain: style;
 }
 
 .t3-term-surface {

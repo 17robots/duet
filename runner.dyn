@@ -396,6 +396,16 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
 
 fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoErr {
   sync.lock(&eng.worker_lock)
+  // Never spawn a second concurrent worker/subprocess for the same (run_id, step_id).
+  for *other in eng.step_workers[..] {
+    if (other.active || other.starting) &&
+      strings.from_bytes(other.run_id[..other.run_id_len]) == run_id &&
+      strings.from_bytes(other.step_id[..other.step_id_len]) == step_id
+    {
+      sync.unlock(&eng.worker_lock)
+      return
+    }
+  }
   slot_idx: isize = -1
   for *slot, i in eng.step_workers[..] {
     if !slot.active && !slot.starting {
@@ -406,6 +416,22 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
         posix.join(slot.tmem.thread) catch {}
         sync.lock(&eng.worker_lock)
         slot.tmem.thread = nil
+        // Re-check for a duplicate worker spawned while worker_lock was dropped.
+        dup_found := false
+        for *other in eng.step_workers[..] {
+          if (other.active || other.starting) &&
+            strings.from_bytes(other.run_id[..other.run_id_len]) == run_id &&
+            strings.from_bytes(other.step_id[..other.step_id_len]) == step_id
+          {
+            dup_found = true
+            break
+          }
+        }
+        if dup_found {
+          slot.starting = false
+          sync.unlock(&eng.worker_lock)
+          return
+        }
         slot_idx = #cast(isize, i)
         break
       }

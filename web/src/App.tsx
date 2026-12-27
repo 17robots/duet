@@ -146,26 +146,32 @@ const ComputerUsePane = lazy(() => import("./ComputerUsePane"), { export: "Compu
 const DevicePane = lazy(() => import("./DevicePane"), { export: "DevicePane" });
 const ImagePane = lazy(() => import("./ImagePane"), { export: "ImagePane" });
 const PrPane = lazy(() => import("./PrPane"), { export: "PrPane" });
+import {
+  disposeAllDetachedTerminals,
+  disposeDetachedTerminal,
+  getAnyCachedCellMetrics,
+  preloadXtermRuntime,
+  recordInitialPtySize,
+} from "./xtermRuntime";
 const loadTerminalPaneModule = () => import("./TerminalPane");
 const TerminalPane = lazy(loadTerminalPaneModule, { export: "TerminalPane" });
 let terminalRuntimePreloadStarted = false;
 function preloadTerminalPaneAndXterm() {
   if (terminalRuntimePreloadStarted) return;
   terminalRuntimePreloadStarted = true;
-  void loadTerminalPaneModule()
-    .then((m) => m.preloadTerminalRuntime())
-    .catch(() => {
-      terminalRuntimePreloadStarted = false;
-    });
+  // Load TerminalPane and @xterm/xterm chunks in parallel (never sequentially).
+  void Promise.all([loadTerminalPaneModule(), preloadXtermRuntime()]).catch(() => {
+    terminalRuntimePreloadStarted = false;
+  });
 }
 if (typeof window !== "undefined") {
   const schedulePreload = () => preloadTerminalPaneAndXterm();
   const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
     .requestIdleCallback;
   if (typeof ric === "function") {
-    ric(schedulePreload, { timeout: 2000 });
+    ric(schedulePreload, { timeout: 800 });
   } else {
-    window.setTimeout(schedulePreload, 1500);
+    window.setTimeout(schedulePreload, 400);
   }
 }
 import type { BroadcastTarget } from "./BroadcastModal";
@@ -1075,8 +1081,10 @@ function AppMain() {
   >({});
   const closeTerminalPaneSessions = (paneId: string) => {
     const surface = terminalSurfaces()[paneId];
+    const idsToDispose = surface ? collectSurfaceTerminalIds(surface) : [paneId];
     if (surface) {
-      for (const tid of collectSurfaceTerminalIds(surface)) {
+      for (const tid of idsToDispose) {
+        disposeDetachedTerminal(tid);
         void api.closeTerminal(tid).catch(() => {});
       }
       setTerminalSurfaces((prev) => {
@@ -1086,6 +1094,7 @@ function AppMain() {
         return next;
       });
     } else {
+      disposeDetachedTerminal(paneId);
       void api.closeTerminal(paneId).catch(() => {});
     }
     setTerminalsMap((prev) => {
@@ -1094,8 +1103,13 @@ function AppMain() {
       delete next[paneId];
       return next;
     });
+    // Ensure any TerminalSlot that stashed itself during reactive unmount is immediately disposed.
+    queueMicrotask(() => {
+      for (const tid of idsToDispose) disposeDetachedTerminal(tid);
+    });
   };
   const closeAllActiveHostTerminals = () => {
+    disposeAllDetachedTerminals();
     const idsToClose = new Set<string>();
     const surfaces = terminalSurfaces();
     for (const paneId of Object.keys(terminalsMap())) {
@@ -3873,15 +3887,32 @@ function AppMain() {
     },
   );
 
-  const estimateInitialTerminalSize = (): { cols: number; rows: number } => {
+  const estimateInitialTerminalSize = (surface: "strip" | "board-companion" = "strip"): { cols: number; rows: number } => {
     if (typeof window === "undefined") return { cols: 90, rows: 30 };
+    const navOffset = effectiveNavPinned() ? 256 : 0;
+    const cachedCell = getAnyCachedCellMetrics();
+    const cellW = cachedCell?.width ?? 7.95;
+    const cellH = cachedCell?.height ?? 18.0;
+    if (surface === "board-companion") {
+      // Split peek drawer is 72% of .kb-root (viewport minus pinned nav), min 620px, max 88%;
+      // companion owns the right half minus pane borders/padding/headers.
+      const boardRootW =
+        (typeof document !== "undefined"
+          ? (document.querySelector(".kb-root") as HTMLElement | null)?.clientWidth
+          : 0) || Math.max(480, window.innerWidth - navOffset);
+      const drawerW = Math.min(boardRootW * 0.88, Math.max(620, boardRootW * 0.72));
+      const availW = Math.max(240, drawerW / 2 - 38);
+      const availH = Math.max(200, window.innerHeight - 134);
+      const cols = Math.max(32, Math.min(180, Math.floor(availW / cellW)));
+      const rows = Math.max(12, Math.min(80, Math.floor(availH / cellH)));
+      return { cols, rows };
+    }
     const preset = appearance().defaultToolWidth;
     const widthFrac = preset === "narrow" ? 0.33 : preset === "wide" ? 0.67 : preset === "full" ? 1.0 : 0.5;
-    const navOffset = effectiveNavPinned() ? 256 : 0;
-    const availW = Math.max(320, (window.innerWidth - navOffset) * widthFrac - 24);
-    const availH = Math.max(200, window.innerHeight - 96);
-    const cols = Math.max(40, Math.min(220, Math.floor(availW / 7.8)));
-    const rows = Math.max(12, Math.min(80, Math.floor(availH / 16.5)));
+    const availW = Math.max(320, (window.innerWidth - navOffset) * widthFrac - 38);
+    const availH = Math.max(200, window.innerHeight - 104);
+    const cols = Math.max(40, Math.min(220, Math.floor(availW / cellW)));
+    const rows = Math.max(12, Math.min(80, Math.floor(availH / cellH)));
     return { cols, rows };
   };
 
@@ -3900,6 +3931,7 @@ function AppMain() {
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: sshTarget });
       if (seq !== machineSwitchSeq) return;
+      recordInitialPtySize(info.id, cols, rows);
       const colId = makeColId();
       const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
@@ -3915,6 +3947,9 @@ function AppMain() {
           width: appearance().defaultToolWidth,
         },
       ]);
+      if (isHomeWorkspace(ws) && homeViewMode() === "board") {
+        setHomeViewModeValue("strip", false);
+      }
       setActiveWorkspace(ws);
       setOverviewMode(false);
       setZenFocusMode(false);
@@ -6276,6 +6311,7 @@ function AppMain() {
         },
         spawnBoardDraft: () => spawnBoardDraft(boardWorkspaceFilter() ?? undefined),
         spawnBoardCompanion,
+        toggleBoardTerminal,
         stepBoardPeekRail,
         moveBoardSelectionDir,
         archiveBoardFocused,
@@ -8399,15 +8435,28 @@ function AppMain() {
   };
 
   const openBoardCompanion = (comp: BoardPeekCompanion, parentTarget?: BoardPeekTarget) => {
-    if (parentTarget && boardPeekTarget()?.id !== parentTarget.id) {
-      setBoardSelectedCardId(parentTarget.id);
-      setBoardPeekTarget(parentTarget);
-      if (parentTarget.kind === "run") {
-        markRunRead(parentTarget.id);
-        if (!detailsMap()[parentTarget.id]) void ensureRunDetail(parentTarget.id, false);
+    let resolvedParent = parentTarget;
+    if (!resolvedParent && !boardPeekTarget() && comp.parentId) {
+      if (comp.parentId.startsWith("draft-")) {
+        if (drafts()[comp.parentId]) {
+          resolvedParent = { kind: "draft", id: comp.parentId, openedColumn: "queued" };
+        }
+      } else if (runsById().get(comp.parentId)) {
+        resolvedParent = { kind: "run", id: comp.parentId, openedColumn: "ready" };
       }
     }
-    setBoardPeekCompanion(comp);
+    if (resolvedParent && boardPeekTarget()?.id !== resolvedParent.id) {
+      setBoardSelectedCardId(resolvedParent.id);
+      setBoardPeekTarget(resolvedParent);
+      if (resolvedParent.kind === "run") {
+        markRunRead(resolvedParent.id);
+        if (!detailsMap()[resolvedParent.id]) void ensureRunDetail(resolvedParent.id, false);
+      }
+    }
+    const cur = boardPeekCompanion();
+    if (!cur || cur.kind !== comp.kind || cur.id !== comp.id || cur.parentId !== comp.parentId) {
+      setBoardPeekCompanion(comp);
+    }
     if (comp.kind === "side" || comp.kind === "subagent") {
       markRunRead(comp.id);
       if (!detailsMap()[comp.id]) void ensureRunDetail(comp.id, false);
@@ -8480,6 +8529,7 @@ function AppMain() {
     if (!comp) return;
     if (
       destroyAttached &&
+      !comp.id.startsWith("__term_pending__:") &&
       (comp.kind === "term" || comp.kind === "diff" || comp.kind === "files" || comp.kind === "pr")
     ) {
       detachBoardCompanion(comp.parentId, comp.kind, comp.id);
@@ -8568,6 +8618,8 @@ function AppMain() {
     });
   };
 
+  const pendingBoardTermOpens = new Set<string>();
+
   const openBoardCompanionTerminal = async (parentId?: string, dirOverride?: string, initCmd = "") => {
     const ctx = resolveBoardContextForParent(parentId);
     if (!ctx.parentId) {
@@ -8583,39 +8635,59 @@ function AppMain() {
         openBoardCompanion({ kind: "term", id: existing.id, parentId: ctx.parentId });
         return;
       }
+      if (pendingBoardTermOpens.has(ctx.parentId)) return;
     }
     preloadTerminalPaneAndXterm();
     ensureWorkspaceRegistered(ctx.ws);
     const dir = (dirOverride || ctx.cwd || workspaceDirOf(ctx.ws)) || ".";
-    const { cols, rows } = estimateInitialTerminalSize();
+    const { cols, rows } = estimateInitialTerminalSize("board-companion");
     const seq = machineSwitchSeq;
+    const lockKey = initCmd.trim() ? "" : ctx.parentId;
+    if (lockKey) pendingBoardTermOpens.add(lockKey);
+    // Open the split-peek companion shell optimistically on frame 1 so the drawer expands
+    // and finishes reflowing the parent thread WHILE POST /api/terminals is in flight.
+    const pendingId = `__term_pending__:${ctx.parentId}:${Date.now()}`;
+    openBoardCompanion({ kind: "term", id: pendingId, parentId: ctx.parentId });
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: "" });
       if (seq !== machineSwitchSeq) return;
+      recordInitialPtySize(info.id, cols, rows);
       const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
       setTerminalSurfaces((prev) => ({
         ...prev,
         [info.id]: { tabs: [initialTab], activeTabId: initialTab.id },
       }));
-      // Silently register in target workspace strip too so running shells are never orphaned
-      setColumnsByWs((prev) => {
-        const list = [...(prev[ctx.ws] ?? [])];
-        list.push({
-          id: makeColId(),
-          runIds: [info.id],
-          activePane: 0,
-          width: appearance().defaultToolWidth,
-        });
-        return { ...prev, [ctx.ws]: list };
-      });
       const shortDir = ctx.ws === HOME_WS ? "home" : `/${ctx.ws}`;
       attachCompanionToParent(ctx.parentId, {
         kind: "term",
         id: info.id,
         label: `term · ${shortDir}`,
       });
-      openBoardCompanion({ kind: "term", id: info.id, parentId: ctx.parentId });
+      if (boardPeekCompanion()?.id === pendingId) {
+        openBoardCompanion({ kind: "term", id: info.id, parentId: ctx.parentId });
+      }
+      // Defer silent workspace-strip registration until after the companion terminal has mounted & painted
+      // so Board mode does not synchronously recompute buildKanbanBoard and mount a duplicate warm-strip pane on frame 1.
+      const regWs = ctx.ws;
+      const regTermId = info.id;
+      window.setTimeout(() => {
+        if (seq !== machineSwitchSeq || !terminalsMap()[regTermId]) return;
+        setColumnsByWs((prev) => {
+          const existingCols = prev[regWs] ?? [];
+          if (existingCols.some((c) => c.runIds.includes(regTermId))) return prev;
+          const list = [
+            ...existingCols,
+            {
+              id: makeColId(),
+              runIds: [regTermId],
+              activePane: 0,
+              width: appearance().defaultToolWidth,
+            },
+          ];
+          return { ...prev, [regWs]: list };
+        });
+      }, 240);
       if (initCmd.trim()) {
         window.setTimeout(() => {
           if (seq !== machineSwitchSeq) return;
@@ -8624,7 +8696,13 @@ function AppMain() {
       }
     } catch (err) {
       if (seq !== machineSwitchSeq) return;
+      if (boardPeekCompanion()?.id === pendingId) {
+        setBoardPeekCompanion(null);
+        focusBoardPeekSlot("parent");
+      }
       showError(err instanceof Error ? err.message : "Failed to open terminal");
+    } finally {
+      if (lockKey) pendingBoardTermOpens.delete(lockKey);
     }
   };
 
@@ -8797,10 +8875,16 @@ function AppMain() {
   const spawnBoardCompanion = async (kind: "side" | "term" | "diff" | "files") => {
     const target = boardPeekTarget();
     const selectedId = target?.id ?? boardSelectedCardId();
-    if (!target && selectedId && !selectedId.startsWith("draft-")) {
-      const rec = runsById().get(selectedId);
-      if (rec) {
-        openBoardPeek({ kind: "run", id: rec.id, openedColumn: "ready" });
+    if (!target && selectedId) {
+      if (selectedId.startsWith("draft-")) {
+        if (drafts()[selectedId]) {
+          openBoardPeek({ kind: "draft", id: selectedId, openedColumn: "queued" });
+        }
+      } else {
+        const rec = runsById().get(selectedId);
+        if (rec) {
+          openBoardPeek({ kind: "run", id: rec.id, openedColumn: "ready" });
+        }
       }
     }
     const parentId = boardPeekTarget()?.id ?? selectedId ?? undefined;
@@ -8813,6 +8897,19 @@ function AppMain() {
     } else if (kind === "files") {
       openBoardCompanionFiles(parentId);
     }
+  };
+
+  const toggleBoardTerminal = async () => {
+    const comp = boardPeekCompanion();
+    if (boardPeekTarget() && comp?.kind === "term") {
+      if (boardPeekFocusSlot() === "companion") {
+        focusBoardPeekSlot("parent");
+      } else {
+        focusBoardPeekSlot("companion");
+      }
+      return;
+    }
+    await spawnBoardCompanion("term");
   };
 
   const stepBoardPeekRail = (dir: "left" | "right") => {
@@ -9750,7 +9847,7 @@ function AppMain() {
                                   setTerminalSurfaces((prev) => ({ ...prev, [paneId]: next }));
                                 }}
                                 focused={isFocusedPane()}
-                                hidden={!isVisibleWs() || (!isZen() && zenFocusMode())}
+                                hidden={!isVisibleWs() || hiddenByTab() || (!isZen() && zenFocusMode())}
                                 zenFocused={isZen()}
                                 overviewMode={false}
                                 columnWidth={col().width}
@@ -11215,6 +11312,7 @@ function AppMain() {
                 onCloseCompanion={(destroy) => closeBoardCompanion(Boolean(destroy))}
                 onDetachCompanion={detachBoardCompanion}
                 onSpawnCompanion={(kind) => void spawnBoardCompanion(kind)}
+                onPreloadTerminal={preloadTerminalPaneAndXterm}
                 onCardContextMenu={openBoardCardContextMenu}
                 onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
                 onOpenWorkspaceSettings={(ws) => openWorkspaceSettings(ws)}
@@ -11266,6 +11364,25 @@ function AppMain() {
                   );
                 }}
                 renderCompanionPeek={(comp) => {
+                  if (comp.kind === "term" && comp.id.startsWith("__term_pending__:")) {
+                    return (
+                      <article class="thread-pane terminal-pane focused">
+                        <div class="t3-term-surface is-pane">
+                          <header class="t3-term-bar">
+                            <div class="t3-term-bar-left">
+                              <span class="t3-term-brand-ico" aria-hidden="true">
+                                <IconTerminal size={12} />
+                              </span>
+                              <span class="t3-term-tab-label" style="color:var(--text-muted);font-size:11px;">
+                                Starting shell…
+                              </span>
+                            </div>
+                          </header>
+                          <div class="term-host-wrap t3-term-body" />
+                        </div>
+                      </article>
+                    );
+                  }
                   if (comp.kind === "side_draft") {
                     return (
                       <Show when={drafts()[comp.id]}>
@@ -11462,6 +11579,8 @@ function AppMain() {
                             <button
                               type="button"
                               class="mini-btn strip-empty-tool"
+                              onPointerEnter={() => preloadTerminalPaneAndXterm()}
+                              onMouseDown={() => preloadTerminalPaneAndXterm()}
                               onClick={() => void spawnTerminalColumn(stripWs())}
                             >
                               <IconTerminal size={13} /> Terminal

@@ -1355,8 +1355,7 @@
   pointer-events: none;
   transition:
     transform 260ms var(--ease-neovide),
-    opacity 160ms var(--ease),
-    width 240ms var(--ease-neovide);
+    opacity 160ms var(--ease);
 }
 
 [data-theme="paper"] .kb-peek-drawer {
@@ -1571,8 +1570,13 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  contain: style;
   border-top: 2px solid transparent;
   transition: border-color var(--dur-fast) var(--ease);
+}
+
+.kb-peek-pane-parent {
+  contain: layout style;
 }
 
 .kb-peek-split.is-two-pane .kb-peek-pane.is-focused-pane {
@@ -1582,18 +1586,16 @@
 @keyframes kbCompanionSlideIn {
   from {
     opacity: 0;
-    transform: translate3d(20px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
   }
 }
 
 .kb-peek-pane-companion {
   border-left: 1px solid var(--border-strong);
   background: var(--surface);
-  animation: kbCompanionSlideIn 210ms var(--ease-neovide) both;
+  animation: kbCompanionSlideIn 110ms ease-out both;
 }
 
 .kb-comp-bar {

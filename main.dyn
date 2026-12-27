@@ -1860,13 +1860,15 @@ fn main() i32 {
     if sub == "hook-approve" { return cmd_hook_approve(args[2..]) }
     if sub == "open" { return cmd_open(args[2..], port_override) }
 
+    // Defer orphan recovery until run_http_server binds the TCP port and verifies DB ownership
+    // so a duplicate/failing `duet serve` never marks active runs in a live daemon as failed.
     eng := init_engine_with_opts(
       config_path,
       providers_schema,
       workflow_schema,
       web_dir,
       db_override,
-      sub == "serve",
+      false,
     ) catch err {
       console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
       return 1

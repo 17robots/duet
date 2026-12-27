@@ -90,6 +90,7 @@ export interface GlobalShortcutsAndLifecycleDeps {
   closeBoardPeek?: () => void;
   spawnBoardDraft?: () => void;
   spawnBoardCompanion?: (kind: "side" | "term" | "diff" | "files") => Promise<void> | void;
+  toggleBoardTerminal?: () => Promise<void> | void;
   stepBoardPeekRail?: (dir: "left" | "right") => void;
   moveBoardSelectionDir?: (dir: "left" | "right" | "up" | "down") => void;
   archiveBoardFocused?: () => void;
@@ -733,7 +734,11 @@ export function attachGlobalShortcutsAndLifecycle(
     } else if (matchAct("toggleTerminalDrawer")) {
       e.preventDefault();
       if (deps.isHomeBoardActive?.()) {
-        void deps.spawnBoardCompanion?.("term");
+        if (deps.toggleBoardTerminal) {
+          void deps.toggleBoardTerminal();
+        } else {
+          void deps.spawnBoardCompanion?.("term");
+        }
       } else {
         deps.toggleFocusedThreadTerminal();
       }

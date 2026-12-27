@@ -1186,6 +1186,48 @@ fn close_pipe_output(p: *process.Pipe) {
   process.close_pipe(p.output)
 }
 
+const SystemdRunPath: str = "/usr/bin/systemd-run"
+const SystemdAgentSliceArg: str = "--slice=app-duet-agents.slice"
+const SystemdTerminalSliceArg: str = "--slice=app-duet-terminals.slice"
+
+// Returns true when duet itself is running inside a Linux systemd user service
+// and `systemd-run --user --scope` can isolate spawned child workloads into
+// dedicated slices so child memory/tasks and test-suite coredumps never
+// pollute `systemctl --user status duet`.
+fn should_use_systemd_agent_scope() bool {
+  region {
+    if process.environment_or("DUET_NO_SYSTEMD_SCOPE", "") == "1" { return false }
+    if process.environment_or("INVOCATION_ID", "").len == 0 { return false }
+    if !fs.exists(SystemdRunPath) { return false }
+    if process.environment_or("DBUS_SESSION_BUS_ADDRESS", "").len > 0 { return true }
+    xdg_rt := process.environment_or("XDG_RUNTIME_DIR", "")
+    if xdg_rt.len > 0 && fs.exists(strings.format("{}/bus", xdg_rt)) { return true }
+    return false
+  }
+}
+
+fn build_systemd_scope_argv_for_slice(slice_arg: str, exe: str, argv: []str) []str in region {
+  tail_len: usize = 0
+  if argv.len > 1 { tail_len = argv.len - 1 }
+  out := #alloc([]str, 8 + tail_len)
+  out[0] = SystemdRunPath
+  out[1] = "--user"
+  out[2] = "--scope"
+  out[3] = "--quiet"
+  out[4] = "--collect"
+  out[5] = slice_arg
+  out[6] = "--"
+  out[7] = exe
+  for i in 0..tail_len {
+    out[8 + i] = argv[1 + i]
+  }
+  return out
+}
+
+fn build_systemd_scope_argv(exe: str, argv: []str) []str in region {
+  return build_systemd_scope_argv_for_slice(SystemdAgentSliceArg, exe, argv)
+}
+
 fn run_streaming_process_with_perm(
   eng: *Engine,
   run_id: str,
@@ -1236,7 +1278,13 @@ fn run_streaming_process_with_perm(
     directory: cwd,
     group: true,
   }
-  child := process.spawn(exe, argv, opts) catch err {
+  spawn_exe := exe
+  spawn_argv := argv
+  if should_use_systemd_agent_scope() {
+    spawn_exe = SystemdRunPath
+    spawn_argv = build_systemd_scope_argv(exe, argv)
+  }
+  child := process.spawn(spawn_exe, spawn_argv, opts) catch err {
     close_pipe_input(&pipe)
     close_pipe_output(&pipe)
     return .{ ok: false, error: strings.format("spawn `{}` failed: {}", exe, err) }

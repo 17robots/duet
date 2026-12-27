@@ -3776,6 +3776,19 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
     run_id := try http.param(request, "id")
     step_id := try http.param(request, "step")
     req := parse_note_request(http.request_body_str(request))
+    // If a stale local worker/subprocess is still alive for this step (e.g. after external DB status drift),
+    // terminate it and wait briefly for teardown so Retry never stacks duplicate agent processes.
+    if has_active_step_worker(app.eng, run_id, step_id) {
+      kill_step_children(app.eng, run_id, step_id)
+      for _ in 0..30 {
+        if !has_active_step_worker(app.eng, run_id, step_id) { break }
+        time.sleep(50 * time.Millisecond)
+      }
+      if has_active_step_worker(app.eng, run_id, step_id) {
+        try send_api_error(response, 409, "step is still running; stop it before retrying")
+        return
+      }
+    }
     if !reset_step_for_retry(app.eng, run_id, step_id, strings.trim(req.note)) {
       try send_api_error(response, 400, "failed to reset step")
       return
@@ -3853,6 +3866,217 @@ fn api_terminals_read(response: *http.Response, request: *const http.Request, ap
       return
     }
     try send_json_value<TerminalReadResponse>(response, 200, res)
+  }
+}
+
+struct TerminalMuxSub {
+  id_buf: [32]u8,
+  id_len: usize,
+  cursor: u64,
+  seen_written: u64,
+  done: bool,
+}
+
+// Multiplexed SSE stream for all visible terminals over a single HTTP/1.1 connection
+// (prevents browser 6-connection per-origin pool exhaustion when multiple terminals are open).
+fn api_terminals_stream_mux(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region stream(label: "http.term_mux_stream", limit: 256 * KiB) {
+    subs_buf: [1024]u8
+    subs_raw := http.query_or(request, "subs", subs_buf[..], "") catch ""
+
+    subs := #alloc([]TerminalMuxSub, MaxTerminals)
+    sub_count: usize = 0
+    pos: usize = 0
+    for pos < subs_raw.len && sub_count < MaxTerminals {
+      comma := strings.find_byte(subs_raw[pos..], ',') catch (subs_raw.len - pos)
+      seg := strings.trim(subs_raw[pos..pos + comma])
+      if seg.len > 0 {
+        colon := strings.find_byte(seg, ':') catch seg.len
+        tid := strings.trim(seg[..colon])
+        cur: u64 = 0
+        if colon < seg.len {
+          cur = parse.value<u64>(strings.trim(seg[colon + 1..])) catch 0
+        }
+        if tid.len > 0 && tid.len <= 32 {
+          dup := false
+          for k in 0..sub_count {
+            if strings.from_bytes(subs[k].id_buf[..subs[k].id_len]) == tid {
+              dup = true
+              break
+            }
+          }
+          if !dup {
+            subs[sub_count].id_len = copy_small(subs[sub_count].id_buf[..], tid)
+            subs[sub_count].cursor = cur
+            subs[sub_count].seen_written = cur
+            subs[sub_count].done = false
+            sub_count += 1
+          }
+        }
+      }
+      if pos + comma >= subs_raw.len { break }
+      pos += comma + 1
+    }
+
+    once_buf: [16]u8
+    once_text := http.query_or(request, "once", once_buf[..], "") catch ""
+    is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
+    once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
+
+    if !once_mode && request.context != nil {
+      ctx := request_conn_ctx(request)
+      if ctx.fd >= 0 {
+        socket.receive_timeout(ctx.fd, 0) catch {}
+      }
+    }
+
+    headers: [2]http.Header = [
+      .{ name: "Cache-Control", value: "no-cache" },
+      .{ name: "X-Accel-Buffering", value: "no" },
+    ]
+    body := try http.respond_stream(
+      response,
+      .{
+        status: 200,
+        content_type: "text/event-stream; charset=utf-8",
+        close_connection: true,
+        headers: headers[..],
+      },
+    )
+    writer := http.body_writer(&body)
+    if once_mode {
+      try io.write(writer, "retry: 150\n\n")
+    } else {
+      try io.write(writer, "retry: 1000\n\n")
+    }
+    init_buf: [128]u8
+    init_frame := try http.sse_event(init_buf[..], "ready", "", `{"ok":true}`)
+    try io.write(writer, init_frame)
+
+    if sub_count == 0 {
+      http.body_finish(&body) catch {}
+      return
+    }
+
+    chunk_buf := #alloc([]u8, 8192)
+    frame_buf := #alloc([]u8, 64 * KiB)
+    waited_once := false
+
+    for {
+      region tick(label: "http.term_mux_tick", limit: 128 * KiB) {
+        any_emitted := false
+        active_count: usize = 0
+
+        for s_idx in 0..sub_count {
+          if subs[s_idx].done { continue }
+          region sub_scratch(label: "http.term_mux_sub", limit: 64 * KiB) {
+            tid := strings.from_bytes(subs[s_idx].id_buf[..subs[s_idx].id_len])
+
+            sync.lock(&app.eng.term_lock)
+            idx := find_terminal_slot_locked(app.eng, tid)
+            if idx < 0 {
+              sync.unlock(&app.eng.term_lock)
+              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: 0 }) catch ""
+              if encoded.len > 0 {
+                frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
+                io.write(writer, frame) catch { return }
+              }
+              subs[s_idx].done = true
+              any_emitted = true
+              continue
+            }
+            slot := &app.eng.terminals[#cast(usize, idx)]
+            read_cursor := subs[s_idx].cursor
+            if slot.total_written > read_cursor && slot.total_written - read_cursor > TermRingSize {
+              read_cursor = slot.total_written - TermRingSize
+            }
+            n := read_terminal_range_locked(slot, read_cursor, chunk_buf)
+            exited := slot.exited
+            complete := utf8_complete_prefix_len(chunk_buf[..n], exited)
+            if complete > 0 {
+              next_cursor := read_cursor + complete
+              sync.unlock(&app.eng.term_lock)
+              safe_text := sanitize_terminal_utf8(strings.from_bytes(chunk_buf[..complete]))
+              encoded := json.marshal<TerminalMuxChunkEvent>(.{ id: tid, cursor: next_cursor, data: safe_text }) catch { continue }
+              frame := http.sse_event(frame_buf, "data", "", encoded) catch { continue }
+              io.write(writer, frame) catch { return }
+              subs[s_idx].cursor = next_cursor
+              subs[s_idx].seen_written = next_cursor
+              any_emitted = true
+              active_count += 1
+              continue
+            }
+            if exited {
+              code := slot.exit_code
+              sync.unlock(&app.eng.term_lock)
+              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: code }) catch ""
+              if encoded.len > 0 {
+                frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
+                io.write(writer, frame) catch { return }
+              }
+              subs[s_idx].done = true
+              any_emitted = true
+              continue
+            }
+            subs[s_idx].seen_written = slot.total_written
+            sync.unlock(&app.eng.term_lock)
+            active_count += 1
+          }
+        }
+
+        if active_count == 0 {
+          http.body_finish(&body) catch {}
+          return
+        }
+        if any_emitted {
+          if once_mode {
+            http.body_finish(&body) catch {}
+            return
+          }
+          continue
+        }
+        if once_mode && waited_once {
+          http.body_finish(&body) catch {}
+          return
+        }
+
+        // Re-check under term_lock before waiting so no output/exit broadcast is ever missed.
+        sync.lock(&app.eng.term_lock)
+        ready_now := false
+        for s_idx in 0..sub_count {
+          if subs[s_idx].done { continue }
+          tid := strings.from_bytes(subs[s_idx].id_buf[..subs[s_idx].id_len])
+          idx := find_terminal_slot_locked(app.eng, tid)
+          if idx < 0 {
+            ready_now = true
+            break
+          }
+          slot := &app.eng.terminals[#cast(usize, idx)]
+          if slot.exited || slot.total_written > subs[s_idx].seen_written {
+            ready_now = true
+            break
+          }
+        }
+        if ready_now {
+          sync.unlock(&app.eng.term_lock)
+          continue
+        }
+        wait_dur := 15 * time.Second
+        if once_mode { wait_dur = 8 * time.Second }
+        wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
+        sync.unlock(&app.eng.term_lock)
+        if once_mode {
+          waited_once = true
+          if wait_res == .TimedOut {
+            io.write(writer, ": ping\n\n") catch {}
+            http.body_finish(&body) catch {}
+            return
+          }
+        } else if wait_res == .TimedOut {
+          io.write(writer, ": ping\n\n") catch { return }
+        }
+      }
+    }
   }
 }
 
@@ -4175,6 +4399,24 @@ fn parse_note_request(body: str) NoteRequest in region {
   }
 }
 
+fn cleanup_serve_pid_files(owns_db: bool, db_pid_path: str, is_default_db: bool, self_pid: str) {
+  if !owns_db || self_pid.len == 0 { return }
+  region {
+    if db_pid_path.len > 0 {
+      cur := strings.trim(read_text_capped(db_pid_path, 64) catch "")
+      if cur == self_pid {
+        fs.remove(db_pid_path) catch {}
+      }
+    }
+    if is_default_db {
+      cur_legacy := strings.trim(read_text_capped(".duet/serve.pid", 64) catch "")
+      if cur_legacy == self_pid {
+        fs.remove(".duet/serve.pid") catch {}
+      }
+    }
+  }
+}
+
 fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
   region server_app(label: "duet.server") {
     has_assets := eng.web_dir.len > 0 && fs.exists(strings.format("{}/index.html", eng.web_dir))
@@ -4194,7 +4436,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 
-    routes: [248]http.Route<ServerApp> = [
+    routes: [249]http.Route<ServerApp> = [
       http.get<ServerApp>("/api/health", api_health),
       http.get<ServerApp>("/api/bootstrap", api_bootstrap),
       http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -4361,6 +4603,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       http.get<ServerApp>("/api/terminals", api_terminals_list),
       http.post<ServerApp>("/api/terminals", api_terminals_create),
       http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
+      http.get<ServerApp>("/api/terminals/stream", api_terminals_stream_mux),
       http.get<ServerApp>("/api/terminals/:id/read", api_terminals_read),
       http.get<ServerApp>("/api/terminals/:id/stream", api_terminals_stream),
       http.post<ServerApp>("/api/terminals/:id/input", api_terminals_input),
@@ -4449,8 +4692,6 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     ]
     app.router = http.router<ServerApp>(routes[..], app)
     app.router.fallback = serve_static_fallback
-    start_scheduler_loop(eng)
-    start_relay_tunnel(eng, port)
 
     // Bind on all interfaces (0.0.0.0) so Tailscale & LAN paired devices can connect;
     // non-loopback /api/* requests strictly require a paired device Bearer token.
@@ -4458,15 +4699,36 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     listener := try net.listen_tcp_ipv4(&address, 64)
     defer net.listener_close(&listener)
 
-    fs.make_directory_mode(".duet", 0o700) catch {
-      fs.make_directory_all(".duet") catch {}
-    }
+    // Only run orphan recovery and claim the serve PID file after binding the port and
+    // verifying no other live `duet serve` owns the same SQLite database.
+    cfg_snap := eng_config_clone(eng)
+    db_path := cfg_snap.database
+    owns_db := recover_orphaned_runs_if_owner(eng)
+    db_pid_path := serve_pid_path_for_db(db_path)
+    is_default_db := db_path == ".duet/duet.sqlite3" || strings.ends_with(db_path, "/.duet/duet.sqlite3")
     self_pid := strings.trim(fs.read_link("/proc/self") catch "")
-    if self_pid.len > 0 {
-      fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
+    if owns_db && self_pid.len > 0 {
+      if db_pid_path.len > 0 {
+        pid_dir := db_pid_path
+        slash := strings.find_last_byte(db_pid_path, '/') catch db_pid_path.len
+        if slash < db_pid_path.len && slash > 0 {
+          pid_dir = db_pid_path[..slash]
+          ensure_private_db_dir(pid_dir)
+        }
+        tmp_path := strings.format("{}.tmp", db_pid_path)
+        fs.write_atomic_text(db_pid_path, tmp_path, strings.format("{}\n", self_pid)) catch {}
+      }
+      if is_default_db {
+        fs.make_directory_mode(".duet", 0o700) catch {
+          fs.make_directory_all(".duet") catch {}
+        }
+        fs.write_atomic_text(".duet/serve.pid", ".duet/serve.pid.tmp", strings.format("{}\n", self_pid)) catch {}
+      }
     }
-    defer {
-      fs.remove(".duet/serve.pid") catch {}
+    defer cleanup_serve_pid_files(owns_db, db_pid_path, is_default_db, self_pid)
+    if owns_db {
+      start_scheduler_loop(eng)
+      start_relay_tunnel(eng, port)
     }
 
     console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
