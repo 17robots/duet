@@ -50,9 +50,14 @@ export function subscribePrCache(listener: () => void): () => void {
   };
 }
 
-function scopedPrCacheKey(hostId: string, refOrKey: Pick<PrReference, "repo" | "number"> | string): string {
+function scopedPrCacheKey(
+  hostId: string,
+  refOrKey: Pick<PrReference, "repo" | "number"> | string,
+  dir = ".",
+): string {
   const base = typeof refOrKey === "string" ? refOrKey : prCacheKey(refOrKey);
-  return `${hostId}:${base}`;
+  const normDir = (dir || ".").trim() || ".";
+  return `${hostId}:${normDir}:${base}`;
 }
 
 function setPrInspectCache(scopedKey: string, data: PrInspectResponse) {
@@ -77,8 +82,9 @@ export function clearPrInspectCache(): void {
 export function getCachedPr(
   hostId: string,
   refOrKey: Pick<PrReference, "repo" | "number"> | string,
+  dir = ".",
 ): PrInspectResponse | null {
-  const scopedKey = scopedPrCacheKey(hostId, refOrKey);
+  const scopedKey = scopedPrCacheKey(hostId, refOrKey, dir);
   const entry = prInspectCache.get(scopedKey);
   if (!entry) return null;
   // Refresh LRU recency
@@ -90,8 +96,9 @@ export function getCachedPr(
 export function isCachedPrFresh(
   hostId: string,
   refOrKey: Pick<PrReference, "repo" | "number"> | string,
+  dir = ".",
 ): boolean {
-  const scopedKey = scopedPrCacheKey(hostId, refOrKey);
+  const scopedKey = scopedPrCacheKey(hostId, refOrKey, dir);
   const entry = prInspectCache.get(scopedKey);
   return Boolean(entry && Date.now() - entry.fetchedAt < PR_CACHE_TTL_MS);
 }
@@ -102,7 +109,8 @@ export async function fetchPrInspectCached(
   dir: string,
   opts?: { force?: boolean; diff?: boolean; logs?: boolean },
 ): Promise<PrInspectResponse | null> {
-  const scopedKey = scopedPrCacheKey(host.id, ref);
+  const normDir = (dir || ".").trim() || ".";
+  const scopedKey = scopedPrCacheKey(host.id, ref, normDir);
   const existing = prInspectCache.get(scopedKey);
   const needDiff = Boolean(opts?.diff && !existing?.data.diff);
   const needLogs = Boolean(opts?.logs && !existing?.data.failed_logs);
@@ -175,9 +183,10 @@ export function usePrInspect(
   const pollIntervalMs = opts?.pollIntervalMs ?? PR_PENDING_POLL_MS;
   const hostId = host?.id || "";
   const prKey = pr ? prCacheKey(pr) : "";
+  const targetKey = hostId && prKey ? scopedPrCacheKey(hostId, prKey, dir) : "";
 
   const [data, setData] = useState<PrInspectResponse | null>(() =>
-    hostId && pr ? getCachedPr(hostId, pr) : null,
+    hostId && pr ? getCachedPr(hostId, pr, dir) : null,
   );
   const [loading, setLoading] = useState(false);
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
@@ -186,6 +195,9 @@ export function usePrInspect(
   hostRef.current = host;
   const prRef = useRef(pr);
   prRef.current = pr;
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
+  const refreshSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -205,6 +217,8 @@ export function usePrInspect(
 
   // Sync from reactive cache on key change or any cache update
   useEffect(() => {
+    refreshSeqRef.current += 1;
+    setLoading(false);
     if (!hostId || !prKey) {
       setData(null);
       return;
@@ -212,27 +226,40 @@ export function usePrInspect(
     const sync = () => {
       const cur = prRef.current;
       if (!cur) return;
-      const hit = getCachedPr(hostId, cur);
+      const hit = getCachedPr(hostId, cur, dir);
       setData((prev) => (prev === hit ? prev : hit));
     };
     sync();
     return subscribePrCache(sync);
-  }, [hostId, prKey]);
+  }, [hostId, prKey, dir]);
 
   const refresh = useCallback(
     async (force = false): Promise<PrInspectResponse | null> => {
       const h = hostRef.current;
       const ref = prRef.current;
       if (!h || !ref) return null;
+      const reqTargetKey = scopedPrCacheKey(h.id, ref, dir);
+      const seq = ++refreshSeqRef.current;
       setLoading(true);
       try {
         const res = await fetchPrInspectCached(h, ref, dir, { force });
-        if (mountedRef.current && res) {
+        if (
+          mountedRef.current &&
+          refreshSeqRef.current === seq &&
+          targetKeyRef.current === reqTargetKey &&
+          res
+        ) {
           setData(res);
         }
         return res;
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (
+          mountedRef.current &&
+          refreshSeqRef.current === seq &&
+          targetKeyRef.current === reqTargetKey
+        ) {
+          setLoading(false);
+        }
       }
     },
     [dir],
@@ -244,15 +271,32 @@ export function usePrInspect(
     const h = hostRef.current;
     const ref = prRef.current;
     if (!h || !ref) return;
-    if (isCachedPrFresh(hostId, ref)) return;
+    if (isCachedPrFresh(hostId, ref, dir)) return;
+    const reqTargetKey = scopedPrCacheKey(hostId, ref, dir);
+    const seq = ++refreshSeqRef.current;
     let alive = true;
     setLoading(true);
     void fetchPrInspectCached(h, ref, dir)
       .then((res) => {
-        if (alive && mountedRef.current && res) setData(res);
+        if (
+          alive &&
+          mountedRef.current &&
+          refreshSeqRef.current === seq &&
+          targetKeyRef.current === reqTargetKey &&
+          res
+        ) {
+          setData(res);
+        }
       })
       .finally(() => {
-        if (alive && mountedRef.current) setLoading(false);
+        if (
+          alive &&
+          mountedRef.current &&
+          refreshSeqRef.current === seq &&
+          targetKeyRef.current === reqTargetKey
+        ) {
+          setLoading(false);
+        }
       });
     return () => {
       alive = false;

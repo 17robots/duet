@@ -46,6 +46,7 @@ struct UpsertProviderRequest {
   model: str,
   api_key_env: str,
   extra_args: []str,
+  replace_extra_args: bool = false,
 }
 
 struct ProviderMutationResponse {
@@ -626,7 +627,16 @@ struct ScheduleRecord {
   last_run_at: i64,
   next_run_at: i64,
   created_at: i64,
-  schedule_type: str,
+  schedule_type: str = "interval",
+  weekdays: str = "",
+  run_at: str = "",
+  gate_script: str = "",
+  thread_mode: str = "new",
+  target_run_id: str = "",
+  workspace_mode: str = "checkout",
+  webhook_filter: str = "",
+  coalesce_secs: i64 = 0,
+  has_webhook_secret: bool = false,
 }
 
 struct CreateScheduleRequest {

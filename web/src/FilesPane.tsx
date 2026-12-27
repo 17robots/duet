@@ -175,6 +175,7 @@ interface InlineOpState {
 }
 
 export interface FilesPaneProps {
+  paneId?: string;
   dir: string;
   initialPath?: string;
   initialLine?: number;
@@ -242,6 +243,18 @@ export function FilesPane(props: FilesPaneProps) {
   let searchSeq = 0;
   let codeScrollRaf: number | null = null;
   const draftWriteTimers = new Map<string, number>();
+  const pendingDraftPayloads = new Map<string, { dir: string; path: string; content: string }>();
+
+  const flushPendingDrafts = () => {
+    for (const [key, timer] of draftWriteTimers.entries()) {
+      window.clearTimeout(timer);
+      draftWriteTimers.delete(key);
+    }
+    for (const [key, payload] of pendingDraftPayloads.entries()) {
+      pendingDraftPayloads.delete(key);
+      writeDraft(payload.dir, payload.path, payload.content);
+    }
+  };
 
   const flashSaveNote = (msg: string, ms = 1800) => {
     if (saveNoteTimer !== undefined) {
@@ -262,9 +275,12 @@ export function FilesPane(props: FilesPaneProps) {
     const key = draftStorageKey(dir, path);
     const prev = draftWriteTimers.get(key);
     if (prev !== undefined) window.clearTimeout(prev);
+    pendingDraftPayloads.set(key, { dir, path, content });
     const timer = window.setTimeout(() => {
       draftWriteTimers.delete(key);
-      writeDraft(dir, path, content);
+      const pending = pendingDraftPayloads.get(key);
+      pendingDraftPayloads.delete(key);
+      writeDraft(dir, path, pending ? pending.content : content);
     }, 350);
     draftWriteTimers.set(key, timer);
   };
@@ -276,11 +292,18 @@ export function FilesPane(props: FilesPaneProps) {
       window.clearTimeout(prev);
       draftWriteTimers.delete(key);
     }
+    pendingDraftPayloads.delete(key);
     if (isSensitiveFilePath(path)) return;
     try {
       localStorage.removeItem(key);
     } catch {}
   };
+
+  if (typeof window !== "undefined") {
+    const onPageHide = () => flushPendingDrafts();
+    window.addEventListener("pagehide", onPageHide);
+    onCleanup(() => window.removeEventListener("pagehide", onPageHide));
+  }
 
   onCleanup(() => {
     dirSeq += 1;
@@ -298,8 +321,7 @@ export function FilesPane(props: FilesPaneProps) {
       cancelAnimationFrame(codeScrollRaf);
       codeScrollRaf = null;
     }
-    for (const t of draftWriteTimers.values()) window.clearTimeout(t);
-    draftWriteTimers.clear();
+    flushPendingDrafts();
   });
 
   const [codeScrollTop, setCodeScrollTop] = createSignal(0);
@@ -328,6 +350,30 @@ export function FilesPane(props: FilesPaneProps) {
   let editorBackdropRef: HTMLPreElement | undefined;
 
   const isDirty = createMemo(() => editing() && editDraft() !== (fileData()?.content ?? ""));
+
+  const requestClosePane = () => {
+    if (
+      isDirty() &&
+      !window.confirm("You have unsaved edits in this file. Close without saving?")
+    ) {
+      return;
+    }
+    flushPendingDrafts();
+    props.onClosePane();
+  };
+
+  // Listen for Alt+W / sidebar close requests targeting this files pane
+  if (typeof window !== "undefined") {
+    const onRequestCloseFiles = (ev: Event) => {
+      const ce = ev as CustomEvent<{ paneId?: string }>;
+      if (props.paneId && ce.detail?.paneId === props.paneId) {
+        ev.preventDefault();
+        requestClosePane();
+      }
+    };
+    window.addEventListener("duet:request-close-files", onRequestCloseFiles);
+    onCleanup(() => window.removeEventListener("duet:request-close-files", onRequestCloseFiles));
+  }
   const labLang = createMemo(() => EXT_TO_LAB[extOf(selectedPath())] ?? "");
   const pathIsRich = createMemo(() => isRichPreviewable(selectedPath()));
   const pathIsDual = createMemo(() => isDualModePreviewable(selectedPath()));
@@ -535,6 +581,20 @@ export function FilesPane(props: FilesPaneProps) {
   };
 
   const openFile = async (path: string, line = 0, knownSize?: number) => {
+    const currentPath = selectedPath();
+    if (currentPath && isDirty()) {
+      if (isSensitiveFilePath(currentPath)) {
+        if (
+          !window.confirm(
+            "You have unsaved edits in this sensitive file that cannot be auto-saved as a draft. Switch files without saving?",
+          )
+        ) {
+          return;
+        }
+      } else {
+        flushPendingDrafts();
+      }
+    }
     const seq = ++openSeq;
     const reqDir = props.dir;
     setSelectedPath(path);
@@ -1259,13 +1319,7 @@ export function FilesPane(props: FilesPaneProps) {
                 aria-label="Close files pane"
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (
-                    isDirty() &&
-                    !window.confirm("You have unsaved edits in this file. Close without saving?")
-                  ) {
-                    return;
-                  }
-                  props.onClosePane();
+                  requestClosePane();
                 }}
               >
                 ×

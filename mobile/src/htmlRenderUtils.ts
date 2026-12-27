@@ -154,12 +154,38 @@ export function resolveHtmlArtifactUrl(
 export function isTrustedApiImageSrc(src: string, hostActiveUrl?: string): boolean {
   const s = (src || "").trim();
   if (!s || s.includes("\\") || s.includes("..")) return false;
-  if (s.startsWith("/api/uploads/") || s.startsWith("/api/files/raw")) return true;
-  const base = (hostActiveUrl || "").replace(/\/+$/, "");
-  if (base && (s.startsWith(`${base}/api/uploads/`) || s.startsWith(`${base}/api/files/raw`))) {
-    return true;
+
+  let pathWithQuery = "";
+  if (/^https?:\/\//i.test(s)) {
+    const base = (hostActiveUrl || "").trim().replace(/\/+$/, "");
+    if (!base) return false;
+    try {
+      const parsed = new URL(s);
+      const baseParsed = new URL(base);
+      if (parsed.origin !== baseParsed.origin) return false;
+      const basePath = baseParsed.pathname.replace(/\/+$/, "");
+      if (basePath && !parsed.pathname.startsWith(`${basePath}/`)) return false;
+      const relPathname = basePath ? parsed.pathname.slice(basePath.length) : parsed.pathname;
+      pathWithQuery = `${relPathname}${parsed.search}`;
+    } catch {
+      return false;
+    }
+  } else {
+    if (!s.startsWith("/") || s.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
+    pathWithQuery = s;
   }
-  return false;
+
+  const pathname = pathWithQuery.split("?")[0].split("#")[0];
+  const isAllowedPath =
+    (pathname.startsWith("/api/uploads/") && pathname.length > "/api/uploads/".length) ||
+    pathname === "/api/files/raw";
+  if (!isAllowedPath) return false;
+
+  const segments = pathname.split("/");
+  if (segments.some((seg) => seg === ".." || seg === "." || /%2e%2e|%2f|%5c/i.test(seg))) {
+    return false;
+  }
+  return true;
 }
 
 const IMG_TAG_RE = /<img\b[^>]*>/gi;
@@ -704,7 +730,7 @@ export function buildMobileSandboxedHtml(options: BuildMobileHtmlOptions): strin
     ? "width=device-width, initial-scale=1.0, minimum-scale=0.5, maximum-scale=4.0, user-scalable=yes"
     : "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no";
 
-  const headInjection = `<meta charset="utf-8" /><meta name="viewport" content="${viewportContent}" /><meta http-equiv="Content-Security-Policy" content="${csp}" /><style id="__duet_theme_base">${baseCssText}</style><script>${bridgeScriptText}</script>`;
+  const headInjection = `<meta http-equiv="Content-Security-Policy" content="${csp}" /><meta charset="utf-8" /><meta name="viewport" content="${viewportContent}" /><style id="__duet_theme_base">${baseCssText}</style><script>${bridgeScriptText}</script>`;
 
   // Strip conflicting CSP, meta refresh, viewport, and <base> tags before injecting our authoritative head tags
   const cleaned = inlineApiImagesInHtml((rawHtml || "").trim(), inlinedImages)
@@ -713,20 +739,10 @@ export function buildMobileSandboxedHtml(options: BuildMobileHtmlOptions): strin
     .replace(/<meta\b[^>]*name\s*=\s*(?:"viewport"|'viewport'|viewport)[^>]*>/gi, "")
     .replace(/<base\b[^>]*>/gi, "");
 
-  const scriptIdx = cleaned.search(/<script\b/i);
-  const headMatch = /<head\b[^>]*>/i.exec(cleaned);
-  if (headMatch && (scriptIdx === -1 || headMatch.index < scriptIdx)) {
-    const insertAt = headMatch.index + headMatch[0].length;
-    return `${cleaned.slice(0, insertAt)}${headInjection}${cleaned.slice(insertAt)}`;
-  }
-
-  const htmlMatch = /<html\b[^>]*>/i.exec(cleaned);
-  if (htmlMatch && (scriptIdx === -1 || htmlMatch.index < scriptIdx)) {
-    const insertAt = htmlMatch.index + htmlMatch[0].length;
-    return `${cleaned.slice(0, insertAt)}<head>${headInjection}</head>${cleaned.slice(insertAt)}`;
-  }
-
-  return `<!doctype html><html><head>${headInjection}</head><body>${cleaned}</body></html>`;
+  // Never regex-splice into untrusted <head>/<html> tags (which can match inside HTML comments).
+  // Strip only leading doctype(s) and unconditionally prepend our authoritative <head> with CSP first.
+  const withoutDoctype = cleaned.replace(/^\uFEFF?\s*(?:<!doctype\b[^>]*>\s*)+/i, "");
+  return `<!doctype html><html><head>${headInjection}</head><body>${withoutDoctype}</body></html>`;
 }
 
 export type MobileHtmlBridgeEvent =
@@ -800,8 +816,27 @@ export function parseMobileHtmlBridgeMessage(
 export function isAllowedWebViewNavigationUrl(url: string): boolean {
   const u = (url || "").trim().toLowerCase();
   if (!u) return false;
-  return u === "about:blank" || u === "about:srcdoc" || u.startsWith("data:text/html");
+  return u === "about:blank" || u === "about:srcdoc";
 }
+
+export function validateSafeExternalLinkUrl(rawUrl: string, allowHttpOrigin?: string): string | null {
+  const u = (rawUrl || "").trim();
+  if (!u) return null;
+  try {
+    const parsed = new URL(u);
+    const isHttps = parsed.protocol === "https:";
+    const isAllowedHttp =
+      parsed.protocol === "http:" &&
+      Boolean(allowHttpOrigin) &&
+      parsed.origin === new URL(allowHttpOrigin!).origin;
+    if (!isHttps && !isAllowedHttp) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export const SAFE_DATA_IMAGE_URL_RE = /^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i;
 
 export function computeFitZoomPct(contentWidth: number, viewportWidth: number): number {
   if (!Number.isFinite(contentWidth) || !Number.isFinite(viewportWidth)) return 100;

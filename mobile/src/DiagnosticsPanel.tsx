@@ -24,44 +24,67 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
   const [storage, setStorage] = useState<StorageMaintenanceResponse | null>(null);
   const [about, setAbout] = useState<AboutInfoResponse | null>(null);
   const [procFilter, setProcFilter] = useState("");
-  const [killSignal, setKillSignal] = useState<"SIGINT" | "SIGTERM" | "SIGKILL">("SIGTERM");
   const [loading, setLoading] = useState(true);
   const [busyMsg, setBusyMsg] = useState("");
   const [err, setErr] = useState("");
-  const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
 
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
-  const killReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (killReloadTimerRef.current) {
-        clearTimeout(killReloadTimerRef.current);
-        killReloadTimerRef.current = null;
-      }
     };
   }, []);
+
+  useEffect(() => {
+    setRes(null);
+    setStorage(null);
+    setAbout(null);
+    setBusyMsg("");
+    setErr("");
+  }, [host.id]);
 
   const load = useCallback(async () => {
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setErr("");
     try {
-      const [r, s, ab] = await Promise.all([
+      const [rRes, sRes, abRes] = await Promise.allSettled([
         duetApi.diagnosticsResources(host),
-        duetApi.maintenanceStorage(host).catch(() => null),
-        duetApi.aboutGet(host).catch(() => null),
+        duetApi.maintenanceStorage(host),
+        duetApi.aboutGet(host),
       ]);
       if (!mountedRef.current || reqSeqRef.current !== seq) return;
-      setRes(r);
-      if (s) setStorage(s);
-      if (ab) setAbout(ab);
-    } catch (e) {
-      if (!mountedRef.current || reqSeqRef.current !== seq) return;
-      setErr(e instanceof Error ? e.message : "Diagnostics unavailable");
+      const failures: string[] = [];
+      if (rRes.status === "fulfilled") {
+        setRes(rRes.value);
+      } else {
+        setRes(null);
+        failures.push(
+          rRes.reason instanceof Error ? rRes.reason.message : "Host resources unavailable",
+        );
+      }
+      if (sRes.status === "fulfilled") {
+        setStorage(sRes.value);
+      } else {
+        setStorage(null);
+        failures.push(
+          sRes.reason instanceof Error ? sRes.reason.message : "Storage stats unavailable",
+        );
+      }
+      if (abRes.status === "fulfilled") {
+        setAbout(abRes.value);
+      } else {
+        setAbout(null);
+        failures.push(
+          abRes.reason instanceof Error ? abRes.reason.message : "Host info unavailable",
+        );
+      }
+      if (failures.length > 0) {
+        setErr(failures.join(" · "));
+      }
     } finally {
       if (mountedRef.current && reqSeqRef.current === seq) {
         setLoading(false);
@@ -72,29 +95,6 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
   useEffect(() => {
     void load();
   }, [load]);
-
-  const handleKill = async (pid: number) => {
-    if (confirmKillPid !== pid) {
-      setConfirmKillPid(pid);
-      void Haptics.selectionAsync();
-      return;
-    }
-    setConfirmKillPid(null);
-    setBusyMsg(`Stopping PID ${pid}…`);
-    try {
-      await duetApi.diagnosticsKill(host, pid, killSignal);
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setBusyMsg(`Sent ${killSignal} to PID ${pid}`);
-      if (killReloadTimerRef.current) clearTimeout(killReloadTimerRef.current);
-      killReloadTimerRef.current = setTimeout(() => {
-        killReloadTimerRef.current = null;
-        if (mountedRef.current) void load();
-      }, 600);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Kill failed");
-      setBusyMsg("");
-    }
-  };
 
   const handleVacuum = async () => {
     setBusyMsg("Vacuuming SQLite DB…");
@@ -218,28 +218,11 @@ export function DiagnosticsPanel({ host }: { host: PairedHost }) {
             <Text style={[styles.secLabel, { color: theme.textMuted }]}>
               MANAGED PROCESSES ({res?.process_count ?? 0})
             </Text>
-            <View style={{ flexDirection: "row", gap: 4 }}>
-              {(["SIGINT", "SIGTERM", "SIGKILL"] as const).map((sig) => (
-                <Pressable
-                  key={sig}
-                  onPress={() => setKillSignal(sig)}
-                  style={[
-                    styles.smallBtn,
-                    {
-                      paddingHorizontal: 7,
-                      paddingVertical: 3,
-                      borderColor: killSignal === sig ? theme.accent : theme.border,
-                      backgroundColor: killSignal === sig ? theme.accentBg : theme.bgCard,
-                    },
-                  ]}
-                >
-                  <Text style={{ fontSize: 10, fontWeight: "700", color: killSignal === sig ? theme.accent : theme.textMuted }}>
-                    {sig.replace("SIG", "")}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
+            <Text style={{ fontSize: 10.5, color: theme.textDim }}>Read-only</Text>
           </View>
+          <Text style={{ fontSize: 11.5, color: theme.textMuted }}>
+            Stopping host processes is restricted to localhost desktop/web for security.
+          </Text>
           <TextInput
             style={{
               backgroundColor: theme.bgInput,

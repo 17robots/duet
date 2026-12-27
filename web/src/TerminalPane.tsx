@@ -1791,6 +1791,8 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
 
 export interface TerminalPaneProps {
   info: TerminalInfo;
+  surfaceState?: TerminalSurfaceState;
+  onSurfaceStateChange?: (next: TerminalSurfaceState) => void;
   focused: boolean;
   hidden?: boolean;
   zenFocused: boolean;
@@ -1812,23 +1814,44 @@ export interface TerminalPaneProps {
 }
 
 export function TerminalPane(props: TerminalPaneProps) {
-  const initialTab = makeTabGroup(props.info);
-  const [surfaceState, setSurfaceState] = createSignal<TerminalSurfaceState>({
-    tabs: [initialTab],
-    activeTabId: initialTab.id,
-  });
+  const buildDefaultSurface = (info: TerminalInfo): TerminalSurfaceState => {
+    const initialTab = makeTabGroup(info);
+    return {
+      tabs: [initialTab],
+      activeTabId: initialTab.id,
+    };
+  };
+
+  const [localSurfaceState, setLocalSurfaceState] = createSignal<TerminalSurfaceState>(
+    props.surfaceState && props.surfaceState.tabs.length > 0
+      ? props.surfaceState
+      : buildDefaultSurface(props.info),
+  );
+
+  const surfaceState = () => {
+    const lifted = props.surfaceState;
+    return lifted && lifted.tabs.length > 0 ? lifted : localSurfaceState();
+  };
+
+  const updateSurfaceState = (next: TerminalSurfaceState) => {
+    setLocalSurfaceState(next);
+    props.onSurfaceStateChange?.(next);
+  };
 
   let requestCloseFn: (() => void) | null = null;
-  let closedCleanly = false;
+  let lastPaneKey = props.info.id;
 
-  // Keep primary terminal in sync if the parent swaps props.info.id
+  // Only reset local fallback state if the parent swaps this mounted component to a different pane ID;
+  // never overwrite a lifted surface whose primary shell was restarted to a new terminal ID.
   createEffect(
     () => props.info.id,
     (nextId) => {
-      const cur = surfaceState();
-      if (!cur.tabs.some((t) => t.splits.some((s) => s.info.id === nextId))) {
-        const fresh = makeTabGroup(props.info);
-        setSurfaceState({ tabs: [fresh], activeTabId: fresh.id });
+      if (nextId === lastPaneKey) return;
+      lastPaneKey = nextId;
+      if (props.surfaceState && props.surfaceState.tabs.length > 0) {
+        setLocalSurfaceState(props.surfaceState);
+      } else {
+        setLocalSurfaceState(buildDefaultSurface(props.info));
       }
     },
   );
@@ -1837,7 +1860,12 @@ export function TerminalPane(props: TerminalPaneProps) {
   if (typeof window !== "undefined") {
     const onRequestCloseEvt = (ev: Event) => {
       const ce = ev as CustomEvent<{ termId?: string }>;
-      if (ce.detail?.termId === props.info.id) {
+      const targetId = ce.detail?.termId;
+      if (
+        targetId &&
+        (targetId === props.info.id ||
+          surfaceState().tabs.some((t) => t.splits.some((s) => s.info.id === targetId)))
+      ) {
         ev.preventDefault();
         requestCloseFn?.();
       }
@@ -1846,22 +1874,6 @@ export function TerminalPane(props: TerminalPaneProps) {
     onCleanup(() => window.removeEventListener("duet:request-close-terminal", onRequestCloseEvt));
   }
 
-  const closeAllSecondaryTerminals = () => {
-    for (const tab of surfaceState().tabs) {
-      for (const s of tab.splits) {
-        if (s.info.id !== props.info.id && !s.exited) {
-          void api.closeTerminal(s.info.id).catch(() => {});
-        }
-      }
-    }
-  };
-
-  onCleanup(() => {
-    if (!closedCleanly) {
-      closeAllSecondaryTerminals();
-    }
-  });
-
   return (
     <article
       class={`thread-pane terminal-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
@@ -1869,7 +1881,7 @@ export function TerminalPane(props: TerminalPaneProps) {
       <TerminalSurfaceCore
         cwd={props.info.cwd}
         state={surfaceState()}
-        onStateChange={setSurfaceState}
+        onStateChange={updateSurfaceState}
         focused={props.focused}
         hidden={props.hidden}
         overviewMode={props.overviewMode}
@@ -1889,8 +1901,15 @@ export function TerminalPane(props: TerminalPaneProps) {
           requestCloseFn = fn;
         }}
         onCloseSurface={() => {
-          closedCleanly = true;
-          closeAllSecondaryTerminals();
+          if (!props.onSurfaceStateChange) {
+            for (const tab of surfaceState().tabs) {
+              for (const s of tab.splits) {
+                if (s.info.id !== props.info.id && !s.exited) {
+                  void api.closeTerminal(s.info.id).catch(() => {});
+                }
+              }
+            }
+          }
           props.onClosePane();
         }}
       />

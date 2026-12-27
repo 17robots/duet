@@ -22,6 +22,7 @@ nocopy struct TerminalSlot {
   exited: bool,
   exited_at: i64,
   reaped: bool,
+  reaping: bool,
   needs_join: bool,
   in_use: i32,
   exit_code: u32,
@@ -48,7 +49,7 @@ struct TermReaderArgs {
 
 fn find_terminal_slot_locked(eng: *Engine, id: str) isize {
   for *slot, i in eng.terminals[..] {
-    if slot.active && !slot.closing && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
+    if slot.active && !slot.starting && !slot.closing && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
       return #cast(isize, i)
     }
   }
@@ -150,6 +151,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
   slot_end := &eng.terminals[idx]
   if slot_end.active && !slot_end.closing && slot_end.has_term {
     slot_end.in_use += 1
+    slot_end.reaping = true
     has_wait = true
     wait_pid = slot_end.term.process
     wait_term_ptr = &slot_end.term
@@ -169,20 +171,22 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     sync.lock(&eng.term_lock)
     slot_fin := &eng.terminals[idx]
     slot_fin.in_use -= 1
-    if slot_fin.closing && slot_fin.in_use == 0 {
-      sync.condition_broadcast(&eng.term_cond)
+    if exit.finished {
+      slot_fin.reaped = true
     }
+    slot_fin.reaping = false
+    sync.condition_broadcast(&eng.term_cond)
     if slot_fin.active && !slot_fin.closing && slot_fin.has_term && slot_fin.term.process == wait_pid {
       slot_fin.closing = true
       slot_fin.exited = true
       slot_fin.exited_at = unix_ms()
-      slot_fin.reaped = exit.finished
       slot_fin.exit_code = exit.code
       for slot_fin.in_use > 0 {
         _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
       }
       slot_fin.has_term = false
       close_term = #take(&slot_fin.term)
+      if exit.finished { close_term.running = false }
       slot_fin.closing = false
       should_close = true
       sync.condition_broadcast(&eng.term_cond)
@@ -192,6 +196,34 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       pty.close(&close_term)
     }
   }
+}
+
+// Returns the longest prefix of `data` that does not end mid-UTF-8 sequence.
+// When `exited` is true, returns `data.len` so trailing truncated bytes are flushed cleanly.
+fn utf8_complete_prefix_len(data: []const u8, exited: bool) usize {
+  if exited || data.len == 0 { return data.len }
+  max_back: usize = 3
+  if data.len < max_back { max_back = data.len }
+  for back in 1..(max_back + 1) {
+    idx := data.len - back
+    b := data[idx]
+    if b < 0x80 { return data.len }
+    if (b & 0xC0) == 0x80 { continue }
+    expected: usize = 0
+    if b >= 0xC2 && b <= 0xDF {
+      expected = 2
+    } else if b >= 0xE0 && b <= 0xEF {
+      expected = 3
+    } else if b >= 0xF0 && b <= 0xF4 {
+      expected = 4
+    } else {
+      return data.len
+    }
+    have := data.len - idx
+    if have < expected { return idx }
+    return data.len
+  }
+  return data.len
 }
 
 fn sanitize_terminal_utf8(raw: str) str in region {
@@ -365,6 +397,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   eng.terminals[idx].exited = false
   eng.terminals[idx].exited_at = 0
   eng.terminals[idx].reaped = false
+  eng.terminals[idx].reaping = false
   eng.terminals[idx].in_use = 0
   eng.terminals[idx].has_term = false
   eng.terminals[idx].id_len = 0
@@ -487,15 +520,22 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   sync.unlock(&eng.term_lock)
 
   in slot.mem {
-    slot.thread = posix.spawn<TermReaderArgs>(terminal_reader_entry, &slot.reader_args, .{}) catch err {
+    slot.thread = spawn_borrowed(terminal_reader_entry, &slot.reader_args) catch err {
       empty_ring: []u8
       sync.lock(&eng.term_lock)
+      slot.closing = true
+      sync.condition_broadcast(&eng.term_cond)
+      for slot.in_use > 0 {
+        _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
+      }
       term_val = #take(&slot.term)
       slot.active = false
+      slot.closing = false
       slot.starting = false
       slot.has_term = false
       slot.needs_join = false
       slot.ring = empty_ring
+      sync.condition_broadcast(&eng.term_cond)
       sync.unlock(&eng.term_lock)
       fail err
     }
@@ -503,6 +543,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   sync.lock(&eng.term_lock)
   slot.needs_join = true
   slot.starting = false
+  sync.condition_broadcast(&eng.term_cond)
   sync.unlock(&eng.term_lock)
 
   return .{
@@ -596,7 +637,7 @@ fn list_terminal_sessions(eng: *Engine) []TerminalInfo in region {
   cnt: usize = 0
   sync.lock(&eng.term_lock)
   for *slot in eng.terminals[..] {
-    if !slot.active || slot.id_len == 0 { continue }
+    if !slot.active || slot.starting || slot.id_len == 0 { continue }
     snaps[cnt].id_len = copy_small(snaps[cnt].id_buf[..], strings.from_bytes(slot.id_buf[..slot.id_len]))
     snaps[cnt].shell_len = copy_small(snaps[cnt].shell_buf[..], strings.from_bytes(slot.shell_buf[..slot.shell_len]))
     snaps[cnt].cwd_len = copy_small(snaps[cnt].cwd_buf[..], strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
@@ -641,17 +682,20 @@ fn read_terminal_delta(
         cursor = slot.total_written - TermRingSize
       }
       n := read_terminal_range_locked(slot, cursor, raw_buf)
-      next_cursor := cursor + n
       exited := slot.exited
-      code := slot.exit_code
-      sync.unlock(&eng.term_lock)
-      safe_data := sanitize_terminal_utf8(strings.from_bytes(raw_buf[..n]))
-      return .{
-        id: id,
-        cursor: next_cursor,
-        data: safe_data,
-        exited: exited,
-        exit_code: code,
+      complete := utf8_complete_prefix_len(raw_buf[..n], exited)
+      if complete > 0 {
+        next_cursor := cursor + complete
+        code := slot.exit_code
+        sync.unlock(&eng.term_lock)
+        safe_data := sanitize_terminal_utf8(strings.from_bytes(raw_buf[..complete]))
+        return .{
+          id: id,
+          cursor: next_cursor,
+          data: safe_data,
+          exited: exited,
+          exit_code: code,
+        }
       }
     }
     if slot.exited {
@@ -669,6 +713,9 @@ fn read_terminal_delta(
     now := unix_ms()
     if clamped_wait <= 0 || now >= deadline {
       cur := slot.total_written
+      if slot.total_written > cursor {
+        cur = cursor
+      }
       sync.unlock(&eng.term_lock)
       return .{
         id: id,
@@ -705,7 +752,7 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
   slot.closing = true
   slot.exited = true
   if slot.exited_at == 0 { slot.exited_at = unix_ms() }
-  has_term := slot.has_term && !slot.reaped
+  has_term := slot.has_term && !slot.reaped && !slot.reaping
   term_ptr := &slot.term
   sync.condition_broadcast(&eng.term_cond)
   if has_term {

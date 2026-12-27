@@ -8,6 +8,8 @@ import {
   IconFolder,
   IconHome,
   IconPaperclip,
+  IconPlus,
+  IconSliders,
   ProviderIcon,
 } from "./icons";
 import { formatChord } from "./keybinds";
@@ -28,7 +30,7 @@ export interface DraftPaneProps {
   isZen: boolean;
   isBoardPeek?: boolean;
   onLaunchDraft?: () => void;
-  onRetargetDraft?: (targetWs: string) => void;
+  onRetargetDraft?: (targetWs: string, targetDir?: string) => void;
   onQueueAndClose?: () => void;
   onDiscardDraft?: () => void;
 }
@@ -85,18 +87,31 @@ export function DraftPane(props: DraftPaneProps) {
     });
   };
 
-  const selectWorkspace = (targetWs: string) => {
+  const selectWorkspace = (targetWs: string, targetDir?: string) => {
     setWsPickerOpen(false);
     setWsPickerQuery("");
     setWsPickerIdx(0);
-    if (targetWs !== props.ws) {
+    if (targetWs !== props.ws || (targetDir && targetDir.trim() && targetDir.trim() !== (props.draft.cwd || "").trim())) {
       if (props.onRetargetDraft) {
-        props.onRetargetDraft(targetWs);
+        props.onRetargetDraft(targetWs, targetDir);
       } else {
-        app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs);
+        app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs, targetDir);
       }
     }
     focusDraftComposer();
+  };
+
+  const openAddWorkspaceForDraft = () => {
+    const initialQuery = wsPickerQuery().trim();
+    setWsPickerOpen(false);
+    setWsPickerQuery("");
+    setWsPickerIdx(0);
+    app.openProjectCreator("open", {
+      initialQuery: initialQuery || undefined,
+      onSelectWorkspace: (targetWs, targetDir) => {
+        selectWorkspace(targetWs, targetDir);
+      },
+    });
   };
 
   createEffect(
@@ -312,6 +327,10 @@ export function DraftPane(props: DraftPaneProps) {
                             app.retargetDraftWorkspace(props.rid, props.colId, props.ws, targetWs());
                           }
                         }}
+                        onContextMenu={(e) => {
+                          app.setDraftProjMenuId(null);
+                          app.openWorkspaceContextMenu(e, targetWs());
+                        }}
                       >
                         <span class="menu-glyph">
                           {targetWs() === HOME_WS ? <IconHome size={11} /> : "/"}
@@ -323,6 +342,29 @@ export function DraftPane(props: DraftPaneProps) {
                     )}
                   </For>
                 </div>
+                <div class="menu-divider" />
+                <button
+                  type="button"
+                  class="menu-row kb-draft-ws-add-row"
+                  onClick={() => {
+                    app.setDraftProjMenuId(null);
+                    openAddWorkspaceForDraft();
+                  }}
+                >
+                  <IconPlus size={12} />
+                  <span class="menu-row-label">Add workspace…</span>
+                </button>
+                <button
+                  type="button"
+                  class="menu-row"
+                  onClick={() => {
+                    app.setDraftProjMenuId(null);
+                    app.openWorkspaceSettings(isHome() ? "" : props.ws);
+                  }}
+                >
+                  <IconSliders size={12} />
+                  <span class="menu-row-label">Manage workspaces…</span>
+                </button>
               </div>
             </Show>
           </div>
@@ -433,40 +475,56 @@ export function DraftPane(props: DraftPaneProps) {
                             : `/${props.ws}`}
                       </div>
                     </div>
-                    <Show when={workspaceOptions().length > 1}>
-                      <div class="kb-draft-ws-picker" role="group" aria-label="Choose workspace">
-                        <div class="kb-draft-ws-picker-label">Workspace</div>
-                        <div class="kb-draft-ws-chips">
-                          <For each={workspaceOptions()} keyed={(w) => w}>
-                            {(w) => {
-                              const isSel = () => w() === props.ws;
-                              const wsDir = () => app.workspaceDirOf(w());
-                              return (
-                                <button
-                                  type="button"
-                                  class={`kb-draft-ws-chip ${isSel() ? "active" : ""}`}
-                                  aria-pressed={isSel() ? "true" : "false"}
-                                  title={
-                                    w() === HOME_WS
-                                      ? "Home · no project folder"
-                                      : wsDir() || `/${w()}`
-                                  }
-                                  onClick={() => selectWorkspace(w())}
-                                >
-                                  <span
-                                    class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
-                                  />
-                                  <span>{w() === HOME_WS ? "Home" : `/${w()}`}</span>
-                                  <Show when={isSel()}>
-                                    <IconCheck size={11} />
-                                  </Show>
-                                </button>
-                              );
-                            }}
-                          </For>
-                        </div>
+                    <div class="kb-draft-ws-picker" role="group" aria-label="Choose workspace">
+                      <div class="kb-draft-ws-picker-label">Workspace</div>
+                      <div class="kb-draft-ws-chips">
+                        <For each={workspaceOptions()} keyed={(w) => w}>
+                          {(w) => {
+                            const isSel = () => w() === props.ws;
+                            const wsDir = () => app.workspaceDirOf(w());
+                            return (
+                              <button
+                                type="button"
+                                class={`kb-draft-ws-chip ${isSel() ? "active" : ""}`}
+                                aria-pressed={isSel() ? "true" : "false"}
+                                title={
+                                  w() === HOME_WS
+                                    ? "Home · no project folder (right-click for options)"
+                                    : `${wsDir() || `/${w()}`} · right-click to rename, configure, or remove`
+                                }
+                                onClick={() => selectWorkspace(w())}
+                                onContextMenu={(e) => app.openWorkspaceContextMenu(e, w())}
+                              >
+                                <span
+                                  class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
+                                />
+                                <span>{w() === HOME_WS ? "Home" : `/${w()}`}</span>
+                                <Show when={isSel()}>
+                                  <IconCheck size={11} />
+                                </Show>
+                              </button>
+                            );
+                          }}
+                        </For>
+                        <button
+                          type="button"
+                          class="kb-draft-ws-chip kb-draft-ws-add"
+                          title="Open an existing folder, create a new project, or clone a Git repo"
+                          onClick={() => openAddWorkspaceForDraft()}
+                        >
+                          <IconPlus size={11} />
+                          <span>Add workspace</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="kb-draft-ws-chip kb-draft-ws-manage"
+                          title="Rename, configure, reorder, or remove workspaces"
+                          onClick={() => app.openWorkspaceSettings(isHome() ? "" : props.ws)}
+                        >
+                          <span>Manage</span>
+                        </button>
                       </div>
-                    </Show>
+                    </div>
                     <div class="kb-draft-hint">
                       Type a prompt to <strong>Send now</strong>, or press <kbd>Esc</kbd> to save it in <strong>Queued</strong> for later.
                     </div>
@@ -649,34 +707,81 @@ export function DraftPane(props: DraftPaneProps) {
                           const isSel = () => w() === props.ws;
                           const isHi = () =>
                             workspaceOptions().length > 6 && idx() === wsPickerIdx();
+                          const canManageRow = () => w() !== HOME_WS;
                           return (
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={isSel() ? "true" : "false"}
-                              class={`menu-row ${isSel() ? "active" : ""} ${isHi() ? "kb-ws-hi" : ""}`}
-                              title={w() === HOME_WS ? "Home" : app.workspaceDirOf(w()) || `/${w()}`}
-                              onClick={() => selectWorkspace(w())}
+                            <div
+                              class={`kb-draft-ws-row ${isSel() ? "active" : ""} ${isHi() ? "kb-ws-hi" : ""}`}
+                              onContextMenu={(e) => {
+                                setWsPickerOpen(false);
+                                app.openWorkspaceContextMenu(e, w());
+                              }}
                             >
-                              <span
-                                class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
-                              />
-                              <span class="menu-row-label">
-                                {w() === HOME_WS ? "Home" : `/${w()}`}
-                              </span>
-                              <span class="spacer" />
-                              <Show when={isSel()}>
-                                <span class="menu-check-slot">
-                                  <IconCheck size={12} />
+                              <button
+                                type="button"
+                                role="option"
+                                aria-selected={isSel() ? "true" : "false"}
+                                class={`menu-row kb-draft-ws-row-main ${isSel() ? "active" : ""} ${isHi() ? "kb-ws-hi" : ""}`}
+                                title={
+                                  w() === HOME_WS
+                                    ? "Home"
+                                    : `${app.workspaceDirOf(w()) || `/${w()}`} · right-click for actions`
+                                }
+                                onClick={() => selectWorkspace(w())}
+                              >
+                                <span
+                                  class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`}
+                                />
+                                <span class="menu-row-label">
+                                  {w() === HOME_WS ? "Home" : `/${w()}`}
                                 </span>
+                                <span class="spacer" />
+                                <Show when={isSel()}>
+                                  <span class="menu-check-slot">
+                                    <IconCheck size={12} />
+                                  </span>
+                                </Show>
+                              </button>
+                              <Show when={canManageRow()}>
+                                <button
+                                  type="button"
+                                  class="kb-draft-ws-row-more"
+                                  title={`Actions for /${w()} (rename, settings, remove)`}
+                                  aria-label={`Workspace actions for /${w()}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setWsPickerOpen(false);
+                                    app.openWorkspaceContextMenu(e, w());
+                                  }}
+                                >
+                                  ⋯
+                                </button>
                               </Show>
-                            </button>
+                            </div>
                           );
                         }}
                       </For>
                     </div>
+                    <div class="menu-divider" />
+                    <button
+                      type="button"
+                      class="menu-row kb-draft-ws-add-row"
+                      onClick={() => openAddWorkspaceForDraft()}
+                    >
+                      <IconPlus size={12} />
+                      <span class="menu-row-label">Add workspace…</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-row"
+                      onClick={() => {
+                        setWsPickerOpen(false);
+                        app.openWorkspaceSettings(isHome() ? "" : props.ws);
+                      }}
+                    >
+                      <IconSliders size={12} />
+                      <span class="menu-row-label">Manage workspaces…</span>
+                    </button>
                     <Show when={!isHome()}>
-                      <div class="menu-divider" />
                       <button
                         type="button"
                         class="menu-row"

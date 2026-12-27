@@ -1,0 +1,66 @@
+#raw
+// Isolated low-level FFI and rawptr bridges for Duet so all backend modules stay safe Dyn.
+
+use clib "core/c"
+use "core/io"
+use "std/net/http"
+use "std/thread"
+use "std/thread/posix"
+use "vendor/sqlite"
+
+#link("sqlite3")
+
+const RawSqliteOpenReadonly: i32 = 0x00000001
+const RawSqliteOpenUri: i32 = 0x00000040
+const RawSqliteDbConfigEnableLoadExtension: i32 = 1005
+const RawSqliteDbConfigDefensive: i32 = 1010
+const RawSqliteDbConfigTrustedSchema: i32 = 1017
+
+extern fn raw_sqlite_open_v2 "sqlite3_open_v2"(name: clib.string, db: *rawptr, flags: i32, vfs: clib.string) i32
+extern fn raw_sqlite_busy_timeout "sqlite3_busy_timeout"(db: rawptr, ms: i32) i32
+extern fn raw_sqlite_db_config "sqlite3_db_config"(db: rawptr, op: i32, ...) i32
+
+fn raw_sqlite_open_ro_uri(uri_bytes: []const u8, timeout_ms: i32) sqlite.Database!io.IoErr {
+  uri_buf: [8192]u8
+  c_uri := try clib.string_into(uri_buf[..], uri_bytes)
+  db: rawptr = nil
+  rc := raw_sqlite_open_v2(c_uri, &db, RawSqliteOpenReadonly | RawSqliteOpenUri, nil)
+  if rc != 0 {
+    if db != nil { sqlite.close(db) }
+    fail .InvalidInput
+  }
+  _ = raw_sqlite_busy_timeout(db, timeout_ms)
+  dbcfg_out: i32 = 0
+  _ = raw_sqlite_db_config(db, RawSqliteDbConfigDefensive, #cast(i32, 1), &dbcfg_out)
+  _ = raw_sqlite_db_config(db, RawSqliteDbConfigTrustedSchema, #cast(i32, 0), &dbcfg_out)
+  _ = raw_sqlite_db_config(db, RawSqliteDbConfigEnableLoadExtension, #cast(i32, 0), &dbcfg_out)
+  return db
+}
+
+fn raw_sqlite_open_ro_path(path: str) sqlite.Database!io.IoErr {
+  path_buf: [1024]u8
+  cpath := try clib.string_into(path_buf[..], path)
+  db: rawptr = nil
+  rc := raw_sqlite_open_v2(cpath, &db, RawSqliteOpenReadonly, nil)
+  if rc != 0 {
+    if db != nil { sqlite.close(db) }
+    fail .PermissionDenied
+  }
+  return db
+}
+
+fn request_conn_ctx(request: *const http.Request) *ConnContext {
+  return #cast(*ConnContext, request.context)
+}
+
+fn request_relay_app(request: *const http.Request) *RelayServerApp {
+  return #cast(*RelayServerApp, request.context)
+}
+
+fn spawn_borrowed<T>(entry: fn(*T), ctx: *T) *posix.Thread!io.IoErr in region {
+  return try posix.spawn_raw(#cast(fn(rawptr), entry), #cast(rawptr, ctx), .{})
+}
+
+fn scope_spawn_borrowed<T>(scope: *thread.Scope, entry: fn(*T), ctx: *T) !io.IoErr in region {
+  try thread.scope_spawn_raw(scope, #cast(fn(rawptr), entry), #cast(rawptr, ctx), thread.SpawnOptions{})
+}

@@ -9,7 +9,7 @@ import {
   stripAuthTokenFromUrl,
 } from "./api";
 import type { ColumnWidthPreset, DiscoveredPortItem } from "./types";
-import { safeExternalOpenUrl, safeHttpUrl } from "./urlSafety";
+import { isDuetOriginUrl, isLoopbackHost, safeExternalOpenUrl, safeHttpUrl } from "./urlSafety";
 
 interface BrowserConsoleError {
   source: string;
@@ -179,26 +179,12 @@ export interface PreviewPaneProps {
   onClosePane: () => void;
 }
 
-function isDuetOrigin(parsed: URL): boolean {
-  if (typeof window !== "undefined" && parsed.origin === window.location.origin) {
-    return true;
-  }
-  const targetUrl = getApiTarget()?.url;
-  if (targetUrl) {
-    try {
-      if (parsed.origin === new URL(targetUrl).origin) {
-        return true;
-      }
-    } catch {
-      // ignore invalid target URL
-    }
-  }
-  return false;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
+export function isDuetOrigin(parsed: URL): boolean {
+  return isDuetOriginUrl(
+    parsed,
+    typeof window !== "undefined" ? window.location.href : null,
+    getApiTarget()?.url ?? null,
+  );
 }
 
 function isSafePreviewUrl(u: string): boolean {
@@ -834,6 +820,10 @@ export function PreviewPane(props: PreviewPaneProps) {
       if (candidate && isSafePreviewUrl(candidate)) {
         navigate(candidate);
       }
+      return;
+    }
+    if (mode() === "agent") {
+      void openInSharedBrowser(current);
       return;
     }
     if (reloadTimer) {

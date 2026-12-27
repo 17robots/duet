@@ -266,9 +266,11 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             handleBootRestart(readyBootId);
           }
         } else {
+          const switchSeq = deps.getMachineSwitchSeq();
           void api
             .health()
             .then((h) => {
+              if (switchSeq !== deps.getMachineSwitchSeq()) return;
               if (!h.boot_id) return;
               if (sessionState.seenBootId === 0) sessionState.seenBootId = h.boot_id;
               else if (h.boot_id !== sessionState.seenBootId) {
@@ -770,7 +772,29 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         updated_at: ts,
       };
     } else if (ev.kind === "run_restored") {
-      nextRun = { ...cur.run, archived: false, settled_at: 0, snoozed_until: 0, updated_at: ts };
+      nextRun = {
+        ...cur.run,
+        archived: false,
+        settled_at: 0,
+        vault_archived_at: 0,
+        snoozed_until: 0,
+        updated_at: ts,
+      };
+    } else if (ev.kind === "run_vault_archived") {
+      nextRun = {
+        ...cur.run,
+        archived: true,
+        vault_archived_at: ts,
+        updated_at: ts,
+      };
+    } else if (ev.kind === "run_vault_unarchived") {
+      nextRun = {
+        ...cur.run,
+        archived: false,
+        settled_at: 0,
+        vault_archived_at: 0,
+        updated_at: ts,
+      };
     } else if (ev.kind === "run_snoozed") {
       const until = Number(ev.text) || 0;
       nextRun = { ...cur.run, snoozed_until: until, woke_from_snooze: false, updated_at: ts };
@@ -1167,7 +1191,31 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             };
             patchedArchive = true;
           } else if (ev.kind === "run_restored") {
-            upd = { ...cur, archived: false, settled_at: 0, snoozed_until: 0, updated_at: ts };
+            upd = {
+              ...cur,
+              archived: false,
+              settled_at: 0,
+              vault_archived_at: 0,
+              snoozed_until: 0,
+              updated_at: ts,
+            };
+            patchedArchive = true;
+          } else if (ev.kind === "run_vault_archived") {
+            upd = {
+              ...cur,
+              archived: true,
+              vault_archived_at: ts,
+              updated_at: ts,
+            };
+            patchedArchive = true;
+          } else if (ev.kind === "run_vault_unarchived") {
+            upd = {
+              ...cur,
+              archived: false,
+              settled_at: 0,
+              vault_archived_at: 0,
+              updated_at: ts,
+            };
             patchedArchive = true;
           } else if (ev.kind === "run_snoozed") {
             const until = Number(ev.text) || 0;
@@ -1217,7 +1265,9 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
           !knownRun ||
           ev.kind === "workspace_moved" ||
           ev.kind === "run_promoted" ||
-          ev.kind === "subagent";
+          ev.kind === "subagent" ||
+          ev.kind === "run_vault_archived" ||
+          ev.kind === "run_vault_unarchived";
         // For steer / run_created, trigger immediate background detail reconciliation (0ms)
         if (ev.kind === "steer" || ev.kind === "run_created") {
           if (ev.run_id && (deps.detailsMap()[ev.run_id] || deps.activeWsOpenRunIds().has(ev.run_id))) {

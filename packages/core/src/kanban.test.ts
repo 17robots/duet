@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   buildKanbanBoard,
   classifyRunKanbanColumn,
+  getKanbanSearchSuggestions,
   pickDefaultKanbanColumn,
   type KanbanColumnId,
 } from "./kanban";
@@ -87,5 +88,57 @@ describe("@duet/core kanban", () => {
       unreadRunIds: {},
     });
     expect(pickDefaultKanbanColumn(snapNeeds, cols)).toBe("needs_you");
+  });
+
+  test("getKanbanSearchSuggestions filters already-committed quick-suggestion tokens", () => {
+    const base = getKanbanSearchSuggestions("", ["duet"], [], ["claude"]);
+    expect(base.map((s) => s.id)).toContain("is:waiting");
+    expect(base.map((s) => s.id)).toContain("is:working");
+    expect(base.map((s) => s.id)).toContain("is:draft");
+
+    const filtered = getKanbanSearchSuggestions(
+      "",
+      ["duet"],
+      [
+        { key: "is", value: "waiting", raw: "is:waiting" },
+        { key: "is", value: "draft", raw: "is:draft" },
+      ],
+      ["claude"],
+    );
+    const ids = filtered.map((s) => s.id);
+    expect(ids).not.toContain("is:waiting");
+    expect(ids).not.toContain("is:draft");
+    expect(ids).toContain("is:working");
+  });
+
+  test("nests attached PR companions on Home threads alongside diff/files companions", () => {
+    const homeRun = mkRun({ id: "home-1", workspace: "home", title: "Review PR #42", status: "completed" });
+    const doneSub = mkRun({
+      id: "sub-done",
+      workspace: "home",
+      title: "Done helper",
+      status: "completed",
+      thread_kind: "subagent",
+      parent_run_id: "home-1",
+    });
+    const snap = buildKanbanBoard({
+      runs: [homeRun, doneSub],
+      unreadRunIds: {},
+      attachedCompanionsByParent: {
+        "home-1": [
+          { kind: "pr", id: "pr-42", label: "PR #42" },
+          { kind: "diff", id: "diff-1", label: "diff · home" },
+        ],
+      },
+      nowMs: 5000,
+    });
+
+    expect(snap.byColumn.ready.map((c) => c.id)).toEqual(["home-1"]);
+    expect(snap.byColumn.ready[0].subItems.map((s) => `${s.kind}:${s.id}:${s.label}`)).toEqual([
+      "diff:diff-1:diff · home",
+      "pr:pr-42:PR #42",
+      "subagent:sub-done:Done helper",
+    ]);
+    expect(snap.byColumn.ready[0].subItems[1].closable).toBe(true);
   });
 });

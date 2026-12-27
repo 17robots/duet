@@ -1,7 +1,7 @@
 import * as Haptics from "expo-haptics";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -20,7 +20,12 @@ import {
   View,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { normalizeWorkspaceSlug } from "@duet/core/triage";
 import { duetApi, subscribeDuetStream } from "./api";
+import {
+  WorkspaceManagerSheet,
+  type WorkspaceManagerTab,
+} from "./WorkspaceManagerSheet";
 import {
   TOOL_ITEMS,
   ThreadTriageSheet,
@@ -58,6 +63,7 @@ import { NavigationDrawer } from "./NavigationDrawer";
 import { OverviewScreen } from "./OverviewScreen";
 import { PreviewScreen } from "./PreviewScreen";
 import { clearPrInspectCache } from "./prUtils";
+import { loadParkedRunIds, saveParkedRunIds } from "./localFileStorage";
 import { TerminalScreen } from "./TerminalScreen";
 import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
@@ -86,6 +92,7 @@ import {
   type RunRecord,
   type StepRecord,
   type SyncStatePayload,
+  type TerminalInfo,
   type WorkflowFileInfo,
   type WorkspacePaneItem,
   type WorkspacePaneKind,
@@ -129,6 +136,35 @@ const DECK_ROW_H = 54;
 const DECK_ROW_GAP = 6;
 const DECK_ROW_PITCH = DECK_ROW_H + DECK_ROW_GAP;
 const EMPTY_RUNS: RunRecord[] = [];
+
+const RightEdgeGestureStrip = memo(function RightEdgeGestureStrip({
+  panHandlers,
+  initialKeyboardOpen,
+}: {
+  panHandlers: ReturnType<typeof PanResponder.create>["panHandlers"];
+  initialKeyboardOpen: boolean;
+}) {
+  const [kbOpen, setKbOpen] = useState(initialKeyboardOpen);
+  useEffect(() => {
+    const onShow = () => setKbOpen(true);
+    const onHide = () => setKbOpen(false);
+    const subs = [
+      Keyboard.addListener("keyboardDidShow", onShow),
+      Keyboard.addListener("keyboardDidHide", onHide),
+      ...(Platform.OS === "ios"
+        ? [
+            Keyboard.addListener("keyboardWillShow", onShow),
+            Keyboard.addListener("keyboardWillHide", onHide),
+          ]
+        : []),
+    ];
+    return () => {
+      for (const s of subs) s.remove();
+    };
+  }, []);
+  if (kbOpen) return null;
+  return <View style={styles.rightEdgeZone} {...panHandlers} />;
+});
 
 function DuetMobileInner() {
   const { theme } = useTheme();
@@ -351,19 +387,22 @@ function DuetMobileInner() {
     [closeOverviewAnimated, overviewProgress],
   );
 
-  const triggerStageSlide = (axis: "x" | "y", fromPx: number) => {
-    const val = axis === "x" ? stageSlideX : stageSlideY;
-    const other = axis === "x" ? stageSlideY : stageSlideX;
-    other.setValue(0);
-    val.setValue(fromPx);
-    Animated.spring(val, {
-      toValue: 0,
-      useNativeDriver: true,
-      damping: 24,
-      stiffness: 300,
-      mass: 0.7,
-    }).start();
-  };
+  const triggerStageSlide = useCallback(
+    (axis: "x" | "y", fromPx: number) => {
+      const val = axis === "x" ? stageSlideX : stageSlideY;
+      const other = axis === "x" ? stageSlideY : stageSlideX;
+      other.setValue(0);
+      val.setValue(fromPx);
+      Animated.spring(val, {
+        toValue: 0,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 300,
+        mass: 0.7,
+      }).start();
+    },
+    [stageSlideX, stageSlideY],
+  );
 
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [queuedMsgsByRun, setQueuedMsgsByRun] = useState<Record<string, QueuedFollowUpItem[]>>({});
@@ -399,6 +438,10 @@ function DuetMobileInner() {
   const [workspaceDirs, setWorkspaceDirs] = useState<Record<string, string>>({});
   const workspaceDirsRef = useRef<Record<string, string>>({});
   workspaceDirsRef.current = workspaceDirs;
+  const [wsManagerOpen, setWsManagerOpen] = useState(false);
+  const [wsManagerTab, setWsManagerTab] = useState<WorkspaceManagerTab>("manage");
+  const [wsManagerFocusWs, setWsManagerFocusWs] = useState("");
+  const wsManagerSelectRef = useRef<((ws: string) => void) | null>(null);
   const [selectedWsFilter, setSelectedWsFilter] = useState<string | null>(null);
   const selectedWsFilterRef = useRef<string | null>(null);
   selectedWsFilterRef.current = selectedWsFilter;
@@ -524,7 +567,9 @@ function DuetMobileInner() {
   const rightEdgeSpawnPan = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_evt, gs) =>
-        gs.dx < -14 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.1,
+        !keyboardOpenRef.current &&
+        gs.dx < -14 &&
+        Math.abs(gs.dx) > Math.abs(gs.dy) * 1.1,
       onPanResponderMove: (_evt, gs) => {
         if (!edgeSpawnOpenRef.current) {
           if (gs.dx < -34) {
@@ -629,6 +674,10 @@ function DuetMobileInner() {
       if (wsHudTimerRef.current) {
         clearTimeout(wsHudTimerRef.current);
         wsHudTimerRef.current = null;
+      }
+      if (syncStateSaveTimerRef.current) {
+        clearTimeout(syncStateSaveTimerRef.current);
+        syncStateSaveTimerRef.current = null;
       }
     };
   }, []);
@@ -1095,6 +1144,7 @@ function DuetMobileInner() {
     Record<string, { status: string; archived?: boolean; updated_at: number }>
   >({});
   const deletedRunIdsRef = useRef<Map<string, number>>(new Map());
+  const closedTerminalIdsRef = useRef<Map<string, number>>(new Map());
   const lastRunsRefreshAtRef = useRef<number>(0);
   const lastIssuesRefreshAtRef = useRef<number>(0);
   const syncGenRef = useRef(0);
@@ -1280,16 +1330,10 @@ function DuetMobileInner() {
   useEffect(() => {
     if (!activeHost) return;
     let cancelled = false;
-    const hostKey = activeHost.id.replace(/[^a-zA-Z0-9._-]/g, "_");
-    void SecureStore.getItemAsync(`duet.parked.${hostKey}`)
-      .then((raw) => {
-        if (cancelled || !raw) return;
-        const arr = JSON.parse(raw);
-        if (Array.isArray(arr)) {
-          const map: Record<string, boolean> = {};
-          for (const id of arr) if (typeof id === "string" && id) map[id] = true;
-          setParkedRunIds(map);
-        }
+    void loadParkedRunIds(activeHost.id)
+      .then((map) => {
+        if (cancelled) return;
+        if (Object.keys(map).length > 0) setParkedRunIds(map);
       })
       .catch(() => {});
     void SecureStore.getItemAsync("duet.overview.compact")
@@ -1325,18 +1369,22 @@ function DuetMobileInner() {
   const schedulePushReadCursors = useCallback(
     (host: PairedHost | null) => {
       if (!host) return;
+      const reqHostKey = hostKeyOf(host);
       if (syncStateSaveTimerRef.current) clearTimeout(syncStateSaveTimerRef.current);
       syncStateSaveTimerRef.current = setTimeout(() => {
         syncStateSaveTimerRef.current = null;
+        if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
+        if (seenSyncVersionRef.current < 0) return;
         void duetApi
           .syncStateSave(host, {
-            version: Math.max(0, seenSyncVersionRef.current) + 1,
+            version: seenSyncVersionRef.current + 1,
             workspaces_json: JSON.stringify(workspacesRef.current),
             workspace_dirs_json: JSON.stringify(workspaceDirsRef.current),
             active_workspace: activeStripWsRef.current || "home",
             read_cursors_json: JSON.stringify(readCursorsRef.current),
           })
           .then((res) => {
+            if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
             if (typeof res?.version === "number" && res.version > seenSyncVersionRef.current) {
               seenSyncVersionRef.current = res.version;
             }
@@ -1952,6 +2000,7 @@ function DuetMobileInner() {
     lastEventIdRef.current = 0;
     consecutivePollFailuresRef.current = 0;
     deletedRunIdsRef.current.clear();
+    closedTerminalIdsRef.current.clear();
     lastLocalMutationAtRef.current = {};
     lastRunEventAtRef.current = {};
     lastRunsRefreshAtRef.current = 0;
@@ -2457,10 +2506,17 @@ function DuetMobileInner() {
   ]);
 
   const resetHostSessionState = useCallback(() => {
+    if (syncStateSaveTimerRef.current) {
+      clearTimeout(syncStateSaveTimerRef.current);
+      syncStateSaveTimerRef.current = null;
+    }
+    readCursorsRef.current = {};
+    seenSyncVersionRef.current = -1;
     setOpenRunId(null);
     setActiveTool(null);
     setActivePaneId(null);
     setWorkspacePanesByWs({});
+    closedTerminalIdsRef.current.clear();
     setParkedRunIds({});
     setFileJump(null);
     setRuns([]);
@@ -2470,7 +2526,9 @@ function DuetMobileInner() {
     setIssues([]);
     setDetailsMap({});
     setWorkspaces(["home"]);
+    workspacesRef.current = ["home"];
     setWorkspaceDirs({});
+    workspaceDirsRef.current = {};
     setSelectedWsFilter(null);
     setDraftWorkspace("home");
     setRaceGroups({});
@@ -2514,6 +2572,7 @@ function DuetMobileInner() {
     const nextActive = removingActive ? next[0]?.id ?? null : activeHostIdRef.current;
     hostsRef.current = next;
     activeHostIdRef.current = nextActive;
+    activeHostRef.current = next.find((h) => h.id === nextActive) ?? null;
     setHosts(next);
     setActiveHostId(nextActive);
     if (removingActive || next.length === 0) {
@@ -2628,6 +2687,146 @@ function DuetMobileInner() {
     wsHudTimerRef.current = setTimeout(() => setWsHud(""), ms);
   }, []);
   showBriefHudRef.current = showBriefHud;
+
+  const commitWorkspacesSync = useCallback(
+    (nextWs: string[], nextDirs: Record<string, string>) => {
+      workspacesRef.current = nextWs;
+      workspaceDirsRef.current = nextDirs;
+      setWorkspaces(nextWs);
+      setWorkspaceDirs(nextDirs);
+      const host = activeHostRef.current;
+      if (!host) return;
+      const reqHostKey = hostKeyOf(host);
+      const nextVer = Math.max(0, seenSyncVersionRef.current) + 1;
+      void duetApi
+        .syncStateSave(host, {
+          version: nextVer,
+          workspaces_json: JSON.stringify(nextWs),
+          workspace_dirs_json: JSON.stringify(nextDirs),
+          active_workspace: activeStripWsRef.current || "home",
+          read_cursors_json: JSON.stringify(readCursorsRef.current),
+        })
+        .then((res) => {
+          if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
+          if (typeof res?.version === "number" && res.version > seenSyncVersionRef.current) {
+            seenSyncVersionRef.current = res.version;
+          }
+        })
+        .catch(() => {});
+    },
+    [],
+  );
+
+  const openWorkspaceManager = useCallback(
+    (tab: WorkspaceManagerTab = "manage", onSelect?: (ws: string) => void, focusWorkspace = "") => {
+      wsManagerSelectRef.current = onSelect ?? null;
+      setWsManagerTab(tab);
+      setWsManagerFocusWs(focusWorkspace);
+      setWsManagerOpen(true);
+    },
+    [],
+  );
+
+  const closeWorkspaceManager = useCallback(() => {
+    setWsManagerOpen(false);
+    setWsManagerFocusWs("");
+    wsManagerSelectRef.current = null;
+  }, []);
+
+  const handleMobileAddOrSelectWorkspace = useCallback(
+    (rawName: string, rawDir: string, existingWs?: string) => {
+      const cb = wsManagerSelectRef.current;
+      wsManagerSelectRef.current = null;
+      const cleanName =
+        existingWs || normalizeWorkspaceSlug(rawName) || `ws-${workspacesRef.current.length + 1}`;
+      const cleanDir = rawDir.trim();
+      const curList = workspacesRef.current;
+      const nextList = curList.includes(cleanName) ? curList : [...curList, cleanName];
+      const nextDirs =
+        cleanDir && cleanName !== "home"
+          ? { ...workspaceDirsRef.current, [cleanName]: cleanDir }
+          : { ...workspaceDirsRef.current };
+      commitWorkspacesSync(nextList, nextDirs);
+      if (cb) {
+        cb(cleanName);
+      } else {
+        setDraftWorkspace(cleanName);
+        showBriefHud(`Workspace /${cleanName} ready`);
+      }
+    },
+    [commitWorkspacesSync, showBriefHud],
+  );
+
+  const handleMobileRenameWorkspace = useCallback(
+    (oldWs: string, rawNextName: string) => {
+      const nextWs = normalizeWorkspaceSlug(rawNextName);
+      if (!oldWs || oldWs === "home" || !nextWs || nextWs === "home" || nextWs === oldWs) return;
+      if (workspacesRef.current.includes(nextWs)) {
+        showBriefHud(`/${nextWs} already exists`);
+        return;
+      }
+      const oldDir = workspaceDirsRef.current[oldWs] || "";
+      const nextList = workspacesRef.current.map((w) => (w === oldWs ? nextWs : w));
+      const nextDirs = { ...workspaceDirsRef.current };
+      if (oldDir) nextDirs[nextWs] = oldDir;
+      delete nextDirs[oldWs];
+      commitWorkspacesSync(nextList, nextDirs);
+      if (draftWorkspace === oldWs) setDraftWorkspace(nextWs);
+      if (selectedWsFilter === oldWs) setSelectedWsFilter(nextWs);
+      const host = activeHostRef.current;
+      if (host) {
+        for (const r of runsRef.current) {
+          if ((r.workspace || "home") === oldWs) {
+            void duetApi.moveWorkspace(host, r.id, nextWs, oldDir).catch(() => {});
+          }
+        }
+      }
+      setRuns((prev) =>
+        prev.map((r) => ((r.workspace || "home") === oldWs ? { ...r, workspace: nextWs } : r)),
+      );
+      showBriefHud(`Renamed /${oldWs} → /${nextWs}`);
+    },
+    [commitWorkspacesSync, draftWorkspace, selectedWsFilter, showBriefHud],
+  );
+
+  const handleMobileSetWorkspaceDir = useCallback(
+    (ws: string, dir: string) => {
+      if (!ws || ws === "home") return;
+      const nextDirs = { ...workspaceDirsRef.current, [ws]: dir.trim() };
+      commitWorkspacesSync(workspacesRef.current, nextDirs);
+      showBriefHud(`Updated /${ws} folder`);
+    },
+    [commitWorkspacesSync, showBriefHud],
+  );
+
+  const handleMobileMoveWorkspaceOrder = useCallback(
+    (ws: string, delta: -1 | 1) => {
+      if (!ws || ws === "home") return;
+      const list = [...workspacesRef.current];
+      const idx = list.indexOf(ws);
+      const minIdx = list[0] === "home" ? 1 : 0;
+      const nextIdx = idx + delta;
+      if (idx < minIdx || nextIdx < minIdx || nextIdx >= list.length) return;
+      const [moved] = list.splice(idx, 1);
+      list.splice(nextIdx, 0, moved);
+      commitWorkspacesSync(list, workspaceDirsRef.current);
+    },
+    [commitWorkspacesSync],
+  );
+
+  const handleMobileRemoveWorkspace = useCallback(
+    (ws: string) => {
+      if (!ws || ws === "home" || workspacesRef.current.length <= 1) return;
+      const nextList = workspacesRef.current.filter((w) => w !== ws);
+      const nextDirs = { ...workspaceDirsRef.current };
+      delete nextDirs[ws];
+      commitWorkspacesSync(nextList, nextDirs);
+      if (draftWorkspace === ws) setDraftWorkspace("home");
+      if (selectedWsFilter === ws) setSelectedWsFilter(null);
+      showBriefHud(`Removed /${ws}`);
+    },
+    [commitWorkspacesSync, draftWorkspace, selectedWsFilter, showBriefHud],
+  );
 
   const openThread = useCallback(
     async (run: RunRecord) => {
@@ -2969,16 +3168,30 @@ function DuetMobileInner() {
     [],
   );
 
-  const closeWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
-    setWorkspacePanesByWs((prev) => ({
-      ...prev,
-      [pane.workspace]: (prev[pane.workspace] ?? []).filter((p) => p.id !== pane.id),
-    }));
-    if (activePaneIdRef.current === pane.id) {
-      setActivePaneId(null);
-      setActiveTool(null);
-    }
-  }, []);
+  const closeWorkspacePane = useCallback(
+    (pane: WorkspacePaneItem) => {
+      setWorkspacePanesByWs((prev) => ({
+        ...prev,
+        [pane.workspace]: (prev[pane.workspace] ?? []).filter((p) => p.id !== pane.id),
+      }));
+      if (activePaneIdRef.current === pane.id) {
+        setActivePaneId(null);
+        setActiveTool(null);
+      }
+      if (pane.kind === "term" && pane.terminalId) {
+        const termId = pane.terminalId;
+        const host = activeHostRef.current;
+        closedTerminalIdsRef.current.set(termId, Date.now());
+        if (host) {
+          void duetApi.deleteTerminal(host, termId).catch(() => {
+            closedTerminalIdsRef.current.delete(termId);
+            showBriefHud("Failed to close terminal", 2000);
+          });
+        }
+      }
+    },
+    [showBriefHud],
+  );
 
   const selectWorkspacePane = useCallback((pane: WorkspacePaneItem) => {
     setHomeBoardOpen(false);
@@ -2997,6 +3210,19 @@ function DuetMobileInner() {
         return;
       }
       openWorkspacePane(toolIdToPaneKind(tool));
+    },
+    [openWorkspacePane],
+  );
+
+  const openTerminalPane = useCallback(
+    (info: TerminalInfo, wsOverride?: string) => {
+      const ws = wsOverride || activeStripWsRef.current || draftWorkspaceRef.current || "home";
+      const shell = (info.shell || "shell").split("/").pop() || "shell";
+      openWorkspacePane("term", {
+        ws,
+        terminalId: info.id,
+        title: `${shell} · ${ws === "home" ? "Home" : ws}`,
+      });
     },
     [openWorkspacePane],
   );
@@ -3085,6 +3311,7 @@ function DuetMobileInner() {
 
   const startNewThread = async (payload: StartNewThreadPayload) => {
     if (!activeHost) return;
+    const reqHostKey = hostKeyOf(activeHost);
     const ws = payload.workspace || "home";
     const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
     const cwd = ws === "home" ? "." : mappedDir && mappedDir !== "." ? mappedDir : "";
@@ -3163,6 +3390,10 @@ function DuetMobileInner() {
         mode: payload.mode,
         verify_loop_max: payload.verifyLoopMax,
       });
+      if (hostKeyOf(activeHostRef.current) !== reqHostKey) {
+        delete lastLocalMutationAtRef.current[tempRunId];
+        return;
+      }
       const now = Date.now();
       delete lastLocalMutationAtRef.current[tempRunId];
       deletedRunIdsRef.current.delete(created.run.id);
@@ -3181,6 +3412,7 @@ function DuetMobileInner() {
       setOpenRunId((cur) => (cur === tempRunId ? created.run.id : cur));
     } catch (err) {
       delete lastLocalMutationAtRef.current[tempRunId];
+      if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
       setDetailsMap((prev) => {
         if (!(tempRunId in prev)) return prev;
         const next = { ...prev };
@@ -3195,6 +3427,7 @@ function DuetMobileInner() {
 
   const startRace = async (payload: StartRacePayload) => {
     if (!activeHost || payload.providers.length < 2) return;
+    const reqHostKey = hostKeyOf(activeHost);
     const ws = payload.workspace || "home";
     const mappedDir = (workspaceDirsRef.current[ws] || workspaceDirs[ws] || "").trim();
     const cwd = ws === "home" ? "." : mappedDir && mappedDir !== "." ? mappedDir : "";
@@ -3212,6 +3445,7 @@ function DuetMobileInner() {
         }),
       ),
     );
+    if (hostKeyOf(activeHostRef.current) !== reqHostKey) return;
     const created = settled
       .filter((r): r is PromiseFulfilledResult<RunDetailResponse> => r.status === "fulfilled")
       .map((r) => r.value);
@@ -3343,8 +3577,7 @@ function DuetMobileInner() {
         else delete copy[runId];
         const host = activeHostRef.current;
         if (host) {
-          const hostKey = host.id.replace(/[^a-zA-Z0-9._-]/g, "_");
-          void SecureStore.setItemAsync(`duet.parked.${hostKey}`, JSON.stringify(Object.keys(copy))).catch(() => {});
+          void saveParkedRunIds(host.id, copy);
         }
         return copy;
       });
@@ -3686,8 +3919,24 @@ function DuetMobileInner() {
       const list = await duetApi.listTerminals(host);
       if (hostKeyOf(activeHostRef.current) !== reqHostKey || !Array.isArray(list)) return;
       const alive = list.filter((t) => !t.exited);
+      const aliveIdSet = new Set(alive.map((t) => t.id));
+      const now = Date.now();
+      for (const [tid, closedAt] of closedTerminalIdsRef.current.entries()) {
+        if (!aliveIdSet.has(tid) || now - closedAt > 30_000) {
+          closedTerminalIdsRef.current.delete(tid);
+        }
+      }
+      const ignoredTermIds =
+        closedTerminalIdsRef.current.size > 0
+          ? new Set(closedTerminalIdsRef.current.keys())
+          : undefined;
       setWorkspacePanesByWs((prev) => {
-        const res = reconcileHostTerminalPanes(prev, alive, workspaceDirsRef.current);
+        const res = reconcileHostTerminalPanes(
+          prev,
+          alive,
+          workspaceDirsRef.current,
+          ignoredTermIds,
+        );
         if (res.prunedPaneIds.length > 0 && activePaneIdRef.current && res.prunedPaneIds.includes(activePaneIdRef.current)) {
           queueMicrotask(() => {
             if (activePaneIdRef.current && res.prunedPaneIds.includes(activePaneIdRef.current)) {
@@ -4073,6 +4322,7 @@ function DuetMobileInner() {
             toggleHomeViewMode,
             openControls: openControlsOn,
             openSettings: () => openControlsOn("controls"),
+            openWorkspaceManager,
             openToolsSheet: (mode: "new" | "drawer" = "new") => {
               setToolsSheetMode(mode);
               setToolsOpen(true);
@@ -4080,6 +4330,7 @@ function DuetMobileInner() {
             openDiffTool: () => setToolClearingJump("diff"),
             openUsageControls: () => openControlsOn("usage"),
             selectTool: setToolClearingJump,
+            openTerminalPane,
             openFile: openFileFromThread,
             startBlankChat: (ws?: string) => startBlankChat(ws),
             selectWorkspace: (ws: string) => {
@@ -4145,7 +4396,7 @@ function DuetMobileInner() {
         : null,
     [
       activeHost, openDrawer, closeDrawer, startDrawerDrag, updateDrawerDrag, finishDrawerDrag,
-      updateStageDragX, snapStageBackX, openOverviewAnimated, openHomeBoard, toggleHomeViewMode, openControlsOn, setToolClearingJump,
+      updateStageDragX, snapStageBackX, openOverviewAnimated, openHomeBoard, toggleHomeViewMode, openControlsOn, setToolClearingJump, openTerminalPane,
       openFileFromThread, startBlankChat, selectWorkspaceDirect, handleOverviewSweepWorkspace, handleReopenRun, handleDrawerRefresh, handleRefreshThread,
       syncHost, loadRunDetail, selectWorkspacePane, closeWorkspacePane, openThread, openRunById,
       glideColumn, glideWorkspace, handleStartSideChatCb, handleToggleParkRun, handleToggleUnread,
@@ -4153,6 +4404,7 @@ function DuetMobileInner() {
       handleRegenerateTitle, handleBulkTriageRuns, moveRunToWorkspace,
       handleDrawerStartIssueConductor, handleOptimisticSteer, handleRollbackOptimisticSteer,
       handleUpdateRunQueue, handleHydrateLocalQueuedFallback, handleClaimRunQueue,
+      openWorkspaceManager,
       showBriefHud,
     ],
   );
@@ -4412,6 +4664,7 @@ function DuetMobileInner() {
                 initialTerminalId={activePane?.terminalId}
                 embedded={true}
                 onTerminalReady={(info) => {
+                  closedTerminalIdsRef.current.delete(info.id);
                   if (!activePane || activePane.terminalId === info.id) return;
                   const shell = (info.shell || "shell").split("/").pop() || "shell";
                   const ws = activePane.workspace;
@@ -4423,6 +4676,33 @@ function DuetMobileInner() {
                         : p,
                     ),
                   }));
+                }}
+                onTerminalClosed={(termId) => {
+                  closedTerminalIdsRef.current.set(termId, Date.now());
+                  setWorkspacePanesByWs((prev) => {
+                    let changed = false;
+                    const next: Record<string, WorkspacePaneItem[]> = {};
+                    for (const [ws, list] of Object.entries(prev)) {
+                      const kept = list.filter(
+                        (p) =>
+                          !(
+                            p.kind === "term" &&
+                            (p.terminalId === termId ||
+                              (activePane && p.id === activePane.id))
+                          ),
+                      );
+                      if (kept.length !== list.length) changed = true;
+                      if (kept.length > 0) next[ws] = kept;
+                    }
+                    return changed ? next : prev;
+                  });
+                  if (
+                    activePane &&
+                    (activePane.terminalId === termId || activePaneIdRef.current === activePane.id)
+                  ) {
+                    setActivePaneId(null);
+                    setActiveTool(null);
+                  }
                 }}
                 onSendToChat={sendToolSnippetToChat}
               />
@@ -4568,11 +4848,12 @@ function DuetMobileInner() {
       </Animated.View>
       </View>
 
-      {/* Subtle Right-Edge Pull-to-Spawn Gesture Zone (pull left -> New Chat; slide up/down -> Side / Term / Files / Diff) */}
+      {/* Subtle Right-Edge Pull-to-Spawn Gesture Zone (pull left -> New Chat; slide up/down -> Side / Term / Files / Diff).
+          Automatically unmounts while keyboard is visible so it never intercepts right-edge composer/send taps. */}
       {!overviewOpen && !drawerOpen && !wsDeckOpen && !homeBoardOpen && (
-        <View
-          style={styles.rightEdgeZone}
-          {...rightEdgeSpawnPan.panHandlers}
+        <RightEdgeGestureStrip
+          panHandlers={rightEdgeSpawnPan.panHandlers}
+          initialKeyboardOpen={keyboardOpenRef.current}
         />
       )}
 
@@ -4906,6 +5187,22 @@ function DuetMobileInner() {
         onClose={handleCloseToolsSheet}
       />
 
+      <WorkspaceManagerSheet
+        visible={wsManagerOpen}
+        host={activeHost}
+        initialTab={wsManagerTab}
+        focusWorkspace={wsManagerFocusWs}
+        selectMode={Boolean(wsManagerSelectRef.current)}
+        workspaces={workspaces}
+        workspaceDirs={workspaceDirs}
+        onClose={closeWorkspaceManager}
+        onAddOrSelectWorkspace={handleMobileAddOrSelectWorkspace}
+        onRenameWorkspace={handleMobileRenameWorkspace}
+        onSetWorkspaceDir={handleMobileSetWorkspaceDir}
+        onMoveWorkspaceOrder={handleMobileMoveWorkspaceOrder}
+        onRemoveWorkspace={handleMobileRemoveWorkspace}
+      />
+
       {/* Permissions, Schedules & Quick Broadcast Modal */}
       <Modal
         visible={controlsOpen}
@@ -5170,7 +5467,7 @@ const styles = StyleSheet.create({
   rightEdgeZone: {
     position: "absolute",
     top: 96,
-    bottom: 96,
+    bottom: 136,
     right: 0,
     width: 22,
     zIndex: 20,

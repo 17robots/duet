@@ -40,13 +40,6 @@ const FiMaxSqliteTables: usize = 500
 const FiMaxSqliteCols: usize = 50
 const FiMaxSqliteRows: usize = 100
 
-const FiSqliteOpenReadonly: i32 = 0x00000001
-const FiSqliteOpenUri: i32 = 0x00000040
-
-extern fn fi_sqlite_open_v2 "sqlite3_open_v2"(name: clib.string, db: *rawptr, flags: i32, vfs: clib.string) i32
-extern fn fi_sqlite_column_name "sqlite3_column_name"(stmt: rawptr, col: i32) clib.string
-extern fn fi_sqlite_busy_timeout "sqlite3_busy_timeout"(db: rawptr, ms: i32) i32
-
 // ============================================================
 // COMMON HELPERS
 // ============================================================
@@ -98,8 +91,10 @@ fn fi_safe_utf8_text(raw: []const u8, max_bytes: usize) str in region {
 }
 
 fn fi_read_prefix_bytes(path: str, max_bytes: usize) []u8!io.IoErr in region out {
-  f := try fs.open(path)
+  f := try fs.open_no_follow(path)
   defer fs.close(&f)
+  info := try fs.file_metadata(&f)
+  if !fs.is_file(info) { fail .NotFound }
   buf := #alloc([]u8, max_bytes)
   used: usize = 0
   for used < max_bytes {
@@ -111,10 +106,12 @@ fn fi_read_prefix_bytes(path: str, max_bytes: usize) []u8!io.IoErr in region out
 }
 
 fn fi_open_zip_file(path: str) []u8!io.IoErr in region {
-  info := try fs.metadata(path)
+  f := try fs.open_no_follow(path)
+  defer fs.close(&f)
+  info := try fs.file_metadata(&f)
   if !fs.is_file(info) { fail .NotFound }
   if info.size > FiMaxZipFileBytes { fail .Capacity }
-  return try fs.read_all(path, FiMaxZipFileBytes)
+  return try fs.read_contents(&f, FiMaxZipFileBytes)
 }
 
 fn fi_zip_reader(raw: []const u8) fi_zip.ArchiveReader {
@@ -455,21 +452,36 @@ fn fi_sqlite_open_ro(full: str, immutable: bool) sqlite.Database!io.IoErr {
     } else {
       uri = strings.format("file:{}?mode=ro", enc)
     }
-    uri_buf: [8192]u8
-    c_uri := try clib.string_into(uri_buf[..], strings.as_bytes(uri))
-    db: rawptr = nil
-    rc := fi_sqlite_open_v2(c_uri, &db, FiSqliteOpenReadonly | FiSqliteOpenUri, nil)
-    if rc != 0 {
-      if db != nil { sqlite.close(db) }
+    db := try raw_sqlite_open_ro_uri(strings.as_bytes(uri), 1000)
+    sqlite.execute_str(db, "PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;") catch {
+      sqlite.close(db)
       fail .InvalidInput
     }
-    _ = fi_sqlite_busy_timeout(db, 1000)
     return db
   }
 }
 
+fn fi_is_virtual_table_ddl(sql: str) bool {
+  i: usize = 0
+  for i < sql.len && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\r' || sql[i] == '\n') { i += 1 }
+  t1_s := i
+  for i < sql.len && ((sql[i] >= 'A' && sql[i] <= 'Z') || (sql[i] >= 'a' && sql[i] <= 'z')) { i += 1 }
+  if !eq_ascii_ci(sql[t1_s..i], "create") { return false }
+  for i < sql.len && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\r' || sql[i] == '\n') { i += 1 }
+  t2_s := i
+  for i < sql.len && ((sql[i] >= 'A' && sql[i] <= 'Z') || (sql[i] >= 'a' && sql[i] <= 'z')) { i += 1 }
+  if !eq_ascii_ci(sql[t2_s..i], "virtual") { return false }
+  for i < sql.len && (sql[i] == ' ' || sql[i] == '\t' || sql[i] == '\r' || sql[i] == '\n') { i += 1 }
+  t3_s := i
+  for i < sql.len && ((sql[i] >= 'A' && sql[i] <= 'Z') || (sql[i] >= 'a' && sql[i] <= 'z')) { i += 1 }
+  return eq_ascii_ci(sql[t3_s..i], "table")
+}
+
 fn fi_sqlite_list_tables(db: sqlite.Database, out: []str) usize!io.IoErr in region {
-  prep := try sqlite.prepare_str(db, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+  prep := try sqlite.prepare_str(
+    db,
+    "SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND COALESCE(sql, '') NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+  )
   if prep.empty { return 0 }
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
@@ -478,6 +490,10 @@ fn fi_sqlite_list_tables(db: sqlite.Database, out: []str) usize!io.IoErr in regi
     st := try sqlite.step(&stmt)
     if st != .Row { break }
     col := sqlite.column(&stmt, 0) catch { continue }
+    ddl_col := sqlite.column(&stmt, 1) catch (.{})
+    if ddl_col.kind == .Text && fi_is_virtual_table_ddl(strings.from_bytes(ddl_col.bytes)) {
+      continue
+    }
     if col.kind == .Text {
       out[n] = #clone(strings.from_bytes(col.bytes))
       n += 1
@@ -610,11 +626,7 @@ fn fi_inspect_sqlite(full: str, req_table: str, offset_in: i64) str in region {
   json.key(&w, "columns")
   json.array_begin(&w)
   for ci in 0..col_cnt {
-    cname_raw := fi_sqlite_column_name(sstmt.handle, #cast(i32, ci))
-    cname := ""
-    if cname_raw != nil {
-      cname = strings.from_bytes(clib.bytes_from_string(cname_raw, 256) catch "")
-    }
+    cname := sqlite.column_name(&sstmt, ci)
     json.text(&w, sanitize_terminal_utf8(cname))
   }
   json.array_end(&w)
@@ -778,10 +790,11 @@ fn fi_json_str_or_lines(v: *const json.Value, max_bytes: usize) str in region {
     return truncate_utf8_bytes(s, max_bytes)
   }
   if k == .Array {
-    cnt := json.count(v)
     b := strings.make_builder(256)
-    for i in 0..cnt {
-      el := json.at(v, i)
+    next_el := v.first
+    for next_el != nil {
+      el := next_el
+      next_el = next_el.next
       if json.kind(el) == .String {
         part := json.as<str>(el) catch ""
         if strings.len(&b) + part.len <= max_bytes {
@@ -801,12 +814,16 @@ fn fi_json_str_or_lines(v: *const json.Value, max_bytes: usize) str in region {
 }
 
 fn fi_inspect_notebook(full: str) str in region {
-  info := fs.metadata(full) catch {
+  f := fs.open_no_follow(full) catch {
+    return fi_err_json("file not found")
+  }
+  defer fs.close(&f)
+  info := fs.file_metadata(&f) catch {
     return fi_err_json("file not found")
   }
   if !fs.is_file(info) { return fi_err_json("file not found") }
   if info.size > FiMaxNotebookBytes { return fi_err_json("notebook exceeds 8 MB inspect limit") }
-  raw := fs.read_all(full, FiMaxNotebookBytes) catch {
+  raw := fs.read_contents(&f, FiMaxNotebookBytes) catch {
     return fi_err_json("failed to read notebook")
   }
   root := json.parse_borrowed_bytes(raw) catch {
@@ -823,17 +840,20 @@ fn fi_inspect_notebook(full: str) str in region {
 
   cells_v := json.object_get(root, "cells")
   if json.kind(cells_v) == .Array {
-    n_cells := json.count(cells_v)
-    if n_cells > FiMaxNotebookCells { n_cells = FiMaxNotebookCells }
-    for idx in 0..n_cells {
-      c := json.at(cells_v, idx)
+    idx: usize = 0
+    next_c := cells_v.first
+    for next_c != nil && idx < FiMaxNotebookCells {
+      c := next_c
+      next_c = next_c.next
+      cell_idx := idx
+      idx += 1
       if json.kind(c) != .Object { continue }
       ctype := json.get<str>(c, "cell_type") catch "code"
       if ctype.len == 0 { ctype = "code" }
       src := fi_json_str_or_lines(json.object_get(c, "source"), 256 * KiB)
 
       json.object_begin(&w)
-      json.field(&w, "index", #cast(i64, idx + 1))
+      json.field(&w, "index", #cast(i64, cell_idx + 1))
       json.field(&w, "cell_type", ctype)
       json.field(&w, "source", src)
       json.key(&w, "outputs")
@@ -841,10 +861,12 @@ fn fi_inspect_notebook(full: str) str in region {
 
       outs_v := json.object_get(c, "outputs")
       if json.kind(outs_v) == .Array {
-        n_outs := json.count(outs_v)
-        if n_outs > FiMaxNotebookOutputs { n_outs = FiMaxNotebookOutputs }
-        for oi in 0..n_outs {
-          o := json.at(outs_v, oi)
+        oi: usize = 0
+        next_o := outs_v.first
+        for next_o != nil && oi < FiMaxNotebookOutputs {
+          o := next_o
+          next_o = next_o.next
+          oi += 1
           if json.kind(o) != .Object { continue }
           txt_v := json.object_get(o, "text")
           if json.kind(txt_v) == .String || json.kind(txt_v) == .Array {

@@ -2,18 +2,14 @@
 // and generic Markdown / JSON file & clipboard imports.
 // Never mutates any external application's files or databases.
 
+use "core/bytes"
 use "core/io"
 use "core/parse"
-use c_ffi "core/c"
 use "core/encoding/json"
 use "core/strings"
 use "std/fs"
 use "std/process"
 use "vendor/sqlite"
-
-#link("sqlite3")
-
-extern fn import_sqlite_open_v2 "sqlite3_open_v2"(name: c_ffi.string, database: *rawptr, flags: i32, vfs: c_ffi.string) i32
 
 struct ImportedTurn {
   user_text: str,
@@ -72,14 +68,7 @@ nocopy struct ScanBag {
 // Opens an external SQLite database strictly READ-ONLY (SQLITE_OPEN_READONLY = 1).
 fn open_external_sqlite_ro(path: str) sqlite.Database!io.IoErr {
   if !fs.exists(path) { fail .NotFound }
-  path_buf: [1024]u8
-  cpath := try c_ffi.string_into(path_buf[..], path)
-  db: rawptr = nil
-  code := import_sqlite_open_v2(cpath, &db, 1, nil)
-  if code != 0 {
-    if db != nil { sqlite.close(db) }
-    fail .PermissionDenied
-  }
+  db := try raw_sqlite_open_ro_path(path)
   pragma_buf: [256]u8
   sq_execute(db, "PRAGMA query_only=ON; PRAGMA busy_timeout=1000;", pragma_buf[..]) catch {}
   return db
@@ -345,8 +334,10 @@ fn extract_t3_attachment_markers(home: str, attachments_json: str) str in region
 
   b := strings.make_builder(256)
   exts: [6]str = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"]
-  for i in 0..json.count(arr) {
-    item := json.at(arr, i)
+  next_att := arr.first
+  for next_att != nil {
+    item := next_att
+    next_att = next_att.next
     if !json.is_object(item) { continue }
     att_id := json_str(item, "id")
     if att_id.len == 0 || strings.contains(att_id, "/") || strings.contains(att_id, "\\") || strings.contains(att_id, "..") {
@@ -604,8 +595,10 @@ fn extract_content_text(content: *const json.Value, include_io_types: bool) str 
   if json.is_string(content) { return #clone(content.text) }
   if !json.is_array(content) { return "" }
   b := strings.make_builder(256)
-  for i in 0..json.count(content) {
-    item := json.at(content, i)
+  next_item := content.first
+  for next_item != nil {
+    item := next_item
+    next_item = next_item.next
     t := json_str(item, "type")
     if t == "text" || (include_io_types && (t == "input_text" || t == "output_text")) {
       push_sep(&b, "\n\n", json_str(item, "text"))
@@ -617,8 +610,10 @@ fn extract_content_text(content: *const json.Value, include_io_types: bool) str 
 fn join_json_string_array(arr: *const json.Value) str in region {
   if !json.is_array(arr) || json.count(arr) == 0 { return "" }
   b := strings.make_builder(256)
-  for i in 0..json.count(arr) {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil {
+    item := next_item
+    next_item = next_item.next
     if json.is_string(item) && item.text.len > 0 {
       if strings.len(&b) > 0 { strings.push(&b, " ") }
       if strings.contains(item.text, " ") {
@@ -934,13 +929,15 @@ fn extract_mcp_servers_from_object(
         // OpenCode format uses command: ["cmd", "arg1", ...]
         if cmd.len == 0 {
           cmd_arr := json.object_get(cur, "command")
-          if json.is_array(cmd_arr) && json.count(cmd_arr) > 0 {
-            first := json.at(cmd_arr, 0)
+          if json.is_array(cmd_arr) && cmd_arr.first != nil {
+            first := cmd_arr.first
             if json.is_string(first) { cmd = first.text }
-            if json.count(cmd_arr) > 1 {
+            if first.next != nil {
               b := strings.make_builder(256)
-              for i in 1..json.count(cmd_arr) {
-                it := json.at(cmd_arr, i)
+              next_it := first.next
+              for next_it != nil {
+                it := next_it
+                next_it = next_it.next
                 if json.is_string(it) { push_sep(&b, " ", it.text) }
               }
               args_str = strings.text(&b)
@@ -2819,7 +2816,8 @@ fn apply_external_imports(eng: *Engine, req: *const ImportApplyRequest) ImportAp
 
   for mcp in req.mcps {
     if mcp.name.len == 0 { continue }
-    rc := import_mcp_connection(eng, mcp.name, mcp.command, mcp.args, mcp.endpoint, mcp.scope, true)
+    // Never auto-enable imported MCP servers without explicit user review
+    rc := import_mcp_connection(eng, mcp.name, mcp.command, mcp.args, mcp.endpoint, mcp.scope, false)
     if rc > 0 {
       imported_mcps += 1
     } else if rc == 0 {
@@ -2901,8 +2899,10 @@ fn parse_markdown_transcript_turns(raw: str, provider: str) []ImportedTurn in re
 
 fn parse_json_messages_array(arr: *const json.Value, provider: str) []ImportedTurn in region {
   acc := turn_acc_new(200)
-  for i in 0..json.count(arr) {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil {
+    item := next_item
+    next_item = next_item.next
     if !json.is_object(item) { continue }
     role := first_nonempty(json_str(item, "role"), json_str(item, "sender"))
     txt := strings.trim(first_nonempty(extract_content_text(json.object_get(item, "content"), false), json_str(item, "text")))
@@ -2923,7 +2923,11 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
   if content.len == 0 { return .{ ok: false, error: "File or pasted content is empty" } }
   prov := default_provider(eng, req.provider, "claude")
   ws := default_ws(req.workspace, "")
-  cwd := default_cwd(req.cwd, ".")
+  cwd_trim := strings.trim(req.cwd)
+  if cwd_trim.len > 0 && cwd_trim != "." && !is_allowed_workspace_dir(eng, cwd_trim) {
+    return .{ ok: false, error: "cwd outside registered workspaces" }
+  }
+  cwd := default_cwd(cwd_trim, ".")
 
   clean_json := strip_jsonc_line_comments(content)
   parsed_json := json.parse_borrowed(clean_json) catch nil
@@ -2969,8 +2973,10 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
         n := json.count(steps_arr)
         tbuf := #alloc([]ImportedTurn, n)
         tc: usize = 0
-        for i in 0..n {
-          st := json.at(steps_arr, i)
+        next_st := steps_arr.first
+        for next_st != nil && tc < n {
+          st := next_st
+          next_st = next_st.next
           if !json.is_object(st) { continue }
           tbuf[tc] = .{
             user_text: json_str(st, "prompt"),
@@ -3021,11 +3027,23 @@ fn import_from_file(eng: *Engine, req: *const ImportFileRequest) ImportFileRespo
 // 7. LIVE PULL SYNC FOR IMPORTED THREADS
 // ============================================================
 
-const MaxT3SigCache: usize = 256
-const MaxJsonlStatCache: usize = 256
+const MaxT3SigCache: usize = 512
+const MaxJsonlStatCache: usize = 512
+const ImportCacheProbeWindow: usize = 8
+
+fn import_cache_hash(s: str) u64 {
+  h: u64 = 0xcbf29ce484222325
+  for b in s {
+    h = fnv_mix_u64(h, b)
+  }
+  if h == 0 { return 1 }
+  return h
+}
 
 struct T3SigEntry {
   used: bool,
+  hash: u64,
+  gen: u64,
   id_buf: [64]u8,
   id_len: usize,
   sig: u64,
@@ -3033,6 +3051,8 @@ struct T3SigEntry {
 
 nocopy struct JsonlStatEntry {
   used: bool,
+  hash: u64,
+  gen: u64,
   key_buf: [128]u8,
   key_len: usize,
   path_buf: [512]u8,
@@ -3051,34 +3071,41 @@ const DbStatT3: usize = 0
 const DbStatOc: usize = 1
 const DbStatAgy: usize = 2
 
-g_t3_sig_lock: sync.Mutex
-g_t3_sigs: [MaxT3SigCache]T3SigEntry
-g_t3_sig_cursor: usize = 0
-g_jsonl_stats: [MaxJsonlStatCache]JsonlStatEntry
-g_jsonl_stat_cursor: usize = 0
-g_db_stats: [3]DbStatCache
+struct ImportStatCaches {
+  t3_sigs: [MaxT3SigCache]T3SigEntry,
+  t3_sig_gen: u64,
+  jsonl_stats: [MaxJsonlStatCache]JsonlStatEntry,
+  jsonl_stat_gen: u64,
+  db_stats: [3]DbStatCache,
+}
+
+g_import_caches: sync.Locked<ImportStatCaches>
 
 fn init_import_globals() {
-  g_t3_sig_lock = sync.mutex()
 }
 
 fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in region {
   out_path.* = ""
   out_stat.* = .{}
   if key.len == 0 || key.len > 128 { return false }
+  h := import_cache_hash(key)
+  base := #cast(usize, h) & (MaxJsonlStatCache - 1)
   pbuf: [512]u8
   plen: usize = 0
   st: FileStat
-  sync.lock(&g_t3_sig_lock)
-  for i in 0..MaxJsonlStatCache {
-    e := &g_jsonl_stats[i]
-    if e.used && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+  ic := sync.acquire(&g_import_caches)
+  for p in 0..ImportCacheProbeWindow {
+    idx := (base + p) & (MaxJsonlStatCache - 1)
+    e := &ic.jsonl_stats[idx]
+    if e.used && e.hash == h && e.key_len == key.len && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+      ic.jsonl_stat_gen += 1
+      e.gen = ic.jsonl_stat_gen
       if e.path_len > 0 { plen = copy_fixed(pbuf[..], strings.from_bytes(e.path_buf[..e.path_len])) }
       st = .{ ok: true, size: e.size, sec: e.mod_sec, nsec: e.mod_nsec }
       break
     }
   }
-  sync.unlock(&g_t3_sig_lock)
+  sync.release(&g_import_caches)
   if !st.ok { return false }
   if plen > 0 { out_path.* = #clone(strings.from_bytes(pbuf[..plen])) }
   out_stat.* = st
@@ -3087,21 +3114,40 @@ fn jsonl_stat_lookup(key: str, out_path: *str, out_stat: *FileStat) bool in regi
 
 fn jsonl_stat_store(key: str, path: str, size: u64, mod_sec: i64, mod_nsec: u64) {
   if key.len == 0 || key.len > 128 || path.len == 0 || path.len > 512 { return }
-  sync.lock(&g_t3_sig_lock)
-  defer sync.unlock(&g_t3_sig_lock)
-  for i in 0..MaxJsonlStatCache {
-    e := &g_jsonl_stats[i]
-    if e.used && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+  h := import_cache_hash(key)
+  base := #cast(usize, h) & (MaxJsonlStatCache - 1)
+  ic := sync.acquire(&g_import_caches)
+  defer sync.release(&g_import_caches)
+  ic.jsonl_stat_gen += 1
+  gen := ic.jsonl_stat_gen
+  victim := base
+  victim_gen: u64 = 0xffffffffffffffff
+  empty_slot := MaxJsonlStatCache
+  for p in 0..ImportCacheProbeWindow {
+    idx := (base + p) & (MaxJsonlStatCache - 1)
+    e := &ic.jsonl_stats[idx]
+    if !e.used {
+      if empty_slot == MaxJsonlStatCache { empty_slot = idx }
+      continue
+    }
+    if e.hash == h && e.key_len == key.len && strings.from_bytes(e.key_buf[..e.key_len]) == key {
+      e.gen = gen
       e.path_len = copy_fixed(e.path_buf[..], path)
       e.size = size
       e.mod_sec = mod_sec
       e.mod_nsec = mod_nsec
       return
     }
+    if e.gen < victim_gen {
+      victim_gen = e.gen
+      victim = idx
+    }
   }
-  slot := g_jsonl_stat_cursor % MaxJsonlStatCache
-  g_jsonl_stat_cursor += 1
-  e := &g_jsonl_stats[slot]
+  slot := victim
+  if empty_slot < MaxJsonlStatCache { slot = empty_slot }
+  e := &ic.jsonl_stats[slot]
+  e.hash = h
+  e.gen = gen
   e.key_len = copy_fixed(e.key_buf[..], key)
   e.path_len = copy_fixed(e.path_buf[..], path)
   e.size = size
@@ -3111,14 +3157,16 @@ fn jsonl_stat_store(key: str, path: str, size: u64, mod_sec: i64, mod_nsec: u64)
 }
 
 fn jsonl_stat_clear_all() {
-  sync.lock(&g_t3_sig_lock)
-  for *e in g_jsonl_stats[..] {
+  ic := sync.acquire(&g_import_caches)
+  for *e in ic.jsonl_stats[..] {
     e.used = false
+    e.hash = 0
+    e.gen = 0
     e.key_len = 0
     e.path_len = 0
   }
-  g_jsonl_stat_cursor = 0
-  sync.unlock(&g_t3_sig_lock)
+  ic.jsonl_stat_gen = 0
+  sync.release(&g_import_caches)
 }
 
 fn jsonl_file_unchanged(key: str, force: bool, out_hint_path: *str) bool in region {
@@ -3145,18 +3193,18 @@ fn t3_db_files_stat_sig(db_path: str) u64 in region {
 
 fn db_stat_unchanged(slot: usize, sig: u64, count: usize, force: bool) bool {
   if force || sig == 0 { return false }
-  sync.lock(&g_t3_sig_lock)
-  same := g_db_stats[slot].sig == sig && g_db_stats[slot].count == count
-  sync.unlock(&g_t3_sig_lock)
+  ic := sync.acquire(&g_import_caches)
+  same := ic.db_stats[slot].sig == sig && ic.db_stats[slot].count == count
+  sync.release(&g_import_caches)
   return same
 }
 
 fn db_stat_save(slot: usize, sig: u64, count: usize) {
   if sig == 0 { return }
-  sync.lock(&g_t3_sig_lock)
-  g_db_stats[slot].sig = sig
-  g_db_stats[slot].count = count
-  sync.unlock(&g_t3_sig_lock)
+  ic := sync.acquire(&g_import_caches)
+  ic.db_stats[slot].sig = sig
+  ic.db_stats[slot].count = count
+  sync.release(&g_import_caches)
 }
 
 fn imported_run_content_changed(
@@ -3203,11 +3251,17 @@ fn imported_run_content_changed(
 
 fn t3_sig_matches(run_id: str, sig: u64) bool {
   if sig == 0 || run_id.len == 0 || run_id.len > 64 { return false }
-  sync.lock(&g_t3_sig_lock)
-  defer sync.unlock(&g_t3_sig_lock)
-  for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]) == run_id {
-      return g_t3_sigs[i].sig == sig
+  h := import_cache_hash(run_id)
+  base := #cast(usize, h) & (MaxT3SigCache - 1)
+  ic := sync.acquire(&g_import_caches)
+  defer sync.release(&g_import_caches)
+  for p in 0..ImportCacheProbeWindow {
+    idx := (base + p) & (MaxT3SigCache - 1)
+    e := &ic.t3_sigs[idx]
+    if e.used && e.hash == h && e.id_len == run_id.len && strings.from_bytes(e.id_buf[..e.id_len]) == run_id {
+      ic.t3_sig_gen += 1
+      e.gen = ic.t3_sig_gen
+      return e.sig == sig
     }
   }
   return false
@@ -3215,19 +3269,40 @@ fn t3_sig_matches(run_id: str, sig: u64) bool {
 
 fn t3_sig_store(run_id: str, sig: u64) {
   if sig == 0 || run_id.len == 0 || run_id.len > 64 { return }
-  sync.lock(&g_t3_sig_lock)
-  defer sync.unlock(&g_t3_sig_lock)
-  for i in 0..MaxT3SigCache {
-    if g_t3_sigs[i].used && strings.from_bytes(g_t3_sigs[i].id_buf[..g_t3_sigs[i].id_len]) == run_id {
-      g_t3_sigs[i].sig = sig
+  h := import_cache_hash(run_id)
+  base := #cast(usize, h) & (MaxT3SigCache - 1)
+  ic := sync.acquire(&g_import_caches)
+  defer sync.release(&g_import_caches)
+  ic.t3_sig_gen += 1
+  gen := ic.t3_sig_gen
+  victim := base
+  victim_gen: u64 = 0xffffffffffffffff
+  empty_slot := MaxT3SigCache
+  for p in 0..ImportCacheProbeWindow {
+    idx := (base + p) & (MaxT3SigCache - 1)
+    e := &ic.t3_sigs[idx]
+    if !e.used {
+      if empty_slot == MaxT3SigCache { empty_slot = idx }
+      continue
+    }
+    if e.hash == h && e.id_len == run_id.len && strings.from_bytes(e.id_buf[..e.id_len]) == run_id {
+      e.gen = gen
+      e.sig = sig
       return
     }
+    if e.gen < victim_gen {
+      victim_gen = e.gen
+      victim = idx
+    }
   }
-  slot := g_t3_sig_cursor % MaxT3SigCache
-  g_t3_sig_cursor += 1
-  g_t3_sigs[slot].id_len = copy_fixed(g_t3_sigs[slot].id_buf[..], run_id)
-  g_t3_sigs[slot].sig = sig
-  g_t3_sigs[slot].used = true
+  slot := victim
+  if empty_slot < MaxT3SigCache { slot = empty_slot }
+  e := &ic.t3_sigs[slot]
+  e.hash = h
+  e.gen = gen
+  e.id_len = copy_fixed(e.id_buf[..], run_id)
+  e.sig = sig
+  e.used = true
 }
 
 fn t3_thread_latest_ms_with_db(
@@ -3596,11 +3671,19 @@ fn antigravity_transcript_path(conv_id: str) str in region {
   return strings.format("{}/.gemini/antigravity-cli/brain/{}/.system_generated/logs/transcript.jsonl", home, conv_id)
 }
 
+fn make_hex_nibble_table() [256]i8 {
+  t: [256]i8
+  for i in 0..256 { t[i] = -1 }
+  for c in '0'..'9' + 1 { t[c] = #cast(i8, c - '0') }
+  for c in 'a'..'f' + 1 { t[c] = #cast(i8, (c - 'a') + 10) }
+  for c in 'A'..'F' + 1 { t[c] = #cast(i8, (c - 'A') + 10) }
+  return t
+}
+
+const HexNibbleTable := make_hex_nibble_table()
+
 fn hex_nibble_val(ch: u8) i32 {
-  if ch >= '0' && ch <= '9' { return ch - '0' }
-  if ch >= 'a' && ch <= 'f' { return (ch - 'a') + 10 }
-  if ch >= 'A' && ch <= 'F' { return (ch - 'A') + 10 }
-  return -1
+  return HexNibbleTable[ch]
 }
 
 fn decode_hex_bytes(hex_s: str) []u8 in region {
@@ -3624,16 +3707,17 @@ fn extract_antigravity_role_from_summary(raw_hex: str, agent_name: str) str in r
   raw := decode_hex_bytes(raw_hex)
   needle_len := 2 + agent_name.len + 1
   if raw.len < needle_len + 2 { return "" }
-  for pos in 0..(raw.len - needle_len) {
-    if raw[pos] != 0x0a || raw[pos + 1] != #cast(u8, agent_name.len) { continue }
-    matched := true
-    for j in 0..agent_name.len {
-      if raw[pos + 2 + j] != agent_name[j] {
-        matched = false
-        break
-      }
+  limit := raw.len - needle_len
+  name_bytes := strings.as_bytes(agent_name)
+  name_len_u8 := #cast(u8, agent_name.len)
+  pos: usize = 0
+  for pos < limit {
+    off := bytes.find_byte(raw[pos..limit], 0x0a) catch { break }
+    pos += off
+    if raw[pos + 1] != name_len_u8 || raw[pos + 2 + agent_name.len] != 0x12 || !bytes.equal(raw[pos + 2..pos + 2 + agent_name.len], name_bytes) {
+      pos += 1
+      continue
     }
-    if !matched || raw[pos + 2 + agent_name.len] != 0x12 { continue }
     idx := pos + needle_len
     slen: usize = 0
     shift: u64 = 0
@@ -3648,6 +3732,7 @@ fn extract_antigravity_role_from_summary(raw_hex: str, agent_name: str) str in r
       role := normalize_text_snippet(strings.from_bytes(raw[idx..idx + slen]), 72)
       if role.len > 0 { return role }
     }
+    pos += 1
   }
   return ""
 }
@@ -3726,8 +3811,10 @@ fn parse_antigravity_subagent_transcript(
       }
       tcs := json.object_get(obj, "tool_calls")
       if json.is_array(tcs) {
-        for ti in 0..json.count(tcs) {
-          tc := json.at(tcs, ti)
+        next_tc := tcs.first
+        for next_tc != nil {
+          tc := next_tc
+          next_tc = next_tc.next
           tname := json_str(tc, "name")
           if tname.len == 0 { continue }
           targs := json.object_get(tc, "args")

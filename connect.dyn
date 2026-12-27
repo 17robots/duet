@@ -1,6 +1,7 @@
 // Duet Connect — Tailscale & LAN auto-discovery, crypto-random QR pairing codes,
 // bearer token device auth, and cross-device live sync.
 
+use crypto_core "core/crypto/core"
 use "core/io"
 use "core/encoding/json"
 use "core/strings"
@@ -14,32 +15,7 @@ use "std/time"
 
 fn constant_time_eq(a: str, b: str) bool {
   if a.len == 0 || b.len == 0 { return false }
-  max_len := b.len
-  if a.len > b.len {
-    max_len = a.len
-  }
-  diff: u8
-  if a.len == b.len {
-    diff = 0
-  } else {
-    diff = 1
-  }
-  for i in 0..max_len {
-    ab: u8
-    if i < a.len {
-      ab = a[i]
-    } else {
-      ab = 0
-    }
-    bb: u8
-    if i < b.len {
-      bb = b[i]
-    } else {
-      bb = 0
-    }
-    diff |= ab ^ bb
-  }
-  return diff == 0
+  return crypto_core.equal_constant_time(#cast([]const u8, a), #cast([]const u8, b))
 }
 
 fn is_safe_http_url(url: str) bool {
@@ -65,16 +41,14 @@ struct PairRateLimitBucket {
 }
 
 nocopy struct PairRateLimitState {
-  lock: sync.Mutex,
   global_window_start_ms: i64,
   global_fail_count: i64,
   buckets: [MaxPairRateLimitBuckets]PairRateLimitBucket,
 }
 
-g_pair_rl: PairRateLimitState
+g_pair_rl: sync.Locked<PairRateLimitState>
 
 fn init_pair_rate_limiter() {
-  g_pair_rl.lock = sync.mutex()
 }
 
 fn pair_rl_key(peer_ip: str) str {
@@ -87,16 +61,16 @@ fn pair_rl_key(peer_ip: str) str {
 fn pair_claim_rate_limited(peer_ip: str) bool {
   key := pair_rl_key(peer_ip)
   now := unix_ms()
-  sync.lock(&g_pair_rl.lock)
-  defer sync.unlock(&g_pair_rl.lock)
-  if g_pair_rl.global_window_start_ms > 0 {
-    if now - g_pair_rl.global_window_start_ms > 60_000 {
-      g_pair_rl.global_window_start_ms = 0
-      g_pair_rl.global_fail_count = 0
-    } else if g_pair_rl.global_fail_count >= MaxPairRateLimitGlobalPerMin { return true }
+  rl := sync.acquire(&g_pair_rl)
+  defer sync.release(&g_pair_rl)
+  if rl.global_window_start_ms > 0 {
+    if now - rl.global_window_start_ms > 60_000 {
+      rl.global_window_start_ms = 0
+      rl.global_fail_count = 0
+    } else if rl.global_fail_count >= MaxPairRateLimitGlobalPerMin { return true }
   }
   for i in 0..MaxPairRateLimitBuckets {
-    b := &g_pair_rl.buckets[i]
+    b := &rl.buckets[i]
     if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
       if b.window_start_ms == 0 || now - b.window_start_ms > 60_000 {
         b.window_start_ms = now
@@ -112,20 +86,20 @@ fn pair_claim_rate_limited(peer_ip: str) bool {
 fn pair_claim_record_failure(peer_ip: str) {
   key := pair_rl_key(peer_ip)
   now := unix_ms()
-  sync.lock(&g_pair_rl.lock)
-  defer sync.unlock(&g_pair_rl.lock)
-  if g_pair_rl.global_window_start_ms == 0 || now - g_pair_rl.global_window_start_ms > 60_000 {
-    g_pair_rl.global_window_start_ms = now
-    g_pair_rl.global_fail_count = 1
+  rl := sync.acquire(&g_pair_rl)
+  defer sync.release(&g_pair_rl)
+  if rl.global_window_start_ms == 0 || now - rl.global_window_start_ms > 60_000 {
+    rl.global_window_start_ms = now
+    rl.global_fail_count = 1
   } else {
-    g_pair_rl.global_fail_count += 1
+    rl.global_fail_count += 1
   }
   free_idx: isize = -1
   expired_idx: isize = -1
   evict_non_limited_idx: isize = -1
   evict_non_limited_ts: i64 = now + 1
   for i in 0..MaxPairRateLimitBuckets {
-    b := &g_pair_rl.buckets[i]
+    b := &rl.buckets[i]
     if b.active && strings.from_bytes(b.ip[..b.ip_len]) == key {
       if b.window_start_ms == 0 || now - b.window_start_ms > 60_000 {
         b.window_start_ms = now
@@ -151,7 +125,7 @@ fn pair_claim_record_failure(peer_ip: str) {
     // All buckets are actively rate-limited (global ceiling already active); never evict an active ban.
     return
   }
-  b := &g_pair_rl.buckets[#cast(usize, target)]
+  b := &rl.buckets[#cast(usize, target)]
   b.active = true
   b.ip_len = copy_fixed(b.ip[..], key)
   b.window_start_ms = now
@@ -216,10 +190,22 @@ fn read_random_bytes(dest: []u8) bool {
 
 fn generate_random_hex(num_bytes: usize) str in region {
   if num_bytes == 0 { return "" }
-  raw := #alloc([]u8, num_bytes)
-  if !read_random_bytes(raw) { return "" }
   hex_chars := "0123456789abcdef"
   out := #alloc([]u8, num_bytes * 2)
+  if num_bytes <= 64 {
+    stack_raw: [64]u8
+    defer crypto_core.zeroize(stack_raw[..num_bytes])
+    if !read_random_bytes(stack_raw[..num_bytes]) { return "" }
+    for i in 0..num_bytes {
+      b := stack_raw[i]
+      out[i * 2] = hex_chars[(b >> 4) & 0x0f]
+      out[i * 2 + 1] = hex_chars[b & 0x0f]
+    }
+    return strings.from_bytes(out)
+  }
+  raw := #alloc([]u8, num_bytes)
+  defer crypto_core.zeroize(raw)
+  if !read_random_bytes(raw) { return "" }
   for i in 0..num_bytes {
     b := raw[i]
     out[i * 2] = hex_chars[(b >> 4) & 0x0f]
@@ -236,6 +222,7 @@ fn generate_pairing_code() str in region {
   out := #alloc([]u8, 9)
   pos: usize = 0
   buf: [32]u8
+  defer crypto_core.zeroize(buf[..])
   for pos < 8 {
     if !read_random_bytes(buf[..]) { return "" }
     for b in buf {
@@ -329,9 +316,11 @@ fn detect_connect_network() ConnectNetworkInfo in region {
           on := json.object_get(self_node, "Online")
           if json.is_bool(on) { info.tailscale_online = on.boolean }
           ips := json.object_get(self_node, "TailscaleIPs")
-          if json.is_array(ips) && json.count(ips) > 0 {
-            for i in 0..json.count(ips) {
-              ip_val := json.at(ips, i)
+          if json.is_array(ips) {
+            next_ip := ips.first
+            for next_ip != nil {
+              ip_val := next_ip
+              next_ip = next_ip.next
               if json.is_string(ip_val) && strings.contains(ip_val.text, ".") {
                 info.tailscale_ip = #clone(ip_val.text)
                 break
@@ -657,7 +646,7 @@ fn fire_mobile_push(eng: *Engine, event_kind: str, run: *const RunRecord) {
     spawn_ok := true
     in slot.tmem.mem {
       for {
-        slot.tmem.thread = posix.spawn<PushWorkerSlot>(push_worker_entry, slot, .{}) catch {
+        slot.tmem.thread = spawn_borrowed(push_worker_entry, slot) catch {
           spawn_ok = false
           break
         }
@@ -772,8 +761,15 @@ fn pair_remote_duet_host(
   if url.len == 0 || code.len == 0 {
     return .{ ok: false, error: "Remote URL and pairing code are required" }
   }
-  if !is_safe_probe_endpoint_url(url) {
-    return .{ ok: false, error: "Remote URL must be a valid http:// or https:// host (non-metadata)" }
+  if !is_safe_external_endpoint_url(url) {
+    return .{ ok: false, error: "Remote URL must be a valid public http:// or https:// host (non-loopback, non-private, non-metadata)" }
+  }
+  r_host: str = ""
+  r_port: u16 = 0
+  r_is_lit := false
+  pinned_ip := resolve_and_validate_endpoint_ip(url, false, false, &r_host, &r_port, &r_is_lit)
+  if pinned_ip.len == 0 {
+    return .{ ok: false, error: "Remote host failed DNS/SSRF validation (blocked private, loopback, link-local, or metadata address)" }
   }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }
@@ -796,25 +792,52 @@ fn pair_remote_duet_host(
   }
 
   endpoint := strings.format("{}/api/connect/claim", url)
-  argv: [15]str = [
-    curl,
-    "-sS",
-    "-g",
-    "--proto",
-    "=http,https",
-    "--max-time",
-    "8",
-    "-X",
-    "POST",
-    "-H",
-    "Content-Type: application/json",
-    "--data-binary",
-    strings.format("@{}", body_tmp),
-    "--",
-    endpoint,
-  ]
-  cap := run_lab_cmd(curl, argv[..], ".") catch {
-    return .{ ok: false, error: "Could not reach remote duet host" }
+  cap: CmdCaptured
+  if !r_is_lit {
+    resolve_arg := strings.format("{}:{}:{}", r_host, r_port, pinned_ip)
+    argv_pin: [17]str = [
+      curl,
+      "-sS",
+      "-g",
+      "--proto",
+      "=http,https",
+      "--max-time",
+      "8",
+      "--resolve",
+      resolve_arg,
+      "-X",
+      "POST",
+      "-H",
+      "Content-Type: application/json",
+      "--data-binary",
+      strings.format("@{}", body_tmp),
+      "--",
+      endpoint,
+    ]
+    cap = run_lab_cmd(curl, argv_pin[..], ".") catch {
+      return .{ ok: false, error: "Could not reach remote duet host" }
+    }
+  } else {
+    argv: [15]str = [
+      curl,
+      "-sS",
+      "-g",
+      "--proto",
+      "=http,https",
+      "--max-time",
+      "8",
+      "-X",
+      "POST",
+      "-H",
+      "Content-Type: application/json",
+      "--data-binary",
+      strings.format("@{}", body_tmp),
+      "--",
+      endpoint,
+    ]
+    cap = run_lab_cmd(curl, argv[..], ".") catch {
+      return .{ ok: false, error: "Could not reach remote duet host" }
+    }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
     return .{ ok: false, error: "Connection to remote duet host failed" }
@@ -865,9 +888,14 @@ fn launch_on_remote_host(
   url: str = ""
   tok := get_linked_host_token_db(eng, host_id, &url)
   if tok.len == 0 || url.len == 0 { return .{ ok: false, error: "Linked remote host not found" } }
-  if !is_safe_probe_endpoint_url(url) {
+  if !is_safe_external_endpoint_url(url) {
     return .{ ok: false, error: "Invalid or blocked linked host URL" }
   }
+  r_host: str = ""
+  r_port: u16 = 0
+  r_is_lit := false
+  pinned_ip := resolve_and_validate_endpoint_ip(url, false, false, &r_host, &r_port, &r_is_lit)
+  if pinned_ip.len == 0 { return .{ ok: false, error: "Linked host failed DNS/SSRF validation" } }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }
   ws := strings.trim(req.workspace)
@@ -898,25 +926,52 @@ fn launch_on_remote_host(
     return .{ ok: false, error: "Failed preparing private request body" }
   }
   defer fs.remove(body_tmp) catch {}
-  argv: [15]str = [
-    curl,
-    "-sS",
-    "-g",
-    "--proto",
-    "=http,https",
-    "--max-time",
-    "10",
-    "-X",
-    "POST",
-    "-K",
-    cfg_path,
-    "--data-binary",
-    strings.format("@{}", body_tmp),
-    "--",
-    endpoint,
-  ]
-  cap := run_lab_cmd(curl, argv[..], ".") catch {
-    return .{ ok: false, error: "Failed connecting to remote host" }
+  cap: CmdCaptured
+  if !r_is_lit {
+    resolve_arg := strings.format("{}:{}:{}", r_host, r_port, pinned_ip)
+    argv_pin: [17]str = [
+      curl,
+      "-sS",
+      "-g",
+      "--proto",
+      "=http,https",
+      "--max-time",
+      "10",
+      "--resolve",
+      resolve_arg,
+      "-X",
+      "POST",
+      "-K",
+      cfg_path,
+      "--data-binary",
+      strings.format("@{}", body_tmp),
+      "--",
+      endpoint,
+    ]
+    cap = run_lab_cmd(curl, argv_pin[..], ".") catch {
+      return .{ ok: false, error: "Failed connecting to remote host" }
+    }
+  } else {
+    argv: [15]str = [
+      curl,
+      "-sS",
+      "-g",
+      "--proto",
+      "=http,https",
+      "--max-time",
+      "10",
+      "-X",
+      "POST",
+      "-K",
+      cfg_path,
+      "--data-binary",
+      strings.format("@{}", body_tmp),
+      "--",
+      endpoint,
+    ]
+    cap = run_lab_cmd(curl, argv[..], ".") catch {
+      return .{ ok: false, error: "Failed connecting to remote host" }
+    }
   }
   if cap.exit.code != 0 || cap.output.len == 0 {
     return .{ ok: false, error: "Remote launch request failed" }

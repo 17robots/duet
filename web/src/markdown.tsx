@@ -24,7 +24,7 @@ import {
   IconWrapText,
 } from "./icons";
 import { InlinePrCard, type PrReference, openInExternalBrowser, parsePrUrl, prCacheKey } from "./PrCard";
-import { patchStreamingDom, stabilizeStreamingMarkdown } from "./streamingMarkdown";
+import { patchStreamingDom, proseRawNeedsDomPass, stabilizeStreamingMarkdown } from "./streamingMarkdown";
 import type { LabRunResponse } from "./types";
 
 const HtmlRenderCard = lazy(() => import("./HtmlRenderCard"), { export: "HtmlRenderCard" });
@@ -898,15 +898,7 @@ function renderProseHtml(
 
   // Fast-path: when raw HTML contains no tags/tokens needing DOM post-processing,
   // sanitize directly to a string (skipping DOM fragment + TreeWalker + querySelectorAll passes).
-  const needsDomPass =
-    mathTokens.size > 0 ||
-    linkTokens.size > 0 ||
-    /<(?:a|input|table|img|video|audio|code)\b/i.test(raw) ||
-    raw.includes("DUETMATHTOKEN") ||
-    raw.includes("DUETLINKTOKEN") ||
-    raw.includes("/api/uploads/") ||
-    raw.includes("/api/files/raw") ||
-    /\bclass\s*=/i.test(raw);
+  const needsDomPass = proseRawNeedsDomPass(raw, mathTokens.size > 0, linkTokens.size > 0);
   if (!needsDomPass) {
     const cleanHtml = DOMPurify.sanitize(raw, sanitizeCfg) as string;
     if (!effectiveSkipCache && md.length <= 24576) {

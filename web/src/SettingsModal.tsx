@@ -1,6 +1,6 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import { api } from "./api";
+import { api, getApiTarget, onApiTargetChange } from "./api";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import { attachModalFocusTrap } from "./modalFocus";
 import { PermissionsPanel } from "./PermissionsPanel";
@@ -61,12 +61,18 @@ import {
   type AppearancePrefs,
   THEMES,
 } from "./themes";
+import {
+  PROJECT_COLOR_PRESETS,
+  PROJECT_ICON_PRESETS,
+} from "./ProjectCreatorModal";
+import { workspaceAccentIndex } from "./homeKanban";
 import type { KeybindActionId, KeybindMap } from "./keybinds";
 import type {
   AppSettings,
   ColumnWidthPreset,
   ExternalEditorItem,
   KnowledgeListResponse,
+  ProjectMetaRecord,
   ProviderStatus,
   RepoDuetConfig,
   SecretListResponse,
@@ -199,6 +205,7 @@ function VcsToolRow(props: {
 export interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTabId | string;
+  focusWorkspace?: string;
   providers: ProviderStatus[];
   defaultProvider: string;
   workspaces: string[];
@@ -211,8 +218,13 @@ export interface SettingsModalProps {
   onClose: () => void;
   onSetWorkspaceDir: (ws: string, dir: string) => void;
   onCreateWorkspace: (name: string, dir: string) => void;
+  onRenameWorkspace?: (oldWs: string, nextName: string) => void;
   onRemoveWorkspace?: (ws: string) => void;
   onMoveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
+  onOpenProjectCreator?: (
+    tab?: "open" | "create" | "clone",
+    onSelectWorkspace?: (ws: string, dir?: string) => void,
+  ) => void;
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
@@ -269,11 +281,70 @@ export function SettingsModal(props: SettingsModalProps) {
     return set.has(id);
   };
 
-  // Workspaces form & per-row preset disclosure
+  // Workspaces form, inline rename, project metadata & per-row config disclosure
   const [newWsName, setNewWsName] = createSignal("");
   const [newWsDir, setNewWsDir] = createSignal("");
   const [wsAddOpen, setWsAddOpen] = createSignal(false);
   const [expandedWsPreset, setExpandedWsPreset] = createSignal<string | null>(null);
+  const [renamingWs, setRenamingWs] = createSignal<string | null>(null);
+  const [renamingWsDraft, setRenamingWsDraft] = createSignal("");
+  const [projectMetaByWs, setProjectMetaByWs] = createSignal<Record<string, ProjectMetaRecord>>({});
+
+  const loadProjectMeta = async () => {
+    try {
+      const res = await api.projectMetaList();
+      const map: Record<string, ProjectMetaRecord> = {};
+      for (const rec of res.projects ?? []) {
+        if (rec.workspace) map[rec.workspace] = rec;
+      }
+      setProjectMetaByWs(map);
+    } catch {}
+  };
+
+  const updateProjectMeta = (
+    ws: string,
+    patch: Partial<Pick<ProjectMetaRecord, "icon" | "color" | "worktree_root">>,
+  ) => {
+    const cur = projectMetaByWs()[ws] ?? {
+      workspace: ws,
+      icon: "",
+      color: "",
+      favicon: "",
+      pinned: false,
+      archived: false,
+      custom_title: "",
+      scripts_json: "[]",
+      defaults_json: "{}",
+      worktree_root: "",
+    };
+    const next: ProjectMetaRecord = { ...cur, ...patch, workspace: ws };
+    setProjectMetaByWs((prev) => ({ ...prev, [ws]: next }));
+    void api.projectMetaUpsert(next).catch(() => {});
+  };
+
+  const commitInlineRenameWs = (oldWs: string) => {
+    const raw = renamingWsDraft().trim();
+    setRenamingWs(null);
+    if (!raw || !props.onRenameWorkspace) return;
+    const slug = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!slug || slug === oldWs) return;
+    props.onRenameWorkspace(oldWs, raw);
+    if (expandedWsPreset() === oldWs) {
+      setExpandedWsPreset(slug);
+    }
+    const oldMeta = projectMetaByWs()[oldWs];
+    if (oldMeta) {
+      setProjectMetaByWs((prev) => {
+        const next = { ...prev };
+        next[slug] = { ...oldMeta, workspace: slug };
+        delete next[oldWs];
+        return next;
+      });
+    }
+  };
 
   const notifyUser = (text: string, ok = true) => {
     setSaveMsg({ ok, text });
@@ -624,26 +695,75 @@ export function SettingsModal(props: SettingsModalProps) {
     } catch {}
   };
 
-  const loadAppSettings = async () => {
-    try {
-      const s = await api.settingsGet();
-      lastPersistedSettings = s;
-      setAppSettings(s);
-      setGlobalPromptDraft(s.system_prompt || "");
-    } catch {}
+  const currentSettingsTargetKey = () => {
+    const t = getApiTarget();
+    return t ? `${t.id}::${t.url}` : "local";
   };
 
   let lastPersistedSettings: AppSettings = appSettings();
+  let settingsLoaded = false;
+  let loadedTargetKey = "";
+  let settingsLoadSeq = 0;
+  let activeSettingsLoadPromise: Promise<boolean> | null = null;
   let pendingSettingsPatch: Partial<AppSettings> | null = null;
   let activeSettingsSavePromise: Promise<boolean> | null = null;
   let settingsSaveVersion = 0;
+
+  const loadAppSettings = async (): Promise<boolean> => {
+    const targetKey = currentSettingsTargetKey();
+    const seq = ++settingsLoadSeq;
+    const req = (async (): Promise<boolean> => {
+      try {
+        const s = await api.settingsGet();
+        if (seq !== settingsLoadSeq || targetKey !== currentSettingsTargetKey()) {
+          return false;
+        }
+        lastPersistedSettings = s;
+        settingsLoaded = true;
+        loadedTargetKey = targetKey;
+        setAppSettings(pendingSettingsPatch ? { ...s, ...pendingSettingsPatch } : s);
+        setGlobalPromptDraft(s.system_prompt || "");
+        return true;
+      } catch (err) {
+        if (seq !== settingsLoadSeq || targetKey !== currentSettingsTargetKey()) {
+          return false;
+        }
+        setSaveMsg({
+          ok: false,
+          text:
+            err instanceof Error
+              ? `Failed loading settings: ${err.message}`
+              : "Failed loading settings",
+        });
+        return false;
+      } finally {
+        if (seq === settingsLoadSeq) {
+          activeSettingsLoadPromise = null;
+        }
+      }
+    })();
+    activeSettingsLoadPromise = req;
+    return req;
+  };
 
   let settingsDialogRef: HTMLDivElement | undefined;
   const [confirmRemoveWs, setConfirmRemoveWs] = createSignal("");
   let confirmRemoveWsTimer: number | undefined;
   let searchHighlightTimer: number | undefined;
 
+  const unsubApiTargetChange = onApiTargetChange(() => {
+    settingsLoaded = false;
+    loadedTargetKey = "";
+    settingsLoadSeq += 1;
+    pendingSettingsPatch = null;
+    activeSettingsLoadPromise = null;
+    if (props.open) {
+      void loadAppSettings();
+    }
+  });
+
   onCleanup(() => {
+    unsubApiTargetChange();
     if (confirmRemoveWsTimer !== undefined) window.clearTimeout(confirmRemoveWsTimer);
     if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
   });
@@ -690,6 +810,17 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   const persistAppSettings = async (patch: Partial<AppSettings>): Promise<boolean> => {
+    const targetKey = currentSettingsTargetKey();
+    if (!settingsLoaded || loadedTargetKey !== targetKey) {
+      const loaded = await (activeSettingsLoadPromise ?? loadAppSettings());
+      if (!loaded || !settingsLoaded || loadedTargetKey !== currentSettingsTargetKey()) {
+        setSaveMsg({
+          ok: false,
+          text: "Settings could not be loaded from server; save cancelled to avoid overwriting existing secrets.",
+        });
+        return false;
+      }
+    }
     const next = { ...appSettings(), ...patch };
     setAppSettings(next);
     pendingSettingsPatch = { ...(pendingSettingsPatch ?? {}), ...patch };
@@ -697,16 +828,28 @@ export function SettingsModal(props: SettingsModalProps) {
     if (activeSettingsSavePromise) {
       return activeSettingsSavePromise;
     }
+    const runTargetKey = currentSettingsTargetKey();
     const run = (async (): Promise<boolean> => {
       let allOk = true;
       try {
         while (pendingSettingsPatch) {
+          if (
+            !settingsLoaded ||
+            loadedTargetKey !== runTargetKey ||
+            runTargetKey !== currentSettingsTargetKey()
+          ) {
+            pendingSettingsPatch = null;
+            return false;
+          }
           const versionAtStart = settingsSaveVersion;
           const batchPatch = pendingSettingsPatch;
           pendingSettingsPatch = null;
           const snapshot = { ...lastPersistedSettings, ...batchPatch };
           try {
             const saved = await api.settingsSave(snapshot);
+            if (runTargetKey !== currentSettingsTargetKey()) {
+              return false;
+            }
             lastPersistedSettings = saved;
             if (settingsSaveVersion === versionAtStart) {
               setAppSettings(saved);
@@ -714,6 +857,9 @@ export function SettingsModal(props: SettingsModalProps) {
             }
           } catch (err) {
             allOk = false;
+            if (runTargetKey !== currentSettingsTargetKey()) {
+              return false;
+            }
             // Restore lastPersistedSettings without discarding newer queued patches (BUG-4)
             const queued = pendingSettingsPatch as Partial<AppSettings> | null;
             setAppSettings(
@@ -745,6 +891,8 @@ export function SettingsModal(props: SettingsModalProps) {
       if (isOpen) {
         const mappedTab = normalizeSettingsTab(props.initialTab);
         if (mappedTab) setTab(mappedTab);
+        setExpandedWsPreset(props.focusWorkspace && props.focusWorkspace !== "home" ? props.focusWorkspace : null);
+        setRenamingWs(null);
         setSaveMsg(null);
         setConfirmDeleteSecretKey("");
         setConfirmRemoveWs("");
@@ -753,6 +901,7 @@ export function SettingsModal(props: SettingsModalProps) {
         if (detectedEditors().length === 0) void loadDetectedEditors();
         return attachModalFocusTrap(settingsDialogRef);
       } else {
+        setRenamingWs(null);
         setConfirmDeleteSecretKey("");
         setConfirmRemoveWs("");
       }
@@ -771,7 +920,9 @@ export function SettingsModal(props: SettingsModalProps) {
     () => ({ open: props.open, t: tab() }),
     ({ open, t }) => {
       if (!open) return;
-      if (t === "prompts") {
+      if (t === "projects") {
+        void loadProjectMeta();
+      } else if (t === "prompts") {
         loadAnalyticsAndPrompts();
       } else if (t === "vcs") {
         void loadVcsTools();
@@ -1493,10 +1644,14 @@ export function SettingsModal(props: SettingsModalProps) {
                         disabled={savingPrompt() || globalPromptDraft() === (appSettings().system_prompt || "")}
                         onClick={() => {
                           setSavingPrompt(true);
-                          void persistAppSettings({ system_prompt: globalPromptDraft() }).finally(() => {
-                            setSavingPrompt(false);
-                            setPromptSavedMsg("Saved ✓");
-                          });
+                          setPromptSavedMsg("");
+                          void persistAppSettings({ system_prompt: globalPromptDraft() })
+                            .then((ok) => {
+                              if (ok) setPromptSavedMsg("Saved ✓");
+                            })
+                            .finally(() => {
+                              setSavingPrompt(false);
+                            });
                         }}
                       >
                         {savingPrompt() ? "Saving…" : "Save"}
@@ -1894,10 +2049,20 @@ export function SettingsModal(props: SettingsModalProps) {
                         <button
                           type="button"
                           class={`ws-add-pill ${wsAddOpen() ? "active" : ""}`}
-                          onClick={() => setWsAddOpen((v) => !v)}
+                          title="Open an existing folder, create a new project, or clone a Git repo"
+                          onClick={() => {
+                            if (props.onOpenProjectCreator) {
+                              props.onOpenProjectCreator("open", (createdWs) => {
+                                setExpandedWsPreset(createdWs !== "home" ? createdWs : null);
+                                void loadProjectMeta();
+                              });
+                            } else {
+                              setWsAddOpen((v) => !v);
+                            }
+                          }}
                         >
                           <IconPlus size={11} />
-                          <span>Add</span>
+                          <span>Add workspace</span>
                         </button>
                       </div>
                     </div>
@@ -1954,8 +2119,17 @@ export function SettingsModal(props: SettingsModalProps) {
                         {(ws, i) => {
                           const isHome = () => ws() === "home";
                           const preset = () => parsedPresets()[ws()] ?? { dev_cmd: "", preview_url: "" };
+                          const meta = () => projectMetaByWs()[ws()];
                           const hasPreset = () => Boolean(preset().dev_cmd.trim() || preset().preview_url.trim());
+                          const hasConfig = () =>
+                            Boolean(
+                              hasPreset() ||
+                                meta()?.icon?.trim() ||
+                                meta()?.color?.trim() ||
+                                meta()?.worktree_root?.trim(),
+                            );
                           const isExpanded = () => expandedWsPreset() === ws();
+                          const isRenaming = () => renamingWs() === ws();
                           return (
                             <div class={`ws-slim-item ${isExpanded() ? "expanded" : ""} ${isHome() ? "is-home" : ""}`}>
                               <div class="ws-slim-row">
@@ -1980,10 +2154,61 @@ export function SettingsModal(props: SettingsModalProps) {
                                   </button>
                                 </div>
 
-                                <span class="ws-slim-name">
-                                  <span class="ws-slim-slash">{isHome() ? "" : "/"}</span>
-                                  <span>{isHome() ? "Home" : ws()}</span>
-                                </span>
+                                <Show
+                                  when={isRenaming()}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      class={`ws-slim-name ${!isHome() && props.onRenameWorkspace ? "editable" : ""}`}
+                                      disabled={isHome() || !props.onRenameWorkspace}
+                                      title={
+                                        isHome()
+                                          ? "Home workspace"
+                                          : props.onRenameWorkspace
+                                            ? `Click to rename /${ws()}`
+                                            : `/${ws()}`
+                                      }
+                                      onClick={() => {
+                                        if (isHome() || !props.onRenameWorkspace) return;
+                                        setRenamingWs(ws());
+                                        setRenamingWsDraft(ws());
+                                      }}
+                                    >
+                                      <Show
+                                        when={meta()?.icon?.trim()}
+                                        fallback={
+                                          <span
+                                            class={`ws-slim-dot ws-accent-${workspaceAccentIndex(ws())}`}
+                                            style={meta()?.color ? `background:${meta()?.color};` : undefined}
+                                          />
+                                        }
+                                      >
+                                        <span class="ws-slim-emoji">{meta()?.icon}</span>
+                                      </Show>
+                                      <span class="ws-slim-slash">{isHome() ? "" : "/"}</span>
+                                      <span class="ws-slim-name-txt">{isHome() ? "Home" : ws()}</span>
+                                    </button>
+                                  }
+                                >
+                                  <input
+                                    class="ws-slim-rename-input"
+                                    type="text"
+                                    autofocus
+                                    value={renamingWsDraft()}
+                                    onInput={(e) => setRenamingWsDraft(e.currentTarget.value)}
+                                    onBlur={() => commitInlineRenameWs(ws())}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        commitInlineRenameWs(ws());
+                                      } else if (e.key === "Escape") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setRenamingWs(null);
+                                      }
+                                    }}
+                                  />
+                                </Show>
 
                                 <Show
                                   when={!isHome()}
@@ -2022,16 +2247,16 @@ export function SettingsModal(props: SettingsModalProps) {
                                   <Show when={!isHome()}>
                                     <button
                                       type="button"
-                                      class={`ws-preset-pill ${hasPreset() ? "configured" : ""} ${isExpanded() ? "active" : ""}`}
-                                      title="Configure startup dev command & preview URL"
+                                      class={`ws-preset-pill ${hasConfig() ? "configured" : ""} ${isExpanded() ? "active" : ""}`}
+                                      title="Configure dev command, preview URL, icon, color & worktree root"
                                       onClick={() =>
                                         setExpandedWsPreset(isExpanded() ? null : ws())
                                       }
                                     >
-                                      <Show when={hasPreset()}>
+                                      <Show when={hasConfig()}>
                                         <span class="ws-preset-dot" />
                                       </Show>
-                                      <span>Dev</span>
+                                      <span>Configure</span>
                                     </button>
                                   </Show>
                                   <Show when={!isHome() && props.onRemoveWorkspace && props.workspaces.length > 1}>
@@ -2100,6 +2325,60 @@ export function SettingsModal(props: SettingsModalProps) {
                                       }
                                     />
                                   </label>
+                                  <label class="ws-preset-field ws-preset-span-2">
+                                    <span>Custom worktree root</span>
+                                    <input
+                                      class="ws-slim-input"
+                                      type="text"
+                                      placeholder="~/.duet/worktrees/my-app (optional)"
+                                      value={meta()?.worktree_root ?? ""}
+                                      onChange={(e) =>
+                                        updateProjectMeta(ws(), {
+                                          worktree_root: e.currentTarget.value.trim(),
+                                        })
+                                      }
+                                    />
+                                  </label>
+                                  <div class="ws-meta-picker-row ws-preset-span-2">
+                                    <span class="ws-meta-picker-label">Icon</span>
+                                    <div class="ws-meta-picker-pills">
+                                      {PROJECT_ICON_PRESETS.map((em) => (
+                                        <button
+                                          type="button"
+                                          class={`ws-meta-icon-btn ${(meta()?.icon ?? "") === em ? "active" : ""}`}
+                                          onClick={() => updateProjectMeta(ws(), { icon: em })}
+                                        >
+                                          {em || "None"}
+                                        </button>
+                                      ))}
+                                      <input
+                                        class="ws-slim-input ws-meta-emoji-input"
+                                        type="text"
+                                        maxlength={4}
+                                        placeholder="✨"
+                                        value={meta()?.icon ?? ""}
+                                        onChange={(e) =>
+                                          updateProjectMeta(ws(), { icon: e.currentTarget.value.trim() })
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+                                  <div class="ws-meta-picker-row ws-preset-span-2">
+                                    <span class="ws-meta-picker-label">Color</span>
+                                    <div class="ws-meta-picker-pills">
+                                      {PROJECT_COLOR_PRESETS.map((hex) => (
+                                        <button
+                                          type="button"
+                                          class={`ws-meta-color-dot ${(meta()?.color ?? "").toLowerCase() === hex ? "active" : ""}`}
+                                          title={hex || "Default"}
+                                          style={hex ? `background:${hex};` : undefined}
+                                          onClick={() => updateProjectMeta(ws(), { color: hex })}
+                                        >
+                                          {hex ? "" : "×"}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
                                 </div>
                               </Show>
                             </div>

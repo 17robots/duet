@@ -1,10 +1,13 @@
 // Safe project file tree/reader, Git status/diff/log inspector, and GitHub PR viewer.
 
+use "core/bytes"
 use "core/io"
+use "core/parse"
 use "core/slice"
 use "core/encoding/json"
 use "core/strings"
 use "std/fs"
+use net_dns "std/net/dns"
 use "std/process"
 use "std/sync"
 use "std/time"
@@ -69,9 +72,7 @@ fn canonical_path(path: str) str in region {
     prev_len := cur_len
     cur_buf[cur_len] = '/'
     cur_len += 1
-    for i in 0..seg.len {
-      cur_buf[cur_len + i] = seg[i]
-    }
+    _ = slice.copy<u8>(cur_buf[cur_len..(cur_len + seg.len)], #cast([]const u8, seg))
     cur_len += seg.len
     cand := strings.from_bytes(cur_buf[..cur_len])
     info := fs.link_metadata(cand) catch { return "" }
@@ -278,20 +279,19 @@ fn is_path_within(root: str, target: str) bool in region {
 const MaxWorkspaceDirCacheRoots: usize = 256
 
 nocopy struct WorkspaceDirCache {
-  lock: sync.Mutex,
   updated_ms: i64,
   count: usize,
   roots: [MaxWorkspaceDirCacheRoots][512]u8,
   lens: [MaxWorkspaceDirCacheRoots]usize,
 }
 
-g_ws_cache: WorkspaceDirCache
+g_ws_cache: sync.Locked<WorkspaceDirCache>
 
 fn invalidate_workspace_dir_cache() {
-  sync.lock(&g_ws_cache.lock)
-  g_ws_cache.updated_ms = 0
-  g_ws_cache.count = 0
-  sync.unlock(&g_ws_cache.lock)
+  c := sync.acquire(&g_ws_cache)
+  c.updated_ms = 0
+  c.count = 0
+  sync.release(&g_ws_cache)
 }
 
 fn is_allowed_workspace_dir_cached(dir: str) bool in region {
@@ -301,15 +301,15 @@ fn is_allowed_workspace_dir_cached(dir: str) bool in region {
   if canon_cand.len == 0 || is_forbidden_system_dir(canon_cand) { return false }
   cwd_canon := canonical_path(".")
   if cwd_canon.len > 0 && is_path_within_canonical(cwd_canon, canon_cand) { return true }
-  sync.lock(&g_ws_cache.lock)
-  for i in 0..g_ws_cache.count {
-    wc := strings.from_bytes(g_ws_cache.roots[i][..g_ws_cache.lens[i]])
+  c := sync.acquire(&g_ws_cache)
+  for i in 0..c.count {
+    wc := strings.from_bytes(c.roots[i][..c.lens[i]])
     if is_path_within_canonical(wc, canon_cand) {
-      sync.unlock(&g_ws_cache.lock)
+      sync.release(&g_ws_cache)
       return true
     }
   }
-  sync.unlock(&g_ws_cache.lock)
+  sync.release(&g_ws_cache)
   return false
 }
 
@@ -337,19 +337,19 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
 
   // Fast-path: check cached canonical workspace roots (refreshed every 3s)
   now := unix_ms()
-  sync.lock(&g_ws_cache.lock)
-  if g_ws_cache.updated_ms > 0 && now - g_ws_cache.updated_ms < 3000 {
-    for i in 0..g_ws_cache.count {
-      wc := strings.from_bytes(g_ws_cache.roots[i][..g_ws_cache.lens[i]])
+  c := sync.acquire(&g_ws_cache)
+  if c.updated_ms > 0 && now - c.updated_ms < 3000 {
+    for i in 0..c.count {
+      wc := strings.from_bytes(c.roots[i][..c.lens[i]])
       if is_path_within_canonical(wc, canon_cand) {
-        sync.unlock(&g_ws_cache.lock)
+        sync.release(&g_ws_cache)
         return true
       }
     }
-    sync.unlock(&g_ws_cache.lock)
+    sync.release(&g_ws_cache)
     return false
   }
-  sync.unlock(&g_ws_cache.lock)
+  sync.release(&g_ws_cache)
 
   if eng == nil { return false }
 
@@ -406,31 +406,31 @@ fn is_allowed_workspace_dir(eng: *Engine, dir: str) bool in region {
   }
 
   matched := false
-  sync.lock(&g_ws_cache.lock)
-  g_ws_cache.count = 0
+  c2 := sync.acquire(&g_ws_cache)
+  c2.count = 0
   for i in 0..rcnt {
     wc := roots_tmp[i]
     if is_path_within_canonical(wc, canon_cand) {
       matched = true
     }
-    if g_ws_cache.count < MaxWorkspaceDirCacheRoots && wc.len <= 512 {
+    if c2.count < MaxWorkspaceDirCacheRoots && wc.len <= 512 {
       dup := false
-      for j in 0..g_ws_cache.count {
-        if strings.from_bytes(g_ws_cache.roots[j][..g_ws_cache.lens[j]]) == wc {
+      for j in 0..c2.count {
+        if strings.from_bytes(c2.roots[j][..c2.lens[j]]) == wc {
           dup = true
           break
         }
       }
       if !dup {
-        idx := g_ws_cache.count
-        for k in 0..wc.len { g_ws_cache.roots[idx][k] = wc[k] }
-        g_ws_cache.lens[idx] = wc.len
-        g_ws_cache.count += 1
+        idx := c2.count
+        for k in 0..wc.len { c2.roots[idx][k] = wc[k] }
+        c2.lens[idx] = wc.len
+        c2.count += 1
       }
     }
   }
-  g_ws_cache.updated_ms = now
-  sync.unlock(&g_ws_cache.lock)
+  c2.updated_ms = now
+  sync.release(&g_ws_cache)
   return matched
 }
 
@@ -506,11 +506,23 @@ fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in regi
   if !is_safe_rel_path(rel_path) || is_sensitive_rel_path(rel_path) { fail .InvalidInput }
   base := root
   if base.len == 0 { base = "." }
-  full := strings.format("{}/{}", base, rel_path)
-  if !is_path_within(base, full) { fail .InvalidInput }
+  canon_root := canonical_path(base)
+  if canon_root.len == 0 { fail .InvalidInput }
+  full := strings.format("{}/{}", canon_root, rel_path)
   canon_full := canonical_path(full)
+  if !is_path_within_canonical(canon_root, canon_full) || canon_full.len <= canon_root.len + 1 { fail .InvalidInput }
   if is_sensitive_canon_path(canon_full) { fail .InvalidInput }
-  raw := try read_text_capped(full, 512 * KiB)
+  canon_rel := canon_full[(canon_root.len + 1)..]
+  raw: str = ""
+  name_ok := true
+  fs.check_name(canon_rel) catch { name_ok = false }
+  if name_ok {
+    // Kernel-enforced openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) closes the TOCTOU window after canonical_path.
+    bytes_in := try fs.read_in(fs.Root{ path: canon_root }, canon_rel, 512 * KiB)
+    raw = strings.from_bytes(bytes_in)
+  } else {
+    raw = try read_text_capped(canon_full, 512 * KiB)
+  }
   // Detect binary files cleanly (NUL byte in first 512 bytes).
   check_len := raw.len
   if check_len > 512 { check_len = 512 }
@@ -798,11 +810,10 @@ nocopy struct PrCacheEntry {
 }
 
 nocopy struct PrCache {
-  lock: sync.Mutex,
   entries: [PrCacheCap]PrCacheEntry,
 }
 
-g_pr_cache: PrCache
+g_pr_cache: sync.Locked<PrCache>
 
 fn pr_cache_canon_dir(raw_dir: str) str in region {
   d := trim_trailing_slash(strings.trim(raw_dir))
@@ -858,9 +869,9 @@ fn pr_cache_get(key: str, force: bool, now_ms: i64) str in region {
     n: usize = 0
     need: usize = 0
     stale: JsonCache
-    sync.lock(&g_pr_cache.lock)
+    pc := sync.acquire(&g_pr_cache)
     for i in 0..PrCacheCap {
-      ent := &g_pr_cache.entries[i]
+      ent := &pc.entries[i]
       if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
         fresh :=
           ent.payload.json.len > 0 &&
@@ -881,7 +892,7 @@ fn pr_cache_get(key: str, force: bool, now_ms: i64) str in region {
         break
       }
     }
-    sync.unlock(&g_pr_cache.lock)
+    sync.release(&g_pr_cache)
     _ = stale.json.len
     if n > 0 { return #cast(str, buf[..n]) }
     if need == 0 { return "" }
@@ -901,14 +912,14 @@ fn pr_cache_put_at(key: str, json_text: str, now_ms: i64) {
     next.json = #clone(json_text)
   }
   old: JsonCache
-  sync.lock(&g_pr_cache.lock)
+  pc := sync.acquire(&g_pr_cache)
   target_idx: isize = -1
   free_idx: isize = -1
   oldest_idx: usize = 0
   oldest_ts: i64 = 0
   have_oldest := false
   for i in 0..PrCacheCap {
-    ent := &g_pr_cache.entries[i]
+    ent := &pc.entries[i]
     if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
       target_idx = #cast(isize, i)
       break
@@ -933,7 +944,7 @@ fn pr_cache_put_at(key: str, json_text: str, now_ms: i64) {
   } else if free_idx >= 0 {
     slot_idx = #cast(usize, free_idx)
   }
-  slot := &g_pr_cache.entries[slot_idx]
+  slot := &pc.entries[slot_idx]
   if slot.used {
     old = #take(&slot.payload)
   }
@@ -941,7 +952,7 @@ fn pr_cache_put_at(key: str, json_text: str, now_ms: i64) {
   slot.used = true
   slot.cached_at_ms = now_ms
   slot.key_len = copy_fixed(slot.key_buf[..], key)
-  sync.unlock(&g_pr_cache.lock)
+  sync.release(&g_pr_cache)
   _ = old.json.len
 }
 
@@ -951,9 +962,9 @@ fn pr_cache_put(key: str, json_text: str) {
 
 fn invalidate_pr_cache() {
   old_payloads: [PrCacheCap]JsonCache
-  sync.lock(&g_pr_cache.lock)
+  pc := sync.acquire(&g_pr_cache)
   for i in 0..PrCacheCap {
-    ent := &g_pr_cache.entries[i]
+    ent := &pc.entries[i]
     if ent.used {
       old_payloads[i] = #take(&ent.payload)
       ent.used = false
@@ -961,19 +972,22 @@ fn invalidate_pr_cache() {
       ent.key_len = 0
     }
   }
-  sync.unlock(&g_pr_cache.lock)
+  sync.release(&g_pr_cache)
   _ = old_payloads[0].json.len
 }
 
 fn parse_github_pr_list_json(raw: str) PrListResponse in region {
-  root := json.parse(raw) catch {
+  root := json.parse_borrowed(raw) catch {
     return .{ available: true, error: "Failed to parse gh pr list JSON" }
   }
   if !json.is_array(root) { return .{ available: true } }
   n := json.count(root)
   items := #alloc([]PrSummary, n)
-  for i in 0..n {
-    item := json.at(root, i)
+  i: usize = 0
+  next_item := root.first
+  for next_item != nil && i < n {
+    item := next_item
+    next_item = next_item.next
     author_obj := json.object_get(item, "author")
     num_val := json.object_get(item, "number")
     draft_val := json.object_get(item, "isDraft")
@@ -990,9 +1004,10 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
     pend_cnt: i64 = 0
     total_cnt: i64 = 0
     if json.is_array(rollup) {
-      rn := json.count(rollup)
-      for j in 0..rn {
-        ck := json.at(rollup, j)
+      next_ck := rollup.first
+      for next_ck != nil {
+        ck := next_ck
+        next_ck = next_ck.next
         cst := json_str(ck, "status")
         cconc := json_str(ck, "conclusion")
         cstate := json_str(ck, "state")
@@ -1027,8 +1042,9 @@ fn parse_github_pr_list_json(raw: str) PrListResponse in region {
       checks_total: total_cnt,
       labels: lbls,
     }
+    i += 1
   }
-  return .{ available: true, prs: items }
+  return .{ available: true, prs: items[..i] }
 }
 
 fn list_github_prs_opts(cwd: str, raw_state: str, raw_limit: i64) PrListResponse in region {
@@ -1172,44 +1188,351 @@ fn is_obfuscated_ip_host(host: str) bool {
   return false
 }
 
-fn is_ipv6_mapped_or_special_host(host: str) bool {
-  if !strings.contains(host, ":") { return false }
-  if host == "::" || host == "::1" { return true }
-  if strings.starts_with(host, "fe80:") || host == "fd00:ec2::254" { return true }
-  // Block all IPv4-mapped IPv6 addresses (::ffff:0:0/96, 0:0:0:0:0:ffff:...) and IPv4-embedded IPv6 literals
-  if strings.contains(host, ":ffff:") || strings.starts_with(host, "::ffff:") || strings.contains(host, ".") {
+fn parse_ipv4_octets(s: str, out: *[4]u8) bool {
+  if s.len < 7 || s.len > 15 { return false }
+  pos: usize = 0
+  idx: usize = 0
+  for pos < s.len && idx < 4 {
+    dot := strings.find_byte(s[pos..], '.') catch (s.len - pos)
+    seg := s[pos..pos + dot]
+    if seg.len == 0 || seg.len > 3 { return false }
+    if seg.len > 1 && seg[0] == '0' { return false }
+    val: u16 = 0
+    for j in 0..seg.len {
+      c := seg[j]
+      if c < '0' || c > '9' { return false }
+      val = val * 10 + (c - '0')
+    }
+    if val > 255 { return false }
+    out.*[idx] = #cast(u8, val)
+    idx += 1
+    if pos + dot >= s.len {
+      pos = s.len
+      break
+    }
+    pos += dot + 1
+    if pos == s.len { return false } // trailing dot
+  }
+  return idx == 4 && pos == s.len
+}
+
+fn parse_ipv6_hex_group(seg: str, out: *u16) bool {
+  if seg.len == 0 || seg.len > 4 { return false }
+  val: u16 = 0
+  for i in 0..seg.len {
+    c := seg[i]
+    d: u16 = 0
+    if c >= '0' && c <= '9' {
+      d = c - '0'
+    } else if c >= 'a' && c <= 'f' {
+      d = c - 'a' + 10
+    } else if c >= 'A' && c <= 'F' {
+      d = c - 'A' + 10
+    } else {
+      return false
+    }
+    val = (val << 4) | d
+  }
+  out.* = val
+  return true
+}
+
+fn parse_ipv6_half_groups(s: str, out: []u16, count: *usize) bool {
+  count.* = 0
+  if s.len == 0 { return true }
+  if s[0] == ':' || s[s.len - 1] == ':' { return false }
+  pos: usize = 0
+  for pos < s.len {
+    col := strings.find_byte(s[pos..], ':') catch (s.len - pos)
+    seg := s[pos..pos + col]
+    if count.* >= out.len { return false }
+    g: u16 = 0
+    if !parse_ipv6_hex_group(seg, &g) { return false }
+    out[count.*] = g
+    count.* += 1
+    if pos + col >= s.len { break }
+    pos += col + 1
+  }
+  return true
+}
+
+fn parse_ipv6_groups(raw: str, out: *[8]u16) bool {
+  s := strings.trim(raw)
+  if s.len >= 2 && s[0] == '[' && s[s.len - 1] == ']' {
+    s = s[1..(s.len - 1)]
+  }
+  zone := strings.find_byte(s, '%') catch s.len
+  s = s[..zone]
+  if s.len < 2 || !strings.contains(s, ":") { return false }
+
+  has_v4 := false
+  v4_hi: u16 = 0
+  v4_lo: u16 = 0
+  hex_part := s
+  last_colon := strings.find_last_byte(s, ':') catch { return false }
+  if last_colon + 1 < s.len && strings.contains(s[(last_colon + 1)..], ".") {
+    v4: [4]u8
+    if !parse_ipv4_octets(s[(last_colon + 1)..], &v4) { return false }
+    v4_hi = (#cast(u16, v4[0]) << 8) | #cast(u16, v4[1])
+    v4_lo = (#cast(u16, v4[2]) << 8) | #cast(u16, v4[3])
+    has_v4 = true
+    if last_colon > 0 && s[last_colon - 1] == ':' {
+      hex_part = s[..(last_colon + 1)]
+    } else {
+      hex_part = s[..last_colon]
+    }
+  }
+  if strings.contains(hex_part, ".") { return false }
+
+  target_groups: usize = 8
+  if has_v4 { target_groups = 6 }
+
+  for i in 0..8 { out.*[i] = 0 }
+
+  dc := strings.find(hex_part, "::") catch hex_part.len
+  if dc < hex_part.len {
+    left_s := hex_part[..dc]
+    right_s := hex_part[(dc + 2)..]
+    if strings.contains(right_s, "::") { return false }
+    left_g: [8]u16
+    right_g: [8]u16
+    lcnt: usize = 0
+    rcnt: usize = 0
+    if !parse_ipv6_half_groups(left_s, left_g[..], &lcnt) { return false }
+    if !parse_ipv6_half_groups(right_s, right_g[..], &rcnt) { return false }
+    if lcnt + rcnt >= target_groups { return false }
+    for i in 0..lcnt { out.*[i] = left_g[i] }
+    r_start := target_groups - rcnt
+    for i in 0..rcnt { out.*[r_start + i] = right_g[i] }
+  } else {
+    if hex_part.len == 0 { return false }
+    groups: [8]u16
+    cnt: usize = 0
+    if !parse_ipv6_half_groups(hex_part, groups[..], &cnt) { return false }
+    if cnt != target_groups { return false }
+    for i in 0..target_groups { out.*[i] = groups[i] }
+  }
+  if has_v4 {
+    out.*[6] = v4_hi
+    out.*[7] = v4_lo
+  }
+  return true
+}
+
+fn is_blocked_ipv4_octets(o: [4]u8, allow_loopback: bool, allow_private: bool) bool {
+  // Unspecified 0.0.0.0/8
+  if o[0] == 0 { return true }
+  // Link-local / cloud metadata 169.254.0.0/16
+  if o[0] == 169 && o[1] == 254 { return true }
+  // Alibaba Cloud metadata 100.100.100.200
+  if o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200 { return true }
+  // Loopback 127.0.0.0/8
+  if o[0] == 127 { return !allow_loopback }
+  if !allow_private {
+    // RFC1918 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+    if o[0] == 10 { return true }
+    if o[0] == 172 && o[1] >= 16 && o[1] <= 31 { return true }
+    if o[0] == 192 && o[1] == 168 { return true }
+    // Carrier-grade NAT 100.64.0.0/10
+    if o[0] == 100 && o[1] >= 64 && o[1] <= 127 { return true }
+    // Benchmarking 198.18.0.0/15, IETF protocol 192.0.0.0/24, multicast/reserved >= 224.0.0.0
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) { return true }
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 { return true }
+    if o[0] >= 224 { return true }
+  }
+  return false
+}
+
+fn is_blocked_ipv6_groups(g: [8]u16, allow_loopback: bool, allow_private: bool) bool {
+  // Unspecified ::
+  all_zero := g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 &&
+    g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0
+  if all_zero { return true }
+  // Loopback ::1
+  if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 &&
+    g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 1
+  {
+    return !allow_loopback
+  }
+  // Link-local fe80::/10
+  if (g[0] & 0xFFC0) == 0xFE80 { return true }
+  // Deprecated site-local fec0::/10
+  if (g[0] & 0xFFC0) == 0xFEC0 { return true }
+  // Multicast ff00::/8
+  if (g[0] & 0xFF00) == 0xFF00 { return true }
+  // AWS IPv6 IMDS fd00:ec2::254 (any canonical or non-canonical encoding)
+  if g[0] == 0xFD00 && g[1] == 0x0EC2 && g[2] == 0 && g[3] == 0 &&
+    g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0x0254
+  {
     return true
   }
-  // Block expanded IPv6 loopback/unspecified (e.g. 0:0:0:0:0:0:0:1, 0000::1, ::0:1, ::0)
-  only_zero_colon := true
-  ends_one := false
-  last_colon: usize = 0
-  for i in 0..host.len {
-    c := host[i]
-    if c == ':' { last_colon = i } else if c != '0' { only_zero_colon = false }
+  // Unique local fc00::/7
+  if (g[0] & 0xFE00) == 0xFC00 { return !allow_private }
+  // Embedded IPv4 in IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96),
+  // IPv4-compatible (::/96), NAT64 well-known (64:ff9b::/96), and NAT64 local (64:ff9b:1::/48)
+  is_v4_mapped := g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xFFFF
+  is_v4_translated := g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0xFFFF && g[5] == 0
+  is_v4_compat := g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0
+  is_nat64_wk := g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0
+  is_nat64_local := g[0] == 0x0064 && g[1] == 0xFF9B && g[2] == 1
+  if is_v4_mapped || is_v4_translated || is_v4_compat || is_nat64_wk || is_nat64_local {
+    emb: [4]u8 = [
+      #cast(u8, g[6] >> 8),
+      #cast(u8, g[6] & 0xFF),
+      #cast(u8, g[7] >> 8),
+      #cast(u8, g[7] & 0xFF),
+    ]
+    return is_blocked_ipv4_octets(emb, allow_loopback, allow_private)
   }
-  if only_zero_colon { return true }
-  if last_colon + 1 < host.len {
-    prefix_zero := true
-    for i in 0..last_colon {
-      c := host[i]
-      if c != '0' && c != ':' {
-        prefix_zero = false
-        break
-      }
-    }
-    if prefix_zero {
-      tail := host[(last_colon + 1)..]
-      // tail is "1", "01", "001", "0001"
-      tail_is_one := tail.len > 0 && tail[tail.len - 1] == '1'
-      for j in 0..(tail.len - 1) {
-        if tail[j] != '0' { tail_is_one = false }
-      }
-      if tail_is_one { ends_one = true }
-    }
-  }
-  if ends_one { return true }
   return false
+}
+
+fn is_ipv6_mapped_or_special_host(host: str) bool {
+  if !strings.contains(host, ":") { return false }
+  g: [8]u16
+  if !parse_ipv6_groups(host, &g) { return true }
+  // Block all IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), and IPv4-compatible (::/96) literals
+  if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+    if (g[4] == 0 && g[5] == 0xFFFF) || (g[4] == 0xFFFF && g[5] == 0) || (g[4] == 0 && g[5] == 0) {
+      return true
+    }
+  }
+  // Block loopback (::1), unspecified (::), link-local (fe80::/10), ULA (fc00::/7 incl. fd00:ec2::254),
+  // multicast (ff00::/8), and NAT64 (64:ff9b::/96, 64:ff9b:1::/48) targeting non-public IPv4 ranges.
+  return is_blocked_ipv6_groups(g, false, false)
+}
+
+fn extract_http_host_port(raw_url: str, out_host: *str, out_port: *u16) bool in region {
+  u := strings.trim(raw_url)
+  if !is_safe_http_url(u) { return false }
+  low := strings.ascii_lower(u)
+  is_https := strings.starts_with(low, "https://")
+  scheme_end := strings.find(low, "://") catch { return false }
+  rest := low[(scheme_end + 3)..]
+  auth_end := rest.len
+  for i in 0..rest.len {
+    ch := rest[i]
+    if ch == '/' || ch == '?' || ch == '#' {
+      auth_end = i
+      break
+    }
+  }
+  auth := rest[..auth_end]
+  if auth.len == 0 || strings.contains(auth, "@") { return false }
+  host := auth
+  port_str := ""
+  if auth[0] == '[' {
+    rb := strings.find_byte(auth, ']') catch { return false }
+    host = auth[1..rb]
+    if rb + 1 < auth.len {
+      if auth[rb + 1] != ':' { return false }
+      port_str = auth[(rb + 2)..]
+    }
+  } else {
+    cidx := strings.find_byte(auth, ':') catch auth.len
+    if cidx < auth.len {
+      host = auth[..cidx]
+      port_str = auth[(cidx + 1)..]
+    }
+  }
+  for host.len > 0 && host[host.len - 1] == '.' {
+    host = host[..(host.len - 1)]
+  }
+  if host.len == 0 { return false }
+  port: u16 = 80
+  if is_https { port = 443 }
+  if port_str.len > 0 {
+    p := parse.value<i64>(port_str) catch { return false }
+    if p <= 0 || p > 65535 { return false }
+    port = #cast(u16, p)
+  }
+  out_host.* = host
+  out_port.* = port
+  return true
+}
+
+fn format_ipv6_groups_hex(g: [8]u16) str in region {
+  const HexChars: str = "0123456789abcdef"
+  b := strings.make_builder(48)
+  for i in 0..8 {
+    if i > 0 { strings.push_byte(&b, ':') }
+    v := g[i]
+    strings.push_byte(&b, HexChars[(v >> 12) & 0xF])
+    strings.push_byte(&b, HexChars[(v >> 8) & 0xF])
+    strings.push_byte(&b, HexChars[(v >> 4) & 0xF])
+    strings.push_byte(&b, HexChars[v & 0xF])
+  }
+  return strings.text(&b)
+}
+
+// Resolves the URL host and verifies every returned A/AAAA address against SSRF rules.
+// Returns a validated IP string (e.g. "93.184.216.34" or "[2606:2800:...]") for curl --resolve,
+// or "" if the URL/host/resolved address is blocked or unresolvable.
+fn resolve_and_validate_endpoint_ip(
+  raw_url: str,
+  allow_loopback: bool,
+  allow_private: bool,
+  out_host: *str,
+  out_port: *u16,
+  out_is_literal: *bool,
+) str in region {
+  host: str = ""
+  port: u16 = 0
+  if !extract_http_host_port(raw_url, &host, &port) { return "" }
+  out_host.* = host
+  out_port.* = port
+  out_is_literal.* = false
+
+  if host == "metadata.google.internal" ||
+    strings.ends_with(host, ".metadata.google.internal") ||
+    host == "metadata.goog" ||
+    strings.ends_with(host, ".metadata.goog") ||
+    strings.ends_with(host, ".localhost") ||
+    is_obfuscated_ip_host(host)
+  {
+    return ""
+  }
+  if host == "localhost" && !allow_loopback { return "" }
+
+  v4: [4]u8
+  if parse_ipv4_octets(host, &v4) {
+    out_is_literal.* = true
+    if is_blocked_ipv4_octets(v4, allow_loopback, allow_private) { return "" }
+    return strings.format("{}.{}.{}.{}", v4[0], v4[1], v4[2], v4[3])
+  }
+  if strings.contains(host, ":") {
+    out_is_literal.* = true
+    g: [8]u16
+    if !parse_ipv6_groups(host, &g) { return "" }
+    if is_blocked_ipv6_groups(g, allow_loopback, allow_private) { return "" }
+    return strings.format("[{}]", format_ipv6_groups_hex(g))
+  }
+
+  empty4: []net_dns.Ipv4
+  empty6: []net_dns.Ipv6
+  v4s := net_dns.lookup_ipv4(host, 2 * time.Second) catch empty4
+  v6s := net_dns.lookup_ipv6(host, 2 * time.Second) catch empty6
+  if v4s.len == 0 && v6s.len == 0 { return "" }
+
+  first_ip := ""
+  for ip in v4s {
+    oct: [4]u8 = [ip.a, ip.b, ip.c, ip.d]
+    if is_blocked_ipv4_octets(oct, allow_loopback, allow_private) { return "" }
+    if first_ip.len == 0 {
+      first_ip = strings.format("{}.{}.{}.{}", ip.a, ip.b, ip.c, ip.d)
+    }
+  }
+  for ip6 in v6s {
+    g: [8]u16
+    for gi in 0..8 {
+      g[gi] = (#cast(u16, ip6.bytes[gi * 2]) << 8) | #cast(u16, ip6.bytes[gi * 2 + 1])
+    }
+    if is_blocked_ipv6_groups(g, allow_loopback, allow_private) { return "" }
+    if first_ip.len == 0 {
+      first_ip = strings.format("[{}]", format_ipv6_groups_hex(g))
+    }
+  }
+  return first_ip
 }
 
 fn is_safe_external_tracker_url(raw_url: str) bool in region {
@@ -1241,7 +1564,8 @@ fn is_safe_external_tracker_url(raw_url: str) bool in region {
   }
   if host.len == 0 { return false }
   if host == "localhost" || strings.ends_with(host, ".localhost") ||
-    host == "0.0.0.0" || host == "0" || host == "::1" || host == "::" ||
+    host == "0.0.0.0" || host == "0" || strings.starts_with(host, "0.") ||
+    host == "::1" || host == "::" ||
     strings.starts_with(host, "127.") ||
     strings.starts_with(host, "169.254.") ||
     strings.contains(host, "169.254.") ||
@@ -1771,15 +2095,32 @@ struct OpenAiWhisperJson {
 fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeResponse in region {
   decoded := decode_base64(req.data_base64)
   if decoded.len == 0 { return .{ ok: false, error: "Empty audio recording" } }
-  fs.make_directory_all(".duet/uploads") catch {}
+  fs.make_directory_mode(".duet", 0o700) catch {
+    fs.make_directory_all(".duet") catch {}
+  }
+  fs.make_directory_mode(".duet/tmp", 0o700) catch {
+    fs.make_directory_all(".duet/tmp") catch {}
+  }
   ext: str = "webm"
   if strings.contains(req.mime_type, "wav") { ext = "wav" } else if strings.contains(req.mime_type, "ogg") { ext = "ogg" } else if strings.contains(req.mime_type, "mp4") || strings.contains(req.mime_type, "m4a") { ext = "m4a" } else if strings.contains(req.mime_type, "mpeg") || strings.contains(req.mime_type, "mp3") { ext = "mp3" }
 
-  tmp_path := strings.format(".duet/uploads/voice-{}.{}", unix_ms(), ext)
-  fs.write_all(tmp_path, decoded) catch err {
+  stem := strings.format("voice-{}-{}", unix_ms(), generate_random_hex(8))
+  tmp_path := strings.format(".duet/tmp/{}.{}", stem, ext)
+  txt_path := strings.format(".duet/tmp/{}.txt", stem)
+  f := fs.create_private(tmp_path) catch err {
     return .{ ok: false, error: strings.format("Failed saving audio: {}", err) }
   }
-  defer fs.remove(tmp_path) catch {}
+  fs.set_permissions(&f, 0o600) catch {}
+  fs.write(&f, decoded) catch err {
+    fs.close(&f)
+    fs.remove(tmp_path) catch {}
+    return .{ ok: false, error: strings.format("Failed saving audio: {}", err) }
+  }
+  fs.close(&f)
+  defer {
+    fs.remove(tmp_path) catch {}
+    fs.remove(txt_path) catch {}
+  }
 
   // 1. Try OpenAI Whisper API when OPENAI_API_KEY is available
   api_key := process.environment_or("OPENAI_API_KEY", "")
@@ -1836,10 +2177,13 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
 
   whisper_py := process.find_executable("whisper") catch ""
   if whisper_py.len > 0 {
-    argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/uploads"]
+    argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/tmp"]
     cap := run_lab_cmd(whisper_py, argv[..], ".") catch (.{})
     if cap.exit.code == 0 {
       out_trim := strings.trim(cap.output)
+      if out_trim.len == 0 && fs.exists(txt_path) {
+        out_trim = strings.trim(fs.read_text(txt_path) catch "")
+      }
       if out_trim.len > 0 {
         return .{
           ok: true,
@@ -2036,19 +2380,65 @@ fn open_file_external(rel_or_abs: str) OpenConfigResponse in region out {
   }
 }
 
+fn make_ascii_lower_table() [256]u8 {
+  t: [256]u8
+  for i in 0..256 { t[i] = #cast(u8, i) }
+  for c in 'A'..'Z' + 1 { t[c] = #cast(u8, c + 32) }
+  return t
+}
+
+const AsciiLowerTable := make_ascii_lower_table()
+
 fn ascii_lower_byte(c: u8) u8 {
-  if c >= 'A' && c <= 'Z' { return c + 32 }
-  return c
+  return AsciiLowerTable[c]
 }
 
 fn contains_ascii_ci(haystack: str, needle: str) bool {
   if needle.len == 0 { return true }
   if needle.len > haystack.len { return false }
+  first := AsciiLowerTable[needle[0]]
   limit := haystack.len - needle.len + 1
-  for i in 0..limit {
-    matched := true
+  if needle.len <= 128 {
+    folded: [128]u8
     for j in 0..needle.len {
-      if ascii_lower_byte(haystack[i + j]) != ascii_lower_byte(needle[j]) {
+      folded[j] = AsciiLowerTable[needle[j]]
+    }
+    if first < 'a' || first > 'z' {
+      hay := strings.as_bytes(haystack)
+      pos: usize = 0
+      for pos < limit {
+        off := bytes.find_byte(hay[pos..limit], first) catch { return false }
+        i := pos + off
+        matched := true
+        for j in 1..needle.len {
+          if AsciiLowerTable[hay[i + j]] != folded[j] {
+            matched = false
+            break
+          }
+        }
+        if matched { return true }
+        pos = i + 1
+      }
+      return false
+    }
+    for i in 0..limit {
+      if AsciiLowerTable[haystack[i]] != first { continue }
+      matched := true
+      for j in 1..needle.len {
+        if AsciiLowerTable[haystack[i + j]] != folded[j] {
+          matched = false
+          break
+        }
+      }
+      if matched { return true }
+    }
+    return false
+  }
+  for i in 0..limit {
+    if AsciiLowerTable[haystack[i]] != first { continue }
+    matched := true
+    for j in 1..needle.len {
+      if AsciiLowerTable[haystack[i + j]] != AsciiLowerTable[needle[j]] {
         matched = false
         break
       }
@@ -2421,7 +2811,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
   combined := strings.trim(strings.text(&b))
   // Keep payload crisp (tail last 12 KiB if huge)
   if combined.len > 12288 {
-    combined = combined[combined.len - 12288..]
+    combined = tail_utf8_bytes(combined, 12288)
   }
   return .{
     ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
@@ -2458,7 +2848,7 @@ fn collect_failed_check_run_ids(checks: []const PrCheckItem) []str in region {
 
 fn collect_failed_workflow_run_ids_from_json(raw_json: str, head_sha: str) []str in region {
   empty_ids: []str
-  root := json.parse(strings.trim(raw_json)) catch nil
+  root := json.parse_borrowed(strings.trim(raw_json)) catch nil
   if root == nil { return empty_ids }
   arr := root
   if json.is_object(root) {
@@ -2471,9 +2861,10 @@ fn collect_failed_workflow_run_ids_from_json(raw_json: str, head_sha: str) []str
   out := #alloc([]str, 64)
   cnt: usize = 0
   want_sha := strings.trim(head_sha)
-  for i in 0..n {
-    if cnt >= out.len { break }
-    it := json.at(arr, i)
+  next_it := arr.first
+  for next_it != nil && cnt < out.len {
+    it := next_it
+    next_it = next_it.next
     if want_sha.len > 0 {
       hsha := json_str(it, "headSha")
       if hsha.len == 0 { hsha = json_str(it, "head_sha") }
@@ -2573,10 +2964,10 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
   if raw.len > 1 && raw[0] == '[' {
     arr := json.parse_borrowed(raw) catch nil
     if json.is_array(arr) {
-      n := json.count(arr)
-      for i in 0..n {
-        if cnt >= items.len { break }
-        it := json.at(arr, i)
+      next_it := arr.first
+      for next_it != nil && cnt < items.len {
+        it := next_it
+        next_it = next_it.next
         bucket := json_str(it, "bucket")
         st := json_str(it, "state")
         link := json_str(it, "link")
@@ -2670,12 +3061,12 @@ fn resolve_pr_head_context(gh: str, pr_target: str, cwd: str) PrHeadContext in r
 
   rollup := json.object_get(root, "statusCheckRollup")
   if json.is_array(rollup) {
-    rn := json.count(rollup)
     checks_buf := #alloc([]PrCheckItem, 96)
     cnt: usize = 0
-    for i in 0..rn {
-      if cnt >= checks_buf.len { break }
-      it := json.at(rollup, i)
+    next_it := rollup.first
+    for next_it != nil && cnt < checks_buf.len {
+      it := next_it
+      next_it = next_it.next
       cst := json_str(it, "status")
       cconc := json_str(it, "conclusion")
       cstate := json_str(it, "state")
@@ -3044,10 +3435,10 @@ fn inspect_github_pr(
   first_failed_run_id: str = ""
 
   if json.is_array(rollup) {
-    rn := json.count(rollup)
-    for i in 0..rn {
-      if cnt >= checks_buf.len { break }
-      it := json.at(rollup, i)
+    next_it := rollup.first
+    for next_it != nil && cnt < checks_buf.len {
+      it := next_it
+      next_it = next_it.next
       cname := json_str(it, "name")
       if cname.len == 0 { cname = json_str(it, "context") }
       if cname.len == 0 { cname = "check" }
@@ -3264,8 +3655,10 @@ fn parse_issue_labels(labels_v: *const json.Value, name_key: str) []str in regio
   if ln == 0 { return empty_lbls }
   lbuf := #alloc([]str, ln)
   lc: usize = 0
-  for j in 0..ln {
-    lv := json.at(labels_v, j)
+  next_lv := labels_v.first
+  for next_lv != nil && lc < ln {
+    lv := next_lv
+    next_lv = next_lv.next
     nm: str = ""
     if name_key.len > 0 {
       nm = json_str(lv, name_key)
@@ -3311,14 +3704,16 @@ fn parse_github_issues_json(
   dir: str,
 ) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(strings.trim(raw_json)) catch nil
+  arr := json.parse_borrowed(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
   out := #alloc([]IssueSummary, n)
   cnt: usize = 0
-  for i in 0..n {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil && cnt < n {
+    item := next_item
+    next_item = next_item.next
     num_v := json.object_get(item, "number")
     num: u64 = 0
     if num_v != nil && num_v.text.len > 0 {
@@ -3384,14 +3779,16 @@ fn list_github_issues(raw_dir: str, workspace: str) IssuesListResponse in region
 
 fn parse_github_rest_issues_json(raw_json: str, repo: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(strings.trim(raw_json)) catch nil
+  arr := json.parse_borrowed(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
   out := #alloc([]IssueSummary, n)
   cnt: usize = 0
-  for i in 0..n {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil && cnt < n {
+    item := next_item
+    next_item = next_item.next
     // Skip pull requests returned by GitHub's /issues endpoint
     pr_v := json.object_get(item, "pull_request")
     if pr_v != nil && pr_v.kind != .Missing && pr_v.kind != .Null { continue }
@@ -3478,7 +3875,7 @@ fn list_github_rest_issues(token: str, repos_csv: str) []IssueSummary in region 
 
 fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  root := json.parse(strings.trim(raw_json)) catch nil
+  root := json.parse_borrowed(strings.trim(raw_json)) catch nil
   data := json.object_get(root, "data")
   issues_obj := json.object_get(data, "issues")
   nodes := json.object_get(issues_obj, "nodes")
@@ -3487,8 +3884,10 @@ fn parse_linear_issues_json(raw_json: str) []IssueSummary in region {
   if n == 0 { return empty_items }
   out := #alloc([]IssueSummary, n)
   cnt: usize = 0
-  for i in 0..n {
-    nd := json.at(nodes, i)
+  next_nd := nodes.first
+  for next_nd != nil && cnt < n {
+    nd := next_nd
+    next_nd = next_nd.next
     ident := json_str(nd, "identifier")
     title := json_str(nd, "title")
     if ident.len == 0 && title.len == 0 { continue }
@@ -3567,14 +3966,16 @@ fn list_linear_issues(api_key: str, team_key: str) []IssueSummary in region {
 
 fn parse_gitlab_issues_json(raw_json: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  arr := json.parse(strings.trim(raw_json)) catch nil
+  arr := json.parse_borrowed(strings.trim(raw_json)) catch nil
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
   if n == 0 { return empty_items }
   out := #alloc([]IssueSummary, n)
   cnt: usize = 0
-  for i in 0..n {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil && cnt < n {
+    item := next_item
+    next_item = next_item.next
     iid_v := json.object_get(item, "iid")
     iid: u64 = 0
     if iid_v != nil && iid_v.text.len > 0 {
@@ -3633,7 +4034,7 @@ fn list_gitlab_issues(raw_url: str, token: str) []IssueSummary in region {
 
 fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in region {
   empty_items: []IssueSummary
-  root := json.parse(strings.trim(raw_json)) catch nil
+  root := json.parse_borrowed(strings.trim(raw_json)) catch nil
   arr := json.object_get(root, "issues")
   if !json.is_array(arr) { return empty_items }
   n := json.count(arr)
@@ -3641,8 +4042,10 @@ fn parse_jira_issues_json(raw_json: str, raw_base_url: str) []IssueSummary in re
   base := trim_trailing_slash(strings.trim(raw_base_url))
   out := #alloc([]IssueSummary, n)
   cnt: usize = 0
-  for i in 0..n {
-    item := json.at(arr, i)
+  next_item := arr.first
+  for next_item != nil && cnt < n {
+    item := next_item
+    next_item = next_item.next
     key := json_str(item, "key")
     fields := json.object_get(item, "fields")
     title := json_str(fields, "summary")
@@ -3792,6 +4195,142 @@ struct WorktreeMergeResult {
   error: str,
 }
 
+fn apply_jj_workspace_to_base(
+  wt_path: str,
+  wt_branch: str,
+  raw_base_dir: str,
+) WorktreeMergeResult in region {
+  empty_cf: []str
+  wt := trim_trailing_slash(strings.trim(wt_path))
+  base := trim_trailing_slash(strings.trim(raw_base_dir))
+  if wt.len == 0 || !fs.exists(wt) {
+    return .{ ok: false, error: "jj workspace directory not found on disk" }
+  }
+  if base.len == 0 { base = "." }
+  jj_bin := process.find_executable("jj") catch ""
+  if jj_bin.len == 0 { return .{ ok: false, error: "jj not found on PATH" } }
+  if detect_jj_root(base).len == 0 {
+    return .{ ok: false, error: "Base workspace is not a jj repository" }
+  }
+
+  // Snapshot the jj workspace working copy and capture its unambiguous commit ID.
+  wt_rev_args: [6]str = ["log", "--no-graph", "-r", "@", "-T", `commit_id ++ "\n"`]
+  wt_rev_cap := run_jj_raw(wt, wt_rev_args[..]) catch err {
+    return .{ ok: false, error: strings.format("jj log failed in workspace: {}", err) }
+  }
+  if wt_rev_cap.exit.code != 0 {
+    err_txt := strings.trim(wt_rev_cap.errors)
+    if err_txt.len == 0 { err_txt = strings.trim(wt_rev_cap.output) }
+    if err_txt.len == 0 { err_txt = "jj log failed in workspace" }
+    return .{ ok: false, error: err_txt }
+  }
+  ws_commit := first_line_trimmed(wt_rev_cap.output)
+  if ws_commit.len == 0 || !is_safe_jj_arg(ws_commit) {
+    return .{ ok: false, error: "Could not resolve jj workspace commit ID" }
+  }
+
+  // Snapshot base and record pre-merge operation ID so conflicts roll back cleanly.
+  base_rev_args: [6]str = ["log", "--no-graph", "-r", "@", "-T", `commit_id ++ "\n"`]
+  base_rev_cap := run_jj_raw(base, base_rev_args[..]) catch err {
+    return .{ ok: false, error: strings.format("jj log failed in base workspace: {}", err) }
+  }
+  if base_rev_cap.exit.code != 0 {
+    err_txt := strings.trim(base_rev_cap.errors)
+    if err_txt.len == 0 { err_txt = strings.trim(base_rev_cap.output) }
+    if err_txt.len == 0 { err_txt = "jj log failed in base workspace" }
+    return .{ ok: false, error: err_txt }
+  }
+  base_commit := first_line_trimmed(base_rev_cap.output)
+  pre_op := capture_jj_op_id(base)
+
+  label := strings.trim(wt_branch)
+  if label.len == 0 { label = ws_commit }
+  if ws_commit == base_commit {
+    return .{
+      ok: true,
+      merged: true,
+      conflict_files: empty_cf,
+      detail: strings.format("jj workspace `{}` is already up to date with {}", label, base),
+    }
+  }
+
+  // Create a merge commit in base combining base's `@` and the workspace commit.
+  msg := strings.format("duet: merge jj workspace {}", label)
+  merge_args: [6]str = ["new", "-m", msg, "--", "@", ws_commit]
+  m_cap := run_jj_raw(base, merge_args[..]) catch err {
+    return .{ ok: false, error: strings.format("jj merge failed: {}", err) }
+  }
+  if m_cap.exit.code != 0 {
+    err_txt := strings.trim(m_cap.errors)
+    if err_txt.len == 0 { err_txt = strings.trim(m_cap.output) }
+    if err_txt.len == 0 { err_txt = "jj new merge failed" }
+    return .{ ok: false, error: err_txt }
+  }
+
+  // Detect conflicts on the merged working copy; if any exist, collect filenames and restore pre_op.
+  cf_args: [6]str = ["log", "--no-graph", "-r", "@", "-T", `if(conflict, "CONFLICT\n", "CLEAN\n")`]
+  cf_cap := run_jj_raw(base, cf_args[..]) catch .{ exit: .{ code: 1 } }
+  if strings.contains(cf_cap.output, "CONFLICT") {
+    list_args: [2]str = ["resolve", "--list"]
+    list_cap := run_jj_raw(base, list_args[..]) catch (.{})
+    cbuf := #alloc([]str, 32)
+    ccnt: usize = 0
+    if list_cap.output.len > 0 {
+      s0: usize = 0
+      for i in 0..list_cap.output.len + 1 {
+        if i == list_cap.output.len || list_cap.output[i] == '\n' {
+          line := strings.trim(list_cap.output[s0..i])
+          s0 = i + 1
+          if line.len > 0 && ccnt < cbuf.len {
+            // `jj resolve --list` prints `<path>    <description>`
+            sp: usize = 0
+            for sp < line.len && line[sp] != ' ' && line[sp] != '\t' { sp += 1 }
+            fp := strings.trim(line[..sp])
+            if fp.len > 0 {
+              cbuf[ccnt] = fp
+              ccnt += 1
+            }
+          }
+        }
+      }
+    }
+    if pre_op.len > 0 && is_safe_jj_arg(pre_op) {
+      rest_args: [4]str = ["op", "restore", "--", pre_op]
+      _ = run_jj_raw(base, rest_args[..]) catch (.{})
+    }
+    return .{
+      ok: false,
+      merged: false,
+      conflict_files: cbuf[..ccnt],
+      detail: "",
+      error: "Merge conflicts detected — jj operation restored cleanly. Resolve conflicts in the jj workspace or inspect diff.",
+    }
+  }
+  if cf_cap.exit.code != 0 || cf_cap.exit.signal != 0 || cf_cap.timed_out || !strings.contains(cf_cap.output, "CLEAN") {
+    if pre_op.len > 0 && is_safe_jj_arg(pre_op) {
+      rest_args: [4]str = ["op", "restore", "--", pre_op]
+      _ = run_jj_raw(base, rest_args[..]) catch (.{})
+    }
+    err_txt := strings.trim(cf_cap.errors)
+    if err_txt.len == 0 { err_txt = strings.trim(cf_cap.output) }
+    if err_txt.len == 0 { err_txt = "jj log failed to confirm clean merge" }
+    return .{
+      ok: false,
+      merged: false,
+      conflict_files: empty_cf,
+      detail: "",
+      error: strings.format("Failed verifying jj merge status — jj operation restored ({})", err_txt),
+    }
+  }
+
+  return .{
+    ok: true,
+    merged: true,
+    conflict_files: empty_cf,
+    detail: strings.format("Merged jj workspace `{}` cleanly into {}", label, base),
+  }
+}
+
 fn apply_worktree_to_base(
   wt_path: str,
   wt_branch: str,
@@ -3804,6 +4343,11 @@ fn apply_worktree_to_base(
     return .{ ok: false, error: "Worktree directory not found on disk" }
   }
   if base.len == 0 { base = "." }
+  wt_jj := strings.format("{}/.jj", wt)
+  wt_git := strings.format("{}/.git", wt)
+  if fs.exists(wt_jj) || (!fs.exists(wt_git) && detect_jj_root(wt).len > 0) {
+    return apply_jj_workspace_to_base(wt, wt_branch, base)
+  }
   git := process.find_executable("git") catch ""
   if git.len == 0 { return .{ ok: false, error: "git not found on PATH" } }
 

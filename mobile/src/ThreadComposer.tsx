@@ -33,6 +33,7 @@ import {
 } from "react-native";
 import { authImageSource, duetApi } from "./api";
 import {
+  canAutoDispatchQueuedFollowUp,
   DEFAULT_FOLLOW_UP_MODE,
   editQueuedItem,
   extractContextTokens,
@@ -41,6 +42,7 @@ import {
   makeQueuedItem,
   removeContextToken,
   reorderQueuedItem,
+  resolveComposerContextDir,
   swapComposerRunState,
   type FollowUpMode,
   type QueuedFollowUpItem,
@@ -151,6 +153,7 @@ export interface ThreadComposerProps {
   isRunning: boolean;
   isT3Synced: boolean;
   draftWorkspace: string;
+  draftDir?: string;
   providers: ProviderStatus[];
   workflows: WorkflowFileInfo[];
   defaultProvider: string;
@@ -186,6 +189,7 @@ export const ThreadComposer = memo(
       isRunning,
       isT3Synced,
       draftWorkspace,
+      draftDir,
       providers,
       workflows,
       defaultProvider,
@@ -381,7 +385,7 @@ export const ThreadComposer = memo(
 
     // Fetch workspace files, skills & commands for @mention and /slash autocomplete
     useEffect(() => {
-      const dir = runWorktreePath || runCwd || ".";
+      const dir = resolveComposerContextDir(runWorktreePath, runCwd, draftDir);
       let cancelled = false;
       void Promise.all([
         duetApi.filesTree(host, dir).catch(() => []),
@@ -396,7 +400,7 @@ export const ThreadComposer = memo(
       return () => {
         cancelled = true;
       };
-    }, [host, runCwd, runWorktreePath, draftWorkspace]);
+    }, [host, runCwd, runWorktreePath, draftDir, draftWorkspace]);
 
     // Consume external draftAppendText (e.g. quoted from Files/Terminal/CodeLab)
     useEffect(() => {
@@ -681,7 +685,7 @@ export const ThreadComposer = memo(
           : "";
         onScrollToBottom();
         try {
-          const ctxDir = runWorktreePath || runCwd || ".";
+          const ctxDir = resolveComposerContextDir(runWorktreePath, runCwd, draftDir);
           const resolvedText = await resolveContextMentions(item.text, ctxDir);
           const full = prefix ? `${prefix}\n\n${resolvedText}`.trim() : resolvedText;
           await duetApi.steerRun(host, runId, {
@@ -707,6 +711,7 @@ export const ThreadComposer = memo(
         runId,
         runCwd,
         runWorktreePath,
+        draftDir,
         host,
         selectedProvider,
         defaultProvider,
@@ -740,6 +745,15 @@ export const ThreadComposer = memo(
       }
       prevRunningRef.current = false;
       if (
+        runStatus === "cancelled" ||
+        runStatus === "failed" ||
+        runStatus === "rate_limited"
+      ) {
+        if (runId) queuePausedRunRef.current = runId;
+        return;
+      }
+      if (
+        !canAutoDispatchQueuedFollowUp(runStatus, isBusy) ||
         sending ||
         queueDispatchInFlightRef.current ||
         !runId ||
@@ -764,7 +778,7 @@ export const ThreadComposer = memo(
         .finally(() => {
           queueDispatchInFlightRef.current = false;
         });
-    }, [isBusy, queuedMsgs, sending, runId, onClaimRunQueue, setQueuedMsgs, dispatchSteer]);
+    }, [isBusy, runStatus, queuedMsgs, sending, runId, onClaimRunQueue, setQueuedMsgs, dispatchSteer]);
 
     // Built-in slash command execution
     const tryExecuteSlashCommand = useCallback(
@@ -1000,7 +1014,7 @@ export const ThreadComposer = memo(
           setSending(true);
           onSetActionErr("");
           try {
-            const ctxDir = runWorktreePath || runCwd || ".";
+            const ctxDir = resolveComposerContextDir(runWorktreePath, runCwd, draftDir);
             const resolvedText = await resolveContextMentions(text, ctxDir);
             const attLines = formatAttachmentLines(draftAttachments);
             const full = attLines ? `${attLines}\n\n${resolvedText}`.trim() : resolvedText;
@@ -1227,6 +1241,7 @@ export const ThreadComposer = memo(
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;
           }
+          const targetDraftKey = lastDraftKeyRef.current;
           setTranscribing(true);
           let recordedUri: string | null = null;
           try {
@@ -1245,15 +1260,20 @@ export const ThreadComposer = memo(
               return;
             }
             const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
-            if (res.ok && res.text.trim()) {
+            const transcript = (res.text || "").trim();
+            if (res.ok && transcript) {
               void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-              setReply((prev) => {
-                const next = prev ? `${prev} ${res.text.trim()}` : res.text.trim();
-                prevReplyRef.current = next;
-                composerSelRef.current = next.length;
-                setComposerSelPos(next.length);
-                return next;
-              });
+              if (lastDraftKeyRef.current === targetDraftKey) {
+                const prev = prevReplyRef.current;
+                const next = prev ? `${prev} ${transcript}` : transcript;
+                updateReply(next);
+              } else {
+                const prevDraft = draftsByRunRef.current[targetDraftKey] || "";
+                draftsByRunRef.current[targetDraftKey] = prevDraft
+                  ? `${prevDraft} ${transcript}`
+                  : transcript;
+                scheduleComposerPersist();
+              }
             } else if (!res.ok) {
               onSetActionErr(res.error || "Voice transcription failed");
             }
@@ -1830,6 +1850,8 @@ export const ThreadComposer = memo(
                   keyboardShouldPersistTaps="handled"
                   style={{
                     maxHeight: 168,
+                    marginRight: 10,
+                    marginBottom: 6,
                     borderBottomWidth: StyleSheet.hairlineWidth,
                     borderBottomColor: theme.border,
                     backgroundColor: theme.bgCard,
@@ -1902,6 +1924,7 @@ export const ThreadComposer = memo(
               <View style={styles.composerRow}>
                 <ScrollView
                   horizontal
+                  keyboardShouldPersistTaps="handled"
                   showsHorizontalScrollIndicator={false}
                   style={{ flex: 1, minWidth: 0 }}
                   contentContainerStyle={styles.composerLeft}
@@ -2068,7 +2091,11 @@ export const ThreadComposer = memo(
                   </Pressable>
                 </ScrollView>
 
-                <View style={[styles.composerRight, { borderLeftColor: theme.border }]}>
+                <View style={styles.composerRight}>
+                  <View
+                    style={[styles.composerRightDivider, { backgroundColor: theme.border }]}
+                    pointerEvents="none"
+                  />
                   {keyboardVisible && (
                     <Pressable
                       accessibilityLabel="Hide keyboard"
@@ -2077,7 +2104,7 @@ export const ThreadComposer = memo(
                         { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
                         pressStyle(pressed, 0.9),
                       ]}
-                      hitSlop={6}
+                      hitSlop={{ top: 6, bottom: 8, left: 6, right: 0 }}
                       onPress={() => {
                         void Haptics.selectionAsync();
                         Keyboard.dismiss();
@@ -2098,7 +2125,7 @@ export const ThreadComposer = memo(
                         pressStyle(pressed, 0.93),
                       ]}
                       disabled={stoppingRun || isOptimisticRun}
-                      hitSlop={6}
+                      hitSlop={{ top: 6, bottom: 8, left: 6, right: 0 }}
                       onPress={() => {
                         if (stoppingRun || !runId || isOptimisticRun) return;
                         setStoppingRun(true);
@@ -2120,23 +2147,45 @@ export const ThreadComposer = memo(
                     </Pressable>
                   )}
                   <Pressable
-                    style={({ pressed }) => [
-                      styles.sendBtn,
-                      {
-                        backgroundColor: theme.accent,
-                        opacity: (reply.trim() || attachments.length > 0) && !sending && !isOptimisticRun ? 1 : 0.32,
-                      },
-                      pressStyle(pressed, 0.9),
-                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isBusy
+                        ? followUpMode === "steer"
+                          ? "Interrupt and steer"
+                          : "Queue follow-up"
+                        : "Send message"
+                    }
+                    style={styles.sendBtnTouch}
+                    hitSlop={{ top: 8, right: 14, bottom: 14, left: 4 }}
+                    pressRetentionOffset={{ top: 24, right: 24, bottom: 24, left: 16 }}
                     disabled={(!reply.trim() && attachments.length === 0) || sending || isOptimisticRun}
                     onPress={() => void sendReply()}
                   >
-                    {sending || isOptimisticRun ? (
-                      <ActivityIndicator size="small" color={theme.accentText} />
-                    ) : (
-                      <Text style={[styles.sendTxt, { color: theme.accentText }]}>
-                        {isBusy ? "+" : "↑"}
-                      </Text>
+                    {({ pressed }) => (
+                      <View
+                        pointerEvents="none"
+                        style={[
+                          styles.sendBtn,
+                          {
+                            backgroundColor: theme.accent,
+                            opacity:
+                              (reply.trim() || attachments.length > 0) &&
+                              !sending &&
+                              !isOptimisticRun
+                                ? 1
+                                : 0.32,
+                          },
+                          pressStyle(pressed, 0.9),
+                        ]}
+                      >
+                        {sending || isOptimisticRun ? (
+                          <ActivityIndicator size="small" color={theme.accentText} />
+                        ) : (
+                          <Text style={[styles.sendTxt, { color: theme.accentText }]}>
+                            {isBusy ? "+" : "↑"}
+                          </Text>
+                        )}
+                      </View>
                     )}
                   </Pressable>
                 </View>
@@ -2376,16 +2425,17 @@ const styles = StyleSheet.create({
   composerBox: {
     borderRadius: 16,
     borderWidth: 1,
-    paddingHorizontal: 10,
+    paddingLeft: 10,
+    paddingRight: 0,
     paddingTop: 8,
-    paddingBottom: 8,
-    gap: 6,
+    paddingBottom: 0,
   },
   input: {
     fontSize: 14.5,
     lineHeight: 20,
     maxHeight: 110,
     paddingVertical: 2,
+    marginRight: 10,
   },
   composerRow: {
     flexDirection: "row",
@@ -2396,15 +2446,21 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    paddingTop: 6,
+    paddingBottom: 8,
     paddingRight: 10,
   },
   composerRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
     marginLeft: 6,
-    paddingLeft: 6,
-    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
+  composerRightDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 22,
+    marginRight: 6,
+    marginTop: 6,
+    marginBottom: 8,
   },
   composerStopBtn: {
     height: 28,
@@ -2413,6 +2469,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    marginTop: 6,
+    marginBottom: 8,
+    marginRight: 1,
   },
   composerStopTxt: { fontSize: 11, fontWeight: "700" },
   toolBtn: {
@@ -2440,10 +2499,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
   },
   provTxt: { fontSize: 11, fontFamily: MONO_FONT },
+  sendBtnTouch: {
+    paddingTop: 6,
+    paddingBottom: 8,
+    paddingLeft: 6,
+    paddingRight: 10,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   sendBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -2454,6 +2521,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
+    marginTop: 6,
+    marginBottom: 8,
+    marginRight: 5,
   },
   kbDismissTxt: {
     fontSize: 16,
@@ -2500,7 +2570,8 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     borderWidth: 1,
     overflow: "hidden",
-    marginBottom: 4,
+    marginRight: 10,
+    marginBottom: 6,
   },
   composerCodeEmbedHead: {
     flexDirection: "row",

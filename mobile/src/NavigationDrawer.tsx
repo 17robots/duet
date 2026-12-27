@@ -407,6 +407,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     toggleHomeViewMode: onToggleHomeViewMode,
     openToolsSheet: onOpenToolsSheet,
     openSettings: onOpenSettings,
+    openWorkspaceManager: onOpenWorkspaceManager,
     startBlankChat: onStartBlankChat,
     selectWorkspace: onSelectWorkspace,
     sweepWorkspace: onSweepWorkspace,
@@ -1522,6 +1523,27 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                   />
                 }
                 renderItem={renderShelfRow}
+                ListFooterComponent={
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.manageWsFootBtn,
+                      {
+                        borderColor: theme.border,
+                        backgroundColor: theme.bgCard,
+                      },
+                      pressStyle(pressed, 0.98),
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      onClose();
+                      onOpenWorkspaceManager("manage");
+                    }}
+                  >
+                    <Text style={[styles.manageWsFootTxt, { color: theme.accent }]}>
+                      + Manage workspaces
+                    </Text>
+                  </Pressable>
+                }
               />
             ) : (
               <View style={styles.bucketView}>
@@ -1938,6 +1960,22 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingTop: 2,
     paddingBottom: 16,
+  },
+  manageWsFootBtn: {
+    marginHorizontal: 6,
+    marginTop: 10,
+    marginBottom: 6,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  manageWsFootTxt: {
+    fontSize: 12.5,
+    fontWeight: "600",
   },
   wsRow: {
     flexDirection: "row",

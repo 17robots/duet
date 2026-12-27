@@ -1,6 +1,6 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -66,6 +66,16 @@ export function GuestShareModal({
   const [createdUrl, setCreatedUrl] = useState("");
   const [feedback, setFeedback] = useState("");
   const [err, setErr] = useState("");
+  const [decidingIds, setDecidingIds] = useState<Record<number, boolean>>({});
+  const mountedRef = useRef(true);
+  const decidingIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
     if (!runId) return;
@@ -73,12 +83,15 @@ export function GuestShareModal({
     setErr("");
     try {
       const res = await duetApi.guestSharesList(host, runId);
+      if (!mountedRef.current) return;
       setShares(res.shares ?? []);
       setPendingMsgs((res.pending_messages ?? []).filter((m) => m.status === "pending"));
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Could not load guest shares");
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : "Could not load guest shares");
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [host, runId]);
 
@@ -100,6 +113,7 @@ export function GuestShareModal({
     setCreatedUrl("");
     try {
       const res = await duetApi.guestShareCreate(host, runId, label.trim() || "Guest link", allowMessages);
+      if (!mountedRef.current) return;
       if (res.ok && (res.url_path || res.token)) {
         if (res.url_path && !SAFE_GUEST_PATH_RE.test(res.url_path.trim())) {
           setErr("Server returned an unexpected guest share URL path.");
@@ -119,9 +133,9 @@ export function GuestShareModal({
         void load();
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Create failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Create failed");
     } finally {
-      setCreating(false);
+      if (mountedRef.current) setCreating(false);
     }
   };
 
@@ -204,11 +218,12 @@ export function GuestShareModal({
   const doRevoke = async (token: string) => {
     try {
       await duetApi.guestShareRevoke(host, token);
+      if (!mountedRef.current) return;
       void Haptics.selectionAsync();
       setFeedback("Share revoked.");
       void load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Revoke failed");
+      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Revoke failed");
     }
   };
 
@@ -224,13 +239,35 @@ export function GuestShareModal({
   };
 
   const handleDecide = async (mid: number, approve: boolean) => {
+    if (decidingIdsRef.current.has(mid)) return;
+    decidingIdsRef.current.add(mid);
+    setDecidingIds((prev) => ({ ...prev, [mid]: true }));
+    setErr("");
+    setFeedback("");
     try {
-      await duetApi.guestMessageDecide(host, mid, approve);
-      void Haptics.selectionAsync();
-      setFeedback(approve ? "Guest message approved." : "Guest message denied.");
+      const res = await duetApi.guestMessageDecide(host, mid, approve);
+      if (!mountedRef.current) return;
+      if (res && res.ok) {
+        void Haptics.selectionAsync();
+        setFeedback(approve ? "Guest message approved." : "Guest message denied.");
+      } else {
+        setErr("This guest message was already decided or expired.");
+      }
       void load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Action failed");
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : "Action failed");
+      }
+    } finally {
+      decidingIdsRef.current.delete(mid);
+      if (mountedRef.current) {
+        setDecidingIds((prev) => {
+          if (!prev[mid]) return prev;
+          const next = { ...prev };
+          delete next[mid];
+          return next;
+        });
+      }
     }
   };
 
@@ -341,13 +378,27 @@ export function GuestShareModal({
                     <Text style={[styles.msgBody, { color: theme.textSoft }]}>{m.text}</Text>
                     <View style={{ flexDirection: "row", gap: 8, marginTop: 4 }}>
                       <Pressable
-                        style={[styles.smallBtn, { backgroundColor: theme.ok, borderColor: theme.ok }]}
+                        disabled={Boolean(decidingIds[m.id])}
+                        style={[
+                          styles.smallBtn,
+                          {
+                            backgroundColor: theme.ok,
+                            borderColor: theme.ok,
+                            opacity: decidingIds[m.id] ? 0.55 : 1,
+                          },
+                        ]}
                         onPress={() => void handleDecide(m.id, true)}
                       >
-                        <Text style={[styles.smallTxt, { color: "#fff" }]}>Approve &amp; Send</Text>
+                        <Text style={[styles.smallTxt, { color: "#fff" }]}>
+                          {decidingIds[m.id] ? "Working…" : "Approve & Send"}
+                        </Text>
                       </Pressable>
                       <Pressable
-                        style={[styles.smallBtn, { borderColor: theme.err }]}
+                        disabled={Boolean(decidingIds[m.id])}
+                        style={[
+                          styles.smallBtn,
+                          { borderColor: theme.err, opacity: decidingIds[m.id] ? 0.55 : 1 },
+                        ]}
                         onPress={() => void handleDecide(m.id, false)}
                       >
                         <Text style={[styles.smallTxt, { color: theme.err }]}>Deny</Text>

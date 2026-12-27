@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { Portal } from "@solidjs/web";
 import {
   api,
@@ -468,6 +468,11 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
     Math.max(48, Math.min(2600, initialHeightVal)),
   );
   const [manualHeight, setManualHeight] = createSignal<number | null>(null);
+  let cleanupResizeDrag: (() => void) | null = null;
+  onCleanup(() => {
+    cleanupResizeDrag?.();
+    cleanupResizeDrag = null;
+  });
   const [resizingInline, setResizingInline] = createSignal(false);
   const [frameReady, setFrameReady] = createSignal<boolean>(Boolean(cachedHeight));
   const [expandedModal, setExpandedModal] = createSignal(false);
@@ -854,6 +859,7 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                   onDblClick={() => setManualHeight(null)}
                   onPointerDown={(e) => {
                     e.preventDefault();
+                    cleanupResizeDrag?.();
                     const startY = e.clientY;
                     const startH = manualHeight() ?? height();
                     setResizingInline(true);
@@ -866,7 +872,11 @@ export function HtmlRenderCard(props: HtmlRenderCardProps) {
                       window.removeEventListener("pointermove", onMove);
                       window.removeEventListener("pointerup", onUp);
                       window.removeEventListener("pointercancel", onUp);
+                      if (cleanupResizeDrag === onUp) {
+                        cleanupResizeDrag = null;
+                      }
                     };
+                    cleanupResizeDrag = onUp;
                     window.addEventListener("pointermove", onMove);
                     window.addEventListener("pointerup", onUp);
                     window.addEventListener("pointercancel", onUp);

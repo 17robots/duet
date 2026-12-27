@@ -540,8 +540,13 @@ fn api_run_plans_save_file(response: *http.Response, request: *const http.Reques
       return
     }
     full := strings.format("{}/{}", cwd, rel)
-    if !is_path_within(cwd, full) {
+    canon_parent := canonical_parent_path(full)
+    if canon_parent.len == 0 || !is_path_within(cwd, canon_parent) {
       try send_api_error(response, 400, "path resolves outside workspace")
+      return
+    }
+    if is_sensitive_canon_path(canon_parent) || is_sensitive_canon_path(full) {
+      try send_api_error(response, 400, "protected path")
       return
     }
     link_info := fs.link_metadata(full) catch (.{})
@@ -1552,6 +1557,11 @@ fn api_provider_instances_list(response: *http.Response, _request: *const http.R
 
 fn merge_provider_env_json(incoming_json: str, existing_json: str) str in region {
   inc_t := strings.trim(incoming_json)
+  if inc_t.len == 0 {
+    ext_trim := strings.trim(existing_json)
+    if ext_trim.len > 0 { return ext_trim }
+    return "{}"
+  }
   if inc_t.len <= 2 || inc_t == "{}" { return "{}" }
   inc_root := json.parse_borrowed(inc_t) catch nil
   if inc_root == nil || !json.is_object(inc_root) { return inc_t }
@@ -1780,6 +1790,7 @@ struct ScheduleUpdateRequest {
   target_run_id: str,
   workspace_mode: str,
   webhook_secret: str,
+  clear_webhook_secret: bool = false,
   webhook_filter: str,
   coalesce_secs: i64,
 }
@@ -1789,6 +1800,13 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
     id := try http.param(request, "id")
     req := json.unmarshal_bytes<ScheduleUpdateRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid JSON")
+      return
+    }
+    ctx := request_conn_ctx(request)
+    is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
+    cwd_trim := strings.trim(req.cwd)
+    if is_remote && cwd_trim.len > 0 && cwd_trim != "." && !is_allowed_workspace_dir(app.eng, cwd_trim) {
+      try send_api_error(response, 403, "cwd outside registered workspaces")
       return
     }
     mins: i64 = 60
@@ -1820,22 +1838,32 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
       wf = "quick"
     }
     next_at := unix_ms() + mins * 60_000
+    keep_secret: i64 = 0
+    new_secret := req.webhook_secret
+    if req.clear_webhook_secret {
+      keep_secret = 0
+      new_secret = ""
+    } else if strings.trim(req.webhook_secret).len == 0 || req.webhook_secret == SecretMaskPlaceholder {
+      keep_secret = 1
+      new_secret = ""
+    }
     sqlite.checkout(&app.eng.db_gate)
     prep := sq_prepare(
       app.eng.db,
       `UPDATE schedules SET
          name=?1, workspace=?2, workflow=?3, provider=?4, model=?5, prompt=?6, cwd=?7,
          interval_mins=?8, schedule_type=?9, weekdays=?10, run_at=?11, gate_script=?12,
-         thread_mode=?13, target_run_id=?14, workspace_mode=?15, webhook_secret=?16,
-         webhook_filter=?17, coalesce_secs=?18, next_run_at=?19
-       WHERE id=?20`,
+         thread_mode=?13, target_run_id=?14, workspace_mode=?15,
+         webhook_secret = CASE WHEN ?16 = 1 THEN webhook_secret ELSE ?17 END,
+         webhook_filter=?18, coalesce_secs=?19, next_run_at=?20
+       WHERE id=?21`,
     ) catch {
       sqlite.checkin(&app.eng.db_gate)
       try send_api_error(response, 500, "schedule update failed")
       return
     }
     stmt := prep.statement
-    sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, req.webhook_secret, req.webhook_filter, req.coalesce_secs, next_at, id) catch {}
+    sqlite.run(&stmt, req.name, req.workspace, wf, req.provider, req.model, req.prompt, req.cwd, mins, stype, req.weekdays, req.run_at, req.gate_script, tmode, req.target_run_id, wmode, keep_secret, new_secret, req.webhook_filter, req.coalesce_secs, next_at, id) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
     try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: id })

@@ -211,11 +211,17 @@ function speakChunkAt(seq: number, idx: number): void {
     try {
       const u = new Utter(chunk);
       u.rate = state.rate;
-      u.onend = () => speakChunkAt(seq, idx + 1);
-      u.onerror = () => stopTts();
+      u.onend = () => {
+        if (seq !== sessionSeq) return;
+        speakChunkAt(seq, idx + 1);
+      };
+      u.onerror = () => {
+        if (seq !== sessionSeq) return;
+        stopTts();
+      };
       web.speak(u);
     } catch {
-      stopTts();
+      if (seq === sessionSeq) stopTts();
     }
     return;
   }

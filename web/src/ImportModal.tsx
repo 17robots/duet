@@ -908,17 +908,6 @@ export function ImportModal(props: ImportModalProps) {
                             );
                           }}
                         </For>
-                        <Show when={sourceThreads().length > visibleSourceThreads().length}>
-                          <div style="display:flex;justify-content:center;padding:8px;">
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              onClick={() => setThreadLimit((n) => n + THREAD_PAGE_SIZE)}
-                            >
-                              Show more ({sourceThreads().length - visibleSourceThreads().length} remaining)
-                            </button>
-                          </div>
-                        </Show>
                       </Show>
                     </div>
                   </Show>
@@ -1079,17 +1068,6 @@ export function ImportModal(props: ImportModalProps) {
                             );
                           }}
                         </For>
-                        <Show when={sourceThreads().length > visibleSourceThreads().length}>
-                          <div style="display:flex;justify-content:center;padding:8px;">
-                            <button
-                              type="button"
-                              class="mini-btn"
-                              onClick={() => setThreadLimit((n) => n + THREAD_PAGE_SIZE)}
-                            >
-                              Show more ({sourceThreads().length - visibleSourceThreads().length} remaining)
-                            </button>
-                          </div>
-                        </Show>
                       </Show>
                     </div>
                   </Show>

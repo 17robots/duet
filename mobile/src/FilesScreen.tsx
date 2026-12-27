@@ -88,10 +88,14 @@ export function FilesScreen({
   const [inspecting, setInspecting] = useState(false);
   const [newPathModal, setNewPathModal] = useState<"create_file" | "create_dir" | "rename" | null>(null);
   const [newPathInput, setNewPathInput] = useState("");
+  const [opBusy, setOpBusy] = useState(false);
 
   const mountedRef = useRef(true);
   const treeSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
+  const opBusyRef = useRef(false);
+  const selectedPathRef = useRef<string | null>(selectedPath);
+  selectedPathRef.current = selectedPath;
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -132,9 +136,11 @@ export function FilesScreen({
     async (path: string, line = 0, dirOverride?: string) => {
       const seq = ++fileSeqRef.current;
       const targetDir = dirOverride || activeDirRef.current;
+      selectedPathRef.current = path;
       setSelectedPath(path);
       setHighlightLine(line);
       setLoadingFile(true);
+      setInspecting(false);
       setFileErr("");
       try {
         const res = await duetApi.filesRead(host, path, targetDir);
@@ -239,75 +245,134 @@ export function FilesScreen({
   }, [browseMode, contentQuery, host, activeDir]);
 
   const handleSaveFile = async () => {
-    if (!selectedPath || savingFile) return;
+    const targetPath = selectedPathRef.current;
+    if (!targetPath || savingFile || opBusyRef.current) return;
+    const reqSeq = fileSeqRef.current;
+    const targetDir = activeDirRef.current;
+    opBusyRef.current = true;
+    setOpBusy(true);
     setSavingFile(true);
     try {
-      const res = await duetApi.filesWrite(host, activeDir, selectedPath, editDraft);
+      const res = await duetApi.filesWrite(host, targetDir, targetPath, editDraft);
       if (!res.ok) throw new Error(res.error || "Save failed");
+      if (!mountedRef.current) return;
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setFileData((prev) =>
-        prev ? { ...prev, content: editDraft, size: res.size ?? editDraft.length } : prev,
-      );
-      setEditing(false);
+      if (fileSeqRef.current === reqSeq && selectedPathRef.current === targetPath) {
+        setFileData((prev) =>
+          prev ? { ...prev, content: editDraft, size: res.size ?? editDraft.length } : prev,
+        );
+        setEditing(false);
+      }
     } catch (e) {
-      Alert.alert("Save failed", e instanceof Error ? e.message : "Could not save file");
+      if (mountedRef.current) {
+        Alert.alert("Save failed", e instanceof Error ? e.message : "Could not save file");
+      }
     } finally {
-      setSavingFile(false);
+      opBusyRef.current = false;
+      if (mountedRef.current) {
+        setOpBusy(false);
+        setSavingFile(false);
+      }
     }
   };
 
   const handleFileOp = async () => {
     const val = newPathInput.trim();
-    if (!newPathModal || !val) return;
+    const modalKind = newPathModal;
+    const targetPath = selectedPathRef.current;
+    if (!modalKind || !val || opBusyRef.current) return;
+    const targetDir = activeDirRef.current;
+    opBusyRef.current = true;
+    setOpBusy(true);
     try {
-      if (newPathModal === "rename" && selectedPath) {
-        const res = await duetApi.filesOps(host, activeDir, "rename", selectedPath, val);
+      if (modalKind === "rename" && targetPath) {
+        const res = await duetApi.filesOps(host, targetDir, "rename", targetPath, val);
         if (!res.ok) throw new Error(res.error || "Rename failed");
-        setSelectedPath(val);
-      } else if (newPathModal === "create_file" || newPathModal === "create_dir") {
-        const res = await duetApi.filesOps(host, activeDir, newPathModal, val);
+        if (!mountedRef.current) return;
+        if (selectedPathRef.current === targetPath) {
+          selectedPathRef.current = val;
+          setSelectedPath(val);
+        }
+      } else if (modalKind === "create_file" || modalKind === "create_dir") {
+        const res = await duetApi.filesOps(host, targetDir, modalKind, val);
         if (!res.ok) throw new Error(res.error || "Operation failed");
+        if (!mountedRef.current) return;
       }
       setNewPathModal(null);
       setNewPathInput("");
       void loadTree();
     } catch (e) {
-      Alert.alert("File operation failed", e instanceof Error ? e.message : "Failed");
+      if (mountedRef.current) {
+        Alert.alert("File operation failed", e instanceof Error ? e.message : "Failed");
+      }
+    } finally {
+      opBusyRef.current = false;
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
   const handleDeleteFile = () => {
-    if (!selectedPath) return;
-    Alert.alert("Delete File?", `Permanently delete ${selectedPath}?`, [
+    const targetPath = selectedPathRef.current;
+    if (!targetPath || opBusyRef.current) return;
+    const targetDir = activeDirRef.current;
+    Alert.alert("Delete File?", `Permanently delete ${targetPath}?`, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Delete",
         style: "destructive",
         onPress: () => {
+          if (opBusyRef.current) return;
+          opBusyRef.current = true;
+          setOpBusy(true);
           void duetApi
-            .filesOps(host, activeDir, "delete", selectedPath)
+            .filesOps(host, targetDir, "delete", targetPath)
             .then((res) => {
               if (!res.ok) throw new Error(res.error || "Delete failed");
-              setSelectedPath(null);
-              setFileData(null);
+              if (!mountedRef.current) return;
+              if (selectedPathRef.current === targetPath) {
+                fileSeqRef.current += 1;
+                selectedPathRef.current = null;
+                setSelectedPath(null);
+                setFileData(null);
+                setEditing(false);
+                setInspectData(null);
+              }
               void loadTree();
             })
-            .catch((e) => Alert.alert("Delete failed", e instanceof Error ? e.message : "Failed"));
+            .catch((e) => {
+              if (mountedRef.current) {
+                Alert.alert("Delete failed", e instanceof Error ? e.message : "Failed");
+              }
+            })
+            .finally(() => {
+              opBusyRef.current = false;
+              if (mountedRef.current) setOpBusy(false);
+            });
         },
       },
     ]);
   };
 
   const handleInspectFile = async () => {
-    if (!selectedPath || inspecting) return;
+    const targetPath = selectedPathRef.current;
+    if (!targetPath || inspecting) return;
+    const reqSeq = fileSeqRef.current;
+    const targetDir = activeDirRef.current;
     setInspecting(true);
     try {
-      const res = await duetApi.filesInspect(host, { dir: activeDir, path: selectedPath });
+      const res = await duetApi.filesInspect(host, { dir: targetDir, path: targetPath });
+      if (!mountedRef.current || fileSeqRef.current !== reqSeq || selectedPathRef.current !== targetPath) {
+        return;
+      }
       setInspectData(res);
     } catch (e) {
-      Alert.alert("Inspect failed", e instanceof Error ? e.message : "Unsupported format");
+      if (mountedRef.current && fileSeqRef.current === reqSeq && selectedPathRef.current === targetPath) {
+        Alert.alert("Inspect failed", e instanceof Error ? e.message : "Unsupported format");
+      }
     } finally {
-      setInspecting(false);
+      if (mountedRef.current && fileSeqRef.current === reqSeq && selectedPathRef.current === targetPath) {
+        setInspecting(false);
+      }
     }
   };
 
@@ -373,9 +438,11 @@ export function FilesScreen({
             onPress={() => {
               void Haptics.selectionAsync();
               fileSeqRef.current += 1;
+              selectedPathRef.current = null;
               setSelectedPath(null);
               setFileData(null);
               setLoadingFile(false);
+              setInspecting(false);
               setEditing(false);
               setInspectData(null);
             }}
@@ -399,9 +466,9 @@ export function FilesScreen({
           </View>
           {editing ? (
             <Pressable
-              style={[styles.miniPill, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+              style={[styles.miniPill, { borderColor: theme.accent, backgroundColor: theme.accent, opacity: savingFile || opBusy ? 0.55 : 1 }]}
               onPress={() => void handleSaveFile()}
-              disabled={savingFile}
+              disabled={savingFile || opBusy}
             >
               <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>
                 {savingFile ? "Saving…" : "Save"}
@@ -475,7 +542,8 @@ export function FilesScreen({
             </Text>
           </Pressable>
           <Pressable
-            style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+            style={[styles.miniPill, { borderColor: theme.border, backgroundColor: theme.bgElevated, opacity: opBusy ? 0.55 : 1 }]}
+            disabled={opBusy}
             onPress={() => {
               setNewPathInput(selectedPath);
               setNewPathModal("rename");
@@ -484,7 +552,8 @@ export function FilesScreen({
             <Text style={[styles.miniPillTxt, { color: theme.textSoft }]}>Rename</Text>
           </Pressable>
           <Pressable
-            style={[styles.miniPill, { borderColor: theme.err, backgroundColor: theme.errBg }]}
+            style={[styles.miniPill, { borderColor: theme.err, backgroundColor: theme.errBg, opacity: opBusy ? 0.55 : 1 }]}
+            disabled={opBusy}
             onPress={handleDeleteFile}
           >
             <Text style={[styles.miniPillTxt, { color: theme.err }]}>Delete</Text>
@@ -501,8 +570,12 @@ export function FilesScreen({
               placeholderTextColor={theme.textDim}
               autoCapitalize="none"
             />
-            <Pressable style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center" }]} onPress={() => void handleFileOp()}>
-              <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>Apply</Text>
+            <Pressable
+              style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center", opacity: opBusy ? 0.55 : 1 }]}
+              disabled={opBusy}
+              onPress={() => void handleFileOp()}
+            >
+              <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>{opBusy ? "…" : "Apply"}</Text>
             </Pressable>
             <Pressable style={[styles.miniPill, { borderColor: theme.border, justifyContent: "center" }]} onPress={() => setNewPathModal(null)}>
               <Text style={[styles.miniPillTxt, { color: theme.textMuted }]}>✕</Text>
@@ -738,8 +811,12 @@ export function FilesScreen({
             autoCapitalize="none"
             autoFocus
           />
-          <Pressable style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center" }]} onPress={() => void handleFileOp()}>
-            <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>Create</Text>
+          <Pressable
+            style={[styles.miniPill, { backgroundColor: theme.accent, borderColor: theme.accent, justifyContent: "center", opacity: opBusy ? 0.55 : 1 }]}
+            disabled={opBusy}
+            onPress={() => void handleFileOp()}
+          >
+            <Text style={[styles.miniPillTxt, { color: theme.accentText }]}>{opBusy ? "…" : "Create"}</Text>
           </Pressable>
           <Pressable style={[styles.miniPill, { borderColor: theme.border, justifyContent: "center" }]} onPress={() => setNewPathModal(null)}>
             <Text style={[styles.miniPillTxt, { color: theme.textMuted }]}>✕</Text>

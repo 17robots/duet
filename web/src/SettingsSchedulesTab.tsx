@@ -17,7 +17,7 @@ interface ScheduleExtendedFields {
   thread_mode?: ScheduleThreadMode | string;
   target_run_id?: string;
   workspace_mode?: ScheduleWorkspaceMode | string;
-  webhook_secret?: string;
+  has_webhook_secret?: boolean;
   webhook_filter?: string;
   coalesce_secs?: number;
 }
@@ -160,6 +160,8 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
   const [schTargetRunId, setSchTargetRunId] = createSignal<string>("");
   const [schWorkspaceMode, setSchWorkspaceMode] = createSignal<ScheduleWorkspaceMode>("checkout");
   const [schWebhookSecret, setSchWebhookSecret] = createSignal<string>("");
+  const [schHasWebhookSecret, setSchHasWebhookSecret] = createSignal<boolean>(false);
+  const [schClearWebhookSecret, setSchClearWebhookSecret] = createSignal<boolean>(false);
   const [schWebhookFilter, setSchWebhookFilter] = createSignal<string>("");
   const [schCoalesceSecs, setSchCoalesceSecs] = createSignal<number>(0);
   const [schSaving, setSchSaving] = createSignal(false);
@@ -176,15 +178,21 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
       ...cached,
       ...item,
       schedule_type: item.schedule_type || cached.schedule_type || "interval",
-      weekdays: item.weekdays ?? cached.weekdays ?? "",
-      run_at: item.run_at ?? cached.run_at ?? "",
-      gate_script: item.gate_script ?? cached.gate_script ?? "",
+      weekdays: item.weekdays !== undefined ? item.weekdays : (cached.weekdays ?? ""),
+      run_at: item.run_at !== undefined ? item.run_at : (cached.run_at ?? ""),
+      gate_script: item.gate_script !== undefined ? item.gate_script : (cached.gate_script ?? ""),
       thread_mode: item.thread_mode || cached.thread_mode || "new",
-      target_run_id: item.target_run_id ?? cached.target_run_id ?? "",
+      target_run_id:
+        item.target_run_id !== undefined ? item.target_run_id : (cached.target_run_id ?? ""),
       workspace_mode: item.workspace_mode || cached.workspace_mode || "checkout",
-      webhook_secret: item.webhook_secret ?? cached.webhook_secret ?? "",
-      webhook_filter: item.webhook_filter ?? cached.webhook_filter ?? "",
-      coalesce_secs: item.coalesce_secs ?? cached.coalesce_secs ?? 0,
+      has_webhook_secret:
+        item.has_webhook_secret !== undefined
+          ? item.has_webhook_secret
+          : Boolean(cached.has_webhook_secret),
+      webhook_filter:
+        item.webhook_filter !== undefined ? item.webhook_filter : (cached.webhook_filter ?? ""),
+      coalesce_secs:
+        item.coalesce_secs !== undefined ? item.coalesce_secs : (cached.coalesce_secs ?? 0),
     };
   };
 
@@ -228,6 +236,8 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
     setSchTargetRunId("");
     setSchWorkspaceMode("checkout");
     setSchWebhookSecret("");
+    setSchHasWebhookSecret(false);
+    setSchClearWebhookSecret(false);
     setSchWebhookFilter("");
     setSchCoalesceSecs(0);
   };
@@ -251,7 +261,9 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
     setSchThreadMode(tm === "continue" || tm === "fresh" ? tm : "new");
     setSchTargetRunId(s.target_run_id || "");
     setSchWorkspaceMode(s.workspace_mode === "worktree" ? "worktree" : "checkout");
-    setSchWebhookSecret(s.webhook_secret || "");
+    setSchWebhookSecret("");
+    setSchHasWebhookSecret(Boolean(s.has_webhook_secret));
+    setSchClearWebhookSecret(false);
     setSchWebhookFilter(s.webhook_filter || "");
     setSchCoalesceSecs(Number(s.coalesce_secs || 0));
   };
@@ -279,6 +291,9 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
     setSchGateScript(tpl.gate_script);
     setSchThreadMode(tpl.thread_mode);
     setSchWorkspaceMode(tpl.workspace_mode);
+    setSchWebhookSecret("");
+    setSchHasWebhookSecret(false);
+    setSchClearWebhookSecret(false);
     setSchWebhookFilter(tpl.webhook_filter);
     setSchCoalesceSecs(tpl.coalesce_secs);
     setSchPrompt(tpl.prompt);
@@ -291,6 +306,19 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
     const ws = schWorkspace() || props.workspaces[0] || "main";
     const cwd = props.workspaceDirs[ws] || ".";
     const provider = schProvider().trim() || props.defaultProvider;
+    const editId = editingSchId();
+    const enteredSecret = schType() === "webhook" ? schWebhookSecret().trim() : "";
+    const clearWebhookSecret = Boolean(
+      editId && schType() === "webhook" && schClearWebhookSecret() && !enteredSecret,
+    );
+    const nextHasSecret =
+      schType() === "webhook"
+        ? enteredSecret
+          ? true
+          : clearWebhookSecret
+            ? false
+            : schHasWebhookSecret()
+        : false;
     const extended: ScheduleExtendedFields = {
       schedule_type: schType(),
       weekdays: schType() === "time" ? schWeekdays() : "",
@@ -299,7 +327,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
       thread_mode: schThreadMode(),
       target_run_id: schThreadMode() === "continue" ? schTargetRunId().trim() : "",
       workspace_mode: schWorkspaceMode(),
-      webhook_secret: schType() === "webhook" ? schWebhookSecret().trim() : "",
+      has_webhook_secret: nextHasSecret,
       webhook_filter: schType() === "webhook" ? schWebhookFilter().trim() : "",
       coalesce_secs: schType() === "webhook" ? Math.max(0, Number(schCoalesceSecs()) || 0) : 0,
     };
@@ -313,10 +341,11 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
       cwd,
       interval_mins: Math.max(1, Number(schMins()) || 60),
       ...extended,
+      webhook_secret: enteredSecret,
+      clear_webhook_secret: clearWebhookSecret,
     };
     try {
-      const editId = editingSchId();
-      const cacheEntry: ScheduleExtendedFields = { ...extended, webhook_secret: "" };
+      const cacheEntry: ScheduleExtendedFields = { ...extended };
       if (editId) {
         await api.scheduleUpdate(editId, fullPayload);
         const nextCache = { ...schExtendedCache(), [editId]: cacheEntry };
@@ -575,9 +604,17 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                 <input
                   class="ws-slim-input mono"
                   type="password"
-                  placeholder="Optional HMAC-SHA256 secret"
+                  placeholder={
+                    schHasWebhookSecret() && !schClearWebhookSecret()
+                      ? "Leave blank to keep existing secret"
+                      : "Optional HMAC-SHA256 secret"
+                  }
                   value={schWebhookSecret()}
-                  onInput={(e) => setSchWebhookSecret(e.currentTarget.value)}
+                  onInput={(e) => {
+                    const v = e.currentTarget.value;
+                    setSchWebhookSecret(v);
+                    if (v.trim()) setSchClearWebhookSecret(false);
+                  }}
                 />
               </label>
               <label class="ws-preset-field">
@@ -603,9 +640,41 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                 />
               </label>
             </div>
-            <Show when={schWebhookSecret().trim()}>
+            <Show
+              when={schWebhookSecret().trim()}
+              fallback={
+                <Show when={schHasWebhookSecret()}>
+                  <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <Show
+                      when={schClearWebhookSecret()}
+                      fallback={
+                        <>
+                          <span>HMAC secret configured (leave blank to keep existing secret)</span>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            onClick={() => setSchClearWebhookSecret(true)}
+                          >
+                            Clear secret
+                          </button>
+                        </>
+                      }
+                    >
+                      <span>Existing HMAC secret will be cleared on save</span>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => setSchClearWebhookSecret(false)}
+                      >
+                        Keep existing
+                      </button>
+                    </Show>
+                  </div>
+                </Show>
+              }
+            >
               <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
-                <span>HMAC secret set:</span>
+                <span>New HMAC secret entered:</span>
                 <span class="mono">•••••••••••• (masked)</span>
               </div>
             </Show>

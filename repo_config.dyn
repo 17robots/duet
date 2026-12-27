@@ -17,17 +17,20 @@ fn load_repo_duet_config(dir: str) RepoDuetConfig in region {
   out := RepoDuetConfig{}
   base := strings.trim(dir)
   if base.len == 0 { base = "." }
-  cand1 := strings.format("{}/.duet.dcf", base)
-  cand2 := strings.format("{}/.duet/config.dcf", base)
+  repo_root := fs.Root{ path: base }
+  empty_b: []u8
   chosen := ""
-  if fs.exists(cand1) {
-    chosen = cand1
-  } else if fs.exists(cand2) {
-    chosen = cand2
+  raw_bytes := fs.read_in(repo_root, ".duet.dcf", 64 * KiB) catch empty_b
+  if raw_bytes.len > 0 {
+    chosen = strings.format("{}/.duet.dcf", base)
+  } else {
+    raw_bytes = fs.read_in(repo_root, ".duet/config.dcf", 64 * KiB) catch empty_b
+    if raw_bytes.len > 0 {
+      chosen = strings.format("{}/.duet/config.dcf", base)
+    }
   }
-  if chosen.len == 0 { return out }
-  raw := fs.read_text(chosen) catch ""
-  if raw.len == 0 { return out }
+  if chosen.len == 0 || raw_bytes.len == 0 { return out }
+  raw := strings.from_bytes(raw_bytes)
 
   out.found = true
   out.path = chosen
@@ -61,6 +64,8 @@ fn load_repo_duet_config(dir: str) RepoDuetConfig in region {
 }
 
 fn parse_usd_to_micros(raw: str) i64 {
+  const MaxUsdDollars: i64 = 9_000_000_000_000
+  const MaxUsdMicros: i64 = 9_000_000_000_000_000_000
   s := strings.trim(raw)
   if s.len == 0 { return 0 }
   if strings.starts_with(s, "$") { s = strings.trim(s[1..]) }
@@ -69,6 +74,7 @@ fn parse_usd_to_micros(raw: str) i64 {
   frac: i64 = 0
   frac_digits: i64 = 0
   in_frac := false
+  overflowed := false
   for i in 0..s.len {
     ch := s[i]
     if ch == '.' {
@@ -79,16 +85,23 @@ fn parse_usd_to_micros(raw: str) i64 {
     if ch < '0' || ch > '9' { return 0 }
     d := #cast(i64, ch - '0')
     if !in_frac {
-      dollars = dollars * 10 + d
+      if overflowed || dollars > (MaxUsdDollars - d) / 10 {
+        overflowed = true
+        dollars = MaxUsdDollars
+      } else {
+        dollars = dollars * 10 + d
+      }
     } else if frac_digits < 6 {
       frac = frac * 10 + d
       frac_digits += 1
     }
   }
+  if overflowed || dollars >= MaxUsdDollars { return MaxUsdMicros }
   for frac_digits < 6 {
     frac = frac * 10
     frac_digits += 1
   }
+  if dollars > (#max(i64) - frac) / 1_000_000 { return MaxUsdMicros }
   return dollars * 1_000_000 + frac
 }
 

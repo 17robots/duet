@@ -1116,12 +1116,16 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     },
   );
 
+  const ACTIVE_MODAL_SELECTOR =
+    '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop';
+
   // Voice shortcut when focused (default Alt+Space): toggle Voice Mode, Esc cancels while recording
   createEffect(
     () => Boolean(props.activeShortcut),
     (enabled) => {
       if (!enabled) return;
       const onKey = (e: KeyboardEvent) => {
+        if (document.querySelector(ACTIVE_MODAL_SELECTOR)) return;
         const chord = props.shortcutChord || "Alt+Space";
         if (matchChord(e, chord)) {
           e.preventDefault();

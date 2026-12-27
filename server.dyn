@@ -93,7 +93,7 @@ fn api_health(response: *http.Response, request: *const http.Request, app: *Serv
 fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     sync.lock(&app.eng.lock)
-    head_event_id := app.eng.last_event_id
+    head_event_id := visible_event_head_locked(app.eng)
     srv_boot_id := app.eng.boot_id
     sync.unlock(&app.eng.lock)
     // Snapshot runs_etag BEFORE list_runs so a concurrent mutation never pairs a stale list with a newer ETag.
@@ -387,6 +387,10 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
     for p, i in cur.providers {
       next_provs[i] = p
     }
+    extra_args := req.extra_args
+    if found_idx >= 0 && req.extra_args.len == 0 && !req.replace_extra_args {
+      extra_args = cur.providers[#cast(usize, found_idx)].extra_args
+    }
     entry := ProviderConfig{
       id: id,
       label: label,
@@ -395,7 +399,7 @@ fn api_provider_upsert(response: *http.Response, request: *const http.Request, a
       endpoint: endpoint,
       model: strings.trim(req.model),
       api_key_env: api_key_env,
-      extra_args: req.extra_args,
+      extra_args: extra_args,
     }
     if found_idx >= 0 {
       next_provs[#cast(usize, found_idx)] = entry
@@ -764,10 +768,154 @@ fn raise_desktop_window() {
   }
 }
 
+fn set_notify_child(eng: *Engine, slot_idx: usize, child: *process.Child) bool {
+  sync.lock(&eng.worker_lock)
+  defer sync.unlock(&eng.worker_lock)
+  if eng.shutting_down { return false }
+  eng.notify_workers[slot_idx].child = child
+  return true
+}
+
+fn clear_notify_child(eng: *Engine, slot_idx: usize, child: *process.Child) {
+  sync.lock(&eng.worker_lock)
+  defer sync.unlock(&eng.worker_lock)
+  if eng.notify_workers[slot_idx].child == child {
+    eng.notify_workers[slot_idx].child = nil
+  }
+}
+
+fn run_notify_cmd_tracked(
+  eng: *Engine,
+  slot_idx: usize,
+  exe: str,
+  argv: []str,
+  timeout_secs: i64,
+) CmdCaptured in region {
+  sync.lock(&eng.worker_lock)
+  stopping := eng.shutting_down
+  sync.unlock(&eng.worker_lock)
+  if stopping { return .{ timed_out: true } }
+
+  out_pipe := process.open_pipe(.{}) catch { return .{} }
+  err_pipe := process.open_pipe(.{}) catch {
+    close_pipe_input(&out_pipe)
+    close_pipe_output(&out_pipe)
+    return .{}
+  }
+  dev_null_open := false
+  dev_null := fs.open("/dev/null") catch (.{})
+  if fs.is_open(&dev_null) { dev_null_open = true }
+  defer {
+    if dev_null_open { fs.close(&dev_null) }
+  }
+  in_redir := process.Redirect{}
+  if dev_null_open { in_redir = process.redirect(dev_null.descriptor) }
+  env := inherit_environment()
+  child := process.spawn(
+    exe,
+    argv,
+    .{
+      input: in_redir,
+      output: process.redirect(out_pipe.output),
+      error: process.redirect(err_pipe.output),
+      environment: env,
+      directory: ".",
+      group: true,
+    },
+  ) catch {
+    close_pipe_input(&out_pipe)
+    close_pipe_output(&out_pipe)
+    close_pipe_input(&err_pipe)
+    close_pipe_output(&err_pipe)
+    return .{}
+  }
+  close_pipe_output(&out_pipe)
+  close_pipe_output(&err_pipe)
+  defer {
+    clear_notify_child(eng, slot_idx, child)
+    process.close(child)
+    close_pipe_input(&out_pipe)
+    close_pipe_input(&err_pipe)
+  }
+
+  if !set_notify_child(eng, slot_idx, child) {
+    process.terminate_tree(child) catch {
+      process.terminate(child) catch {}
+    }
+    _ = wait_child_bounded(child, 500)
+    return .{ timed_out: true }
+  }
+
+  out_b := strings.make_builder(256)
+  err_b := strings.make_builder(256)
+  buf: [1024]u8
+  const CapBytes: usize = 8 * KiB
+  deadline := unix_ms() + timeout_secs * 1000
+  timed_out := false
+
+  for {
+    sync.lock(&eng.worker_lock)
+    if eng.shutting_down {
+      sync.unlock(&eng.worker_lock)
+      timed_out = true
+      break
+    }
+    sync.unlock(&eng.worker_lock)
+    now := unix_ms()
+    if now >= deadline {
+      timed_out = true
+      break
+    }
+    rem := deadline - now
+    if rem > 200 { rem = 200 }
+    ready := socket.wait(out_pipe.input, socket.PollReadable, rem * time.Millisecond) catch socket.PollReadable
+    if ready == 0 { continue }
+    n := process.read_pipe(out_pipe.input, buf[..]) catch { break }
+    if n == 0 { break }
+    if strings.len(&out_b) < CapBytes {
+      avail := CapBytes - strings.len(&out_b)
+      take := n
+      if take > avail { take = avail }
+      strings.push(&out_b, strings.from_bytes(buf[..take]))
+    }
+  }
+
+  // Clear slot.child under worker_lock BEFORE reaping so close_engine can never signal a reaped PID.
+  clear_notify_child(eng, slot_idx, child)
+
+  if timed_out {
+    process.terminate_tree(child) catch {
+      process.terminate(child) catch {}
+    }
+  }
+  exit := wait_child_bounded(child, 500)
+
+  for strings.len(&err_b) < CapBytes {
+    er := socket.wait(err_pipe.input, socket.PollReadable, 0) catch 0
+    if er == 0 { break }
+    en := process.read_pipe(err_pipe.input, buf[..]) catch { break }
+    if en == 0 { break }
+    avail := CapBytes - strings.len(&err_b)
+    take := en
+    if take > avail { take = avail }
+    strings.push(&err_b, strings.from_bytes(buf[..take]))
+  }
+
+  return .{
+    output: strings.text(&out_b),
+    errors: strings.text(&err_b),
+    exit: exit,
+    timed_out: timed_out,
+    limit_reached: false,
+  }
+}
+
 fn notify_worker_entry(slot: *NotifyWorkerSlot) {
   eng := slot.eng
+  slot_idx := slot.slot_idx
   defer {
     sync.lock(&eng.worker_lock)
+    slot.child = nil
     slot.done = true
     slot.active = false
     sync.unlock(&eng.worker_lock)
@@ -795,10 +943,15 @@ fn notify_worker_entry(slot: *NotifyWorkerSlot) {
         title,
         body,
       ]
-      res := run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 300) catch (.{})
+      res := run_notify_cmd_tracked(eng, slot_idx, ns, argv[..], 300)
       if !res.timed_out && strings.trim(res.output) == "default" {
-        emit_event(eng, run_id, "", "focus_run", run_id)
-        raise_desktop_window()
+        sync.lock(&eng.worker_lock)
+        stopping := eng.shutting_down
+        sync.unlock(&eng.worker_lock)
+        if !stopping {
+          emit_event(eng, run_id, "", "focus_run", run_id)
+          raise_desktop_window()
+        }
         return
       }
       // Fallback for older libnotify builds without -A/--action support.
@@ -809,13 +962,13 @@ fn notify_worker_entry(slot: *NotifyWorkerSlot) {
           strings.contains(res.errors, "-A"))
       {
         fallback_argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
-        _ = run_lab_cmd_timeout(ns, fallback_argv[..], ".", 8 * KiB, 5) catch (.{})
+        _ = run_notify_cmd_tracked(eng, slot_idx, ns, fallback_argv[..], 5)
       }
       return
     }
 
     argv_plain: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", title, body]
-    _ = run_lab_cmd_timeout(ns, argv_plain[..], ".", 8 * KiB, 5) catch (.{})
+    _ = run_notify_cmd_tracked(eng, slot_idx, ns, argv_plain[..], 5)
   }
 }
 
@@ -826,6 +979,10 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
     safe_run_id := truncate_utf8_bytes(run_id, 63)
 
     sync.lock(&eng.worker_lock)
+    if eng.shutting_down {
+      sync.unlock(&eng.worker_lock)
+      return
+    }
     slot_idx: isize = -1
     for *slot, i in eng.notify_workers[..] {
       if !slot.active && !slot.starting {
@@ -836,6 +993,11 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
           posix.join(slot.tmem.thread) catch {}
           sync.lock(&eng.worker_lock)
           slot.tmem.thread = nil
+          if eng.shutting_down {
+            slot.starting = false
+            sync.unlock(&eng.worker_lock)
+            return
+          }
           slot_idx = #cast(isize, i)
           break
         }
@@ -858,6 +1020,8 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
     slot.starting = true
     slot.done = false
     slot.eng = eng
+    slot.slot_idx = #cast(usize, slot_idx)
+    slot.child = nil
     slot.title_len = copy_small(slot.title[..], safe_title)
     slot.body_len = copy_small(slot.body[..], safe_body)
     slot.urgency_len = copy_small(slot.urgency[..], urg)
@@ -869,7 +1033,7 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
     spawn_ok := true
     in slot.tmem.mem {
       for {
-        slot.tmem.thread = posix.spawn<NotifyWorkerSlot>(notify_worker_entry, slot, .{}) catch {
+        slot.tmem.thread = spawn_borrowed(notify_worker_entry, slot) catch {
           spawn_ok = false
           break
         }
@@ -1053,6 +1217,10 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
         }
         dir := run.worktree_path
         if dir.len == 0 { dir = run.cwd }
+        if dir.len > 0 && !is_allowed_workspace_dir(app.eng, dir) {
+          try send_api_error(response, 403, "directory outside registered workspaces")
+          return
+        }
         ds := get_git_diffstat(dir)
         v_ran := false
         v_ok := false
@@ -1063,8 +1231,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
           v_ran = true
           v_ok = vres.ok
           v_ms = vres.duration_ms
-          v_out = vres.output
-          if v_out.len > 600 { v_out = v_out[v_out.len - 600..] }
+          v_out = tail_utf8_bytes(vres.output, 600)
         }
         dur: i64 = 0
         if run.finished_at > run.created_at {
@@ -1495,6 +1662,11 @@ fn build_run_detail(eng: *Engine, run: RunRecord) RunDetailResponse in region {
   return build_run_detail_windowed(eng, run, 0, 2000)
 }
 
+fn is_elevated_run_mode(mode: str) bool {
+  m := strings.trim(mode)
+  return eq_ascii_ci(m, "auto") || eq_ascii_ci(m, "full_auto") || eq_ascii_ci(m, "full-auto")
+}
+
 fn api_runs_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<CreateRunRequest>(request.body) catch {
@@ -1505,8 +1677,12 @@ fn api_runs_create(response: *http.Response, request: *const http.Request, app: 
       try send_api_error(response, 400, "prompt or workflow is required")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
+    if !is_remote && is_elevated_run_mode(req.mode) && !verify_local_ui_session(request, app) {
+      try send_api_error(response, 403, "Enabling auto mode requires an authenticated local UI session")
+      return
+    }
     req_cwd := strings.trim(req.cwd)
     if is_remote && req_cwd.len > 0 && req_cwd != "." && !is_allowed_workspace_dir(app.eng, req_cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -1584,6 +1760,13 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
       try send_api_error(response, 400, "subagent prompt is required")
       return
     }
+    ctx := request_conn_ctx(request)
+    is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
+    req_cwd := strings.trim(req.cwd)
+    if is_remote && req_cwd.len > 0 && req_cwd != "." && !is_allowed_workspace_dir(app.eng, req_cwd) {
+      try send_api_error(response, 403, "cwd outside registered workspaces")
+      return
+    }
     child_id := spawn_subagent_run(app.eng, parent_id, req) catch err {
       try send_api_error(response, 400, strings.format("failed to spawn subagent: {}", err))
       return
@@ -1607,7 +1790,7 @@ fn api_run_promote(response: *http.Response, request: *const http.Request, app: 
     ws := strings.trim(req.workspace)
     if ws.len == 0 { ws = existing.workspace }
     if ws.len == 0 || ws == "home" { ws = "main" }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && strings.trim(req.cwd).len > 0 && strings.trim(req.cwd) != "." && !is_allowed_workspace_dir(app.eng, req.cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -1630,7 +1813,7 @@ fn api_run_launch_thread(response: *http.Response, request: *const http.Request,
       try send_api_error(response, 400, "prompt is required")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && strings.trim(req.cwd).len > 0 && strings.trim(req.cwd) != "." && !is_allowed_workspace_dir(app.eng, req.cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -1722,7 +1905,7 @@ fn api_memory_upsert(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 400, "invalid project memory payload")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && strings.trim(req.cwd).len > 0 && strings.trim(req.cwd) != "." && !is_allowed_workspace_dir(app.eng, req.cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -1799,6 +1982,10 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
       return
     }
     req := json.unmarshal_bytes<RewindRequest>(request.body) catch (.{})
+    if !is_allowed_workspace_dir(app.eng, run.cwd) {
+      try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
     ok := rewind_vcs_workspace(run.cwd, strings.trim(req.op_id))
     if !ok {
       try send_api_error(response, 400, "rewind failed or not inside a jj/git repository")
@@ -1832,6 +2019,10 @@ fn api_run_rewind_branch(response: *http.Response, request: *const http.Request,
 
     rewound_ok := false
     if req.rewind_code {
+      if !is_allowed_workspace_dir(app.eng, run.cwd) {
+        try send_api_error(response, 403, "directory outside registered workspaces")
+        return
+      }
       rewound_ok = rewind_vcs_workspace(run.cwd, strings.trim(req.op_id))
     }
 
@@ -1999,7 +2190,7 @@ fn api_computer_action(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid computer action JSON")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && req.action == "launch_app" {
       try send_api_error(response, 403, "launch_app is only permitted directly from localhost")
@@ -2018,7 +2209,7 @@ fn api_computer_safety(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 400, "invalid safety payload JSON")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote {
       currently_halted := get_kv_setting_db(app.eng, "computer.halted") == "1"
@@ -2034,9 +2225,9 @@ fn api_computer_safety(response: *http.Response, request: *const http.Request, a
 
 fn api_connect_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     res := build_connect_status(app.eng, app.port, app.bind_all)
-    if !ctx.peer.is_loopback || is_proxied_request(request) {
+    if !ctx.peer.is_loopback || is_proxied_request(request) || !verify_local_ui_session(request, app) {
       res.pairing = .{}
     }
     try send_json_value<ConnectStatusResponse>(response, 200, res)
@@ -2052,7 +2243,7 @@ fn api_connect_pair(response: *http.Response, request: *const http.Request, app:
 
 fn api_connect_claim(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     req := json.unmarshal_bytes<ClaimPairingRequest>(request.body) catch {
       try send_api_error(response, 400, "invalid pairing claim JSON")
       return
@@ -2321,7 +2512,7 @@ fn api_run_prompt_get(response: *http.Response, request: *const http.Request, ap
       return
     }
     if rec.is_secret && rec.status == "answered" {
-      ctx := #cast(*ConnContext, request.context)
+      ctx := request_conn_ctx(request)
       is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
       if is_remote {
         rec.response_json = `{"redacted":true}`
@@ -2415,7 +2606,7 @@ fn api_sync_state_save(response: *http.Response, request: *const http.Request, a
         try send_api_error(response, 400, "workspace_dirs_json must be a valid JSON object")
         return
       }
-      ctx := #cast(*ConnContext, request.context)
+      ctx := request_conn_ctx(request)
       is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
       if is_remote {
         cur_state := get_sync_state_db(app.eng)
@@ -2633,7 +2824,7 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 400, "invalid JSON payload")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote {
       // Never allow remote devices to inject or overwrite host shell post-edit hooks.
@@ -2648,28 +2839,30 @@ fn api_settings_save(response: *http.Response, request: *const http.Request, app
 
 g_audit_lock: sync.Mutex
 g_audit_cond: sync.Condition
-g_audit_busy: bool = false
+g_audit_busy: atomic.AtomicU32
 
 fn audit_gate_enter() {
   sync.lock(&g_audit_lock)
-  for g_audit_busy {
+  for atomic.load_u32(&g_audit_busy, atomic.Acquire) != 0 {
     _ = sync.condition_wait_timeout(&g_audit_cond, &g_audit_lock, 100 * time.Millisecond) catch .TimedOut
   }
-  g_audit_busy = true
+  atomic.store_u32(&g_audit_busy, 1, atomic.Release)
   sync.unlock(&g_audit_lock)
 }
 
 fn audit_gate_leave() {
   sync.lock(&g_audit_lock)
-  g_audit_busy = false
+  atomic.store_u32(&g_audit_busy, 0, atomic.Release)
   sync.condition_broadcast(&g_audit_cond)
   sync.unlock(&g_audit_lock)
 }
 
 fn api_permissions_audit_get(response: *http.Response, _request: *const http.Request, _app: *ServerApp) !io.IoErr {
   region out_reg {
+    state_dir := duet_state_dir()
+    audit_path := strings.format("{}/approval-audit.jsonl", state_dir)
     audit_gate_enter()
-    raw := read_text_capped(".duet/approval-audit.jsonl", 256 * KiB) catch ""
+    raw := read_text_capped(audit_path, 256 * KiB) catch ""
     audit_gate_leave()
     // Circular tail ring so entries past line 220 are never truncated or lost.
     const RingCap: usize = 180
@@ -2773,12 +2966,15 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
       try send_api_error(response, 500, "failed encoding audit entry")
       return
     }
-    fs.make_directory_mode(".duet", 0o700) catch {
-      fs.make_directory_all(".duet") catch {}
+    state_dir := duet_state_dir()
+    audit_path := strings.format("{}/approval-audit.jsonl", state_dir)
+    audit_tmp := strings.format("{}/approval-audit.jsonl.tmp", state_dir)
+    fs.make_directory_mode(state_dir, 0o700) catch {
+      fs.make_directory_all(state_dir) catch {}
     }
     audit_gate_enter()
     defer audit_gate_leave()
-    prev := read_text_capped(".duet/approval-audit.jsonl", 256 * KiB) catch ""
+    prev := read_text_capped(audit_path, 256 * KiB) catch ""
     // Keep last 180 lines using a circular tail ring so recent entries are never dropped
     const KeepCap: usize = 180
     ring: [KeepCap]str
@@ -2806,7 +3002,7 @@ fn api_permissions_audit_post(response: *http.Response, request: *const http.Req
     }
     strings.push(&b, encoded)
     strings.push_byte(&b, '\n')
-    fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", strings.text(&b)) catch {}
+    fs.write_atomic_text(audit_path, audit_tmp, strings.text(&b)) catch {}
     try send_json_value<OpenDirResponse>(response, 200, .{ ok: true })
   }
 }
@@ -2819,8 +3015,11 @@ fn api_permissions_revoke(response: *http.Response, request: *const http.Request
     }
     rid := strings.trim(req.run_id)
     if rid == "__clear_audit__" {
+      state_dir := duet_state_dir()
+      audit_path := strings.format("{}/approval-audit.jsonl", state_dir)
+      audit_tmp := strings.format("{}/approval-audit.jsonl.tmp", state_dir)
       audit_gate_enter()
-      fs.write_atomic_text(".duet/approval-audit.jsonl", ".duet/approval-audit.jsonl.tmp", "") catch {}
+      fs.write_atomic_text(audit_path, audit_tmp, "") catch {}
       audit_gate_leave()
     } else if rid.len > 0 && is_safe_relay_id(rid, 128) {
       fs.remove(hook_allow_file(rid)) catch {}
@@ -2912,11 +3111,16 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
       try send_api_error(response, 400, "invalid upload name")
       return
     }
-    path := strings.format(".duet/uploads/{}", name)
-    if !fs.exists(path) {
+    uploads_root := fs.Root{ path: ".duet/uploads" }
+    upload_meta := fs.metadata_in(uploads_root, name) catch {
       try send_api_error(response, 404, "upload not found")
       return
     }
+    if !fs.is_file(upload_meta) {
+      try send_api_error(response, 404, "upload not found")
+      return
+    }
+    path := strings.format(".duet/uploads/{}", name)
 
     // Optional on-demand cached WebP thumbnail (?w=640) so inline chat images use ~10x less decoded RAM.
     low_name := strings.ascii_lower(name)
@@ -2932,9 +3136,11 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
       if req_w >= 128 && req_w <= 1200 {
         // Bucket width to multiples of 160px to maximize thumbnail cache reuse.
         bucket_w := ((req_w + 159) / 160) * 160
-        thumb_path := strings.format(".duet/uploads/.thumbs/w{}_{}.webp", bucket_w, name)
+        thumb_name := strings.format("w{}_{}.webp", bucket_w, name)
+        thumb_path := strings.format(".duet/uploads/.thumbs/{}", thumb_name)
+        thumbs_root := fs.Root{ path: ".duet/uploads/.thumbs" }
         if generate_upload_thumbnail(path, thumb_path, bucket_w) {
-          thumb_raw := fs.read_all(thumb_path, 4 * MiB) catch empty_bytes_slice()
+          thumb_raw := fs.read_in(thumbs_root, thumb_name, 4 * MiB) catch empty_bytes_slice()
           if thumb_raw.len > 0 {
             hdrs: [4]http.Header = [
               .{ name: "Cache-Control", value: "private, max-age=31536000, immutable" },
@@ -2953,7 +3159,7 @@ fn api_upload_serve(response: *http.Response, request: *const http.Request, app:
       }
     }
 
-    raw := fs.read_all(path, 16 * MiB) catch {
+    raw := fs.read_in(uploads_root, name, 16 * MiB) catch {
       try send_api_error(response, 404, "upload not found")
       return
     }
@@ -3068,7 +3274,7 @@ fn api_schedules_create(response: *http.Response, request: *const http.Request, 
       try send_api_error(response, 400, "prompt is required")
       return
     }
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && strings.trim(req.cwd).len > 0 && strings.trim(req.cwd) != "." && !is_allowed_workspace_dir(app.eng, req.cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -3214,7 +3420,7 @@ fn api_run_workspace(response: *http.Response, request: *const http.Request, app
     }
     ws := strings.trim(req.workspace)
     clean_cwd := strings.trim(req.cwd)
-    ctx := #cast(*ConnContext, request.context)
+    ctx := request_conn_ctx(request)
     is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
     if is_remote && clean_cwd.len > 0 && clean_cwd != "." && !is_allowed_workspace_dir(app.eng, clean_cwd) {
       try send_api_error(response, 403, "cwd outside registered workspaces")
@@ -3487,6 +3693,12 @@ fn api_run_steer(response: *http.Response, request: *const http.Request, app: *S
       try send_api_error(response, 400, "steering note is required")
       return
     }
+    ctx := request_conn_ctx(request)
+    is_remote := !ctx.peer.is_loopback || is_proxied_request(request)
+    if !is_remote && is_elevated_run_mode(req.mode) && !verify_local_ui_session(request, app) {
+      try send_api_error(response, 403, "Enabling auto mode requires an authenticated local UI session")
+      return
+    }
     update_run_options(app.eng, run_id, strings.trim(req.effort), strings.trim(req.mode))
     step_id := append_steer_step(app.eng, run_id, note, req.provider, strings.trim(req.model))
     if step_id.len == 0 {
@@ -3662,10 +3874,11 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
 
     once_buf: [16]u8
     once_text := http.query_or(request, "once", once_buf[..], "") catch ""
-    once_mode := once_text == "1" || once_text == "true"
+    is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
+    once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
 
     if !once_mode && request.context != nil {
-      ctx := #cast(*ConnContext, request.context)
+      ctx := request_conn_ctx(request)
       if ctx.fd >= 0 {
         socket.receive_timeout(ctx.fd, 0) catch {}
       }
@@ -3695,7 +3908,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     try io.write(writer, init_frame)
 
     chunk_buf := #alloc([]u8, 8192)
-    frame_buf := #alloc([]u8, 32 * KiB)
+    frame_buf := #alloc([]u8, 64 * KiB)
     waited_once := false
 
     for {
@@ -3710,19 +3923,23 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
           return
         }
         slot := &app.eng.terminals[#cast(usize, idx)]
-        n := read_terminal_range_locked(slot, cursor, chunk_buf)
-        if n > 0 {
-          if slot.total_written - cursor > TermRingSize {
-            cursor = slot.total_written - TermRingSize
-          }
-          cursor += n
+        read_cursor := cursor
+        if slot.total_written > read_cursor && slot.total_written - read_cursor > TermRingSize {
+          read_cursor = slot.total_written - TermRingSize
+        }
+        n := read_terminal_range_locked(slot, read_cursor, chunk_buf)
+        exited := slot.exited
+        complete := utf8_complete_prefix_len(chunk_buf[..n], exited)
+        if complete > 0 {
+          next_cursor := read_cursor + complete
           sync.unlock(&app.eng.term_lock)
-          safe_text := sanitize_terminal_utf8(strings.from_bytes(chunk_buf[..n]))
+          safe_text := sanitize_terminal_utf8(strings.from_bytes(chunk_buf[..complete]))
           encoded := json.marshal<TerminalChunkEvent>(.{ data: safe_text }) catch { continue }
           id_buf: [32]u8
-          id_text := #cast(str, fmt.u64_decimal_to(id_buf[..], cursor))
+          id_text := #cast(str, fmt.u64_decimal_to(id_buf[..], next_cursor))
           frame := http.sse_event(frame_buf, "data", id_text, encoded) catch { continue }
           io.write(writer, frame) catch { return }
+          cursor = next_cursor
           if once_mode {
             http.body_finish(&body) catch {}
             return
@@ -3780,17 +3997,18 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         had_client_cursor = true
       } else {
         sync.lock(&app.eng.lock)
-        cursor = app.eng.last_event_id
+        cursor = visible_event_head_locked(app.eng)
         sync.unlock(&app.eng.lock)
       }
     }
 
     once_buf: [16]u8
     once_text := http.query_or(request, "once", once_buf[..], "") catch ""
-    once_mode := once_text == "1" || once_text == "true"
+    is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
+    once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
 
     if !once_mode && request.context != nil {
-      ctx := #cast(*ConnContext, request.context)
+      ctx := request_conn_ctx(request)
       if ctx.fd >= 0 {
         socket.receive_timeout(ctx.fd, 0) catch {}
       }
@@ -3819,11 +4037,15 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
       try io.write(writer, "retry: 1000\n\n")
     }
     sync.lock(&app.eng.lock)
-    head_event_id := app.eng.last_event_id
+    head_event_id := visible_event_head_locked(app.eng)
     srv_boot_id := app.eng.boot_id
     ring_min := app.eng.ring_min_id
     sync.unlock(&app.eng.lock)
     resync_needed := had_client_cursor && ring_min > 0 && cursor + 1 < ring_min
+    if had_client_cursor && cursor > head_event_id {
+      cursor = head_event_id
+      resync_needed = true
+    }
     sync_ver := get_sync_version_cached(app.eng)
     ready_payload := strings.format(
       `{{"connected":true,"boot_id":{},"last_event_id":{},"sync_version":{},"resync":{}}}`,
@@ -3841,10 +4063,10 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     waited_once := false
     for {
       region tick(label: "http.sse_tick", limit: 8 * MiB) {
-        // Snapshot last_event_id BEFORE unlocked get_events_after so concurrent emissions
-        // between get_events_after and locking eng.lock are NEVER skipped.
+        // Snapshot visible committed event head BEFORE unlocked get_events_after so concurrent emissions
+        // or uncommitted reserved batches between get_events_after and locking eng.lock are NEVER skipped.
         sync.lock(&app.eng.lock)
-        observed_last := app.eng.last_event_id
+        observed_last := visible_event_head_locked(app.eng)
         sync.unlock(&app.eng.lock)
 
         events := get_events_after(app.eng, cursor, 100)
@@ -3906,7 +4128,8 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         }
 
         sync.lock(&app.eng.lock)
-        if app.eng.last_event_id <= cursor {
+        vis_last := visible_event_head_locked(app.eng)
+        if vis_last <= cursor {
           wait_dur := 10 * time.Second
           if once_mode { wait_dur = 12 * time.Second }
           wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, wait_dur) catch .TimedOut
@@ -3923,16 +4146,17 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
             io.write(writer, "event: ping\ndata: {}\n\n") catch { return }
           }
         } else {
-          // If new events arrived after our pre-read snapshot, loop immediately without advancing cursor!
-          if app.eng.last_event_id > observed_last {
+          // If new committed events arrived after our pre-read snapshot, loop immediately without advancing cursor!
+          if vis_last > observed_last {
             sync.unlock(&app.eng.lock)
             continue
           }
           // Otherwise no events exist in (cursor, observed_last]; advance past empty gap without busy-spinning.
           hit_ring_gap := app.eng.ring_min_id > 0 && cursor + 1 < app.eng.ring_min_id
-          if hit_ring_gap {
+          if hit_ring_gap && app.eng.ring_min_id - 1 <= observed_last {
             cursor = app.eng.ring_min_id - 1
           } else {
+            hit_ring_gap = false
             cursor = observed_last
           }
           sync.unlock(&app.eng.lock)
@@ -4288,7 +4512,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       spawn_ok := true
       in slot.tmem.mem {
         for {
-          slot.tmem.thread = posix.spawn<ConnSlot>(conn_worker_entry, slot, .{}) catch {
+          slot.tmem.thread = spawn_borrowed(conn_worker_entry, slot) catch {
             spawn_ok = false
             break
           }

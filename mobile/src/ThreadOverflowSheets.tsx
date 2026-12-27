@@ -144,6 +144,8 @@ export const ThreadOverflowSheets = memo(
     const [moveWsExpanded, setMoveWsExpanded] = useState(false);
     const [menuBusy, setMenuBusy] = useState(false);
     const [lightbox, setLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
+    const lightboxOpenRef = useRef(false);
+    lightboxOpenRef.current = Boolean(lightbox);
     const [lightboxScale, setLightboxScale] = useState(1);
     const [codeViewer, setCodeViewer] = useState<{
       lang: string;
@@ -186,6 +188,8 @@ export const ThreadOverflowSheets = memo(
           openHtmlPreview(titleOrPayload, rawUrl);
         },
         openLightbox: (source: AuthImageSource, name: string) => {
+          if (lightboxOpenRef.current) return;
+          lightboxOpenRef.current = true;
           setLightboxScale(1);
           setLightbox({ source, name });
         },
@@ -239,7 +243,10 @@ export const ThreadOverflowSheets = memo(
           payload={htmlModalPayload}
           host={host}
           onClose={closeHtmlPreview}
+          imagePreviewOpen={Boolean(lightbox)}
           onPreviewImage={(source, name) => {
+            if (lightboxOpenRef.current) return;
+            lightboxOpenRef.current = true;
             setLightboxScale(1);
             setLightbox({ source, name });
           }}

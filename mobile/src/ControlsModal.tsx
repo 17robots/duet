@@ -173,11 +173,11 @@ export function ControlsModal({
         if (saved) {
           settingsRef.current = saved;
           setSettings(saved);
-          setDailyBudgetDraft(saved.daily_budget_usd || "");
-          setThreadBudgetDraft(saved.thread_budget_usd || "");
-          setBaseRefDraft(saved.vcs_base_ref || "");
-          setPostHookDraft(saved.post_edit_hook || "");
-          setSysPromptDraft(saved.system_prompt || "");
+          if ("daily_budget_usd" in patch) setDailyBudgetDraft(String(saved.daily_budget_usd || ""));
+          if ("thread_budget_usd" in patch) setThreadBudgetDraft(String(saved.thread_budget_usd || ""));
+          if ("vcs_base_ref" in patch) setBaseRefDraft(String(saved.vcs_base_ref || ""));
+          if ("post_edit_hook" in patch) setPostHookDraft(String(saved.post_edit_hook || ""));
+          if ("system_prompt" in patch) setSysPromptDraft(String(saved.system_prompt || ""));
         }
         void Haptics.selectionAsync();
         setStatusMsg("Saved host settings");

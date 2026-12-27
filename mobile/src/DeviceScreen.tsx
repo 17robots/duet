@@ -45,14 +45,22 @@ export function DeviceScreen({
   const [shotDims, setShotDims] = useState({ w: 1080, h: 2400 });
   const appActiveRef = useRef((AppState.currentState || "active") === "active");
   const mountedRef = useRef(true);
-  const inFlightRef = useRef(false);
+  const inFlightCountRef = useRef(0);
+  const nonSilentInFlightRef = useRef(0);
+  const actSeqRef = useRef(0);
   const selectedIdRef = useRef("");
   selectedIdRef.current = selectedId;
+  const avdRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadDevicesRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (avdRefreshTimerRef.current) {
+        clearTimeout(avdRefreshTimerRef.current);
+        avdRefreshTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -87,6 +95,7 @@ export function DeviceScreen({
   useEffect(() => {
     void loadDevices();
   }, [loadDevices]);
+  loadDevicesRef.current = loadDevices;
 
   const act = useCallback(
     async (
@@ -96,20 +105,34 @@ export function DeviceScreen({
     ): Promise<boolean> => {
       const serial = selectedIdRef.current;
       if (!serial) return false;
-      if (silent && inFlightRef.current) return false;
-      inFlightRef.current = true;
-      if (!silent) setBusy(true);
-      if (!silent) setErr("");
+      if (silent && inFlightCountRef.current > 0) return false;
+      const seq = ++actSeqRef.current;
+      inFlightCountRef.current += 1;
+      if (!silent) {
+        nonSilentInFlightRef.current += 1;
+        setBusy(true);
+        setErr("");
+      }
       try {
         const res = await duetApi.deviceAction(host, { serial, action, ...extra });
-        if (!mountedRef.current) return false;
+        if (!mountedRef.current || selectedIdRef.current !== serial || actSeqRef.current !== seq) {
+          return false;
+        }
         if (!res.ok) throw new Error(res.error || `Action ${action} failed`);
         if (res.image_b64) {
           setShotB64(res.image_b64);
           Image.getSize(
             `data:image/png;base64,${res.image_b64}`,
             (w, h) => {
-              if (mountedRef.current && w > 0 && h > 0) setShotDims({ w, h });
+              if (
+                mountedRef.current &&
+                selectedIdRef.current === serial &&
+                actSeqRef.current === seq &&
+                w > 0 &&
+                h > 0
+              ) {
+                setShotDims({ w, h });
+              }
             },
             () => {},
           );
@@ -117,13 +140,23 @@ export function DeviceScreen({
         if (action === "logcat") setLogcat(res.output || "(empty logcat)");
         return true;
       } catch (e) {
-        if (mountedRef.current && !silent) {
+        if (
+          mountedRef.current &&
+          selectedIdRef.current === serial &&
+          actSeqRef.current === seq &&
+          !silent
+        ) {
           setErr(e instanceof Error ? e.message : "Device action failed");
         }
         return false;
       } finally {
-        inFlightRef.current = false;
-        if (mountedRef.current && !silent) setBusy(false);
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (!silent) {
+          nonSilentInFlightRef.current = Math.max(0, nonSilentInFlightRef.current - 1);
+          if (mountedRef.current && nonSilentInFlightRef.current === 0) {
+            setBusy(false);
+          }
+        }
       }
     },
     [host],
@@ -170,7 +203,10 @@ export function DeviceScreen({
         {devices.map((d) => (
           <Pressable
             key={d.id}
-            onPress={() => setSelectedId(d.id)}
+            onPress={() => {
+              actSeqRef.current += 1;
+              setSelectedId(d.id);
+            }}
             style={[s.chip, selectedId === d.id && s.chipOn]}
           >
             <Text style={[s.chipTxt, selectedId === d.id && s.chipTxtOn]}>
@@ -188,7 +224,13 @@ export function DeviceScreen({
                 .then((res) => {
                   if (!mountedRef.current) return;
                   if (!res.ok) setErr(res.error || `Could not launch AVD ${avd}`);
-                  else setTimeout(() => void loadDevices(), 2500);
+                  else {
+                    if (avdRefreshTimerRef.current) clearTimeout(avdRefreshTimerRef.current);
+                    avdRefreshTimerRef.current = setTimeout(() => {
+                      avdRefreshTimerRef.current = null;
+                      if (mountedRef.current) void loadDevicesRef.current();
+                    }, 2500);
+                  }
                 })
                 .catch((e) => {
                   if (mountedRef.current) setErr(e instanceof Error ? e.message : "Could not launch AVD");

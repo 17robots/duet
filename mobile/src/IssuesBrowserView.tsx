@@ -49,6 +49,16 @@ export function IssuesBrowserView({
 
   const listReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const selectedNumberRef = useRef<string | null>(null);
+  selectedNumberRef.current = selected ? String(selected.number ?? "") : null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadList = useCallback(async () => {
     const reqId = ++listReqIdRef.current;
@@ -56,27 +66,31 @@ export function IssuesBrowserView({
     setErr("");
     try {
       const res = await duetApi.issuesList(host, dir, workspace);
-      if (reqId !== listReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== listReqIdRef.current) return;
       setItems(res.items ?? []);
       if (res.error) setErr(res.error);
     } catch (e) {
-      if (reqId !== listReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== listReqIdRef.current) return;
       setErr(e instanceof Error ? e.message : "Could not load issues");
     } finally {
-      if (reqId === listReqIdRef.current) setLoading(false);
+      if (mountedRef.current && reqId === listReqIdRef.current) setLoading(false);
     }
   }, [host, dir, workspace]);
 
   useEffect(() => {
     detailReqIdRef.current += 1;
+    selectedNumberRef.current = null;
     setSelected(null);
     setDetail(null);
+    setDetailLoading(false);
+    setBusy(false);
     void loadList();
   }, [loadList]);
 
   const openIssue = async (iss: IssueSummary, preserveStatus = false) => {
     void Haptics.selectionAsync();
     const reqId = ++detailReqIdRef.current;
+    selectedNumberRef.current = String(iss.number ?? "");
     setSelected(iss);
     setDetail(null);
     if (!preserveStatus) setStatusMsg("");
@@ -89,20 +103,22 @@ export function IssuesBrowserView({
     setDetailLoading(true);
     try {
       const res = await duetApi.issueDetail(host, String(iss.number), iss.dir || dir);
-      if (reqId !== detailReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
       setDetail(res);
       if (!res.ok && res.error) setErr(res.error);
     } catch (e) {
-      if (reqId !== detailReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== detailReqIdRef.current) return;
       setErr(e instanceof Error ? e.message : "Could not load issue details");
     } finally {
-      if (reqId === detailReqIdRef.current) setDetailLoading(false);
+      if (mountedRef.current && reqId === detailReqIdRef.current) setDetailLoading(false);
     }
   };
 
   const mutateIssue = async (action: string, body = "", value = "") => {
     if (!selected || busy) return;
-    const isGitHub = (!selected.source || selected.source.toLowerCase() === "github") && Number(selected.number) > 0;
+    const targetIssue = selected;
+    const targetNum = String(targetIssue.number ?? "");
+    const isGitHub = (!targetIssue.source || targetIssue.source.toLowerCase() === "github") && Number(targetIssue.number) > 0;
     if (!isGitHub) {
       setErr("Direct issue mutations are only supported for GitHub issues.");
       return;
@@ -112,24 +128,29 @@ export function IssuesBrowserView({
     setStatusMsg("");
     try {
       const res = await duetApi.issueMutate(host, {
-        dir: selected.dir || dir,
-        number: String(selected.number),
+        dir: targetIssue.dir || dir,
+        number: targetNum,
         action,
         body,
         value,
       });
+      if (!mountedRef.current || selectedNumberRef.current !== targetNum) return;
       if (!res.ok) setErr(res.error || "Update failed");
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         if (action === "comment") setCommentBody("");
         if (action === "add_label") setLabelInput("");
         setStatusMsg(`Issue updated (${action}).`);
-        void openIssue(selected, true);
+        void openIssue(targetIssue, true);
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Update failed");
+      if (mountedRef.current && selectedNumberRef.current === targetNum) {
+        setErr(e instanceof Error ? e.message : "Update failed");
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && selectedNumberRef.current === targetNum) {
+        setBusy(false);
+      }
     }
   };
 
@@ -167,7 +188,14 @@ export function IssuesBrowserView({
         <View style={styles.topRow}>
           <Pressable
             style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-            onPress={() => setSelected(null)}
+            onPress={() => {
+              detailReqIdRef.current += 1;
+              selectedNumberRef.current = null;
+              setSelected(null);
+              setDetail(null);
+              setDetailLoading(false);
+              setBusy(false);
+            }}
           >
             <Text style={[styles.smallTxt, { color: theme.text }]}>‹ Issues</Text>
           </Pressable>

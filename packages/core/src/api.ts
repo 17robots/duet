@@ -182,6 +182,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       model?: string;
       api_key_env?: string;
       extra_args?: string[];
+      replace_extra_args?: boolean;
     }) =>
       post<ProviderMutationResponse>("/api/providers/upsert", {
         id: payload.id,
@@ -191,7 +192,12 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         endpoint: payload.endpoint ?? "",
         model: payload.model ?? "",
         api_key_env: payload.api_key_env ?? "",
-        extra_args: payload.extra_args ?? [],
+        ...(payload.extra_args !== undefined
+          ? {
+              extra_args: payload.extra_args,
+              replace_extra_args: payload.replace_extra_args ?? true,
+            }
+          : {}),
       }),
     providerDelete: (id: string) => del<ProviderMutationResponse>(`/api/providers/${enc(id)}`),
     providerSetDefault: (id: string) =>
@@ -1106,7 +1112,14 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         enabled !== undefined ? { enabled } : {},
       ),
     scheduleDelete: (id: string) => del<{ ok: boolean }>(`/api/schedules/${enc(id)}`),
-    scheduleUpdate: (id: string, payload: Record<string, unknown>) =>
+    scheduleUpdate: (
+      id: string,
+      payload: Partial<ScheduleRecord> & {
+        webhook_secret?: string;
+        clear_webhook_secret?: boolean;
+        [key: string]: unknown;
+      },
+    ) =>
       put<{ ok: boolean }>(`/api/schedules/${enc(id)}`, {
         name: payload.name || "Recurring Check",
         workspace: payload.workspace || defaultWorkspace,
@@ -1124,6 +1137,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         target_run_id: payload.target_run_id || "",
         workspace_mode: payload.workspace_mode || "checkout",
         webhook_secret: payload.webhook_secret || "",
+        ...(payload.clear_webhook_secret ? { clear_webhook_secret: true } : {}),
         webhook_filter: payload.webhook_filter || "",
         coalesce_secs: payload.coalesce_secs || 0,
       }),
@@ -1251,7 +1265,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         accent_color: payload.accent_color || "",
         shadow_home: payload.shadow_home || "",
         cli_args: payload.cli_args || "",
-        env_json: payload.env_json || "{}",
+        env_json: payload.env_json ?? "",
         model: payload.model || "",
       }),
     providerInstancesDelete: (id: string) =>

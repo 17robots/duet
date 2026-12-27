@@ -101,6 +101,8 @@ nocopy struct NotifyWorkerSlot {
   done: bool,
   needs_join: bool,
   eng: *Engine,
+  slot_idx: usize,
+  child: *process.Child,
   title: [160]u8,
   title_len: usize,
   body: [320]u8,
@@ -178,9 +180,14 @@ nocopy struct Engine {
   ring_halves: [2]EventRingHalfBox,
   ring_head: usize,
   ring_min_id: i64,
+  ring_last_id: i64,
+  ring_unordered_until_id: i64,
+  pending_event_floor: i64,
+  pending_event_batches: u64,
   children: [MaxActiveChildren]ActiveChild,
   coordinators: [MaxActiveChildren]ActiveCoordinator,
   worker_lock: sync.Mutex,
+  shutting_down: bool,
   step_workers: [MaxStepWorkers]StepWorkerSlot,
   push_workers: [MaxPushWorkers]PushWorkerSlot,
   notify_workers: [MaxNotifyWorkers]NotifyWorkerSlot,
@@ -194,6 +201,139 @@ nocopy struct Engine {
   sched_lock: sync.Mutex,
   sched_cond: sync.Condition,
   sched_wake_seq: u64,
+  stmt_cache: [StmtCacheCount]CachedStmtSlot,
+}
+
+const StmtEmitInsert: usize = 0
+const StmtEmitDelRunSynced: usize = 1
+const StmtEmitDelSyncState: usize = 2
+const StmtEmitDelQueued: usize = 3
+const StmtFlushThoughtInsert: usize = 4
+const StmtGetRun: usize = 5
+const StmtListRuns: usize = 6
+const StmtRunsListEtag: usize = 7
+const StmtListChildRuns: usize = 8
+const StmtGetRunSteps: usize = 9
+const StmtGetRunStepsTail: usize = 10
+const StmtCountRunSteps: usize = 11
+const StmtGetRunEventsAll: usize = 12
+const StmtGetRunEventsAfter: usize = 13
+const StmtGetEventsAfter: usize = 14
+const StmtIsRunCancelled: usize = 15
+const StmtUpdateRunStatus: usize = 16
+const StmtUpdateStepState: usize = 17
+const StmtCleanStepChunks: usize = 18
+const StmtImportHasExtRef: usize = 19
+const StmtImportHasSessId: usize = 20
+const StmtImportFindExtRef: usize = 21
+const StmtImportDeleteStep: usize = 22
+const StmtImportInsertStep: usize = 23
+const StmtImportUpdateStep: usize = 24
+const StmtImportHasActiveSteer: usize = 25
+const StmtImportUpdateRun: usize = 26
+const StmtCacheCount: usize = 27
+
+struct CachedStmtSlot {
+  stmt: sqlite.Statement,
+  in_use: bool,
+}
+
+struct AcquiredStmt {
+  slot: usize,
+  cached: bool,
+  stmt: sqlite.Statement,
+}
+
+// Acquires a cached prepared statement for `slot` (caller MUST hold `eng.db_gate`).
+// Lazy-prepares on first use; falls back to an uncached statement if re-entered.
+fn eng_stmt_acquire(eng: *Engine, slot: usize, sql: str) AcquiredStmt!io.IoErr {
+  cs := &eng.stmt_cache[slot]
+  if !cs.in_use {
+    if cs.stmt.handle == nil {
+      prep := try sq_prepare(eng.db, sql)
+      cs.stmt = prep.statement
+    }
+    cs.in_use = true
+    return AcquiredStmt{ slot: slot, cached: true, stmt: cs.stmt }
+  }
+  prep := try sq_prepare(eng.db, sql)
+  return AcquiredStmt{ slot: slot, cached: false, stmt: prep.statement }
+}
+
+fn eng_stmt_release(eng: *Engine, acq: *AcquiredStmt) {
+  if acq.stmt.handle == nil { return }
+  if acq.cached {
+    sqlite.done(&acq.stmt)
+    eng.stmt_cache[acq.slot].stmt = acq.stmt
+    eng.stmt_cache[acq.slot].in_use = false
+  } else {
+    sqlite.finalize(&acq.stmt)
+  }
+  acq.stmt = sqlite.Statement{}
+}
+
+nocopy struct DuetStateDirCache {
+  len: usize,
+  buf: [1024]u8,
+}
+
+g_duet_state_dir: sync.Locked<DuetStateDirCache>
+
+fn init_duet_state_dir() {
+  region {
+    sd := sync.acquire(&g_duet_state_dir)
+    already_set := sd.len > 0
+    sync.release(&g_duet_state_dir)
+    if already_set { return }
+    env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
+    resolved := ""
+    if env_dir.len > 0 && env_dir[0] == '/' {
+      resolved = trim_trailing_slash(env_dir)
+    } else {
+      root := canonical_path(".")
+      if root.len == 0 {
+        root = process.current_directory() catch ""
+      }
+      if root.len > 0 && root[0] == '/' {
+        clean_root := trim_trailing_slash(root)
+        if clean_root == "/" {
+          resolved = "/.duet"
+        } else {
+          resolved = strings.format("{}/.duet", clean_root)
+        }
+      }
+    }
+    if resolved.len > 0 && resolved.len <= 1024 {
+      sd2 := sync.acquire(&g_duet_state_dir)
+      if sd2.len == 0 {
+        sd2.len = copy_small(sd2.buf[..], resolved)
+      }
+      sync.release(&g_duet_state_dir)
+    }
+  }
+}
+
+fn duet_state_dir() str in region {
+  env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
+  if env_dir.len > 0 && env_dir[0] == '/' { return trim_trailing_slash(env_dir) }
+  cached_buf: [1024]u8
+  cached_len: usize = 0
+  sd := sync.acquire(&g_duet_state_dir)
+  if sd.len > 0 && sd.len <= sd.buf.len {
+    cached_len = slice.copy<u8>(cached_buf[..sd.len], sd.buf[..sd.len])
+  }
+  sync.release(&g_duet_state_dir)
+  if cached_len > 0 { return #clone(strings.from_bytes(cached_buf[..cached_len])) }
+  root := canonical_path(".")
+  if root.len == 0 {
+    root = process.current_directory() catch ""
+  }
+  if root.len > 0 && root[0] == '/' {
+    clean_root := trim_trailing_slash(root)
+    if clean_root == "/" { return "/.duet" }
+    return strings.format("{}/.duet", clean_root)
+  }
+  return ".duet"
 }
 
 fn json_cache_read(
@@ -1119,7 +1259,12 @@ fn init_engine_with_opts(
   eng.hook_cfg_busy = false
   eng.ring_head = 0
   eng.ring_min_id = 0
+  eng.ring_last_id = 0
+  eng.ring_unordered_until_id = 0
+  eng.pending_event_floor = 0
+  eng.pending_event_batches = 0
   eng.worker_lock = sync.mutex()
+  eng.shutting_down = false
   eng.term_lock = sync.mutex()
   eng.term_cond = sync.condition()
   eng.term_seq = 0
@@ -1130,6 +1275,7 @@ fn init_engine_with_opts(
   eng.sched_wake_seq = 0
   eng.last_event_id = query_max_event_id(eng)
   eng.sync_version = query_sync_version_db(eng)
+  init_duet_state_dir()
   return eng
 }
 
@@ -1205,7 +1351,55 @@ fn next_event_id(eng: *Engine) i64 {
   return id
 }
 
+fn visible_event_head_locked(eng: *Engine) i64 {
+  if eng.pending_event_batches > 0 && eng.pending_event_floor > 0 {
+    floor_prev := eng.pending_event_floor - 1
+    if floor_prev < eng.last_event_id { return floor_prev }
+  }
+  return eng.last_event_id
+}
+
+fn reserve_event_id_batch(eng: *Engine, count: usize) i64 {
+  if count == 0 { return 0 }
+  sync.lock(&eng.lock)
+  base_id := eng.last_event_id
+  eng.last_event_id += #cast(i64, count)
+  first_id := base_id + 1
+  if eng.pending_event_batches == 0 || first_id < eng.pending_event_floor {
+    eng.pending_event_floor = first_id
+  }
+  eng.pending_event_batches += 1
+  sync.unlock(&eng.lock)
+  return base_id
+}
+
+fn release_event_id_batch_locked(eng: *Engine) {
+  if eng.pending_event_batches > 0 {
+    eng.pending_event_batches -= 1
+  }
+  if eng.pending_event_batches == 0 {
+    eng.pending_event_floor = 0
+  }
+}
+
+fn abort_event_id_batch(eng: *Engine) {
+  sync.lock(&eng.lock)
+  release_event_id_batch_locked(eng)
+  sync.condition_broadcast(&eng.event_cond)
+  sync.unlock(&eng.lock)
+}
+
 fn close_engine(eng: *Engine) {
+  sync.lock(&eng.worker_lock)
+  eng.shutting_down = true
+  for *nw in eng.notify_workers[..] {
+    if nw.active && nw.child != nil {
+      process.terminate_tree(nw.child) catch {
+        process.terminate(nw.child) catch {}
+      }
+    }
+  }
+  sync.unlock(&eng.worker_lock)
   sync.lock(&eng.lock)
   for *c in eng.coordinators[..] {
     if c.needs_join && c.tmem.thread != nil {
@@ -1240,16 +1434,19 @@ fn close_engine(eng: *Engine) {
     p.* = .{}
   }
   for *nw in eng.notify_workers[..] {
-    if !nw.active && nw.needs_join && nw.tmem.thread != nil {
+    if nw.active && nw.child != nil {
+      process.terminate_tree(nw.child) catch {
+        process.terminate(nw.child) catch {}
+      }
+    }
+    if nw.needs_join && nw.tmem.thread != nil {
       nw.needs_join = false
       sync.unlock(&eng.worker_lock)
       posix.join(nw.tmem.thread) catch {}
       sync.lock(&eng.worker_lock)
       nw.tmem.thread = nil
     }
-    if !nw.active {
-      nw.* = .{}
-    }
+    nw.* = .{}
   }
   sync.unlock(&eng.worker_lock)
   flush_pending_thoughts(eng, "")
@@ -1267,6 +1464,10 @@ fn close_engine(eng: *Engine) {
   shutdown_all_terminals(eng)
   for *ts in eng.terminals[..] {
     ts.* = .{}
+  }
+  for *cs in eng.stmt_cache[..] {
+    sqlite.finalize(&cs.stmt)
+    cs.in_use = false
   }
   sqlite.close(eng.db)
 }
@@ -1508,6 +1709,15 @@ fn tb_str(tb: *TextBuf, s: str) str {
 }
 
 fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind: str, text: str, ts: i64) {
+  // Preserve strict monotonicity in the in-memory ring buffer. If an out-of-order ID arrives
+  // (e.g. an imported transaction that reserved event IDs before a concurrent emit_event), record
+  // the high-water mark so SSE reads below it fall back to SQLite without corrupting ring order.
+  if eng.ring_head > 0 && id <= eng.ring_last_id {
+    if eng.ring_last_id > eng.ring_unordered_until_id {
+      eng.ring_unordered_until_id = eng.ring_last_id
+    }
+    return
+  }
   idx := eng.ring_head % EventRingCap
   half := idx / EventRingHalf
   slot := idx % EventRingHalf
@@ -1560,6 +1770,7 @@ fn push_event_ring_locked(eng: *Engine, id: i64, run_id: str, step_id: str, kind
   if eng.ring_head == 0 {
     eng.ring_min_id = id
   }
+  eng.ring_last_id = id
   eng.ring_head += 1
 }
 
@@ -1613,8 +1824,9 @@ fn write_flushed_thoughts_db_locked(eng: *Engine, items: []const FlushedThought)
   if use_tx {
     sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { use_tx = false }
   }
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtFlushThoughtInsert,
     "INSERT OR REPLACE INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, 'thought', ?4, ?5)",
   ) catch {
     if use_tx {
@@ -1622,10 +1834,9 @@ fn write_flushed_thoughts_db_locked(eng: *Engine, items: []const FlushedThought)
     }
     return
   }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
+  defer eng_stmt_release(eng, &acq)
   for item in items {
-    sqlite.run(&stmt, item.id, item.run_id, item.step_id, item.text, item.ts) catch {}
+    sqlite.run(&acq.stmt, item.id, item.run_id, item.step_id, item.text, item.ts) catch {}
   }
   if use_tx {
     sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
@@ -1913,35 +2124,32 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
 
   // Keep at most 1 row for high-frequency sync notifications so SQLite never accumulates noise rows.
   if kind == "run_synced" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch (.{})
-    if p_del.statement.handle != nil {
-      s_del := p_del.statement
-      sqlite.run(&s_del, run_id) catch {}
-      sqlite.finalize(&s_del)
+    a_del := eng_stmt_acquire(eng, StmtEmitDelRunSynced, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch (.{})
+    if a_del.stmt.handle != nil {
+      sqlite.run(&a_del.stmt, run_id) catch {}
+      eng_stmt_release(eng, &a_del)
     }
   } else if kind == "sync_state" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE kind = 'sync_state'") catch (.{})
-    if p_del.statement.handle != nil {
-      s_del := p_del.statement
-      sqlite.run(&s_del) catch {}
-      sqlite.finalize(&s_del)
+    a_del := eng_stmt_acquire(eng, StmtEmitDelSyncState, "DELETE FROM events WHERE kind = 'sync_state'") catch (.{})
+    if a_del.stmt.handle != nil {
+      sqlite.run(&a_del.stmt) catch {}
+      eng_stmt_release(eng, &a_del)
     }
   } else if kind == "queued_updated" {
-    p_del := sq_prepare(eng.db, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch (.{})
-    if p_del.statement.handle != nil {
-      s_del := p_del.statement
-      sqlite.run(&s_del, run_id) catch {}
-      sqlite.finalize(&s_del)
+    a_del := eng_stmt_acquire(eng, StmtEmitDelQueued, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch (.{})
+    if a_del.stmt.handle != nil {
+      sqlite.run(&a_del.stmt, run_id) catch {}
+      eng_stmt_release(eng, &a_del)
     }
   }
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtEmitInsert,
     "INSERT INTO events(id, run_id, step_id, kind, text, ts) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
   ) catch {
     return
   }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
+  defer eng_stmt_release(eng, &acq)
 
   sync.lock(&eng.lock)
   id := eng.last_event_id + 1
@@ -1952,7 +2160,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   sync.condition_broadcast(&eng.coord_cond)
   sync.unlock(&eng.lock)
 
-  sqlite.run(&stmt, id, run_id, step_id, kind, text, ts) catch {}
+  sqlite.run(&acq.stmt, id, run_id, step_id, kind, text, ts) catch {}
 }
 
 fn derive_auto_title(prompt: str, workflow_name: str) str in region {
@@ -2131,16 +2339,16 @@ fn update_run_status(eng: *Engine, run_id: str, status: str, err_text: str, fini
   fin: i64 = 0
   if finished { fin = now }
   sqlite.checkout(&eng.db_gate)
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtUpdateRunStatus,
     "UPDATE runs SET status = ?1, error = ?2, updated_at = ?3, finished_at = CASE WHEN ?4 > 0 THEN ?4 ELSE finished_at END WHERE id = ?5",
   ) catch {
     sqlite.checkin(&eng.db_gate)
     return
   }
-  stmt := prep.statement
-  sqlite.run(&stmt, status, err_text, now, fin, run_id) catch {}
-  sqlite.finalize(&stmt)
+  sqlite.run(&acq.stmt, status, err_text, now, fin, run_id) catch {}
+  eng_stmt_release(eng, &acq)
   sqlite.checkin(&eng.db_gate)
   notify_events(eng)
 }
@@ -2179,8 +2387,9 @@ fn update_step_state(
   fi: i64 = 0
   if mark_finish { fi = now }
   sqlite.checkout(&eng.db_gate)
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtUpdateStepState,
     `UPDATE run_steps SET
       status = ?1,
       attempt = ?2,
@@ -2193,23 +2402,22 @@ fn update_step_state(
     sqlite.checkin(&eng.db_gate)
     return
   }
-  stmt := prep.statement
-  sqlite.run(&stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
-  sqlite.finalize(&stmt)
+  sqlite.run(&acq.stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
+  eng_stmt_release(eng, &acq)
   // Once a step finishes, flush any buffered thoughts and prune transient streaming chunk rows.
   if status == "completed" || status == "failed" || status == "cancelled" || status == "rejected" {
     flush_pending_thoughts_with_db(eng, run_id, 0, now)
-    p_clean := sq_prepare(
-      eng.db,
+    a_clean := eng_stmt_acquire(
+      eng,
+      StmtCleanStepChunks,
       "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
     ) catch {
       sqlite.checkin(&eng.db_gate)
       notify_events(eng)
       return
     }
-    s_clean := p_clean.statement
-    sqlite.run(&s_clean, run_id, step_id) catch {}
-    sqlite.finalize(&s_clean)
+    sqlite.run(&a_clean.stmt, run_id, step_id) catch {}
+    eng_stmt_release(eng, &a_clean)
   }
   sqlite.checkin(&eng.db_gate)
   notify_events(eng)
@@ -2805,8 +3013,9 @@ fn read_event_row(stmt: *sqlite.Statement) EventRecord in region {
 fn get_run(eng: *Engine, run_id: str) RunRecord!io.IoErr in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := try sq_prepare(
-    eng.db,
+  acq := try eng_stmt_acquire(
+    eng,
+    StmtGetRun,
     `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
@@ -2818,10 +3027,9 @@ fn get_run(eng: *Engine, run_id: str) RunRecord!io.IoErr in region {
             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs WHERE id = ?1`,
   )
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  if !(try sqlite.first(&stmt, run_id)) { fail .NotFound }
-  return read_run_row(&stmt)
+  defer eng_stmt_release(eng, &acq)
+  if !(try sqlite.first(&acq.stmt, run_id)) { fail .NotFound }
+  return read_run_row(&acq.stmt)
 }
 
 fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
@@ -2832,8 +3040,9 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   rows: [..]RunRecord
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtListRuns,
     `SELECT id, workspace, workflow_name, title, SUBSTR(prompt, 1, 160), status, cwd, session_id, archived,
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
@@ -2845,13 +3054,11 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs ORDER BY pinned DESC, created_at DESC LIMIT ?1`,
   ) catch { return rows[..] }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, limit) catch { return rows[..] }
-  defer sqlite.done(&stmt)
+  defer eng_stmt_release(eng, &acq)
+  sqlite.query(&acq.stmt, limit) catch { return rows[..] }
   max_take := #cast(usize, limit)
-  for (sqlite.next(&stmt) catch false) && rows.len < max_take {
-    #push(&rows, read_run_row(&stmt))
+  for (sqlite.next(&acq.stmt) catch false) && rows.len < max_take {
+    #push(&rows, read_run_row(&acq.stmt))
   }
   return rows[..]
 }
@@ -2859,11 +3066,10 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
 fn runs_list_etag(eng: *Engine, limit: i64) str in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(eng.db, "SELECT gen FROM runs_etag_meta WHERE id = 1") catch { return "" }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  if !(sqlite.first(&stmt) catch false) { return "" }
-  gen := sqlite.integer(&stmt, 0)
+  acq := eng_stmt_acquire(eng, StmtRunsListEtag, "SELECT gen FROM runs_etag_meta WHERE id = 1") catch { return "" }
+  defer eng_stmt_release(eng, &acq)
+  if !(sqlite.first(&acq.stmt) catch false) { return "" }
+  gen := sqlite.integer(&acq.stmt, 0)
   return strings.format("W/\"{}-{}\"", limit, gen)
 }
 
@@ -2871,8 +3077,9 @@ fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   rows: [..]RunRecord
-  prep := sq_prepare(
-    eng.db,
+  acq := eng_stmt_acquire(
+    eng,
+    StmtListChildRuns,
     `SELECT id, workspace, workflow_name, title, prompt, status, cwd, session_id, archived,
             pinned, settled_at, settle_note,
             parent_run_id, thread_kind, role, worktree_path, worktree_branch, vcs_kind, effort, interaction_mode,
@@ -2884,12 +3091,10 @@ fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {
             COALESCE(cache_read_tokens, 0), COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0)
      FROM runs WHERE parent_run_id = ?1 ORDER BY created_at ASC`,
   ) catch { return rows[..] }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.query(&stmt, parent_id) catch { return rows[..] }
-  defer sqlite.done(&stmt)
-  for sqlite.next(&stmt) catch false {
-    #push(&rows, read_run_row(&stmt))
+  defer eng_stmt_release(eng, &acq)
+  sqlite.query(&acq.stmt, parent_id) catch { return rows[..] }
+  for sqlite.next(&acq.stmt) catch false {
+    #push(&rows, read_run_row(&acq.stmt))
   }
   return rows[..]
 }
@@ -2898,6 +3103,7 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   rows: [..]StepRecord
+  slot := StmtGetRunSteps
   sql := `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
             command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
             started_at, finished_at, seq
@@ -2905,6 +3111,7 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
      WHERE run_id = ?1
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, rowid ASC`
   if tail_limit > 0 {
+    slot = StmtGetRunStepsTail
     sql = `SELECT run_id, step_id, title, kind, provider, model, needs_json, prompt, system_prompt,
             command, status, approval_required, approved, retry_max, attempt, output, diff_snapshot, op_id, error,
             started_at, finished_at, seq
@@ -2919,17 +3126,15 @@ fn get_run_steps_common(eng: *Engine, run_id: str, tail_limit: i64) []StepRecord
      )
      ORDER BY CASE WHEN started_at > 0 THEN started_at ELSE 9223372036854775807 END ASC, seq ASC, _rid ASC`
   }
-  prep := sq_prepare(eng.db, sql) catch { return rows[..] }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
+  acq := eng_stmt_acquire(eng, slot, sql) catch { return rows[..] }
+  defer eng_stmt_release(eng, &acq)
   if tail_limit > 0 {
-    sqlite.query(&stmt, run_id, tail_limit) catch { return rows[..] }
+    sqlite.query(&acq.stmt, run_id, tail_limit) catch { return rows[..] }
   } else {
-    sqlite.query(&stmt, run_id) catch { return rows[..] }
+    sqlite.query(&acq.stmt, run_id) catch { return rows[..] }
   }
-  defer sqlite.done(&stmt)
-  for sqlite.next(&stmt) catch false {
-    #push(&rows, read_step_row(&stmt))
+  for sqlite.next(&acq.stmt) catch false {
+    #push(&rows, read_step_row(&acq.stmt))
   }
   return rows[..]
 }
@@ -2941,12 +3146,11 @@ fn get_run_steps(eng: *Engine, run_id: str) []StepRecord in region {
 fn count_run_steps(eng: *Engine, run_id: str) i64 {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(eng.db, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
+  acq := eng_stmt_acquire(eng, StmtCountRunSteps, "SELECT COUNT(*) FROM run_steps WHERE run_id = ?1") catch {
     return 0
   }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  if sqlite.first(&stmt, run_id) catch false { return sqlite.integer(&stmt, 0) }
+  defer eng_stmt_release(eng, &acq)
+  if sqlite.first(&acq.stmt, run_id) catch false { return sqlite.integer(&acq.stmt, 0) }
   return 0
 }
 
@@ -2965,8 +3169,10 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
   max_take := #cast(usize, limit)
   if max_take > 4096 { max_take = 4096 }
   rows: [..]EventRecord
+  slot := StmtGetRunEventsAfter
   sql := "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3"
   if after_id == 0 {
+    slot = StmtGetRunEventsAll
     sql = `SELECT id, run_id, step_id, kind, text, ts FROM (
        SELECT id, run_id, step_id, kind, text, ts
        FROM events
@@ -2975,17 +3181,15 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
        LIMIT ?2
      ) ORDER BY id ASC`
   }
-  prep := sq_prepare(eng.db, sql) catch { return rows[..] }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
+  acq := eng_stmt_acquire(eng, slot, sql) catch { return rows[..] }
+  defer eng_stmt_release(eng, &acq)
   if after_id == 0 {
-    sqlite.query(&stmt, run_id, #cast(i64, max_take)) catch { return rows[..] }
+    sqlite.query(&acq.stmt, run_id, #cast(i64, max_take)) catch { return rows[..] }
   } else {
-    sqlite.query(&stmt, run_id, after_id, #cast(i64, max_take)) catch { return rows[..] }
+    sqlite.query(&acq.stmt, run_id, after_id, #cast(i64, max_take)) catch { return rows[..] }
   }
-  defer sqlite.done(&stmt)
-  for (sqlite.next(&stmt) catch false) && rows.len < max_take {
-    #push(&rows, read_event_row(&stmt))
+  for (sqlite.next(&acq.stmt) catch false) && rows.len < max_take {
+    #push(&rows, read_event_row(&acq.stmt))
   }
   return rows[..]
 }
@@ -2993,6 +3197,7 @@ fn get_run_events(eng: *Engine, run_id: str, after_id: i64, limit: i64) []EventR
 fn ring_read_after_into_locked(
   eng: *Engine,
   after_id: i64,
+  max_id: i64,
   limit: i64,
   rows: []EventRecord,
   tb: *TextBuf,
@@ -3017,7 +3222,7 @@ fn ring_read_after_into_locked(
   first_id := eng.ring_halves[first_pos / EventRingHalf].items[first_pos % EventRingHalf].id
   last_pos := (start + valid - 1) % EventRingCap
   last_id := eng.ring_halves[last_pos / EventRingHalf].items[last_pos % EventRingHalf].id
-  if after_id >= last_id {
+  if after_id >= last_id || (max_id > 0 && first_id > max_id) {
     out_total.* = 0
     out_complete.* = 0
     return 0
@@ -3043,6 +3248,7 @@ fn ring_read_after_into_locked(
     rh := &eng.ring_halves[pos / EventRingHalf]
     slot := pos % EventRingHalf
     item := &rh.items[slot]
+    if max_id > 0 && item.id > max_id { break }
     if item.id > after_id {
       seen += 1
       k_static := intern_event_kind(item.kind)
@@ -3076,6 +3282,7 @@ fn ring_read_after_into_locked(
 fn ring_read_after_attempt(
   eng: *Engine,
   after_id: i64,
+  max_id: i64,
   limit: i64,
   rcap: usize,
   tcap: usize,
@@ -3092,12 +3299,15 @@ fn ring_read_after_attempt(
   complete: usize = 0
   wrapped := false
   sync.lock(&eng.lock)
-  if check_wrap && eng.ring_min_id > 0 && after_id + 1 < eng.ring_min_id {
+  if check_wrap &&
+    ((eng.ring_min_id > 0 && after_id + 1 < eng.ring_min_id) ||
+      (eng.ring_unordered_until_id > 0 && after_id < eng.ring_unordered_until_id))
+  {
     wrapped = true
   }
   got: usize = 0
   if !wrapped {
-    got = ring_read_after_into_locked(eng, after_id, limit, rows, &tb, &total, &complete)
+    got = ring_read_after_into_locked(eng, after_id, max_id, limit, rows, &tb, &total, &complete)
   }
   sync.unlock(&eng.lock)
   out_total.* = total
@@ -3118,6 +3328,7 @@ fn ring_read_after_attempt(
 fn ring_read_after_checked(
   eng: *Engine,
   after_id: i64,
+  max_id: i64,
   limit: i64,
   check_wrap: bool,
   out_fallback: *bool,
@@ -3134,7 +3345,7 @@ fn ring_read_after_checked(
   total: usize = 0
   need: usize = 0
   wrapped := false
-  res1 := ring_read_after_attempt(eng, after_id, limit, rcap, tcap, false, check_wrap, &total, &need, &wrapped)
+  res1 := ring_read_after_attempt(eng, after_id, max_id, limit, rcap, tcap, false, check_wrap, &total, &need, &wrapped)
   if wrapped {
     out_fallback.* = true
     return res1
@@ -3148,7 +3359,7 @@ fn ring_read_after_checked(
   if need > tcap {
     tcap2 = need + 2048
   }
-  res2 := ring_read_after_attempt(eng, after_id, limit, rcap2, tcap2, false, check_wrap, &total, &need, &wrapped)
+  res2 := ring_read_after_attempt(eng, after_id, max_id, limit, rcap2, tcap2, false, check_wrap, &total, &need, &wrapped)
   if wrapped {
     out_fallback.* = true
     return res2
@@ -3162,7 +3373,7 @@ fn ring_read_after_checked(
   if need > tcap2 {
     tcap3 = need + 8192
   }
-  res3 := ring_read_after_attempt(eng, after_id, limit, rcap3, tcap3, false, check_wrap, &total, &need, &wrapped)
+  res3 := ring_read_after_attempt(eng, after_id, max_id, limit, rcap3, tcap3, false, check_wrap, &total, &need, &wrapped)
   if wrapped {
     out_fallback.* = true
     return res3
@@ -3176,7 +3387,7 @@ fn ring_read_after_checked(
   if need > tcap3 {
     tcap4 = need + 32768
   }
-  res4 := ring_read_after_attempt(eng, after_id, limit, rcap4, tcap4, true, check_wrap, &total, &need, &wrapped)
+  res4 := ring_read_after_attempt(eng, after_id, max_id, limit, rcap4, tcap4, true, check_wrap, &total, &need, &wrapped)
   if wrapped || (total > 0 && res4.len == 0) {
     out_fallback.* = true
   }
@@ -3185,7 +3396,34 @@ fn ring_read_after_checked(
 
 fn ring_read_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
   fb := false
-  return ring_read_after_checked(eng, after_id, limit, false, &fb)
+  return ring_read_after_checked(eng, after_id, 0, limit, false, &fb)
+}
+
+fn ring_read_after_bounded(eng: *Engine, after_id: i64, max_id: i64, limit: i64) []EventRecord in region {
+  fb := false
+  return ring_read_after_checked(eng, after_id, max_id, limit, false, &fb)
+}
+
+fn merge_event_slices(db_rows: []EventRecord, ring_rows: []EventRecord, limit: usize) []EventRecord in region {
+  if ring_rows.len == 0 { return db_rows }
+  if db_rows.len == 0 { return ring_rows }
+  merged: [..]EventRecord
+  di: usize = 0
+  ri: usize = 0
+  for merged.len < limit && (di < db_rows.len || ri < ring_rows.len) {
+    if di < db_rows.len && (ri >= ring_rows.len || db_rows[di].id < ring_rows[ri].id) {
+      #push(&merged, db_rows[di])
+      di += 1
+    } else if ri < ring_rows.len && (di >= db_rows.len || ring_rows[ri].id < db_rows[di].id) {
+      #push(&merged, ring_rows[ri])
+      ri += 1
+    } else {
+      #push(&merged, db_rows[di])
+      di += 1
+      ri += 1
+    }
+  }
+  return merged[..]
 }
 
 fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in region {
@@ -3194,60 +3432,64 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
     return empty
   }
   sync.lock(&eng.lock)
-  last_id := eng.last_event_id
+  last_id := visible_event_head_locked(eng)
   ring_min := eng.ring_min_id
+  unordered_until := eng.ring_unordered_until_id
   sync.unlock(&eng.lock)
   if after_id >= last_id {
     empty: []EventRecord
     return empty
   }
   // Fast path: serve live SSE stream directly from the in-memory ring buffer (0 SQLite queries!).
-  // If the ring wrapped or overflowed with 0 complete events, fall back to SQLite so events are never dropped.
-  if ring_min > 0 && after_id + 1 >= ring_min {
+  // If the ring wrapped, observed out-of-order import IDs, or overflowed with 0 complete events,
+  // fall back to SQLite merged with the ring so neither imported rows nor RAM-only chunks are dropped.
+  if ring_min > 0 && after_id + 1 >= ring_min && (unordered_until == 0 || after_id >= unordered_until) {
     need_sqlite := false
-    ring_rows := ring_read_after_checked(eng, after_id, limit, true, &need_sqlite)
+    ring_rows := ring_read_after_checked(eng, after_id, last_id, limit, true, &need_sqlite)
     if !need_sqlite { return ring_rows }
   }
 
   sqlite.checkout(&eng.db_gate)
   flush_pending_thoughts_with_db(eng, "", 0, unix_ms())
-  prep := sq_prepare(
-    eng.db,
-    "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+  acq := eng_stmt_acquire(
+    eng,
+    StmtGetEventsAfter,
+    "SELECT id, run_id, step_id, kind, text, ts FROM events WHERE id > ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3",
   ) catch {
     sqlite.checkin(&eng.db_gate)
-    return ring_read_after(eng, after_id, limit)
+    return ring_read_after_bounded(eng, after_id, last_id, limit)
   }
-  stmt := prep.statement
   q_ok := true
-  sqlite.query(&stmt, after_id, limit) catch { q_ok = false }
+  sqlite.query(&acq.stmt, after_id, last_id, limit) catch { q_ok = false }
   if !q_ok {
-    sqlite.finalize(&stmt)
+    eng_stmt_release(eng, &acq)
     sqlite.checkin(&eng.db_gate)
-    return ring_read_after(eng, after_id, limit)
+    return ring_read_after_bounded(eng, after_id, last_id, limit)
   }
   cap: usize = #cast(usize, limit)
   avail := #cast(usize, last_id - after_id)
   if avail < cap { cap = avail }
   rows: [..]EventRecord
-  for (sqlite.next(&stmt) catch false) && rows.len < cap {
-    #push(&rows, read_event_row(&stmt))
+  for (sqlite.next(&acq.stmt) catch false) && rows.len < cap {
+    #push(&rows, read_event_row(&acq.stmt))
   }
-  sqlite.done(&stmt)
-  sqlite.finalize(&stmt)
+  eng_stmt_release(eng, &acq)
   sqlite.checkin(&eng.db_gate)
-  if rows.len == 0 { return ring_read_after(eng, after_id, limit) }
-  return rows[..]
+  // Merge in-memory ring events (e.g., RAM-only "chunk" / un-flushed "thought" deltas)
+  // in (after_id, last_id] so SQLite fallback never silently skips live streaming chunks.
+  ring_extra := ring_read_after_bounded(eng, after_id, last_id, limit)
+  if rows.len == 0 { return ring_extra }
+  if ring_extra.len == 0 { return rows[..] }
+  return merge_event_slices(rows[..], ring_extra, #cast(usize, limit))
 }
 
 fn is_run_cancelled(eng: *Engine, run_id: str) bool {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(eng.db, "SELECT status FROM runs WHERE id = ?1") catch { return false }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  if !(sqlite.first(&stmt, run_id) catch false) { return false }
-  return strings.from_bytes(sqlite.bytes(&stmt, 0)) == "cancelled"
+  acq := eng_stmt_acquire(eng, StmtIsRunCancelled, "SELECT status FROM runs WHERE id = ?1") catch { return false }
+  defer eng_stmt_release(eng, &acq)
+  if !(sqlite.first(&acq.stmt, run_id) catch false) { return true }
+  return strings.from_bytes(sqlite.bytes(&acq.stmt, 0)) == "cancelled"
 }
 
 // ============================================================
@@ -3260,7 +3502,17 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
   prep := sq_prepare(
     eng.db,
     `SELECT id, name, workspace, workflow, provider, model, prompt, cwd,
-            interval_mins, enabled, last_run_at, next_run_at, created_at, COALESCE(schedule_type, 'interval')
+            interval_mins, enabled, last_run_at, next_run_at, created_at,
+            COALESCE(schedule_type, 'interval'),
+            COALESCE(weekdays, ''),
+            COALESCE(run_at, ''),
+            COALESCE(gate_script, ''),
+            COALESCE(thread_mode, 'new'),
+            COALESCE(target_run_id, ''),
+            COALESCE(workspace_mode, 'checkout'),
+            COALESCE(webhook_filter, ''),
+            COALESCE(coalesce_secs, 0),
+            length(COALESCE(webhook_secret, '')) > 0
      FROM schedules ORDER BY created_at DESC`,
   ) catch { return rows[..] }
   stmt := prep.statement
@@ -3283,6 +3535,15 @@ fn list_schedules(eng: *Engine) []ScheduleRecord in region {
       next_run_at: sqlite.integer(&stmt, 11),
       created_at: sqlite.integer(&stmt, 12),
       schedule_type: sq_text(&stmt, 13),
+      weekdays: sq_text(&stmt, 14),
+      run_at: sq_text(&stmt, 15),
+      gate_script: sq_text(&stmt, 16),
+      thread_mode: sq_text(&stmt, 17),
+      target_run_id: sq_text(&stmt, 18),
+      workspace_mode: sq_text(&stmt, 19),
+      webhook_filter: sq_text(&stmt, 20),
+      coalesce_secs: sqlite.integer(&stmt, 21),
+      has_webhook_secret: sqlite.integer(&stmt, 22) != 0,
     })
   }
   return rows[..]
@@ -3814,14 +4075,14 @@ fn bool_str(b: bool) str {
 }
 
 fn save_app_settings(eng: *Engine, s: *const AppSettings) {
-  _ = secret_write("telegram_bot_token", s.telegram_bot_token, "")
-  _ = secret_write("discord_webhook_url", s.discord_webhook_url, "")
-  _ = secret_write("github_token", s.github_token, "")
-  _ = secret_write("linear_api_key", s.linear_api_key, "")
-  _ = secret_write("gitlab_token", s.gitlab_token, "")
-  _ = secret_write("jira_token", s.jira_token, "")
-  _ = secret_write("discord_bot_token", s.discord_bot_token, "")
-  _ = secret_write("webhook_trigger_secret", s.webhook_trigger_secret, "")
+  tg_tok_ok := secret_write("telegram_bot_token", s.telegram_bot_token, "")
+  dc_wh_ok := secret_write("discord_webhook_url", s.discord_webhook_url, "")
+  gh_tok_ok := secret_write("github_token", s.github_token, "")
+  lin_key_ok := secret_write("linear_api_key", s.linear_api_key, "")
+  gl_tok_ok := secret_write("gitlab_token", s.gitlab_token, "")
+  jira_tok_ok := secret_write("jira_token", s.jira_token, "")
+  dc_bot_ok := secret_write("discord_bot_token", s.discord_bot_token, "")
+  wh_sec_ok := secret_write("webhook_trigger_secret", s.webhook_trigger_secret, "")
 
   wh_label := strings.trim(s.webhook_trigger_label)
   if wh_label.len == 0 { wh_label = "duet" }
@@ -3868,22 +4129,38 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "system_prompt", s.system_prompt, now) catch {}
   sqlite.run(&stmt, "post_edit_hook", s.post_edit_hook, now) catch {}
   sqlite.run(&stmt, "auto_audit_conductor", bool_str(s.auto_audit_conductor), now) catch {}
-  sqlite.run(&stmt, "telegram_bot_token", "", now) catch {}
+  if tg_tok_ok {
+    sqlite.run(&stmt, "telegram_bot_token", "", now) catch {}
+  }
   sqlite.run(&stmt, "telegram_chat_id", s.telegram_chat_id, now) catch {}
-  sqlite.run(&stmt, "discord_webhook_url", "", now) catch {}
-  sqlite.run(&stmt, "github_token", "", now) catch {}
+  if dc_wh_ok {
+    sqlite.run(&stmt, "discord_webhook_url", "", now) catch {}
+  }
+  if gh_tok_ok {
+    sqlite.run(&stmt, "github_token", "", now) catch {}
+  }
   sqlite.run(&stmt, "github_repos", s.github_repos, now) catch {}
-  sqlite.run(&stmt, "linear_api_key", "", now) catch {}
+  if lin_key_ok {
+    sqlite.run(&stmt, "linear_api_key", "", now) catch {}
+  }
   sqlite.run(&stmt, "linear_team_key", s.linear_team_key, now) catch {}
   sqlite.run(&stmt, "gitlab_url", s.gitlab_url, now) catch {}
-  sqlite.run(&stmt, "gitlab_token", "", now) catch {}
+  if gl_tok_ok {
+    sqlite.run(&stmt, "gitlab_token", "", now) catch {}
+  }
   sqlite.run(&stmt, "jira_url", s.jira_url, now) catch {}
   sqlite.run(&stmt, "jira_email", s.jira_email, now) catch {}
-  sqlite.run(&stmt, "jira_token", "", now) catch {}
+  if jira_tok_ok {
+    sqlite.run(&stmt, "jira_token", "", now) catch {}
+  }
   sqlite.run(&stmt, "hidden_providers", s.hidden_providers, now) catch {}
-  sqlite.run(&stmt, "discord_bot_token", "", now) catch {}
+  if dc_bot_ok {
+    sqlite.run(&stmt, "discord_bot_token", "", now) catch {}
+  }
   sqlite.run(&stmt, "discord_channel_id", s.discord_channel_id, now) catch {}
-  sqlite.run(&stmt, "webhook_trigger_secret", "", now) catch {}
+  if wh_sec_ok {
+    sqlite.run(&stmt, "webhook_trigger_secret", "", now) catch {}
+  }
   sqlite.run(&stmt, "webhook_trigger_label", wh_label, now) catch {}
   if perm_policy.len > 0 {
     sqlite.run(&stmt, "permission_policy", perm_policy, now) catch {}

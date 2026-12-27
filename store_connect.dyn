@@ -180,35 +180,46 @@ fn claim_pairing_code_db(
     sqlite.checkout(&eng.db_gate)
     defer sqlite.checkin(&eng.db_gate)
 
-    prep := sq_prepare(
-      eng.db,
-      "SELECT code FROM pairing_codes WHERE upper(code) = upper(?1) AND used = 0 AND expires_at > ?2 LIMIT 1",
-    ) catch { return false }
-    stmt := prep.statement
-    sqlite.query(&stmt, code, now) catch {
-      sqlite.finalize(&stmt)
-      return false
-    }
-    found := sqlite.next(&stmt) catch false
-    sqlite.done(&stmt)
-    sqlite.finalize(&stmt)
-    if !found { return false }
+    tx_buf: [64]u8
+    sq_execute(eng.db, "BEGIN IMMEDIATE;", tx_buf[..]) catch { return false }
 
-    p_upd := sq_prepare(eng.db, "UPDATE pairing_codes SET used = 1 WHERE upper(code) = upper(?1)") catch {
+    p_upd := sq_prepare(
+      eng.db,
+      "UPDATE pairing_codes SET used = 1 WHERE upper(code) = upper(?1) AND used = 0 AND expires_at > ?2",
+    ) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       return false
     }
     s_upd := p_upd.statement
-    sqlite.run(&s_upd, code) catch {}
+    upd_ok := true
+    sqlite.run(&s_upd, code, now) catch { upd_ok = false }
     sqlite.finalize(&s_upd)
+    if !upd_ok || sqlite.changes(eng.db) != 1 {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return false
+    }
 
     p_ins := sq_prepare(
       eng.db,
       `INSERT INTO paired_devices(id, name, platform, token, last_ip, created_at, last_seen_at, revoked)
        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)`,
-    ) catch { return false }
+    ) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return false
+    }
     s_ins := p_ins.statement
-    defer sqlite.finalize(&s_ins)
+    ins_ok := true
     sqlite.run(&s_ins, device_id, device_name, platform, stored_tok, peer_ip, now, now) catch {
+      ins_ok = false
+    }
+    sqlite.finalize(&s_ins)
+    if !ins_ok {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
+      return false
+    }
+
+    sq_execute(eng.db, "COMMIT;", tx_buf[..]) catch {
+      sq_execute(eng.db, "ROLLBACK;", tx_buf[..]) catch {}
       return false
     }
     return true
@@ -224,7 +235,7 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
     defer sqlite.checkin(&eng.db_gate)
     prep := sq_prepare(
       eng.db,
-      "SELECT id, token, last_seen_at, COALESCE(last_ip, '') FROM paired_devices WHERE (token = ?1 OR token = ?2) AND revoked = 0 LIMIT 1",
+      "SELECT id, token, last_seen_at, COALESCE(last_ip, '') FROM paired_devices WHERE (token = ?1 OR (token = ?2 AND token NOT LIKE 'sha256:%')) AND revoked = 0 LIMIT 1",
     ) catch { return false }
     stmt := prep.statement
     sqlite.query(&stmt, hashed, token) catch {
@@ -237,7 +248,13 @@ fn verify_device_token_db(eng: *Engine, token: str, peer_ip: str) bool {
     ip_changed := false
     if sqlite.next(&stmt) catch false {
       stored_tok := sq_text(&stmt, 1)
-      if constant_time_eq(stored_tok, hashed) || constant_time_eq(stored_tok, token) {
+      matched := false
+      if strings.starts_with(stored_tok, "sha256:") {
+        matched = constant_time_eq(stored_tok, hashed)
+      } else {
+        matched = constant_time_eq(stored_tok, token)
+      }
+      if matched {
         valid = true
         dev_id = sq_text(&stmt, 0)
         last_seen = sqlite.integer(&stmt, 2)
@@ -426,7 +443,7 @@ fn save_device_push_token_db(eng: *Engine, bearer_token: str, push_token: str) b
     defer sqlite.checkin(&eng.db_gate)
     prep := sq_prepare(
       eng.db,
-      "UPDATE paired_devices SET push_token = ?1 WHERE (token = ?2 OR token = ?3) AND revoked = 0",
+      "UPDATE paired_devices SET push_token = ?1 WHERE (token = ?2 OR (token = ?3 AND token NOT LIKE 'sha256:%')) AND revoked = 0",
     ) catch { return false }
     stmt := prep.statement
     defer sqlite.finalize(&stmt)

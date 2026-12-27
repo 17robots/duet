@@ -383,8 +383,13 @@ export function reconcileHostTerminalPanes(
   prev: Record<string, WorkspacePaneItem[]>,
   aliveTerminals: ReadonlyArray<{ id: string; cwd?: string; shell?: string }>,
   workspaceDirs: Record<string, string>,
+  ignoredTerminalIds?: ReadonlySet<string>,
 ): { next: Record<string, WorkspacePaneItem[]>; changed: boolean; prunedPaneIds: string[] } {
-  const aliveIds = new Set(aliveTerminals.map((t) => t.id));
+  const effectiveAlive =
+    ignoredTerminalIds && ignoredTerminalIds.size > 0
+      ? aliveTerminals.filter((t) => !ignoredTerminalIds.has(t.id))
+      : aliveTerminals;
+  const aliveIds = new Set(effectiveAlive.map((t) => t.id));
   const keptTerminalIds = new Set<string>();
   const prunedPaneIds: string[] = [];
   let changed = false;
@@ -410,7 +415,7 @@ export function reconcileHostTerminalPanes(
     }
   }
 
-  for (const t of aliveTerminals) {
+  for (const t of effectiveAlive) {
     if (keptTerminalIds.has(t.id)) continue;
     const ws =
       Object.entries(workspaceDirs).find(([, dir]) => dir && dir === t.cwd)?.[0] || "home";

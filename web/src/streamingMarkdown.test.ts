@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { stabilizeStreamingMarkdown } from "./streamingMarkdown";
+import { proseRawNeedsDomPass, stabilizeStreamingMarkdown } from "./streamingMarkdown";
 
 describe("stabilizeStreamingMarkdown", () => {
   test("closes unclosed bold and strikethrough spans on trailing line", () => {
@@ -26,5 +26,34 @@ describe("stabilizeStreamingMarkdown", () => {
   test("leaves completed lines and closed syntax unchanged", () => {
     const md = "First **line**\nSecond `code` and [ok](https://example.com)";
     expect(stabilizeStreamingMarkdown(md)).toBe(md);
+  });
+});
+
+describe("proseRawNeedsDomPass", () => {
+  test("triggers DOM pass for plain-text GitHub alert callouts", () => {
+    expect(proseRawNeedsDomPass("<blockquote>\n<p>[!NOTE]<br>Hello world</p>\n</blockquote>")).toBe(
+      true,
+    );
+    expect(
+      proseRawNeedsDomPass("<blockquote>\n<p>[!WARNING]\nWatch out for races</p>\n</blockquote>"),
+    ).toBe(true);
+    expect(
+      proseRawNeedsDomPass("<BLOCKQUOTE><p>[!CAUTION] Be careful</p></BLOCKQUOTE>"),
+    ).toBe(true);
+  });
+
+  test("keeps fast-path for ordinary plain paragraphs and regular blockquotes", () => {
+    expect(proseRawNeedsDomPass("<p>Just plain prose with <strong>bold</strong>.</p>")).toBe(false);
+    expect(proseRawNeedsDomPass("<blockquote><p>A normal quote without alert marker.</p></blockquote>")).toBe(
+      false,
+    );
+    expect(proseRawNeedsDomPass("<p>Literal [!NOTE] outside a blockquote</p>")).toBe(false);
+  });
+
+  test("still triggers DOM pass for links, code, tables, and tokens", () => {
+    expect(proseRawNeedsDomPass("<p>Check <code>foo</code></p>")).toBe(true);
+    expect(proseRawNeedsDomPass('<p><a href="https://example.com">link</a></p>')).toBe(true);
+    expect(proseRawNeedsDomPass("<p>plain</p>", true, false)).toBe(true);
+    expect(proseRawNeedsDomPass("<p>plain</p>", false, true)).toBe(true);
   });
 });

@@ -523,7 +523,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const saveWorkflow = async () => {
     if (saving()) return;
     const source = viewMode() === "dcf" ? rawDcf() : generatedDcf();
-    const name = slugifyId(wfName(), "custom-workflow");
+    const name = viewMode() === "dcf" ? "" : slugifyId(wfName(), "custom-workflow");
     if (steps().length === 0 && viewMode() === "visual") {
       setStatus({ ok: false, text: "Add at least one step before saving." });
       return;
@@ -554,7 +554,8 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
 
   const deleteCurrentWorkflow = async () => {
     if (!originalFile() || deleting()) return;
-    const targetName = loadedWorkflowName() || wfName();
+    const fileBase = originalFile().trim().replace(/^.*[\\/]/, "").replace(/\.dcf$/i, "").trim();
+    const targetName = fileBase || loadedWorkflowName() || wfName();
     if (!targetName) return;
     setDeleting(true);
     setConfirmDelete(false);

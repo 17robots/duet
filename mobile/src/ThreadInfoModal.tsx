@@ -193,7 +193,7 @@ export function ThreadInfoModal({
     if (!visible || prs.length === 0) return;
     let alive = true;
     for (const item of prs) {
-      if (!getCachedPr(host.id, item.pr)) {
+      if (!getCachedPr(host.id, item.pr, dir)) {
         void fetchPrInspectCached(host, item.pr, dir).then(() => {
           if (alive) setPrCacheTick((t) => t + 1);
         });
@@ -258,8 +258,8 @@ export function ThreadInfoModal({
 
   const selectedPrInfo: PrInspectResponse | null = useMemo(() => {
     void prCacheTick;
-    return selectedPr ? getCachedPr(host.id, selectedPr) : null;
-  }, [host.id, selectedPr, prCacheTick]);
+    return selectedPr ? getCachedPr(host.id, selectedPr, dir) : null;
+  }, [host.id, selectedPr, dir, prCacheTick]);
 
   // Auto-poll fast fetchPrInspectCached every 10s while checks_pending > 0
   const selectedHasPendingChecks = (selectedPrInfo?.checks_pending ?? 0) > 0;
@@ -275,14 +275,14 @@ export function ThreadInfoModal({
   const hasOverviewPendingPrs = useMemo(() => {
     void prCacheTick;
     if (!visible || selectedPr || prs.length === 0) return false;
-    return prs.some((item) => (getCachedPr(host.id, item.pr)?.checks_pending ?? 0) > 0);
-  }, [visible, selectedPr, prs, host.id, prCacheTick]);
+    return prs.some((item) => (getCachedPr(host.id, item.pr, dir)?.checks_pending ?? 0) > 0);
+  }, [visible, selectedPr, prs, host.id, dir, prCacheTick]);
 
   useEffect(() => {
     if (!visible || selectedPr || !hasOverviewPendingPrs || !appActive) return;
     const timer = setInterval(() => {
       for (const item of prs) {
-        if ((getCachedPr(host.id, item.pr)?.checks_pending ?? 0) > 0) {
+        if ((getCachedPr(host.id, item.pr, dir)?.checks_pending ?? 0) > 0) {
           void fetchPrInspectCached(host, item.pr, dir, { force: true });
         }
       }
@@ -1087,7 +1087,7 @@ export function ThreadInfoModal({
                 ) : (
                   prs.map((item) => {
                     void prCacheTick;
-                    const info = getCachedPr(host.id, item.pr);
+                    const info = getCachedPr(host.id, item.pr, dir);
                     const kind = prStateKind(info, item.pr.draftHint);
                     const chk = prChecksSummary(info);
                     const title = info?.title || item.pr.titleHint || `Pull Request #${item.pr.number}`;

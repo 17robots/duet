@@ -97,6 +97,11 @@ export function PrReviewView({
   const loadReqIdRef = useRef(0);
   const mountedRef = useRef(true);
   const rerunTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewedSavingRef = useRef<Record<string, boolean>>({});
+  const contextKey = `${host.id}\0${dir}\0${prNumber}`;
+  const contextKeyRef = useRef(contextKey);
+  contextKeyRef.current = contextKey;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -129,42 +134,76 @@ export function PrReviewView({
 
   const load = useCallback(async () => {
     const reqId = ++loadReqIdRef.current;
+    const reqCtx = contextKeyRef.current;
     setLoading(true);
     setErr("");
     try {
       const res = await duetApi.prFull(host, prNumber, dir);
-      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== loadReqIdRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) {
         setErr(res.error || "Could not load full PR review details");
       }
       setData(res);
     } catch (e) {
-      if (!mountedRef.current || reqId !== loadReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== loadReqIdRef.current || contextKeyRef.current !== reqCtx) return;
       setErr(e instanceof Error ? e.message : "Failed loading PR");
     } finally {
-      if (mountedRef.current && reqId === loadReqIdRef.current) setLoading(false);
+      if (mountedRef.current && reqId === loadReqIdRef.current && contextKeyRef.current === reqCtx) {
+        setLoading(false);
+      }
     }
   }, [host, prNumber, dir]);
 
+  // Immediately clear stale PR display, draft inputs, and pending timers whenever target PR context changes
   useEffect(() => {
-    setConfirmMerge(false);
-    setEditingMeta(false);
+    if (rerunTimerRef.current) {
+      clearTimeout(rerunTimerRef.current);
+      rerunTimerRef.current = null;
+    }
+    loadReqIdRef.current += 1;
+    viewedSavingRef.current = {};
+    setData(null);
+    setLoading(true);
+    setErr("");
     setStatusMsg("");
+    setBusyAction(null);
+    setViewedSaving({});
+    setReviewBody("");
+    setReplyOpenId(null);
+    setReplyBody("");
+    setLabelInput("");
+    setReviewerInput("");
+    setAssigneeInput("");
+    setEditingMeta(false);
+    setEditTitle("");
+    setEditBody("");
+    setConfirmMerge(false);
+    setInlinePath("");
+    setInlineLine("");
+    setInlineBody("");
+    setReactOpenId(null);
+  }, [host.id, dir, prNumber]);
+
+  useEffect(() => {
     void load();
   }, [load]);
 
   const handleRefreshAll = async () => {
     if (busyAction === "refresh") return;
+    const reqCtx = contextKeyRef.current;
     setBusyAction("refresh");
     try {
       await Promise.all(compactReviewOnly ? [load()] : [load(), refreshInspect(true)]);
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === "refresh" ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === "refresh" ? null : cur));
+      }
     }
   };
 
   const handleRerunFailed = async () => {
     if (busyAction) return;
+    const reqCtx = contextKeyRef.current;
     setBusyAction("rerun");
     setErr("");
     setStatusMsg("");
@@ -175,7 +214,7 @@ export function PrReviewView({
         number: String(prNumber),
         dir,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || "Rerun failed");
       else {
         const countSuffix =
@@ -187,13 +226,17 @@ export function PrReviewView({
         if (rerunTimerRef.current) clearTimeout(rerunTimerRef.current);
         rerunTimerRef.current = setTimeout(() => {
           rerunTimerRef.current = null;
-          if (mountedRef.current) void refreshInspect(true);
+          if (mountedRef.current && contextKeyRef.current === reqCtx) void refreshInspect(true);
         }, 1800);
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Rerun failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Rerun failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === "rerun" ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === "rerun" ? null : cur));
+      }
     }
   };
 
@@ -203,6 +246,7 @@ export function PrReviewView({
       setErr("Add a note explaining requested changes.");
       return;
     }
+    const reqCtx = contextKeyRef.current;
     const actionKey =
       event === "APPROVE" ? "approve" : event === "REQUEST_CHANGES" ? "request_changes" : "comment";
     setBusyAction(actionKey);
@@ -214,7 +258,7 @@ export function PrReviewView({
         event,
         body: reviewBody.trim(),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) {
         setErr(res.error || "Review failed");
       } else {
@@ -230,15 +274,20 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Review failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Review failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === actionKey ? null : cur));
+      }
     }
   };
 
   const handleReplyThread = async (threadId: string) => {
     const body = replyBody.trim();
     if (!body || busyAction) return;
+    const reqCtx = contextKeyRef.current;
     const actionKey = `reply:${threadId}`;
     setBusyAction(actionKey);
     setErr("");
@@ -248,7 +297,7 @@ export function PrReviewView({
         thread_id: threadId,
         body,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || "Reply failed");
       else {
         void Haptics.selectionAsync();
@@ -258,14 +307,19 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Reply failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Reply failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === actionKey ? null : cur));
+      }
     }
   };
 
   const handleToggleResolve = async (threadId: string, currentlyResolved: boolean) => {
     if (busyAction) return;
+    const reqCtx = contextKeyRef.current;
     const actionKey = `resolve:${threadId}`;
     setBusyAction(actionKey);
     setErr("");
@@ -275,21 +329,26 @@ export function PrReviewView({
         thread_id: threadId,
         resolved: !currentlyResolved,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || "Could not update thread");
       else {
         void Haptics.selectionAsync();
         void load();
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Resolve failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Resolve failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === actionKey ? null : cur));
+      }
     }
   };
 
   const handleReact = async (commentId: string, reaction = "THUMBS_UP") => {
     if (busyAction || !commentId) return;
+    const reqCtx = contextKeyRef.current;
     const actionKey = `react:${commentId}`;
     setBusyAction(actionKey);
     setErr("");
@@ -300,7 +359,7 @@ export function PrReviewView({
         comment_id: commentId,
         reaction,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) {
         setErr(res.error || "Reaction failed");
       } else {
@@ -308,14 +367,19 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Reaction failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Reaction failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === actionKey ? null : cur));
+      }
     }
   };
 
   const handleSubmitInlineComment = async () => {
     if (busyAction || !inlinePath.trim() || !inlineBody.trim()) return;
+    const reqCtx = contextKeyRef.current;
     setBusyAction("inline_comment");
     setErr("");
     try {
@@ -325,7 +389,7 @@ export function PrReviewView({
         line: Number(inlineLine) || 1,
         body: inlineBody.trim(),
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || "Inline comment failed");
       else {
         setInlinePath("");
@@ -335,19 +399,23 @@ export function PrReviewView({
         void load();
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Inline comment failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Inline comment failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === "inline_comment" ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === "inline_comment" ? null : cur));
+      }
     }
   };
 
   const handleToggleViewed = async (filePath: string, currentlyViewed: boolean) => {
-    if (viewedSaving[filePath]) return;
+    if (viewedSaving[filePath] || viewedSavingRef.current[filePath]) return;
+    const reqCtx = contextKeyRef.current;
     const nextViewed = !currentlyViewed;
+    const wasStale = Boolean(data?.stale_viewed_files?.includes(filePath));
     void Haptics.selectionAsync();
     setErr("");
-    const prevViewed = data?.viewed_files ?? [];
-    const prevStale = data?.stale_viewed_files ?? [];
 
     // Optimistic local state update without triggering a full 4-gh reload
     setData((prev) => {
@@ -367,20 +435,40 @@ export function PrReviewView({
         stale_viewed_files: updatedStale,
       };
     });
+    viewedSavingRef.current[filePath] = true;
     setViewedSaving((prev) => ({ ...prev, [filePath]: true }));
     try {
       await duetApi.prViewedSet(host, prNumber, dir, filePath, nextViewed);
     } catch (e) {
-      if (mountedRef.current) {
-        setData((prev) =>
-          prev
-            ? { ...prev, viewed_files: prevViewed, stale_viewed_files: prevStale }
-            : prev,
-        );
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setData((prev) => {
+          if (!prev) return prev;
+          const curViewed = prev.viewed_files ?? [];
+          const revertedViewed = currentlyViewed
+            ? curViewed.includes(filePath)
+              ? curViewed
+              : [...curViewed, filePath]
+            : curViewed.filter((p) => p !== filePath);
+          const curStale = prev.stale_viewed_files ?? [];
+          const revertedStale =
+            wasStale && nextViewed
+              ? curStale.includes(filePath)
+                ? curStale
+                : [...curStale, filePath]
+              : curStale;
+          return {
+            ...prev,
+            viewed_files: revertedViewed,
+            stale_viewed_files: revertedStale,
+          };
+        });
         setErr(e instanceof Error ? e.message : "Could not update reviewed state");
       }
     } finally {
-      if (mountedRef.current) {
+      if (contextKeyRef.current === reqCtx) {
+        delete viewedSavingRef.current[filePath];
+      }
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
         setViewedSaving((prev) => {
           if (!prev[filePath]) return prev;
           const copy = { ...prev };
@@ -398,6 +486,7 @@ export function PrReviewView({
     extra?: { title?: string; body?: string; base?: string },
   ) => {
     if (busyAction) return;
+    const reqCtx = contextKeyRef.current;
     const actionKey =
       action === "remove_label" || action === "remove_reviewer" || action === "remove_assignee"
         ? `${action}:${value}`
@@ -415,7 +504,7 @@ export function PrReviewView({
         strip_agent_credits: stripAiCredits,
         ...extra,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || `PR ${action} failed`);
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -429,9 +518,13 @@ export function PrReviewView({
         if (!compactReviewOnly) void refreshInspect(true);
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Action failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Action failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === actionKey ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === actionKey ? null : cur));
+      }
     }
   };
 
@@ -443,6 +536,7 @@ export function PrReviewView({
 
   const confirmClosePr = () => {
     if (isBusy) return;
+    const reqCtx = contextKeyRef.current;
     Alert.alert(
       "Close Pull Request?",
       `Close PR #${prNumber} ("${title}") without merging? You can reopen it later if needed.`,
@@ -451,7 +545,10 @@ export function PrReviewView({
         {
           text: "Close PR",
           style: "destructive",
-          onPress: () => void handleMutate("close"),
+          onPress: () => {
+            if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
+            void handleMutate("close");
+          },
         },
       ],
     );
@@ -459,20 +556,25 @@ export function PrReviewView({
 
   const handleCheckoutWorktree = async () => {
     if (busyAction) return;
+    const reqCtx = contextKeyRef.current;
     setBusyAction("checkout");
     setErr("");
     try {
       const res = await duetApi.gitCheckoutPr(host, dir, prNumber, true);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
       if (!res.ok) setErr(res.error || "Checkout failed");
       else {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         setStatusMsg(`Checked out PR #${prNumber}${res.branch ? ` (${res.branch})` : ""}`);
       }
     } catch (e) {
-      if (mountedRef.current) setErr(e instanceof Error ? e.message : "Checkout failed");
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setErr(e instanceof Error ? e.message : "Checkout failed");
+      }
     } finally {
-      if (mountedRef.current) setBusyAction((cur) => (cur === "checkout" ? null : cur));
+      if (mountedRef.current && contextKeyRef.current === reqCtx) {
+        setBusyAction((cur) => (cur === "checkout" ? null : cur));
+      }
     }
   };
 

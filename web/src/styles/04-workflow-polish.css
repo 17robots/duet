@@ -632,7 +632,7 @@
 
 .ws-slim-row {
   display: grid;
-  grid-template-columns: auto 104px 1fr auto;
+  grid-template-columns: auto minmax(116px, 144px) 1fr auto;
   align-items: center;
   gap: 8px;
   min-height: 38px;
@@ -659,14 +659,71 @@
 .ws-slim-name {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+  min-width: 0;
+  height: 25px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   font-family: var(--mono);
   font-size: 12px;
   font-weight: 550;
   color: var(--text);
+  text-align: left;
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.ws-slim-name.editable {
+  cursor: pointer;
+}
+
+.ws-slim-name.editable:hover {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.ws-slim-name-txt {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ws-slim-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+
+.ws-slim-dot.ws-accent-0 { background: var(--text-muted); }
+.ws-slim-dot.ws-accent-1 { background: #7dd3fc; }
+.ws-slim-dot.ws-accent-2 { background: #34d399; }
+.ws-slim-dot.ws-accent-3 { background: #c084fc; }
+.ws-slim-dot.ws-accent-4 { background: #fbbf24; }
+.ws-slim-dot.ws-accent-5 { background: #fb7185; }
+.ws-slim-dot.ws-accent-6 { background: #60a5fa; }
+
+.ws-slim-emoji {
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.ws-slim-rename-input {
+  width: 100%;
+  min-width: 0;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--focus-border);
+  background: rgba(0, 0, 0, 0.34);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  outline: none;
 }
 
 .ws-slim-slash {
@@ -786,11 +843,99 @@
 .ws-slim-preset-drawer {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  padding: 6px 12px 10px 54px;
+  gap: 8px 10px;
+  padding: 8px 12px 12px 54px;
   border-top: 1px dashed rgba(255, 255, 255, 0.06);
   background: rgba(0, 0, 0, 0.14);
   animation: trayExpand 95ms var(--ease-snap) both;
+}
+
+.ws-preset-span-2 {
+  grid-column: 1 / -1;
+}
+
+.ws-meta-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ws-meta-picker-label {
+  font-size: 10px;
+  font-weight: 560;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  width: 44px;
+  flex-shrink: 0;
+}
+
+.ws-meta-picker-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.ws-meta-icon-btn {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.ws-meta-icon-btn:hover {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ws-meta-icon-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ws-meta-emoji-input {
+  height: 24px;
+  width: 42px;
+  padding: 0 4px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.ws-meta-color-dot {
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background: var(--surface-3);
+  box-shadow: 0 0 0 1px var(--border-strong);
+  color: var(--text-muted);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: transform var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+
+.ws-meta-color-dot:hover {
+  transform: scale(1.1);
+}
+
+.ws-meta-color-dot.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--accent);
 }
 
 .ws-preset-field > span {
@@ -801,7 +946,8 @@
   color: var(--text-dim);
 }
 
-[data-theme="paper"] .ws-slim-input {
+[data-theme="paper"] .ws-slim-input,
+[data-theme="paper"] .ws-slim-rename-input {
   background: #ffffff;
   border-color: rgba(15, 23, 42, 0.14);
 }

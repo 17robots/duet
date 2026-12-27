@@ -221,22 +221,9 @@ fn run_lab_sandboxed_cmd(
 }
 
 fn remove_dir_recursive(dir: str, depth: usize) {
-  if dir.len == 0 || depth > 16 { return }
-  region {
-    ents := fs.list(dir) catch empty_dir_entries()
-    for e in ents {
-      if e.name.len == 0 || e.name == "." || e.name == ".." { continue }
-      region scratch {
-        child := strings.format("{}/{}", dir, e.name)
-        if e.kind == .Directory {
-          remove_dir_recursive(child, depth + 1)
-        } else {
-          fs.remove(child) catch {}
-        }
-      }
-    }
-  }
-  fs.remove_directory(dir) catch {}
+  _ = depth
+  if dir.len == 0 { return }
+  fs.remove_tree_in(dir) catch {}
 }
 
 fn cleanup_lab_files(dir: str, file1: str, file2: str) {
@@ -265,32 +252,53 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
 
   // Special case: DCF validates against workflow.schema.dcf (or freeform if no `steps`).
   if lang == "dcf" {
-    fs.make_directory_all(".duet/lab") catch {}
-    tmp := strings.format(".duet/lab/dcf-{}.dcf", time.monotonic_ns())
-    fs.write_text(tmp, req.source) catch err {
-      return .{ ok: false, stderr: strings.format("write failed: {}", err) }
-    }
-    defer fs.remove(tmp) catch {}
     dcf_bin := process.find_executable("dcf") catch {
       return .{ ok: false, stderr: "`dcf` not found on PATH" }
     }
+    run_dir := strings.format(".duet/lab/dcf-{}-{}", time.monotonic_ns(), generate_random_hex(6))
+    fs.make_directory_all(run_dir) catch err {
+      return .{ ok: false, stderr: strings.format("mkdir failed: {}", err) }
+    }
+    abs_run_dir := canonical_path(run_dir)
+    if abs_run_dir.len == 0 { abs_run_dir = run_dir }
+    src_path := strings.format("{}/snippet.dcf", run_dir)
+    abs_src_path := strings.format("{}/snippet.dcf", abs_run_dir)
+    fs.write_text(src_path, req.source) catch err {
+      cleanup_lab_files(run_dir, src_path, "")
+      return .{ ok: false, stderr: strings.format("write failed: {}", err) }
+    }
+    defer cleanup_lab_files(run_dir, src_path, "")
+
+    schema_path := eng.workflow_schema
+    if schema_path.len > 0 {
+      abs_schema := canonical_path(schema_path)
+      if abs_schema.len > 0 {
+        schema_path = abs_schema
+      } else if schema_path[0] != '/' {
+        cur_cwd := process.current_directory() catch ""
+        if cur_cwd.len > 0 {
+          schema_path = strings.format("{}/{}", trim_trailing_slash(cur_cwd), schema_path)
+        }
+      }
+    }
+
     has_steps := strings.contains(req.source, "steps")
     cap: CmdCaptured
     if has_steps {
-      argv_wf: [6]str = [dcf_bin, "json", tmp, "--schema", eng.workflow_schema, "--resolve"]
+      argv_wf: [6]str = [dcf_bin, "json", abs_src_path, "--schema", schema_path, "--resolve"]
       if !is_check {
-        argv_pretty: [7]str = [dcf_bin, "json", tmp, "--schema", eng.workflow_schema, "--resolve", "--pretty"]
-        cap = run_lab_cmd(dcf_bin, argv_pretty[..], ".") catch err {
+        argv_pretty: [7]str = [dcf_bin, "json", abs_src_path, "--schema", schema_path, "--resolve", "--pretty"]
+        cap = run_lab_sandboxed_cmd(dcf_bin, argv_pretty[..], abs_run_dir) catch err {
           return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
         }
       } else {
-        cap = run_lab_cmd(dcf_bin, argv_wf[..], ".") catch err {
+        cap = run_lab_sandboxed_cmd(dcf_bin, argv_wf[..], abs_run_dir) catch err {
           return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
         }
       }
     } else {
-      argv_free: [4]str = [dcf_bin, "json", tmp, "--pretty"]
-      cap = run_lab_cmd(dcf_bin, argv_free[..], ".") catch err {
+      argv_free: [4]str = [dcf_bin, "json", abs_src_path, "--pretty"]
+      cap = run_lab_sandboxed_cmd(dcf_bin, argv_free[..], abs_run_dir) catch err {
         return .{ ok: false, stderr: strings.format("dcf failed: {}", err) }
       }
     }

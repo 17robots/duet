@@ -3,6 +3,7 @@ import * as Haptics from "expo-haptics";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Modal,
   Platform,
   Pressable,
@@ -34,7 +35,9 @@ import {
   parseMobileHtmlBridgeMessage,
   prepareVisualHtmlDocument,
   resolveHtmlArtifactUrl,
+  SAFE_DATA_IMAGE_URL_RE,
   stripHtmlToReaderText,
+  validateSafeExternalLinkUrl,
   type HtmlLayoutMode,
 } from "./htmlRenderUtils";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./tableUtils";
@@ -204,6 +207,7 @@ interface SandboxWebViewProps {
   onReady?: () => void;
   onError?: (msg: string) => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  imagePreviewOpen?: boolean;
 }
 
 const SandboxHtmlWebView = memo(function SandboxHtmlWebView({
@@ -223,10 +227,14 @@ const SandboxHtmlWebView = memo(function SandboxHtmlWebView({
   onReady,
   onError,
   onPreviewImage,
+  imagePreviewOpen = false,
 }: SandboxWebViewProps) {
   const { theme } = useTheme();
   const webViewRef = useRef<WebView<{}> | null>(null);
   const loadedRef = useRef(false);
+  const linkAlertOpenRef = useRef(false);
+  const imagePreviewOpenRef = useRef(imagePreviewOpen);
+  imagePreviewOpenRef.current = imagePreviewOpen;
   const [inlinedImages, setInlinedImages] = useState<Map<string, string>>(() => new Map());
 
   const themeVars = useMemo(() => buildMobileHtmlThemeVars(theme), [theme]);
@@ -296,6 +304,33 @@ const SandboxHtmlWebView = memo(function SandboxHtmlWebView({
     );
   }, [layoutMode, stageWidth, containerWidth, zoomPct]);
 
+  const promptExternalLink = useCallback(
+    (rawUrl: string) => {
+      const safeUrl = validateSafeExternalLinkUrl(rawUrl, host?.activeUrl);
+      if (!safeUrl || linkAlertOpenRef.current) return;
+      linkAlertOpenRef.current = true;
+      const done = () => {
+        linkAlertOpenRef.current = false;
+      };
+      Alert.alert(
+        "Open External Link?",
+        safeUrl,
+        [
+          { text: "Cancel", style: "cancel", onPress: done },
+          {
+            text: "Open",
+            onPress: () => {
+              done();
+              void openSafeExternalUrl(safeUrl, host?.activeUrl);
+            },
+          },
+        ],
+        { cancelable: true, onDismiss: done },
+      );
+    },
+    [host?.activeUrl],
+  );
+
   const handleMessage = useCallback(
     (ev: WebViewMessageEvent) => {
       const msg = parseMobileHtmlBridgeMessage(ev.nativeEvent.data, frameId);
@@ -312,40 +347,48 @@ const SandboxHtmlWebView = memo(function SandboxHtmlWebView({
         return;
       }
       if (msg.type === "link_click") {
-        void openSafeExternalUrl(msg.href, host?.activeUrl);
+        promptExternalLink(msg.href);
         return;
       }
       if (msg.type === "image_click" && onPreviewImage) {
-        if (msg.src.startsWith("data:image/")) {
-          onPreviewImage({ uri: msg.src, headers: { Authorization: "" } }, msg.alt);
+        if (imagePreviewOpenRef.current) return;
+        const src = msg.src;
+        if (SAFE_DATA_IMAGE_URL_RE.test(src)) {
+          onPreviewImage({ uri: src, headers: { Authorization: "" } }, msg.alt);
           return;
         }
-        const authSrc = authImageSource(host, msg.src);
+        if (/^(?:javascript|file|vbscript|data|blob|content):/i.test(src)) {
+          return;
+        }
+        const authSrc = authImageSource(host, src);
         if (authSrc) {
           onPreviewImage(authSrc, msg.alt);
         }
       }
     },
-    [frameId, host, onMetrics, onPreviewImage, onReady],
+    [frameId, host, onMetrics, onPreviewImage, onReady, promptExternalLink],
   );
 
   const handleShouldStartLoad = useCallback(
     (req: { url: string; navigationType?: string }) => {
-      if (isAllowedWebViewNavigationUrl(req.url)) return true;
+      if (isAllowedWebViewNavigationUrl(req.url)) {
+        // Allow only the initial inline document load; deny subsequent navigations
+        return !loadedRef.current;
+      }
       if (req.navigationType === "click") {
-        void openSafeExternalUrl(req.url, host?.activeUrl);
+        promptExternalLink(req.url);
       }
       return false;
     },
-    [host?.activeUrl],
+    [promptExternalLink],
   );
 
   return (
     <WebView<{}>
       key={`${frameId}:${reloadNonce}`}
       ref={webViewRef}
-      source={{ html: sandboxedHtml }}
-      originWhitelist={["*"]}
+      source={{ html: sandboxedHtml, baseUrl: "about:blank" }}
+      originWhitelist={["about:blank", "about:srcdoc"]}
       onShouldStartLoadWithRequest={handleShouldStartLoad}
       onMessage={handleMessage}
       onLoadEnd={() => {
@@ -809,6 +852,7 @@ export interface MobileHtmlFullscreenModalProps {
   host?: PairedHost;
   onClose: () => void;
   onPreviewImage?: (source: AuthImageSource, alt: string) => void;
+  imagePreviewOpen?: boolean;
 }
 
 export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal({
@@ -816,6 +860,7 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   host,
   onClose,
   onPreviewImage,
+  imagePreviewOpen = false,
 }: MobileHtmlFullscreenModalProps) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -838,6 +883,9 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   const [pngUrl, setPngUrl] = useState("");
   const [pngLoading, setPngLoading] = useState(false);
   const [pngErr, setPngErr] = useState("");
+  const [pngRetryNonce, setPngRetryNonce] = useState(0);
+  const pngInFlightRef = useRef(false);
+  const pngFetchedKeyRef = useRef("");
 
   const applyDetectedDefaults = useCallback(
     (htmlText: string, langText: string | undefined, preferredMode?: HtmlLayoutMode, preferredStageW?: number) => {
@@ -917,10 +965,23 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
     [payload?.lang, rawHtml, theme.mode],
   );
 
+  // Reset cached PNG snapshot whenever render inputs change
+  useEffect(() => {
+    setPngUrl("");
+    setPngErr("");
+    setPngLoading(false);
+    pngInFlightRef.current = false;
+    pngFetchedKeyRef.current = "";
+  }, [host, payload, prepared.html, stageWidth, theme.mode]);
+
   // Fetch PNG snapshot lazily only when the user explicitly switches to PNG mode
   useEffect(() => {
-    if (!payload || mode !== "png" || !host || !prepared.html || pngUrl || pngLoading) return;
+    if (!payload || mode !== "png" || !host || !prepared.html) return;
+    const reqKey = `${host.id}:${host.activeUrl}:${stageWidth}:${theme.mode}:${pngRetryNonce}:${prepared.html}`;
+    if (pngInFlightRef.current || pngFetchedKeyRef.current === reqKey) return;
     let cancelled = false;
+    let settled = false;
+    pngInFlightRef.current = true;
     setPngLoading(true);
     setPngErr("");
     const targetW = Math.max(640, Math.min(1024, stageWidth));
@@ -937,17 +998,27 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
         } else {
           setPngErr(res.error || "PNG snapshot unavailable");
         }
-        setPngLoading(false);
       })
       .catch((err) => {
         if (cancelled) return;
         setPngErr(err instanceof Error ? err.message : "PNG snapshot unavailable");
-        setPngLoading(false);
+      })
+      .finally(() => {
+        settled = true;
+        if (!cancelled) {
+          pngInFlightRef.current = false;
+          pngFetchedKeyRef.current = reqKey;
+          setPngLoading(false);
+        }
       });
     return () => {
       cancelled = true;
+      pngInFlightRef.current = false;
+      if (!settled) {
+        setPngLoading(false);
+      }
     };
-  }, [host, mode, payload, pngLoading, pngUrl, prepared.html, stageWidth, theme.mode]);
+  }, [host, mode, payload, pngRetryNonce, prepared.html, stageWidth, theme.mode]);
 
   const desktopFitZoom = useMemo(
     () => computeFitZoomPct(stageWidth, Math.max(280, winWidth - 8)),
@@ -1085,6 +1156,7 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
                 flexFill
                 onError={(msg) => setWebViewErr(msg)}
                 onPreviewImage={onPreviewImage}
+                imagePreviewOpen={imagePreviewOpen}
               />
             </View>
           )
@@ -1116,6 +1188,19 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
             <Text style={{ color: theme.textMuted, fontSize: 13 }}>
               {pngErr || "Snapshot unavailable. Showing extracted text:"}
             </Text>
+            {pngErr ? (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setPngErr("");
+                  setPngUrl("");
+                  setPngRetryNonce((n) => n + 1);
+                }}
+                style={[styles.actionBtn, { alignSelf: "flex-start", borderColor: theme.border }]}
+              >
+                <Text style={{ fontSize: 12.5, color: theme.textSoft }}>↻ Retry PNG</Text>
+              </Pressable>
+            ) : null}
             <Text selectable style={{ fontSize: 13.5, lineHeight: 20, color: theme.text }}>
               {stripHtmlToReaderText(rawHtml) || "(empty)"}
             </Text>

@@ -1,5 +1,6 @@
 import { Errored, lazy, Loading } from "solid-js";
 import { render } from "@solidjs/web";
+import { setApiTarget } from "./api";
 import { DRAFTS_STORAGE_KEY, LAYOUT_STORAGE_KEY } from "./stripState";
 import "./styles.css";
 
@@ -34,6 +35,23 @@ const initialGuestToken = (() => {
     return "";
   }
 })();
+
+if (initialGuestToken) {
+  try {
+    const relayMatch = /^\/m\/([^/]+)(?:\/|$)/.exec(window.location.pathname || "");
+    if (relayMatch?.[1]) {
+      const machineId = relayMatch[1];
+      setApiTarget({
+        id: machineId,
+        name: machineId,
+        url: `${window.location.origin}/m/${machineId}`,
+        token: "",
+      });
+    }
+  } catch {
+    /* ignore location parse errors */
+  }
+}
 
 const CHUNK_RELOAD_KEY = "duet.chunkReloadAt";
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;

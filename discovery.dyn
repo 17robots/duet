@@ -20,19 +20,17 @@ nocopy struct AgyAuthCache {
   bin_len: usize,
 }
 
-g_agy_auth_lock: sync.Mutex
-g_agy_auth_cache: AgyAuthCache
+g_agy_auth_cache: sync.Locked<AgyAuthCache>
 
 fn init_discovery_globals() {
-  g_agy_auth_lock = sync.mutex()
 }
 
 fn invalidate_agy_auth_cache() {
-  sync.lock(&g_agy_auth_lock)
-  g_agy_auth_cache.valid = false
-  g_agy_auth_cache.checked_at_ms = 0
-  g_agy_auth_cache.fail_streak = 0
-  sync.unlock(&g_agy_auth_lock)
+  c := sync.acquire(&g_agy_auth_cache)
+  c.valid = false
+  c.checked_at_ms = 0
+  c.fail_streak = 0
+  sync.release(&g_agy_auth_cache)
 }
 
 fn ascii_lower(s: str) str in region {
@@ -78,7 +76,12 @@ fn parse_semver_parts(v: str) [3]i64 {
   for i in 0..v.len {
     c := v[i]
     if c >= '0' && c <= '9' {
-      cur = cur * 10 + (c - '0')
+      d := #cast(i64, c - '0')
+      if cur > (#max(i64) - d) / 10 {
+        cur = #max(i64)
+      } else {
+        cur = cur * 10 + d
+      }
     } else if c == '.' {
       if idx < 3 { parts[idx] = cur }
       idx += 1
@@ -196,16 +199,16 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       now_ms := unix_ms()
       cached_hit := false
       cached_logged := false
-      sync.lock(&g_agy_auth_lock)
-      if g_agy_auth_cache.valid &&
-        strings.from_bytes(g_agy_auth_cache.bin_buf[..g_agy_auth_cache.bin_len]) == bin_path &&
-        now_ms >= g_agy_auth_cache.checked_at_ms &&
-        (now_ms - g_agy_auth_cache.checked_at_ms) < g_agy_auth_cache.ttl_ms
+      c := sync.acquire(&g_agy_auth_cache)
+      if c.valid &&
+        strings.from_bytes(c.bin_buf[..c.bin_len]) == bin_path &&
+        now_ms >= c.checked_at_ms &&
+        (now_ms - c.checked_at_ms) < c.ttl_ms
       {
         cached_hit = true
-        cached_logged = g_agy_auth_cache.logged_in
+        cached_logged = c.logged_in
       }
-      sync.unlock(&g_agy_auth_lock)
+      sync.release(&g_agy_auth_cache)
       if cached_hit {
         if cached_logged {
           return .{ status: "logged_in", detail: "Antigravity Google session active" }
@@ -216,27 +219,27 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       argv: [3]str = [bin_path, "login", "--status"]
       cap := run_lab_cmd(bin_path, argv[..], ".") catch (.{})
       ok_login := cap.exit.code == 0
-      sync.lock(&g_agy_auth_lock)
-      g_agy_auth_cache.valid = true
-      g_agy_auth_cache.logged_in = ok_login
-      g_agy_auth_cache.checked_at_ms = now_ms
-      g_agy_auth_cache.bin_len = copy_fixed(g_agy_auth_cache.bin_buf[..], bin_path)
+      c2 := sync.acquire(&g_agy_auth_cache)
+      c2.valid = true
+      c2.logged_in = ok_login
+      c2.checked_at_ms = now_ms
+      c2.bin_len = copy_fixed(c2.bin_buf[..], bin_path)
       if ok_login {
-        g_agy_auth_cache.fail_streak = 0
-        g_agy_auth_cache.ttl_ms = 300_000
+        c2.fail_streak = 0
+        c2.ttl_ms = 300_000
       } else {
-        if g_agy_auth_cache.fail_streak < 4 { g_agy_auth_cache.fail_streak += 1 }
+        if c2.fail_streak < 4 { c2.fail_streak += 1 }
         ttl: i64 = 60_000
-        if g_agy_auth_cache.fail_streak == 2 {
+        if c2.fail_streak == 2 {
           ttl = 120_000
-        } else if g_agy_auth_cache.fail_streak == 3 {
+        } else if c2.fail_streak == 3 {
           ttl = 240_000
-        } else if g_agy_auth_cache.fail_streak >= 4 {
+        } else if c2.fail_streak >= 4 {
           ttl = 300_000
         }
-        g_agy_auth_cache.ttl_ms = ttl
+        c2.ttl_ms = ttl
       }
-      sync.unlock(&g_agy_auth_lock)
+      sync.release(&g_agy_auth_cache)
       if ok_login { return .{ status: "logged_in", detail: "Antigravity Google session active" } }
     }
     return .{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
@@ -551,11 +554,18 @@ fn parse_duration_ms_from_text(lower: str) i64 {
   for i < lower.len {
     if lower[i] >= '0' && lower[i] <= '9' {
       num: i64 = 0
+      overflowed := false
       for i < lower.len && lower[i] >= '0' && lower[i] <= '9' {
-        num = num * 10 + (lower[i] - '0')
+        d := #cast(i64, lower[i] - '0')
+        if num > 10000 {
+          overflowed = true
+        } else {
+          num = num * 10 + d
+          if num > 10000 { overflowed = true }
+        }
         i += 1
       }
-      if num <= 0 || num > 10000 { continue }
+      if overflowed || num <= 0 || num > 10000 { continue }
       for i < lower.len && lower[i] == ' ' { i += 1 }
       rest := lower[i..]
       if strings.starts_with(rest, "sec") || (rest.len >= 1 && rest[0] == 's' && (rest.len == 1 || rest[1] == ' ' || rest[1] == '.' || rest[1] == ',')) {
@@ -632,11 +642,78 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
     hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
     pool := http.ClientPool{ timeout_ns: 4 * time.Second }
     defer http.pool_close(&pool)
+    curl := process.find_executable("curl") catch ""
+    body_tmp: str = ""
+    if curl.len > 0 {
+      _ = ensure_private_tmp_dir()
+      body_rand := generate_random_hex(8)
+      if body_rand.len > 0 {
+        cand_tmp := strings.format(".duet/tmp/webhook-{}-{}.json", next_unique_seq(), body_rand)
+        if write_private_text(cand_tmp, body) {
+          body_tmp = cand_tmp
+        }
+      }
+    }
+    defer {
+      if body_tmp.len > 0 {
+        fs.remove(body_tmp) catch {}
+      }
+    }
 
     for c in conns {
       if !c.enabled || c.kind != "webhook" || c.endpoint.len == 0 { continue }
-      if !is_safe_probe_endpoint_url(c.endpoint) { continue }
+      if !is_safe_external_endpoint_url(c.endpoint) { continue }
       if c.scope.len > 0 && c.scope != "global" && !strings.contains(c.scope, event_name) { continue }
+      wh_host: str = ""
+      wh_port: u16 = 0
+      wh_is_lit := false
+      pinned_ip := resolve_and_validate_endpoint_ip(c.endpoint, false, false, &wh_host, &wh_port, &wh_is_lit)
+      if pinned_ip.len == 0 { continue }
+      if curl.len > 0 && body_tmp.len > 0 {
+        if !wh_is_lit {
+          resolve_arg := strings.format("{}:{}:{}", wh_host, wh_port, pinned_ip)
+          argv_pin: [17]str = [
+            curl,
+            "-sS",
+            "-g",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "4",
+            "--resolve",
+            resolve_arg,
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            strings.format("@{}", body_tmp),
+            "--",
+            c.endpoint,
+          ]
+          _ = run_lab_cmd(curl, argv_pin[..], ".") catch (.{})
+        } else {
+          argv_lit: [15]str = [
+            curl,
+            "-sS",
+            "-g",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "4",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            strings.format("@{}", body_tmp),
+            "--",
+            c.endpoint,
+          ]
+          _ = run_lab_cmd(curl, argv_lit[..], ".") catch (.{})
+        }
+        continue
+      }
       _ = http.client_fetch(&pool, c.endpoint, "POST", hdrs[..], body, 0) catch { continue }
     }
   }

@@ -117,29 +117,53 @@ fn etag_matches_if_none_match(inm: str, etag: str) bool {
   return false
 }
 
+fn is_script_user_agent(ua_lower: str) bool {
+  return strings.starts_with(ua_lower, "curl/") ||
+    strings.starts_with(ua_lower, "wget/") ||
+    strings.starts_with(ua_lower, "python") ||
+    strings.starts_with(ua_lower, "go-http") ||
+    strings.starts_with(ua_lower, "node") ||
+    strings.starts_with(ua_lower, "bun") ||
+    strings.starts_with(ua_lower, "ruby") ||
+    strings.starts_with(ua_lower, "perl") ||
+    strings.starts_with(ua_lower, "php") ||
+    strings.starts_with(ua_lower, "java") ||
+    strings.starts_with(ua_lower, "okhttp") ||
+    strings.starts_with(ua_lower, "httpie") ||
+    strings.starts_with(ua_lower, "libwww") ||
+    strings.starts_with(ua_lower, "aiohttp") ||
+    strings.starts_with(ua_lower, "httpx") ||
+    strings.starts_with(ua_lower, "undici") ||
+    strings.starts_with(ua_lower, "axios") ||
+    strings.starts_with(ua_lower, "got") ||
+    strings.starts_with(ua_lower, "superagent")
+}
+
 fn should_mint_local_ui_cookie(request: *const http.Request, app: *ServerApp) bool in region {
   if app.ui_session_len == 0 { return false }
-  ctx := #cast(*ConnContext, request.context)
+  ctx := request_conn_ctx(request)
   if !ctx.peer.is_loopback || is_proxied_request(request) { return false }
+  // Never re-mint if the request already carries a valid duet_ui_session cookie.
+  expected := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
+  existing_ck := strings.trim(http.cookie(request, "duet_ui_session") catch "")
+  if existing_ck.len > 0 && constant_time_eq(existing_ck, expected) { return false }
+  // Never mint for agent/API callers carrying X-Duet-Run-Id or Authorization headers.
+  if strings.trim(http.request_header(request, "X-Duet-Run-Id") catch "").len > 0 { return false }
+  if strings.trim(http.request_header(request, "Authorization") catch "").len > 0 { return false }
+  // Enforce strict Sec-Fetch-Site allowlist: must be empty, "none", or "same-origin".
   sfs := strings.trim(http.request_header(request, "Sec-Fetch-Site") catch "")
-  if eq_ascii_ci(sfs, "cross-site") || eq_ascii_ci(sfs, "same-site") { return false }
+  if sfs.len > 0 && !eq_ascii_ci(sfs, "none") && !eq_ascii_ci(sfs, "same-origin") { return false }
+  // If Sec-Fetch-Dest or Sec-Fetch-Mode is present, require top-level document navigation.
   sfd := strings.trim(http.request_header(request, "Sec-Fetch-Dest") catch "")
+  if sfd.len > 0 && !eq_ascii_ci(sfd, "document") { return false }
   sfm := strings.trim(http.request_header(request, "Sec-Fetch-Mode") catch "")
-  if eq_ascii_ci(sfd, "document") || eq_ascii_ci(sfm, "navigate") { return true }
-  // Fallback for WebKitGTK / clients that omit Sec-Fetch-* on top-level HTML loads (never curl/python/wget/go).
+  if sfm.len > 0 && !eq_ascii_ci(sfm, "navigate") { return false }
+  // Require Accept containing text/html and a non-empty non-script User-Agent.
   accept := strings.ascii_lower(http.request_header(request, "Accept") catch "")
-  ua := strings.ascii_lower(http.request_header(request, "User-Agent") catch "")
-  if strings.contains(accept, "text/html") &&
-    !strings.starts_with(ua, "curl/") &&
-    !strings.starts_with(ua, "wget/") &&
-    !strings.starts_with(ua, "python") &&
-    !strings.starts_with(ua, "go-http") &&
-    !strings.starts_with(ua, "node") &&
-    !strings.starts_with(ua, "bun")
-  {
-    return true
-  }
-  return false
+  if !strings.contains(accept, "text/html") { return false }
+  ua := strings.trim(strings.ascii_lower(http.request_header(request, "User-Agent") catch ""))
+  if ua.len == 0 || is_script_user_agent(ua) { return false }
+  return true
 }
 
 fn local_ui_session_cookie_header(app: *ServerApp) str in region {
@@ -173,15 +197,14 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
       try http.text(response, 404, "not found\n")
       return
     }
+    web_root := fs.Root{ path: app.eng.web_dir }
     target_rel := rel
-    full_path := strings.format("{}/{}", app.eng.web_dir, target_rel)
-    if !fs.exists(full_path) {
+    if !fs.is_file(fs.metadata_in(web_root, target_rel) catch (.{})) {
       if strings.starts_with(rel, "assets/") {
         try http.text(response, 404, "not found\n")
         return
       }
       target_rel = "index.html"
-      full_path = strings.format("{}/index.html", app.eng.web_dir)
     }
     is_hashed := strings.starts_with(target_rel, "assets/")
     is_index := target_rel == "index.html"
@@ -194,19 +217,19 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
 
     // Negotiate precompressed representation: prefer Brotli (.br) before gzip (.gz).
     accept_enc := strings.ascii_lower(http.request_header(request, "Accept-Encoding") catch "")
-    chosen_path := full_path
+    chosen_rel := target_rel
     chosen_enc: str = ""
     if accept_encoding_allows(accept_enc, "br") {
-      br_path := strings.format("{}.br", full_path)
-      if fs.exists(br_path) {
-        chosen_path = br_path
+      br_rel := strings.format("{}.br", target_rel)
+      if fs.is_file(fs.metadata_in(web_root, br_rel) catch (.{})) {
+        chosen_rel = br_rel
         chosen_enc = "br"
       }
     }
     if chosen_enc.len == 0 && accept_encoding_allows(accept_enc, "gzip") {
-      gz_path := strings.format("{}.gz", full_path)
-      if fs.exists(gz_path) {
-        chosen_path = gz_path
+      gz_rel := strings.format("{}.gz", target_rel)
+      if fs.is_file(fs.metadata_in(web_root, gz_rel) catch (.{})) {
+        chosen_rel = gz_rel
         chosen_enc = "gzip"
       }
     }
@@ -217,7 +240,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
       meta_ok := true
       meta := fs.Metadata{}
       for {
-        meta = fs.metadata(chosen_path) catch {
+        meta = fs.metadata_in(web_root, chosen_rel) catch {
           meta_ok = false
           break
         }
@@ -262,12 +285,12 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     }
 
     empty_b: []u8
-    body := fs.read_all(chosen_path, 8 * MiB) catch empty_b
+    body := fs.read_in(web_root, chosen_rel, 8 * MiB) catch empty_b
     if body.len == 0 && chosen_enc.len > 0 {
       // Fall back to uncompressed file if compressed sibling vanished mid-swap
       chosen_enc = ""
       etag = ""
-      body = fs.read_all(full_path, 8 * MiB) catch {
+      body = fs.read_in(web_root, target_rel, 8 * MiB) catch {
         try http.text(response, 404, "not found\n")
         return
       }
@@ -275,7 +298,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
         fb_meta_ok := true
         fb_meta := fs.Metadata{}
         for {
-          fb_meta = fs.metadata(full_path) catch {
+          fb_meta = fs.metadata_in(web_root, target_rel) catch {
             fb_meta_ok = false
             break
           }
@@ -285,7 +308,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
           etag = strings.format(`W/"{}-{}-{}-raw"`, fb_meta.size, fb_meta.modified_seconds, fb_meta.modified_nanoseconds)
         }
       }
-    } else if body.len == 0 && !fs.exists(full_path) {
+    } else if body.len == 0 && !fs.is_file(fs.metadata_in(web_root, target_rel) catch (.{})) {
       try http.text(response, 404, "not found\n")
       return
     }
@@ -442,8 +465,7 @@ fn is_allowed_cors_origin(origin: str, host_hdr: str, app: *ServerApp, is_remote
   return false
 }
 
-fn cors_writer_write(data: rawptr, buf: []const u8) usize!io.IoErr {
-  st := #cast(*CorsWriterState, data)
+fn cors_writer_write(st: *CorsWriterState, buf: []const u8) usize!io.IoErr {
   if st.injected || st.origin.len == 0 { return try st.inner.write(st.inner.data, buf) }
   // Withhold up to 3 trailing bytes of "\r\n\r\n" across split writes so CORS headers
   // are ALWAYS injected before the terminating blank line, never into the response body.
@@ -526,6 +548,8 @@ fn is_localhost_only_api(path: str) bool {
   if path == "/api/projects/discover" { return true }
   if path == "/api/git/clone" { return true }
   if path == "/api/diagnostics/kill" { return true }
+  if path == "/api/import/apply" { return true }
+  if path == "/api/discovery/update" { return true }
   if strings.starts_with(path, "/api/uploads/") && strings.ends_with(path, "/open") { return true }
   if strings.starts_with(path, "/api/connect/devices/") { return true }
   if strings.starts_with(path, "/api/connect/remotes") { return true }
@@ -540,6 +564,7 @@ fn is_localhost_only_route(method: str, path: str) bool {
       return true
     }
     if strings.starts_with(path, "/api/providers/") { return true }
+    if path == "/api/provider-instances" || strings.starts_with(path, "/api/provider-instances/") { return true }
   }
   return false
 }
@@ -557,6 +582,8 @@ fn is_control_plane_api(method: str, path: str) bool {
     path == "/api/providers/upsert" ||
     path == "/api/cli/install-path" ||
     path == "/api/diagnostics/kill" ||
+    path == "/api/import/apply" ||
+    path == "/api/discovery/update" ||
     strings.starts_with(path, "/api/connect/devices/") ||
     strings.starts_with(path, "/api/connect/remotes")
   {
@@ -564,6 +591,7 @@ fn is_control_plane_api(method: str, path: str) bool {
   }
   if method != "GET" {
     if path == "/api/settings" ||
+      path == "/api/sync/state" ||
       path == "/api/computer/action" ||
       path == "/api/computer/safety" ||
       path == "/api/secrets" ||
@@ -571,8 +599,18 @@ fn is_control_plane_api(method: str, path: str) bool {
       path == "/api/connections" ||
       strings.starts_with(path, "/api/connections/") ||
       path == "/api/workflows" ||
-      (strings.starts_with(path, "/api/workflows/") && !strings.starts_with(path, "/api/workflows/questions")) ||
-      strings.starts_with(path, "/api/providers/")
+      strings.starts_with(path, "/api/workflows/") ||
+      strings.starts_with(path, "/api/providers/") ||
+      path == "/api/provider-instances" ||
+      strings.starts_with(path, "/api/provider-instances/") ||
+      path == "/api/terminals" ||
+      strings.starts_with(path, "/api/terminals/") ||
+      path == "/api/lab/run" ||
+      strings.starts_with(path, "/api/lab/") ||
+      path == "/api/guest/shares" ||
+      strings.starts_with(path, "/api/guest/shares/") ||
+      (strings.starts_with(path, "/api/guest/messages/") &&
+        (strings.ends_with(path, "/approve") || strings.ends_with(path, "/deny")))
     {
       return true
     }
@@ -589,6 +627,8 @@ fn is_control_plane_api(method: str, path: str) bool {
 
 fn verify_local_ui_session(request: *const http.Request, app: *ServerApp) bool {
   if app.ui_session_len == 0 { return true }
+  sfs := strings.trim(http.request_header(request, "Sec-Fetch-Site") catch "")
+  if sfs.len > 0 && !eq_ascii_ci(sfs, "same-origin") && !eq_ascii_ci(sfs, "none") { return false }
   expected := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
   ck := strings.trim(http.cookie(request, "duet_ui_session") catch "")
   if ck.len > 0 && constant_time_eq(ck, expected) { return true }
@@ -598,7 +638,7 @@ fn verify_local_ui_session(request: *const http.Request, app: *ServerApp) bool {
 }
 
 fn handle_http_request(response: *http.Response, request: *const http.Request) !io.IoErr {
-  ctx := #cast(*ConnContext, request.context)
+  ctx := request_conn_ctx(request)
   app := ctx.app
   proxied := is_proxied_request(request)
   is_remote := !ctx.peer.is_loopback || proxied
@@ -742,10 +782,7 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
     hdr_match_state: 0,
   }
   if cors_allowed {
-    response.output = .{
-      data: #cast(rawptr, &ctx.cors_state),
-      write: cors_writer_write,
-    }
+    response.output = io.writer(&ctx.cors_state, cors_writer_write)
   }
   defer {
     flush_cors_state(&ctx.cors_state, orig_output)
@@ -762,9 +799,7 @@ fn shift_buf_left(buf: []u8, used: *usize, consumed: usize) {
     return
   }
   rem := used.* - consumed
-  for i in 0..rem {
-    buf[i] = buf[consumed + i]
-  }
+  _ = slice.move<u8>(buf[..rem], buf[consumed..used.*])
   used.* = rem
 }
 
@@ -849,10 +884,15 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
   req_num: u64 = 0
 
   for {
-    // Use 15s header read deadline on initial request (Slowloris defense) and 60s idle timeout between keep-alive requests
+    // Enforce a cumulative 15s monotonic header deadline (Slowloris defense) and 60s idle timeout between keep-alive requests
+    head_started := used > 0 || req_num == 0
+    head_deadline_ns: i64 = 0
+    if head_started {
+      head_deadline_ns = time.monotonic_ns() + 15 * time.Second
+    }
     if ctx.fd >= 0 {
       idle_to := 60 * time.Second
-      if req_num == 0 {
+      if head_started {
         idle_to = 15 * time.Second
       }
       socket.receive_timeout(ctx.fd, idle_to) catch {}
@@ -860,7 +900,6 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     // 1. Read until complete HTTP request head is present in base_storage.
     head_res := http.FrameResult{}
     head_ready := false
-    head_started := used > 0
     for !head_ready {
       fr := http.frame_request_head(base_storage[..used], base_storage.len) catch {
         err_resp := http.Response{ output: output, closing: true }
@@ -883,16 +922,37 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
         send_api_error(&err_resp, 431, "request headers too large") catch {}
         return
       }
+      if head_started {
+        rem_ns := head_deadline_ns - time.monotonic_ns()
+        if rem_ns <= 0 {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 408, "request header timeout") catch {}
+          return
+        }
+        if ctx.fd >= 0 {
+          socket.receive_timeout(ctx.fd, rem_ns) catch {}
+        }
+      }
       n := io.read(input, base_storage[used..]) catch { return }
       if n == 0 {
         ended = true
       } else {
         used += n
-        if !head_started && req_num > 0 && ctx.fd >= 0 {
+        if !head_started {
           head_started = true
-          socket.receive_timeout(ctx.fd, 15 * time.Second) catch {}
+          head_deadline_ns = time.monotonic_ns() + 15 * time.Second
+          if ctx.fd >= 0 {
+            socket.receive_timeout(ctx.fd, 15 * time.Second) catch {}
+          }
+        } else if time.monotonic_ns() >= head_deadline_ns {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 408, "request header timeout") catch {}
+          return
         }
       }
+    }
+    if ctx.fd >= 0 {
+      socket.receive_timeout(ctx.fd, 30 * time.Second) catch {}
     }
     req_num += 1
 
@@ -953,7 +1013,6 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     keep := false
     region req_big(label: "http.large_req", limit: 28 * MiB) {
       big_buf: []u8
-      chunk_buf: [..]u8
       big_used := used
       if big_used > max_req_bytes {
         err_resp := http.Response{ output: output, closing: true }
@@ -988,47 +1047,57 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
           }
         }
       } else {
-        // Chunked body: grow dynamically via built-in [..]u8 (zero-copy 64 MiB virtual lane above 16 KiB).
-        #reserve(&chunk_buf, big_cap)
-        for i in 0..big_used {
-          #push(&chunk_buf, base_storage[i])
+        // Chunked body: read directly into a geometrically growing fallible buffer (zero byte-by-byte copy).
+        cur_cap := big_cap
+        if cur_cap < big_used + 8192 { cur_cap = big_used + 8192 }
+        if cur_cap > max_req_bytes { cur_cap = max_req_bytes }
+        big_buf = #try_alloc([]u8, cur_cap) catch {
+          err_resp := http.Response{ output: output, closing: true }
+          send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
+          return
+        }
+        if big_used > 0 {
+          _ = slice.copy<u8>(big_buf[..big_used], base_storage[..big_used])
         }
         used = 0
         chunk_pos := head_res.consumed
         in_trailers := false
-        rd_tmp: [8192]u8
         for {
-          scan_rc := advance_chunked_scan(chunk_buf[..], chunk_buf.len, &chunk_pos, &in_trailers)
+          scan_rc := advance_chunked_scan(big_buf[..big_used], big_used, &chunk_pos, &in_trailers)
           if scan_rc != 0 { break }
           if ended {
             err_resp := http.Response{ output: output, closing: true }
             send_api_error(&err_resp, 413, "incomplete request body") catch {}
             return
           }
-          if chunk_buf.len >= max_req_bytes {
+          if big_used >= max_req_bytes {
             err_resp := http.Response{ output: output, closing: true }
             send_api_error(&err_resp, 413, "request body exceeds 24 MiB limit") catch {}
             return
           }
-          avail := max_req_bytes - chunk_buf.len
-          want := rd_tmp.len
-          if avail < rd_tmp.len {
-            want = avail
+          if big_used == big_buf.len {
+            next_cap := big_buf.len * 2
+            if next_cap < big_used + 16384 { next_cap = big_used + 16384 }
+            if next_cap > max_req_bytes { next_cap = max_req_bytes }
+            next_buf := #try_alloc([]u8, next_cap) catch {
+              err_resp := http.Response{ output: output, closing: true }
+              send_api_error(&err_resp, 413, "request body exceeds memory limit") catch {}
+              return
+            }
+            _ = slice.copy<u8>(next_buf[..big_used], big_buf[..big_used])
+            big_buf = next_buf
           }
-          n := io.read(input, rd_tmp[..want]) catch {
+          want := big_buf.len - big_used
+          if want > 65536 { want = 65536 }
+          n := io.read(input, big_buf[big_used..big_used + want]) catch {
             return
           }
           if n == 0 {
             ended = true
           } else {
-            #reserve(&chunk_buf, chunk_buf.len + n)
-            for i in 0..n {
-              #push(&chunk_buf, rd_tmp[i])
-            }
+            big_used += n
           }
         }
-        big_buf = chunk_buf[..]
-        big_used = chunk_buf.len
       }
 
       framed_big := http.frame_request_decoding(big_buf[..big_used], max_req_bytes) catch {

@@ -184,7 +184,7 @@ fn capture_vcs_diff_snapshot(cwd: str) str in region {
   if root.len > 0 {
     args: [2]str = ["diff", "--git"]
     d := run_jj_capture_limited(cwd, args[..], 33 * KiB)
-    if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
+    if d.len > 32768 { return strings.format("{}\n... (diff truncated)", truncate_utf8_bytes(d, 32768)) }
     return d
   }
   return capture_git_diff_snapshot(cwd)
@@ -356,7 +356,7 @@ fn get_jj_status_impl(dir: str, rev: str) JjStatusResponse in region {
   diff_args: [4]str = ["diff", "--git", "-r", target_rev]
   diff := run_jj_capture(dir, diff_args[..])
   if diff.len > 65536 {
-    diff = strings.format("{}\n... (diff truncated)", diff[..65536])
+    diff = strings.format("{}\n... (diff truncated)", truncate_utf8_bytes(diff, 65536))
   }
 
   return .{
@@ -473,47 +473,47 @@ fn is_allowed_provider_api_key_env(env_name: str) bool {
 }
 
 fn is_safe_probe_endpoint_url(url: str) bool in region {
-  u := strings.trim(url)
-  if !is_safe_http_url(u) { return false }
-  low := strings.ascii_lower(u)
-  scheme_end := strings.find(low, "://") catch { return false }
-  rest := low[(scheme_end + 3)..]
-  auth_end := rest.len
-  for i in 0..rest.len {
-    ch := rest[i]
-    if ch == '/' || ch == '?' || ch == '#' {
-      auth_end = i
-      break
-    }
-  }
-  auth := rest[..auth_end]
-  if auth.len == 0 || strings.contains(auth, "@") { return false }
-  host := auth
-  if auth[0] == '[' {
-    rb := strings.find_byte(auth, ']') catch { return false }
-    host = auth[1..rb]
-  } else {
-    cidx := strings.find_byte(auth, ':') catch auth.len
-    host = auth[..cidx]
-  }
-  for host.len > 0 && host[host.len - 1] == '.' {
-    host = host[..(host.len - 1)]
-  }
-  if host.len == 0 { return false }
+  host: str = ""
+  port: u16 = 0
+  if !extract_http_host_port(url, &host, &port) { return false }
   if strings.starts_with(host, "169.254.") ||
     strings.contains(host, "169.254.") ||
-    strings.starts_with(host, "fe80:") ||
+    host == "0.0.0.0" ||
+    host == "0" ||
+    strings.starts_with(host, "0.") ||
     host == "100.100.100.200" ||
-    host == "fd00:ec2::254" ||
-    strings.contains(host, ":ffff:") ||
-    strings.starts_with(host, "::ffff:") ||
     host == "metadata.google.internal" ||
     strings.ends_with(host, ".metadata.google.internal") ||
     host == "metadata.goog" ||
     strings.ends_with(host, ".metadata.goog") ||
-    is_obfuscated_ip_host(host)
+    strings.ends_with(host, ".localhost") ||
+    is_obfuscated_ip_host(host) ||
+    (host != "::1" && is_ipv6_mapped_or_special_host(host))
   {
     return false
+  }
+  v4: [4]u8
+  if parse_ipv4_octets(host, &v4) {
+    if is_blocked_ipv4_octets(v4, true, true) { return false }
+  }
+  return true
+}
+
+fn is_safe_external_endpoint_url(url: str) bool in region {
+  if !is_safe_probe_endpoint_url(url) { return false }
+  host: str = ""
+  port: u16 = 0
+  if !extract_http_host_port(url, &host, &port) { return false }
+  if host == "localhost" || strings.ends_with(host, ".localhost") ||
+    host == "::1" || host == "::" ||
+    strings.starts_with(host, "127.") ||
+    is_ipv6_mapped_or_special_host(host)
+  {
+    return false
+  }
+  v4: [4]u8
+  if parse_ipv4_octets(host, &v4) {
+    if is_blocked_ipv4_octets(v4, false, false) { return false }
   }
   return true
 }
@@ -661,11 +661,22 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       return .{ ok: false, status: "error", detail: msg, latency_ms: dt }
     }
     if conn.endpoint.len > 0 {
-      if !is_safe_probe_endpoint_url(conn.endpoint) {
+      if !is_safe_external_endpoint_url(conn.endpoint) {
         return .{
           ok: false,
           status: "error",
-          detail: "blocked unsafe or metadata peer endpoint URL",
+          detail: "blocked unsafe, loopback, private, or metadata peer endpoint URL",
+          latency_ms: unix_ms() - t0,
+        }
+      }
+      r_host: str = ""
+      r_port: u16 = 0
+      r_lit := false
+      if resolve_and_validate_endpoint_ip(conn.endpoint, false, false, &r_host, &r_port, &r_lit).len == 0 {
+        return .{
+          ok: false,
+          status: "error",
+          detail: "blocked peer endpoint host after DNS validation",
           latency_ms: unix_ms() - t0,
         }
       }
@@ -694,10 +705,10 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
   }
 
   // Webhook check
-  if is_safe_probe_endpoint_url(conn.endpoint) {
+  if is_safe_external_endpoint_url(conn.endpoint) {
     return .{ ok: true, status: "ready", detail: "webhook URL valid", latency_ms: unix_ms() - t0 }
   }
-  return .{ ok: false, status: "error", detail: "webhook URL must be a safe http:// or https:// URL", latency_ms: 0 }
+  return .{ ok: false, status: "error", detail: "webhook URL must be a safe public http:// or https:// URL", latency_ms: 0 }
 }
 
 fn marshal_json_str(s: str, fallback: str) str in region {
@@ -737,9 +748,6 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   }
   if mcp_count == 0 { return "" }
 
-  fs.make_directory_mode(".duet", 0o700) catch {
-    fs.make_directory_all(".duet") catch {}
-  }
   w := json.region_writer(1024)
   json.object_begin(&w)
   json.key(&w, "mcpServers")
@@ -789,11 +797,23 @@ fn write_runtime_mcp_config_for(eng: *Engine, workspace: str) str in region {
   }
   if ws_tag.len == 0 { ws_tag = "default" }
   if ws_tag.len > 48 { ws_tag = ws_tag[..48] }
-  path := strings.format(".duet/mcp-runtime-{}.json", ws_tag)
-  tmp_path := strings.format(".duet/mcp-runtime-{}.{}.tmp", ws_tag, generate_random_hex(8))
+  state_dir := duet_state_dir()
+  tmp_dir := strings.format("{}/tmp", trim_trailing_slash(state_dir))
+  fs.make_directory_mode(state_dir, 0o700) catch {
+    fs.make_directory_all(state_dir) catch {}
+  }
+  fs.make_directory_mode(tmp_dir, 0o700) catch {
+    fs.make_directory_all(tmp_dir) catch {}
+  }
+  path := strings.format("{}/mcp-runtime-{}.json", tmp_dir, ws_tag)
+  tmp_path := strings.format("{}/mcp-runtime-{}.{}.tmp", tmp_dir, ws_tag, generate_random_hex(8))
   hook_cfg_gate_enter(eng)
   defer hook_cfg_gate_leave(eng)
   fs.write_atomic_text(path, tmp_path, encoded) catch { return "" }
+  if path.len > 0 && path[0] != '/' {
+    abs := canonical_path(path)
+    if abs.len > 0 { return abs }
+  }
   return path
 }
 
@@ -1162,8 +1182,14 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
   handoff_prompt := strings.text(&b)
 
   if conn.endpoint.len > 0 {
-    if !is_safe_probe_endpoint_url(conn.endpoint) {
+    if !is_safe_external_endpoint_url(conn.endpoint) {
       return .{ ok: false, mode: "peer", error: "Blocked unsafe remote peer URL" }
+    }
+    h_host: str = ""
+    h_port: u16 = 0
+    h_lit := false
+    if resolve_and_validate_endpoint_ip(conn.endpoint, false, false, &h_host, &h_port, &h_lit).len == 0 {
+      return .{ ok: false, mode: "peer", error: "Blocked remote peer host after DNS validation" }
     }
     base := strings.trim(conn.endpoint)
     if strings.ends_with(base, "/") { base = base[..base.len - 1] }
