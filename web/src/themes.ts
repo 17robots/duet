@@ -518,6 +518,24 @@ export function loadAppearance(): AppearancePrefs {
   };
 }
 
+export const WELCOME_DONE_KEY = "duet.welcomeCompleted.v1";
+
+export function isWelcomeCompleted(): boolean {
+  try {
+    return localStorage.getItem(WELCOME_DONE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markWelcomeCompleted(): void {
+  try {
+    localStorage.setItem(WELCOME_DONE_KEY, "1");
+  } catch {
+    // ignore
+  }
+}
+
 export function saveAndApplyAppearance(prefs: AppearancePrefs): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
@@ -640,6 +658,16 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     for (const [k, v] of Object.entries(customVars)) {
       root.style.setProperty(k, v);
       appliedCustomVarKeys.add(k);
+    }
+    const accentHex = customVars["--accent"];
+    if (accentHex && /^#[0-9a-fA-F]{6}$/.test(accentHex.trim())) {
+      const hex = accentHex.trim();
+      const lum =
+        0.299 * parseInt(hex.slice(1, 3), 16) +
+        0.587 * parseInt(hex.slice(3, 5), 16) +
+        0.114 * parseInt(hex.slice(5, 7), 16);
+      root.style.setProperty("--accent-fg", lum > 150 ? "#0b0d12" : "#ffffff");
+      appliedCustomVarKeys.add("--accent-fg");
     }
   }
 

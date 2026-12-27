@@ -96,6 +96,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
   const [confirmNote, setConfirmNote] = useState<Record<string, string>>({});
   const [revealSecret, setRevealSecret] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
+  const [submitErr, setSubmitErr] = useState("");
   const [localDone, setLocalDone] = useState<"pending" | "answered" | "dismissed">("pending");
   const [localAnswers, setLocalAnswers] = useState<Record<string, unknown> | null>(null);
 
@@ -114,6 +115,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
     setOtherText({});
     setConfirmNote({});
     setRevealSecret({});
+    setSubmitErr("");
     setLocalDone("pending");
     setLocalAnswers(null);
   }, [resetKey]);
@@ -358,6 +360,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
       const finalAns = buildFinalAnswers();
       const formatted = formatAnswersMarkdown(questions, finalAns, hasSecretField);
       setBusy(true);
+      setSubmitErr("");
       void Promise.resolve(onSubmit(finalAns, formatted))
         .then(() => {
           if (hasSecretField) {
@@ -375,7 +378,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
           }
           setLocalDone("answered");
         })
-        .catch(() => {})
+        .catch((err: unknown) => {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+          setSubmitErr(err instanceof Error && err.message ? err.message : "Could not send response. Please retry.");
+        })
         .finally(() => setBusy(false));
     };
 
@@ -800,17 +806,43 @@ export const MobilePromptCard = memo(function MobilePromptCard({
         <Text style={{ fontSize: 11.5, color: theme.textMuted }}>{helperNote}</Text>
       ) : null}
 
+      {submitErr ? (
+        <View
+          accessibilityLiveRegion="polite"
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.err,
+            backgroundColor: theme.errBg,
+          }}
+        >
+          <Text style={{ fontSize: 12, color: theme.err, fontWeight: "600" }}>{submitErr}</Text>
+        </View>
+      ) : null}
+
       {canSubmit ? (
         <View style={styles.footRow}>
           {onDismiss && !isT3Synced ? (
             <Pressable
               style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
               disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss prompt"
               onPress={() => {
                 setBusy(true);
+                setSubmitErr("");
                 void Promise.resolve(onDismiss())
                   .then(() => setLocalDone("dismissed"))
-                  .catch(() => {})
+                  .catch((err: unknown) => {
+                    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+                    setSubmitErr(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : "Could not dismiss prompt. Please retry.",
+                    );
+                  })
                   .finally(() => setBusy(false));
               }}
             >

@@ -1768,7 +1768,11 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
 
       {/* Backdrop for transient overlay / mobile drawer */}
       <Show when={isOverlayPeek() && props.transientOpen}>
-        <div class="nav-backdrop" onMouseDown={props.onCloseTransient} />
+        <div
+          class="nav-backdrop"
+          onMouseDown={props.onCloseTransient}
+          onClick={props.onCloseTransient}
+        />
       </Show>
 
       {/* Single Morphing Navigator Surface: Hidden | Pinned Sidebar | Expanded Overview */}

@@ -615,7 +615,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
             hook_cmd := strings.trim(settings.post_edit_hook)
             if hook_cmd.len > 0 && run.cwd.len > 0 && run.workflow_name != "import" && steps.len > last_hook_step_count {
               last_hook_step_count = steps.len
-              hres := run_project_verify(&ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
+              hres := run_project_verify(eng, &ProjectVerifyRequest{ cwd: run.cwd, command: hook_cmd })
               if hres.ok {
                 emit_event(eng, run_id, "", "info", strings.format("✓ Post-edit hook passed ({} · {}ms)", hook_cmd, hres.duration_ms))
               } else {
@@ -638,7 +638,7 @@ fn run_coordinator_loop(eng: *Engine, run_id: str) {
                   if st.model.len > 0 { last_model = st.model }
                 }
               }
-              vres := run_project_verify(&ProjectVerifyRequest{ cwd: run.cwd, command: run.verify_loop_cmd })
+              vres := run_project_verify(eng, &ProjectVerifyRequest{ cwd: run.cwd, command: run.verify_loop_cmd })
               if vres.ok {
                 emit_event(
                   eng,

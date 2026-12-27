@@ -145,8 +145,14 @@ export function CommandPaletteModal({
           autoCapitalize="none"
           autoCorrect={false}
         />
-        <Pressable onPress={onClose} style={s.closeBtn}>
-          <Text style={s.closeTxt}>Esc</Text>
+        <Pressable
+          onPress={onClose}
+          style={s.closeBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Close command palette"
+          hitSlop={6}
+        >
+          <Text style={s.closeTxt}>Close</Text>
         </Pressable>
       </View>
 
@@ -250,6 +256,18 @@ export function CommandPaletteModal({
             ))}
           </>
         )}
+        {!searching &&
+          recentRuns.length === 0 &&
+          matchingActions.length === 0 &&
+          matchingWorkspaces.length === 0 &&
+          matchingRuns.length === 0 && (
+            <View style={s.emptyWrap}>
+              <Text style={s.emptyTitle}>No matching commands</Text>
+              <Text style={s.emptySub}>
+                {q ? `No threads, workspaces, or actions match "${query.trim()}".` : "Start typing to search threads, workspaces, or actions."}
+              </Text>
+            </View>
+          )}
       </ScrollView>
     </SheetModal>
   );
@@ -308,5 +326,13 @@ function makeStyles(c: ThemePalette) {
       borderColor: c.borderStrong,
     },
     wsTxt: { color: c.accent, fontSize: 12, fontWeight: "600" },
+    emptyWrap: {
+      paddingVertical: 32,
+      paddingHorizontal: 16,
+      alignItems: "center",
+      gap: 6,
+    },
+    emptyTitle: { color: c.textSoft, fontSize: 14, fontWeight: "600" },
+    emptySub: { color: c.textMuted, fontSize: 12.5, textAlign: "center" },
   });
 }

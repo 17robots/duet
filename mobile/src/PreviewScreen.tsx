@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
@@ -27,6 +28,7 @@ export function PreviewScreen({
   onSendToChat?: (prompt: string) => void;
 }) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(theme), [theme]);
   const [urlInput, setUrlInput] = useState("http://127.0.0.1:5173");
   const [ports, setPorts] = useState<DiscoveredPortItem[]>([]);
@@ -182,6 +184,7 @@ export function PreviewScreen({
     <KeyboardAvoidingView
       style={s.wrap}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 48 : 0}
     >
       {/* URL Bar */}
       <View style={s.urlBar}>
@@ -207,6 +210,8 @@ export function PreviewScreen({
         </Pressable>
         <Pressable
           onPress={() => void runCmd("screenshot")}
+          accessibilityRole="button"
+          accessibilityLabel="Refresh preview screenshot"
           style={({ pressed }) => [s.iconBtn, pressStyle(pressed)]}
         >
           <Text style={s.iconBtnTxt}>↻</Text>
@@ -226,6 +231,7 @@ export function PreviewScreen({
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
           style={s.portsStrip}
           contentContainerStyle={{ paddingHorizontal: 10, gap: 6, alignItems: "center" }}
           {...HORIZONTAL_SWIPE_LOCK_PROPS}
@@ -274,7 +280,11 @@ export function PreviewScreen({
 
       {err ? <Text style={s.errTxt}>{err}</Text> : null}
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={{ padding: 12, gap: 10 }}
+        keyboardShouldPersistTaps="handled"
+      >
         {loading && <ActivityIndicator color={theme.accent} />}
 
         {tab === "view" ? (

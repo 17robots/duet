@@ -678,7 +678,7 @@ fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request
     }
     verified := true
     if req.run_verify {
-      vres := run_project_verify(&ProjectVerifyRequest{ cwd: base, command: "" })
+      vres := run_project_verify(app.eng, &ProjectVerifyRequest{ cwd: base, command: "" })
       verified = vres.ok
     }
     cleaned := false

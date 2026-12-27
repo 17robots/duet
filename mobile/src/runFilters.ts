@@ -41,7 +41,7 @@ export type MobileStateFilter =
   | "waiting"
   | Exclude<MobileRunState, "">;
 
-export type DrawerBucket = "active" | "parked" | "snoozed" | "settled" | "vault";
+export type DrawerBucket = "active" | "snoozed" | "settled" | "vault";
 export type DrawerSubFilter = "all" | "active" | "waiting";
 export type DrawerSortMode = "updated" | "created";
 
@@ -83,16 +83,14 @@ export function runStatusToneColor(
 function isRunInDrawerBucket(
   r: RunRecord,
   threadBucket: DrawerBucket,
-  parkedRunIds: Record<string, boolean>,
   now: number,
 ): boolean {
   if (r.thread_kind === "subagent") return false;
   if (r.vault_archived_at && r.vault_archived_at > 0) return false;
   const settled = isRunSettled(r);
   const snoozed = Boolean(r.snoozed_until && r.snoozed_until > now);
-  if (threadBucket === "parked") return !settled && Boolean(parkedRunIds[r.id]);
   if (threadBucket === "snoozed") return !settled && snoozed;
-  if (threadBucket === "active") return !settled && !snoozed && !parkedRunIds[r.id];
+  if (threadBucket === "active") return !settled && !snoozed;
   if (threadBucket === "settled") return settled;
   return false;
 }
@@ -101,7 +99,6 @@ export function computeDrawerScopeCounts(opts: {
   runs: RunRecord[];
   threadBucket: DrawerBucket;
   selectedWsFilter: string | null;
-  parkedRunIds: Record<string, boolean>;
   unreadRunIds: Record<string, boolean>;
   now?: number;
 }): { activeScopeCount: number; waitingScopeCount: number } {
@@ -112,7 +109,7 @@ export function computeDrawerScopeCounts(opts: {
   let activeScopeCount = 0;
   let waitingScopeCount = 0;
   for (const r of opts.runs) {
-    if (!isRunInDrawerBucket(r, opts.threadBucket, opts.parkedRunIds, now)) continue;
+    if (!isRunInDrawerBucket(r, opts.threadBucket, now)) continue;
     if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) continue;
     const unread = Boolean(opts.unreadRunIds[r.id]);
     if (isMobileRunActive(r, unread)) activeScopeCount += 1;
@@ -123,19 +120,16 @@ export function computeDrawerScopeCounts(opts: {
 
 export function computeBucketCounts(
   runs: RunRecord[],
-  parkedRunIds: Record<string, boolean>,
   unreadRunIds: Record<string, boolean>,
   now = Date.now(),
 ): {
   working: number;
-  parked: number;
   snoozed: number;
   settled: number;
   activeScopeCount: number;
   waitingScopeCount: number;
 } {
   let working = 0;
-  let parked = 0;
   let snoozed = 0;
   let settled = 0;
   let activeScopeCount = 0;
@@ -145,8 +139,6 @@ export function computeBucketCounts(
     if (r.vault_archived_at && r.vault_archived_at > 0) continue;
     if (isRunSettled(r)) {
       settled += 1;
-    } else if (parkedRunIds[r.id]) {
-      parked += 1;
     } else if (r.snoozed_until && r.snoozed_until > now) {
       snoozed += 1;
     } else {
@@ -156,7 +148,7 @@ export function computeBucketCounts(
       if (isMobileRunWaiting(r, unread)) waitingScopeCount += 1;
     }
   }
-  return { working, parked, snoozed, settled, activeScopeCount, waitingScopeCount };
+  return { working, snoozed, settled, activeScopeCount, waitingScopeCount };
 }
 
 export function filterDrawerRuns(opts: {
@@ -166,7 +158,6 @@ export function filterDrawerRuns(opts: {
   selectedWsFilter: string | null;
   drawerSubFilter: DrawerSubFilter;
   drawerSort: DrawerSortMode;
-  parkedRunIds: Record<string, boolean>;
   unreadRunIds: Record<string, boolean>;
   searchQuery: string;
   ftsHits: Record<string, boolean>;
@@ -176,7 +167,7 @@ export function filterDrawerRuns(opts: {
   const now = opts.now ?? Date.now();
   const q = opts.searchQuery.trim().toLowerCase();
   const matchesDrawerFilters = (r: RunRecord) => {
-    if (!isRunInDrawerBucket(r, opts.threadBucket, opts.parkedRunIds, now)) return false;
+    if (!isRunInDrawerBucket(r, opts.threadBucket, now)) return false;
     if (opts.selectedWsFilter && (r.workspace || "home") !== opts.selectedWsFilter) return false;
     const isUnread = Boolean(opts.unreadRunIds[r.id]);
     if (opts.drawerSubFilter === "active" && !isMobileRunActive(r, isUnread)) return false;
@@ -208,11 +199,10 @@ export function computeNextWaitingRun(
   runs: RunRecord[],
   currentRunId: string | null,
   unreadRunIds: Record<string, boolean>,
-  parkedRunIds: Record<string, boolean>,
   now = Date.now(),
 ): { waiting: RunRecord[]; next: RunRecord | null } {
   const waiting = runs
-    .filter((r) => isRunActiveOnStage(r, now) && !parkedRunIds[r.id] && isMobileRunWaiting(r, Boolean(unreadRunIds[r.id])))
+    .filter((r) => isRunActiveOnStage(r, now) && isMobileRunWaiting(r, Boolean(unreadRunIds[r.id])))
     .sort((a, b) => {
       const rank = (r: RunRecord) => {
         const st = classifyMobileRunState(r);
@@ -370,7 +360,6 @@ export function computeOverviewRows(opts: {
         approvalCnt += 1;
       } else if (tone === "err") {
         failedCnt += 1;
-        approvalCnt += 1;
       } else if (tone === "ok") finishedCount += 1;
     }
     rows.push({ ws, wsRuns, wsPanes, runningCnt, approvalCnt, warnCnt, failedCnt, finishedCount });
@@ -465,7 +454,6 @@ export function buildDrawerWorkspaceShelves(opts: {
   workspaces: string[];
   runs: RunRecord[];
   workspacePanesByWs: Record<string, WorkspacePaneItem[]>;
-  parkedRunIds: Record<string, boolean>;
   unreadRunIds: Record<string, boolean>;
   scope: DrawerSubFilter;
   now?: number;
@@ -480,7 +468,7 @@ export function buildDrawerWorkspaceShelves(opts: {
   let runningThreadCount = 0;
 
   for (const r of opts.runs) {
-    if (!isRunInDrawerBucket(r, "active", opts.parkedRunIds, now)) continue;
+    if (!isRunInDrawerBucket(r, "active", now)) continue;
     rawActiveRuns.push(r);
     activeVisibleIds.add(r.id);
   }
@@ -576,30 +564,24 @@ export function buildDrawerWorkspaceShelves(opts: {
 }
 
 /**
- * Compute sorted runs for the quiet footer buckets (Settled / Snoozed / Parked),
+ * Compute sorted runs for the quiet footer buckets (Settled / Snoozed),
  * matching Desktop WorkspaceNavigator's exact sort order and cap.
  */
 export function filterBucketRuns(opts: {
   runs: RunRecord[];
-  bucket: "settled" | "snoozed" | "parked";
-  parkedRunIds: Record<string, boolean>;
+  bucket: "settled" | "snoozed";
   now?: number;
 }): RunRecord[] {
   const now = opts.now ?? Date.now();
   if (opts.bucket === "settled") {
     return opts.runs
-      .filter((r) => isRunInDrawerBucket(r, "settled", opts.parkedRunIds, now))
+      .filter((r) => isRunInDrawerBucket(r, "settled", now))
       .sort((a, b) => (b.settled_at || b.updated_at || 0) - (a.settled_at || a.updated_at || 0))
       .slice(0, 60);
   }
-  if (opts.bucket === "snoozed") {
-    return opts.runs
-      .filter((r) => isRunInDrawerBucket(r, "snoozed", opts.parkedRunIds, now))
-      .sort((a, b) => (a.snoozed_until || 0) - (b.snoozed_until || 0));
-  }
   return opts.runs
-    .filter((r) => isRunInDrawerBucket(r, "parked", opts.parkedRunIds, now))
-    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    .filter((r) => isRunInDrawerBucket(r, "snoozed", now))
+    .sort((a, b) => (a.snoozed_until || 0) - (b.snoozed_until || 0));
 }
 
 export function formatShortWakeTime(ts: number): string {

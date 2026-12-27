@@ -52,7 +52,7 @@ export {
   type ParsedAttachment,
   type ParsedUserChip,
 };
-import { animateLayoutEase, pressStyle } from "./ui";
+import { animateLayoutEase, contrastOnFill, pressStyle } from "./ui";
 import type {
   EventRecord,
   PairedHost,
@@ -695,7 +695,14 @@ export const TurnRow = memo(function TurnRow({
     if (segs.length === 1 && !segs[0].match) return txt;
     return segs.map((seg, i) =>
       seg.match ? (
-        <Text key={i} style={{ backgroundColor: theme.warn, color: "#09090b", fontWeight: "700" }}>
+        <Text
+          key={i}
+          style={{
+            backgroundColor: theme.warn,
+            color: contrastOnFill(theme.warn),
+            fontWeight: "700",
+          }}
+        >
           {seg.text}
         </Text>
       ) : (
@@ -989,17 +996,23 @@ export const TurnRow = memo(function TurnRow({
           <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
           <View style={styles.approvalBtns}>
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Approve"
               style={[styles.approveBtn, { backgroundColor: theme.ok }]}
               onPress={() => onApprove(step.step_id, true)}
             >
-              <Text style={styles.approveTxt}>Approve</Text>
+              <Text style={[styles.approveTxt, { color: contrastOnFill(theme.ok) }]}>Approve</Text>
             </Pressable>
             {hasNextWaiting && (
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Approve and jump to next waiting thread"
                 style={[styles.approveBtn, { backgroundColor: theme.accent }]}
                 onPress={() => onApprove(step.step_id, true, true)}
               >
-                <Text style={styles.approveTxt}>Approve &amp; Next</Text>
+                <Text style={[styles.approveTxt, { color: contrastOnFill(theme.accent) }]}>
+                  Approve &amp; Next
+                </Text>
               </Pressable>
             )}
             <Pressable
@@ -1554,7 +1567,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 8,
   },
-  approveTxt: { color: "#052e16", fontSize: 12.5, fontWeight: "700" },
+  approveTxt: { fontSize: 12.5, fontWeight: "700" },
   rejectBtn: {
     paddingHorizontal: 14,
     paddingVertical: 7,

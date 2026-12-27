@@ -1,6 +1,6 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as Haptics from "expo-haptics";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -14,6 +14,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   claimPairingOnUrls,
   isEncryptedTransport,
@@ -50,9 +51,13 @@ export function ConnectScreen({
   onClose,
 }: ConnectScreenProps) {
   const { theme, themeId, setThemeId } = useTheme();
+  const insets = useSafeAreaInsets();
   const [permission, requestPermission] = useCameraPermissions();
   const [scanning, setScanning] = useState(false);
   const [scannedLock, setScannedLock] = useState(false);
+  const [scanHint, setScanHint] = useState("");
+  const lastInvalidScanAtRef = useRef(0);
+  const scanHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pendingPair, setPendingPair] = useState<QrPairPayload | null>(pendingDeepLink ?? null);
   const [manualOpen, setManualOpen] = useState(hosts.length === 0);
   const [manualUrl, setManualUrl] = useState("");
@@ -71,8 +76,15 @@ export function ConnectScreen({
     }
   }, [pendingDeepLink]);
 
+  useEffect(() => {
+    return () => {
+      if (scanHintTimerRef.current) clearTimeout(scanHintTimerRef.current);
+    };
+  }, []);
+
   const openScanner = async () => {
     setErrorMsg("");
+    setScanHint("");
     if (!permission?.granted) {
       const res = await requestPermission();
       if (!res.granted) {
@@ -97,14 +109,15 @@ export function ConnectScreen({
     setPairing(true);
     setErrorMsg("");
     setInfoMsg(`Connecting to ${parsed.name || "desktop"}…`);
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
 
     try {
       const host = await claimPairingOnUrls(parsed.urls, parsed.code, deviceName);
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       onHostAdded(host);
       setInfoMsg(`Paired with ${host.name}`);
       onClose?.();
     } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
       setErrorMsg(err instanceof Error ? err.message : "Pairing failed");
       setInfoMsg("");
     } finally {
@@ -116,7 +129,18 @@ export function ConnectScreen({
   const handleBarcodeScanned = ({ data }: { data: string }) => {
     if (scannedLock || pairing || pendingPair) return;
     const parsed = parseQrOrDeepLink(data);
-    if (!parsed) return;
+    if (!parsed) {
+      const now = Date.now();
+      if (now - lastInvalidScanAtRef.current > 2200) {
+        lastInvalidScanAtRef.current = now;
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        setScanHint("Not a Duet pairing QR code — open Pair Mobile on Duet Desktop.");
+        if (scanHintTimerRef.current) clearTimeout(scanHintTimerRef.current);
+        scanHintTimerRef.current = setTimeout(() => setScanHint(""), 3200);
+      }
+      return;
+    }
+    setScanHint("");
     setScannedLock(true);
     setScanning(false);
     setPendingPair(parsed);
@@ -146,7 +170,7 @@ export function ConnectScreen({
     const cleanUrl = validUrls[0] || "";
     const code = manualCode.trim().toUpperCase();
     if (!cleanUrl || !code) {
-      setErrorMsg("Enter a valid http:// or https:// desktop URL and 6-character pairing code.");
+      setErrorMsg("Enter a valid http:// or https:// desktop URL and 8-character pairing code.");
       return;
     }
     if (!isEncryptedTransport(cleanUrl)) {
@@ -212,7 +236,20 @@ export function ConnectScreen({
         <View style={styles.scannerOverlay}>
           <Text style={styles.scannerTitle}>Scan Duet QR Code</Text>
           <View style={styles.scannerBox} />
-          <Pressable style={styles.scannerCancel} onPress={() => setScanning(false)}>
+          {scanHint ? (
+            <View style={styles.scannerHintPill}>
+              <Text style={styles.scannerHintTxt}>{scanHint}</Text>
+            </View>
+          ) : null}
+          <Pressable
+            style={styles.scannerCancel}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel QR code scan"
+            onPress={() => {
+              setScanHint("");
+              setScanning(false);
+            }}
+          >
             <Text style={styles.scannerCancelTxt}>Cancel</Text>
           </Pressable>
         </View>
@@ -224,11 +261,17 @@ export function ConnectScreen({
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
       <View style={[styles.topHead, { borderBottomColor: theme.border }]}>
         <Text style={[styles.topTitle, { color: theme.text }]}>Machines &amp; Theme</Text>
         {onClose ? (
-          <Pressable onPress={onClose} hitSlop={10}>
+          <Pressable
+            onPress={onClose}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Done"
+          >
             <Text style={[styles.doneTxt, { color: theme.accent }]}>Done</Text>
           </Pressable>
         ) : null}
@@ -275,6 +318,8 @@ export function ConnectScreen({
                     </Pressable>
                     <Pressable
                       hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Ping ${h.name}`}
                       style={[styles.smallBtn, { borderColor: theme.border }]}
                       onPress={() => void handleReprobeHost(h)}
                     >
@@ -284,6 +329,8 @@ export function ConnectScreen({
                     </Pressable>
                     <Pressable
                       hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Unpair ${h.name}`}
                       style={[styles.smallBtn, styles.removeBtn, { borderColor: theme.border }]}
                       onPress={() => confirmRemoveHost(h)}
                     >
@@ -301,13 +348,19 @@ export function ConnectScreen({
           <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>PAIR COMPUTER</Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
             <Pressable
-              style={[styles.primaryBtn, { backgroundColor: theme.accent }]}
+              style={[styles.primaryBtn, { backgroundColor: theme.accent, opacity: pairing ? 0.7 : 1 }]}
               onPress={() => void openScanner()}
               disabled={pairing}
+              accessibilityRole="button"
+              accessibilityLabel="Scan Desktop QR Code"
             >
-              <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
-                Scan Desktop QR Code
-              </Text>
+              {pairing && !manualOpen ? (
+                <ActivityIndicator size="small" color={theme.accentText} />
+              ) : (
+                <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
+                  Scan Desktop QR Code
+                </Text>
+              )}
             </Pressable>
 
             <Pressable onPress={() => setManualOpen((v) => !v)}>
@@ -362,8 +415,16 @@ export function ConnectScreen({
               </View>
             )}
 
+            {pairing && !manualOpen ? (
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 4 }}>
+                <ActivityIndicator size="small" color={theme.accent} />
+                <Text style={[styles.infoTxt, { color: theme.textSoft }]}>
+                  {infoMsg || "Pairing…"}
+                </Text>
+              </View>
+            ) : null}
             {errorMsg ? <Text style={[styles.errTxt, { color: theme.err }]}>{errorMsg}</Text> : null}
-            {infoMsg ? <Text style={[styles.infoTxt, { color: theme.ok }]}>{infoMsg}</Text> : null}
+            {infoMsg && !(pairing && !manualOpen) ? <Text style={[styles.infoTxt, { color: theme.ok }]}>{infoMsg}</Text> : null}
           </View>
         </View>
 
@@ -571,6 +632,14 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.16)",
   },
   scannerCancelTxt: { color: "#fff", fontSize: 14, fontWeight: "600" },
+  scannerHintPill: {
+    marginHorizontal: 24,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: "rgba(239,68,68,0.88)",
+  },
+  scannerHintTxt: { color: "#fff", fontSize: 12.5, fontWeight: "600", textAlign: "center" },
   confirmBackdrop: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.6)",

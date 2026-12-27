@@ -23,6 +23,8 @@ import {
   AppState,
   Image,
   Keyboard,
+  LayoutAnimation,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -49,6 +51,7 @@ import {
 } from "./composerState";
 import { loadComposerState, saveComposerState, saveFollowUpMode } from "./composerStorage";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
+import { resolveComposerFlick } from "./mobileNavHelpers";
 import { useMobileActions, useThreadActions, type ThreadMode, type ToolId } from "./MobileContexts";
 import { MONO_FONT, useTheme } from "./theme";
 import {
@@ -67,7 +70,7 @@ import {
   type SkillInfo,
   type WorkflowFileInfo,
 } from "./types";
-import { ChipPill, pressStyle, PulseDot, SectionLabel, SheetModal } from "./ui";
+import { ChipPill, contrastOnFill, pressStyle, PulseDot, SectionLabel, SheetModal } from "./ui";
 
 const SLASH_TOOL_MAP: Record<string, ToolId> = {
   "/files": "files",
@@ -250,6 +253,7 @@ export const ThreadComposer = memo(
     const [reply, setReply] = useState("");
     const [composerSelPos, setComposerSelPos] = useState(0);
     const [composerFocused, setComposerFocused] = useState(false);
+    const [composerExpanded, setComposerExpanded] = useState(false);
     const [showCodePreview, setShowCodePreview] = useState(true);
     const [sending, setSending] = useState(false);
     const [stoppingRun, setStoppingRun] = useState(false);
@@ -1231,6 +1235,36 @@ export const ThreadComposer = memo(
       ]);
     };
 
+    const handleCancelVoice = async () => {
+      if (!recordingRef.current || transcribing) return;
+      if (recTimerRef.current) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      recordingRef.current = false;
+      void Haptics.selectionAsync();
+      let recordedUri: string | null = null;
+      try {
+        await audioRecorder.stop();
+        recordedUri = audioRecorder.uri || lastRecUriRef.current;
+      } catch {
+        recordedUri = audioRecorder.uri || lastRecUriRef.current;
+      } finally {
+        lastRecUriRef.current = null;
+        if (recordedUri) {
+          try {
+            new File(recordedUri).delete();
+          } catch {}
+        }
+        setRecording(false);
+        setRecordingSec(0);
+        await setAudioModeAsync({
+          allowsRecording: false,
+          playsInSilentMode: true,
+        }).catch(() => {});
+      }
+    };
+
     const handleToggleVoice = async () => {
       if (startingRecRef.current) return;
       startingRecRef.current = true;
@@ -1478,6 +1512,50 @@ export const ThreadComposer = memo(
       return /^\s*(?:[-*+]|\d+\.)\s/.test(curLine);
     }, [reply, composerSelPos]);
 
+    const composerExpandedRef = useRef(composerExpanded);
+    composerExpandedRef.current = composerExpanded;
+    const keyboardVisibleRef = useRef(keyboardVisible);
+    keyboardVisibleRef.current = keyboardVisible;
+
+    // Collapse expanded composer cleanly when switching threads
+    useEffect(() => {
+      setComposerExpanded(false);
+    }, [runId]);
+
+    const applyComposerFlick = useCallback((dx: number, dy: number, vy: number) => {
+      const act = resolveComposerFlick({
+        dx,
+        dy,
+        vy,
+        expanded: composerExpandedRef.current,
+        keyboardVisible: keyboardVisibleRef.current,
+      });
+      if (act === "expand") {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setComposerExpanded(true);
+        void Haptics.selectionAsync();
+        composerInputRef.current?.focus();
+      } else if (act === "collapse") {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setComposerExpanded(false);
+        void Haptics.selectionAsync();
+      } else if (act === "dismiss_keyboard") {
+        void Haptics.selectionAsync();
+        Keyboard.dismiss();
+      }
+    }, []);
+
+    const composerFlickPan = useRef(
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_evt, gs) =>
+          Math.abs(gs.dy) > 14 && Math.abs(gs.dy) > Math.abs(gs.dx) * 1.35,
+        onPanResponderRelease: (_evt, gs) => {
+          applyComposerFlick(gs.dx, gs.dy, gs.vy);
+        },
+      }),
+    ).current;
+
     return (
       <>
         {/* Bottom Unified Composer (works for Blank New Chat, Live Threads & T3 Code follow-ups) */}
@@ -1490,6 +1568,7 @@ export const ThreadComposer = memo(
               paddingBottom: keyboardVisible ? 6 : Math.max(bottomInset, 10),
             },
           ]}
+          {...composerFlickPan.panHandlers}
         >
           {/* Read-Aloud TTS Mini-Player Bar */}
           {tts.speaking && (
@@ -1548,6 +1627,8 @@ export const ThreadComposer = memo(
                 </Text>
               </Pressable>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Stop text-to-speech playback"
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 3,
@@ -1559,7 +1640,7 @@ export const ThreadComposer = memo(
                   stopTts();
                 }}
               >
-                <Text style={{ fontSize: 11, fontWeight: "700", color: "#fff" }}>Stop</Text>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: contrastOnFill(theme.err) }}>Stop</Text>
               </Pressable>
             </View>
           )}
@@ -1758,6 +1839,27 @@ export const ThreadComposer = memo(
                 Listening… {recordingSec}s
               </Text>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel voice recording"
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.voiceCancelBtn,
+                  {
+                    borderColor: theme.borderStrong,
+                    backgroundColor: theme.bgCard,
+                    opacity: transcribing ? 0.5 : 1,
+                  },
+                  pressStyle(pressed, 0.94),
+                ]}
+                disabled={transcribing}
+                onPress={() => void handleCancelVoice()}
+              >
+                <Text style={[styles.voiceDoneTxt, { color: theme.textSoft }]}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Finish and transcribe voice recording"
+                hitSlop={6}
                 style={({ pressed }) => [
                   styles.voiceDoneBtn,
                   { backgroundColor: theme.accent, opacity: transcribing ? 0.5 : 1 },
@@ -1781,6 +1883,39 @@ export const ThreadComposer = memo(
                 },
               ]}
             >
+              {/* Subtle vertical-flick grabber zone: swipe up to expand editor, swipe down to collapse / dismiss keyboard */}
+              <Pressable
+                style={styles.composerGrabberZone}
+                hitSlop={{ top: 8, bottom: 4, left: 32, right: 32 }}
+                accessibilityLabel={
+                  composerExpanded
+                    ? "Collapse composer"
+                    : "Swipe up to expand composer or down to dismiss keyboard"
+                }
+                onPress={() => {
+                  if (composerExpanded) {
+                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                    setComposerExpanded(false);
+                    void Haptics.selectionAsync();
+                  } else if (keyboardVisible) {
+                    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                    setComposerExpanded(true);
+                    void Haptics.selectionAsync();
+                  }
+                }}
+              >
+                <View
+                  style={[
+                    styles.composerGrabberPill,
+                    { backgroundColor: composerExpanded ? theme.accent : theme.borderStrong },
+                  ]}
+                />
+                {composerExpanded && (
+                  <Text style={[styles.composerGrabberCollapseTxt, { color: theme.textMuted }]}>
+                    ⤡
+                  </Text>
+                )}
+              </Pressable>
               {draftCodeBlocks.length > 0 && (
                 <View
                   style={[
@@ -1900,7 +2035,12 @@ export const ThreadComposer = memo(
               )}
               <TextInput
                 ref={composerInputRef}
-                style={[styles.input, { color: theme.text }]}
+                style={[
+                  styles.input,
+                  composerExpanded && styles.inputExpanded,
+                  { color: theme.text },
+                ]}
+                textAlignVertical={composerExpanded ? "top" : "auto"}
                 placeholder={
                   !hasRun
                     ? `Message ${draftWorkspace === "home" ? "Home Conductor" : `/${draftWorkspace}`}…`
@@ -1933,6 +2073,8 @@ export const ThreadComposer = memo(
                   {activeLineCanIndent && (
                     <>
                       <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Outdent list item"
                         style={[
                           styles.toolBtn,
                           {
@@ -1941,11 +2083,13 @@ export const ThreadComposer = memo(
                           },
                         ]}
                         onPress={() => indentReplyListLine(-1)}
-                        hitSlop={4}
+                        hitSlop={6}
                       >
                         <Text style={[styles.toolTxt, { color: theme.accent }]}>⇤</Text>
                       </Pressable>
                       <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Indent list item"
                         style={[
                           styles.toolBtn,
                           {
@@ -1954,13 +2098,15 @@ export const ThreadComposer = memo(
                           },
                         ]}
                         onPress={() => indentReplyListLine(1)}
-                        hitSlop={4}
+                        hitSlop={6}
                       >
                         <Text style={[styles.toolTxt, { color: theme.accent }]}>⇥</Text>
                       </Pressable>
                     </>
                   )}
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Insert code block"
                     style={[
                       styles.toolBtn,
                       {
@@ -1973,7 +2119,7 @@ export const ThreadComposer = memo(
                       },
                     ]}
                     onPress={insertCodeFence}
-                    hitSlop={4}
+                    hitSlop={6}
                   >
                     <Text
                       style={[
@@ -1990,6 +2136,9 @@ export const ThreadComposer = memo(
                     </Text>
                   </Pressable>
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Attach image"
+                    hitSlop={6}
                     style={[styles.toolBtn, { borderColor: theme.border }]}
                     onPress={() => void handleAttachPhoto()}
                     disabled={uploading}
@@ -1999,6 +2148,9 @@ export const ThreadComposer = memo(
                     </Text>
                   </Pressable>
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Record voice input"
+                    hitSlop={6}
                     style={[styles.toolBtn, { borderColor: theme.border }]}
                     onPress={() => void handleToggleVoice()}
                     disabled={transcribing}
@@ -2008,6 +2160,9 @@ export const ThreadComposer = memo(
                     </Text>
                   </Pressable>
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Choose model, workflow, or race mode"
+                    hitSlop={4}
                     style={[
                       styles.provChip,
                       styles.modelChip,
@@ -2098,6 +2253,7 @@ export const ThreadComposer = memo(
                   />
                   {keyboardVisible && (
                     <Pressable
+                      accessibilityRole="button"
                       accessibilityLabel="Hide keyboard"
                       style={({ pressed }) => [
                         styles.kbDismissBtn,
@@ -2115,6 +2271,8 @@ export const ThreadComposer = memo(
                   )}
                   {isRunning && hasRun && (
                     <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Stop running thread"
                       style={({ pressed }) => [
                         styles.composerStopBtn,
                         {
@@ -2427,8 +2585,28 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingLeft: 10,
     paddingRight: 0,
-    paddingTop: 8,
+    paddingTop: 2,
     paddingBottom: 0,
+  },
+  composerGrabberZone: {
+    height: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 10,
+    position: "relative",
+  },
+  composerGrabberPill: {
+    width: 28,
+    height: 3,
+    borderRadius: 999,
+    opacity: 0.75,
+  },
+  composerGrabberCollapseTxt: {
+    position: "absolute",
+    right: 0,
+    top: -1,
+    fontSize: 11,
+    fontWeight: "600",
   },
   input: {
     fontSize: 14.5,
@@ -2436,6 +2614,10 @@ const styles = StyleSheet.create({
     maxHeight: 110,
     paddingVertical: 2,
     marginRight: 10,
+  },
+  inputExpanded: {
+    minHeight: 132,
+    maxHeight: 240,
   },
   composerRow: {
     flexDirection: "row",
@@ -2475,17 +2657,18 @@ const styles = StyleSheet.create({
   },
   composerStopTxt: { fontSize: 11, fontWeight: "700" },
   toolBtn: {
-    height: 27,
-    paddingHorizontal: 7,
+    minHeight: 32,
+    minWidth: 34,
+    paddingHorizontal: 9,
     borderRadius: 999,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
-  toolTxt: { fontSize: 11.5, fontWeight: "500" },
+  toolTxt: { fontSize: 12, fontWeight: "500" },
   provChip: {
-    height: 27,
-    paddingHorizontal: 7,
+    minHeight: 32,
+    paddingHorizontal: 9,
     borderRadius: 999,
     borderWidth: 1,
     alignItems: "center",
@@ -2542,6 +2725,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   voiceTxt: { flex: 1, fontSize: 13.5, fontWeight: "500" },
+  voiceCancelBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   voiceDoneBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   voiceDoneTxt: { fontSize: 12, fontWeight: "600" },
   promptTitle: { fontSize: 14, fontWeight: "600" },
@@ -2565,7 +2754,7 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     borderRadius: 8,
   },
-  approveTxt: { color: "#052e16", fontSize: 12.5, fontWeight: "700" },
+  approveTxt: { fontSize: 12.5, fontWeight: "700" },
   composerCodeEmbed: {
     borderRadius: 9,
     borderWidth: 1,

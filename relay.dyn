@@ -1864,6 +1864,11 @@ fn relay_conn_worker(slot: *RelayConnSlot) {
 }
 
 fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr in region {
+  clean_secret := strings.trim(secret)
+  if clean_secret.len == 0 {
+    console.eprintln("duet relay: missing relay secret — pass --secret TOKEN or set DUET_RELAY_SECRET")
+    fail .InvalidInput
+  }
   init_relay_globals()
   asset_storage := #alloc([]http.Asset, MaxStaticAssets)
   assets := http.Assets{}

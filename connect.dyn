@@ -700,7 +700,14 @@ fn toggle_tailscale_serve(
         status: build_connect_status(eng, port, bind_all),
       }
     }
-    set_kv_setting_db(eng, "connect_public_url", "")
+    cur_pub := strings.trim(get_kv_setting_db(eng, "connect_public_url"))
+    ts_https := ""
+    if net_info.tailscale_dns.len > 0 {
+      ts_https = strings.format("https://{}", net_info.tailscale_dns)
+    }
+    if cur_pub.len > 0 && ((ts_https.len > 0 && cur_pub == ts_https) || strings.contains(cur_pub, ".ts.net")) {
+      set_kv_setting_db(eng, "connect_public_url", "")
+    }
     return .{
       ok: cap.exit.code == 0,
       mode: "off",
@@ -749,6 +756,43 @@ fn toggle_tailscale_serve(
   }
 }
 
+// Allows public hosts, Tailscale CGNAT (100.64.0.0/10), *.ts.net, and RFC1918 LAN IPs
+// for linking remote Duet hosts, while still blocking loopback, link-local, multicast,
+// and cloud metadata addresses (169.254.169.254, 100.100.100.200, fd00:ec2::254, etc.).
+fn is_safe_remote_duet_url(url: str) bool in region {
+  host: str = ""
+  port: u16 = 0
+  if !extract_http_host_port(url, &host, &port) { return false }
+  if host == "localhost" || strings.ends_with(host, ".localhost") ||
+    host == "0.0.0.0" || host == "0" || strings.starts_with(host, "0.") ||
+    host == "::1" || host == "::" ||
+    strings.starts_with(host, "127.") ||
+    strings.starts_with(host, "169.254.") ||
+    strings.contains(host, "169.254.") ||
+    host == "100.100.100.200" ||
+    host == "metadata.google.internal" ||
+    strings.ends_with(host, ".metadata.google.internal") ||
+    host == "metadata.goog" ||
+    strings.ends_with(host, ".metadata.goog") ||
+    is_obfuscated_ip_host(host)
+  {
+    return false
+  }
+  v4: [4]u8
+  if parse_ipv4_octets(host, &v4) {
+    if is_blocked_ipv4_octets(v4, false, true) { return false }
+    if v4[0] >= 224 { return false }
+    return true
+  }
+  if strings.contains(host, ":") {
+    g: [8]u16
+    if !parse_ipv6_groups(host, &g) { return false }
+    if is_blocked_ipv6_groups(g, false, true) { return false }
+    return true
+  }
+  return true
+}
+
 // ============================================================
 // DESKTOP-TO-DESKTOP / VPS LINKED HOSTS
 // ============================================================
@@ -761,15 +805,15 @@ fn pair_remote_duet_host(
   if url.len == 0 || code.len == 0 {
     return .{ ok: false, error: "Remote URL and pairing code are required" }
   }
-  if !is_safe_external_endpoint_url(url) {
-    return .{ ok: false, error: "Remote URL must be a valid public http:// or https:// host (non-loopback, non-private, non-metadata)" }
+  if !is_safe_remote_duet_url(url) {
+    return .{ ok: false, error: "Remote URL must be a valid http:// or https:// host (Tailscale, LAN, or public; loopback and metadata addresses are blocked)" }
   }
   r_host: str = ""
   r_port: u16 = 0
   r_is_lit := false
-  pinned_ip := resolve_and_validate_endpoint_ip(url, false, false, &r_host, &r_port, &r_is_lit)
+  pinned_ip := resolve_and_validate_endpoint_ip(url, false, true, &r_host, &r_port, &r_is_lit)
   if pinned_ip.len == 0 {
-    return .{ ok: false, error: "Remote host failed DNS/SSRF validation (blocked private, loopback, link-local, or metadata address)" }
+    return .{ ok: false, error: "Remote host failed DNS/SSRF validation (blocked loopback, link-local, or metadata address)" }
   }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }
@@ -888,13 +932,13 @@ fn launch_on_remote_host(
   url: str = ""
   tok := get_linked_host_token_db(eng, host_id, &url)
   if tok.len == 0 || url.len == 0 { return .{ ok: false, error: "Linked remote host not found" } }
-  if !is_safe_external_endpoint_url(url) {
+  if !is_safe_remote_duet_url(url) {
     return .{ ok: false, error: "Invalid or blocked linked host URL" }
   }
   r_host: str = ""
   r_port: u16 = 0
   r_is_lit := false
-  pinned_ip := resolve_and_validate_endpoint_ip(url, false, false, &r_host, &r_port, &r_is_lit)
+  pinned_ip := resolve_and_validate_endpoint_ip(url, false, true, &r_host, &r_port, &r_is_lit)
   if pinned_ip.len == 0 { return .{ ok: false, error: "Linked host failed DNS/SSRF validation" } }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return .{ ok: false, error: "curl not found on PATH" } }

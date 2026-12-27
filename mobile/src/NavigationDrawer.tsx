@@ -35,6 +35,8 @@ import {
   type MobileTileKind,
 } from "./runFilters";
 import { MONO_FONT, useTheme, type ThemePalette } from "./theme";
+import { SwipeableRow } from "./SwipeableRow";
+import { shouldAutoExpandChildren } from "./mobileNavHelpers";
 import {
   classifyMobileRunState,
   type IssueSummary,
@@ -42,11 +44,11 @@ import {
   type RunRecord,
   type WorkspacePaneItem,
 } from "./types";
-import { pressStyle, PulseDot, StatusDot } from "./ui";
+import { contrastOnFill, pressStyle, PulseDot, StatusDot } from "./ui";
 
 export type { DrawerBulkAction };
 
-type NavFooterBucket = "active" | "settled" | "snoozed" | "parked" | "vault";
+type NavFooterBucket = "active" | "settled" | "snoozed" | "vault";
 
 const NAV_SCOPE_KEY = "duet.ui.navScopeFilter";
 const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
@@ -54,7 +56,6 @@ const COLLAPSED_WS_KEY = "duet.ui.navCollapsedWs";
 const EMPTY_RUNS: RunRecord[] = [];
 const EMPTY_BUCKET_COUNTS = {
   working: 0,
-  parked: 0,
   snoozed: 0,
   settled: 0,
   activeScopeCount: 0,
@@ -194,7 +195,6 @@ export interface NavigationDrawerProps {
   activeTool: ToolId | null;
   workspaces: string[];
   selectedWsFilter: string | null;
-  parkedRunIds: Record<string, boolean>;
   unreadRunIds: Record<string, boolean>;
   workspacePanesByWs: Record<string, WorkspacePaneItem[]>;
   activePaneId: string | null;
@@ -225,6 +225,11 @@ interface DrawerThreadRowProps {
   onToggleShowAllSubs: (runId: string, currentlyShowingAll: boolean) => void;
   onOpenTriage: (run: RunRecord) => void;
   onOpenChildThread: (run: RunRecord) => void;
+  onSettleRun: (run: RunRecord) => void;
+  onApproveRun: (run: RunRecord) => void;
+  onSnoozeRun: (runId: string) => void;
+  onSwipeStart: () => void;
+  swipeDisabled: boolean;
 }
 
 const DrawerThreadRow = React.memo(function DrawerThreadRow({
@@ -247,6 +252,11 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   onToggleShowAllSubs,
   onOpenTriage,
   onOpenChildThread,
+  onSettleRun,
+  onApproveRun,
+  onSnoozeRun,
+  onSwipeStart,
+  swipeDisabled,
 }: DrawerThreadRowProps) {
   const title = runDisplayTitle(run);
   const state = classifyMobileRunState(run);
@@ -257,12 +267,37 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   const hasChildren = childSides.length > 0 || childSubs.length > 0;
   const visibleChildSubs = showAllSubs ? childSubs : childSubs.slice(0, 6);
 
+  const isWaitingApproval = run.status === "waiting_approval";
+
   return (
     <View style={styles.wsItemWrap}>
+      <SwipeableRow
+        borderRadius={9}
+        disabled={swipeDisabled || isLifted}
+        onSwipeStart={onSwipeStart}
+        leftAction={{
+          label: "✓ Settle",
+          color: theme.ok,
+          onTrigger: () => onSettleRun(run),
+        }}
+        rightAction={
+          isWaitingApproval
+            ? {
+                label: "✓ Approve",
+                color: theme.warn,
+                onTrigger: () => onApproveRun(run),
+              }
+            : {
+                label: "⏰ Snooze 1h",
+                color: theme.accent,
+                onTrigger: () => onSnoozeRun(run.id),
+              }
+        }
+      >
       <Pressable
         style={({ pressed }) => [
           styles.navItem,
-          selected && { backgroundColor: theme.bgElevated },
+          { backgroundColor: selected ? theme.bgElevated : theme.bg },
           isLifted && { opacity: 0.3 },
           !isLifted && pressStyle(pressed, 0.985),
         ]}
@@ -328,6 +363,7 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
           <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
         </Pressable>
       </Pressable>
+      </SwipeableRow>
 
       {hasChildren && childrenExpanded && (
         <View style={[styles.childTree, { borderLeftColor: theme.border }]}>
@@ -388,7 +424,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
   openRunId,
   activeTool,
   workspaces,
-  parkedRunIds,
   unreadRunIds,
   workspacePanesByWs,
   activePaneId,
@@ -405,15 +440,16 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     openPalette: onOpenPalette,
     openOverview: onOpenOverview,
     toggleHomeViewMode: onToggleHomeViewMode,
-    openToolsSheet: onOpenToolsSheet,
     openSettings: onOpenSettings,
     openWorkspaceManager: onOpenWorkspaceManager,
     startBlankChat: onStartBlankChat,
     selectWorkspace: onSelectWorkspace,
     sweepWorkspace: onSweepWorkspace,
     reopenRun: onReopenRun,
+    snoozeRun: onSnoozeRun,
     wakeRun: onWakeRun,
-    toggleParkRun: onToggleParkRun,
+    settleRun: onSettleRun,
+    approveRun: onApproveRun,
     refreshDrawer: onRefresh,
     selectWorkspacePane: onSelectWorkspacePane,
     closeWorkspacePane: onCloseWorkspacePane,
@@ -745,17 +781,17 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
   const activeCounts = useMemo(
     () =>
       drawerOpen
-        ? computeBucketCounts(runs, parkedRunIds, unreadRunIds, nowMs)
+        ? computeBucketCounts(runs, unreadRunIds, nowMs)
         : EMPTY_BUCKET_COUNTS,
-    [drawerOpen, runs, parkedRunIds, unreadRunIds, nowMs],
+    [drawerOpen, runs, unreadRunIds, nowMs],
   );
 
   const waitingTriage = useMemo(
     () =>
       drawerOpen
-        ? computeNextWaitingRun(runs, openRunId, unreadRunIds, parkedRunIds, nowMs)
+        ? computeNextWaitingRun(runs, openRunId, unreadRunIds, nowMs)
         : EMPTY_WAITING_TRIAGE,
-    [drawerOpen, runs, openRunId, unreadRunIds, parkedRunIds, nowMs],
+    [drawerOpen, runs, openRunId, unreadRunIds, nowMs],
   );
 
   const shelfModel = useMemo(
@@ -765,7 +801,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
             workspaces,
             runs,
             workspacePanesByWs,
-            parkedRunIds,
             unreadRunIds,
             scope: navScope,
             now: nowMs,
@@ -777,7 +812,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
             runningThreadCount: 0,
             totalVisibleItems: 0,
           },
-    [drawerOpen, workspaces, runs, workspacePanesByWs, parkedRunIds, unreadRunIds, navScope, nowMs],
+    [drawerOpen, workspaces, runs, workspacePanesByWs, unreadRunIds, navScope, nowMs],
   );
 
   const shelfRows = useMemo<DrawerListRow[]>(() => {
@@ -827,10 +862,9 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     return filterBucketRuns({
       runs,
       bucket: footerBucket,
-      parkedRunIds,
       now: nowMs,
     });
-  }, [drawerOpen, footerBucket, vaultRuns, runs, parkedRunIds, nowMs]);
+  }, [drawerOpen, footerBucket, vaultRuns, runs, nowMs]);
 
   const handleVaultRestore = useCallback(
     (runId: string) => {
@@ -985,7 +1019,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 }}
                 accessibilityLabel={
                   homeViewMode === "board"
-                    ? "Home is in Kanban Board mode, tap for Strip"
+                    ? "Home is in Kanban Board mode, tap for Row"
                     : "Switch Home to Kanban Board mode"
                 }
               >
@@ -995,7 +1029,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                     { color: homeViewMode === "board" ? theme.accent : theme.textMuted },
                   ]}
                 >
-                  {homeViewMode === "board" ? "Board" : "Strip"}
+                  {homeViewMode === "board" ? "Board" : "Row"}
                 </Text>
               </Pressable>
             )}
@@ -1035,10 +1069,19 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
         const badge = paneKindToBadge(pane.kind);
         return (
           <View style={styles.wsItemWrap}>
+            <SwipeableRow
+              borderRadius={9}
+              disabled={Boolean(drawerDrag)}
+              leftAction={{
+                label: "× Close",
+                color: theme.err,
+                onTrigger: () => onCloseWorkspacePane(pane),
+              }}
+            >
             <Pressable
               style={({ pressed }) => [
                 styles.navItem,
-                focused && { backgroundColor: theme.bgElevated },
+                { backgroundColor: focused ? theme.bgElevated : theme.bg },
                 pressStyle(pressed, 0.985),
               ]}
               onPress={() => {
@@ -1068,6 +1111,8 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
               </Text>
               <Pressable
                 hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Close ${pane.title}`}
                 style={styles.navItemMore}
                 onPress={(e) => {
                   e.stopPropagation?.();
@@ -1078,6 +1123,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 <Text style={[styles.paneCloseTxt, { color: theme.textDim }]}>×</Text>
               </Pressable>
             </Pressable>
+            </SwipeableRow>
           </View>
         );
       }
@@ -1091,7 +1137,12 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
       const isChildSelected =
         childSides.some((c) => c.id === openRunId) || childSubs.some((c) => c.id === openRunId);
       const childrenExpanded =
-        expandedChildrenByParent[run.id] ?? (liveChildSubs > 0 || isChildSelected);
+        expandedChildrenByParent[run.id] ??
+        shouldAutoExpandChildren({
+          childCount: childSides.length + childSubs.length,
+          liveSubs: liveChildSubs,
+          isChildSelected,
+        });
 
       return (
         <DrawerThreadRow
@@ -1114,6 +1165,11 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           onToggleShowAllSubs={handleToggleShowAllSubs}
           onOpenTriage={onOpenTriageRun}
           onOpenChildThread={handleOpenChildThread}
+          onSettleRun={onSettleRun}
+          onApproveRun={onApproveRun}
+          onSnoozeRun={(runId) => void onSnoozeRun(runId, 60)}
+          onSwipeStart={clearDrawerPendingHold}
+          swipeDisabled={Boolean(drawerDrag)}
         />
       );
     },
@@ -1144,6 +1200,11 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
       handleToggleShowAllSubs,
       onOpenTriageRun,
       handleOpenChildThread,
+      onSettleRun,
+      onApproveRun,
+      onSnoozeRun,
+      clearDrawerPendingHold,
+      drawerDrag,
     ],
   );
 
@@ -1159,9 +1220,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           style={({ pressed }) => [styles.bucketRow, pressStyle(pressed, 0.98)]}
           onPress={() => {
             void Haptics.selectionAsync();
-            if (footerBucket === "parked") {
-              onToggleParkRun(r.id);
-            } else if (footerBucket === "snoozed") {
+            if (footerBucket === "snoozed") {
               void onWakeRun(r.id);
             } else if (footerBucket === "settled") {
               void onReopenRun(r);
@@ -1208,7 +1267,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [
       footerBucket,
       theme,
-      onToggleParkRun,
       onWakeRun,
       onReopenRun,
       handleVaultRestore,
@@ -1224,16 +1282,19 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
       ? "Settled"
       : footerBucket === "snoozed"
         ? "Snoozed"
-        : footerBucket === "parked"
-          ? "Parked"
-          : "Vault";
+        : "Vault";
 
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
       <Animated.View
         style={[StyleSheet.absoluteFill, { backgroundColor: "#000", opacity: backdropOpacity }]}
       >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close navigation drawer"
+        />
       </Animated.View>
 
       <Animated.View
@@ -1272,6 +1333,8 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 <Text style={[styles.brandName, { color: theme.text }]}>duet</Text>
                 {!connected && <StatusDot color={theme.err} size={6} />}
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch host or theme, currently ${activeHost.name}`}
                   style={({ pressed }) => [
                     styles.machinePill,
                     { borderColor: theme.border, backgroundColor: theme.bgElevated },
@@ -1298,6 +1361,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                     onClose();
                     onOpenPalette();
                   }}
+                  accessibilityRole="button"
                   accessibilityLabel="Command Palette"
                 >
                   <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>⌕</Text>
@@ -1309,6 +1373,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                     onClose();
                     onOpenOverview();
                   }}
+                  accessibilityRole="button"
                   accessibilityLabel="Open Spatial Overview"
                 >
                   <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>⊞</Text>
@@ -1319,6 +1384,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                     void Haptics.selectionAsync();
                     onClose();
                   }}
+                  accessibilityRole="button"
                   accessibilityLabel="Hide Navigator"
                 >
                   <Text style={[styles.navIconTxt, { color: theme.textMuted }]}>◧</Text>
@@ -1620,6 +1686,31 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
               </View>
             )}
 
+            {/* === PROMINENT THUMB-ZONE NEW THREAD CTA === */}
+            <View style={[styles.drawerNewWrap, { borderTopColor: theme.border }]}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.drawerNewBtn,
+                  { backgroundColor: theme.accent },
+                  pressStyle(pressed, 0.96),
+                ]}
+                onPress={() => {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                  onClose();
+                  onStartBlankChat(activeWorkspace || "home");
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Start new thread in ${activeWorkspace === "home" ? "Home" : `/${activeWorkspace}`}`}
+              >
+                <Text
+                  style={[styles.drawerNewBtnTxt, { color: contrastOnFill(theme.accent) }]}
+                  numberOfLines={1}
+                >
+                  + New Thread · {activeWorkspace === "home" ? "Home" : `/${activeWorkspace}`}
+                </Text>
+              </Pressable>
+            </View>
+
             {/* === QUIET FOOTER (Matching Desktop .nav-foot) === */}
             <View style={[styles.navFoot, { borderTopColor: theme.border }]}>
               <ScrollView
@@ -1686,54 +1777,25 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                     </Text>
                   </Pressable>
                 )}
-
-                {(activeCounts.parked > 0 || footerBucket === "parked") && (
-                  <Pressable
-                    style={[
-                      styles.navFootBtn,
-                      footerBucket === "parked" && { backgroundColor: theme.bgElevated },
-                    ]}
-                    onPress={() => {
-                      void Haptics.selectionAsync();
-                      setFooterBucket((b) => (b === "parked" ? "active" : "parked"));
-                    }}
-                  >
-                    <Text
-                      style={[
-                        styles.navFootBtnTxt,
-                        { color: footerBucket === "parked" ? theme.text : theme.textMuted },
-                      ]}
-                    >
-                      Parked
-                    </Text>
-                    <Text style={[styles.navFootCnt, { color: theme.textDim }]}>
-                      {activeCounts.parked}
-                    </Text>
-                  </Pressable>
-                )}
               </ScrollView>
 
               <View style={styles.navFootRight}>
                 <Pressable
-                  style={({ pressed }) => [styles.navFootBtn, pressStyle(pressed, 0.94)]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    onClose();
-                    onOpenToolsSheet("drawer");
-                  }}
-                >
-                  <Text style={[styles.navFootBtnTxt, { color: theme.textMuted }]}>Tools ⌄</Text>
-                </Pressable>
-                <Pressable
-                  style={({ pressed }) => [styles.navFootIconBtn, pressStyle(pressed, 0.9)]}
+                  style={({ pressed }) => [
+                    styles.navFootSettingsBtn,
+                    { borderColor: theme.border, backgroundColor: theme.bgCard },
+                    pressStyle(pressed, 0.94),
+                  ]}
                   onPress={() => {
                     void Haptics.selectionAsync();
                     onClose();
                     onOpenSettings();
                   }}
-                  accessibilityLabel="Settings"
+                  accessibilityRole="button"
+                  accessibilityLabel="Open Settings"
                 >
                   <Text style={[styles.navFootIconTxt, { color: theme.textMuted }]}>⚙</Text>
+                  <Text style={[styles.navFootBtnTxt, { color: theme.textSoft }]}>Settings</Text>
                 </Pressable>
               </View>
             </View>
@@ -2242,6 +2304,23 @@ const styles = StyleSheet.create({
   },
 
   /* === QUIET FOOTER === */
+  drawerNewWrap: {
+    paddingHorizontal: 10,
+    paddingTop: 8,
+    paddingBottom: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  drawerNewBtn: {
+    height: 40,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 12,
+  },
+  drawerNewBtnTxt: {
+    fontSize: 13.5,
+    fontWeight: "700",
+  },
   navFoot: {
     flexDirection: "row",
     alignItems: "center",
@@ -2279,15 +2358,17 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     fontFamily: MONO_FONT,
   },
-  navFootIconBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 6,
+  navFootSettingsBtn: {
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 5,
+    height: 30,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   navFootIconTxt: {
-    fontSize: 14,
+    fontSize: 13.5,
   },
 
   /* === DRAG-TO-WORKSPACE === */

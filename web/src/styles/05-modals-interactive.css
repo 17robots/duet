@@ -203,6 +203,18 @@
   border-color: rgba(var(--accent-rgb, 110, 168, 254), 0.45);
 }
 
+.import-search:focus-visible,
+.import-textarea:focus-visible,
+.import-select:focus-visible,
+.import-input:focus-visible,
+.prompt-card:focus-visible,
+.prompt-text-input:focus-visible,
+.prompt-textarea:focus-visible,
+.sys-prompt-textarea:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 1px;
+}
+
 .import-link-btn {
   border: none;
   background: transparent;

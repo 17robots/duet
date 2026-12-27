@@ -168,7 +168,7 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
     if process.environment_or("ANTHROPIC_API_KEY", "").len > 0 {
       return .{ status: "api_key", detail: "Using $ANTHROPIC_API_KEY" }
     }
-    return .{ status: "not_logged_in", detail: "Run `claude login` or set ANTHROPIC_API_KEY" }
+    return .{ status: "not_logged_in", detail: "Run `claude auth login` or set ANTHROPIC_API_KEY" }
   }
 
   if id == "codex" {
@@ -213,7 +213,7 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
         if cached_logged {
           return .{ status: "logged_in", detail: "Antigravity Google session active" }
         }
-        return .{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
+        return .{ status: "not_logged_in", detail: "Click Sign in (or run `agy login`) to authenticate" }
       }
 
       argv: [3]str = [bin_path, "login", "--status"]

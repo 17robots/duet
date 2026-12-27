@@ -2762,7 +2762,7 @@ fn inspect_project_context(raw_cwd: str) ProjectContextResponse in region {
   }
 }
 
-fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in region {
+fn run_project_verify_with_guard(req: *const ProjectVerifyRequest, dangerous_guard: bool) ProjectVerifyResponse in region {
   cwd := trim_trailing_slash(strings.trim(req.cwd))
   if cwd.len == 0 { cwd = "." }
   cmd := strings.trim(req.command)
@@ -2778,7 +2778,7 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
       output: "No verify/test command detected for this folder.",
     }
   }
-  if is_dangerous_shell_cmd(cmd) {
+  if dangerous_guard && is_dangerous_shell_cmd(cmd) {
     return .{
       ok: false,
       command: cmd,
@@ -2820,6 +2820,11 @@ fn run_project_verify(req: *const ProjectVerifyRequest) ProjectVerifyResponse in
     duration_ms: dur,
     output: combined,
   }
+}
+
+fn run_project_verify(eng: *Engine, req: *const ProjectVerifyRequest) ProjectVerifyResponse in region {
+  app_set := load_app_settings_fast(eng)
+  return run_project_verify_with_guard(req, app_set.dangerous_cmd_guard)
 }
 
 fn collect_failed_check_run_ids(checks: []const PrCheckItem) []str in region {

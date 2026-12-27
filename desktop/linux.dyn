@@ -44,6 +44,7 @@ nocopy struct ChildWindowSlot {
   view: rawptr,
   zoom_pct: i32,
   fullscreen: bool,
+  inspector_open: bool,
   last_crash_ms: i64,
   crash_count: i32,
   url_buf: [1024]u8,
@@ -55,6 +56,9 @@ nocopy struct DesktopWindowState {
   view: rawptr,
   zoom_pct: i32,
   fullscreen: bool,
+  inspector_open: bool,
+  can_restart_server: bool,
+  restart_requested: bool,
   base_host: str,
   start_url: str,
   raise_path: str,
@@ -116,11 +120,23 @@ extern fn web_view_context "webkit_web_view_get_context"(view: rawptr) rawptr
 extern fn web_context_set_cache_model "webkit_web_context_set_cache_model"(ctx: rawptr, model: c.int)
 extern fn web_view_load "webkit_web_view_load_uri"(view: rawptr, uri: cstr)
 extern fn web_view_uri "webkit_web_view_get_uri"(view: rawptr) cstr
+extern fn web_view_title "webkit_web_view_get_title"(view: rawptr) cstr
 extern fn web_view_load_html "webkit_web_view_load_html"(view: rawptr, content: cstr, base_uri: cstr)
 extern fn web_view_eval_js "webkit_web_view_evaluate_javascript"(view: rawptr, script: cstr, length: isize, world_name: cstr, source_uri: cstr, cancellable: rawptr, callback: rawptr, user_data: rawptr)
 extern fn web_view_reload "webkit_web_view_reload"(view: rawptr)
 extern fn web_view_reload_bypass "webkit_web_view_reload_bypass_cache"(view: rawptr)
 extern fn web_view_set_zoom "webkit_web_view_set_zoom_level"(view: rawptr, zoom: f64)
+extern fn web_view_inspector "webkit_web_view_get_inspector"(view: rawptr) rawptr
+extern fn web_inspector_get_web_view "webkit_web_inspector_get_web_view"(inspector: rawptr) rawptr
+extern fn web_inspector_show "webkit_web_inspector_show"(inspector: rawptr)
+extern fn web_inspector_close "webkit_web_inspector_close"(inspector: rawptr)
+extern fn g_type_check_is_a "g_type_check_instance_is_a"(inst: rawptr, gtype: usize) c.int
+extern fn permission_request_allow "webkit_permission_request_allow"(request: rawptr)
+extern fn permission_request_deny "webkit_permission_request_deny"(request: rawptr)
+extern fn user_media_perm_type "webkit_user_media_permission_request_get_type"() usize
+extern fn user_media_is_audio "webkit_user_media_permission_is_for_audio_device"(request: rawptr) c.int
+extern fn user_media_is_video "webkit_user_media_permission_is_for_video_device"(request: rawptr) c.int
+extern fn notification_perm_type "webkit_notification_permission_request_get_type"() usize
 extern fn nav_policy_action "webkit_navigation_policy_decision_get_navigation_action"(decision: rawptr) rawptr
 extern fn nav_action_request "webkit_navigation_action_get_request"(action: rawptr) rawptr
 extern fn uri_request_uri "webkit_uri_request_get_uri"(request: rawptr) cstr
@@ -136,6 +152,7 @@ extern fn settings_clipboard "webkit_settings_set_javascript_can_access_clipboar
 extern fn settings_developer_extras "webkit_settings_set_enable_developer_extras"(settings: rawptr, enabled: c.int)
 extern fn settings_smooth_scrolling "webkit_settings_set_enable_smooth_scrolling"(settings: rawptr, enabled: c.int)
 extern fn settings_enable_media "webkit_settings_set_enable_media"(settings: rawptr, enabled: c.int)
+extern fn settings_enable_media_stream "webkit_settings_set_enable_media_stream"(settings: rawptr, enabled: c.int)
 extern fn settings_hw_accel "webkit_settings_set_hardware_acceleration_policy"(settings: rawptr, policy: c.int)
 extern fn mem_pressure_new "webkit_memory_pressure_settings_new"() rawptr
 extern fn mem_pressure_free "webkit_memory_pressure_settings_free"(settings: rawptr)
@@ -448,7 +465,7 @@ fn on_raise_poll(user_data: rawptr) c.int {
       elapsed := monotonic_ms() - st.last_quit_press_ms
       if elapsed < 0 || elapsed > 1500 {
         st.last_quit_press_ms = 0
-        set_window_title_safe(st.window, "duet")
+        sync_main_window_title(st)
       }
     }
     if st.raise_path.len > 0 && fs.exists(st.raise_path) {
@@ -701,6 +718,110 @@ fn save_zoom_pct(pct: i32) {
   }
 }
 
+fn sync_main_window_title(st: *DesktopWindowState) {
+  if st == nil || st.window == nil || st.view == nil { return }
+  if st.last_quit_press_ms > 0 { return }
+  region {
+    raw_t := web_view_title(st.view)
+    title := ""
+    if raw_t != nil {
+      title = strings.trim(c.str_from_cstr(raw_t, 512) catch "")
+    }
+    if title.len == 0 { title = "duet" }
+    set_window_title_safe(st.window, title)
+  }
+}
+
+fn on_main_title_changed(_view: rawptr, _pspec: rawptr, user_data: rawptr) {
+  if user_data == nil { return }
+  sync_main_window_title(#cast(*DesktopWindowState, user_data))
+}
+
+fn on_child_title_changed(view: rawptr, _pspec: rawptr, user_data: rawptr) {
+  if view == nil || user_data == nil { return }
+  slot := #cast(*ChildWindowSlot, user_data)
+  if !slot.active || slot.window == nil { return }
+  region {
+    raw_t := web_view_title(view)
+    title := ""
+    if raw_t != nil {
+      title = strings.trim(c.str_from_cstr(raw_t, 512) catch "")
+    }
+    if slot.is_guest {
+      if title.len == 0 {
+        set_window_title_safe(slot.window, "duet (guest)")
+      } else {
+        set_window_title_safe(slot.window, strings.format("{} (guest)", title))
+      }
+    } else {
+      if title.len == 0 { title = "duet" }
+      set_window_title_safe(slot.window, title)
+    }
+  }
+}
+
+fn on_web_permission_request(view: rawptr, request: rawptr, user_data: rawptr) c.int {
+  if view == nil || request == nil || user_data == nil { return 0 }
+  st := #cast(*DesktopWindowState, user_data)
+  if is_guest_view(st, view) {
+    permission_request_deny(request)
+    return 1
+  }
+  region {
+    raw_uri := web_view_uri(view)
+    cur_uri := ""
+    if raw_uri != nil {
+      cur_uri = c.str_from_cstr(raw_uri, 8192) catch ""
+    }
+    same_origin := cur_uri.len > 0 && is_local_duet_uri(cur_uri, st.base_host)
+    if same_origin {
+      if g_type_check_is_a(request, notification_perm_type()) != 0 {
+        permission_request_allow(request)
+        return 1
+      }
+      if g_type_check_is_a(request, user_media_perm_type()) != 0 {
+        // Approve microphone capture for Voice Mode; deny unsolicited camera requests.
+        if user_media_is_audio(request) != 0 && user_media_is_video(request) == 0 {
+          permission_request_allow(request)
+          return 1
+        }
+      }
+    }
+  }
+  permission_request_deny(request)
+  return 1
+}
+
+fn on_main_inspector_closed(_insp: rawptr, user_data: rawptr) {
+  if user_data == nil { return }
+  st := #cast(*DesktopWindowState, user_data)
+  st.inspector_open = false
+}
+
+fn on_child_inspector_closed(_insp: rawptr, user_data: rawptr) {
+  if user_data == nil { return }
+  slot := #cast(*ChildWindowSlot, user_data)
+  slot.inspector_open = false
+}
+
+fn toggle_view_inspector(view: rawptr, open_flag: *bool) {
+  if view == nil || open_flag == nil { return }
+  settings := web_view_settings(view)
+  if settings != nil {
+    settings_developer_extras(settings, 1)
+  }
+  insp := web_view_inspector(view)
+  if insp == nil { return }
+  is_open := open_flag.* || web_inspector_get_web_view(insp) != nil
+  if is_open {
+    web_inspector_close(insp)
+    open_flag.* = false
+  } else {
+    web_inspector_show(insp)
+    open_flag.* = true
+  }
+}
+
 fn apply_zoom(st: *DesktopWindowState, next_pct: i32) {
   clamped := next_pct
   if clamped < 60 { clamped = 60 }
@@ -708,6 +829,9 @@ fn apply_zoom(st: *DesktopWindowState, next_pct: i32) {
   st.zoom_pct = clamped
   web_view_set_zoom(st.view, #cast(f64, clamped) / 100.0)
   save_zoom_pct(clamped)
+  region {
+    show_in_page_toast(st.view, strings.format("Zoom {}%", clamped), 1200)
+  }
 }
 
 fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawptr) c.int {
@@ -727,6 +851,12 @@ fn on_window_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawpt
       window_fullscreen(st.window)
       st.fullscreen = true
     }
+    return 1
+  }
+
+  // F12 or Ctrl+Shift+I toggles WebKitGTK DevTools / Inspector
+  if (kv == 0xffc9 && !ctrl && !alt) || (ctrl && shift && !alt && (kv == 0x069 || kv == 0x049)) {
+    toggle_view_inspector(st.view, &st.inspector_open)
     return 1
   }
 
@@ -901,6 +1031,7 @@ fn on_child_window_destroy(_widget: rawptr, user_data: rawptr) {
   slot.window = nil
   slot.view = nil
   slot.fullscreen = false
+  slot.inspector_open = false
   slot.last_crash_ms = 0
   slot.crash_count = 0
   slot.url_len = 0
@@ -912,6 +1043,9 @@ fn apply_child_zoom(slot: *ChildWindowSlot, next_pct: i32) {
   if clamped > 200 { clamped = 200 }
   slot.zoom_pct = clamped
   web_view_set_zoom(slot.view, #cast(f64, clamped) / 100.0)
+  region {
+    show_in_page_toast(slot.view, strings.format("Zoom {}%", clamped), 1200)
+  }
 }
 
 fn on_child_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawptr) c.int {
@@ -932,6 +1066,12 @@ fn on_child_key_press(_widget: rawptr, ev: *const GdkEventKey, user_data: rawptr
       window_fullscreen(slot.window)
       slot.fullscreen = true
     }
+    return 1
+  }
+
+  // F12 or Ctrl+Shift+I toggles DevTools on trusted popout windows (not guest views)
+  if !slot.is_guest && ((kv == 0xffc9 && !ctrl && !alt) || (ctrl && shift && !alt && (kv == 0x069 || kv == 0x049))) {
+    toggle_view_inspector(slot.view, &slot.inspector_open)
     return 1
   }
 
@@ -994,6 +1134,13 @@ fn on_web_decide_policy(view: rawptr, decision: rawptr, decision_type: c.int, us
   if raw_uri == nil { return 0 }
   uri := c.str_from_cstr(raw_uri, 8192) catch { return 0 }
   st := #cast(*DesktopWindowState, user_data)
+  if view == st.view && uri == "duet-action://restart-server" {
+    if st.can_restart_server {
+      st.restart_requested = true
+    }
+    policy_decision_ignore(decision)
+    return 1
+  }
   if !starts_with_ascii_ci(uri, "http://") && !starts_with_ascii_ci(uri, "https://") {
     if starts_with_ascii_ci(uri, "about:") || starts_with_ascii_ci(uri, "blob:") { return 0 }
     // Block data:, file://, and unexpected schemes in top-level desktop navigation
@@ -1108,7 +1255,7 @@ fn renderer_crash_page(reason: str, url: str) str in region {
   )
 }
 
-fn server_exited_page(exit_code: u32, exit_signal: u32, log_path: str, url: str) str in region {
+fn server_exited_page(exit_code: u32, exit_signal: u32, log_path: str, url: str, can_restart: bool) str in region {
   tail := read_log_tail(log_path, 480)
   log_block := ""
   if tail.len > 0 {
@@ -1118,22 +1265,30 @@ fn server_exited_page(exit_code: u32, exit_signal: u32, log_path: str, url: str)
   if log_path.len > 0 {
     log_hint = strings.format("Inspect logs at <code>{}</code> or run <code>duet serve</code> in a terminal.", escape_html_text(log_path))
   }
+  restart_btn := ""
+  if can_restart {
+    restart_btn = `<a class="btn" href="duet-action://restart-server">Restart server</a>`
+  }
   reload_btn := ""
   if is_http_or_https_url(url) {
     safe_url := escape_html_text(url)
     if safe_url.len > 0 {
+      cls := "btn"
+      if can_restart { cls = "btn secondary" }
       reload_btn = strings.format(
-        "<a class=\"btn\" href=\"{}\">Reconnect</a>",
+        "<a class=\"{}\" href=\"{}\">Reconnect</a>",
+        cls,
         safe_url,
       )
     }
   }
   return strings.format(
-    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#fbbf24}}p{{line-height:1.5;color:#94a3b8;margin:0 0 12px}}code{{background:rgba(255,255,255,.07);padding:2px 6px;border-radius:5px;color:#e2e8f0;font-size:13px}}pre{{background:#0b0e16;border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:12px;color:#cbd5e1;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;margin:0 0 14px}}.actions{{display:flex;align-items:center;gap:12px;margin-top:8px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>Local duet server stopped</h1><p>The managed <code>duet serve</code> process exited (code {}, signal {}). Restart <code>duet-desktop</code> or start <code>duet serve</code> manually, then reconnect.</p><p>{}</p>{}<div class=\"actions\">{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to reconnect.</span></div></main></body></html>",
+    "<!doctype html><html><head><meta charset=utf-8><title>duet — server stopped</title><style>body{{background:#0c0c0d;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#fbbf24}}p{{line-height:1.5;color:#94a3b8;margin:0 0 12px}}code{{background:rgba(255,255,255,.07);padding:2px 6px;border-radius:5px;color:#e2e8f0;font-size:13px}}pre{{background:#0b0e16;border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:12px;color:#cbd5e1;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;margin:0 0 14px}}.actions{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px}}.btn.secondary{{background:rgba(255,255,255,.09);color:#e5e7eb;border:1px solid rgba(255,255,255,.14)}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>Local duet server stopped</h1><p>The managed <code>duet serve</code> process exited (code {}, signal {}). Click Restart server below or start <code>duet serve</code> manually.</p><p>{}</p>{}<div class=\"actions\">{}{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to reconnect.</span></div></main></body></html>",
     exit_code,
     exit_signal,
     log_hint,
     log_block,
+    restart_btn,
     reload_btn,
   )
 }
@@ -1255,6 +1410,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
       settings_clipboard(settings, 0)
     } else {
       settings_clipboard(settings, 1)
+      settings_enable_media_stream(settings, 1)
     }
     settings_smooth_scrolling(settings, 1)
     settings_hw_accel(settings, 1)
@@ -1274,6 +1430,7 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
     }
     connect_signal_safe(child_view, "close", #cast(rawptr, on_child_close), child_win)
     connect_signal_safe(child_view, "decide-policy", #cast(rawptr, on_web_decide_policy), user_data)
+    connect_signal_safe(child_view, "permission-request", #cast(rawptr, on_web_permission_request), user_data)
     connect_signal_safe(child_view, "create", #cast(rawptr, on_web_create), user_data)
     connect_signal_safe(child_view, "web-process-terminated", #cast(rawptr, on_web_process_terminated), user_data)
 
@@ -1295,6 +1452,13 @@ fn on_web_create(parent_view: rawptr, nav_action: rawptr, user_data: rawptr) raw
         slot_ptr := #cast(rawptr, &st.children[i])
         connect_signal_safe(child_win, "destroy", #cast(rawptr, on_child_window_destroy), slot_ptr)
         connect_signal_safe(child_win, "key-press-event", #cast(rawptr, on_child_key_press), slot_ptr)
+        connect_signal_safe(child_view, "notify::title", #cast(rawptr, on_child_title_changed), slot_ptr)
+        if !guest_popup {
+          child_insp := web_view_inspector(child_view)
+          if child_insp != nil {
+            connect_signal_safe(child_insp, "closed", #cast(rawptr, on_child_inspector_closed), slot_ptr)
+          }
+        }
         slot_found = true
         break
       }
@@ -1423,6 +1587,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   web_context_set_cache_model(web_ctx, 1)
   settings := web_view_settings(view)
   settings_clipboard(settings, 1)
+  settings_enable_media_stream(settings, 1)
   settings_smooth_scrolling(settings, 1)
   // WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS (1): keeps the workspace strip GPU-composited
   // consistently instead of falling back to CPU Cairo software rasterization (ON_DEMAND is
@@ -1444,6 +1609,9 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     view: view,
     zoom_pct: load_zoom_pct(),
     fullscreen: false,
+    inspector_open: false,
+    can_restart_server: server.managed && !server.running,
+    restart_requested: false,
     base_host: url_origin(url),
     start_url: url,
     raise_path: raise_path,
@@ -1465,8 +1633,14 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
   connect_signal_safe(window, "key-press-event", #cast(rawptr, on_window_key_press), &state)
   connect_signal_safe(window, "delete-event", #cast(rawptr, on_window_delete), &state)
   connect_signal_safe(view, "decide-policy", #cast(rawptr, on_web_decide_policy), &state)
+  connect_signal_safe(view, "permission-request", #cast(rawptr, on_web_permission_request), &state)
+  connect_signal_safe(view, "notify::title", #cast(rawptr, on_main_title_changed), &state)
   connect_signal_safe(view, "create", #cast(rawptr, on_web_create), &state)
   connect_signal_safe(view, "web-process-terminated", #cast(rawptr, on_web_process_terminated), &state)
+  main_insp := web_view_inspector(view)
+  if main_insp != nil {
+    connect_signal_safe(main_insp, "closed", #cast(rawptr, on_main_inspector_closed), &state)
+  }
 
   container_add(window, view)
   if problem.len > 0 {
@@ -1487,7 +1661,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
       fs.remove(pid_path) catch {}
     }
   }
-  state.raise_timeout_id = timeout_add(1000, #cast(rawptr, on_raise_poll), &state)
+  state.raise_timeout_id = timeout_add(200, #cast(rawptr, on_raise_poll), &state)
   defer {
     if state.raise_timeout_id != 0 {
       _ = source_remove(state.raise_timeout_id)
@@ -1512,13 +1686,33 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
       last_geo_ms = now_ms
       sample_window_geometry(&state)
     }
+    if state.restart_requested {
+      state.restart_requested = false
+      if restart_local_server(server) {
+        server_died = false
+        state.can_restart_server = false
+        last_server_check_ms = monotonic_ms()
+        load_uri_safe(state.view, server.url)
+      } else {
+        state.can_restart_server = server.managed
+        region scratch {
+          err_msg := told_text()
+          if err_msg.len > 0 {
+            load_html_safe(state.view, problem_page(err_msg, state.start_url))
+          } else {
+            load_html_safe(state.view, server_exited_page(server.exit_code, server.exit_signal, server.log_path, state.start_url, server.managed))
+          }
+        }
+      }
+    }
     if server.running {
       if now_ms - last_server_check_ms >= 2000 || now_ms < last_server_check_ms {
         last_server_check_ms = now_ms
         if server_has_exited(server) {
           server_died = true
+          state.can_restart_server = server.managed
           region scratch {
-            load_html_safe(state.view, server_exited_page(server.exit_code, server.exit_signal, server.log_path, state.start_url))
+            load_html_safe(state.view, server_exited_page(server.exit_code, server.exit_signal, server.log_path, state.start_url, server.managed))
           }
         }
       }

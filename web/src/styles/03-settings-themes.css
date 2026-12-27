@@ -1787,6 +1787,7 @@ button.conn-badge.clickable:hover {
   --text-muted: #6b7280;
   --text-dim: #9ca3af;
   --accent: #0284c7;
+  --accent-fg: #ffffff;
   --accent-indigo: #4f46e5;
   --ok: #059669;
   --warn: #d97706;

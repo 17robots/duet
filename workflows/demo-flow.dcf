@@ -16,10 +16,10 @@ steps = [
   }
   {
     id = verify_env
-    title = "Check Toolchain"
+    title = "Check Workspace"
     kind = shell
     needs = [explore_a, explore_b]
-    command = "echo 'dyn:' $(dyn --version) && echo 'dcf:' $(dcf --version)"
+    command = "printf 'pwd: %s\\nhost: %s\\ndate: %s\\n' \"$(pwd)\" \"$(uname -s)\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
   }
   {
     id = approve_plan

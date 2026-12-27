@@ -25,11 +25,17 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useMobileActions } from "./MobileContexts";
+import {
+  computeNextDockAutoHidden,
+  listNonEmptyOtherColumns,
+  pickSmartKanbanColumn,
+} from "./mobileNavHelpers";
 import { runStatusToneColor } from "./runFilters";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { RunDetailResponse, RunRecord } from "./types";
-import { ChipPill, contrastOnFill, pressStyle, PulseDot, StatusDot } from "./ui";
+import { ChipPill, contrastOnFill, OverviewBarsIcon, pressStyle, PulseDot, StatusDot } from "./ui";
 
 const MOBILE_COLUMN_ORDER: readonly KanbanColumnId[] = [
   "needs_you",
@@ -124,6 +130,7 @@ interface KanbanCardRowProps {
   onSnooze: (run: RunRecord) => void;
   onWake: (run: RunRecord) => void;
   onReopen: (run: RunRecord) => void;
+  onSuppressStageHold?: () => void;
 }
 
 const KanbanCardRow = memo(function KanbanCardRow({
@@ -138,6 +145,7 @@ const KanbanCardRow = memo(function KanbanCardRow({
   onSnooze,
   onWake,
   onReopen,
+  onSuppressStageHold,
 }: KanbanCardRowProps) {
   const { theme } = useTheme();
   const [subsExpanded, setSubsExpanded] = useState(false);
@@ -178,6 +186,12 @@ const KanbanCardRow = memo(function KanbanCardRow({
         },
         pressStyle(pressed, 0.985),
       ]}
+      onTouchStart={() => {
+        onSuppressStageHold?.();
+      }}
+      onPressIn={() => {
+        onSuppressStageHold?.();
+      }}
       onPress={() => {
         void Haptics.selectionAsync();
         onPressCard(card);
@@ -217,6 +231,24 @@ const KanbanCardRow = memo(function KanbanCardRow({
           <Text style={[styles.ageTxt, { color: theme.textDim }]}>
             {formatAgo(card.updatedAt, nowMs)}
           </Text>
+        )}
+        {run && (
+          <Pressable
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel={`Actions for ${card.title}`}
+            style={({ pressed }) => [
+              styles.cardMoreBtn,
+              pressStyle(pressed, 0.9),
+            ]}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              void Haptics.selectionAsync();
+              onLongPressCard(card);
+            }}
+          >
+            <Text style={[styles.cardMoreTxt, { color: theme.textMuted }]}>⋯</Text>
+          </Pressable>
         )}
       </View>
 
@@ -433,6 +465,10 @@ export interface HomeKanbanScreenProps {
   onReopenRun: (run: RunRecord) => void;
   onNewThread: (ws?: string) => void;
   onSwitchToStrip: () => void;
+  scrollLocked?: boolean;
+  onSuppressStageHold?: () => void;
+  dockScrollHidden?: boolean;
+  onDockScrollHiddenChange?: (hidden: boolean) => void;
 }
 
 export const HomeKanbanScreen = memo(function HomeKanbanScreen({
@@ -455,10 +491,22 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
   onReopenRun,
   onNewThread,
   onSwitchToStrip,
+  scrollLocked = false,
+  onSuppressStageHold,
+  dockScrollHidden = false,
+  onDockScrollHiddenChange,
 }: HomeKanbanScreenProps) {
   const { theme } = useTheme();
-  const { openDrawer, openOverview, openTriageRun, openWorkspaceManager } = useMobileActions();
+  const insets = useSafeAreaInsets();
+  const { openDrawer, openOverview, openTabSwitcher, openTriageRun, openWorkspaceManager } =
+    useMobileActions();
   const { width: winWidth } = useWindowDimensions();
+
+  const boardScrollYRef = useRef(0);
+  const boardDraggingRef = useRef(false);
+  const boardDockHiddenRef = useRef(dockScrollHidden);
+  boardDockHiddenRef.current = dockScrollHidden;
+  const boardDockToggleAtRef = useRef(0);
 
   const [query, setQuery] = useState("");
   const [wsFilter, setWsFilter] = useState<string | null>(null);
@@ -561,6 +609,22 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
     [visibleColumns, winWidth, commitActiveCol],
   );
 
+  // Smart filter jump: when the user taps a workspace chip (e.g. Home 3) and the
+  // currently viewed column has 0 matches, automatically jump to the first non-empty column.
+  const prevWsFilterRef = useRef<string | null>(wsFilter);
+  useEffect(() => {
+    if (prevWsFilterRef.current === wsFilter) return;
+    prevWsFilterRef.current = wsFilter;
+    const smartCol = pickSmartKanbanColumn({
+      byColumn: snapshot.byColumn,
+      visibleColumns,
+      activeCol,
+    });
+    if (smartCol !== activeCol) {
+      selectColumn(smartCol);
+    }
+  }, [wsFilter, snapshot.byColumn, visibleColumns, activeCol, selectColumn]);
+
   const handlePagerMomentumEnd = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (winWidth <= 0) return;
@@ -574,6 +638,36 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
       }
     },
     [winWidth, visibleColumns, activeCol, commitActiveCol],
+  );
+
+  const handleColumnListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (!onDockScrollHiddenChange) return;
+      const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      const y = contentOffset.y;
+      const distFromBottom = contentSize.height - (y + layoutMeasurement.height);
+      const canScroll = contentSize.height > layoutMeasurement.height + 120;
+      const dy = y - boardScrollYRef.current;
+      boardScrollYRef.current = y;
+      const now = Date.now();
+      const next = computeNextDockAutoHidden({
+        prevHidden: boardDockHiddenRef.current,
+        y,
+        dy,
+        distFromBottom,
+        canScroll,
+        userDragging: boardDraggingRef.current,
+        keyboardVisible: false,
+        now,
+        lastToggleAt: boardDockToggleAtRef.current,
+      });
+      if (next.toggled) {
+        boardDockToggleAtRef.current = now;
+        boardDockHiddenRef.current = next.hidden;
+        onDockScrollHiddenChange(next.hidden);
+      }
+    },
+    [onDockScrollHiddenChange],
   );
 
   const handlePressCard = useCallback(
@@ -648,6 +742,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
           }}
           style={({ pressed }) => [styles.iconBtnPlain, pressStyle(pressed, 0.92)]}
           hitSlop={10}
+          accessibilityRole="button"
           accessibilityLabel="Open Navigation Drawer"
         >
           <Text style={[styles.drawerGlyph, { color: theme.text }]}>≡</Text>
@@ -668,9 +763,18 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
           )}
         </Pressable>
 
-        <View style={styles.headerMid}>
+        <Pressable
+          style={({ pressed }) => [styles.headerMid, pressStyle(pressed, 0.96)]}
+          onPress={() => {
+            void Haptics.selectionAsync();
+            Keyboard.dismiss();
+            openTabSwitcher();
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Open tab and workspace switcher"
+        >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
-            Home · Board
+            Home · Board ▾
           </Text>
           <Text
             style={[
@@ -688,7 +792,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
           >
             {summaryText}
           </Text>
-        </View>
+        </Pressable>
 
         <View style={styles.headerRight}>
           <View
@@ -703,9 +807,10 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
                 void Haptics.selectionAsync();
                 onSwitchToStrip();
               }}
-              accessibilityLabel="Switch Home to Strip mode"
+              accessibilityRole="button"
+              accessibilityLabel="Switch Home to Row mode"
             >
-              <Text style={[styles.modeTxt, { color: theme.textMuted }]}>Strip</Text>
+              <Text style={[styles.modeTxt, { color: theme.textMuted }]}>Row</Text>
             </Pressable>
             <View style={[styles.modeBtn, { backgroundColor: theme.bgElevated }]}>
               <Text style={[styles.modeTxt, { color: theme.text, fontWeight: "700" }]}>Board</Text>
@@ -719,6 +824,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
               pressStyle(pressed, 0.92),
             ]}
             hitSlop={6}
+            accessibilityRole="button"
             accessibilityLabel="Open Spatial Overview"
             onPress={() => {
               void Haptics.selectionAsync();
@@ -726,34 +832,16 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
               openOverview();
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft }} />
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.65 }} />
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.35 }} />
-            </View>
-          </Pressable>
-
-          <Pressable
-            style={({ pressed }) => [
-              styles.hdrIconBtn,
-              { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
-              pressStyle(pressed, 0.92),
-            ]}
-            hitSlop={6}
-            accessibilityLabel="Start new thread"
-            onPress={() => {
-              void Haptics.selectionAsync();
-              Keyboard.dismiss();
-              onNewThread(wsFilter ?? HOME_WORKSPACE);
-            }}
-          >
-            <Text style={[styles.hdrIconTxt, { color: theme.accent }]}>+</Text>
+            <OverviewBarsIcon color={theme.textSoft} height={10} />
           </Pressable>
         </View>
       </View>
 
       {/* Search + Workspace Filter Strip */}
-      <View style={[styles.filterBar, { borderBottomColor: theme.border }]}>
+      <View
+        style={[styles.filterBar, { borderBottomColor: theme.border }]}
+        onTouchStart={() => onSuppressStageHold?.()}
+      >
         <View
           style={[
             styles.searchBox,
@@ -772,7 +860,12 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
             returnKeyType="search"
           />
           {query.length > 0 && (
-            <Pressable hitSlop={8} onPress={() => setQuery("")}>
+            <Pressable
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Clear search query"
+              onPress={() => setQuery("")}
+            >
               <Text style={[styles.clearTxt, { color: theme.textMuted }]}>×</Text>
             </Pressable>
           )}
@@ -851,7 +944,10 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
       </View>
 
       {/* Sticky Column Tab Rail */}
-      <View style={[styles.colTabBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}>
+      <View
+        style={[styles.colTabBar, { borderBottomColor: theme.border, backgroundColor: theme.bg }]}
+        onTouchStart={() => onSuppressStageHold?.()}
+      >
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
@@ -931,6 +1027,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
         ref={pagerRef}
         horizontal
         pagingEnabled
+        scrollEnabled={!scrollLocked}
         showsHorizontalScrollIndicator={false}
         onMomentumScrollEnd={handlePagerMomentumEnd}
         onLayout={() => {
@@ -952,8 +1049,21 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
               <FlatList
                 data={cards}
                 keyExtractor={(item) => item.id}
+                scrollEnabled={!scrollLocked}
+                onScroll={handleColumnListScroll}
+                onScrollBeginDrag={() => {
+                  boardDraggingRef.current = true;
+                }}
+                onScrollEndDrag={() => {
+                  boardDraggingRef.current = false;
+                }}
+                onMomentumScrollEnd={() => {
+                  boardDraggingRef.current = false;
+                }}
+                scrollEventThrottle={16}
                 contentContainerStyle={[
                   styles.listContent,
+                  { paddingBottom: Math.max(28, insets.bottom + 20) },
                   cards.length === 0 && styles.listContentEmpty,
                 ]}
                 keyboardShouldPersistTaps="handled"
@@ -977,43 +1087,85 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
                     onSnooze={onSnoozeRun}
                     onWake={onWakeRun}
                     onReopen={onReopenRun}
+                    onSuppressStageHold={onSuppressStageHold}
                   />
                 )}
-                ListEmptyComponent={
-                  <View style={styles.emptyWrap}>
-                    <View
-                      style={[
-                        styles.emptyDotRing,
-                        { borderColor: theme.border, backgroundColor: theme.bgCard },
-                      ]}
-                    >
-                      <StatusDot color={columnAccentColor(colId, theme)} size={10} />
-                    </View>
-                    <Text style={[styles.emptyTitle, { color: theme.textSoft }]}>
-                      {meta.label}
-                    </Text>
-                    <Text style={[styles.emptySub, { color: theme.textMuted }]}>
-                      {meta.emptyText}
-                    </Text>
-                    {(colId === "queued" || colId === "ready" || colId === "working") && (
-                      <Pressable
-                        style={({ pressed }) => [
-                          styles.emptyCta,
-                          { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
-                          pressStyle(pressed, 0.96),
+                ListEmptyComponent={(() => {
+                  const otherCols = listNonEmptyOtherColumns({
+                    byColumn: snapshot.byColumn,
+                    visibleColumns,
+                    activeCol: colId,
+                  });
+                  return (
+                    <View style={styles.emptyWrap}>
+                      <View
+                        style={[
+                          styles.emptyDotRing,
+                          { borderColor: theme.border, backgroundColor: theme.bgCard },
                         ]}
-                        onPress={() => {
-                          void Haptics.selectionAsync();
-                          onNewThread(wsFilter ?? HOME_WORKSPACE);
-                        }}
                       >
-                        <Text style={[styles.emptyCtaTxt, { color: theme.accent }]}>
-                          + New thread{wsFilter && wsFilter !== HOME_WORKSPACE ? ` in /${wsFilter}` : ""}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-                }
+                        <StatusDot color={columnAccentColor(colId, theme)} size={10} />
+                      </View>
+                      <Text style={[styles.emptyTitle, { color: theme.textSoft }]}>
+                        {meta.label}
+                      </Text>
+                      <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+                        {wsFilter
+                          ? `No ${meta.label.toLowerCase()} threads in ${wsFilter === HOME_WORKSPACE ? "Home" : `/${wsFilter}`}.`
+                          : meta.emptyText}
+                      </Text>
+                      {otherCols.length > 0 && (
+                        <View style={styles.emptyJumpRow}>
+                          {otherCols.map((oc) => {
+                            const ocMeta = COLUMN_META_MAP[oc.colId];
+                            const ocColor = columnAccentColor(oc.colId, theme);
+                            return (
+                              <Pressable
+                                key={oc.colId}
+                                onTouchStart={() => onSuppressStageHold?.()}
+                                style={({ pressed }) => [
+                                  styles.emptyJumpPill,
+                                  {
+                                    borderColor: theme.borderStrong,
+                                    backgroundColor: theme.bgCard,
+                                  },
+                                  pressStyle(pressed, 0.95),
+                                ]}
+                                onPress={() => {
+                                  void Haptics.selectionAsync();
+                                  selectColumn(oc.colId);
+                                }}
+                              >
+                                <StatusDot color={ocColor} size={6} />
+                                <Text style={[styles.emptyJumpTxt, { color: theme.text }]}>
+                                  {oc.count} in {ocMeta.label} →
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      )}
+                      {(colId === "queued" || colId === "ready" || colId === "working" || colId === "needs_you") && (
+                        <Pressable
+                          onTouchStart={() => onSuppressStageHold?.()}
+                          style={({ pressed }) => [
+                            styles.emptyCta,
+                            { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                            pressStyle(pressed, 0.96),
+                          ]}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            onNewThread(wsFilter ?? HOME_WORKSPACE);
+                          }}
+                        >
+                          <Text style={[styles.emptyCtaTxt, { color: theme.accent }]}>
+                            + New thread{wsFilter && wsFilter !== HOME_WORKSPACE ? ` in /${wsFilter}` : wsFilter === HOME_WORKSPACE ? " in Home" : ""}
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
+                  );
+                })()}
               />
             </View>
           );
@@ -1209,6 +1361,18 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontFamily: MONO_FONT,
   },
+  cardMoreBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 6,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cardMoreTxt: {
+    fontSize: 15,
+    fontWeight: "700",
+    lineHeight: 16,
+  },
   cardTitle: {
     fontSize: 14.5,
     fontWeight: "600",
@@ -1350,6 +1514,26 @@ const styles = StyleSheet.create({
   },
   emptyCtaTxt: {
     fontSize: 13,
+    fontWeight: "600",
+  },
+  emptyJumpRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 6,
+  },
+  emptyJumpPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 11,
+    paddingVertical: 6.5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  emptyJumpTxt: {
+    fontSize: 12,
     fontWeight: "600",
   },
 });

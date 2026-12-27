@@ -1095,23 +1095,62 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     else startVoice();
   };
 
-  // Close settings popover on outside click / Esc
+  // Close settings popover on outside click / Esc and clamp position inside viewport so narrow columns never clip it
+  let popoverRef: HTMLDivElement | undefined;
+  const [popoverStyle, setPopoverStyle] = createSignal(
+    "position:fixed;right:12px;bottom:56px;z-index:var(--z-popover, 120);width:min(320px, calc(100vw - 16px));max-height:min(460px, calc(100vh - 24px));overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;",
+  );
+
+  const updatePopoverPosition = () => {
+    if (typeof window === "undefined" || !rootRef) return;
+    const rect = rootRef.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const popW = Math.min(320, Math.max(220, vw - 16));
+    const left = Math.max(8, Math.min(rect.right - popW, vw - popW - 8));
+    const spaceAbove = rect.top - 12;
+    const spaceBelow = vh - rect.bottom - 12;
+    const openAbove = spaceAbove >= 220 || spaceAbove >= spaceBelow;
+    const maxH = Math.min(460, Math.max(160, (openAbove ? spaceAbove : spaceBelow) - 8));
+    const vertRule = openAbove
+      ? `bottom:${Math.max(8, Math.round(vh - rect.top + 8))}px;`
+      : `top:${Math.max(8, Math.round(rect.bottom + 8))}px;`;
+    setPopoverStyle(
+      `position:fixed;left:${Math.round(left)}px;${vertRule}z-index:var(--z-popover, 120);width:${Math.round(popW)}px;max-height:${Math.round(maxH)}px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;`,
+    );
+  };
+
   createEffect(
     () => settingsOpen(),
     (isOpen) => {
       if (!isOpen) return;
       void refreshMics();
-      const onDocClick = (e: MouseEvent) => {
-        if (rootRef && !rootRef.contains(e.target as Node)) setSettingsOpen(false);
+      updatePopoverPosition();
+      const raf = requestAnimationFrame(updatePopoverPosition);
+      const onDocClick = (e: Event) => {
+        const target = e.target as Node | null;
+        if (!target) return;
+        if (rootRef?.contains(target) || popoverRef?.contains(target)) return;
+        setSettingsOpen(false);
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setSettingsOpen(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setSettingsOpen(false);
+        }
       };
-      window.addEventListener("mousedown", onDocClick);
-      window.addEventListener("keydown", onKey);
+      const onViewportChange = () => updatePopoverPosition();
+      window.addEventListener("pointerdown", onDocClick, true);
+      window.addEventListener("keydown", onKey, true);
+      window.addEventListener("resize", onViewportChange);
+      window.addEventListener("scroll", onViewportChange, true);
       return () => {
-        window.removeEventListener("mousedown", onDocClick);
-        window.removeEventListener("keydown", onKey);
+        cancelAnimationFrame(raf);
+        window.removeEventListener("pointerdown", onDocClick, true);
+        window.removeEventListener("keydown", onKey, true);
+        window.removeEventListener("resize", onViewportChange);
+        window.removeEventListener("scroll", onViewportChange, true);
       };
     },
   );
@@ -1317,8 +1356,11 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
 
       <Show when={settingsOpen()}>
         <div
+          ref={(el) => (popoverRef = el)}
+          role="dialog"
+          aria-label="Voice and Microphone Settings"
           class="glass-menu"
-          style="position:absolute;bottom:calc(100% + 8px);right:0;z-index:var(--z-popover, 120);width:320px;max-height:460px;overflow-y:auto;padding:10px 12px;border-radius:10px;background:var(--surface-elevated);border:1px solid var(--border-strong);box-shadow:0 12px 32px rgba(0,0,0,0.45);display:flex;flex-direction:column;gap:10px;font-size:12px;"
+          style={popoverStyle()}
         >
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <strong style="font-size:12.5px;">Voice &amp; Microphone</strong>

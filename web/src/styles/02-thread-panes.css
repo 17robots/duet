@@ -2029,6 +2029,126 @@ button.msg-att-chip:hover,
   flex: 1;
   display: grid;
   place-items: center;
+  padding: 24px;
+}
+
+.strip-empty-card {
+  width: min(460px, 100%);
+  padding: 22px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+}
+
+.strip-empty-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.strip-empty-ico {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.strip-empty-titles {
+  min-width: 0;
+  flex: 1;
+}
+
+.strip-empty-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strip-empty-path {
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strip-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.strip-empty-tool {
+  height: 36px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.strip-empty-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* Compact mobile / touch terminal special keys strip */
+.t3-term-touch-bar {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.t3-term-touch-key {
+  flex: 1 0 auto;
+  min-width: 38px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.t3-term-touch-key:active {
+  background: var(--surface-3);
+}
+
+.t3-term-touch-key.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg, #0b0d12);
+  font-weight: 600;
+}
+
+@media (hover: none) and (pointer: coarse), (max-width: 768px) {
+  .t3-term-touch-bar {
+    display: flex;
+  }
 }
 
 .toast {

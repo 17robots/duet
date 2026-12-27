@@ -34,13 +34,17 @@ import {
   type MobileTileKind,
   type OverviewRowData,
 } from "./runFilters";
+import {
+  buildChildIndex,
+  formatSubBadgeLabel,
+  type RunChildrenSummary,
+} from "./mobileNavHelpers";
 
 interface OverviewScreenProps {
   isVisible: boolean;
   workspaces: string[];
   runs: RunRecord[];
   activeRunId: string | null;
-  parkedRunIds?: Record<string, boolean>;
   unreadRunIds?: Record<string, boolean>;
   nowTick?: number;
   workspacePanesByWs?: Record<string, WorkspacePaneItem[]>;
@@ -88,6 +92,7 @@ interface OverviewCardStripProps {
   isHome: boolean;
   wsRuns: RunRecord[];
   wsPanes: WorkspacePaneItem[];
+  childIndex: Map<string, RunChildrenSummary>;
   activeRunId: string | null;
   activePaneId?: string | null;
   unreadRunIds?: Record<string, boolean>;
@@ -112,6 +117,7 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
   isHome,
   wsRuns,
   wsPanes,
+  childIndex,
   activeRunId,
   activePaneId,
   unreadRunIds,
@@ -204,6 +210,15 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
       const isUnread = Boolean(unreadRunIds?.[run.id]);
       const isLive = st === "working" || st === "input";
       const dotCol = runStatusToneColor(computeRunStatusTone(run), theme);
+      const childInfo = childIndex.get(run.id);
+      const subBadgeText =
+        childInfo && childInfo.total > 0
+          ? formatSubBadgeLabel({
+              subs: childInfo.subs.length,
+              sides: childInfo.sides.length,
+              liveSubs: childInfo.liveSubs,
+            })
+          : "";
       return (
         <Pressable
           style={({ pressed }) => [
@@ -268,6 +283,33 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
                 </Text>
               </View>
             ) : null}
+            {subBadgeText ? (
+              <View
+                style={[
+                  styles.miniTag,
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    backgroundColor:
+                      childInfo && childInfo.liveSubs > 0 ? theme.accentBg : theme.bgElevated,
+                  },
+                ]}
+              >
+                {childInfo && childInfo.liveSubs > 0 ? (
+                  <PulseDot color={theme.accent} size={5} active={isVisible} />
+                ) : null}
+                <Text
+                  style={[
+                    styles.miniTagTxt,
+                    { color: childInfo && childInfo.liveSubs > 0 ? theme.accent : theme.textSoft },
+                  ]}
+                  numberOfLines={1}
+                >
+                  ↳ {subBadgeText}
+                </Text>
+              </View>
+            ) : null}
             <View style={{ flex: 1 }} />
             {onSnoozeRun && (
               <Pressable
@@ -303,6 +345,7 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
       activePaneId,
       activeRunId,
       canMoveWorkspaces,
+      childIndex,
       draggingRunId,
       isHome,
       isVisible,
@@ -362,7 +405,6 @@ export const OverviewScreen = memo(
     workspaces,
     runs,
     activeRunId,
-    parkedRunIds,
     unreadRunIds,
     nowTick,
     workspacePanesByWs,
@@ -401,8 +443,10 @@ export const OverviewScreen = memo(
 
   const activeRuns = useMemo(() => {
     const now = Math.max(Date.now(), nowTick ?? 0);
-    return runs.filter((r) => isRunActiveOnStage(r, now) && !parkedRunIds?.[r.id]);
-  }, [runs, parkedRunIds, nowTick]);
+    return runs.filter((r) => isRunActiveOnStage(r, now));
+  }, [runs, nowTick]);
+
+  const childIndex = useMemo(() => buildChildIndex(runs), [runs]);
 
   const runsByWs = useMemo(() => {
     const map = new Map<string, RunRecord[]>();
@@ -1009,7 +1053,7 @@ export const OverviewScreen = memo(
           />
         }
         renderItem={({ item: row }) => {
-          const { ws, wsRuns, wsPanes, runningCnt, approvalCnt, warnCnt, failedCnt, finishedCount } = row;
+          const { ws, wsRuns, wsPanes, runningCnt, warnCnt, failedCnt, finishedCount } = row;
           const isHome = ws === "home";
           const isDropHover = Boolean(dragging && hoverWs === ws && dragging.sourceWs !== ws);
           const isDropCandidate = Boolean(dragging && dragging.sourceWs !== ws);
@@ -1041,19 +1085,46 @@ export const OverviewScreen = memo(
                       <Text style={[styles.dropPillTxt, { color: theme.accentText }]}>Drop here</Text>
                     </View>
                   ) : (() => {
-                    const pill =
-                      warnCnt > 0
-                        ? { bg: theme.warnBg, color: theme.warn, active: isVisible, label: `${approvalCnt} input` }
-                        : failedCnt > 0
-                          ? { bg: theme.errBg, color: theme.err, active: false, label: `${failedCnt} failed` }
-                          : runningCnt > 0
-                            ? { bg: theme.accentBg, color: theme.accent, active: isVisible, label: `${runningCnt} working` }
-                            : null;
-                    return pill ? (
-                      <View style={[styles.livePill, { backgroundColor: pill.bg, flexDirection: "row", alignItems: "center", gap: 5 }]}>
-                        <PulseDot color={pill.color} size={6} active={pill.active} />
-                        <Text style={[styles.livePillTxt, { color: pill.color }]}>{pill.label}</Text>
-                      </View>
+                    const pills: Array<{ key: string; bg: string; color: string; active: boolean; label: string }> = [];
+                    if (warnCnt > 0) {
+                      pills.push({
+                        key: "input",
+                        bg: theme.warnBg,
+                        color: theme.warn,
+                        active: isVisible,
+                        label: `${warnCnt} input`,
+                      });
+                    }
+                    if (failedCnt > 0) {
+                      pills.push({
+                        key: "failed",
+                        bg: theme.errBg,
+                        color: theme.err,
+                        active: false,
+                        label: `${failedCnt} failed`,
+                      });
+                    }
+                    if (pills.length === 0 && runningCnt > 0) {
+                      pills.push({
+                        key: "working",
+                        bg: theme.accentBg,
+                        color: theme.accent,
+                        active: isVisible,
+                        label: `${runningCnt} working`,
+                      });
+                    }
+                    return pills.length > 0 ? (
+                      <>
+                        {pills.map((pill) => (
+                          <View
+                            key={pill.key}
+                            style={[styles.livePill, { backgroundColor: pill.bg, flexDirection: "row", alignItems: "center", gap: 5 }]}
+                          >
+                            <PulseDot color={pill.color} size={6} active={pill.active} />
+                            <Text style={[styles.livePillTxt, { color: pill.color }]}>{pill.label}</Text>
+                          </View>
+                        ))}
+                      </>
                     ) : null;
                   })()}
                 </View>
@@ -1134,6 +1205,7 @@ export const OverviewScreen = memo(
                     const st = classifyMobileRunState(run);
                     const isUnread = Boolean(unreadRunIds?.[run.id]);
                     const stColor = runStatusToneColor(computeRunStatusTone(run), theme);
+                    const childInfo = childIndex.get(run.id);
                     return (
                       <Pressable
                         key={run.id}
@@ -1173,6 +1245,34 @@ export const OverviewScreen = memo(
                           {title}
                         </Text>
                         {isUnread && <StatusDot color={theme.accent} size={6} />}
+                        {childInfo && childInfo.total > 0 && (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 3,
+                              paddingHorizontal: 5,
+                              paddingVertical: 1,
+                              borderRadius: 999,
+                              backgroundColor:
+                                childInfo.liveSubs > 0 ? theme.accentBg : theme.bgElevated,
+                            }}
+                          >
+                            {childInfo.liveSubs > 0 && (
+                              <PulseDot color={theme.accent} size={5} active={isVisible} />
+                            )}
+                            <Text
+                              style={{
+                                fontSize: 10,
+                                fontWeight: "700",
+                                fontFamily: MONO_FONT,
+                                color: childInfo.liveSubs > 0 ? theme.accent : theme.textMuted,
+                              }}
+                            >
+                              ↳{childInfo.total}
+                            </Text>
+                          </View>
+                        )}
                         {st ? (
                           <Text style={[styles.tileState, { color: stColor }]}>{st}</Text>
                         ) : null}
@@ -1236,6 +1336,7 @@ export const OverviewScreen = memo(
                   isHome={isHome}
                   wsRuns={wsRuns}
                   wsPanes={wsPanes}
+                  childIndex={childIndex}
                   activeRunId={activeRunId}
                   activePaneId={activePaneId}
                   unreadRunIds={unreadRunIds}
@@ -1310,7 +1411,6 @@ export const OverviewScreen = memo(
       prev.runs === next.runs &&
       prev.workspaces === next.workspaces &&
       prev.activeRunId === next.activeRunId &&
-      prev.parkedRunIds === next.parkedRunIds &&
       prev.unreadRunIds === next.unreadRunIds &&
       prev.nowTick === next.nowTick &&
       prev.workspacePanesByWs === next.workspacePanesByWs &&

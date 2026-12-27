@@ -28,7 +28,7 @@ import {
 import { MONO_FONT, type ReadingScale, type ThemePalette, useTheme } from "./theme";
 import { formatInlinePillText, parseThreadRefHref, splitSearchHighlights } from "./threadUtils";
 import type { PairedHost } from "./types";
-import { animateLayoutEase, pressStyle } from "./ui";
+import { animateLayoutEase, contrastOnFill, pressStyle } from "./ui";
 
 export type { MarkdownTableData, TableAlign };
 export { HORIZONTAL_SWIPE_LOCK_PROPS, isHorizontalSwipeLocked, lockHorizontalSwipe };
@@ -841,7 +841,7 @@ function renderPlainWithHighlight(
         key={`${keyPrefix}-h-${i}`}
         style={{
           backgroundColor: theme.warn,
-          color: "#09090b",
+          color: contrastOnFill(theme.warn),
           fontWeight: "700",
         }}
       >

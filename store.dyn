@@ -691,6 +691,7 @@ fn init_engine_with_opts(
   recover_orphans: bool,
 ) *Engine!io.IoErr in region {
   cfg := try load_config(config_path, providers_schema)
+  cfg.default_provider = resolve_available_default_provider(&cfg)
   if cfg.workflows_dir.len > 0 && !strings.starts_with(cfg.workflows_dir, "/") && !fs.exists(cfg.workflows_dir) {
     cslash := strings.find_last_byte(config_path, '/') catch config_path.len
     if cslash < config_path.len && cslash > 0 {

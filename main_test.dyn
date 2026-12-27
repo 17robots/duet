@@ -1278,6 +1278,42 @@ fn test_antigravity_permission_flags() {
   testing.expect(argc == 0, "ask should leave Antigravity in default permission mode")
 }
 
+fn test_codex_permission_flags_and_verify_guard() {
+  region {
+    args: [8]str
+    argc: usize = 0
+
+    // Full Auto + Dangerous Command Guard OFF (auto sandbox) -> bypasses approvals & sandbox on both fresh & resume
+    push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: false }, false)
+    testing.expect(argc == 1 && args[0] == "--dangerously-bypass-approvals-and-sandbox", "codex full_auto with guard off should pass --dangerously-bypass-approvals-and-sandbox")
+
+    argc = 0
+    push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: false }, true)
+    testing.expect(argc == 1 && args[0] == "--dangerously-bypass-approvals-and-sandbox", "codex resume full_auto with guard off should pass --dangerously-bypass-approvals-and-sandbox")
+
+    // Full Auto + Dangerous Command Guard ON (auto sandbox) -> stays in --full-auto / workspace-write
+    argc = 0
+    push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: true }, false)
+    testing.expect(argc == 1 && args[0] == "--full-auto", "codex full_auto with guard on should stay on --full-auto")
+
+    argc = 0
+    push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: true }, true)
+    testing.expect(argc == 2 && args[0] == "-c" && args[1] == `sandbox_mode="workspace-write"`, "codex resume full_auto with guard on should keep workspace-write sandbox")
+
+    // Explicit Codex sandbox override is respected even when guard is OFF
+    argc = 0
+    push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", sandbox: "workspace-write", dangerous_guard: false }, false)
+    testing.expect(argc == 3 && args[0] == "--sandbox" && args[1] == "workspace-write" && args[2] == "--full-auto", "explicit codex sandbox override must not be bypassed")
+
+    // Project verify respects dangerous_guard flag (eval true is flagged dangerous by is_dangerous_shell_cmd)
+    blocked := run_project_verify_with_guard(&ProjectVerifyRequest{ cwd: ".", command: "eval true" }, true)
+    testing.expect(!blocked.ok && strings.contains(blocked.output, "dangerous command guard"), "verify with guard on should block dangerous command")
+
+    allowed := run_project_verify_with_guard(&ProjectVerifyRequest{ cwd: ".", command: "eval true" }, false)
+    testing.expect(allowed.ok && allowed.exit_code == 0, "verify with guard off should allow command to execute")
+  }
+}
+
 fn test_antigravity_hooks_and_real_cwd() {
   region {
 
@@ -4421,5 +4457,44 @@ fn test_preview92_root_and_hook_paths() {
       testing.expect(!fs.exists(rm_tree), "remove_dir_recursive removes target directory")
       testing.expect(fs.exists(outside_keep), "remove_dir_recursive must not follow symlink into outside dir")
     }
+  }
+}
+
+fn test_tailscale_lan_remote_urls_and_cli_helpers() {
+  region {
+    // Tailscale CGNAT, MagicDNS, RFC1918 LAN, and public hosts allowed for remote Duet linking
+    testing.expect(is_safe_remote_duet_url("http://100.64.1.10:4321"), "Tailscale CGNAT IP should be allowed")
+    testing.expect(is_safe_remote_duet_url("https://workstation.tail1234.ts.net"), "Tailscale MagicDNS should be allowed")
+    testing.expect(is_safe_remote_duet_url("http://192.168.1.42:4321"), "RFC1918 LAN IP should be allowed")
+    testing.expect(is_safe_remote_duet_url("http://10.0.0.5:4321"), "RFC1918 10/8 IP should be allowed")
+    testing.expect(is_safe_remote_duet_url("http://[fd7a:115c:a1e0::1]:4321"), "Tailscale ULA IPv6 should be allowed")
+    testing.expect(is_safe_remote_duet_url("https://duet.example.com"), "Public HTTPS host should be allowed")
+
+    // Loopback, link-local, cloud metadata, and multicast must remain blocked
+    testing.expect(!is_safe_remote_duet_url("http://127.0.0.1:4321"), "Loopback IPv4 must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://localhost:4321"), "localhost must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://[::1]:4321"), "Loopback IPv6 must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://169.254.169.254/latest/meta-data"), "AWS/GCP IMDS must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://100.100.100.200/latest/meta-data"), "Alibaba IMDS must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://[fd00:ec2::254]/latest/meta-data"), "AWS IPv6 IMDS must be blocked")
+    testing.expect(!is_safe_remote_duet_url("http://metadata.google.internal"), "GCP metadata hostname must be blocked")
+
+    // Auto-fallback default_provider when configured default binary is missing
+    provs: [2]ProviderConfig = [
+      .{ id: "missing-cli", label: "Missing", kind: "claude-cli", command: "definitely-not-installed-duet-cli-xyz" },
+      .{ id: "mock", label: "Mock", kind: "mock" },
+    ]
+    cfg := DuetConfig{ default_provider: "missing-cli", providers: provs[..] }
+    testing.expect(resolve_available_default_provider(&cfg) == "mock", "unavailable default_provider should fall back to available provider")
+
+    // CLI subcommand & help flag detection
+    testing.expect(is_known_subcommand("pair"), "pair must be a known subcommand")
+    testing.expect(is_known_subcommand("serve"), "serve must be a known subcommand")
+    testing.expect(!is_known_subcommand("not-a-command"), "unknown subcommand must be rejected")
+    help_args: [1]str = ["--help"]
+    testing.expect(sub_has_help_flag("serve", help_args[..]), "serve --help detected")
+    testing.expect(sub_has_help_flag("relay", help_args[..]), "relay --help detected")
+    prompt_h_args: [2]str = ["--prompt", "-h"]
+    testing.expect(!sub_has_help_flag("run", prompt_h_args[..]), "--prompt -h should not trigger help")
   }
 }

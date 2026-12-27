@@ -21,7 +21,7 @@ import { duetApi } from "./api";
 import { isRfc1918LanUrl } from "./hosts";
 import { useTheme } from "./theme";
 import type { GuestMessageItem, GuestShareItem, PairedHost } from "./types";
-import { SheetHeader } from "./ui";
+import { contrastOnFill, SheetHeader } from "./ui";
 
 const SAFE_GUEST_PATH_RE = /^\/(?:\?|#)guest=[A-Za-z0-9._-]+$/;
 
@@ -389,7 +389,7 @@ export function GuestShareModal({
                         ]}
                         onPress={() => void handleDecide(m.id, true)}
                       >
-                        <Text style={[styles.smallTxt, { color: "#fff" }]}>
+                        <Text style={[styles.smallTxt, { color: contrastOnFill(theme.ok) }]}>
                           {decidingIds[m.id] ? "Working…" : "Approve & Send"}
                         </Text>
                       </Pressable>

@@ -3,6 +3,7 @@
 use "core/io"
 use "core/encoding/json"
 use "core/strings"
+use "std/console"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -54,8 +55,12 @@ fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region
 
 fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region {
   resolved := resolve_dcf_file(config_path, schema_path)
-  if !resolved.ok { fail .InvalidInput }
+  if !resolved.ok {
+    console.eprintln("duet: failed loading config {}: {}", config_path, resolved.error)
+    fail .InvalidInput
+  }
   cfg := json.unmarshal<DuetConfig>(resolved.json_text) catch {
+    console.eprintln("duet: failed decoding resolved config JSON from {}", config_path)
     fail .InvalidInput
   }
   return cfg
@@ -341,6 +346,46 @@ fn find_provider(cfg: *const DuetConfig, id: str) ProviderConfig!io.IoErr {
     if item.id == target { return item }
   }
   fail .NotFound
+}
+
+fn is_provider_available_fast(item: *const ProviderConfig) bool {
+  region scratch {
+    case item.kind {
+      "mock" => { return true }
+      "claude-cli", "codex-cli", "gemini-cli", "antigravity-cli", "opencode-cli", "pi-cli" => {
+        found := resolve_cli_provider_bin(item.kind, item.command, item.id)
+        return found.len > 0
+      }
+      "openai-http" => {
+        if item.api_key_env.len > 0 {
+          return process.environment_or(item.api_key_env, "").len > 0
+        }
+        return false
+      }
+      _ => { return false }
+    }
+  }
+}
+
+// If cfg.default_provider is not installed/available on this machine, cleanly fall back
+// to the first available non-mock provider (or mock as last resort) so Duet works out of the box.
+fn resolve_available_default_provider(cfg: *const DuetConfig) str {
+  for item in cfg.providers {
+    if item.id == cfg.default_provider && is_provider_available_fast(&item) {
+      return item.id
+    }
+  }
+  for item in cfg.providers {
+    if item.kind != "mock" && is_provider_available_fast(&item) {
+      return item.id
+    }
+  }
+  for item in cfg.providers {
+    if item.kind == "mock" {
+      return item.id
+    }
+  }
+  return cfg.default_provider
 }
 
 fn probe_http_endpoint(endpoint: str) bool in region {

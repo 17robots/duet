@@ -27,14 +27,8 @@ import {
   savePromptSnippet,
 } from "./snippets";
 import {
-  SUPPORTED_LOCALES,
-  type ScreenReaderMode,
   type TimeFormatPref,
   formatTimePref,
-  locale as currentLocale,
-  screenReaderMode as currentScreenReaderMode,
-  setLocale,
-  setScreenReaderMode,
   setTimeFormat,
   timeFormat as currentTimeFormat,
 } from "./i18n";
@@ -146,7 +140,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "conn-bridges", tab: "connections", label: "Issues, Remote SSH & Bridges", sub: "Connections", keywords: "github linear gitlab jira telegram discord webhook ssh tailscale" },
   { id: "sch-runs", tab: "schedules", label: "Scheduled Runs & Webhook Triggers", sub: "Schedules", keywords: "schedule cron interval weekdays once webhook hmac filter coalesce gate script templates deliveries" },
   { id: "sec-vault", tab: "secrets", label: "Secrets Vault & 1Password (op://)", sub: "Secrets", keywords: "secrets vault 0600 1password op:// api key token test resolve" },
-  { id: "diag-mon", tab: "diagnostics", label: "Diagnostics, Resource Monitor & Maintenance", sub: "Diagnostics", keywords: "diagnostics proc cpu ram disk sqlite vacuum worktrees logs browser cache power policy cli path licenses labs" },
+  { id: "diag-mon", tab: "diagnostics", label: "Diagnostics, Resource Monitor & Maintenance", sub: "Diagnostics", keywords: "diagnostics proc cpu ram disk sqlite vacuum worktrees logs browser cache power policy cli path licenses" },
   { id: "keys-bind", tab: "keys", label: "Keybinds, Chords & JSON Export/Import", sub: "Keybinds", keywords: "keybinds shortcuts hotkeys export import json alternate chord unassign when clause" },
 ];
 
@@ -991,7 +985,7 @@ export function SettingsModal(props: SettingsModalProps) {
     },
     diagnostics: {
       title: "Diagnostics & Maintenance",
-      sub: "Live /proc resource monitor, SQLite VACUUM, storage cleanup, power policy, CLI PATH, and labs.",
+      sub: "Live /proc resource monitor, SQLite VACUUM, storage cleanup, power policy, and CLI PATH.",
     },
     keys: {
       title: "Keybinds",
@@ -1498,21 +1492,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     />
                   </SettingsSectionCard>
 
-                  <SettingsSectionCard label="Localization & Accessibility">
-                    <SettingsSelectRow
-                      title="Language"
-                      description="Interface language across settings, usage telemetry, diagnostics, and dialogs."
-                      ariaLabel="Interface language"
-                      value={props.appearance.locale || currentLocale()}
-                      options={SUPPORTED_LOCALES.map((loc) => ({
-                        value: loc.code,
-                        label: `${loc.nativeLabel} (${loc.label})`,
-                      }))}
-                      onChange={(code) => {
-                        setLocale(code);
-                        props.onUpdateAppearance({ locale: code });
-                      }}
-                    />
+                  <SettingsSectionCard label="Regional & Time">
                     <SettingsSegmentedRow
                       title="Time Format"
                       description="Clock formatting for timestamps in threads, archives, and diagnostics."
@@ -1525,20 +1505,6 @@ export function SettingsModal(props: SettingsModalProps) {
                       onChange={(id) => {
                         setTimeFormat(id);
                         props.onUpdateAppearance({ timeFormat: id });
-                      }}
-                    />
-                    <SettingsSegmentedRow
-                      title="Screen Reader Announcements"
-                      description="Control ARIA live-region verbosity for turn completions and status updates."
-                      value={(props.appearance.screenReaderMode || currentScreenReaderMode()) as ScreenReaderMode}
-                      options={[
-                        { id: "off" as ScreenReaderMode, label: "Off" },
-                        { id: "basic" as ScreenReaderMode, label: "Basic" },
-                        { id: "all" as ScreenReaderMode, label: "All" },
-                      ]}
-                      onChange={(id) => {
-                        setScreenReaderMode(id);
-                        props.onUpdateAppearance({ screenReaderMode: id });
                       }}
                     />
                   </SettingsSectionCard>
@@ -3110,10 +3076,14 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               </Show>
 
-              {/* Diagnostics Tab: Live /proc Resource Monitor, Maintenance, Power Policy, CLI PATH, Licenses & Labs */}
+              {/* Diagnostics Tab: Live /proc Resource Monitor, Maintenance, Power Policy, CLI PATH & Licenses */}
               <Show when={tab() === "diagnostics"}>
                 <div class="settings-scroll">
-                  <DiagnosticsPanel onToast={(msg) => notifyUser(msg, true)} />
+                  <DiagnosticsPanel
+                    powerProfile={props.appearance.powerProfile || "balanced"}
+                    onUpdatePowerProfile={(next) => props.onUpdateAppearance({ powerProfile: next })}
+                    onToast={(msg) => notifyUser(msg, true)}
+                  />
                 </div>
               </Show>
 

@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="referrer" content="no-referrer" />
     <meta name="theme-color" content="#0c0c0d" />
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -28,7 +28,26 @@
           var raw = localStorage.getItem("duet.appearance.v1");
           var prefs = raw ? JSON.parse(raw) : {};
           var theme = prefs && bgByTheme[prefs.theme] ? prefs.theme : "codex";
+          var mode = prefs && prefs.appearanceMode;
+          if (mode === "light") {
+            theme = "paper";
+          } else if (mode === "system") {
+            var sysLight =
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-color-scheme: light)").matches;
+            if (sysLight) theme = "paper";
+            else if (theme === "paper") theme = "codex";
+          }
           var bg = bgByTheme[theme];
+          var isLight = theme === "paper";
+          var customCanvas = prefs && prefs.customThemeVars && prefs.customThemeVars["--canvas"];
+          if (typeof customCanvas === "string" && /^#[0-9a-fA-F]{6}$/.test(customCanvas.trim())) {
+            bg = customCanvas.trim();
+            var cr = parseInt(bg.slice(1, 3), 16);
+            var cg = parseInt(bg.slice(3, 5), 16);
+            var cb = parseInt(bg.slice(5, 7), 16);
+            isLight = 0.299 * cr + 0.587 * cg + 0.114 * cb > 140;
+          }
           var r = document.documentElement;
           r.setAttribute("data-theme", theme);
           if (prefs && prefs.accent) r.setAttribute("data-accent", prefs.accent);
@@ -37,7 +56,7 @@
           if (prefs && prefs.columnGaps) r.setAttribute("data-gaps", prefs.columnGaps);
           if (prefs && prefs.readingWidth) r.setAttribute("data-reading-width", prefs.readingWidth);
           r.style.backgroundColor = bg;
-          r.style.colorScheme = theme === "paper" ? "light" : "dark";
+          r.style.colorScheme = isLight ? "light" : "dark";
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute("content", bg);
         } catch (e) {}

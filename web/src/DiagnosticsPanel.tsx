@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { formatTimePref, t } from "./i18n";
+import { loadAppearance, saveAndApplyAppearance } from "./themes";
 import type {
   AboutInfoResponse,
   DiagnosticsResourcesResponse,
@@ -8,47 +9,14 @@ import type {
 } from "./types";
 
 export interface DiagnosticsPanelProps {
+  powerProfile?: "balanced" | "performance" | "battery";
+  onUpdatePowerProfile?: (next: "balanced" | "performance" | "battery") => void;
   onToast?: (msg: string) => void;
 }
 
 type PowerProfile = "balanced" | "performance" | "battery";
 
-const POWER_PROFILE_KEY = "duet.powerProfile.v1";
-const LABS_FLAGS_KEY = "duet.labs.v1";
-
-interface LabFlagDef {
-  id: string;
-  label: string;
-  description: string;
-}
-
-const LAB_FLAG_DEFS: LabFlagDef[] = [
-  {
-    id: "swarm_grid",
-    label: "Experimental Swarm Split-Grid",
-    description: "Render parallel subagent streams side-by-side inside a unified column grid.",
-  },
-  {
-    id: "inline_diff_hints",
-    label: "Inline Diff Semantic Hints",
-    description: "Annotate diff hunks with local static symbol references and risk badges.",
-  },
-  {
-    id: "adaptive_compaction",
-    label: "Aggressive Context Compaction",
-    description: "Trigger early summary compaction on long multi-turn threads to reduce token cost.",
-  },
-  {
-    id: "gpu_glass_blur",
-    label: "GPU Backdrop Compositing",
-    description: "Enable layered frosted translucency on floating dialogs and HUD overlays.",
-  },
-  {
-    id: "local_vad_voice",
-    label: "Continuous Voice Activity Detection",
-    description: "Auto-segment spoken prompts hands-free while voice mode is active.",
-  },
-];
+const LEGACY_POWER_PROFILE_KEY = "duet.powerProfile.v1";
 
 const OSS_LICENSES: Array<{ name: string; license: string; purpose: string }> = [
   { name: "SolidJS & @solidjs/web", license: "MIT", purpose: "Fine-grained reactive UI runtime" },
@@ -62,31 +30,21 @@ const OSS_LICENSES: Array<{ name: string; license: string; purpose: string }> = 
   { name: "SQLite", license: "Public Domain", purpose: "Embedded local state & ledger database" },
 ];
 
-function loadPowerProfile(): PowerProfile {
-  try {
-    const raw = localStorage.getItem(POWER_PROFILE_KEY);
-    if (raw === "performance" || raw === "battery") return raw;
-  } catch {
-    // ignore
+function loadUnifiedPowerProfile(): PowerProfile {
+  const fromAppearance = loadAppearance().powerProfile;
+  if (fromAppearance === "performance" || fromAppearance === "battery" || fromAppearance === "balanced") {
+    return fromAppearance;
   }
-  return "balanced";
-}
-
-function loadLabFlags(): Record<string, boolean> {
   try {
-    const raw = localStorage.getItem(LABS_FLAGS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const out: Record<string, boolean> = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        out[k] = Boolean(v);
-      }
-      return out;
+    const legacy = localStorage.getItem(LEGACY_POWER_PROFILE_KEY);
+    if (legacy === "performance" || legacy === "battery") {
+      localStorage.removeItem(LEGACY_POWER_PROFILE_KEY);
+      return legacy;
     }
   } catch {
     // ignore
   }
-  return {};
+  return "balanced";
 }
 
 function fmtBytes(bytes: number): string {
@@ -128,13 +86,13 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   const [storageMsg, setStorageMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [pendingCleanup, setPendingCleanup] = createSignal<"worktrees" | "browser" | "logs" | null>(null);
 
-  const [powerProfile, setPowerProfile] = createSignal<PowerProfile>(loadPowerProfile());
+  const [localPowerProfile, setLocalPowerProfile] = createSignal<PowerProfile>(loadUnifiedPowerProfile());
+  const powerProfile = (): PowerProfile => props.powerProfile ?? localPowerProfile();
 
   const [about, setAbout] = createSignal<AboutInfoResponse | null>(null);
   const [installingCli, setInstallingCli] = createSignal(false);
   const [cliMsg, setCliMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [licensesOpen, setLicensesOpen] = createSignal(false);
-  const [labFlags, setLabFlags] = createSignal<Record<string, boolean>>(loadLabFlags());
 
   const sampleResources = async () => {
     setResLoading(true);
@@ -229,14 +187,17 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
   };
 
   const updatePowerProfile = (next: PowerProfile) => {
-    setPowerProfile(next);
+    setLocalPowerProfile(next);
     try {
-      localStorage.setItem(POWER_PROFILE_KEY, next);
+      localStorage.removeItem(LEGACY_POWER_PROFILE_KEY);
     } catch {
       // ignore
     }
-    if (typeof document !== "undefined") {
-      document.documentElement.setAttribute("data-power-profile", next);
+    if (props.onUpdatePowerProfile) {
+      props.onUpdatePowerProfile(next);
+    } else {
+      const cur = loadAppearance();
+      saveAndApplyAppearance({ ...cur, powerProfile: next });
     }
     props.onToast?.(`Power policy set to ${next}`);
   };
@@ -260,18 +221,6 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
     } finally {
       setInstallingCli(false);
     }
-  };
-
-  const toggleLabFlag = (id: string) => {
-    setLabFlags((prev) => {
-      const next = { ...prev, [id]: !prev[id] };
-      try {
-        localStorage.setItem(LABS_FLAGS_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
   };
 
   const categories = createMemo(() => {
@@ -756,10 +705,10 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
         </div>
       </div>
 
-      {/* 3. About, CLI PATH Installer & Labs */}
+      {/* 3. About & CLI PATH Installer */}
       <div style="display:flex;flex-direction:column;gap:10px;">
         <div class="menu-section-label" style="margin:0;">
-          {t("diag.about", "About, CLI PATH & Labs")}
+          {t("diag.about", "About & CLI PATH")}
         </div>
 
         <div class="settings-section-card" style="display:flex;flex-direction:column;gap:12px;">
@@ -850,31 +799,6 @@ export function DiagnosticsPanel(props: DiagnosticsPanelProps) {
               </For>
             </div>
           </Show>
-
-          {/* Labs Feature Flags */}
-          <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px;">
-            <strong style="font-size:12px;color:var(--text);">Labs Feature Flags</strong>
-            <For each={LAB_FLAG_DEFS}>
-              {(flag) => (
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-                  <div>
-                    <div style="font-size:12px;color:var(--text);font-weight:500;">{flag.label}</div>
-                    <div style="font-size:11px;color:var(--text-muted);">{flag.description}</div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={labFlags()[flag.id] ? "true" : "false"}
-                    aria-label={flag.label}
-                    class={`toggle-switch sm ${labFlags()[flag.id] ? "on" : ""}`}
-                    onClick={() => toggleLabFlag(flag.id)}
-                  >
-                    <span class="toggle-thumb" />
-                  </button>
-                </div>
-              )}
-            </For>
-          </div>
         </div>
       </div>
     </div>

@@ -142,10 +142,19 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
         <SettingsToggleRow
           title="Dangerous Command Guard"
           description={
-            <>
-              Always pause for a live Duet approval card on destructive commands (<code>rm -rf</code>,{" "}
-              <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) — even in Full Auto.
-            </>
+            props.settings.dangerous_cmd_guard === false ? (
+              <>
+                Disabled — destructive commands (<code>rm -rf</code>,{" "}
+                <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) follow your active
+                permission policy and auto-approve in Full Auto / Auto mode (including Codex full-access bypass).
+              </>
+            ) : (
+              <>
+                Always pause for a live Duet approval card on destructive commands (<code>rm -rf</code>,{" "}
+                <code>git push --force</code>, <code>git reset --hard</code>, <code>sudo</code>) — even in Full Auto.
+                Turn off to auto-approve them in Full Auto / Auto mode.
+              </>
+            )
           }
           checked={props.settings.dangerous_cmd_guard !== false}
           onChange={() =>

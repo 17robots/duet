@@ -7,6 +7,8 @@ export interface ConnectionHealthSnapshot {
   connected: boolean;
   /** True when the slim Offline banner should be shown. */
   offlineBannerVisible: boolean;
+  /** True when authentication was rejected (401/403) and the user must re-pair. */
+  authFailed: boolean;
   /** True only when the SSE transport itself is healthy (controls poll cadence). */
   sseHealthy: boolean;
   /** True if the caller should start the offline grace timer. */
@@ -152,6 +154,7 @@ export class ConnectionHealthMachine {
       http: this.http,
       connected: !this.offline,
       offlineBannerVisible: this.offline || this.authFailed,
+      authFailed: this.authFailed,
       sseHealthy: this.sse === "up",
       shouldStartGrace,
       shouldClearGrace,

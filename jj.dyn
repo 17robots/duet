@@ -661,18 +661,18 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
       return .{ ok: false, status: "error", detail: msg, latency_ms: dt }
     }
     if conn.endpoint.len > 0 {
-      if !is_safe_external_endpoint_url(conn.endpoint) {
+      if !is_safe_remote_duet_url(conn.endpoint) {
         return .{
           ok: false,
           status: "error",
-          detail: "blocked unsafe, loopback, private, or metadata peer endpoint URL",
+          detail: "blocked unsafe, loopback, link-local, or metadata peer endpoint URL",
           latency_ms: unix_ms() - t0,
         }
       }
       r_host: str = ""
       r_port: u16 = 0
       r_lit := false
-      if resolve_and_validate_endpoint_ip(conn.endpoint, false, false, &r_host, &r_port, &r_lit).len == 0 {
+      if resolve_and_validate_endpoint_ip(conn.endpoint, false, true, &r_host, &r_port, &r_lit).len == 0 {
         return .{
           ok: false,
           status: "error",
@@ -1182,13 +1182,13 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
   handoff_prompt := strings.text(&b)
 
   if conn.endpoint.len > 0 {
-    if !is_safe_external_endpoint_url(conn.endpoint) {
+    if !is_safe_remote_duet_url(conn.endpoint) {
       return .{ ok: false, mode: "peer", error: "Blocked unsafe remote peer URL" }
     }
     h_host: str = ""
     h_port: u16 = 0
     h_lit := false
-    if resolve_and_validate_endpoint_ip(conn.endpoint, false, false, &h_host, &h_port, &h_lit).len == 0 {
+    if resolve_and_validate_endpoint_ip(conn.endpoint, false, true, &h_host, &h_port, &h_lit).len == 0 {
       return .{ ok: false, mode: "peer", error: "Blocked remote peer host after DNS validation" }
     }
     base := strings.trim(conn.endpoint)

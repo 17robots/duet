@@ -88,13 +88,26 @@ import {
 } from "./ThreadExtrasModals";
 import { loadSnippets, saveSnippets } from "./snippets";
 import { MONO_FONT, useTheme } from "./theme";
+import { MobileBottomDock } from "./MobileBottomDock";
+import {
+  buildChildIndex,
+  buildHomeHubData,
+  compactThreadTitle,
+  computeActiveTabPosition,
+  computeAdjacentTabLabels,
+  computeNextDockAutoHidden,
+  isParentBarVisible,
+  isRunLiveStatus,
+  resolveTerminalDrawerDrag,
+  subagentDisplayName,
+} from "./mobileNavHelpers";
 import {
   ThreadActionsContext,
   useMobileActions,
   type ThreadActionsContextValue,
   type ThreadMode,
 } from "./MobileContexts";
-import { ChipPill, confirmStartIssueConductor, pressStyle, PulseDot, ShimmerText, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
+import { ChipPill, confirmStartIssueConductor, contrastOnFill, OverviewBarsIcon, pressStyle, PulseDot, ShimmerText, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
   isT3SyncedRun,
@@ -139,15 +152,24 @@ interface ThreadScreenProps {
   hydratingThread?: boolean;
   drawerBadgeCount?: number;
   drawerBadgeTone?: "warn" | "err" | "accent";
-  isParked?: boolean;
   draftAppendText?: string;
   isUnread?: boolean;
   queuedMsgs?: QueuedFollowUpItem[];
   queuedMsgsByRun?: Record<string, QueuedFollowUpItem[]>;
   showBoardBack?: boolean;
+  waitingCount?: number;
+  homeViewMode?: "strip" | "board";
+  showTopTabStrip?: boolean;
+  canPingPong?: boolean;
+  unreadRunIds?: Record<string, boolean>;
+  quickActionsRef?: React.MutableRefObject<{
+    toggleTerm: () => void;
+    openInfo: () => void;
+  } | null>;
 }
 
 const EMPTY_QUEUED_MSGS: QueuedFollowUpItem[] = [];
+const EMPTY_BOOL_MAP: Record<string, boolean> = {};
 
 export const ThreadScreen = memo(function ThreadScreen({
   connected,
@@ -171,12 +193,17 @@ export const ThreadScreen = memo(function ThreadScreen({
   hydratingThread = false,
   drawerBadgeCount = 0,
   drawerBadgeTone = "warn",
-  isParked = false,
   draftAppendText,
   isUnread = false,
   queuedMsgs = EMPTY_QUEUED_MSGS,
   queuedMsgsByRun,
   showBoardBack = false,
+  waitingCount = 0,
+  homeViewMode = "strip",
+  showTopTabStrip = false,
+  canPingPong = false,
+  unreadRunIds = EMPTY_BOOL_MAP,
+  quickActionsRef,
 }: ThreadScreenProps) {
   const { theme } = useTheme();
   const actions = useMobileActions();
@@ -187,12 +214,16 @@ export const ThreadScreen = memo(function ThreadScreen({
     selectColumn: onSelectColumn,
     startNewThread: onStartNewThread,
     startSideChat: onStartSideChat,
-    toggleParkRun: onParkRun,
     clearDraftParent: onClearDraftParent,
     verifyRace: onVerifyRace,
     adoptRaceWinner: onAdoptRaceWinner,
     openDrawer: onOpenDrawer,
     openOverview: onOpenOverview,
+    openTabSwitcher: onOpenTabSwitcher,
+    jumpNextWaiting: onJumpNextWaiting,
+    goHome: onGoHome,
+    toggleHomeViewMode: onToggleHomeViewMode,
+    openPalette: onOpenPalette,
     openHomeBoard: onOpenHomeBoard,
     startBlankChat: onNewChat,
     openToolsSheet: onOpenTools,
@@ -230,6 +261,110 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [termDrawerExpanded, setTermDrawerExpanded] = useState(false);
   const [termDrawerGen, setTermDrawerGen] = useState(0);
   const termDrawerIdByThreadRef = useRef<Record<string, string>>({});
+  const termExpandedRef = useRef(termDrawerExpanded);
+  termExpandedRef.current = termDrawerExpanded;
+  const termTargetHeight = Math.max(
+    210,
+    Math.round(winHeight * (termDrawerExpanded ? 0.68 : 0.42)),
+  );
+  const termHeightAnim = useRef(new Animated.Value(termTargetHeight)).current;
+  const termBaseHeightRef = useRef(termTargetHeight);
+  const termDragDetentRef = useRef(false);
+
+  useEffect(() => {
+    if (!termDrawerOpen) return;
+    Animated.spring(termHeightAnim, {
+      toValue: termTargetHeight,
+      useNativeDriver: false,
+      damping: 24,
+      stiffness: 320,
+      mass: 0.65,
+    }).start();
+  }, [termDrawerOpen, termTargetHeight, termHeightAnim]);
+
+  const termHandlePan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_evt, gs) =>
+        Math.abs(gs.dy) > 6 && Math.abs(gs.dy) > Math.abs(gs.dx) * 1.15,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        const h = Math.max(
+          210,
+          Math.round(winHeightRef.current * (termExpandedRef.current ? 0.68 : 0.42)),
+        );
+        termBaseHeightRef.current = h;
+        termDragDetentRef.current = false;
+      },
+      onPanResponderMove: (_evt, gs) => {
+        const maxH = Math.round(winHeightRef.current * 0.84);
+        const nextH = Math.max(120, Math.min(maxH, termBaseHeightRef.current - gs.dy));
+        termHeightAnim.setValue(nextH);
+        const act = resolveTerminalDrawerDrag({
+          dy: gs.dy,
+          vy: gs.vy,
+          expanded: termExpandedRef.current,
+        });
+        const crossed = act !== "none";
+        if (crossed && !termDragDetentRef.current) {
+          termDragDetentRef.current = true;
+          void Haptics.selectionAsync();
+        } else if (!crossed && termDragDetentRef.current) {
+          termDragDetentRef.current = false;
+        }
+      },
+      onPanResponderRelease: (_evt, gs) => {
+        const act = resolveTerminalDrawerDrag({
+          dy: gs.dy,
+          vy: gs.vy,
+          expanded: termExpandedRef.current,
+        });
+        termDragDetentRef.current = false;
+        if (act === "dismiss") {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+          setTermDrawerOpen(false);
+        } else if (act === "expand") {
+          setTermDrawerExpanded(true);
+        } else if (act === "collapse") {
+          setTermDrawerExpanded(false);
+        } else {
+          const h = Math.max(
+            210,
+            Math.round(winHeightRef.current * (termExpandedRef.current ? 0.68 : 0.42)),
+          );
+          Animated.spring(termHeightAnim, {
+            toValue: h,
+            useNativeDriver: false,
+            damping: 24,
+            stiffness: 320,
+            mass: 0.65,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        termDragDetentRef.current = false;
+        const h = Math.max(
+          210,
+          Math.round(winHeightRef.current * (termExpandedRef.current ? 0.68 : 0.42)),
+        );
+        Animated.spring(termHeightAnim, {
+          toValue: h,
+          useNativeDriver: false,
+          damping: 24,
+          stiffness: 320,
+          mass: 0.65,
+        }).start();
+      },
+    }),
+  ).current;
+
+  const headerTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastHeaderTapAtRef = useRef(0);
+  useEffect(() => {
+    return () => {
+      if (headerTapTimerRef.current) clearTimeout(headerTapTimerRef.current);
+    };
+  }, []);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
@@ -251,6 +386,10 @@ export const ThreadScreen = memo(function ThreadScreen({
   stripAutoHiddenRef.current = stripAutoHidden;
   const stripAnim = useRef(new Animated.Value(1)).current;
   const stripToggleAtRef = useRef(0);
+  const [dockScrollHidden, setDockScrollHidden] = useState(false);
+  const dockScrollHiddenRef = useRef(false);
+  dockScrollHiddenRef.current = dockScrollHidden;
+  const dockToggleAtRef = useRef(0);
   const lastScrollYRef = useRef(0);
   const lastContentHeightRef = useRef(0);
   const scrollEndRafRef = useRef<number | null>(null);
@@ -852,6 +991,8 @@ export const ThreadScreen = memo(function ThreadScreen({
     lastContentHeightRef.current = 0;
     stripAutoHiddenRef.current = false;
     setStripAutoHidden(false);
+    dockScrollHiddenRef.current = false;
+    setDockScrollHidden(false);
     setShowJumpBottom(false);
     setVisibleTurnCount(12);
     if (detail?.run.id) {
@@ -1227,6 +1368,46 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
     return out;
   }, [prsByStep.all, sideChatsForRun, infoOpen, infoOpen ? detailsMap : null]);
+
+  const liveSubCount = useMemo(
+    () => subagentsForRun.filter((s) => isRunLiveStatus(s.run.status)).length,
+    [subagentsForRun],
+  );
+  const subTotalCount = subagentsForRun.length + sideChatsForRun.length + allInfoPrs.length;
+
+  const tabPos = useMemo(
+    () =>
+      computeActiveTabPosition({
+        wsColumns,
+        activeWsPanes,
+        openRunId: run?.id ?? null,
+        activePaneId: null,
+      }),
+    [wsColumns, activeWsPanes, run?.id],
+  );
+
+  const adjTabs = useMemo(
+    () =>
+      computeAdjacentTabLabels({
+        wsColumns,
+        activeWsPanes,
+        openRunId: run?.id ?? null,
+        activePaneId: null,
+      }),
+    [wsColumns, activeWsPanes, run?.id],
+  );
+
+  const hasSiblingActivity = useMemo(
+    () =>
+      wsColumns.some(
+        (c) =>
+          c.id !== run?.id &&
+          (isRunLiveStatus(c.status) || c.status === "rate_limited"),
+      ),
+    [wsColumns, run?.id],
+  );
+
+  const bottomDockVisible = !keyboardVisible && !termDrawerOpen;
 
   const parentRunForCurrent = useMemo(
     () => (run?.parent_run_id ? allRuns.find((r) => r.id === run.parent_run_id) ?? null : null),
@@ -2002,6 +2183,22 @@ export const ThreadScreen = memo(function ThreadScreen({
         stripAutoHiddenRef.current = nextStrip.hidden;
         setStripAutoHidden(nextStrip.hidden);
       }
+      const nextDock = computeNextDockAutoHidden({
+        prevHidden: dockScrollHiddenRef.current,
+        y,
+        dy,
+        distFromBottom,
+        canScroll,
+        userDragging: userDraggingRef.current,
+        keyboardVisible: keyboardVisibleRef.current,
+        now,
+        lastToggleAt: dockToggleAtRef.current,
+      });
+      if (nextDock.toggled) {
+        dockToggleAtRef.current = now;
+        dockScrollHiddenRef.current = nextDock.hidden;
+        setDockScrollHidden(nextDock.hidden);
+      }
     },
     [],
   );
@@ -2469,6 +2666,39 @@ export const ThreadScreen = memo(function ThreadScreen({
     theme,
   ]);
 
+  const homeHubData = useMemo(
+    () =>
+      !run
+        ? buildHomeHubData({
+            runs: allRuns,
+            selectedWorkspace: draftWorkspace || "home",
+            unreadRunIds,
+          })
+        : { wsRuns: [], fallbackRuns: [], wsActiveCounts: {} },
+    [run, allRuns, draftWorkspace, unreadRunIds],
+  );
+
+  useEffect(() => {
+    if (!quickActionsRef) return;
+    quickActionsRef.current = {
+      toggleTerm: () => {
+        Keyboard.dismiss();
+        setTermDrawerOpen((v) => !v);
+      },
+      openInfo: () => {
+        openThreadInfoSheet(null);
+      },
+    };
+    return () => {
+      quickActionsRef.current = null;
+    };
+  }, [quickActionsRef, openThreadInfoSheet]);
+
+  const homeHubChildIndex = useMemo(
+    () => (!run ? buildChildIndex(allRuns) : new Map()),
+    [run, allRuns],
+  );
+
   return (
     <View
       ref={wrapRef}
@@ -2491,6 +2721,12 @@ export const ThreadScreen = memo(function ThreadScreen({
         {...headerPan.panHandlers}
       >
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            drawerBadgeCount > 0
+              ? `Open navigation drawer (${drawerBadgeCount} notifications)`
+              : "Open navigation drawer"
+          }
           onPress={() => {
             void Haptics.selectionAsync();
             onOpenDrawer();
@@ -2516,15 +2752,46 @@ export const ThreadScreen = memo(function ThreadScreen({
           )}
         </Pressable>
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${title}, open tab and workspace switcher`}
           style={styles.headerMid}
-          disabled={!keyboardVisible && !run}
           onPress={() => {
             if (keyboardVisible) {
               Keyboard.dismiss();
-            } else if (run) {
-              void Haptics.selectionAsync();
-              setOutlineModalOpen(true);
+              return;
             }
+            if (!run) {
+              void Haptics.selectionAsync();
+              onOpenTabSwitcher();
+              return;
+            }
+            const now = Date.now();
+            if (now - lastHeaderTapAtRef.current < 240) {
+              if (headerTapTimerRef.current) {
+                clearTimeout(headerTapTimerRef.current);
+                headerTapTimerRef.current = null;
+              }
+              lastHeaderTapAtRef.current = 0;
+              void Haptics.selectionAsync();
+              if (lastScrollYRef.current < 160) {
+                isNearBottomRef.current = true;
+                setShowJumpBottom(false);
+                scrollRef.current?.scrollToEnd({ animated: true });
+                actionsRef.current.showHud("↓ Latest turn", 900);
+              } else {
+                isNearBottomRef.current = false;
+                scrollRef.current?.scrollToOffset({ offset: 0, animated: true });
+                actionsRef.current.showHud("↑ Top of thread", 900);
+              }
+              return;
+            }
+            lastHeaderTapAtRef.current = now;
+            if (headerTapTimerRef.current) clearTimeout(headerTapTimerRef.current);
+            headerTapTimerRef.current = setTimeout(() => {
+              headerTapTimerRef.current = null;
+              void Haptics.selectionAsync();
+              onOpenTabSwitcher();
+            }, 210);
           }}
         >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
@@ -2545,11 +2812,9 @@ export const ThreadScreen = memo(function ThreadScreen({
                     run.workflow_name !== "imported"
                       ? ` · ⑂ ${run.workflow_name}`
                       : ""
-                  }${headerStatus.label ? ` · ${headerStatus.label}` : ""}${
-                    detailTotalSteps > 1 ? ` · ${detailTotalSteps}t ▾` : ""
-                  }`
+                  }${headerStatus.label ? ` · ${headerStatus.label}` : ""} ▾`
                 : connected
-                  ? host.name
+                  ? `${host.name}${tabPos.total > 0 ? ` · ${tabPos.total} tabs ▾` : ""}`
                   : `${host.name} · Reconnecting…`}
             </Text>
             {sourceLabel ? (
@@ -2560,6 +2825,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                   { borderColor: theme.border, backgroundColor: theme.bgCard },
                   pressStyle(pressed, 0.95),
                 ]}
+                accessibilityRole="button"
                 accessibilityLabel={syncing ? `Syncing ${sourceLabel} thread` : `Sync ${sourceLabel} thread`}
                 onPress={() => void handleSync()}
               >
@@ -2587,6 +2853,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                 pressStyle(pressed, 0.94),
               ]}
               hitSlop={6}
+              accessibilityRole="button"
               accessibilityLabel="Back to Kanban Board"
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -2605,88 +2872,26 @@ export const ThreadScreen = memo(function ThreadScreen({
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
-              {
-                borderColor: termDrawerOpen ? theme.accent : theme.border,
-                backgroundColor: termDrawerOpen ? theme.accentBg : theme.bgCard,
-              },
+              { borderColor: theme.border, backgroundColor: theme.bgCard },
               pressStyle(pressed, 0.92),
             ]}
             hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Open Spatial Overview"
             onPress={() => {
               void Haptics.selectionAsync();
               Keyboard.dismiss();
-              setTermDrawerOpen((v) => !v);
-            }}
-          >
-            <Text
-              style={{
-                fontFamily: MONO_FONT,
-                fontSize: 11,
-                fontWeight: "700",
-                color: termDrawerOpen ? theme.accent : theme.textSoft,
-              }}
-            >
-              {">_"}
-            </Text>
-          </Pressable>
-          {run && (
-            <Pressable
-              style={({ pressed }) => [
-                styles.hdrInfoPill,
-                {
-                  borderColor: hasLiveSubagents ? theme.accent : theme.border,
-                  backgroundColor: theme.bgCard,
-                },
-                pressStyle(pressed, 0.94),
-              ]}
-              hitSlop={6}
-              onPress={() => openThreadInfoSheet(null)}
-            >
-              {hasLiveSubagents && (
-                <PulseDot color={theme.accent} size={6} active />
-              )}
-              <Text style={[styles.hdrInfoTxt, { color: theme.textSoft }]} numberOfLines={1}>
-                Info
-              </Text>
-            </Pressable>
-          )}
-          <Pressable
-            style={({ pressed }) => [
-              styles.hdrIconBtn,
-              { borderColor: theme.border, backgroundColor: theme.bgCard },
-              pressStyle(pressed, 0.92),
-            ]}
-            hitSlop={6}
-            onPress={() => {
-              void Haptics.selectionAsync();
               onOpenOverview();
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft }} />
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.65 }} />
-              <View style={{ width: 3, height: 10, borderRadius: 1, backgroundColor: theme.textSoft, opacity: 0.35 }} />
-            </View>
-          </Pressable>
-          <Pressable
-            style={({ pressed }) => [
-              styles.hdrIconBtn,
-              { borderColor: theme.border, backgroundColor: theme.bgCard },
-              pressStyle(pressed, 0.92),
-            ]}
-            hitSlop={6}
-            accessibilityLabel="New chat or session"
-            onPress={() => {
-              void Haptics.selectionAsync();
-              onOpenTools("new");
-            }}
-          >
-            <Text style={[styles.hdrIconTxt, { color: theme.text }]}>+</Text>
+            <OverviewBarsIcon color={theme.textSoft} height={10} />
           </Pressable>
           {run && (
             <Pressable
               style={({ pressed }) => [styles.moreBtn, pressStyle(pressed, 0.9)]}
               hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Thread actions"
               onPress={() => {
                 void Haptics.selectionAsync();
                 setMenuOpen(true);
@@ -2701,20 +2906,22 @@ export const ThreadScreen = memo(function ThreadScreen({
       {/* Live Thinking / Streaming Progress Shimmer */}
       {isRunning && <ThinkingBar color={theme.accent} trackColor={theme.border} />}
 
-      {/* Horizontal Workspace Column Strip (smoothly glides out while reading down) */}
-      {wsColumns.length + activeWsPanes.length > 1 && (
+      {/* Horizontal Workspace Column Strip (optional — hidden by default now that the bottom dock supports direct swipe & switcher) */}
+      {showTopTabStrip && wsColumns.length + activeWsPanes.length > 1 && (
         <Animated.View
           pointerEvents={stripAutoHidden ? "none" : "auto"}
           style={[
             styles.stripColBar,
             {
+              flexDirection: "row",
+              alignItems: "center",
               borderBottomColor: theme.border,
               backgroundColor: theme.bg,
               overflow: "hidden",
               opacity: stripAnim,
               maxHeight: stripAnim.interpolate({
                 inputRange: [0, 1],
-                outputRange: [0, 40],
+                outputRange: [0, 42],
               }),
               paddingVertical: stripAnim.interpolate({
                 inputRange: [0, 1],
@@ -2730,6 +2937,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           <ScrollView
             ref={stripScrollRef}
             horizontal
+            style={{ flex: 1, minWidth: 0 }}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.stripColContent}
             {...HORIZONTAL_SWIPE_LOCK_PROPS}
@@ -2747,6 +2955,9 @@ export const ThreadScreen = memo(function ThreadScreen({
                       ? theme.accent
                       : theme.ok;
               const colLabel = wsColumnLabels[colRun.id] || "Thread";
+              const colSubCount =
+                (runsByParent.subs.get(colRun.id)?.length ?? 0) +
+                (runsByParent.sides.get(colRun.id)?.length ?? 0);
               return (
                 <Pressable
                   key={colRun.id}
@@ -2775,6 +2986,18 @@ export const ThreadScreen = memo(function ThreadScreen({
                   >
                     {colLabel}
                   </Text>
+                  {colSubCount > 0 && (
+                    <Text
+                      style={{
+                        fontSize: 9.5,
+                        fontWeight: "700",
+                        fontFamily: MONO_FONT,
+                        color: active ? theme.accent : theme.textDim,
+                      }}
+                    >
+                      ↳{colSubCount}
+                    </Text>
+                  )}
                 </Pressable>
               );
             })}
@@ -2804,20 +3027,24 @@ export const ThreadScreen = memo(function ThreadScreen({
                 </Text>
               </Pressable>
             ))}
+          </ScrollView>
+          <View style={[styles.stripColPinnedRight, { borderLeftColor: theme.border, backgroundColor: theme.bg }]}>
             <Pressable
               style={({ pressed }) => [
                 styles.stripColAdd,
-                { borderColor: theme.border },
+                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
                 pressStyle(pressed, 0.92),
               ]}
+              hitSlop={6}
+              accessibilityLabel="New thread"
               onPress={() => {
                 void Haptics.selectionAsync();
                 onNewChat();
               }}
             >
-              <Text style={{ fontSize: 13, fontWeight: "600", color: theme.textMuted }}>+</Text>
+              <Text style={{ fontSize: 13, fontWeight: "700", color: theme.accent }}>+</Text>
             </Pressable>
-          </ScrollView>
+          </View>
         </Animated.View>
       )}
 
@@ -2897,8 +3124,8 @@ export const ThreadScreen = memo(function ThreadScreen({
         </View>
       )}
 
-      {/* Side Chat Parent Context Bar OR Parent Thread Inline Side Chats Quick-Switcher */}
-      {run && run.thread_kind === "side" && parentRunForCurrent && (
+      {/* Parent Context Bar (for BOTH Side Chats AND Subagents!) */}
+      {isParentBarVisible(run, parentRunForCurrent) && run && parentRunForCurrent && (
         <View
           style={{
             flexDirection: "row",
@@ -2913,69 +3140,189 @@ export const ThreadScreen = memo(function ThreadScreen({
           }}
         >
           <Pressable
-            style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}
+            style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}
             onPress={() => {
               void Haptics.selectionAsync();
               onSelectColumn(parentRunForCurrent);
             }}
           >
             <Text style={{ fontSize: 12, fontWeight: "700", color: theme.accent }}>← Parent</Text>
+            <View
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: theme.accentBorder,
+                backgroundColor: theme.bgCard,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: "700",
+                  fontFamily: MONO_FONT,
+                  color: theme.accent,
+                }}
+              >
+                {run.thread_kind === "subagent" ? "SUB" : "SIDE"}
+              </Text>
+            </View>
             <Text style={{ fontSize: 12, color: theme.textSoft, flex: 1 }} numberOfLines={1}>
               {(parentRunForCurrent.title || "").trim() || parseUserTextAndImages(parentRunForCurrent.prompt).text.slice(0, 40) || "Parent Thread"}
             </Text>
           </Pressable>
-          {onParkRun && (
-            <Pressable
-              onPress={() => onParkRun(run.id)}
-              style={[styles.copyChipBtn, { borderColor: theme.borderStrong, backgroundColor: theme.bgCard }]}
-            >
-              <Text style={[styles.copyChipTxt, { color: theme.textSoft }]}>
-                {isParked ? "Restore" : "Park"}
-              </Text>
-            </Pressable>
-          )}
         </View>
       )}
-      {run && run.thread_kind !== "side" && sideChatsForRun.length > 0 && (
+
+      {/* Unified Live Sub-Things Strip (Subagents, Side Chats & Linked PRs — always visible without scrolling to bottom) */}
+      {run && (subagentsForRun.length > 0 || sideChatsForRun.length > 0 || allInfoPrs.length > 0) && (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           {...HORIZONTAL_SWIPE_LOCK_PROPS}
           style={{
-            maxHeight: 38,
+            maxHeight: 40,
             borderBottomWidth: StyleSheet.hairlineWidth,
             borderBottomColor: theme.border,
             backgroundColor: theme.bgCard,
           }}
-          contentContainerStyle={{ paddingHorizontal: 10, alignItems: "center", gap: 6 }}
+          contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 5, alignItems: "center", gap: 6 }}
         >
-          <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>↳ Side:</Text>
+          {subagentsForRun
+            .slice()
+            .sort((a, b) => {
+              const aLive = isRunLiveStatus(a.run.status) ? 0 : 1;
+              const bLive = isRunLiveStatus(b.run.status) ? 0 : 1;
+              if (aLive !== bLive) return aLive - bLive;
+              return (b.run.updated_at || b.run.created_at || 0) - (a.run.updated_at || a.run.created_at || 0);
+            })
+            .slice(0, 8)
+            .map((sub) => {
+              const live = isRunLiveStatus(sub.run.status);
+              const subCol = runStatusToneColor(computeRunStatusTone(sub.run), theme);
+              return (
+                <Pressable
+                  key={`subbar-${sub.run.id}`}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    onSelectColumn(sub.run);
+                  }}
+                  style={({ pressed }) => [
+                    {
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 9,
+                      paddingVertical: 4,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: live ? theme.accent : theme.borderStrong,
+                      backgroundColor: live ? theme.accentBg : theme.bgElevated,
+                    },
+                    pressStyle(pressed, 0.95),
+                  ]}
+                >
+                  {live ? (
+                    <PulseDot color={subCol} size={6} active />
+                  ) : (
+                    <StatusDot color={subCol} size={6} />
+                  )}
+                  <Text
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: "700",
+                      fontFamily: MONO_FONT,
+                      color: live ? theme.accent : theme.textMuted,
+                    }}
+                  >
+                    sub
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      color: theme.text,
+                      fontWeight: live ? "600" : "400",
+                      maxWidth: 136,
+                    }}
+                    numberOfLines={1}
+                  >
+                    {subagentDisplayName(sub.run)}
+                  </Text>
+                </Pressable>
+              );
+            })}
           {sideChatsForRun.map((sc) => (
             <Pressable
-              key={sc.run.id}
+              key={`sidebar-${sc.run.id}`}
               onPress={() => {
                 void Haptics.selectionAsync();
                 onSelectColumn(sc.run);
               }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 9,
-                paddingVertical: 4,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: theme.borderStrong,
-                backgroundColor: theme.bgElevated,
-              }}
+              style={({ pressed }) => [
+                {
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: "rgba(192, 132, 252, 0.38)",
+                  backgroundColor: "rgba(192, 132, 252, 0.10)",
+                },
+                pressStyle(pressed, 0.95),
+              ]}
             >
               <StatusDot color={runStatusToneColor(computeRunStatusTone(sc.run), theme)} size={6} />
-              <Text style={{ fontSize: 11.5, color: theme.text, maxWidth: 150 }} numberOfLines={1}>
+              <Text style={{ fontSize: 10, fontWeight: "700", color: "#c084fc" }}>⑂</Text>
+              <Text style={{ fontSize: 11.5, color: theme.text, maxWidth: 136 }} numberOfLines={1}>
                 {sc.title}
               </Text>
             </Pressable>
           ))}
-          {onStartSideChat && (
+          {allInfoPrs.map((item) => (
+            <Pressable
+              key={`prbar-${prCacheKey(item.pr)}`}
+              onPress={() => openThreadInfoSheet(item.pr)}
+              style={({ pressed }) => [
+                {
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  backgroundColor: theme.bgElevated,
+                },
+                pressStyle(pressed, 0.95),
+              ]}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "700", fontFamily: MONO_FONT, color: theme.ok }}>
+                #{item.pr.number}
+              </Text>
+            </Pressable>
+          ))}
+          {subagentsForRun.length > 8 && (
+            <Pressable
+              onPress={() => openThreadInfoSheet(null)}
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.border,
+                backgroundColor: theme.bgElevated,
+              }}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
+                +{subagentsForRun.length - 8} more
+              </Text>
+            </Pressable>
+          )}
+          {onStartSideChat && run.thread_kind !== "side" && run.thread_kind !== "subagent" && (
             <Pressable
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -3154,28 +3501,32 @@ export const ThreadScreen = memo(function ThreadScreen({
             contentContainerStyle={styles.blankWsRow}
             {...HORIZONTAL_SWIPE_LOCK_PROPS}
           >
-            {workspaces.map((ws) => (
-              <ChipPill
-                key={ws}
-                label={ws === "home" ? "Home" : `/${ws}`}
-                active={draftWorkspace === ws}
-                haptic
-                onPress={() => {
-                  onChangeDraftWorkspace(ws);
-                  if (ws === "home") setSelectedMode("conductor");
-                }}
-                onLongPress={() => {
-                  actions.openWorkspaceManager(
-                    "manage",
-                    (pickedWs) => {
-                      onChangeDraftWorkspace(pickedWs);
-                      if (pickedWs === "home") setSelectedMode("conductor");
-                    },
-                    ws === "home" ? "" : ws,
-                  );
-                }}
-              />
-            ))}
+            {workspaces.map((ws) => {
+              const cnt = homeHubData.wsActiveCounts[ws] ?? 0;
+              const baseLabel = ws === "home" ? "Home" : `/${ws}`;
+              return (
+                <ChipPill
+                  key={ws}
+                  label={cnt > 0 ? `${baseLabel} ${cnt}` : baseLabel}
+                  active={draftWorkspace === ws}
+                  haptic
+                  onPress={() => {
+                    onChangeDraftWorkspace(ws);
+                    if (ws === "home") setSelectedMode("conductor");
+                  }}
+                  onLongPress={() => {
+                    actions.openWorkspaceManager(
+                      "manage",
+                      (pickedWs) => {
+                        onChangeDraftWorkspace(pickedWs);
+                        if (pickedWs === "home") setSelectedMode("conductor");
+                      },
+                      ws === "home" ? "" : ws,
+                    );
+                  }}
+                />
+              );
+            })}
             <ChipPill
               label="+ Workspace"
               active={false}
@@ -3202,17 +3553,133 @@ export const ThreadScreen = memo(function ThreadScreen({
                 )}
               </View>
             )}
-            <Text style={[styles.blankTitle, { color: theme.text }]}>
-              {draftParentRun
-                ? "New Side Chat"
-                : draftWorkspace === "home"
-                  ? "Home Conductor"
-                  : `Chat in /${draftWorkspace}`}
-            </Text>
+            <View style={styles.blankHeroTitleRow}>
+              <Text style={[styles.blankTitle, { color: theme.text, flex: 1 }]} numberOfLines={1}>
+                {draftParentRun
+                  ? "New Side Chat"
+                  : draftWorkspace === "home"
+                    ? "Home Conductor"
+                    : `Chat in /${draftWorkspace}`}
+              </Text>
+              {!draftParentRun && draftWorkspace === "home" && (
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.hubBoardPill,
+                    { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
+                    pressStyle(pressed, 0.94),
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    Keyboard.dismiss();
+                    onOpenHomeBoard();
+                  }}
+                >
+                  <Text style={[styles.hubBoardPillTxt, { color: theme.textSoft }]}>Board ⊞</Text>
+                </Pressable>
+              )}
+            </View>
             <Text style={[styles.blankSub, { color: theme.textMuted }]}>
-              Swipe right from the left edge for threads &amp; issues, tap + for a new chat or terminal, or open Info for Files &amp; Diff.
+              {homeHubData.wsRuns.length > 0
+                ? `${homeHubData.wsRuns.length} active ${homeHubData.wsRuns.length === 1 ? "thread" : "threads"} in ${draftWorkspace === "home" ? "Home" : `/${draftWorkspace}`} — tap to jump in or start a new one below.`
+                : "Start a new thread below, swipe horizontally to glide tabs, or pull up the bottom bar for your workspace switcher."}
             </Text>
           </View>
+
+          {/* Live Hub: Active threads in selected workspace (or Jump Back In across other workspaces) */}
+          {!draftParentRun && (homeHubData.wsRuns.length > 0 || homeHubData.fallbackRuns.length > 0) && (() => {
+            const isFallback = homeHubData.wsRuns.length === 0;
+            const list = isFallback ? homeHubData.fallbackRuns : homeHubData.wsRuns.slice(0, 6);
+            const totalInWs = homeHubData.wsRuns.length;
+            const wsName = draftWorkspace === "home" ? "Home" : `/${draftWorkspace}`;
+            return (
+              <View style={[styles.hubCard, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+                <View style={styles.hubCardHead}>
+                  <Text style={[styles.hubCardTitle, { color: theme.textMuted }]}>
+                    {isFallback ? "JUMP BACK IN" : `ACTIVE IN ${wsName.toUpperCase()} (${totalInWs})`}
+                  </Text>
+                  {!isFallback && totalInWs > 6 && (
+                    <Pressable
+                      hitSlop={8}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        onOpenTabSwitcher();
+                      }}
+                    >
+                      <Text style={[styles.hubMoreTxt, { color: theme.accent }]}>
+                        See all {totalInWs} →
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+                {list.map((r, idx) => {
+                  const tone = computeRunStatusTone(r);
+                  const dotColor = runStatusToneColor(tone, theme);
+                  const isLive = isRunLiveStatus(r.status);
+                  const isRunUnread = Boolean(unreadRunIds[r.id]);
+                  const ch = homeHubChildIndex.get(r.id);
+                  const subCount = ch?.subs.length ?? 0;
+                  const sideCount = ch?.sides.length ?? 0;
+                  const subSummary =
+                    subCount > 0 || sideCount > 0
+                      ? [
+                          subCount > 0 ? `${subCount} sub` : "",
+                          sideCount > 0 ? `${sideCount} side` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : "";
+                  const rWs = r.workspace || "home";
+                  return (
+                    <Pressable
+                      key={r.id}
+                      style={({ pressed }) => [
+                        styles.hubRow,
+                        idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                        pressStyle(pressed, 0.985),
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        Keyboard.dismiss();
+                        onSelectColumn(r);
+                      }}
+                      onLongPress={() => {
+                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                        Keyboard.dismiss();
+                        actions.openTriageRun(r);
+                      }}
+                    >
+                      {isLive ? (
+                        <PulseDot color={dotColor} size={7.5} active />
+                      ) : (
+                        <StatusDot color={dotColor} size={7.5} />
+                      )}
+                      <View style={{ flex: 1, minWidth: 0, gap: 1.5 }}>
+                        <Text
+                          style={[
+                            styles.hubRowTitle,
+                            { color: theme.text, fontWeight: isRunUnread ? "700" : "600" },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {r.pinned ? "★ " : ""}
+                          {compactThreadTitle(r, 46)}
+                        </Text>
+                        <Text style={[styles.hubRowMeta, { color: theme.textMuted }]} numberOfLines={1}>
+                          {isFallback ? `${rWs === "home" ? "Home" : `/${rWs}`} · ` : ""}
+                          {r.status}
+                          {subSummary ? ` · ${subSummary}` : ""}
+                        </Text>
+                      </View>
+                      {isRunUnread && (
+                        <View style={[styles.hubUnreadDot, { backgroundColor: theme.accent }]} />
+                      )}
+                      <Text style={{ fontSize: 12, color: theme.textDim }}>›</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            );
+          })()}
 
           <View style={styles.quickStarters}>
             {[
@@ -3492,14 +3959,18 @@ export const ThreadScreen = memo(function ThreadScreen({
             </View>
             <View style={styles.toolApproveBtns}>
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Allow once"
                 style={[styles.toolApproveBtn, { backgroundColor: theme.ok, opacity: toolAnswerBusy ? 0.5 : 1 }]}
                 disabled={toolAnswerBusy}
                 onPress={() => void answerTool("Allow once")}
               >
-                <Text style={[styles.toolApproveBtnTxt, { color: "#09090b" }]}>Allow once</Text>
+                <Text style={[styles.toolApproveBtnTxt, { color: contrastOnFill(theme.ok) }]}>Allow once</Text>
               </Pressable>
               {allowThreadOpt ? (
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Allow for this thread"
                   style={[styles.toolApproveBtn, { backgroundColor: theme.accent, opacity: toolAnswerBusy ? 0.5 : 1 }]}
                   disabled={toolAnswerBusy}
                   onPress={() => void answerTool(allowThreadOpt)}
@@ -3510,11 +3981,13 @@ export const ThreadScreen = memo(function ThreadScreen({
                 </Pressable>
               ) : null}
               <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Deny"
                 style={[styles.toolApproveBtn, { backgroundColor: theme.err, opacity: toolAnswerBusy ? 0.5 : 1 }]}
                 disabled={toolAnswerBusy}
                 onPress={() => void answerTool("Deny")}
               >
-                <Text style={[styles.toolApproveBtnTxt, { color: "#fff" }]}>Deny</Text>
+                <Text style={[styles.toolApproveBtnTxt, { color: contrastOnFill(theme.err) }]}>Deny</Text>
               </Pressable>
             </View>
           </View>
@@ -3552,26 +4025,90 @@ export const ThreadScreen = memo(function ThreadScreen({
         savedSnippets={savedSnippets}
         tts={tts}
         keyboardVisible={keyboardVisible}
-        bottomInset={termDrawerOpen ? 0 : insets.bottom}
+        bottomInset={bottomDockVisible || termDrawerOpen ? 0 : insets.bottom}
         draftAppendText={draftAppendText}
         queuedMsgs={queuedMsgs}
         queuedMsgsByRun={queuedMsgsByRun}
       />
 
-      {/* Collapsible T3 Code-Style Bottom Terminal Drawer */}
+      {/* Thumb-Zone Bottom Action Dock (swipe left/right to glide tabs, swipe up for switcher, auto-collapses while reading) */}
+      <MobileBottomDock
+        visible={bottomDockVisible}
+        scrollCollapsed={dockScrollHidden}
+        surface={run ? "thread" : "blank"}
+        bottomInset={insets.bottom}
+        activeWorkspace={run ? activeWorkspace : draftWorkspace || "home"}
+        tabBadgeText={tabPos.badgeText}
+        hasSiblingActivity={hasSiblingActivity}
+        waitingCount={waitingCount}
+        hasRun={Boolean(run)}
+        liveSubCount={liveSubCount}
+        canGlide={wsColumns.length + activeWsPanes.length >= 2}
+        prevTabLabel={adjTabs.prevLabel}
+        nextTabLabel={adjTabs.nextLabel}
+        onGlideTab={(delta) => actionsRef.current.glideColumn(delta, true)}
+        onDockDragX={(dx) => actionsRef.current.updateStageDragX(dx)}
+        onDockDragCancel={() => actionsRef.current.snapStageBackX()}
+        onRevealDock={() => {
+          dockToggleAtRef.current = Date.now();
+          dockScrollHiddenRef.current = false;
+          setDockScrollHidden(false);
+        }}
+        onOpenTabSwitcher={onOpenTabSwitcher}
+        canPingPong={canPingPong}
+        onPingPongLast={() => {
+          actionsRef.current.pingPongLastTarget();
+        }}
+        onOpenOverview={onOpenOverview}
+        onJumpNextWaiting={onJumpNextWaiting}
+        onGoHome={onGoHome}
+        onToggleHomeViewMode={onToggleHomeViewMode}
+        onQuickTerminal={() => {
+          Keyboard.dismiss();
+          setTermDrawerOpen((v) => !v);
+        }}
+        onNewThread={onNewChat}
+        onOpenNewMenu={() => onOpenTools("new")}
+        onOpenTools={() => onOpenTools("drawer")}
+        onOpenPalette={onOpenPalette}
+        onOpenDrawer={onOpenDrawer}
+      />
+
+      {/* Collapsible T3 Code-Style Bottom Terminal Drawer with draggable resize/dismiss handle */}
       {termDrawerOpen && (
-        <View
+        <Animated.View
           style={{
-            height: Math.max(
-              210,
-              Math.round(winHeight * (termDrawerExpanded ? 0.68 : 0.42)),
-            ),
+            height: termHeightAnim,
             borderTopWidth: 1,
             borderTopColor: theme.borderStrong,
             backgroundColor: theme.bg,
             paddingBottom: insets.bottom,
           }}
         >
+          <View
+            style={[
+              styles.termDragHandleBar,
+              { backgroundColor: theme.bgCard, borderBottomColor: theme.border },
+            ]}
+            {...termHandlePan.panHandlers}
+          >
+            <Pressable
+              style={styles.termDragHandleHit}
+              hitSlop={{ top: 6, bottom: 6, left: 40, right: 40 }}
+              accessibilityLabel={
+                termDrawerExpanded
+                  ? "Drag down to collapse or close terminal, or tap to resize"
+                  : "Drag up to expand terminal, drag down to close, or tap to resize"
+              }
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setTermDrawerExpanded((v) => !v);
+              }}
+            >
+              <View style={[styles.termDragPill, { backgroundColor: theme.textDim }]} />
+            </Pressable>
+          </View>
+          <View style={{ flex: 1 }}>
           <TerminalScreen
             key={`drawer-${host.id}-${run?.id || draftWorkspace}-${termDrawerGen}`}
             host={host}
@@ -3607,7 +4144,8 @@ export const ThreadScreen = memo(function ThreadScreen({
               setTermDrawerOpen(false);
             }}
           />
-        </View>
+          </View>
+        </Animated.View>
       )}
 
       {/* HTML Preview Modal, Fullscreen Code Viewer, Turn Action Sheet, Overflow Sheet & Zoomable Lightbox */}
@@ -3618,7 +4156,6 @@ export const ThreadScreen = memo(function ThreadScreen({
         stepCount={detail?.steps?.length ?? 0}
         menuOpen={menuOpen}
         workspaces={workspaces}
-        isParked={isParked}
         isUnread={isUnread}
         ttsSupported={tts.supported}
         onCopyTurn={copySnippet}
@@ -3992,9 +4529,64 @@ const styles = StyleSheet.create({
     textAlign: "center",
     includeFontPadding: false,
   },
-  blankContent: { padding: 16, gap: 16, flexGrow: 1 },
+  blankContent: { padding: 16, gap: 14, flexGrow: 1 },
   blankWsRow: { gap: 6 },
-  blankHero: { paddingTop: 26, gap: 6 },
+  blankHero: { paddingTop: 12, gap: 6 },
+  blankHeroTitleRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  termDragHandleBar: {
+    height: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  termDragHandleHit: {
+    width: "100%",
+    height: "100%",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  termDragPill: {
+    width: 36,
+    height: 4,
+    borderRadius: 999,
+    opacity: 0.65,
+  },
+  hubBoardPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hubBoardPillTxt: { fontSize: 12, fontWeight: "600" },
+  hubCard: {
+    borderRadius: 13,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  hubCardHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 12,
+    paddingTop: 9,
+    paddingBottom: 6,
+  },
+  hubCardTitle: {
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+  },
+  hubMoreTxt: { fontSize: 11.5, fontWeight: "600" },
+  hubRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  hubRowTitle: { fontSize: 13.5 },
+  hubRowMeta: { fontSize: 11.5 },
+  hubUnreadDot: { width: 6, height: 6, borderRadius: 3 },
   blankTitle: { fontSize: 22, fontWeight: "700", letterSpacing: -0.3 },
   blankSub: { fontSize: 13.5, lineHeight: 19 },
   quickStarters: { gap: 8, marginTop: 6 },
@@ -4049,12 +4641,18 @@ const styles = StyleSheet.create({
   },
   stripColTxt: { fontSize: 11, fontWeight: "500" },
   stripColAdd: {
-    width: 24,
-    height: 22,
+    width: 26,
+    height: 24,
     borderRadius: 7,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
+  },
+  stripColPinnedRight: {
+    paddingHorizontal: 8,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    justifyContent: "center",
+    alignItems: "center",
   },
   raceBar: {
     paddingHorizontal: 12,

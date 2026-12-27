@@ -7,6 +7,7 @@ import {
   Alert,
   Animated,
   AppState,
+  BackHandler,
   Keyboard,
   Linking,
   Modal,
@@ -38,7 +39,7 @@ import { ComputerUseScreen } from "./ComputerUseScreen";
 import { ConnectScreen } from "./ConnectScreen";
 import { ControlsModal, type ControlsTab } from "./ControlsModal";
 import { DeviceScreen } from "./DeviceScreen";
-import { DiffScreen } from "./DiffScreen";
+import { DiffScreen, type DiffScreenHandle } from "./DiffScreen";
 import { FilesScreen } from "./FilesScreen";
 import { GuestShareModal } from "./GuestShareModal";
 import {
@@ -63,16 +64,27 @@ import { NavigationDrawer } from "./NavigationDrawer";
 import { OverviewScreen } from "./OverviewScreen";
 import { PreviewScreen } from "./PreviewScreen";
 import { clearPrInspectCache } from "./prUtils";
-import { loadParkedRunIds, saveParkedRunIds } from "./localFileStorage";
 import { TerminalScreen } from "./TerminalScreen";
 import { MONO_FONT, ThemeProvider, useTheme } from "./theme";
 import { ThreadScreen } from "./ThreadScreen";
-import { pressStyle, PulseDot, StatusDot } from "./ui";
+import { OverviewBarsIcon, pressStyle, PulseDot, StatusDot } from "./ui";
 import {
   cleanSnippet,
+  computeNextWaitingRun,
   computeRunStatusTone,
   reconcileHostTerminalPanes,
 } from "./runFilters";
+import { MobileBottomDock } from "./MobileBottomDock";
+import { MobileTabSwitcherSheet } from "./MobileTabSwitcherSheet";
+import {
+  compactThreadTitle,
+  computeActiveTabPosition,
+  computeAdjacentTabLabels,
+  isRunLiveStatus,
+  recordNavHistory,
+  resolvePingPongTarget,
+  type NavHistoryTarget,
+} from "./mobileNavHelpers";
 import {
   parseQueuedByRunJson,
   parseQueuedListJson,
@@ -186,6 +198,7 @@ function DuetMobileInner() {
   activeHostIdRef.current = activeHostId;
   const [connected, setConnected] = useState(true);
   const [offlineBannerVisible, setOfflineBannerVisible] = useState(false);
+  const [authFailed, setAuthFailed] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [pendingDeepLink, setPendingDeepLink] = useState<QrPairPayload | null>(null);
   const [isAppActive, setIsAppActive] = useState<boolean>(
@@ -229,6 +242,9 @@ function DuetMobileInner() {
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controlsTab, setControlsTab] = useState<ControlsTab>("controls");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
+  const tabSwitcherOpenRef = useRef(false);
+  tabSwitcherOpenRef.current = tabSwitcherOpen;
   const [draftAppendText, setDraftAppendText] = useState("");
   const openControlsOn = useCallback((tab: ControlsTab) => {
     Keyboard.dismiss();
@@ -245,6 +261,8 @@ function DuetMobileInner() {
   const deckIndicatorY = useRef(new Animated.Value(0)).current;
   const wsDeckScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [wsDeckOpen, setWsDeckOpen] = useState(false);
+  const wsDeckOpenRef = useRef(false);
+  wsDeckOpenRef.current = wsDeckOpen;
   const [wsDeckHover, setWsDeckHover] = useState<string | null>(null);
   const [wsDeckPinned, setWsDeckPinned] = useState(false);
   const keyboardOpenRef = useRef(false);
@@ -448,10 +466,13 @@ function DuetMobileInner() {
   const [draftWorkspace, setDraftWorkspace] = useState("home");
   const draftWorkspaceRef = useRef(draftWorkspace);
   draftWorkspaceRef.current = draftWorkspace;
-  const [parkedRunIds, setParkedRunIds] = useState<Record<string, boolean>>({});
-  const parkedRunIdsRef = useRef<Record<string, boolean>>({});
-  parkedRunIdsRef.current = parkedRunIds;
+  const threadQuickActionsRef = useRef<{
+    toggleTerm: () => void;
+    openInfo: () => void;
+  } | null>(null);
   const [overviewCompactMode, setOverviewCompactMode] = useState(true);
+  const [showTopTabStrip, setShowTopTabStrip] = useState(false);
+  const [boardDockHidden, setBoardDockHidden] = useState(false);
   const [homeViewMode, setHomeViewMode] = useState<HomeViewMode>("strip");
   const homeViewModeRef = useRef<HomeViewMode>("strip");
   homeViewModeRef.current = homeViewMode;
@@ -643,6 +664,7 @@ function DuetMobileInner() {
   const singleHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const singleHoldStartRef = useRef<{ x: number; y: number } | null>(null);
   const singlePanCapturedRef = useRef(false);
+  const suppressSingleHoldUntilRef = useRef(0);
   const selectWorkspaceDirectRef = useRef<(targetWs: string, dirHint?: -1 | 1) => void>(() => {});
   const openOverviewRef = useRef<(velocity?: number) => void>(() => {});
   openOverviewRef.current = openOverviewAnimated;
@@ -659,13 +681,18 @@ function DuetMobileInner() {
     }
   };
 
-  const clearSingleHoldTimer = () => {
+  const clearSingleHoldTimer = useCallback(() => {
     if (singleHoldTimerRef.current) {
       clearTimeout(singleHoldTimerRef.current);
       singleHoldTimerRef.current = null;
     }
     singleHoldStartRef.current = null;
-  };
+  }, []);
+
+  const suppressStageSingleHold = useCallback(() => {
+    suppressSingleHoldUntilRef.current = Date.now() + 140;
+    clearSingleHoldTimer();
+  }, [clearSingleHoldTimer]);
 
   useEffect(() => {
     return () => {
@@ -727,7 +754,7 @@ function DuetMobileInner() {
   };
 
   const enterWsScrub = (anchorY: number, fromHold: boolean) => {
-    if (workspacesRef.current.length < 2 || keyboardOpenRef.current || homeBoardOpenRef.current) return;
+    if (workspacesRef.current.length < 2 || keyboardOpenRef.current) return;
     Keyboard.dismiss();
     clearMultiHoldTimer();
     clearSingleHoldTimer();
@@ -784,7 +811,7 @@ function DuetMobileInner() {
     clearMultiHoldTimer();
     if (workspacesRef.current.length >= 2) {
       multiHoldTimerRef.current = setTimeout(() => {
-        if (multiModeRef.current === "pending" && !keyboardOpenRef.current && !homeBoardOpenRef.current) {
+        if (multiModeRef.current === "pending" && !keyboardOpenRef.current) {
           enterWsScrub(multiLastMidYRef.current, true);
         }
       }, 175);
@@ -853,9 +880,10 @@ function DuetMobileInner() {
     if (
       drawerOpenRef.current ||
       overviewOpenRef.current ||
+      tabSwitcherOpenRef.current ||
       wsDeckPinnedRef.current ||
       keyboardOpenRef.current ||
-      homeBoardOpenRef.current
+      Date.now() < suppressSingleHoldUntilRef.current
     ) {
       return;
     }
@@ -868,8 +896,11 @@ function DuetMobileInner() {
     const t = touches[0];
     const winH = winHeightRef.current;
     const topSafeLimit = insetsRef.current.top + 56;
-    // Keep Dynamic Island / top header buttons and bottom composer/input area free
-    if (t.pageY < topSafeLimit || t.pageY > winH - 116) return;
+    const bottomSafeLimit = homeBoardOpenRef.current
+      ? Math.max(84, insetsRef.current.bottom + 72)
+      : 168;
+    // Keep Dynamic Island / top header buttons and bottom composer + thumb dock free
+    if (t.pageY < topSafeLimit || t.pageY > winH - bottomSafeLimit) return;
     clearSingleHoldTimer();
     singlePanCapturedRef.current = false;
     singleHoldStartRef.current = { x: t.pageX, y: t.pageY };
@@ -880,8 +911,8 @@ function DuetMobileInner() {
         multiModeRef.current === "none" &&
         !drawerOpenRef.current &&
         !overviewOpenRef.current &&
-        !keyboardOpenRef.current &&
-        !homeBoardOpenRef.current
+        !tabSwitcherOpenRef.current &&
+        !keyboardOpenRef.current
       ) {
         enterWsScrub(anchorY, true);
       }
@@ -918,6 +949,7 @@ function DuetMobileInner() {
         if (
           drawerOpenRef.current ||
           overviewOpenRef.current ||
+          tabSwitcherOpenRef.current ||
           wsDeckPinnedRef.current ||
           keyboardOpenRef.current
         ) {
@@ -934,6 +966,7 @@ function DuetMobileInner() {
         if (
           drawerOpenRef.current ||
           overviewOpenRef.current ||
+          tabSwitcherOpenRef.current ||
           wsDeckPinnedRef.current ||
           keyboardOpenRef.current
         ) {
@@ -1326,20 +1359,20 @@ function DuetMobileInner() {
     }
   }, []);
 
-  // Load persisted mobile UI prefs (parked threads & Overview density) per active host
+  // Load persisted mobile UI prefs (Overview density, top tab strip, Home view mode) per active host
   useEffect(() => {
     if (!activeHost) return;
     let cancelled = false;
-    void loadParkedRunIds(activeHost.id)
-      .then((map) => {
-        if (cancelled) return;
-        if (Object.keys(map).length > 0) setParkedRunIds(map);
-      })
-      .catch(() => {});
     void SecureStore.getItemAsync("duet.overview.compact")
       .then((raw) => {
         if (cancelled || raw === null) return;
         setOverviewCompactMode(raw !== "0");
+      })
+      .catch(() => {});
+    void SecureStore.getItemAsync("duet.mobile.topTabStrip")
+      .then((raw) => {
+        if (cancelled || raw === null) return;
+        setShowTopTabStrip(raw === "1");
       })
       .catch(() => {});
     void SecureStore.getItemAsync(HOME_VIEW_MODE_STORAGE_KEY)
@@ -1759,6 +1792,7 @@ function DuetMobileInner() {
           connectedRef.current = next.connected;
           setConnected(next.connected);
           setOfflineBannerVisible(next.offlineBannerVisible);
+          setAuthFailed(next.authFailed);
         }, 4_500);
       }
       if (snap.showReconnectedToast) {
@@ -1768,6 +1802,7 @@ function DuetMobileInner() {
       connectedRef.current = snap.connected;
       setConnected(snap.connected);
       setOfflineBannerVisible(snap.offlineBannerVisible);
+      setAuthFailed(snap.authFailed);
     },
     [clearOfflineGraceTimer],
   );
@@ -1898,8 +1933,13 @@ function DuetMobileInner() {
             await loadRunDetail(openRunIdRef.current);
           }
         }
-      } catch {
+      } catch (err) {
         if (hostKeyOf(activeHostRef.current) === reqHostKey) {
+          const errMsg = err instanceof Error ? err.message : String(err || "");
+          if (/\b(401|403)\b|unauthorized|forbidden/i.test(errMsg)) {
+            scheduleConnectionOffline("auth", true);
+            return;
+          }
           consecutivePollFailuresRef.current = full
             ? consecutivePollFailuresRef.current + 2
             : consecutivePollFailuresRef.current + 1;
@@ -1988,6 +2028,7 @@ function DuetMobileInner() {
       connectedRef.current = false;
       setConnected(false);
       setOfflineBannerVisible(false);
+      setAuthFailed(false);
       return;
     }
     clearOfflineGraceTimer();
@@ -1995,6 +2036,7 @@ function DuetMobileInner() {
     connectedRef.current = true;
     setConnected(true);
     setOfflineBannerVisible(false);
+    setAuthFailed(false);
     seenBootIdRef.current = 0;
     seenSyncVersionRef.current = -1;
     lastEventIdRef.current = 0;
@@ -2100,6 +2142,7 @@ function DuetMobileInner() {
       connectedRef.current = false;
       setConnected(false);
       setOfflineBannerVisible(false);
+      setAuthFailed(false);
       return;
     }
     if (!isAppActive) {
@@ -2517,7 +2560,6 @@ function DuetMobileInner() {
     setActivePaneId(null);
     setWorkspacePanesByWs({});
     closedTerminalIdsRef.current.clear();
-    setParkedRunIds({});
     setFileJump(null);
     setRuns([]);
     setQueuedMsgsByRun({});
@@ -2542,6 +2584,7 @@ function DuetMobileInner() {
     connectedRef.current = true;
     setConnected(true);
     setOfflineBannerVisible(false);
+    setAuthFailed(false);
     duetApi.clearRunsCache();
     clearPrInspectCache();
   }, [clearOfflineGraceTimer]);
@@ -3567,25 +3610,6 @@ function DuetMobileInner() {
     [startBlankChat],
   );
 
-  const handleToggleParkRun = useCallback(
-    (runId: string) => {
-      void Haptics.selectionAsync();
-      const willPark = !parkedRunIdsRef.current[runId];
-      setParkedRunIds((prev) => {
-        const copy = { ...prev };
-        if (willPark) copy[runId] = true;
-        else delete copy[runId];
-        const host = activeHostRef.current;
-        if (host) {
-          void saveParkedRunIds(host.id, copy);
-        }
-        return copy;
-      });
-      showBriefHud(willPark ? "Thread parked in Drawer" : "Thread restored to strip", 1800);
-    },
-    [showBriefHud],
-  );
-
   const handleOverviewCompactModeChange = useCallback((compact: boolean) => {
     setOverviewCompactMode(compact);
     void SecureStore.setItemAsync("duet.overview.compact", compact ? "1" : "0").catch(() => {});
@@ -3602,13 +3626,34 @@ function DuetMobileInner() {
         setHomeBoardOpen(true);
       } else {
         setHomeBoardOpen(false);
+        setToolClearingJump(null);
+        setDraftWorkspace("home");
+        setSelectedWsFilter(null);
+        setDraftParentRun(null);
+        setDraftSideContext(null);
+        setOpenRunId(null);
       }
       if (announce) {
-        showBriefHud(next === "board" ? "Home: Kanban Board" : "Home: Strip mode", 1600);
+        showBriefHud(next === "board" ? "Home: Board" : "Home: Row", 1600);
       }
     },
     [setToolClearingJump, showBriefHud],
   );
+
+  const goHome = useCallback(() => {
+    Keyboard.dismiss();
+    setToolClearingJump(null);
+    setSelectedWsFilter(null);
+    setDraftWorkspace("home");
+    setDraftParentRun(null);
+    setDraftSideContext(null);
+    if (homeViewModeRef.current === "board") {
+      setHomeBoardOpen(true);
+    } else {
+      setHomeBoardOpen(false);
+      setOpenRunId(null);
+    }
+  }, [setToolClearingJump]);
 
   const openHomeBoard = useCallback(() => {
     setHomeViewModeValue("board", false);
@@ -3709,7 +3754,7 @@ function DuetMobileInner() {
     let failed = 0;
     let unread = 0;
     for (const r of runs) {
-      if (!isRunActiveOnStage(r, now) || parkedRunIds[r.id]) continue;
+      if (!isRunActiveOnStage(r, now)) continue;
       if (r.id === openRunId && !activeTool) continue;
       const st = classifyMobileRunState(r);
       if (st === "input" || st === "woke" || st === "limited") approval += 1;
@@ -3720,29 +3765,72 @@ function DuetMobileInner() {
     if (failed > 0) return { count: failed, tone: "warn" as const };
     if (unread > 0) return { count: unread, tone: "accent" as const };
     return { count: 0, tone: "warn" as const };
-  }, [runs, openRunId, activeTool, unreadRunIds, parkedRunIds, nowTick]);
+  }, [runs, openRunId, activeTool, unreadRunIds, nowTick]);
 
   const activeDetail = openRunId ? detailsMap[openRunId] ?? null : null;
-  const activeStripWs = activeDetail?.run.workspace || draftWorkspace || "home";
+  const activeRunLiveSubCount = useMemo(() => {
+    const id = activeDetail?.run.id;
+    if (!id) return 0;
+    let n = 0;
+    for (const r of runs) {
+      if (r.parent_run_id === id && r.thread_kind === "subagent" && isRunLiveStatus(r.status)) {
+        n += 1;
+      }
+    }
+    return n;
+  }, [activeDetail?.run.id, runs]);
+  const activeStripWs = homeBoardOpen
+    ? "home"
+    : activeDetail?.run.workspace || draftWorkspace || "home";
   activeStripWsRef.current = activeStripWs;
   const runsByWs = useMemo(() => {
     const now = Math.max(Date.now(), nowTick);
     const map = new Map<string, RunRecord[]>();
     for (const r of runs) {
       if (!isRunActiveOnStage(r, now)) continue;
-      if (parkedRunIds[r.id] && r.id !== openRunId) continue;
       const ws = r.workspace || "home";
       const list = map.get(ws);
       if (list) list.push(r);
       else map.set(ws, [r]);
     }
     return map;
-  }, [runs, nowTick, parkedRunIds, openRunId]);
+  }, [runs, nowTick]);
 
   const wsColumns = useMemo(
     () => runsByWs.get(activeStripWs) ?? EMPTY_RUNS,
     [runsByWs, activeStripWs],
   );
+
+  const waitingTriage = useMemo(
+    () =>
+      computeNextWaitingRun(
+        runs,
+        openRunId,
+        unreadRunIds,
+        Math.max(Date.now(), nowTick),
+      ),
+    [runs, openRunId, unreadRunIds, nowTick],
+  );
+  const waitingTriageRef = useRef(waitingTriage);
+  waitingTriageRef.current = waitingTriage;
+
+  const openTabSwitcher = useCallback(() => {
+    Keyboard.dismiss();
+    setTabSwitcherOpen(true);
+  }, []);
+
+  const jumpNextWaiting = useCallback(() => {
+    const next = waitingTriageRef.current.next;
+    if (!next) {
+      showBriefHud("All clear — nothing waiting", 1400);
+      return;
+    }
+    const targetWs = next.workspace || "home";
+    void openThread(next);
+    if (targetWs !== activeStripWsRef.current) {
+      showBriefHud(`→ ${targetWs === "home" ? "Home" : `/${targetWs}`}`, 1400);
+    }
+  }, [openThread, showBriefHud]);
 
   // Stable sheet & OverviewScreen callbacks (must be above early returns; read refs to avoid stale closures)
   const handleCloseToolsSheet = useCallback(() => setToolsOpen(false), []);
@@ -3864,14 +3952,31 @@ function DuetMobileInner() {
       { id: "new", label: "+ New Chat", hint: "Start blank thread", onRun: () => startBlankChat() },
       {
         id: "home-board",
-        label: homeViewMode === "board" ? "Home: Switch to Strip" : "Home: Kanban Board",
+        label: homeViewMode === "board" ? "Home: Switch to Row" : "Home: Kanban Board",
         hint:
           homeViewMode === "board"
-            ? "Return Home to horizontal thread strip"
+            ? "Return Home to row list view"
             : "Live status columns across all workspaces",
         onRun: () => toggleHomeViewMode(),
       },
       { id: "ov", label: "Workspace Overview", hint: "Spatial grid of all workspaces", onRun: () => openOverviewAnimated(0) },
+      {
+        id: "top-tab-strip",
+        label: showTopTabStrip ? "Top Tab Strip: Hide" : "Top Tab Strip: Show",
+        hint: showTopTabStrip
+          ? "Reclaim top reading space (swipe bottom dock for tabs)"
+          : "Show horizontal workspace tabs under the header",
+        onRun: () => {
+          setShowTopTabStrip((prev) => {
+            const next = !prev;
+            void SecureStore.setItemAsync("duet.mobile.topTabStrip", next ? "1" : "0").catch(
+              () => {},
+            );
+            showBriefHud(next ? "Top tab strip shown" : "Top tab strip hidden", 1600);
+            return next;
+          });
+        },
+      },
       ...TOOL_ITEMS.map((t) => ({
         id: `tool:${t.id}`,
         label: t.title,
@@ -3909,7 +4014,7 @@ function DuetMobileInner() {
         },
       },
     ],
-    [activeHost, activeWsForTools, homeViewMode, openControlsOn, openOverviewAnimated, setToolClearingJump, showBriefHud, startBlankChat, syncHost, toggleHomeViewMode],
+    [activeHost, activeWsForTools, homeViewMode, openControlsOn, openOverviewAnimated, setToolClearingJump, showBriefHud, showTopTabStrip, startBlankChat, syncHost, toggleHomeViewMode],
   );
 
   // Auto-discover running host terminals and prune exited ones on connect / refresh (must stay above early returns)
@@ -4303,6 +4408,109 @@ function DuetMobileInner() {
     return null;
   }, [openRunId, raceGroups, raceScorecards, raceVerifying, raceAdoptingId]);
 
+  const diffScreenRef = useRef<DiffScreenHandle | null>(null);
+  const toolHeaderTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastToolHeaderTapAtRef = useRef(0);
+  useEffect(() => {
+    return () => {
+      if (toolHeaderTapTimerRef.current) clearTimeout(toolHeaderTapTimerRef.current);
+    };
+  }, []);
+
+  // Track recent thread/pane history for double-tap Tabs Ping-Pong ("Alt-Tab")
+  const navHistoryRef = useRef<NavHistoryTarget[]>([]);
+  const currentNavTarget = useMemo<NavHistoryTarget | null>(() => {
+    if (activePaneId && activeTool) {
+      return {
+        kind: "pane",
+        paneId: activePaneId,
+        workspace: activePane?.workspace || activeStripWs || "home",
+      };
+    }
+    if (openRunId && !homeBoardOpen) {
+      return { kind: "run", runId: openRunId };
+    }
+    return null;
+  }, [activePaneId, activeTool, activePane?.workspace, activeStripWs, openRunId, homeBoardOpen]);
+  const currentNavTargetRef = useRef<NavHistoryTarget | null>(currentNavTarget);
+  currentNavTargetRef.current = currentNavTarget;
+
+  useEffect(() => {
+    if (currentNavTarget) {
+      navHistoryRef.current = recordNavHistory(navHistoryRef.current, currentNavTarget);
+    }
+  }, [currentNavTarget]);
+
+  // Android hardware back / predictive back gesture: close active non-<Modal> overlays in logical priority order
+  // instead of immediately exiting the app. (<Modal> sheets & dialogs handle onRequestClose natively.)
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (wsDeckOpenRef.current) {
+        closeWsDeck();
+        return true;
+      }
+      if (drawerOpenRef.current) {
+        closeDrawer();
+        return true;
+      }
+      if (overviewOpenRef.current) {
+        handleOverviewClose();
+        return true;
+      }
+      if (activeToolRef.current) {
+        setToolClearingJump(null);
+        return true;
+      }
+      if (homeBoardOpenRef.current) {
+        setHomeBoardOpen(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [closeWsDeck, closeDrawer, handleOverviewClose, setToolClearingJump]);
+
+  const canPingPong = useMemo(
+    () =>
+      Boolean(
+        resolvePingPongTarget({
+          history: navHistoryRef.current,
+          current: currentNavTarget,
+          runs,
+          workspacePanesByWs,
+        }),
+      ),
+    [currentNavTarget, runs, workspacePanesByWs],
+  );
+
+  const pingPongLastTarget = useCallback((): boolean => {
+    const target = resolvePingPongTarget({
+      history: navHistoryRef.current,
+      current: currentNavTargetRef.current,
+      runs: runsRef.current,
+      workspacePanesByWs: workspacePanesByWsRef.current,
+    });
+    if (!target) {
+      showBriefHud("No previous tab yet", 1100);
+      return false;
+    }
+    if (target.kind === "run") {
+      const r = runsRef.current.find((x) => x.id === target.runId);
+      if (!r) return false;
+      void openThread(r);
+      showBriefHud(`⇄ ${compactThreadTitle(r, 28)}`, 1100);
+      return true;
+    }
+    const pane = (workspacePanesByWsRef.current[target.workspace] ?? []).find(
+      (p) => p.id === target.paneId,
+    );
+    if (!pane) return false;
+    selectWorkspacePane(pane);
+    showBriefHud(`⇄ ${pane.title}`, 1100);
+    return true;
+  }, [openThread, selectWorkspacePane, showBriefHud]);
+
   const mobileActions = useMemo<MobileActionsContextValue | null>(
     () =>
       activeHost
@@ -4318,6 +4526,9 @@ function DuetMobileInner() {
             openConnect: () => setConnectOpen(true),
             openPalette: () => setPaletteOpen(true),
             openOverview: () => openOverviewAnimated(0),
+            openTabSwitcher,
+            jumpNextWaiting,
+            goHome,
             openHomeBoard,
             toggleHomeViewMode,
             openControls: openControlsOn,
@@ -4376,7 +4587,9 @@ function DuetMobileInner() {
             adoptRaceWinner: (gid: string, wid: string) => {
               void handleAdoptRaceWinnerRef.current(gid, wid);
             },
-            toggleParkRun: handleToggleParkRun,
+            settleRun: handleOverviewSettleRun,
+            approveRun: handleKanbanApproveRun,
+            pingPongLastTarget,
             toggleUnread: handleToggleUnread,
             snoozeRun: handleSnoozeRun,
             wakeRun: handleWakeRun,
@@ -4396,10 +4609,10 @@ function DuetMobileInner() {
         : null,
     [
       activeHost, openDrawer, closeDrawer, startDrawerDrag, updateDrawerDrag, finishDrawerDrag,
-      updateStageDragX, snapStageBackX, openOverviewAnimated, openHomeBoard, toggleHomeViewMode, openControlsOn, setToolClearingJump, openTerminalPane,
+      updateStageDragX, snapStageBackX, openOverviewAnimated, openTabSwitcher, jumpNextWaiting, goHome, openHomeBoard, toggleHomeViewMode, openControlsOn, setToolClearingJump, openTerminalPane,
       openFileFromThread, startBlankChat, selectWorkspaceDirect, handleOverviewSweepWorkspace, handleReopenRun, handleDrawerRefresh, handleRefreshThread,
       syncHost, loadRunDetail, selectWorkspacePane, closeWorkspacePane, openThread, openRunById,
-      glideColumn, glideWorkspace, handleStartSideChatCb, handleToggleParkRun, handleToggleUnread,
+      glideColumn, glideWorkspace, handleStartSideChatCb, handleOverviewSettleRun, handleKanbanApproveRun, pingPongLastTarget, handleToggleUnread,
       handleSnoozeRun, handleWakeRun, handleVaultArchiveRun, handleVaultUnarchiveRun,
       handleRegenerateTitle, handleBulkTriageRuns, moveRunToWorkspace,
       handleDrawerStartIssueConductor, handleOptimisticSteer, handleRollbackOptimisticSteer,
@@ -4458,13 +4671,21 @@ function DuetMobileInner() {
     <MobileActionsContext.Provider value={mobileActions}>
     <SafeAreaView
       style={[styles.safe, { backgroundColor: theme.bg }]}
-      edges={activeTool ? ["top", "bottom"] : ["top"]}
+      edges={["top"]}
     >
       <StatusBar style={theme.mode === "light" ? "dark" : "light"} />
 
-      {/* Slim Offline / Reconnecting Banner (1-tap reconnect when network drops) */}
+      {/* Slim Offline / Auth Expired Banner (1-tap Re-pair or Reconnect) */}
       {!connected && offlineBannerVisible && activeHost && (
         <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            authFailed
+              ? `Session expired for ${activeHost.name}. Tap to re-pair.`
+              : reconnecting
+                ? `Reconnecting to ${activeHost.name}`
+                : `Offline from ${activeHost.name}. Tap to retry connection.`
+          }
           style={({ pressed }) => [
             {
               flexDirection: "row",
@@ -4473,15 +4694,19 @@ function DuetMobileInner() {
               gap: 8,
               paddingHorizontal: 14,
               paddingVertical: 7,
-              backgroundColor: theme.warnBg,
+              backgroundColor: authFailed ? theme.errBg : theme.warnBg,
               borderBottomWidth: StyleSheet.hairlineWidth,
-              borderBottomColor: theme.warn,
+              borderBottomColor: authFailed ? theme.err : theme.warn,
             },
             pressStyle(pressed, 0.99),
           ]}
           onPress={() => {
-            if (reconnecting) return;
             void Haptics.selectionAsync();
+            if (authFailed) {
+              setConnectOpen(true);
+              return;
+            }
+            if (reconnecting) return;
             setReconnecting(true);
             setStreamEpoch((v) => v + 1);
             void syncHost(activeHost, { full: true, force: true, openRun: true }).finally(() =>
@@ -4490,13 +4715,17 @@ function DuetMobileInner() {
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-            <PulseDot color={theme.warn} size={7} active />
+            <PulseDot color={authFailed ? theme.err : theme.warn} size={7} active={!authFailed} />
             <Text style={{ fontSize: 12, fontWeight: "600", color: theme.text }} numberOfLines={1}>
-              {reconnecting ? `Reconnecting to ${activeHost.name}…` : `Offline · ${activeHost.name}`}
+              {authFailed
+                ? "Session expired · Re-pair"
+                : reconnecting
+                  ? `Reconnecting to ${activeHost.name}…`
+                  : `Offline · ${activeHost.name}`}
             </Text>
           </View>
-          <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.warn }}>
-            {reconnecting ? "…" : "Retry ↻"}
+          <Text style={{ fontSize: 11.5, fontWeight: "700", color: authFailed ? theme.err : theme.warn }}>
+            {authFailed ? "Re-pair ›" : reconnecting ? "…" : "Retry ↻"}
           </Text>
         </Pressable>
       )}
@@ -4536,59 +4765,73 @@ function DuetMobileInner() {
             {...toolHeaderPan.panHandlers}
           >
             <Pressable
-              hitSlop={8}
-              style={[styles.backChatPill, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              hitSlop={10}
+              style={({ pressed }) => [styles.backChatPill, pressStyle(pressed, 0.92)]}
+              accessibilityRole="button"
+              accessibilityLabel="Open Navigation Drawer"
               onPress={() => {
                 void Haptics.selectionAsync();
                 openDrawer();
               }}
             >
-              <Text style={[styles.backChatTxt, { color: theme.text }]}>☰</Text>
+              <Text style={[styles.backChatTxt, { color: theme.text }]}>≡</Text>
             </Pressable>
-            <View style={styles.paneHeadTitleWrap}>
+            <Pressable
+              style={styles.paneHeadTitleWrap}
+              onPress={() => {
+                if (activeTool !== "diff") {
+                  void Haptics.selectionAsync();
+                  openTabSwitcher();
+                  return;
+                }
+                const now = Date.now();
+                if (now - lastToolHeaderTapAtRef.current < 240) {
+                  if (toolHeaderTapTimerRef.current) {
+                    clearTimeout(toolHeaderTapTimerRef.current);
+                    toolHeaderTapTimerRef.current = null;
+                  }
+                  lastToolHeaderTapAtRef.current = 0;
+                  void Haptics.selectionAsync();
+                  const dir = diffScreenRef.current?.toggleTopBottom();
+                  if (dir) showBriefHud(dir === "top" ? "↑ Top of diff" : "↓ Bottom of diff", 900);
+                  return;
+                }
+                lastToolHeaderTapAtRef.current = now;
+                if (toolHeaderTapTimerRef.current) clearTimeout(toolHeaderTapTimerRef.current);
+                toolHeaderTapTimerRef.current = setTimeout(() => {
+                  toolHeaderTapTimerRef.current = null;
+                  void Haptics.selectionAsync();
+                  openTabSwitcher();
+                }, 210);
+              }}
+            >
               <Text style={[styles.paneHeadKind, { color: theme.accent, borderColor: theme.border }]}>
                 {activePane?.kind || (activeTool === "terminal" ? "term" : activeTool)}
               </Text>
               <Text style={[styles.paneHeadTitle, { color: theme.text }]} numberOfLines={1}>
-                {activePane?.title || defaultPaneTitle(toolIdToPaneKind(activeTool!), activeStripWs)}
+                {activePane?.title || defaultPaneTitle(toolIdToPaneKind(activeTool!), activeStripWs)} ▾
               </Text>
-            </View>
-            {wsColumns.length + activeWsPanes.length > 1 && (
-              <View style={styles.paneStepper}>
-                <Pressable
-                  hitSlop={6}
-                  style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    glideColumn(-1, false);
-                  }}
-                >
-                  <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>‹</Text>
-                </Pressable>
-                <Pressable
-                  hitSlop={6}
-                  style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    glideColumn(1, false);
-                  }}
-                >
-                  <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>›</Text>
-                </Pressable>
-              </View>
-            )}
+            </Pressable>
             <Pressable
               hitSlop={6}
-              style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
+              style={({ pressed }) => [
+                styles.paneMiniBtn,
+                { borderColor: theme.border, backgroundColor: theme.bgCard },
+                pressStyle(pressed, 0.92),
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Open Spatial Overview"
               onPress={() => {
                 void Haptics.selectionAsync();
                 openOverviewAnimated(0);
               }}
             >
-              <Text style={[styles.paneMiniTxt, { color: theme.textSoft }]}>⊞</Text>
+              <OverviewBarsIcon color={theme.textSoft} height={10} />
             </Pressable>
             <Pressable
               hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Close tool pane"
               style={[styles.paneMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
               onPress={() => {
                 void Haptics.selectionAsync();
@@ -4617,6 +4860,7 @@ function DuetMobileInner() {
             )}
             {activeTool === "diff" && (
               <DiffScreen
+                ref={diffScreenRef}
                 key={`${activeHost.id}-${activePane?.id || "diff"}`}
                 host={activeHost}
                 workspaces={workspaces}
@@ -4764,6 +5008,61 @@ function DuetMobileInner() {
               </Animated.View>
             )}
           </View>
+          {(() => {
+            const toolAdjTabs = computeAdjacentTabLabels({
+              wsColumns,
+              activeWsPanes,
+              openRunId,
+              activePaneId,
+            });
+            return (
+              <MobileBottomDock
+                visible={true}
+                hideOnKeyboard
+                surface="tool"
+                bottomInset={insets.bottom}
+                activeWorkspace={activeStripWs}
+                tabBadgeText={
+                  computeActiveTabPosition({
+                    wsColumns,
+                    activeWsPanes,
+                    openRunId,
+                    activePaneId,
+                  }).badgeText
+                }
+                hasSiblingActivity={wsColumns.some(
+                  (c) => isRunLiveStatus(c.status) || c.status === "rate_limited",
+                )}
+                waitingCount={waitingTriage.waiting.length}
+                hasRun={false}
+                canGlide={wsColumns.length + activeWsPanes.length >= 2}
+                prevTabLabel={toolAdjTabs.prevLabel}
+                nextTabLabel={toolAdjTabs.nextLabel}
+                onGlideTab={(delta) => glideColumn(delta, true)}
+                onDockDragX={updateStageDragX}
+                onDockDragCancel={snapStageBackX}
+                onOpenTabSwitcher={openTabSwitcher}
+                canPingPong={canPingPong}
+                onPingPongLast={pingPongLastTarget}
+                onOpenOverview={() => openOverviewAnimated(0)}
+                onJumpNextWaiting={jumpNextWaiting}
+                onGoHome={goHome}
+                onToggleHomeViewMode={toggleHomeViewMode}
+                onQuickTerminal={() => setToolClearingJump("terminal")}
+                onNewThread={() => startBlankChat(activeStripWs)}
+                onOpenNewMenu={() => {
+                  setToolsSheetMode("new");
+                  setToolsOpen(true);
+                }}
+                onOpenTools={() => {
+                  setToolsSheetMode("drawer");
+                  setToolsOpen(true);
+                }}
+                onOpenPalette={() => setPaletteOpen(true)}
+                onOpenDrawer={openDrawer}
+              />
+            );
+          })()}
         </Animated.View>
       ) : homeBoardOpen ? (
         <Animated.View
@@ -4775,32 +5074,81 @@ function DuetMobileInner() {
             },
           ]}
         >
-          <HomeKanbanScreen
-            runs={runs}
-            detailsMap={detailsMap}
-            workspaces={workspaces}
-            unreadRunIds={unreadRunIds}
-            nowTick={nowTick}
-            refreshing={refreshing}
-            drawerBadgeCount={drawerBadge.count}
-            drawerBadgeTone={drawerBadge.tone}
-            initialColumn={homeBoardColRef.current}
-            onActiveColumnChange={(col) => {
-              homeBoardColRef.current = col;
+          <View style={{ flex: 1 }}>
+            <HomeKanbanScreen
+              runs={runs}
+              detailsMap={detailsMap}
+              workspaces={workspaces}
+              unreadRunIds={unreadRunIds}
+              nowTick={nowTick}
+              refreshing={refreshing}
+              drawerBadgeCount={drawerBadge.count}
+              drawerBadgeTone={drawerBadge.tone}
+              initialColumn={homeBoardColRef.current}
+              onActiveColumnChange={(col) => {
+                homeBoardColRef.current = col;
+                setBoardDockHidden(false);
+              }}
+              onRefresh={handleOverviewRefresh}
+              onOpenRun={(run) => {
+                void openThread(run);
+              }}
+              onApproveRun={handleKanbanApproveRun}
+              onSettleRun={handleOverviewSettleRun}
+              onSnoozeRun={handleOverviewSnoozeRun}
+              onWakeRun={handleKanbanWakeRun}
+              onReopenRun={(run) => {
+                void handleReopenRun(run);
+              }}
+              onNewThread={(ws) => startBlankChat(ws)}
+              onSwitchToStrip={() => setHomeViewModeValue("strip", true)}
+              scrollLocked={wsDeckOpen}
+              onSuppressStageHold={suppressStageSingleHold}
+              dockScrollHidden={boardDockHidden}
+              onDockScrollHiddenChange={setBoardDockHidden}
+            />
+          </View>
+          <MobileBottomDock
+            visible={true}
+            hideOnKeyboard
+            scrollCollapsed={boardDockHidden}
+            surface="board"
+            bottomInset={insets.bottom}
+            activeWorkspace={activeStripWs}
+            tabBadgeText={
+              computeActiveTabPosition({
+                wsColumns,
+                activeWsPanes,
+                openRunId,
+                activePaneId,
+              }).badgeText
+            }
+            hasSiblingActivity={wsColumns.some(
+              (c) => isRunLiveStatus(c.status) || c.status === "rate_limited",
+            )}
+            waitingCount={waitingTriage.waiting.length}
+            hasRun={false}
+            canGlide={false}
+            onRevealDock={() => setBoardDockHidden(false)}
+            onOpenTabSwitcher={openTabSwitcher}
+            canPingPong={canPingPong}
+            onPingPongLast={pingPongLastTarget}
+            onOpenOverview={() => openOverviewAnimated(0)}
+            onJumpNextWaiting={jumpNextWaiting}
+            onGoHome={goHome}
+            onToggleHomeViewMode={toggleHomeViewMode}
+            onQuickTerminal={() => setToolClearingJump("terminal")}
+            onNewThread={() => startBlankChat(activeStripWs)}
+            onOpenNewMenu={() => {
+              setToolsSheetMode("new");
+              setToolsOpen(true);
             }}
-            onRefresh={handleOverviewRefresh}
-            onOpenRun={(run) => {
-              void openThread(run);
+            onOpenTools={() => {
+              setToolsSheetMode("drawer");
+              setToolsOpen(true);
             }}
-            onApproveRun={handleKanbanApproveRun}
-            onSettleRun={handleOverviewSettleRun}
-            onSnoozeRun={handleOverviewSnoozeRun}
-            onWakeRun={handleKanbanWakeRun}
-            onReopenRun={(run) => {
-              void handleReopenRun(run);
-            }}
-            onNewThread={(ws) => startBlankChat(ws)}
-            onSwitchToStrip={() => setHomeViewModeValue("strip", true)}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onOpenDrawer={openDrawer}
           />
         </Animated.View>
       ) : (
@@ -4836,12 +5184,17 @@ function DuetMobileInner() {
           hydratingThread={Boolean(openRunId && !activeDetail)}
           drawerBadgeCount={drawerBadge.count}
           drawerBadgeTone={drawerBadge.tone}
-          isParked={Boolean(openRunId && parkedRunIds[openRunId])}
           draftAppendText={draftAppendText}
           isUnread={Boolean(openRunId && unreadRunIds[openRunId])}
           queuedMsgs={openRunId ? queuedMsgsByRun[openRunId] : undefined}
           queuedMsgsByRun={queuedMsgsByRun}
           showBoardBack={homeViewMode === "board"}
+          waitingCount={waitingTriage.waiting.length}
+          homeViewMode={homeViewMode}
+          showTopTabStrip={showTopTabStrip}
+          canPingPong={canPingPong}
+          unreadRunIds={unreadRunIds}
+          quickActionsRef={threadQuickActionsRef}
         />
         </Animated.View>
       )}
@@ -4850,7 +5203,7 @@ function DuetMobileInner() {
 
       {/* Subtle Right-Edge Pull-to-Spawn Gesture Zone (pull left -> New Chat; slide up/down -> Side / Term / Files / Diff).
           Automatically unmounts while keyboard is visible so it never intercepts right-edge composer/send taps. */}
-      {!overviewOpen && !drawerOpen && !wsDeckOpen && !homeBoardOpen && (
+      {!overviewOpen && !drawerOpen && !wsDeckOpen && !homeBoardOpen && !tabSwitcherOpen && (
         <RightEdgeGestureStrip
           panHandlers={rightEdgeSpawnPan.panHandlers}
           initialKeyboardOpen={keyboardOpenRef.current}
@@ -4900,7 +5253,6 @@ function DuetMobileInner() {
               workspaces={workspaces}
               runs={runs}
               activeRunId={openRunId}
-              parkedRunIds={parkedRunIds}
               unreadRunIds={unreadRunIds}
               nowTick={nowTick}
               workspacePanesByWs={workspacePanesByWs}
@@ -4940,7 +5292,14 @@ function DuetMobileInner() {
               },
             ]}
           >
-            {wsDeckPinned && <Pressable style={StyleSheet.absoluteFill} onPress={closeWsDeck} />}
+            {wsDeckPinned && (
+              <Pressable
+                style={StyleSheet.absoluteFill}
+                onPress={closeWsDeck}
+                accessibilityRole="button"
+                accessibilityLabel="Close workspace switcher"
+              />
+            )}
           </Animated.View>
           <Animated.View
             style={{
@@ -5166,7 +5525,6 @@ function DuetMobileInner() {
         activeTool={activeTool}
         workspaces={workspaces}
         selectedWsFilter={selectedWsFilter}
-        parkedRunIds={parkedRunIds}
         unreadRunIds={unreadRunIds}
         workspacePanesByWs={workspacePanesByWs}
         activePaneId={activePaneId}
@@ -5177,13 +5535,56 @@ function DuetMobileInner() {
         homeViewMode={homeViewMode}
       />
 
+      {/* Thumb-Friendly Tab, Workspace & Sub-Things Switcher Sheet */}
+      <MobileTabSwitcherSheet
+        visible={tabSwitcherOpen}
+        workspaces={workspaces}
+        activeWorkspace={activeStripWs}
+        runs={runs}
+        workspacePanesByWs={workspacePanesByWs}
+        unreadRunIds={unreadRunIds}
+        openRunId={openRunId}
+        activePaneId={activePaneId}
+        activeRun={activeDetail?.run ?? null}
+        nowTick={nowTick}
+        onClose={() => setTabSwitcherOpen(false)}
+        onSelectRun={(r) => {
+          void openThread(r);
+        }}
+        onSelectPane={selectWorkspacePane}
+        onClosePane={closeWorkspacePane}
+        onSettleRun={handleOverviewSettleRun}
+        onApproveRun={handleKanbanApproveRun}
+        onSnoozeRun={handleOverviewSnoozeRun}
+        onOpenTriageRun={(r) => setTriageRun(r)}
+        onNewThread={(ws) => startBlankChat(ws)}
+        onNewSideChat={handleStartSideChatCb}
+        onOpenTool={(ws, tool) => {
+          setSelectedWsFilter(ws);
+          openWorkspacePane(toolIdToPaneKind(tool), { ws });
+        }}
+        onOpenWorkspaceManager={() => openWorkspaceManager("open")}
+        onOpenOverview={() => openOverviewAnimated(0)}
+      />
+
       {/* Expandable New / Tools Sheet (Tap + for New, Drawer Tools for full Tools) */}
       <WorkspaceToolsSheet
         visible={toolsOpen}
         mode={toolsSheetMode}
         activeWsForTools={activeWsForTools}
         activeRun={activeDetail?.run ?? null}
+        liveSubCount={activeRunLiveSubCount}
         connected={connected}
+        onToggleInlineTerminal={
+          !activeTool && !homeBoardOpen && activeDetail?.run
+            ? () => threadQuickActionsRef.current?.toggleTerm()
+            : undefined
+        }
+        onOpenThreadInfo={
+          !activeTool && !homeBoardOpen && activeDetail?.run
+            ? () => threadQuickActionsRef.current?.openInfo()
+            : undefined
+        }
         onClose={handleCloseToolsSheet}
       />
 
@@ -5214,9 +5615,20 @@ function DuetMobileInner() {
           <ControlsModal
             key={activeHost.id}
             host={activeHost}
+            connected={connected}
             workspace={activeWsForTools || "home"}
             activeRuns={runs}
             initialTab={controlsTab}
+            homeViewMode={homeViewMode}
+            onSetHomeViewMode={(mode) => setHomeViewModeValue(mode, false)}
+            showTopTabStrip={showTopTabStrip}
+            onToggleTopTabStrip={(next) => {
+              setShowTopTabStrip(next);
+              void SecureStore.setItemAsync("duet.mobile.topTabStrip", next ? "1" : "0").catch(
+                () => {},
+              );
+            }}
+            onOpenConnect={() => setConnectOpen(true)}
             onClose={() => setControlsOpen(false)}
             onBroadcastDone={(count) => {
               setWsHud(`Broadcast sent to ${count} thread${count === 1 ? "" : "s"}`);
@@ -5241,7 +5653,7 @@ function DuetMobileInner() {
       {/* Quick Thread Triage Action Sheet (Swipe-down to dismiss) */}
       <ThreadTriageSheet
         run={triageRun}
-        isParked={Boolean(triageRun && parkedRunIds[triageRun.id])}
+        workspaces={workspaces}
         isUnread={Boolean(triageRun && unreadRunIds[triageRun.id])}
         onClose={handleCloseTriageSheet}
       />
@@ -5404,14 +5816,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   backChatPill: {
-    height: 28,
-    paddingHorizontal: 9,
-    borderRadius: 7,
+    width: 32,
+    height: 32,
+    borderRadius: 10,
     borderWidth: 0,
     alignItems: "center",
     justifyContent: "center",
   },
-  backChatTxt: { fontSize: 12, fontWeight: "600" },
+  backChatTxt: { fontSize: 21, fontWeight: "500", lineHeight: 22 },
   wsHudWrap: {
     position: "absolute",
     left: 0,

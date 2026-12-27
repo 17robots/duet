@@ -708,7 +708,7 @@ fn api_projects_verify(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    res := run_project_verify(&req)
+    res := run_project_verify(app.eng, &req)
     try send_json_value<ProjectVerifyResponse>(response, 200, res)
   }
 }
@@ -1227,7 +1227,7 @@ fn api_race_scorecard(response: *http.Response, request: *const http.Request, ap
         v_ms: i64 = 0
         v_out: str = ""
         if req.run_verify && dir.len > 0 {
-          vres := run_project_verify(&ProjectVerifyRequest{ cwd: dir, command: req.command })
+          vres := run_project_verify(app.eng, &ProjectVerifyRequest{ cwd: dir, command: req.command })
           v_ran = true
           v_ok = vres.ok
           v_ms = vres.duration_ms

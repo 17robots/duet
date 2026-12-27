@@ -360,6 +360,7 @@ function TerminalSlot(props: {
   onOpenContextMenu: (id: string, x: number, y: number) => void;
   onOpenFileRef?: (path: string, line?: number) => void;
   onError?: (msg: string) => void;
+  transformInput?: (data: string) => string;
 }) {
   let hostRef: HTMLDivElement | undefined;
   let termInstance: Terminal | null = null;
@@ -758,7 +759,7 @@ function TerminalSlot(props: {
 
           const dataDisp = term.onData((data) => {
             if (props.overviewMode || props.split.exited) return;
-            enqueueInput(data);
+            enqueueInput(props.transformInput ? props.transformInput(data) : data);
           });
 
           const ro = new ResizeObserver(() => {
@@ -923,6 +924,31 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
   const [busyAction, setBusyAction] = createSignal(false);
   const [paneError, setPaneError] = createSignal("");
   const [moreOpen, setMoreOpen] = createSignal(false);
+  const [ctrlArmed, setCtrlArmed] = createSignal(false);
+
+  const transformTouchInput = (data: string): string => {
+    if (!ctrlArmed() || !data) return data;
+    setCtrlArmed(false);
+    if (data.length === 1) {
+      const code = data.toUpperCase().charCodeAt(0);
+      if (code >= 64 && code <= 95) {
+        return String.fromCharCode(code - 64);
+      }
+    }
+    return data;
+  };
+
+  const sendTouchKey = (seq: string, ctrlSeq?: string) => {
+    const h = getActiveHandle();
+    if (!h) return;
+    if (ctrlArmed() && ctrlSeq) {
+      setCtrlArmed(false);
+      h.sendInput(ctrlSeq);
+    } else {
+      h.sendInput(seq);
+    }
+    focusActiveTerminal();
+  };
   const [confirmClose, setConfirmClose] = createSignal<
     | { target: "surface" }
     | { target: "tab"; tabId: string }
@@ -1772,6 +1798,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                             onOpenContextMenu={openContextMenu}
                             onOpenFileRef={props.onOpenFileRef}
                             onError={(msg) => setPaneError(msg)}
+                            transformInput={transformTouchInput}
                           />
                         </div>
                       </>
@@ -1783,6 +1810,81 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
           }}
         </For>
       </div>
+
+      <Show when={!props.overviewMode}>
+        <div
+          class="t3-term-touch-bar"
+          role="toolbar"
+          aria-label="Terminal touch keys"
+          onPointerDown={(e) => e.preventDefault()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\x1b")}
+          >
+            Esc
+          </button>
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\t")}
+          >
+            Tab
+          </button>
+          <button
+            type="button"
+            class={`t3-term-touch-key ${ctrlArmed() ? "active" : ""}`}
+            aria-pressed={ctrlArmed() ? "true" : "false"}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setCtrlArmed((v) => !v);
+              focusActiveTerminal();
+            }}
+          >
+            Ctrl
+          </button>
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            aria-label="Arrow Up"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\x1b[A", "\x1b[1;5A")}
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            aria-label="Arrow Down"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\x1b[B", "\x1b[1;5B")}
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            aria-label="Arrow Left"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\x1b[D", "\x1b[1;5D")}
+          >
+            ←
+          </button>
+          <button
+            type="button"
+            class="t3-term-touch-key"
+            aria-label="Arrow Right"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => sendTouchKey("\x1b[C", "\x1b[1;5C")}
+          >
+            →
+          </button>
+        </div>
+      </Show>
 
       <ContextMenu menu={ctxMenu()} onClose={() => setCtxMenu(null)} />
     </div>

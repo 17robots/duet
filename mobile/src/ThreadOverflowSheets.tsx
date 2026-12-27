@@ -40,7 +40,7 @@ import { computeTableColumnWidths, formatTableAsCsv, formatTableAsMarkdown } fro
 import { MONO_FONT, useTheme } from "./theme";
 import type { TurnActionTarget } from "./ThreadTurnList";
 import type { RunRecord } from "./types";
-import { ChipPill, deferModal, SheetActionRow, SheetModal } from "./ui";
+import { animateLayoutEase, ChipPill, deferModal, pressStyle, SheetActionRow, SheetModal } from "./ui";
 import { ZoomableImage } from "./ZoomableImage";
 
 const SNOOZE_CHIPS = [
@@ -63,7 +63,6 @@ export interface ThreadOverflowSheetsProps {
   stepCount: number;
   menuOpen: boolean;
   workspaces: string[];
-  isParked: boolean;
   isUnread: boolean;
   ttsSupported?: boolean;
   onCopyTurn?: (key: string, text: string) => void;
@@ -86,7 +85,6 @@ export const ThreadOverflowSheets = memo(
       stepCount,
       menuOpen,
       workspaces,
-      isParked,
       isUnread,
       ttsSupported = false,
       onCopyTurn,
@@ -107,16 +105,13 @@ export const ThreadOverflowSheets = memo(
     const { width: winWidth, height: winHeight } = useWindowDimensions();
     const {
       host,
-      openPalette,
       startSideChat,
-      toggleParkRun,
       moveRunToWorkspace,
       regenerateTitle,
       toggleUnread,
       snoozeRun,
       wakeRun,
       openGuestShare,
-      openUsageControls,
       vaultArchiveRun,
       refreshThread,
       startBlankChat,
@@ -142,6 +137,7 @@ export const ThreadOverflowSheets = memo(
     } = useThreadActions();
 
     const [moveWsExpanded, setMoveWsExpanded] = useState(false);
+    const [moreExpanded, setMoreExpanded] = useState(false);
     const [menuBusy, setMenuBusy] = useState(false);
     const [lightbox, setLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
     const lightboxOpenRef = useRef(false);
@@ -219,6 +215,7 @@ export const ThreadOverflowSheets = memo(
     const handleCloseMenu = useCallback(() => {
       closeMenu();
       setMoveWsExpanded(false);
+      setMoreExpanded(false);
     }, [closeMenu]);
 
     const runAction = (fn: () => void, deferred = false) => {
@@ -788,238 +785,30 @@ export const ThreadOverflowSheets = memo(
           </View>
         </Modal>
 
-        {/* Overflow Actions Sheet (Swipe-down to dismiss) */}
+        {/* Slim, Focused Thread Context Menu (Quick-Action Grid + Everyday Rows + Collapsed More) */}
         <SheetModal
           visible={menuOpen && Boolean(run)}
           onClose={handleCloseMenu}
           sheetStyle={{ paddingHorizontal: 0, paddingBottom: 16 }}
         >
           <ScrollView showsVerticalScrollIndicator={false}>
-            <View>
-              <SheetActionRow variant="list" label="Refresh Thread" onPress={() => runAction(syncRun)} />
-              <SheetActionRow
-                variant="list"
-                tone="accent"
-                label="Command Palette ⌘K"
-                onPress={() => runAction(openPalette, true)}
-              />
-              {run && (
-                <>
-                  <SheetActionRow
-                    variant="list"
-                    tone="accent"
-                    label="Start Side Chat ↳"
-                    onPress={() => runAction(() => startSideChat(run))}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label={isParked ? "Unpark Thread" : "Park Thread (Hide from Strip)"}
-                    onPress={() => runAction(() => toggleParkRun(run.id))}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Snooze / Rate-Limit Auto-Resume…"
-                    onPress={() => runAction(openSnoozeModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label={run.pinned ? "Unpin Thread" : "Pin Thread 📌"}
-                    onPress={() => runAction(togglePin)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Rename Thread"
-                    onPress={() => runAction(openRenameModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Find in Thread"
-                    onPress={() => runAction(openFind)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label={`Turns & Bookmarks (${stepCount})`}
-                    onPress={() => runAction(openOutlineModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Delegate Subagent…"
-                    onPress={() => runAction(openDelegateModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Blackboard & Memory"
-                    onPress={() => runAction(openBoardModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    tone="accent"
-                    label="Context, Tokens & Compact…"
-                    onPress={() => runAction(openContextModal, true)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Run Project Verify ✓"
-                    onPress={() => runAction(runVerify)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Fork Thread"
-                    onPress={() => runAction(forkThread)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Export Markdown (.md)"
-                    onPress={() => runAction(exportMarkdown)}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label="Hand Off to Remote…"
-                    onPress={() => runAction(openHandoffModal, true)}
-                  />
-                  {workspaces.length > 1 && (
-                    <View style={{ borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }}>
-                      <SheetActionRow
-                        variant="list"
-                        last
-                        haptic
-                        label={`Move to Workspace ${moveWsExpanded ? "▾" : "›"}`}
-                        onPress={() => setMoveWsExpanded((v) => !v)}
-                      />
-                      {moveWsExpanded && (
-                        <View style={styles.moveWsWrap}>
-                          {workspaces.map((ws) => {
-                            const current = (run.workspace || "home") === ws;
-                            return (
-                              <ChipPill
-                                key={`move-ws-${ws}`}
-                                label={`${ws === "home" ? "Home" : `/${ws}`}${current ? " ✓" : ""}`}
-                                active={current}
-                                disabled={current}
-                                tone={current ? "accent" : "neutral"}
-                                style={!current ? { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong } : undefined}
-                                textStyle={!current ? { color: theme.text } : undefined}
-                                onPress={() => runAction(() => void moveRunToWorkspace(run, ws))}
-                              />
-                            );
-                          })}
-                        </View>
-                      )}
-                    </View>
-                  )}
-                  <SheetActionRow
-                    variant="list"
-                    label="Regenerate Title ✨"
-                    onPress={() => runAction(() => void regenerateTitle(run.id))}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    label={isUnread ? "Mark Read" : "Mark Unread"}
-                    onPress={() => runAction(() => toggleUnread(run.id))}
-                  />
-                  <View style={[styles.snoozeRow, { borderBottomColor: theme.border }]}>
-                    <Text style={[styles.snoozeRowTxt, { color: theme.text }]}>
-                      {snoozedActive ? "Snoozed" : "Snooze"}
-                    </Text>
-                    {snoozedActive ? (
-                      <ChipPill
-                        label="Wake Now"
-                        active
-                        onPress={() => runAction(() => void wakeRun(run.id))}
-                      />
-                    ) : (
-                      SNOOZE_CHIPS.map((s) => (
-                        <ChipPill
-                          key={s.lbl}
-                          label={s.lbl}
-                          active
-                          tone="neutral"
-                          onPress={() => runAction(() => void snoozeRun(run.id, s.mins))}
-                        />
-                      ))
-                    )}
-                  </View>
-                  <SheetActionRow
-                    variant="list"
-                    tone="accent"
-                    label="Guest Share Link ›"
-                    onPress={() => runAction(() => openGuestShare(run.id, title))}
-                  />
-                </>
-              )}
-              <SheetActionRow
-                variant="list"
-                label="Usage & Quotas ›"
-                onPress={() => runAction(openUsageControls)}
-              />
-              {run && (
-                <>
-                  <SheetActionRow
-                    variant="list"
-                    tone="warn"
-                    label="Move to Archive Vault"
-                    onPress={() => {
-                      handleCloseMenu();
-                      void Promise.resolve(vaultArchiveRun(run.id))
-                        .then((ok) => {
-                          if (ok !== false) startBlankChat();
-                        })
-                        .catch((err) =>
-                          setActionErr(err instanceof Error ? err.message : "Vault archive failed"),
-                        );
-                    }}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    tone="accent"
-                    haptic
-                    label="Compact Context"
-                    onPress={() => {
-                      handleCloseMenu();
-                      void duetApi
-                        .compactRun(host, run.id)
-                        .then(() => refreshThread())
-                        .catch((err) =>
-                          setActionErr(err instanceof Error ? err.message : "Compact failed"),
-                        );
-                    }}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    tone="warn"
+            {run && (
+              <View>
+                {/* Top 4 Daily-Driver Quick Action Tiles */}
+                <View style={styles.quickGrid}>
+                  <Pressable
                     disabled={menuBusy}
-                    label="Rewind Changes"
+                    style={({ pressed }) => [
+                      styles.quickTile,
+                      {
+                        borderColor: theme.ok,
+                        backgroundColor: theme.okBg,
+                        opacity: menuBusy ? 0.5 : 1,
+                      },
+                      pressStyle(pressed, 0.94),
+                    ]}
                     onPress={() => {
-                      handleCloseMenu();
-                      Alert.alert(
-                        "Rewind Changes?",
-                        "This will revert the file changes made by this thread. This action cannot be undone.",
-                        [
-                          { text: "Cancel", style: "cancel" },
-                          {
-                            text: "Rewind",
-                            style: "destructive",
-                            onPress: () => {
-                              setMenuBusy(true);
-                              void duetApi
-                                .rewindRun(host, run.id)
-                                .then(() => refreshThread())
-                                .catch((err) =>
-                                  setActionErr(err instanceof Error ? err.message : "Rewind failed"),
-                                )
-                                .finally(() => setMenuBusy(false));
-                            },
-                          },
-                        ],
-                      );
-                    }}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    tone="ok"
-                    disabled={menuBusy}
-                    label={settled ? "Reopen Thread" : "Settle Thread…"}
-                    onPress={() => {
+                      void Haptics.selectionAsync();
                       handleCloseMenu();
                       if (settled) {
                         setMenuBusy(true);
@@ -1034,17 +823,303 @@ export const ThreadOverflowSheets = memo(
                         deferModal(openSettleModal);
                       }
                     }}
-                  />
-                  <SheetActionRow
-                    variant="list"
-                    tone="err"
-                    last
-                    label="Delete Thread"
-                    onPress={() => runAction(deleteRun)}
-                  />
-                </>
-              )}
-            </View>
+                  >
+                    <Text style={[styles.quickTileGlyph, { color: theme.ok }]}>
+                      {settled ? "↺" : "✓"}
+                    </Text>
+                    <Text style={[styles.quickTileLabel, { color: theme.ok }]} numberOfLines={1}>
+                      {settled ? "Reopen" : "Settle"}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.quickTile,
+                      { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                      pressStyle(pressed, 0.94),
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      runAction(() => startSideChat(run));
+                    }}
+                  >
+                    <Text style={[styles.quickTileGlyph, { color: theme.accent }]}>↳</Text>
+                    <Text style={[styles.quickTileLabel, { color: theme.accent }]} numberOfLines={1}>
+                      Side Chat
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.quickTile,
+                      { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                      pressStyle(pressed, 0.94),
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      runAction(openRenameModal, true);
+                    }}
+                  >
+                    <Text style={[styles.quickTileGlyph, { color: theme.text }]}>✎</Text>
+                    <Text style={[styles.quickTileLabel, { color: theme.textSoft }]} numberOfLines={1}>
+                      Rename
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.quickTile,
+                      {
+                        borderColor: run.pinned ? theme.accent : theme.borderStrong,
+                        backgroundColor: run.pinned ? theme.accentBg : theme.bgElevated,
+                      },
+                      pressStyle(pressed, 0.94),
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      runAction(togglePin);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        styles.quickTileGlyph,
+                        { color: run.pinned ? theme.accent : theme.text },
+                      ]}
+                    >
+                      {run.pinned ? "★" : "☆"}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.quickTileLabel,
+                        { color: run.pinned ? theme.accent : theme.textSoft },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {run.pinned ? "Unpin" : "Pin"}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {/* Core Everyday Actions */}
+                <SheetActionRow
+                  variant="list"
+                  label="Find in Thread"
+                  onPress={() => runAction(openFind)}
+                />
+                {workspaces.length > 1 && (
+                  <View
+                    style={{
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: theme.border,
+                    }}
+                  >
+                    <SheetActionRow
+                      variant="list"
+                      last
+                      haptic
+                      label={`Move to Workspace ${moveWsExpanded ? "▾" : "›"}`}
+                      onPress={() => {
+                        animateLayoutEase(160);
+                        setMoveWsExpanded((v) => !v);
+                      }}
+                    />
+                    {moveWsExpanded && (
+                      <View style={styles.moveWsWrap}>
+                        {workspaces.map((ws) => {
+                          const current = (run.workspace || "home") === ws;
+                          return (
+                            <ChipPill
+                              key={`move-ws-${ws}`}
+                              label={`${ws === "home" ? "Home" : `/${ws}`}${current ? " ✓" : ""}`}
+                              active={current}
+                              disabled={current}
+                              tone={current ? "accent" : "neutral"}
+                              style={
+                                !current
+                                  ? {
+                                      backgroundColor: theme.bgElevated,
+                                      borderColor: theme.borderStrong,
+                                    }
+                                  : undefined
+                              }
+                              textStyle={!current ? { color: theme.text } : undefined}
+                              onPress={() => runAction(() => void moveRunToWorkspace(run, ws))}
+                            />
+                          );
+                        })}
+                      </View>
+                    )}
+                  </View>
+                )}
+                <View style={[styles.snoozeRow, { borderBottomColor: theme.border }]}>
+                  <Text style={[styles.snoozeRowTxt, { color: theme.text }]}>
+                    {snoozedActive ? "Snoozed" : "Snooze"}
+                  </Text>
+                  {snoozedActive ? (
+                    <ChipPill
+                      label="Wake Now"
+                      active
+                      onPress={() => runAction(() => void wakeRun(run.id))}
+                    />
+                  ) : (
+                    SNOOZE_CHIPS.map((s) => (
+                      <ChipPill
+                        key={s.lbl}
+                        label={s.lbl}
+                        active
+                        tone="neutral"
+                        onPress={() => runAction(() => void snoozeRun(run.id, s.mins))}
+                      />
+                    ))
+                  )}
+                </View>
+                <SheetActionRow
+                  variant="list"
+                  label={isUnread ? "Mark Read" : "Mark Unread"}
+                  onPress={() => runAction(() => toggleUnread(run.id))}
+                />
+
+                {/* Collapsible Power-User & Infrequent Actions */}
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.moreToggleRow,
+                    { borderBottomColor: theme.border },
+                    pressStyle(pressed, 0.985),
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    animateLayoutEase(180);
+                    setMoreExpanded((v) => !v);
+                  }}
+                >
+                  <Text style={[styles.moreToggleTxt, { color: theme.textMuted }]}>
+                    More actions {moreExpanded ? "▾" : "▸"}
+                  </Text>
+                </Pressable>
+
+                {moreExpanded && (
+                  <View style={{ backgroundColor: theme.bg }}>
+                    <SheetActionRow
+                      variant="list"
+                      label="Refresh Thread"
+                      onPress={() => runAction(syncRun)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label={`Turns & Bookmarks (${stepCount})`}
+                      onPress={() => runAction(openOutlineModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Delegate Subagent…"
+                      onPress={() => runAction(openDelegateModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Fork Thread"
+                      onPress={() => runAction(forkThread)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Context, Tokens & Compact…"
+                      onPress={() => runAction(openContextModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Run Project Verify ✓"
+                      onPress={() => runAction(runVerify)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Blackboard & Memory"
+                      onPress={() => runAction(openBoardModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Snooze & Auto-Resume Options…"
+                      onPress={() => runAction(openSnoozeModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Regenerate Title"
+                      onPress={() => runAction(() => void regenerateTitle(run.id))}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Export Markdown (.md)"
+                      onPress={() => runAction(exportMarkdown)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Guest Share Link ›"
+                      onPress={() => runAction(() => openGuestShare(run.id, title))}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Hand Off to Remote…"
+                      onPress={() => runAction(openHandoffModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      tone="warn"
+                      disabled={menuBusy}
+                      label="Rewind Changes"
+                      onPress={() => {
+                        handleCloseMenu();
+                        Alert.alert(
+                          "Rewind Changes?",
+                          "This will revert the file changes made by this thread. This action cannot be undone.",
+                          [
+                            { text: "Cancel", style: "cancel" },
+                            {
+                              text: "Rewind",
+                              style: "destructive",
+                              onPress: () => {
+                                setMenuBusy(true);
+                                void duetApi
+                                  .rewindRun(host, run.id)
+                                  .then(() => refreshThread())
+                                  .catch((err) =>
+                                    setActionErr(
+                                      err instanceof Error ? err.message : "Rewind failed",
+                                    ),
+                                  )
+                                  .finally(() => setMenuBusy(false));
+                              },
+                            },
+                          ],
+                        );
+                      }}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      tone="warn"
+                      label="Move to Archive Vault"
+                      onPress={() => {
+                        handleCloseMenu();
+                        void Promise.resolve(vaultArchiveRun(run.id))
+                          .then((ok) => {
+                            if (ok !== false) startBlankChat();
+                          })
+                          .catch((err) =>
+                            setActionErr(
+                              err instanceof Error ? err.message : "Vault archive failed",
+                            ),
+                          );
+                      }}
+                    />
+                  </View>
+                )}
+
+                <SheetActionRow
+                  variant="list"
+                  tone="err"
+                  last
+                  label="Delete Thread"
+                  onPress={() => runAction(deleteRun)}
+                />
+              </View>
+            )}
           </ScrollView>
         </SheetModal>
 
@@ -1115,6 +1190,32 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   moveWsWrap: { flexDirection: "row", flexWrap: "wrap", gap: 7, paddingHorizontal: 16, paddingBottom: 14 },
+  quickGrid: {
+    flexDirection: "row",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingTop: 4,
+    paddingBottom: 12,
+  },
+  quickTile: {
+    flex: 1,
+    minWidth: 0,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+  },
+  quickTileGlyph: { fontSize: 16, fontWeight: "700", lineHeight: 18 },
+  quickTileLabel: { fontSize: 11.5, fontWeight: "600" },
+  moreToggleRow: {
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  moreToggleTxt: { fontSize: 13.5, fontWeight: "600" },
   snoozeRow: {
     flexDirection: "row",
     alignItems: "center",

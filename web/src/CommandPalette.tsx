@@ -927,6 +927,11 @@ export function CommandPalette(props: CommandPaletteProps) {
               role="combobox"
               aria-expanded="true"
               aria-controls="duet-palette-list"
+              aria-activedescendant={
+                items().length > 0
+                  ? `duet-palette-opt-${Math.max(0, Math.min(selectedIdx(), items().length - 1))}`
+                  : undefined
+              }
               aria-label={props.mode === "threads" ? "Search threads and transcripts" : "Search commands, workflows, and threads"}
               placeholder={
                 props.mode === "threads"
@@ -995,6 +1000,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               {(item, idx) => (
                 <button
                   type="button"
+                  id={`duet-palette-opt-${idx()}`}
                   role="option"
                   aria-selected={selectedIdx() === idx() ? "true" : "false"}
                   data-palette-idx={idx()}

@@ -1,10 +1,13 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, flush, lazy, onCleanup } from "solid-js";
 import { api, setApiTarget } from "./api";
 import {
+  IconBranch,
+  IconFolder,
   IconGrid,
   IconHome,
   IconMenu,
   IconSparkles,
+  IconTerminal,
 } from "./icons";
 import {
   type PrReference,
@@ -91,6 +94,8 @@ import {
   loadWsModelPrefs,
   makeColId,
   nextWidthFromPresets,
+  resolveDraftDefaultsForWorkspace,
+  resolveRetargetedDraftPatch,
 } from "./stripState";
 import {
   type BuiltinSlashCommand,
@@ -109,6 +114,7 @@ import {
   type AppearancePrefs,
   THEMES,
   applyAppearance,
+  isWelcomeCompleted,
   loadAppearance,
   saveAndApplyAppearance,
 } from "./themes";
@@ -998,38 +1004,63 @@ function AppMain() {
     return col.runIds.some((id) => u.includes(id));
   };
 
+  const globalDraftDefaults = () => ({
+    provider: defaultProvider(),
+    effort: defaultEffortSetting(),
+    mode: defaultModeSetting(),
+  });
+
   const wsDefaultWorktree = (ws: string): boolean => {
     if (isHomeWorkspace(ws)) return false;
     return Boolean(wsModelPrefs()[ws]?.defaultWorktree);
   };
 
-  const wsDefaultModelPref = (ws: string): WsModelPref => {
-    const saved = wsModelPrefs()[ws];
-    return {
-      provider: saved?.provider || defaultProvider(),
-      model: saved?.model ?? "",
-      effort: saved?.effort ?? defaultEffortSetting(),
-      mode: saved?.mode || defaultModeSetting(),
-      defaultWorktree: Boolean(saved?.defaultWorktree),
-    };
+  const wsDefaultModelPref = (ws: string): WsModelPref =>
+    resolveDraftDefaultsForWorkspace(ws, globalDraftDefaults(), wsModelPrefs());
+
+  const applyRepoDefaultsToDraft = (draftId: string, cwd: string, targetWs: string) => {
+    const cleanCwd = (cwd || "").trim();
+    if (isHomeWorkspace(targetWs) || !cleanCwd || cleanCwd === ".") return;
+    if (wsModelPrefs()[targetWs]) return;
+    void loadRepoConfig(cleanCwd).then((rc) => {
+      if (!rc?.found) return;
+      setDrafts((prev) => {
+        const cur = prev[draftId];
+        if (!cur) return prev;
+        if ((cur.cwd || "").trim() !== cleanCwd) return prev;
+        if (cur.workspace && cur.workspace !== targetWs) return prev;
+        const nextProv = rc.provider || cur.provider;
+        const nextModel = rc.model || cur.model;
+        const nextEffort = rc.effort || cur.effort;
+        if (nextProv === cur.provider && nextModel === cur.model && nextEffort === cur.effort) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [draftId]: { ...cur, provider: nextProv, model: nextModel, effort: nextEffort },
+        };
+      });
+    });
   };
 
   const rememberWsModelPref = (ws: string, patch: Partial<WsModelPref>) => {
-    setWsModelPrefs((prev) => {
-      const cur = prev[ws] ?? {
-        provider: defaultProvider(),
-        model: "",
-        effort: defaultEffortSetting(),
-        mode: defaultModeSetting(),
-      };
-      const next = { ...prev, [ws]: { ...cur, ...patch } };
-      try {
-        localStorage.setItem(WS_MODEL_PREFS_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+    if (!isHomeWorkspace(ws)) {
+      setWsModelPrefs((prev) => {
+        const cur = prev[ws] ?? {
+          provider: defaultProvider(),
+          model: "",
+          effort: defaultEffortSetting(),
+          mode: defaultModeSetting(),
+        };
+        const next = { ...prev, [ws]: { ...cur, ...patch } };
+        try {
+          localStorage.setItem(WS_MODEL_PREFS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }
     if (overviewMode()) {
       scrollOvToTarget(ws);
     }
@@ -1376,7 +1407,28 @@ function AppMain() {
   } | null>(null);
   const [nowMs, setNowMs] = createSignal(Date.now());
 
-  // Unified Navigator pin/peek state (defaults to pinned on desktop >= 900px, hidden drawer on narrow viewports)
+  // Unified Navigator pin/peek state (defaults to pinned on desktop >= 900px, forced transient drawer below 768px)
+  const [isMobileViewport, setIsMobileViewport] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+  );
+  if (typeof window !== "undefined") {
+    const mql = window.matchMedia?.("(max-width: 767px)");
+    const syncViewport = () => {
+      const mobile = mql ? mql.matches : window.innerWidth < 768;
+      setIsMobileViewport(mobile);
+      if (mobile) {
+        setVtabsHoverPeek(false);
+        setSettledDrawerOpen(false);
+      }
+    };
+    mql?.addEventListener("change", syncViewport);
+    window.addEventListener("resize", syncViewport, { passive: true });
+    onCleanup(() => {
+      mql?.removeEventListener("change", syncViewport);
+      window.removeEventListener("resize", syncViewport);
+    });
+  }
+
   const initialNavPinned = (() => {
     const saved = safeStorageGet("duet.ui.navPinned");
     if (saved === "1") return true;
@@ -1385,6 +1437,7 @@ function AppMain() {
   })();
   const [settledDrawerOpen, setSettledDrawerOpen] = createSignal(false);
   const [vtabsPinned, setVtabsPinned] = createSignal(initialNavPinned);
+  const effectiveNavPinned = createMemo(() => !isMobileViewport() && vtabsPinned());
   const [vtabsHoverPeek, setVtabsHoverPeek] = createSignal(false);
   const [, setVtabsMounted] = createSignal(true);
   let vtabsHoverTimer: number | null = null;
@@ -1403,12 +1456,12 @@ function AppMain() {
   let edgeTouchStart: { x: number; y: number } | null = null;
 
   const inboxVisible = createMemo(
-    () => settledDrawerOpen() || vtabsHoverPeek() || vtabsPinned(),
+    () => settledDrawerOpen() || vtabsHoverPeek() || effectiveNavPinned(),
   );
 
   const openVtabsHoverPeek = () => {
-    if (performance.now() < vtabsHoverSuppressUntil) return;
-    if (altPeek() || overviewMode() || vtabsPinned() || settledDrawerOpen()) return;
+    if (isMobileViewport() || performance.now() < vtabsHoverSuppressUntil) return;
+    if (altPeek() || overviewMode() || effectiveNavPinned() || settledDrawerOpen()) return;
     if (vtabsHoverTimer !== null) {
       window.clearTimeout(vtabsHoverTimer);
       vtabsHoverTimer = null;
@@ -1425,12 +1478,12 @@ function AppMain() {
   };
 
   const scheduleCloseVtabsHoverPeek = () => {
-    if (!vtabsHoverPeek() || settledDrawerOpen() || vtabsPinned()) return;
+    if (!vtabsHoverPeek() || settledDrawerOpen() || effectiveNavPinned()) return;
     if (pointerDrag()) return;
     if (vtabsHoverTimer !== null) window.clearTimeout(vtabsHoverTimer);
     vtabsHoverTimer = window.setTimeout(() => {
       vtabsHoverTimer = null;
-      if (settledDrawerOpen() || vtabsPinned() || pointerDrag()) return;
+      if (settledDrawerOpen() || effectiveNavPinned() || pointerDrag()) return;
       const ae = document.activeElement instanceof Element ? (document.activeElement as HTMLElement) : null;
       if (ae && ae.closest(".nav-surface") && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
         return;
@@ -1443,12 +1496,13 @@ function AppMain() {
     cancelVtabsHoverClose();
     if (suppressMs > 0) vtabsHoverSuppressUntil = performance.now() + suppressMs;
     setVtabsHoverPeek(false);
-    if (!vtabsPinned()) setSettledDrawerOpen(false);
+    if (!effectiveNavPinned()) setSettledDrawerOpen(false);
   };
 
   const toggleVtabsPinned = () => {
     cancelVtabsHoverClose();
-    if (typeof window !== "undefined" && window.innerWidth < 768) {
+    if (isMobileViewport()) {
+      setVtabsHoverPeek(false);
       setSettledDrawerOpen((v) => !v);
       return;
     }
@@ -2590,8 +2644,8 @@ function AppMain() {
     () => [
       activeWorkspace(),
       appearance().columnGaps,
-      vtabsPinned(),
-      settledDrawerOpen() && vtabsPinned(),
+      effectiveNavPinned(),
+      settledDrawerOpen() && effectiveNavPinned(),
       overviewMode(),
       zenFocusMode(),
       activeColumns().length,
@@ -3823,7 +3877,7 @@ function AppMain() {
     if (typeof window === "undefined") return { cols: 90, rows: 30 };
     const preset = appearance().defaultToolWidth;
     const widthFrac = preset === "narrow" ? 0.33 : preset === "wide" ? 0.67 : preset === "full" ? 1.0 : 0.5;
-    const navOffset = vtabsPinned() ? 256 : 0;
+    const navOffset = effectiveNavPinned() ? 256 : 0;
     const availW = Math.max(320, (window.innerWidth - navOffset) * widthFrac - 24);
     const availH = Math.max(200, window.innerHeight - 96);
     const cols = Math.max(40, Math.min(220, Math.floor(availW / 7.8)));
@@ -4264,25 +4318,7 @@ function AppMain() {
       },
     }));
     // Apply repo-level .duet.dcf defaults (provider/model/effort) when present
-    if (draftCwd && draftCwd !== ".") {
-      void loadRepoConfig(draftCwd).then((rc) => {
-        if (!rc?.found) return;
-        setDrafts((prev) => {
-          const cur = prev[draftId];
-          if (!cur) return prev;
-          const nextProv = rc.provider || cur.provider;
-          const nextModel = rc.model || cur.model;
-          const nextEffort = rc.effort || cur.effort;
-          if (nextProv === cur.provider && nextModel === cur.model && nextEffort === cur.effort) {
-            return prev;
-          }
-          return {
-            ...prev,
-            [draftId]: { ...cur, provider: nextProv, model: nextModel, effort: nextEffort },
-          };
-        });
-      });
-    }
+    applyRepoDefaultsToDraft(draftId, draftCwd, ws);
     if (sideOf?.parentRunId) {
       setColumnsByWs((prev) => {
         const list = [...(prev[ws] ?? [])];
@@ -4343,6 +4379,8 @@ function AppMain() {
       const botId = `draft-${Date.now() + 1}-${Math.random().toString(36).slice(2, 6)}`;
       const newColId = makeColId();
       setDrafts((prev) => ({ ...prev, [topId]: makeDraftEntry(), [botId]: makeDraftEntry() }));
+      applyRepoDefaultsToDraft(topId, workspaceDirOf(ws), ws);
+      applyRepoDefaultsToDraft(botId, workspaceDirOf(ws), ws);
       setColumnsByWs((prev) => ({
         ...prev,
         [ws]: [
@@ -4369,6 +4407,7 @@ function AppMain() {
     const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const insertIdx = Math.min(targetCol.runIds.length, (targetCol.activePane ?? 0) + 1);
     setDrafts((prev) => ({ ...prev, [draftId]: makeDraftEntry() }));
+    applyRepoDefaultsToDraft(draftId, workspaceDirOf(ws), ws);
     setColumnsByWs((prev) => ({
       ...prev,
       [ws]: (prev[ws] ?? []).map((c) => {
@@ -5266,7 +5305,7 @@ function AppMain() {
     const next = toggleActiveScopeFn?.();
     if (!next) return;
     const navShowing =
-      vtabsPinned() ||
+      effectiveNavPinned() ||
       vtabsHoverPeek() ||
       altPeek() ||
       ctrlPeek() ||
@@ -5820,12 +5859,14 @@ function AppMain() {
       if (seq !== machineSwitchSeq) return;
 
       // Honor deep-link query params (?run=<id>&turn=<stepId>) copied via Copy Link buttons
+      let openedDeepLink = false;
       try {
         const qs = new URLSearchParams(window.location.search);
         const popoutRunId = (qs.get("popout") || "").trim();
         const linkRunId = (qs.get("run") || popoutRunId).trim();
         const linkTurnId = (qs.get("turn") || "").trim();
         if (linkRunId) {
+          openedDeepLink = true;
           const targetRun = data.runs.find((r) => r.id === linkRunId);
           if (targetRun) {
             jumpToRun(targetRun);
@@ -5856,6 +5897,18 @@ function AppMain() {
         }
       } catch {
         // ignore URL parse errors
+      }
+
+      // Auto-open First-Run Welcome Wizard for brand-new users with no completed flag,
+      // no existing threads, and no custom project workspaces yet.
+      if (!openedDeepLink && !isWelcomeCompleted()) {
+        const hasAnyRuns = (data.runs?.length ?? 0) > 0;
+        const hasCustomWorkspace = visibleWorkspaces().some(
+          (w) => w !== HOME_WS && w !== "main",
+        );
+        if (!hasAnyRuns && !hasCustomWorkspace) {
+          setWelcomeOpen(true);
+        }
       }
     } catch (err) {
       showError(err instanceof Error ? err.message : "Failed to connect to duet server");
@@ -6636,7 +6689,7 @@ function AppMain() {
       }
     }
     items.push({
-      label: vtabsPinned() ? "Hide Navigator" : "Pin Navigator",
+      label: effectiveNavPinned() ? "Hide Navigator" : "Pin Navigator",
       hint: formatChord(keybinds().toggleVerticalTabs),
       sep: true,
       onSelect: () => toggleVtabsPinned(),
@@ -7119,9 +7172,12 @@ function AppMain() {
     targetWs: string,
     overrideDir?: string,
   ) => {
-    if (fromWs === targetWs) return;
+    const cleanOverrideDir = (overrideDir ?? "").trim();
+    if (fromWs === targetWs && !cleanOverrideDir) return;
     ensureWorkspaceRegistered(targetWs);
-    const nextDir = (overrideDir ?? "").trim() || workspaceDirOf(targetWs);
+    const nextDir = cleanOverrideDir || workspaceDirOf(targetWs);
+    const globals = globalDraftDefaults();
+    const prefs = wsModelPrefs();
     setDrafts((prev) => {
       const d = prev[draftId];
       if (!d) return prev;
@@ -7129,11 +7185,14 @@ function AppMain() {
         ...prev,
         [draftId]: {
           ...d,
-          cwd: nextDir,
-          useWorktree: targetWs === HOME_WS ? false : d.useWorktree,
+          ...resolveRetargetedDraftPatch(d, fromWs, targetWs, nextDir, globals, prefs),
         },
       };
     });
+    if (fromWs !== targetWs) {
+      applyRepoDefaultsToDraft(draftId, nextDir, targetWs);
+    }
+    if (fromWs === targetWs) return;
     const newColId = makeColId();
     setColumnsByWs((prev) => {
       const src = [...(prev[fromWs] ?? [])];
@@ -8714,6 +8773,7 @@ function AppMain() {
         },
       },
     }));
+    applyRepoDefaultsToDraft(draftId, ctx.cwd, ctx.ws);
     openBoardCompanion({ kind: "side_draft", id: draftId, parentId: ctx.parentId });
   };
 
@@ -8883,6 +8943,7 @@ function AppMain() {
         createdAt: Date.now(),
       },
     }));
+    applyRepoDefaultsToDraft(draftId, draftCwd, targetWs);
     openBoardPeek({ kind: "draft", id: draftId, openedColumn: "queued" });
   };
 
@@ -8895,27 +8956,23 @@ function AppMain() {
     if (prevWs === nextWs && (!cleanOverrideDir || (d.cwd || "").trim() === cleanOverrideDir)) return;
     ensureWorkspaceRegistered(nextWs);
     const nextDir = cleanOverrideDir || workspaceDirOf(nextWs);
-    const nextPref = wsDefaultModelPref(nextWs);
+    const globals = globalDraftDefaults();
+    const prefs = wsModelPrefs();
     setDrafts((prev) => {
       const cur = prev[draftId];
       if (!cur) return prev;
       const curWs = (cur.workspace || HOME_WS).trim() || HOME_WS;
-      const nextUseWorktree =
-        nextWs === HOME_WS
-          ? false
-          : curWs === HOME_WS
-            ? Boolean(nextPref.defaultWorktree)
-            : cur.useWorktree;
       return {
         ...prev,
         [draftId]: {
           ...cur,
-          workspace: nextWs,
-          cwd: nextDir,
-          useWorktree: nextUseWorktree,
+          ...resolveRetargetedDraftPatch(cur, curWs, nextWs, nextDir, globals, prefs),
         },
       };
     });
+    if (prevWs !== nextWs) {
+      applyRepoDefaultsToDraft(draftId, nextDir, nextWs);
+    }
     const stripLoc = findDraftStripLoc(draftId);
     if (stripLoc && stripLoc.ws !== nextWs) {
       setColumnsByWs((prev) => {
@@ -10465,7 +10522,7 @@ function AppMain() {
   });
 
   const handleSelectNavItem = (item: NavItem) => {
-    if (!vtabsPinned()) dismissUnpinnedInbox(320);
+    if (!effectiveNavPinned()) dismissUnpinnedInbox(320);
     setOverviewMode(false);
     if (item.colId) {
       const ws = item.workspace;
@@ -10760,18 +10817,18 @@ function AppMain() {
     >
       {/* Main Workspace Canvas */}
       <main
-        class={`strip-stage ${vtabsPinned() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
+        class={`strip-stage ${effectiveNavPinned() ? "nav-pinned" : ""} ${urgentAttentionCount() > 0 ? "has-float-badge" : ""}`}
         onMouseDown={(e) => {
           if (ctxMenu()) setCtxMenu(null);
           const inNav =
             e.target instanceof Element &&
             Boolean(e.target.closest(".nav-surface, .nav-edge-trigger"));
-          if (!inNav && inboxVisible() && !vtabsPinned()) dismissUnpinnedInbox(280);
+          if (!inNav && inboxVisible() && !effectiveNavPinned()) dismissUnpinnedInbox(280);
           if (draftProjMenuId()) setDraftProjMenuId(null);
         }}
       >
         {/* Minimal floating corner trigger when Navigator is hidden (mouse & mobile access) */}
-        <Show when={!vtabsPinned() && !overviewMode() && !settledDrawerOpen() && !vtabsHoverPeek() && !altPeek() && !ctrlPeek()}>
+        <Show when={!effectiveNavPinned() && !overviewMode() && !settledDrawerOpen() && !vtabsHoverPeek() && !altPeek() && !ctrlPeek()}>
           <div class="nav-float-trigger">
             <button
               type="button"
@@ -10783,7 +10840,7 @@ function AppMain() {
               }
               aria-label="Open Navigator"
               onClick={() => {
-                if (typeof window !== "undefined" && window.innerWidth < 768) {
+                if (isMobileViewport()) {
                   setSettledDrawerOpen(true);
                 } else {
                   toggleVtabsPinned();
@@ -10815,9 +10872,9 @@ function AppMain() {
 
         {/* Single Morphing Workspace Navigator: Hidden (Alt/Ctrl/Hover Peek) | Pinned Sidebar | Expanded Searchable Overview */}
         <WorkspaceNavigator
-          pinned={vtabsPinned()}
-          transientOpen={settledDrawerOpen() && !vtabsPinned()}
-          hoverPeek={vtabsHoverPeek() && !settledDrawerOpen() && !vtabsPinned()}
+          pinned={effectiveNavPinned()}
+          transientOpen={settledDrawerOpen() && !effectiveNavPinned()}
+          hoverPeek={vtabsHoverPeek() && !settledDrawerOpen() && !effectiveNavPinned()}
           overview={overviewMode()}
           overviewClosing={overviewClosing()}
           homeFeedScope={homeFeedScope()}
@@ -10874,11 +10931,11 @@ function AppMain() {
             setSettingsOpen((v) => !v);
           }}
           onJumpAttention={() => {
-            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            if (!effectiveNavPinned()) dismissUnpinnedInbox(300);
             jumpToNextAttention();
           }}
           onSelectWorkspace={(ws) => {
-            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            if (!effectiveNavPinned()) dismissUnpinnedInbox(300);
             setOverviewMode(false);
             goToWorkspace(ws);
           }}
@@ -10887,7 +10944,7 @@ function AppMain() {
             if (!detailsMap()[rid]) void ensureRunDetail(rid, false);
           }}
           onNewChatInWorkspace={(ws) => {
-            if (!vtabsPinned()) dismissUnpinnedInbox(300);
+            if (!effectiveNavPinned()) dismissUnpinnedInbox(300);
             setOverviewMode(false);
             spawnDraftColumn("quick", ws);
           }}
@@ -11381,14 +11438,54 @@ function AppMain() {
                     when={isHomeWorkspace(stripWs())}
                     fallback={
                       <div class="strip-empty">
-                        <button
-                          type="button"
-                          class="send-btn primary"
-                          style="height: 36px; padding: 0 18px;"
-                          onClick={() => spawnDraftColumn("quick", stripWs())}
-                        >
-                          + Start a Thread
-                        </button>
+                        <div class="strip-empty-card">
+                          <div class="strip-empty-head">
+                            <IconFolder size={18} class="strip-empty-ico" />
+                            <div class="strip-empty-titles">
+                              <h2 class="strip-empty-name">/{stripWs()}</h2>
+                              <Show when={workspaceDirOf(stripWs())}>
+                                <div class="strip-empty-path" title={workspaceDirOf(stripWs())}>
+                                  {workspaceDirOf(stripWs())}
+                                </div>
+                              </Show>
+                            </div>
+                          </div>
+                          <div class="strip-empty-actions">
+                            <button
+                              type="button"
+                              class="send-btn primary"
+                              style="height: 36px; padding: 0 18px;"
+                              onClick={() => spawnDraftColumn("quick", stripWs())}
+                            >
+                              + Start a Thread
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn strip-empty-tool"
+                              onClick={() => void spawnTerminalColumn(stripWs())}
+                            >
+                              <IconTerminal size={13} /> Terminal
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn strip-empty-tool"
+                              onClick={() => spawnFilesColumn(stripWs())}
+                            >
+                              <IconFolder size={13} /> Files
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-btn strip-empty-tool"
+                              onClick={() => spawnDiffColumn(stripWs())}
+                            >
+                              <IconBranch size={13} /> Diff
+                            </button>
+                          </div>
+                          <div class="strip-empty-hint">
+                            Press <span class="kbd">{formatChord(keybinds().newChat)}</span> for a new thread or{" "}
+                            <span class="kbd">{formatChord(keybinds().openPalette)}</span> for Command Palette
+                          </div>
+                        </div>
                       </div>
                     }
                   >

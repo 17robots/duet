@@ -2,6 +2,8 @@ import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { api, getApiTarget, setApiTarget } from "./api";
 import { IconCheck, IconGlobe, ProviderIcon } from "./icons";
 import { formatTimePref, t } from "./i18n";
+import { RichText } from "./markdown";
+import { attachModalFocusTrap } from "./modalFocus";
 import type {
   GuestMessageItem,
   GuestShareItem,
@@ -49,6 +51,7 @@ export function GuestShareModal(props: GuestShareModalProps) {
 
   let refreshSeq = 0;
   let copyResetTimer: number | undefined;
+  let dialogRef: HTMLDivElement | undefined;
 
   onCleanup(() => {
     refreshSeq += 1;
@@ -164,10 +167,12 @@ export function GuestShareModal(props: GuestShareModalProps) {
         }
       };
       window.addEventListener("keydown", onKey);
+      const cleanupTrap = attachModalFocusTrap(dialogRef);
       return () => {
         refreshSeq += 1;
         window.clearInterval(timer);
         window.removeEventListener("keydown", onKey);
+        cleanupTrap();
       };
     },
   );
@@ -181,6 +186,7 @@ export function GuestShareModal(props: GuestShareModalProps) {
         }}
       >
         <div
+          ref={(el) => (dialogRef = el)}
           class="glass-dialog"
           role="dialog"
           aria-modal="true"
@@ -235,7 +241,7 @@ export function GuestShareModal(props: GuestShareModalProps) {
                   type="button"
                   class="mini-btn"
                   disabled={creating()}
-                  style="background:var(--accent);color:#0b0d12;border-color:transparent;font-weight:600;padding:0 14px;height:32px;"
+                  style="background:var(--accent);color:var(--accent-fg, #0b0d12);border-color:transparent;font-weight:600;padding:0 14px;height:32px;"
                   onClick={() => void handleCreate()}
                 >
                   {creating() ? "Creating…" : "Create & Copy Link"}
@@ -671,8 +677,8 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
                         </Show>
 
                         <Show when={step().output}>
-                          <div style="font-size:13px;color:var(--text);white-space:pre-wrap;line-height:1.6;">
-                            {step().output}
+                          <div class="md-prose" style="font-size:13px;color:var(--text);line-height:1.6;">
+                            <RichText text={step().output} />
                           </div>
                         </Show>
 
@@ -734,7 +740,7 @@ export function GuestThreadPage(props: GuestThreadPageProps) {
                 type="submit"
                 class="mini-btn"
                 disabled={sending() || !msgDraft().trim()}
-                style="background:var(--accent);color:#0b0d12;border-color:transparent;font-weight:600;height:32px;padding:0 14px;"
+                style="background:var(--accent);color:var(--accent-fg, #0b0d12);border-color:transparent;font-weight:600;height:32px;padding:0 14px;"
               >
                 {sending() ? "Sending…" : t("guest.send", "Send for Approval")}
               </button>

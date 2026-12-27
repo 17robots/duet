@@ -105,7 +105,9 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
 
 if [[ "${INSTALL_SERVICE}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
-  mkdir -p "${HOME}/.config/systemd/user"
+  mkdir -p "${HOME}/.config/systemd/user" "${HOME}/.local/share/duet"
+  DB_PATH="${HOME}/.local/share/duet/duet.sqlite3"
+  validate_safe_path "DB_PATH" "${DB_PATH}"
   SAFE_PATH="${PATH//\\/\\\\}"
   SAFE_PATH="${SAFE_PATH//\"/\\\"}"
   SAFE_PATH="${SAFE_PATH//$'\n'/}"
@@ -120,7 +122,7 @@ Type=simple
 UMask=0077
 WorkingDirectory=${WORKDIR}
 Environment="PATH=${SAFE_PATH}"
-ExecStart="${PREFIX}/bin/duet" serve --port ${PORT}
+ExecStart="${PREFIX}/bin/duet" serve --port ${PORT} --db "${DB_PATH}"
 Restart=on-failure
 RestartSec=2
 
@@ -129,7 +131,7 @@ WantedBy=default.target
 EOF
   systemctl --user daemon-reload
   systemctl --user enable --now duet.service
-  echo "Installed & started systemd user service: duet.service (http://127.0.0.1:${PORT})"
+  echo "Installed & started systemd user service: duet.service (http://127.0.0.1:${PORT}, db ${DB_PATH})"
 fi
 
 echo "Installed duet into ${PREFIX}/bin"

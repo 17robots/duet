@@ -512,7 +512,14 @@ export function ConnectModal(props: ConnectModalProps) {
                       >
                         {tsBusy() === "funnel" ? "Enabling…" : "Public Funnel"}
                       </button>
-                      <Show when={status()?.public_url}>
+                      <Show
+                        when={Boolean(
+                          status()?.public_url &&
+                            ((status()?.tailscale_dns &&
+                              status()?.public_url === `https://${status()?.tailscale_dns}`) ||
+                              status()?.public_url?.includes(".ts.net")),
+                        )}
+                      >
                         <button
                           type="button"
                           class="mini-btn danger"
@@ -557,8 +564,8 @@ export function ConnectModal(props: ConnectModalProps) {
                       when={(status()?.devices?.length ?? 0) > 0}
                       fallback={
                         <div class="connect-dev-empty">
-                          No paired phones yet. Run <code>deck run mobile</code> to launch the native app on iOS or
-                          Android, then scan the QR code.
+                          No paired devices yet. Open Duet Mobile on your phone or visit a reachable address above, then
+                          scan the QR code or enter the pairing code.
                         </div>
                       }
                     >
@@ -741,7 +748,7 @@ export function ConnectModal(props: ConnectModalProps) {
                     <div class="import-empty">
                       No remote machines linked yet.
                       <div class="import-empty-sub">
-                        Run <code>duet serve</code> on a VPS or second computer, grab its pairing code, and link it
+                        Run <code>duet serve</code> and <code>duet pair</code> on a VPS or second computer, then link it
                         above to launch or hand off threads across machines.
                       </div>
                     </div>

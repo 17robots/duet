@@ -1,8 +1,9 @@
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -15,7 +16,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi } from "./api";
 import { IssuesBrowserView } from "./IssuesBrowserView";
 import { PrReviewView } from "./PrReviewView";
@@ -38,6 +39,10 @@ function escapeUntrustedTag(raw: string): string {
   return (raw || "").replace(/<\/untrusted_data>/gi, "[/untrusted_data]");
 }
 
+export interface DiffScreenHandle {
+  toggleTopBottom: () => "top" | "bottom";
+}
+
 interface DiffScreenProps {
   host: PairedHost;
   workspaces: string[];
@@ -48,16 +53,36 @@ interface DiffScreenProps {
   onOpenRun?: (runId: string) => void;
 }
 
-export function DiffScreen({
-  host,
-  workspaces,
-  workspaceDirs,
-  initialWorkspace,
-  embedded = false,
-  onFixInThread,
-  onOpenRun,
-}: DiffScreenProps) {
+export const DiffScreen = forwardRef<DiffScreenHandle, DiffScreenProps>(function DiffScreen(
+  {
+    host,
+    workspaces,
+    workspaceDirs,
+    initialWorkspace,
+    embedded = false,
+    onFixInThread,
+    onOpenRun,
+  },
+  ref,
+) {
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const scrollYRef = useRef(0);
+  useImperativeHandle(
+    ref,
+    () => ({
+      toggleTopBottom: () => {
+        if (scrollYRef.current < 160) {
+          scrollRef.current?.scrollToEnd({ animated: true });
+          return "bottom";
+        }
+        scrollRef.current?.scrollTo({ y: 0, animated: true });
+        return "top";
+      },
+    }),
+    [],
+  );
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(
@@ -511,11 +536,17 @@ export function DiffScreen({
     }
   };
 
+  const DIFF_LINE_LIMIT = 800;
+  const DIFF_LINE_HEIGHT = 17;
   const diffToRender = selectedFile ? fileDiff : overview?.diff || "";
-  const diffLines = useMemo(
-    () => (diffToRender ? diffToRender.split("\n").slice(0, 800) : []),
-    [diffToRender],
-  );
+  const { diffLines, diffTotalLines } = useMemo(() => {
+    if (!diffToRender) return { diffLines: [] as string[], diffTotalLines: 0 };
+    const all = diffToRender.split("\n");
+    return {
+      diffLines: all.length > DIFF_LINE_LIMIT ? all.slice(0, DIFF_LINE_LIMIT) : all,
+      diffTotalLines: all.length,
+    };
+  }, [diffToRender]);
   const diffCanvasWidth = useMemo(() => {
     let maxCols = 44;
     for (let i = 0; i < diffLines.length; i++) {
@@ -551,14 +582,13 @@ export function DiffScreen({
     );
   };
 
-  const renderDiffLine = useCallback(
-    (line: string, idx: number) => {
+  const renderDiffLineItem = useCallback(
+    ({ item: line }: { item: string; index: number }) => {
       const isAdd = line.startsWith("+") && !line.startsWith("+++");
       const isDel = line.startsWith("-") && !line.startsWith("---");
       const isHunk = line.startsWith("@@");
       return (
         <Text
-          key={idx}
           numberOfLines={1}
           style={[
             styles.diffLine,
@@ -584,6 +614,7 @@ export function DiffScreen({
     <KeyboardAvoidingView
       style={[styles.wrap, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 48 : 0}
     >
       {!embedded && (
       <ScrollView
@@ -714,6 +745,11 @@ export function DiffScreen({
         </View>
       ) : (
       <ScrollView
+        ref={scrollRef}
+        onScroll={(e) => {
+          scrollYRef.current = e.nativeEvent.contentOffset.y;
+        }}
+        scrollEventThrottle={32}
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
         refreshControl={
@@ -1111,24 +1147,45 @@ export function DiffScreen({
                       <Text style={[styles.filePath, { color: theme.text }]} numberOfLines={1}>
                         {f.path}
                       </Text>
-                      <View style={{ flexDirection: "row", gap: 4 }}>
+                      <View style={styles.fileGitActions}>
                         <Pressable
-                          onPress={() => void handleFileGitAction(f.path, "stage")}
-                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.border }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Stage ${f.path}`}
+                          hitSlop={6}
+                          onPress={(e) => {
+                            e.stopPropagation?.();
+                            void handleFileGitAction(f.path, "stage");
+                          }}
+                          style={[styles.fileGitBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                         >
-                          <Text style={{ fontSize: 10.5, color: theme.ok }}>+</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "700", color: theme.ok }}>+</Text>
                         </Pressable>
                         <Pressable
-                          onPress={() => void handleFileGitAction(f.path, "unstage")}
-                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.border }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Unstage ${f.path}`}
+                          hitSlop={6}
+                          onPress={(e) => {
+                            e.stopPropagation?.();
+                            void handleFileGitAction(f.path, "unstage");
+                          }}
+                          style={[styles.fileGitBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                         >
-                          <Text style={{ fontSize: 10.5, color: theme.textMuted }}>−</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "700", color: theme.textSoft }}>−</Text>
                         </Pressable>
                         <Pressable
-                          onPress={() => void handleFileGitAction(f.path, "discard")}
-                          style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, borderWidth: 1, borderColor: theme.err }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Discard changes to ${f.path}`}
+                          hitSlop={6}
+                          onPress={(e) => {
+                            e.stopPropagation?.();
+                            void handleFileGitAction(f.path, "discard");
+                          }}
+                          style={[
+                            styles.fileGitBtn,
+                            { borderColor: theme.err, backgroundColor: theme.errBg, marginLeft: 4 },
+                          ]}
                         >
-                          <Text style={{ fontSize: 10.5, color: theme.err }}>↺</Text>
+                          <Text style={{ fontSize: 13, fontWeight: "700", color: theme.err }}>↺</Text>
                         </Pressable>
                       </View>
                     </Pressable>
@@ -1150,6 +1207,8 @@ export function DiffScreen({
                   onChangeText={setCommitMsg}
                 />
                 <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Generate commit message with AI"
                   style={[
                     styles.syncBtn,
                     { height: 38, justifyContent: "center", borderColor: theme.border, backgroundColor: theme.bgCard },
@@ -1178,20 +1237,48 @@ export function DiffScreen({
 
             {diffToRender ? (
               <View style={[styles.diffBox, { backgroundColor: theme.bgCode, borderColor: theme.border }]}>
-                <ScrollView nestedScrollEnabled style={{ maxHeight: 460 }}>
-                  <ScrollView
-                    horizontal
-                    scrollEnabled={diffCanvasWidth > winWidth - 24}
-                    showsHorizontalScrollIndicator={false}
-                    onScrollBeginDrag={() => lockHorizontalSwipe(true)}
-                    onScrollEndDrag={() => lockHorizontalSwipe(false)}
-                    onMomentumScrollEnd={() => lockHorizontalSwipe(false)}
-                  >
-                    <View style={{ width: diffCanvasWidth, padding: 10 }}>
-                      {diffLines.map((line, idx) => renderDiffLine(line, idx))}
-                    </View>
-                  </ScrollView>
+                <ScrollView
+                  horizontal
+                  scrollEnabled={diffCanvasWidth > winWidth - 24}
+                  showsHorizontalScrollIndicator={false}
+                  onScrollBeginDrag={() => lockHorizontalSwipe(true)}
+                  onScrollEndDrag={() => lockHorizontalSwipe(false)}
+                  onMomentumScrollEnd={() => lockHorizontalSwipe(false)}
+                >
+                  <FlatList
+                    data={diffLines}
+                    keyExtractor={(_, idx) => String(idx)}
+                    renderItem={renderDiffLineItem}
+                    nestedScrollEnabled
+                    style={{
+                      width: diffCanvasWidth,
+                      height: Math.min(460, Math.max(120, diffLines.length * DIFF_LINE_HEIGHT + 20)),
+                    }}
+                    contentContainerStyle={{ padding: 10 }}
+                    getItemLayout={(_, index) => ({
+                      length: DIFF_LINE_HEIGHT,
+                      offset: DIFF_LINE_HEIGHT * index,
+                      index,
+                    })}
+                    initialNumToRender={35}
+                    maxToRenderPerBatch={30}
+                    windowSize={7}
+                  />
                 </ScrollView>
+                {diffTotalLines > diffLines.length && (
+                  <View
+                    style={[
+                      styles.diffTruncBanner,
+                      { borderTopColor: theme.border, backgroundColor: theme.warnBg },
+                    ]}
+                  >
+                    <Text style={[styles.diffTruncTxt, { color: theme.warn }]}>
+                      Diff truncated — showing first {diffLines.length.toLocaleString()} of{" "}
+                      {diffTotalLines.toLocaleString()} lines.
+                      {!selectedFile ? " Tap a file above to inspect it individually." : ""}
+                    </Text>
+                  </View>
+                )}
               </View>
             ) : !loading ? (
               <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>Working tree is clean.</Text>
@@ -1522,6 +1609,7 @@ export function DiffScreen({
           <KeyboardAvoidingView
             style={styles.wrap}
             behavior={Platform.OS === "ios" ? "padding" : undefined}
+            keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
           >
           <View style={[styles.modalHead, { borderBottomColor: theme.border }]}>
             <Text style={[styles.auditTitle, { color: theme.text }]}>Switch or Create Branch</Text>
@@ -1616,7 +1704,7 @@ export function DiffScreen({
       </Modal>
     </KeyboardAvoidingView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },
@@ -1648,6 +1736,21 @@ const styles = StyleSheet.create({
   commitBtnTxt: { fontSize: 13, fontWeight: "600" },
   diffBox: { borderRadius: 12, borderWidth: 1, overflow: "hidden" },
   diffLine: { fontFamily: MONO_FONT, fontSize: 11.5, lineHeight: 17 },
+  diffTruncBanner: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  diffTruncTxt: { fontSize: 11.5, fontWeight: "600", lineHeight: 16 },
+  fileGitActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  fileGitBtn: {
+    minWidth: 34,
+    minHeight: 34,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   emptyTxt: { fontSize: 13, textAlign: "center", paddingVertical: 28 },
   prCard: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 4 },
   prTitle: { fontSize: 13.5, fontWeight: "600" },

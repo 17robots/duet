@@ -16,6 +16,7 @@
   --text-muted: #8b909c;
   --text-dim: #787d8a;
   --accent: #7dd3fc;
+  --accent-fg: #0b0d12;
   --accent-indigo: #a5b4fc;
   --ok: #34d399;
   --warn: #fbbf24;
@@ -246,7 +247,12 @@ select {
   display: grid;
   grid-template-rows: 1fr;
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
   overflow: hidden;
   background: var(--canvas);
 }

@@ -296,6 +296,10 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           return (
             <Pressable
               key={m}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={`Safety mode: ${localOnly ? `${m}, local host only` : m}`}
+              accessibilityState={{ selected: active }}
               onPress={() => {
                 if (localOnly && !active) {
                   Alert.alert(
@@ -309,20 +313,24 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
               style={[
                 styles.ctrlBtn,
                 {
-                  height: 26,
+                  minHeight: 34,
+                  minWidth: 56,
                   opacity: localOnly && !active ? 0.5 : 1,
                   borderColor: active ? theme.accent : theme.border,
                   backgroundColor: active ? theme.accentBg : theme.bgElevated,
                 },
               ]}
             >
-              <Text style={[styles.ctrlTxt, { fontSize: 11, color: active ? theme.accent : theme.textMuted }]}>
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: active ? theme.accent : theme.textMuted }]}>
                 {localOnly ? `${m} (local)` : m}
               </Text>
             </Pressable>
           );
         })}
         <Pressable
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={status?.halted ? "Emergency halt active, resume on host" : "Trigger Emergency HALT"}
           onPress={() => {
             if (status?.halted) {
               Alert.alert(
@@ -347,13 +355,16 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           style={[
             styles.ctrlBtn,
             {
-              height: 26,
+              minHeight: 36,
+              minWidth: 74,
+              paddingHorizontal: 13,
+              marginHorizontal: 2,
               borderColor: status?.halted ? theme.warn : theme.err,
               backgroundColor: status?.halted ? theme.warnBg : theme.errBg,
             },
           ]}
         >
-          <Text style={[styles.ctrlTxt, { fontSize: 11, color: status?.halted ? theme.warn : theme.err, fontWeight: "700" }]}>
+          <Text style={[styles.ctrlTxt, { fontSize: 12, color: status?.halted ? theme.warn : theme.err, fontWeight: "700" }]}>
             {status?.halted ? "HALTED (resume on host)" : "■ HALT"}
           </Text>
         </Pressable>
@@ -367,33 +378,42 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         ).map((tm) => (
           <Pressable
             key={tm.id}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Tap mode: ${tm.label}`}
+            accessibilityState={{ selected: tapMode === tm.id }}
             onPress={() => setTapMode(tm.id)}
             style={[
               styles.ctrlBtn,
               {
-                height: 26,
+                minHeight: 34,
+                minWidth: 58,
                 borderColor: tapMode === tm.id ? theme.accent : theme.border,
                 backgroundColor: tapMode === tm.id ? theme.accentBg : theme.bgElevated,
               },
             ]}
           >
-            <Text style={[styles.ctrlTxt, { fontSize: 11, color: tapMode === tm.id ? theme.accent : theme.textSoft }]}>
+            <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: tapMode === tm.id ? theme.accent : theme.textSoft }]}>
               {tm.label}
             </Text>
           </Pressable>
         ))}
         <Pressable
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel={controlsOpen ? "Hide keyboard controls" : "Show keyboard controls"}
+          accessibilityState={{ expanded: controlsOpen }}
           onPress={() => setControlsOpen((v) => !v)}
           style={[
             styles.ctrlBtn,
             {
-              height: 26,
+              minHeight: 34,
               borderColor: controlsOpen ? theme.accent : theme.border,
               backgroundColor: controlsOpen ? theme.accentBg : theme.bgElevated,
             },
           ]}
         >
-          <Text style={[styles.ctrlTxt, { fontSize: 11, color: controlsOpen ? theme.accent : theme.textSoft }]}>
+          <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: controlsOpen ? theme.accent : theme.textSoft }]}>
             ⌨ Controls {controlsOpen ? "▾" : "▸"}
           </Text>
         </Pressable>
@@ -424,31 +444,46 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
             {["Return", "Escape", "Tab", "BackSpace", "ctrl+c", "ctrl+v", "alt+F4"].map((k) => (
               <Pressable
                 key={k}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`Send key ${k}`}
                 onPress={() => void runComputerAction({ action: "key", key: k })}
-                style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                style={[styles.ctrlBtn, { minHeight: 34, minWidth: 44, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
               >
-                <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>{k}</Text>
+                <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>{k}</Text>
               </Pressable>
             ))}
             <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Scroll up on host"
               onPress={() => void runComputerAction({ action: "scroll", delta_y: -360 })}
-              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
             >
-              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Scroll ↑</Text>
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>Scroll ↑</Text>
             </Pressable>
             <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Scroll down on host"
               onPress={() => void runComputerAction({ action: "scroll", delta_y: 360 })}
-              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
             >
-              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Scroll ↓</Text>
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>Scroll ↓</Text>
             </Pressable>
             <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Get host clipboard"
               onPress={() => void runComputerAction({ action: "clipboard_get", capture_after: false })}
-              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
             >
-              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Get Clip</Text>
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>Get Clip</Text>
             </Pressable>
             <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Send mobile clipboard to host"
               onPress={() =>
                 void Clipboard.getStringAsync()
                   .then((t) => {
@@ -458,9 +493,9 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
                     if (mountedRef.current) setErrMsg("Could not read mobile clipboard");
                   })
               }
-              style={[styles.ctrlBtn, { height: 28, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+              style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
             >
-              <Text style={[styles.ctrlTxt, { fontSize: 11, color: theme.textSoft }]}>Send Clip</Text>
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>Send Clip</Text>
             </Pressable>
           </ScrollView>
           {targetWinId > 0 && (

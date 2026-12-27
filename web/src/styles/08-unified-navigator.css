@@ -205,8 +205,8 @@
 /* Floating minimal corner button when Navigator is hidden (mouse & mobile access) */
 .nav-float-trigger {
   position: fixed;
-  top: 8px;
-  left: 10px;
+  top: calc(env(safe-area-inset-top, 0px) + 8px);
+  left: calc(env(safe-area-inset-left, 0px) + 10px);
   z-index: 65;
   display: inline-flex;
   align-items: center;
@@ -232,15 +232,19 @@
 /* Reserve top-left breathing room for floating ☰/⊞ trigger only on leftmost column / Zen view
    (mobile < 768px applies padding-left to all full-width columns below) */
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .tp-header,
+.strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .t3-term-bar,
 .strip-stage:not(.nav-pinned) .ws-strip > .strip-col:first-child .cu-head,
 .strip-stage:not(.nav-pinned) .strip-col.zen-column .tp-header,
+.strip-stage:not(.nav-pinned) .strip-col.zen-column .t3-term-bar,
 .strip-stage:not(.nav-pinned) .strip-col.zen-column .cu-head {
   padding-left: 74px;
 }
 
 .strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .tp-header,
+.strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .t3-term-bar,
 .strip-stage:not(.nav-pinned).has-float-badge .ws-strip > .strip-col:first-child .cu-head,
 .strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .tp-header,
+.strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .t3-term-bar,
 .strip-stage:not(.nav-pinned).has-float-badge .strip-col.zen-column .cu-head {
   padding-left: 94px;
 }
@@ -1707,8 +1711,22 @@
 
 .edge-spawn-item.active {
   background: var(--accent);
-  color: var(--accent-ink, #09090b);
+  color: var(--accent-fg, var(--accent-ink, #09090b));
   font-weight: 600;
+}
+
+/* Keep floating navigator trigger clearly visible & touch-friendly on touch devices */
+@media (hover: none), (max-width: 768px) {
+  .nav-float-trigger {
+    opacity: 0.94;
+    padding: 3px;
+  }
+
+  .nav-float-btn {
+    min-width: 34px;
+    height: 32px;
+    padding: 0 8px;
+  }
 }
 
 /* === RESPONSIVE MOBILE WEB (< 768px) === */
@@ -1766,10 +1784,18 @@
     scroll-snap-type: x mandatory;
   }
 
-  /* Keep 390px mobile web thread header crisp and collision-free */
-  .tp-header {
-    padding-left: 72px !important;
+  /* Keep 375-390px mobile web pane headers crisp and collision-free with touch-sized trigger */
+  .tp-header,
+  .t3-term-bar,
+  .cu-head {
+    padding-left: 92px !important;
     gap: 6px;
+  }
+
+  .strip-stage.has-float-badge .tp-header,
+  .strip-stage.has-float-badge .t3-term-bar,
+  .strip-stage.has-float-badge .cu-head {
+    padding-left: 114px !important;
   }
 
   .tp-header-left {
@@ -1783,6 +1809,64 @@
   .tp-header .turns-outline-btn,
   .tp-header .proj-tag {
     display: none !important;
+  }
+
+  /* Prevent iOS Safari auto-zoom on focus (requires >= 16px font-size) */
+  .tp-input,
+  .gate-input,
+  .ot-search-input,
+  .files-filter,
+  .palette-input,
+  .import-search,
+  .import-input,
+  .import-textarea,
+  .settings-input,
+  .nav-ov-search-input,
+  .nav-ov-cmd-input,
+  .prompt-text-input,
+  .prompt-textarea,
+  .cu-composer-input,
+  .cu-tray-input,
+  .sys-prompt-textarea {
+    font-size: 16px !important;
+  }
+
+  /* Wrap composer toolbar gracefully at 375-390px without clipping Send or Voice */
+  .tp-composer-foot {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .tp-composer-wrap {
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Tuck floating minimap out of composer collision zone on narrow mobile screens */
+  .floating-minimap {
+    top: calc(env(safe-area-inset-top, 0px) + 46px);
+    bottom: auto;
+    padding: 2px 7px;
+    opacity: 0.42;
+  }
+
+  /* Collapse multi-column splits cleanly on narrow mobile screens */
+  .files-split,
+  .diff-split-row,
+  .lab-split,
+  .conn-form-row2,
+  .conn-form-row3 {
+    grid-template-columns: 1fr !important;
+  }
+
+  .files-tree-rail {
+    max-height: 34vh;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .diff-split-cell.right {
+    border-left: none;
+    border-top: 1px dashed var(--border);
   }
 }
 
@@ -1957,4 +2041,16 @@
   color: var(--text-dim);
   white-space: nowrap;
   user-select: none;
+}
+
+/* Crisp keyboard focus rings where outline: none is used for pointer styling */
+.nav-ov-search-input:focus-visible,
+.nav-ws-rename-input:focus-visible,
+.nav-run-rename-input:focus-visible,
+.nav-ov-cmd-input:focus-visible,
+.nav-float-btn:focus-visible,
+.nav-icon-btn:focus-visible,
+.nav-item:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 1px;
 }

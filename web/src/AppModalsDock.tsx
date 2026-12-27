@@ -509,27 +509,31 @@ export function AppModalsDock() {
         {(t) => (
           <div
             class={`toast glass-toast ${t().onClick ? "clickable" : ""}`}
-            role={t().onClick ? "button" : undefined}
-            tabindex={t().onClick ? 0 : undefined}
-            onClick={() => {
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            onClick={(e) => {
+              if ((e.target as Element | null)?.closest("button")) return;
               const fn = t().onClick;
               if (!fn) return;
               app.setToastState(null);
               fn();
             }}
-            onKeyDown={(e) => {
-              if (!t().onClick) return;
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                const fn = t().onClick;
-                app.setToastState(null);
-                fn?.();
-              }
-            }}
           >
             <span>{t().text}</span>
-            <Show when={t().onClick && t().actionLabel}>
-              <span class="toast-undo-btn">{t().actionLabel}</span>
+            <Show when={t().onClick}>
+              <button
+                type="button"
+                class="toast-undo-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const fn = t().onClick;
+                  app.setToastState(null);
+                  fn?.();
+                }}
+              >
+                {t().actionLabel || "Open"}
+              </button>
             </Show>
             <Show when={t().onUndo}>
               <button

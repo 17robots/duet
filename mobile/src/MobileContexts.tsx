@@ -54,6 +54,9 @@ export interface MobileActionsContextValue {
   openConnect: () => void;
   openPalette: () => void;
   openOverview: () => void;
+  openTabSwitcher: () => void;
+  jumpNextWaiting: () => void;
+  goHome: () => void;
   openHomeBoard: () => void;
   toggleHomeViewMode: () => void;
   openControls: (tab: ControlsTab) => void;
@@ -96,7 +99,9 @@ export interface MobileActionsContextValue {
   startRace: (payload: StartRacePayload) => Promise<void>;
   verifyRace: (gid: string) => void;
   adoptRaceWinner: (gid: string, winnerRunId: string) => void;
-  toggleParkRun: (runId: string) => void;
+  settleRun: (run: RunRecord) => void;
+  approveRun: (run: RunRecord) => void | Promise<void>;
+  pingPongLastTarget: () => boolean;
   toggleUnread: (runId: string) => void;
   snoozeRun: (runId: string, durationMins: number) => void | Promise<void>;
   wakeRun: (runId: string) => void | Promise<void>;

@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi } from "./api";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
@@ -27,6 +28,7 @@ export function DeviceScreen({
   onSendToChat?: (prompt: string) => void;
 }) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(theme), [theme]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [avds, setAvds] = useState<string[]>([]);
@@ -189,6 +191,7 @@ export function DeviceScreen({
     <KeyboardAvoidingView
       style={s.wrap}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 48 : 0}
     >
       <ScrollView
         horizontal

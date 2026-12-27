@@ -13,6 +13,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi } from "./api";
 import { ConnectionsImportPanel } from "./ConnectionsImportPanel";
 import { DiagnosticsPanel } from "./DiagnosticsPanel";
@@ -23,7 +24,12 @@ import {
   type ReadingDensity,
   useTheme,
 } from "./theme";
-import { ChipPill, SheetHeader } from "./ui";
+import {
+  deferModal,
+  pressStyle,
+  PulseDot,
+  SheetHeader,
+} from "./ui";
 import { UsagePanel } from "./UsagePanel";
 import { WorkflowsPanel } from "./WorkflowsPanel";
 import {
@@ -36,40 +42,198 @@ import {
   type ScheduleRecord,
 } from "./types";
 
-export type ControlsTab = "controls" | "workflows" | "connections" | "usage" | "diagnostics" | "vault";
+export type ControlsTab =
+  | "controls"
+  | "workflows"
+  | "connections"
+  | "usage"
+  | "diagnostics"
+  | "vault"
+  | "advanced";
 
 interface ControlsModalProps {
   host: PairedHost;
+  connected?: boolean;
   workspace: string;
   activeRuns: RunRecord[];
   initialTab?: ControlsTab;
+  homeViewMode?: "strip" | "board";
+  onSetHomeViewMode?: (mode: "strip" | "board") => void;
+  showTopTabStrip?: boolean;
+  onToggleTopTabStrip?: (next: boolean) => void;
+  onOpenConnect?: () => void;
   onClose: () => void;
   onBroadcastDone: (count: number) => void;
   onRunTriggered: (runId: string) => void;
   onImported?: () => void;
 }
 
-const TAB_ITEMS: ReadonlyArray<{ id: ControlsTab; label: string; title: string }> = [
-  { id: "controls", label: "Settings", title: "Settings & Controls" },
-  { id: "workflows", label: "Workflows", title: "Workflows & Schedules" },
-  { id: "connections", label: "Import & MCP", title: "Import, CLIs & MCP" },
-  { id: "usage", label: "Usage", title: "Usage & Analytics" },
-  { id: "diagnostics", label: "Health", title: "Diagnostics & Storage" },
-  { id: "vault", label: "Secrets", title: "Secrets Vault" },
+const SCREEN_TITLES: Record<ControlsTab, string> = {
+  controls: "Settings",
+  workflows: "Workflows & Schedules",
+  connections: "Import, CLIs & MCP",
+  usage: "Usage & Quotas",
+  diagnostics: "Diagnostics & Storage",
+  vault: "Secrets Vault",
+  advanced: "Budgets, VCS & Broadcast",
+};
+
+const POLICIES: ReadonlyArray<{ id: PermissionPolicy; label: string; hint: string }> = [
+  { id: "read_only", label: "Read-only", hint: "Explore only, no edits" },
+  { id: "ask", label: "Ask", hint: "Prompt on edits & shell" },
+  { id: "accept_edits", label: "Accept Edits", hint: "Auto edits, ask shell" },
+  { id: "full_auto", label: "Full Auto", hint: "Skip checks (guard on)" },
 ];
 
-const POLICIES: Array<{ id: PermissionPolicy; label: string; hint: string }> = [
-  { id: "read_only", label: "Read-only", hint: "Safe exploration only" },
-  { id: "ask", label: "Ask", hint: "Prompt before edits & shell" },
-  { id: "accept_edits", label: "Accept Edits", hint: "Auto-approve edits, ask on shell" },
-  { id: "full_auto", label: "Full Auto", hint: "Skip checks (guard still protects)" },
+const EFFORT_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: "", label: "Auto" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Med" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
 ];
+
+function SegmentedBar<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: ReadonlyArray<{ id: T; label: string }>;
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  const { theme } = useTheme();
+  return (
+    <View
+      style={[
+        styles.segTrack,
+        { backgroundColor: theme.bgElevated, borderColor: theme.border },
+      ]}
+    >
+      {options.map((opt) => {
+        const active = value === opt.id;
+        return (
+          <Pressable
+            key={opt.id || "__empty"}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            style={({ pressed }) => [
+              styles.segBtn,
+              active && {
+                backgroundColor: theme.bgCard,
+                borderColor: theme.borderStrong,
+              },
+              pressStyle(pressed, 0.96),
+            ]}
+            onPress={() => {
+              if (opt.id === value) return;
+              void Haptics.selectionAsync();
+              onChange(opt.id);
+            }}
+          >
+            <Text
+              style={[
+                styles.segTxt,
+                {
+                  color: active ? theme.text : theme.textMuted,
+                  fontWeight: active ? "700" : "500",
+                },
+              ]}
+              numberOfLines={1}
+            >
+              {opt.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function SettingsNavRow({
+  glyph,
+  label,
+  sub,
+  badge,
+  badgeTone,
+  first,
+  onPress,
+}: {
+  glyph: string;
+  label: string;
+  sub: string;
+  badge?: string;
+  badgeTone?: "accent" | "warn";
+  first?: boolean;
+  onPress: () => void;
+}) {
+  const { theme } = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      style={({ pressed }) => [
+        styles.navRow,
+        !first && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+        pressed && { backgroundColor: theme.bgElevated },
+      ]}
+      onPress={() => {
+        void Haptics.selectionAsync();
+        onPress();
+      }}
+    >
+      <View
+        style={[
+          styles.navIconTile,
+          { backgroundColor: theme.bgElevated, borderColor: theme.border },
+        ]}
+      >
+        <Text style={[styles.navIconTxt, { color: theme.textSoft }]}>{glyph}</Text>
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+          {label}
+        </Text>
+        <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+          {sub}
+        </Text>
+      </View>
+      {badge ? (
+        <View
+          style={[
+            styles.navBadge,
+            {
+              backgroundColor: badgeTone === "warn" ? theme.warnBg : theme.accentBg,
+              borderColor: badgeTone === "warn" ? theme.warn : theme.accentBorder,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.navBadgeTxt,
+              { color: badgeTone === "warn" ? theme.warn : theme.accent },
+            ]}
+          >
+            {badge}
+          </Text>
+        </View>
+      ) : null}
+      <Text style={[styles.navChevron, { color: theme.textDim }]}>›</Text>
+    </Pressable>
+  );
+}
 
 export function ControlsModal({
   host,
+  connected = true,
   workspace,
   activeRuns,
   initialTab = "controls",
+  homeViewMode = "strip",
+  onSetHomeViewMode,
+  showTopTabStrip = false,
+  onToggleTopTabStrip,
+  onOpenConnect,
   onClose,
   onBroadcastDone,
   onRunTriggered,
@@ -84,10 +248,12 @@ export function ControlsModal({
     toolVisibility,
     setToolVisibility,
   } = useTheme();
+  const insets = useSafeAreaInsets();
   const [activeTab, setActiveTab] = useState<ControlsTab>(initialTab);
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<MobileAppSettings | null>(null);
@@ -114,12 +280,22 @@ export function ControlsModal({
   settingsRef.current = settings;
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingPatchesRef = useRef(0);
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
     };
+  }, []);
+
+  const flashStatus = useCallback((msg: string) => {
+    setStatusMsg(msg);
+    if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
+    statusTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setStatusMsg("");
+    }, 2400);
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -151,7 +327,7 @@ export function ControlsModal({
 
   useEffect(() => {
     const hostKey = `${host.id}:${host.activeUrl}`;
-    if (activeTab === "controls" && loadedHostKeyRef.current !== hostKey) {
+    if ((activeTab === "controls" || activeTab === "advanced") && loadedHostKeyRef.current !== hostKey) {
       void loadAll();
     }
   }, [activeTab, host.id, host.activeUrl, loadAll]);
@@ -166,7 +342,6 @@ export function ControlsModal({
       setSettings((cur) => (cur ? { ...cur, ...patch } : next));
       pendingPatchesRef.current += 1;
       setSaving(true);
-      setStatusMsg("");
       try {
         const saved = await duetApi.saveSettings(host, next);
         if (!mountedRef.current) return;
@@ -180,12 +355,12 @@ export function ControlsModal({
           if ("system_prompt" in patch) setSysPromptDraft(String(saved.system_prompt || ""));
         }
         void Haptics.selectionAsync();
-        setStatusMsg("Saved host settings");
+        flashStatus("Saved");
       } catch (e: unknown) {
         if (!mountedRef.current) return;
         settingsRef.current = prev;
         setSettings(prev);
-        setStatusMsg(e instanceof Error ? e.message : "Failed to save settings");
+        flashStatus(e instanceof Error ? e.message : "Failed to save settings");
       } finally {
         pendingPatchesRef.current = Math.max(0, pendingPatchesRef.current - 1);
         if (mountedRef.current && pendingPatchesRef.current === 0) {
@@ -196,6 +371,9 @@ export function ControlsModal({
     patchQueueRef.current = run.catch(() => {});
     return run;
   };
+
+  const curPolicy: PermissionPolicy = settings?.permission_policy || "accept_edits";
+  const curGuard = settings?.dangerous_cmd_guard ?? true;
 
   const requestPolicyChange = (policy: PermissionPolicy) => {
     if (policy === curPolicy) return;
@@ -265,7 +443,7 @@ export function ControlsModal({
       if (newId) onRunTriggered(newId);
       onClose();
     } catch (e: unknown) {
-      setStatusMsg(e instanceof Error ? e.message : "Failed to run schedule");
+      flashStatus(e instanceof Error ? e.message : "Failed to run schedule");
     } finally {
       setRunningSchedId("");
     }
@@ -281,7 +459,6 @@ export function ControlsModal({
     const text = broadcastPrompt.trim();
     if (!text || wsTargets.length === 0 || broadcasting) return;
     setBroadcasting(true);
-    setStatusMsg("");
     try {
       let okCount = 0;
       let lastErr = "";
@@ -296,7 +473,7 @@ export function ControlsModal({
       if (!mountedRef.current) return;
       if (okCount === 0) {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-        setStatusMsg(lastErr || "Broadcast failed — could not reach active threads");
+        flashStatus(lastErr || "Broadcast failed — could not reach active threads");
         return;
       }
       setBroadcastPrompt("");
@@ -308,42 +485,81 @@ export function ControlsModal({
     }
   };
 
-  const curPolicy: PermissionPolicy = settings?.permission_policy || "accept_edits";
-  const curGuard = settings?.dangerous_cmd_guard ?? true;
+  const cleanHostUrl = (host.activeUrl || "").replace(/^https?:\/\//i, "").replace(/\/$/, "");
+  const activeAllowlistCount = (auditData.allowlists ?? []).length;
+  const activeScheduleCount = schedules.filter((s) => s.enabled).length;
+  const isSubScreen = activeTab !== "controls";
 
   return (
     <KeyboardAvoidingView
       style={[styles.root, { backgroundColor: theme.bg }]}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
-      <SheetHeader
-        title={TAB_ITEMS.find((t) => t.id === activeTab)?.title ?? "Settings & Controls"}
-        subtitle={`${host.name} · ${workspace === "home" ? "Home" : `/${workspace}`}`}
-        onClose={onClose}
-        rightExtra={saving ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
-        style={{ paddingVertical: 12 }}
-      />
+      {/* Clean Header: Root Settings OR Sub-Screen with ‹ Settings Back */}
+      {isSubScreen ? (
+        <View
+          style={[
+            styles.subHeader,
+            { borderBottomColor: theme.border, backgroundColor: theme.bg },
+          ]}
+        >
+          <Pressable
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Back to Settings"
+            style={({ pressed }) => [styles.backBtn, pressStyle(pressed, 0.92)]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setActiveTab("controls");
+            }}
+          >
+            <Text style={[styles.backChevron, { color: theme.accent }]}>‹</Text>
+            <Text style={[styles.backTxt, { color: theme.accent }]}>Settings</Text>
+          </Pressable>
+          <Text style={[styles.subHeaderTitle, { color: theme.text }]} numberOfLines={1}>
+            {SCREEN_TITLES[activeTab]}
+          </Text>
+          <View style={styles.subHeaderRight}>
+            {saving && <ActivityIndicator size="small" color={theme.accent} />}
+            <Pressable
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Close settings"
+              style={({ pressed }) => [
+                styles.donePill,
+                { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                pressStyle(pressed, 0.92),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onClose();
+              }}
+            >
+              <Text style={[styles.donePillTxt, { color: theme.textSoft }]}>Done</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : (
+        <SheetHeader
+          title="Settings"
+          subtitle={`${host.name} · ${workspace === "home" ? "Home" : `/${workspace}`}`}
+          onClose={onClose}
+          rightExtra={saving ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
+          style={{ paddingVertical: 12 }}
+        />
+      )}
 
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bg }}
-        contentContainerStyle={{ flexDirection: "row", gap: 6, paddingHorizontal: 12, paddingVertical: 8 }}
-      >
-        {TAB_ITEMS.map((t) => (
-          <ChipPill
-            key={t.id}
-            label={t.label}
-            active={activeTab === t.id}
-            haptic
-            style={[
-              { borderRadius: 8, paddingHorizontal: 12 },
-              activeTab !== t.id && { backgroundColor: theme.bgCard },
-            ]}
-            onPress={() => setActiveTab(t.id)}
-          />
-        ))}
-      </ScrollView>
+      {statusMsg ? (
+        <View
+          style={[
+            styles.banner,
+            { backgroundColor: theme.accentBg, borderBottomColor: theme.border },
+          ]}
+        >
+          <Text style={[styles.bannerTxt, { color: theme.accent }]}>{statusMsg}</Text>
+        </View>
+      ) : null}
 
       {activeTab === "usage" ? (
         <UsagePanel host={host} />
@@ -360,107 +576,675 @@ export function ControlsModal({
         />
       ) : activeTab === "connections" ? (
         <ConnectionsImportPanel host={host} onImported={onImported} />
-      ) : (
-        <>
-      {statusMsg ? (
-        <View style={[styles.banner, { backgroundColor: theme.accentBg, borderBottomColor: theme.border }]}>
-          <Text style={[styles.bannerTxt, { color: theme.accent }]}>{statusMsg}</Text>
-        </View>
-      ) : null}
+      ) : activeTab === "advanced" ? (
+        <ScrollView
+          contentContainerStyle={styles.body}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {loading && !settings ? (
+            <View style={styles.inlineLoad}>
+              <ActivityIndicator color={theme.accent} />
+            </View>
+          ) : (
+            <>
+              {/* VCS & Budgets */}
+              {settings && (
+                <>
+                  <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+                    VCS, BUDGETS &amp; SYSTEM PROMPT
+                  </Text>
+                  <View
+                    style={[
+                      styles.card,
+                      { backgroundColor: theme.bgCard, borderColor: theme.border },
+                    ]}
+                  >
+                    <View style={styles.fieldGroup}>
+                      <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                        Preferred VCS
+                      </Text>
+                      <SegmentedBar
+                        value={(settings.vcs_preferred || "auto") as "auto" | "jj" | "git"}
+                        options={[
+                          { id: "auto", label: "Auto" },
+                          { id: "jj", label: "Jujutsu (jj)" },
+                          { id: "git", label: "Git" },
+                        ]}
+                        onChange={(v) => void patchSettings({ vcs_preferred: v })}
+                      />
+                    </View>
 
-      {loading ? (
-        <View style={styles.center}>
-          <ActivityIndicator color={theme.accent} />
-        </View>
-      ) : (
-        <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-          {/* Section 0: Mobile Reading & Display */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>MOBILE READING &amp; DISPLAY</Text>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
-            <View>
-              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Theme</Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-                {MOBILE_THEME_LIST.map((t) => (
-                  <ChipPill
-                    key={t.id}
-                    label={t.name}
-                    active={themeId === t.id}
-                    size="sm"
-                    haptic
-                    style={{ borderRadius: 8, paddingVertical: 5 }}
-                    onPress={() => setThemeId(t.id)}
-                  />
+                    <View style={styles.fieldGroup}>
+                      <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                        VCS Base Ref
+                      </Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            backgroundColor: theme.bgInput,
+                            borderColor: theme.border,
+                            color: theme.text,
+                          },
+                        ]}
+                        placeholder="e.g. main"
+                        placeholderTextColor={theme.textDim}
+                        value={baseRefDraft}
+                        onChangeText={setBaseRefDraft}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                      />
+                    </View>
+
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <View style={[styles.fieldGroup, { flex: 1 }]}>
+                        <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                          Daily Limit (USD)
+                        </Text>
+                        <TextInput
+                          style={[
+                            styles.input,
+                            {
+                              backgroundColor: theme.bgInput,
+                              borderColor: theme.border,
+                              color: theme.text,
+                            },
+                          ]}
+                          placeholder="Unlimited"
+                          placeholderTextColor={theme.textDim}
+                          keyboardType="decimal-pad"
+                          value={dailyBudgetDraft}
+                          onChangeText={setDailyBudgetDraft}
+                        />
+                      </View>
+                      <View style={[styles.fieldGroup, { flex: 1 }]}>
+                        <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                          Thread Limit (USD)
+                        </Text>
+                        <TextInput
+                          style={[
+                            styles.input,
+                            {
+                              backgroundColor: theme.bgInput,
+                              borderColor: theme.border,
+                              color: theme.text,
+                            },
+                          ]}
+                          placeholder="Unlimited"
+                          placeholderTextColor={theme.textDim}
+                          keyboardType="decimal-pad"
+                          value={threadBudgetDraft}
+                          onChangeText={setThreadBudgetDraft}
+                        />
+                      </View>
+                    </View>
+
+                    <View style={styles.fieldGroup}>
+                      <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                        Global System Prompt
+                      </Text>
+                      <TextInput
+                        style={[
+                          styles.input,
+                          styles.inputMultiline,
+                          {
+                            backgroundColor: theme.bgInput,
+                            borderColor: theme.border,
+                            color: theme.text,
+                          },
+                        ]}
+                        placeholder="Optional instruction prepended to new threads…"
+                        placeholderTextColor={theme.textDim}
+                        multiline
+                        value={sysPromptDraft}
+                        onChangeText={setSysPromptDraft}
+                      />
+                    </View>
+
+                    {postHookDraft.trim().length > 0 && (
+                      <View style={styles.fieldGroup}>
+                        <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>
+                          Post-Edit Hook (read-only · configured on host)
+                        </Text>
+                        <Text
+                          style={[
+                            styles.readOnlyCode,
+                            {
+                              color: theme.textMuted,
+                              backgroundColor: theme.bgElevated,
+                              borderColor: theme.border,
+                            },
+                          ]}
+                          numberOfLines={2}
+                        >
+                          {postHookDraft}
+                        </Text>
+                      </View>
+                    )}
+
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.primaryBtn,
+                        { backgroundColor: theme.accent },
+                        pressStyle(pressed, 0.96),
+                      ]}
+                      onPress={() =>
+                        void patchSettings({
+                          daily_budget_usd: dailyBudgetDraft.trim(),
+                          thread_budget_usd: threadBudgetDraft.trim(),
+                          vcs_base_ref: baseRefDraft.trim(),
+                          system_prompt: sysPromptDraft.trim(),
+                        })
+                      }
+                    >
+                      <Text style={[styles.primaryBtnTxt, { color: theme.accentText }]}>
+                        Save Host Settings
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+
+              {/* Quick Broadcast */}
+              <View style={styles.secHeaderRow}>
+                <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0 }]}>
+                  QUICK BROADCAST ({wsTargets.length}{" "}
+                  {broadcastAllOpen
+                    ? "OPEN"
+                    : `IN ${workspace === "home" ? "HOME" : `/${workspace.toUpperCase()}`}`}
+                  )
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setBroadcastAllOpen((v) => !v);
+                  }}
+                  style={[
+                    styles.smallBtn,
+                    {
+                      borderColor: broadcastAllOpen ? theme.accent : theme.border,
+                      backgroundColor: theme.bgCard,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.smallBtnTxt,
+                      { color: broadcastAllOpen ? theme.accent : theme.textMuted },
+                    ]}
+                  >
+                    {broadcastAllOpen ? "All Workspaces" : "This Workspace"}
+                  </Text>
+                </Pressable>
+              </View>
+              <View
+                style={[
+                  styles.card,
+                  { backgroundColor: theme.bgCard, borderColor: theme.border },
+                ]}
+              >
+                <TextInput
+                  style={[
+                    styles.input,
+                    styles.inputMultiline,
+                    {
+                      backgroundColor: theme.bgInput,
+                      borderColor: theme.border,
+                      color: theme.text,
+                    },
+                  ]}
+                  placeholder={
+                    wsTargets.length > 0
+                      ? `Send one instruction to ${wsTargets.length} active thread${wsTargets.length === 1 ? "" : "s"}…`
+                      : "No active threads in this workspace"
+                  }
+                  placeholderTextColor={theme.textDim}
+                  multiline
+                  value={broadcastPrompt}
+                  onChangeText={setBroadcastPrompt}
+                  editable={wsTargets.length > 0}
+                />
+                <Pressable
+                  style={({ pressed }) => [
+                    styles.primaryBtn,
+                    {
+                      backgroundColor:
+                        broadcastPrompt.trim() && wsTargets.length > 0
+                          ? theme.accent
+                          : theme.bgElevated,
+                    },
+                    pressStyle(pressed, 0.96),
+                  ]}
+                  disabled={!broadcastPrompt.trim() || wsTargets.length === 0 || broadcasting}
+                  onPress={() => void sendBroadcast()}
+                >
+                  <Text
+                    style={[
+                      styles.primaryBtnTxt,
+                      {
+                        color:
+                          broadcastPrompt.trim() && wsTargets.length > 0
+                            ? theme.accentText
+                            : theme.textMuted,
+                      },
+                    ]}
+                  >
+                    {broadcasting
+                      ? "Broadcasting…"
+                      : `Send to ${wsTargets.length} thread${wsTargets.length === 1 ? "" : "s"} ↑`}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* Scheduled Jobs Quick Controls */}
+              {schedules.length > 0 && (
+                <>
+                  <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+                    SCHEDULED JOBS ({schedules.length})
+                  </Text>
+                  <View
+                    style={[
+                      styles.cardFlush,
+                      { backgroundColor: theme.bgCard, borderColor: theme.border },
+                    ]}
+                  >
+                    {schedules.map((s, idx) => (
+                      <View
+                        key={s.id}
+                        style={[
+                          styles.listRow,
+                          idx > 0 && {
+                            borderTopWidth: StyleSheet.hairlineWidth,
+                            borderTopColor: theme.border,
+                          },
+                        ]}
+                      >
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                            {s.name || s.prompt}
+                          </Text>
+                          <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                            /{s.workspace || "home"} · every {s.interval_mins}m ·{" "}
+                            {s.provider || "default"}
+                          </Text>
+                        </View>
+                        <Pressable
+                          style={[
+                            styles.smallBtn,
+                            { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                          ]}
+                          onPress={() => void toggleSched(s)}
+                        >
+                          <Text
+                            style={[
+                              styles.smallBtnTxt,
+                              { color: s.enabled ? theme.ok : theme.textMuted },
+                            ]}
+                          >
+                            {s.enabled ? "Active" : "Paused"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          style={[
+                            styles.smallBtn,
+                            {
+                              backgroundColor: theme.accentBg,
+                              borderColor: theme.accentBorder,
+                            },
+                          ]}
+                          disabled={runningSchedId === s.id}
+                          onPress={() => void runSchedNow(s)}
+                        >
+                          <Text style={[styles.smallBtnTxt, { color: theme.accent }]}>
+                            {runningSchedId === s.id ? "…" : "▶ Run"}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                </>
+              )}
+
+              {/* Approval Audit & Allowlists */}
+              <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+                APPROVAL ALLOWLISTS &amp; AUDIT ({activeAllowlistCount} ACTIVE)
+              </Text>
+              <View
+                style={[
+                  styles.cardFlush,
+                  { backgroundColor: theme.bgCard, borderColor: theme.border },
+                ]}
+              >
+                {activeAllowlistCount > 0 ? (
+                  (auditData.allowlists ?? []).map((al, idx) => (
+                    <View
+                      key={al.run_id}
+                      style={[
+                        styles.listRow,
+                        idx > 0 && {
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          borderTopColor: theme.border,
+                        },
+                      ]}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                          {al.run_id}
+                        </Text>
+                        <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                          Allowed: {(al.tools ?? []).join(", ")}
+                        </Text>
+                      </View>
+                      <Pressable
+                        style={[
+                          styles.smallBtn,
+                          { backgroundColor: theme.errBg, borderColor: theme.err },
+                        ]}
+                        onPress={() => {
+                          void duetApi
+                            .permissionsRevoke(host, al.run_id)
+                            .then(() => {
+                              void Haptics.selectionAsync();
+                              flashStatus(`Revoked allowlist for ${al.run_id}`);
+                              void loadAll();
+                            })
+                            .catch((e: unknown) => {
+                              flashStatus(
+                                e instanceof Error ? e.message : "Failed to revoke allowlist",
+                              );
+                            });
+                        }}
+                      >
+                        <Text style={[styles.smallBtnTxt, { color: theme.err }]}>Revoke</Text>
+                      </Pressable>
+                    </View>
+                  ))
+                ) : (
+                  <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
+                    No active per-thread tool allowlists.
+                  </Text>
+                )}
+                {(auditData.entries ?? []).slice(0, 8).map((ent, idx) => (
+                  <View
+                    key={`${ent.ts}-${idx}`}
+                    style={[
+                      styles.listRow,
+                      {
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: theme.border,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
+                        {ent.decision === "allow" ? "✓" : "✕"} {ent.tool}
+                      </Text>
+                      <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                        {ent.detail || ent.reason}
+                      </Text>
+                    </View>
+                  </View>
                 ))}
+              </View>
+            </>
+          )}
+        </ScrollView>
+      ) : (
+        /* === CLEAN ROOT SETTINGS HUB === */
+        <ScrollView
+          contentContainerStyle={styles.body}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {/* Connected Host Card */}
+          <Pressable
+            disabled={!onOpenConnect}
+            style={({ pressed }) => [
+              styles.hostCard,
+              { backgroundColor: theme.bgCard, borderColor: theme.border },
+              onOpenConnect && pressStyle(pressed, 0.985),
+            ]}
+            onPress={() => {
+              if (!onOpenConnect) return;
+              void Haptics.selectionAsync();
+              onClose();
+              deferModal(onOpenConnect);
+            }}
+          >
+            <View
+              style={[
+                styles.hostBadge,
+                {
+                  backgroundColor: connected ? theme.okBg : theme.warnBg,
+                  borderColor: connected ? theme.ok : theme.warn,
+                },
+              ]}
+            >
+              <PulseDot
+                color={connected ? theme.ok : theme.warn}
+                size={9}
+                active={!connected}
+              />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={[styles.hostName, { color: theme.text }]} numberOfLines={1}>
+                {host.name}
+              </Text>
+              <Text style={[styles.hostMeta, { color: theme.textMuted }]} numberOfLines={1}>
+                {connected ? "Connected" : "Reconnecting"}
+                {cleanHostUrl ? ` · ${cleanHostUrl}` : ""}
+              </Text>
+            </View>
+            {onOpenConnect && (
+              <View
+                style={[
+                  styles.hostSwitchPill,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                ]}
+              >
+                <Text style={[styles.hostSwitchTxt, { color: theme.textSoft }]}>Machines ›</Text>
+              </View>
+            )}
+          </Pressable>
+
+          {/* Group 1: Appearance & Navigation (Instant local prefs) */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
+            APPEARANCE &amp; NAVIGATION
+          </Text>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.bgCard, borderColor: theme.border },
+            ]}
+          >
+            {/* Visual Theme Swatches */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>Theme</Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+              >
+                {MOBILE_THEME_LIST.map((t) => {
+                  const active = themeId === t.id;
+                  return (
+                    <Pressable
+                      key={t.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${t.name} theme`}
+                      accessibilityState={{ selected: active }}
+                      style={({ pressed }) => [
+                        styles.swatchWrap,
+                        pressStyle(pressed, 0.94),
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setThemeId(t.id);
+                      }}
+                    >
+                      <View
+                        style={[
+                          styles.swatchBox,
+                          {
+                            backgroundColor: t.bg,
+                            borderColor: active ? theme.accent : t.borderStrong,
+                            borderWidth: active ? 2 : 1,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.swatchTopBar,
+                            { backgroundColor: t.bgCard, borderBottomColor: t.border },
+                          ]}
+                        >
+                          <View style={[styles.swatchDot, { backgroundColor: t.accent }]} />
+                          <View style={[styles.swatchLineSm, { backgroundColor: t.textMuted }]} />
+                        </View>
+                        <View style={styles.swatchBody}>
+                          <View style={[styles.swatchLineLg, { backgroundColor: t.text }]} />
+                          <View style={[styles.swatchLineMd, { backgroundColor: t.textMuted }]} />
+                          <View style={[styles.swatchPill, { backgroundColor: t.accent }]} />
+                        </View>
+                      </View>
+                      <Text
+                        style={[
+                          styles.swatchLabel,
+                          {
+                            color: active ? theme.accent : theme.textMuted,
+                            fontWeight: active ? "700" : "500",
+                          },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {t.name}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
               </ScrollView>
             </View>
-            <View>
-              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Text Size &amp; Density</Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                {(
-                  [
-                    { id: "compact", label: "Compact" },
-                    { id: "default", label: "Default" },
-                    { id: "large", label: "Large" },
-                  ] as ReadonlyArray<{ id: ReadingDensity; label: string }>
-                ).map((opt) => (
-                  <ChipPill
-                    key={opt.id}
-                    label={opt.label}
-                    active={density === opt.id}
-                    size="sm"
-                    haptic
-                    style={{ borderRadius: 8, paddingVertical: 5 }}
-                    onPress={() => setDensity(opt.id)}
-                  />
-                ))}
+
+            {/* Home Layout */}
+            {onSetHomeViewMode && (
+              <View style={styles.fieldGroup}>
+                <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>Home Layout</Text>
+                <SegmentedBar
+                  value={homeViewMode}
+                  options={[
+                    { id: "board", label: "⊞ Board" },
+                    { id: "strip", label: "▤ Row" },
+                  ]}
+                  onChange={onSetHomeViewMode}
+                />
               </View>
+            )}
+
+            {/* Text Size */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                Text Size &amp; Density
+              </Text>
+              <SegmentedBar<ReadingDensity>
+                value={density}
+                options={[
+                  { id: "compact", label: "Compact" },
+                  { id: "default", label: "Default" },
+                  { id: "large", label: "Large" },
+                ]}
+                onChange={setDensity}
+              />
             </View>
-            <View>
-              <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 6 }]}>Tool Activity Display</Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                {(
-                  [
-                    { id: "all", label: "All tools" },
-                    { id: "hide_ok", label: "Hide OK" },
-                    { id: "zen", label: "Zen" },
-                  ] as const
-                ).map((opt) => (
-                  <ChipPill
-                    key={opt.id}
-                    label={opt.label}
-                    active={toolVisibility === opt.id}
-                    size="sm"
-                    haptic
-                    style={{ borderRadius: 8, paddingVertical: 5 }}
-                    onPress={() => setToolVisibility(opt.id)}
-                  />
-                ))}
+
+            {/* Tool Activity Display */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                Tool Activity in Chat
+              </Text>
+              <SegmentedBar
+                value={toolVisibility}
+                options={[
+                  { id: "all", label: "All tools" },
+                  { id: "hide_ok", label: "Hide OK" },
+                  { id: "zen", label: "Zen" },
+                ]}
+                onChange={setToolVisibility}
+              />
+            </View>
+
+            {/* Top Tab Strip toggle */}
+            {onToggleTopTabStrip && (
+              <View style={[styles.switchRow, { borderTopColor: theme.border }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]}>Top Tab Strip</Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                    Show horizontal tab pills under the thread header
+                  </Text>
+                </View>
+                <Switch
+                  value={showTopTabStrip}
+                  onValueChange={(v) => {
+                    void Haptics.selectionAsync();
+                    onToggleTopTabStrip(v);
+                  }}
+                  trackColor={{ false: theme.bgElevated, true: theme.accent }}
+                  thumbColor={theme.bgCard}
+                />
               </View>
-            </View>
+            )}
           </View>
 
-          {/* Section 1: Permissions & Safety */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>PERMISSIONS &amp; SAFETY</Text>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
+          {/* Group 2: Agent & Safety */}
+          <View style={styles.secHeaderRow}>
+            <Text style={[styles.secLabel, { color: theme.textMuted, marginTop: 0 }]}>
+              AGENT &amp; SAFETY
+            </Text>
+            {loading && !settings && <ActivityIndicator size="small" color={theme.accent} />}
+          </View>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.bgCard, borderColor: theme.border },
+            ]}
+          >
             <View style={styles.policyGrid}>
               {POLICIES.map((p) => {
                 const active = curPolicy === p.id;
+                const isDanger = p.id === "full_auto";
                 return (
                   <Pressable
                     key={p.id}
-                    style={[
+                    disabled={!settings}
+                    style={({ pressed }) => [
                       styles.policyChip,
                       {
-                        backgroundColor: active ? theme.accentBg : theme.bgElevated,
-                        borderColor: active ? theme.accentBorder : theme.border,
+                        backgroundColor: active
+                          ? isDanger
+                            ? theme.warnBg
+                            : theme.accentBg
+                          : theme.bgElevated,
+                        borderColor: active
+                          ? isDanger
+                            ? theme.warn
+                            : theme.accentBorder
+                          : theme.border,
+                        opacity: settings ? 1 : 0.6,
                       },
+                      pressStyle(pressed, 0.96),
                     ]}
                     onPress={() => requestPolicyChange(p.id)}
                   >
                     <Text
                       style={[
                         styles.policyTitle,
-                        { color: active ? theme.accent : theme.text },
+                        {
+                          color: active
+                            ? isDanger
+                              ? theme.warn
+                              : theme.accent
+                            : theme.text,
+                        },
                       ]}
                     >
                       {p.label}
@@ -472,329 +1256,132 @@ export function ControlsModal({
                 );
               })}
             </View>
+
+            {settings && (
+              <View style={styles.fieldGroup}>
+                <Text style={[styles.fieldLabel, { color: theme.textSoft }]}>
+                  Default Reasoning Effort
+                </Text>
+                <SegmentedBar
+                  value={settings.default_effort || ""}
+                  options={EFFORT_OPTIONS}
+                  onChange={(ef) => void patchSettings({ default_effort: ef })}
+                />
+              </View>
+            )}
+
             <View style={[styles.switchRow, { borderTopColor: theme.border }]}>
               <View style={{ flex: 1 }}>
-                <Text style={[styles.rowTitle, { color: theme.text }]}>Dangerous Command Guard</Text>
+                <Text style={[styles.rowTitle, { color: theme.text }]}>
+                  Dangerous Command Guard
+                </Text>
                 <Text style={[styles.rowSub, { color: theme.textMuted }]}>
-                  Require approval for rm -rf, force push, sudo, reset --hard
+                  {curGuard
+                    ? "Require approval for rm -rf, force push, sudo & reset --hard"
+                    : "Disabled — destructive commands auto-approve in Full Auto"}
                 </Text>
               </View>
               <Switch
+                disabled={!settings}
                 value={curGuard}
-                onValueChange={(v) => requestGuardToggle(v)}
+                onValueChange={requestGuardToggle}
                 trackColor={{ false: theme.bgElevated, true: theme.accent }}
                 thumbColor={theme.bgCard}
               />
             </View>
-          </View>
 
-          {/* Section 1B: Full Host Settings Parity */}
-          {settings && (
-            <>
-              <Text style={[styles.secLabel, { color: theme.textMuted }]}>DEFAULTS, VCS, BUDGETS &amp; HOOKS</Text>
-              <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
-                <View>
-                  <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Preferred VCS</Text>
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    {(["auto", "jj", "git"] as const).map((v) => (
-                      <ChipPill
-                        key={v}
-                        label={v}
-                        active={(settings.vcs_preferred || "auto") === v}
-                        size="sm"
-                        style={{ borderRadius: 7, paddingVertical: 5 }}
-                        onPress={() => void patchSettings({ vcs_preferred: v })}
-                      />
-                    ))}
-                  </View>
-                </View>
-
-                <View>
-                  <Text style={[styles.rowSub, { color: theme.textMuted, marginBottom: 5 }]}>Default Reasoning Effort</Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                    {["", "low", "medium", "high", "max"].map((ef) => (
-                      <ChipPill
-                        key={ef || "auto"}
-                        label={ef || "default"}
-                        active={(settings.default_effort || "") === ef}
-                        size="sm"
-                        style={{ borderRadius: 7, paddingVertical: 5 }}
-                        onPress={() => void patchSettings({ default_effort: ef })}
-                      />
-                    ))}
-                  </View>
-                </View>
-
-                {(
-                  [
-                    {
-                      title: "Auto-Compact Long Threads",
-                      sub: "Automatically summarize near context limit",
-                      value: Boolean(settings.auto_compact_enabled),
-                      onChange: (v: boolean) => void patchSettings({ auto_compact_enabled: v }),
-                    },
-                    {
-                      title: "Auto-Cleanup Worktrees",
-                      sub: "Remove worktree after settling",
-                      value: Boolean(settings.vcs_auto_cleanup),
-                      onChange: (v: boolean) => void patchSettings({ vcs_auto_cleanup: v }),
-                    },
-                    {
-                      title: "Notifications & Sound",
-                      sub: "Host completion & approval alerts",
-                      value: Boolean(settings.notify_enabled),
-                      onChange: (v: boolean) => void patchSettings({ notify_enabled: v, sound_enabled: v }),
-                    },
-                  ] as const
-                ).map((item) => (
-                  <View key={item.title} style={[styles.switchRow, { borderTopColor: theme.border, paddingHorizontal: 0 }]}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.rowTitle, { color: theme.text }]}>{item.title}</Text>
-                      <Text style={[styles.rowSub, { color: theme.textMuted }]}>{item.sub}</Text>
-                    </View>
-                    <Switch value={item.value} onValueChange={item.onChange} />
-                  </View>
-                ))}
-
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <TextInput
-                    style={[styles.broadcastInput, { flex: 1, minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                    placeholder="Daily USD limit"
-                    placeholderTextColor={theme.textDim}
-                    keyboardType="decimal-pad"
-                    value={dailyBudgetDraft}
-                    onChangeText={setDailyBudgetDraft}
-                  />
-                  <TextInput
-                    style={[styles.broadcastInput, { flex: 1, minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                    placeholder="Thread USD limit"
-                    placeholderTextColor={theme.textDim}
-                    keyboardType="decimal-pad"
-                    value={threadBudgetDraft}
-                    onChangeText={setThreadBudgetDraft}
-                  />
-                </View>
-
-                <TextInput
-                  style={[styles.broadcastInput, { minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                  placeholder="VCS base ref (e.g. main)"
-                  placeholderTextColor={theme.textDim}
-                  value={baseRefDraft}
-                  onChangeText={setBaseRefDraft}
-                  autoCapitalize="none"
-                />
-                <TextInput
-                  style={[styles.broadcastInput, { minHeight: 36, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.textMuted, opacity: 0.7 }]}
-                  placeholder="Post-edit hook (configured on local host desktop)…"
-                  placeholderTextColor={theme.textDim}
-                  value={postHookDraft}
-                  editable={false}
-                />
-                <TextInput
-                  style={[styles.broadcastInput, { minHeight: 54, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                  placeholder="Global system prompt (optional)…"
-                  placeholderTextColor={theme.textDim}
-                  multiline
-                  value={sysPromptDraft}
-                  onChangeText={setSysPromptDraft}
-                />
-                <Pressable
-                  style={[styles.broadcastBtn, { backgroundColor: theme.accent }]}
-                  onPress={() =>
-                    void patchSettings({
-                      daily_budget_usd: dailyBudgetDraft.trim(),
-                      thread_budget_usd: threadBudgetDraft.trim(),
-                      vcs_base_ref: baseRefDraft.trim(),
-                      system_prompt: sysPromptDraft.trim(),
-                    })
-                  }
-                >
-                  <Text style={[styles.broadcastBtnTxt, { color: theme.accentText }]}>Save Host Settings</Text>
-                </Pressable>
-              </View>
-            </>
-          )}
-
-          {/* Section 2: Quick Broadcast */}
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-              QUICK BROADCAST ({wsTargets.length} {broadcastAllOpen ? "OPEN" : `IN ${workspace === "home" ? "HOME" : `/${workspace.toUpperCase()}`}`})
-            </Text>
-            <Pressable
-              onPress={() => setBroadcastAllOpen((v) => !v)}
-              style={[styles.smallBtn, { borderColor: broadcastAllOpen ? theme.accent : theme.border, backgroundColor: theme.bgCard }]}
-            >
-              <Text style={[styles.smallBtnTxt, { color: broadcastAllOpen ? theme.accent : theme.textMuted }]}>
-                {broadcastAllOpen ? "All Workspaces" : "This Workspace"}
-              </Text>
-            </Pressable>
-          </View>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-            <TextInput
-              style={[
-                styles.broadcastInput,
-                {
-                  backgroundColor: theme.bgInput,
-                  borderColor: theme.border,
-                  color: theme.text,
-                },
-              ]}
-              placeholder={
-                wsTargets.length > 0
-                  ? `Send one instruction to ${wsTargets.length} thread${wsTargets.length === 1 ? "" : "s"}…`
-                  : "No active threads in this workspace"
-              }
-              placeholderTextColor={theme.textDim}
-              multiline
-              value={broadcastPrompt}
-              onChangeText={setBroadcastPrompt}
-              editable={wsTargets.length > 0}
-            />
-            <Pressable
-              style={[
-                styles.broadcastBtn,
-                {
-                  backgroundColor:
-                    broadcastPrompt.trim() && wsTargets.length > 0 ? theme.accent : theme.bgElevated,
-                },
-              ]}
-              disabled={!broadcastPrompt.trim() || wsTargets.length === 0 || broadcasting}
-              onPress={() => void sendBroadcast()}
-            >
-              <Text
-                style={[
-                  styles.broadcastBtnTxt,
+            {settings &&
+              (
+                [
                   {
-                    color:
-                      broadcastPrompt.trim() && wsTargets.length > 0
-                        ? theme.accentText
-                        : theme.textMuted,
+                    title: "Notifications & Sound",
+                    sub: "Host completion & approval alerts",
+                    value: Boolean(settings.notify_enabled),
+                    onChange: (v: boolean) =>
+                      void patchSettings({ notify_enabled: v, sound_enabled: v }),
                   },
-                ]}
-              >
-                {broadcasting
-                  ? "Broadcasting…"
-                  : `Send to ${wsTargets.length} thread${wsTargets.length === 1 ? "" : "s"} ↑`}
-              </Text>
-            </Pressable>
+                  {
+                    title: "Auto-Compact Long Threads",
+                    sub: "Summarize automatically near context limit",
+                    value: Boolean(settings.auto_compact_enabled),
+                    onChange: (v: boolean) => void patchSettings({ auto_compact_enabled: v }),
+                  },
+                  {
+                    title: "Auto-Cleanup Worktrees",
+                    sub: "Remove git/jj worktrees when settling a thread",
+                    value: Boolean(settings.vcs_auto_cleanup),
+                    onChange: (v: boolean) => void patchSettings({ vcs_auto_cleanup: v }),
+                  },
+                ] as const
+              ).map((item) => (
+                <View
+                  key={item.title}
+                  style={[styles.switchRow, { borderTopColor: theme.border }]}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.rowTitle, { color: theme.text }]}>{item.title}</Text>
+                    <Text style={[styles.rowSub, { color: theme.textMuted }]}>{item.sub}</Text>
+                  </View>
+                  <Switch
+                    value={item.value}
+                    onValueChange={item.onChange}
+                    trackColor={{ false: theme.bgElevated, true: theme.accent }}
+                    thumbColor={theme.bgCard}
+                  />
+                </View>
+              ))}
           </View>
 
-          {/* Section 3: Scheduled Jobs */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            SCHEDULED JOBS ({schedules.length})
-          </Text>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-            {schedules.length === 0 ? (
-              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                No scheduled routines configured on this host yet.
-              </Text>
-            ) : (
-              schedules.map((s, idx) => (
-                <View
-                  key={s.id}
-                  style={[
-                    styles.schedRow,
-                    idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
-                  ]}
-                >
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
-                      {s.name || s.prompt}
-                    </Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                      /{s.workspace || "home"} · every {s.interval_mins}m · {s.provider || "default"}
-                    </Text>
-                  </View>
-                  <Pressable
-                    style={[styles.smallBtn, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
-                    onPress={() => void toggleSched(s)}
-                  >
-                    <Text style={[styles.smallBtnTxt, { color: s.enabled ? theme.ok : theme.textMuted }]}>
-                      {s.enabled ? "Active" : "Paused"}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    style={[styles.smallBtn, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
-                    disabled={runningSchedId === s.id}
-                    onPress={() => void runSchedNow(s)}
-                  >
-                    <Text style={[styles.smallBtnTxt, { color: theme.accent }]}>
-                      {runningSchedId === s.id ? "…" : "▶ Run"}
-                    </Text>
-                  </Pressable>
-                </View>
-              ))
-            )}
-          </View>
-
-          {/* Section 4: Approval Audit Log & Active Thread Allowlists */}
-          <Text style={[styles.secLabel, { color: theme.textMuted }]}>
-            APPROVAL AUDIT &amp; ALLOWLISTS ({(auditData.allowlists ?? []).length} ACTIVE)
-          </Text>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border }]}>
-            {(auditData.allowlists ?? []).length > 0 ? (
-              (auditData.allowlists ?? []).map((al, idx) => (
-                <View
-                  key={al.run_id}
-                  style={[
-                    styles.schedRow,
-                    idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
-                  ]}
-                >
-                  <View style={{ flex: 1, gap: 2 }}>
-                    <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
-                      {al.run_id}
-                    </Text>
-                    <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                      Allowed: {(al.tools ?? []).join(", ")}
-                    </Text>
-                  </View>
-                  <Pressable
-                    style={[styles.smallBtn, { backgroundColor: theme.errBg, borderColor: theme.err }]}
-                    onPress={() => {
-                      void duetApi
-                        .permissionsRevoke(host, al.run_id)
-                        .then(() => {
-                          void Haptics.selectionAsync();
-                          setStatusMsg(`Revoked allowlist for ${al.run_id}`);
-                          void loadAll();
-                        })
-                        .catch((e: unknown) => {
-                          setStatusMsg(e instanceof Error ? e.message : "Failed to revoke allowlist");
-                        });
-                    }}
-                  >
-                    <Text style={[styles.smallBtnTxt, { color: theme.err }]}>Revoke</Text>
-                  </Pressable>
-                </View>
-              ))
-            ) : (
-              <Text style={[styles.emptyTxt, { color: theme.textMuted }]}>
-                No active per-thread tool allowlists.
-              </Text>
-            )}
-            {(auditData.entries ?? []).slice(0, 8).map((ent, idx) => (
-              <View
-                key={`${ent.ts}-${idx}`}
-                style={[
-                  styles.schedRow,
-                  { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
-                ]}
-              >
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
-                    {ent.decision === "allow" ? "✓" : "✕"} {ent.tool}
-                  </Text>
-                  <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                    {ent.detail || ent.reason}
-                  </Text>
-                </View>
-              </View>
-            ))}
+          {/* Group 3: Host & Workspace Sub-Screens */}
+          <Text style={[styles.secLabel, { color: theme.textMuted }]}>HOST &amp; WORKSPACE</Text>
+          <View
+            style={[
+              styles.cardFlush,
+              { backgroundColor: theme.bgCard, borderColor: theme.border },
+            ]}
+          >
+            <SettingsNavRow
+              first
+              glyph="⚡"
+              label="Workflows & Schedules"
+              sub="Run routines & manage triggers"
+              badge={activeScheduleCount > 0 ? `${activeScheduleCount} active` : undefined}
+              onPress={() => setActiveTab("workflows")}
+            />
+            <SettingsNavRow
+              glyph="◔"
+              label="Usage & Quotas"
+              sub="Token spend, models & limits"
+              onPress={() => setActiveTab("usage")}
+            />
+            <SettingsNavRow
+              glyph="⇄"
+              label="Import, CLIs & MCP"
+              sub="Import sessions, providers & MCP servers"
+              onPress={() => setActiveTab("connections")}
+            />
+            <SettingsNavRow
+              glyph="⚿"
+              label="Secrets Vault"
+              sub="Encrypted API keys & environment secrets"
+              onPress={() => setActiveTab("vault")}
+            />
+            <SettingsNavRow
+              glyph="⚙"
+              label="Budgets, VCS & Broadcast"
+              sub="Spend caps, git/jj, global prompt & audit log"
+              badge={activeAllowlistCount > 0 ? `${activeAllowlistCount}` : undefined}
+              badgeTone="warn"
+              onPress={() => setActiveTab("advanced")}
+            />
+            <SettingsNavRow
+              glyph="◎"
+              label="Diagnostics & Storage"
+              sub="Host health, relay status & local cache"
+              onPress={() => setActiveTab("diagnostics")}
+            />
           </View>
         </ScrollView>
-      )}
-        </>
       )}
     </KeyboardAvoidingView>
   );
@@ -802,26 +1389,207 @@ export function ControlsModal({
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
+  subHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  backBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    minWidth: 72,
+  },
+  backChevron: {
+    fontSize: 22,
+    fontWeight: "600",
+    lineHeight: 22,
+    marginTop: -2,
+  },
+  backTxt: {
+    fontSize: 14.5,
+    fontWeight: "600",
+  },
+  subHeaderTitle: {
+    flex: 1,
+    textAlign: "center",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  subHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
+    minWidth: 72,
+  },
+  donePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  donePillTxt: {
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
   banner: {
     paddingHorizontal: 16,
     paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  bannerTxt: { fontSize: 12, fontWeight: "600" },
-  center: { flex: 1, alignItems: "center", justifyContent: "center" },
-  body: { padding: 14, gap: 10, paddingBottom: 32 },
+  bannerTxt: { fontSize: 12, fontWeight: "600", textAlign: "center" },
+  inlineLoad: { paddingVertical: 40, alignItems: "center", justifyContent: "center" },
+  body: { padding: 14, gap: 10, paddingBottom: 36 },
+  secHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 8,
+    paddingHorizontal: 2,
+  },
   secLabel: {
     fontSize: 10.5,
     fontWeight: "700",
-    letterSpacing: 0.7,
-    marginTop: 6,
+    letterSpacing: 0.75,
+    marginTop: 8,
     marginLeft: 2,
   },
-  card: {
-    borderRadius: 14,
+  hostCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 11,
+    borderRadius: 15,
     borderWidth: 1,
     padding: 12,
-    gap: 10,
+  },
+  hostBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  hostName: {
+    fontSize: 15,
+    fontWeight: "700",
+    letterSpacing: -0.2,
+  },
+  hostMeta: {
+    fontSize: 11.5,
+    fontFamily: MONO_FONT,
+    marginTop: 1,
+  },
+  hostSwitchPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  hostSwitchTxt: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  card: {
+    borderRadius: 15,
+    borderWidth: 1,
+    padding: 12,
+    gap: 12,
+  },
+  cardFlush: {
+    borderRadius: 15,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  fieldGroup: {
+    gap: 6,
+  },
+  fieldLabel: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  swatchWrap: {
+    width: 78,
+    alignItems: "center",
+    gap: 5,
+  },
+  swatchBox: {
+    width: 78,
+    height: 52,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
+  swatchTopBar: {
+    height: 14,
+    paddingHorizontal: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  swatchDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+  },
+  swatchLineSm: {
+    width: 24,
+    height: 2.5,
+    borderRadius: 2,
+    opacity: 0.7,
+  },
+  swatchBody: {
+    flex: 1,
+    padding: 6,
+    gap: 4,
+    justifyContent: "center",
+  },
+  swatchLineLg: {
+    width: 44,
+    height: 3,
+    borderRadius: 2,
+    opacity: 0.85,
+  },
+  swatchLineMd: {
+    width: 30,
+    height: 2.5,
+    borderRadius: 2,
+    opacity: 0.55,
+  },
+  swatchPill: {
+    width: 18,
+    height: 4,
+    borderRadius: 2,
+    marginTop: 1,
+  },
+  swatchLabel: {
+    fontSize: 11,
+  },
+  segTrack: {
+    flexDirection: "row",
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 3,
+    gap: 3,
+  },
+  segBtn: {
+    flex: 1,
+    minWidth: 0,
+    height: 30,
+    borderRadius: 7.5,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "transparent",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 4,
+  },
+  segTxt: {
+    fontSize: 12,
   },
   policyGrid: {
     flexDirection: "row",
@@ -831,43 +1599,91 @@ const styles = StyleSheet.create({
   policyChip: {
     width: "48%",
     flexGrow: 1,
-    borderRadius: 10,
+    borderRadius: 11,
     borderWidth: 1,
     padding: 10,
     gap: 3,
   },
   policyTitle: { fontSize: 13, fontWeight: "700" },
-  policyHint: { fontSize: 11, lineHeight: 14 },
+  policyHint: { fontSize: 11, lineHeight: 14.5 },
   switchRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    paddingTop: 10,
+    paddingTop: 11,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   rowTitle: { fontSize: 13.5, fontWeight: "600" },
-  rowSub: { fontSize: 11.5, marginTop: 1 },
-  broadcastInput: {
+  rowSub: { fontSize: 11.5, marginTop: 1, lineHeight: 15 },
+  navRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  navIconTile: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  navIconTxt: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  navBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  navBadgeTxt: {
+    fontSize: 10.5,
+    fontWeight: "700",
+    fontFamily: MONO_FONT,
+  },
+  navChevron: {
+    fontSize: 18,
+    fontWeight: "600",
+    marginLeft: 2,
+  },
+  input: {
     borderRadius: 10,
     borderWidth: 1,
-    padding: 10,
-    minHeight: 72,
-    textAlignVertical: "top",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    minHeight: 38,
     fontSize: 13.5,
   },
-  broadcastBtn: {
-    height: 38,
+  inputMultiline: {
+    minHeight: 68,
+    textAlignVertical: "top",
+  },
+  readOnlyCode: {
+    fontSize: 11.5,
+    fontFamily: MONO_FONT,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  primaryBtn: {
+    height: 40,
     borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",
   },
-  broadcastBtnTxt: { fontSize: 13.5, fontWeight: "700" },
-  emptyTxt: { fontSize: 12.5, textAlign: "center", paddingVertical: 10 },
-  schedRow: {
+  primaryBtnTxt: { fontSize: 13.5, fontWeight: "700" },
+  emptyTxt: { fontSize: 12.5, textAlign: "center", paddingVertical: 14, paddingHorizontal: 12 },
+  listRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingVertical: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   smallBtn: {
     paddingHorizontal: 9,

@@ -16,6 +16,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
 import { HORIZONTAL_SWIPE_LOCK_PROPS, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
@@ -47,6 +48,7 @@ export function FilesScreen({
   onQuoteToChat,
 }: FilesScreenProps) {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
   const projectList = workspaces.filter((w) => w !== "home");
   const [selectedWs, setSelectedWs] = useState(
@@ -424,6 +426,32 @@ export function FilesScreen({
   if (selectedPath) {
     const isImage = /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(selectedPath);
     const isMarkdown = /\.(md|markdown|mdx)$/i.test(selectedPath);
+    const hasUnsavedEdits = editing && editDraft !== (fileData?.content || "");
+    const confirmDiscardEdits = (onDiscard: () => void) => {
+      if (!hasUnsavedEdits) {
+        onDiscard();
+        return;
+      }
+      Alert.alert(
+        "Discard Unsaved Changes?",
+        `You have unsaved edits in ${selectedPath}. Leave without saving?`,
+        [
+          { text: "Keep Editing", style: "cancel" },
+          { text: "Discard", style: "destructive", onPress: onDiscard },
+        ],
+      );
+    };
+    const closeFileViewer = () => {
+      void Haptics.selectionAsync();
+      fileSeqRef.current += 1;
+      selectedPathRef.current = null;
+      setSelectedPath(null);
+      setFileData(null);
+      setLoadingFile(false);
+      setInspecting(false);
+      setEditing(false);
+      setInspectData(null);
+    };
     const rawImgSrc = isImage
       ? authImageSource(
           host,
@@ -435,19 +463,11 @@ export function FilesScreen({
       <View style={[styles.wrap, { backgroundColor: theme.bg }]}>
         <View style={[styles.viewerHead, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
           <Pressable
-            onPress={() => {
-              void Haptics.selectionAsync();
-              fileSeqRef.current += 1;
-              selectedPathRef.current = null;
-              setSelectedPath(null);
-              setFileData(null);
-              setLoadingFile(false);
-              setInspecting(false);
-              setEditing(false);
-              setInspectData(null);
-            }}
+            onPress={() => confirmDiscardEdits(closeFileViewer)}
             style={styles.backBtn}
             hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Back to file list"
           >
             <Text style={[styles.backGlyph, { color: theme.text }]}>‹</Text>
           </Pressable>
@@ -497,8 +517,10 @@ export function FilesScreen({
               style={[styles.miniPill, { borderColor: editing ? theme.accent : theme.border, backgroundColor: editing ? theme.accentBg : theme.bgElevated }]}
               onPress={() => {
                 if (editing) {
-                  setEditDraft(fileData?.content || "");
-                  setEditing(false);
+                  confirmDiscardEdits(() => {
+                    setEditDraft(fileData?.content || "");
+                    setEditing(false);
+                  });
                 } else {
                   setEditDraft(fileData?.content || "");
                   setEditing(true);
@@ -627,6 +649,7 @@ export function FilesScreen({
           <KeyboardAvoidingView
             style={{ flex: 1 }}
             behavior={Platform.OS === "ios" ? "padding" : undefined}
+            keyboardVerticalOffset={Platform.OS === "ios" ? insets.top + 96 : 0}
           >
             <TextInput
               style={{

@@ -50,6 +50,9 @@ export const ZoomableImage = memo(function ZoomableImage({
   const pinchStartScaleRef = useRef(1);
   const panStartTxRef = useRef(0);
   const panStartTyRef = useRef(0);
+  const panBaseDxRef = useRef(0);
+  const panBaseDyRef = useRef(0);
+  const wasPinchingRef = useRef(false);
   const lastTapAtRef = useRef(0);
   const didMoveRef = useRef(false);
   const [zoomed, setZoomed] = useState(false);
@@ -58,18 +61,21 @@ export const ZoomableImage = memo(function ZoomableImage({
   onSwipeDismissRef.current = onSwipeDismiss;
   const onScaleChangeRef = useRef(onScaleChange);
   onScaleChangeRef.current = onScaleChange;
+  const maxScaleRef = useRef(maxScale);
+  maxScaleRef.current = maxScale;
+  const winWRef = useRef(winW);
+  winWRef.current = winW;
+  const boxHRef = useRef(boxH);
+  boxHRef.current = boxH;
 
-  const clampPan = useCallback(
-    (nx: number, ny: number, sc: number) => {
-      const maxX = Math.max(0, ((sc - 1) * winW) / 2);
-      const maxY = Math.max(0, ((sc - 1) * boxH) / 2);
-      return {
-        x: Math.max(-maxX, Math.min(maxX, nx)),
-        y: Math.max(-maxY, Math.min(maxY, ny)),
-      };
-    },
-    [winW, boxH],
-  );
+  const clampPan = useCallback((nx: number, ny: number, sc: number) => {
+    const maxX = Math.max(0, ((sc - 1) * winWRef.current) / 2);
+    const maxY = Math.max(0, ((sc - 1) * boxHRef.current) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nx)),
+      y: Math.max(-maxY, Math.min(maxY, ny)),
+    };
+  }, []);
 
   const animateTo = useCallback(
     (nextScale: number, nextX: number, nextY: number) => {
@@ -114,18 +120,23 @@ export const ZoomableImage = memo(function ZoomableImage({
         didMoveRef.current = false;
         const touches = evt.nativeEvent.touches;
         if (touches.length >= 2) {
+          wasPinchingRef.current = true;
           pinchStartDistRef.current = touchDist(touches);
           pinchStartScaleRef.current = scaleRef.current;
         } else {
+          wasPinchingRef.current = false;
           pinchStartDistRef.current = 0;
         }
         panStartTxRef.current = txRef.current;
         panStartTyRef.current = tyRef.current;
+        panBaseDxRef.current = 0;
+        panBaseDyRef.current = 0;
       },
       onPanResponderMove: (evt, gs) => {
         const touches = evt.nativeEvent.touches;
         if (touches.length >= 2) {
           didMoveRef.current = true;
+          wasPinchingRef.current = true;
           const dist = touchDist(touches);
           if (pinchStartDistRef.current <= 0) {
             pinchStartDistRef.current = dist;
@@ -133,31 +144,45 @@ export const ZoomableImage = memo(function ZoomableImage({
             return;
           }
           const rawScale = pinchStartScaleRef.current * (dist / Math.max(10, pinchStartDistRef.current));
-          const clamped = Math.max(0.85, Math.min(maxScale, rawScale));
+          const clamped = Math.max(0.85, Math.min(maxScaleRef.current, rawScale));
           scaleRef.current = clamped;
           scaleAnim.setValue(clamped);
           onScaleChangeRef.current?.(clamped);
           return;
         }
-        if (Math.abs(gs.dx) > 4 || Math.abs(gs.dy) > 4) {
+        // Smooth 2-to-1 finger handoff after pinch without a sudden jump
+        if (wasPinchingRef.current) {
+          wasPinchingRef.current = false;
+          pinchStartDistRef.current = 0;
+          panStartTxRef.current = txRef.current;
+          panStartTyRef.current = tyRef.current;
+          panBaseDxRef.current = gs.dx;
+          panBaseDyRef.current = gs.dy;
+          return;
+        }
+        const relDx = gs.dx - panBaseDxRef.current;
+        const relDy = gs.dy - panBaseDyRef.current;
+        if (Math.abs(relDx) > 4 || Math.abs(relDy) > 4) {
           didMoveRef.current = true;
         }
         if (scaleRef.current > 1.05) {
           const next = clampPan(
-            panStartTxRef.current + gs.dx,
-            panStartTyRef.current + gs.dy,
+            panStartTxRef.current + relDx,
+            panStartTyRef.current + relDy,
             scaleRef.current,
           );
           txRef.current = next.x;
           tyRef.current = next.y;
           txAnim.setValue(next.x);
           tyAnim.setValue(next.y);
-        } else if (onSwipeDismissRef.current && gs.dy > 0) {
-          tyRef.current = gs.dy;
-          tyAnim.setValue(gs.dy);
+        } else if (onSwipeDismissRef.current && relDy > 0) {
+          tyRef.current = relDy;
+          tyAnim.setValue(relDy);
         }
       },
       onPanResponderRelease: (_evt, gs) => {
+        const hadPinch = wasPinchingRef.current;
+        wasPinchingRef.current = false;
         pinchStartDistRef.current = 0;
 
         // Double-tap toggles 1x <-> 2.5x zoom
@@ -176,8 +201,13 @@ export const ZoomableImage = memo(function ZoomableImage({
           lastTapAtRef.current = now;
         }
 
+        const relDy = gs.dy - panBaseDyRef.current;
         if (scaleRef.current < 1.05) {
-          if (onSwipeDismissRef.current && (gs.dy > 110 || (gs.dy > 45 && gs.vy > 0.6))) {
+          if (
+            !hadPinch &&
+            onSwipeDismissRef.current &&
+            (relDy > 110 || (relDy > 45 && gs.vy > 0.6))
+          ) {
             void Haptics.selectionAsync();
             onSwipeDismissRef.current();
             return;
@@ -186,11 +216,12 @@ export const ZoomableImage = memo(function ZoomableImage({
           return;
         }
 
-        const finalScale = Math.max(1, Math.min(maxScale, scaleRef.current));
+        const finalScale = Math.max(1, Math.min(maxScaleRef.current, scaleRef.current));
         const clamped = clampPan(txRef.current, tyRef.current, finalScale);
         animateTo(finalScale, clamped.x, clamped.y);
       },
       onPanResponderTerminate: () => {
+        wasPinchingRef.current = false;
         pinchStartDistRef.current = 0;
         if (scaleRef.current < 1.05) {
           animateTo(1, 0, 0);

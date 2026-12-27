@@ -2,10 +2,10 @@
   "expo": {
     "name": "Duet",
     "slug": "duet-mobile",
-    "version": "0.1.50",
+    "version": "0.1.51",
     "scheme": "duet",
-    "orientation": "portrait",
-    "userInterfaceStyle": "dark",
+    "orientation": "default",
+    "userInterfaceStyle": "automatic",
     "backgroundColor": "#0b0d12",
     "icon": "./assets/icon.png",
     "splash": {

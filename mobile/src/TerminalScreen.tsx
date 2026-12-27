@@ -1161,9 +1161,13 @@ export function TerminalScreen({
               {[
                 { label: "Ctrl+C", data: "\x03" },
                 { label: "Ctrl+D", data: "\x04" },
+                { label: "Ctrl+Z", data: "\x1a" },
+                { label: "Ctrl+R", data: "\x12" },
                 { label: "Ctrl+L", data: "\x0c", clearLocal: true },
                 { label: "Tab", data: "\t" },
                 { label: "Esc", data: "\x1b" },
+                { label: "←", data: "\x1b[D" },
+                { label: "→", data: "\x1b[C" },
                 { label: "↑", data: "\x1b[A" },
                 { label: "↓", data: "\x1b[B" },
                 { label: "/", insert: "/" },

@@ -55,14 +55,13 @@ describe("mobile runFilters", () => {
       mkRun({ id: "r-wait", status: "waiting_input", updated_at: 4000 }),
       mkRun({ id: "r-unread", status: "completed", updated_at: 3000 }),
       mkRun({ id: "r-settled", archived: false, settled_at: 9999 }),
-      mkRun({ id: "r-parked", status: "completed" }),
+      mkRun({ id: "r-snoozed", status: "completed", snoozed_until: 50000 }),
     ];
-    const parked = { "r-parked": true };
     const unread = { "r-unread": true };
-    const counts = computeBucketCounts(runs, parked, unread, 10000);
+    const counts = computeBucketCounts(runs, unread, 10000);
     expect(counts.working).toBe(3);
     expect(counts.settled).toBe(1);
-    expect(counts.parked).toBe(1);
+    expect(counts.snoozed).toBe(1);
     expect(counts.activeScopeCount).toBe(3);
     expect(counts.waitingScopeCount).toBe(2);
 
@@ -73,7 +72,6 @@ describe("mobile runFilters", () => {
       selectedWsFilter: null,
       drawerSubFilter: "all",
       drawerSort: "updated",
-      parkedRunIds: parked,
       unreadRunIds: unread,
       searchQuery: "",
       ftsHits: {},
@@ -88,7 +86,6 @@ describe("mobile runFilters", () => {
       selectedWsFilter: null,
       drawerSubFilter: "waiting",
       drawerSort: "updated",
-      parkedRunIds: parked,
       unreadRunIds: unread,
       searchQuery: "",
       ftsHits: {},
@@ -121,11 +118,11 @@ describe("mobile runFilters", () => {
   test("computeNextWaitingRun cycles through all waiting runs", () => {
     const r1 = mkRun({ id: "w1", status: "waiting_approval", updated_at: 3000 });
     const r2 = mkRun({ id: "w2", status: "failed", updated_at: 2000 });
-    const first = computeNextWaitingRun([r1, r2], null, {}, {}, 5000);
+    const first = computeNextWaitingRun([r1, r2], null, {}, 5000);
     expect(first.next?.id).toBe("w1");
-    const second = computeNextWaitingRun([r1, r2], "w1", {}, {}, 5000);
+    const second = computeNextWaitingRun([r1, r2], "w1", {}, 5000);
     expect(second.next?.id).toBe("w2");
-    const wrap = computeNextWaitingRun([r1, r2], "w2", {}, {}, 5000);
+    const wrap = computeNextWaitingRun([r1, r2], "w2", {}, 5000);
     expect(wrap.next?.id).toBe("w1");
   });
 
@@ -136,12 +133,10 @@ describe("mobile runFilters", () => {
       mkRun({ id: "a-wait", workspace: "duet", status: "waiting_input" }),
       mkRun({ id: "b-wait", workspace: "home", status: "waiting_approval" }),
       mkRun({ id: "b-done", workspace: "home", status: "completed" }),
-      mkRun({ id: "p-fail", workspace: "duet", status: "failed" }),
       mkRun({ id: "s-woke", workspace: "duet", status: "completed", woke_from_snooze: true, settled_at: 9000, archived: false }),
       mkRun({ id: "sn-1", workspace: "duet", status: "waiting_input", snoozed_until: now + 60_000 }),
       mkRun({ id: "sub-1", workspace: "duet", status: "running", thread_kind: "subagent" }),
     ];
-    const parked = { "p-fail": true };
     const unread = { "b-done": true };
 
     // Active bucket, all workspaces: a-run (active), a-wait (active+waiting), b-wait (active+waiting), b-done unread (active+waiting)
@@ -150,7 +145,6 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "active",
         selectedWsFilter: null,
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
@@ -162,7 +156,6 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "active",
         selectedWsFilter: "duet",
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
@@ -174,23 +167,10 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "active",
         selectedWsFilter: "home",
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
     ).toEqual({ activeScopeCount: 2, waitingScopeCount: 2 });
-
-    // Parked bucket, filtered to "duet": p-fail
-    expect(
-      computeDrawerScopeCounts({
-        runs,
-        threadBucket: "parked",
-        selectedWsFilter: "duet",
-        parkedRunIds: parked,
-        unreadRunIds: unread,
-        now,
-      }),
-    ).toEqual({ activeScopeCount: 1, waitingScopeCount: 1 });
 
     // Settled bucket (archived: false, settled_at > 0)
     expect(
@@ -198,7 +178,6 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "settled",
         selectedWsFilter: "duet",
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
@@ -210,7 +189,6 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "snoozed",
         selectedWsFilter: "duet",
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
@@ -222,7 +200,6 @@ describe("mobile runFilters", () => {
         runs,
         threadBucket: "vault",
         selectedWsFilter: null,
-        parkedRunIds: parked,
         unreadRunIds: unread,
         now,
       }),
@@ -246,7 +223,7 @@ describe("mobile runFilters", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].warnCnt).toBe(2);
     expect(rows[0].failedCnt).toBe(1);
-    expect(rows[0].approvalCnt).toBe(3);
+    expect(rows[0].approvalCnt).toBe(2);
     expect(rows[0].runningCnt).toBe(1);
     expect(rows[0].finishedCount).toBe(1);
   });
@@ -324,18 +301,15 @@ describe("mobile runFilters", () => {
       mkRun({ id: "d-sub", workspace: "duet", status: "running", thread_kind: "subagent", parent_run_id: "d-run", updated_at: 46_000 }),
       mkRun({ id: "d-settled", workspace: "duet", status: "completed", settled_at: 42_000 }),
       mkRun({ id: "d-snoozed", workspace: "duet", status: "completed", snoozed_until: now + 60_000 }),
-      mkRun({ id: "d-parked", workspace: "duet", status: "completed", updated_at: 41_000 }),
     ];
     const panes: Record<string, WorkspacePaneItem[]> = {
       duet: [{ id: "diff-1", kind: "diff", workspace: "duet", title: "Git Diff" }],
     };
-    const parked = { "d-parked": true };
 
     const allModel = buildDrawerWorkspaceShelves({
       workspaces: ["home", "duet", "empty-ws"],
       runs,
       workspacePanesByWs: panes,
-      parkedRunIds: parked,
       unreadRunIds: {},
       scope: "all",
       now,
@@ -358,7 +332,6 @@ describe("mobile runFilters", () => {
       workspaces: ["home", "duet", "empty-ws"],
       runs,
       workspacePanesByWs: panes,
-      parkedRunIds: parked,
       unreadRunIds: {},
       scope: "waiting",
       now,
@@ -368,19 +341,15 @@ describe("mobile runFilters", () => {
     expect(waitingModel.shelves[0].panes).toEqual([]);
   });
 
-  test("filterBucketRuns sorts settled, snoozed, and parked runs like desktop footer buckets", () => {
+  test("filterBucketRuns sorts settled and snoozed runs like desktop footer buckets", () => {
     const now = 50_000;
     const runs: RunRecord[] = [
       mkRun({ id: "s1", settled_at: 10_000, updated_at: 10_000 }),
       mkRun({ id: "s2", settled_at: 30_000, updated_at: 20_000 }),
       mkRun({ id: "z1", snoozed_until: now + 120_000 }),
       mkRun({ id: "z2", snoozed_until: now + 30_000 }),
-      mkRun({ id: "p1", updated_at: 15_000 }),
-      mkRun({ id: "p2", updated_at: 25_000 }),
     ];
-    const parked = { p1: true, p2: true };
-    expect(filterBucketRuns({ runs, bucket: "settled", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["s2", "s1"]);
-    expect(filterBucketRuns({ runs, bucket: "snoozed", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["z2", "z1"]);
-    expect(filterBucketRuns({ runs, bucket: "parked", parkedRunIds: parked, now }).map((r) => r.id)).toEqual(["p2", "p1"]);
+    expect(filterBucketRuns({ runs, bucket: "settled", now }).map((r) => r.id)).toEqual(["s2", "s1"]);
+    expect(filterBucketRuns({ runs, bucket: "snoozed", now }).map((r) => r.id)).toEqual(["z2", "z1"]);
   });
 });

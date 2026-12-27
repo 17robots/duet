@@ -114,6 +114,23 @@ function useAnimationMotionAllowed(active: boolean): boolean {
   return active && appActive && !reduceMotion;
 }
 
+/** Crisp 3-column spatial Overview icon shared across Thread, Tool, and Board headers. */
+export const OverviewBarsIcon = memo(function OverviewBarsIcon({
+  color,
+  height = 11,
+}: {
+  color: string;
+  height?: number;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+      <View style={{ width: 3, height, borderRadius: 1, backgroundColor: color }} />
+      <View style={{ width: 3, height, borderRadius: 1, backgroundColor: color, opacity: 0.68 }} />
+      <View style={{ width: 3, height, borderRadius: 1, backgroundColor: color, opacity: 0.36 }} />
+    </View>
+  );
+});
+
 /** Smooth native-driver breathing dot for live running / waiting-approval states. */
 export const PulseDot = memo(function PulseDot({
   color,
@@ -499,6 +516,14 @@ export function SheetModal({
     extrapolate: "clamp",
   });
 
+  const flatSheetStyle = StyleSheet.flatten(sheetStyle);
+  const customPadBottom =
+    typeof flatSheetStyle?.paddingBottom === "number" ? flatSheetStyle.paddingBottom : undefined;
+  const resolvedPadBottom =
+    Platform.OS === "android" && androidKbPad > 0
+      ? Math.min(12, customPadBottom ?? 12)
+      : Math.max(customPadBottom ?? 24, insets.bottom + (customPadBottom ?? 12));
+
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View ref={overlayRef} style={styles.sheetOverlay}>
@@ -510,7 +535,12 @@ export function SheetModal({
           behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
           <Animated.View style={[StyleSheet.absoluteFill, styles.sheetBackdrop, { opacity: backdropOpacity }]}>
-            <Pressable style={StyleSheet.absoluteFill} onPress={dismiss} />
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={dismiss}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss sheet"
+            />
           </Animated.View>
           <Animated.View
             style={[
@@ -518,13 +548,10 @@ export function SheetModal({
               {
                 backgroundColor: theme.bgCard,
                 borderColor: theme.borderStrong,
-                paddingBottom:
-                  Platform.OS === "android" && androidKbPad > 0
-                    ? 12
-                    : Math.max(24, insets.bottom + 12),
                 transform: [{ translateY: dragY }],
               },
               sheetStyle,
+              { paddingBottom: resolvedPadBottom },
             ]}
           >
             <View style={styles.grabberZone} {...pan.panHandlers}>
@@ -627,6 +654,8 @@ export const ChipPill = memo(function ChipPill({
   return (
     <Pressable
       disabled={disabled}
+      accessibilityRole="button"
+      accessibilityState={{ selected: active, disabled }}
       style={({ pressed }) => [
         size === "sm" ? styles.chipSm : styles.chipMd,
         { borderColor, backgroundColor, opacity: disabled ? 0.65 : 1 },
@@ -682,6 +711,8 @@ export const SheetHeader = memo(function SheetHeader({
       {onClose ? (
         <Pressable
           onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel={closeLabel}
           style={({ pressed }) => [styles.sheetCloseBtn, { backgroundColor: theme.bgElevated }, pressStyle(pressed)]}
         >
           <Text style={[styles.sheetCloseTxt, { color: theme.textSoft }]}>{closeLabel}</Text>
@@ -728,6 +759,8 @@ export const SheetActionRow = memo(function SheetActionRow({
     return (
       <Pressable
         disabled={disabled}
+        accessibilityRole="button"
+        accessibilityState={{ selected: highlighted, disabled }}
         style={[
           styles.sheetListRow,
           !last && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
@@ -744,6 +777,8 @@ export const SheetActionRow = memo(function SheetActionRow({
   return (
     <Pressable
       disabled={disabled}
+      accessibilityRole="button"
+      accessibilityState={{ selected: highlighted, disabled }}
       style={({ pressed }) => [
         styles.sheetCardRow,
         {

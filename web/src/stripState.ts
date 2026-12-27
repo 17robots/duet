@@ -166,6 +166,83 @@ export function overviewBaseWidth(w: ColumnWidthPreset): number {
   return 580;
 }
 
+export interface GlobalDraftDefaults {
+  provider: string;
+  effort: string;
+  mode: string;
+}
+
+/**
+ * Resolve initial composer options for a new chat in `ws`.
+ * Home always starts from Global Defaults; specific project workspaces restore
+ * their last-used options (falling back to Global Defaults + optional `.duet.dcf`).
+ */
+export function resolveDraftDefaultsForWorkspace(
+  ws: string,
+  globals: GlobalDraftDefaults,
+  wsModelPrefs: Record<string, WsModelPref>,
+): WsModelPref {
+  const cleanWs = (ws || "").trim();
+  if (!cleanWs || cleanWs === HOME_WS) {
+    return {
+      provider: globals.provider,
+      model: "",
+      effort: globals.effort,
+      mode: globals.mode,
+      defaultWorktree: false,
+    };
+  }
+  const saved = wsModelPrefs[cleanWs];
+  return {
+    provider: saved?.provider || globals.provider,
+    model: saved?.model ?? "",
+    effort: saved?.effort ?? globals.effort,
+    mode: saved?.mode || globals.mode,
+    defaultWorktree: Boolean(saved?.defaultWorktree),
+  };
+}
+
+/**
+ * Compute the DraftState fields to update when retargeting a draft to `nextWs` / `nextDir`.
+ * Moving across workspaces updates composer options via `resolveDraftDefaultsForWorkspace`
+ * (last-used options for specific workspaces, global defaults for Home); staying in the same
+ * workspace (e.g. changing only the folder) preserves the user's current draft options.
+ */
+export function resolveRetargetedDraftPatch(
+  cur: DraftState,
+  prevWs: string,
+  nextWs: string,
+  nextDir: string,
+  globals: GlobalDraftDefaults,
+  wsModelPrefs: Record<string, WsModelPref>,
+): Partial<DraftState> {
+  const fromWs = (prevWs || HOME_WS).trim() || HOME_WS;
+  const toWs = (nextWs || HOME_WS).trim() || HOME_WS;
+  if (fromWs === toWs) {
+    return {
+      workspace: toWs,
+      cwd: nextDir,
+      useWorktree: toWs === HOME_WS ? false : cur.useWorktree,
+    };
+  }
+  const defaults = resolveDraftDefaultsForWorkspace(toWs, globals, wsModelPrefs);
+  const nextUseWorktree =
+    toWs === HOME_WS
+      ? false
+      : cur.compareMode
+        ? true
+        : Boolean(defaults.defaultWorktree);
+  return {
+    workspace: toWs,
+    cwd: nextDir,
+    provider: defaults.provider,
+    model: defaults.model,
+    effort: defaults.effort,
+    mode: defaults.mode,
+    useWorktree: nextUseWorktree,
+  };
+}
+
 export function isVirtualPaneId(id: string): boolean {
   return (
     id.startsWith("draft-") ||

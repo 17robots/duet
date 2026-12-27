@@ -3501,13 +3501,16 @@
 /* Graceful server reconnect banner */
 .reconnect-banner {
   position: fixed;
-  top: 10px;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--z-floating, 50);
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+  max-width: calc(100vw - 24px);
   padding: 6px 12px;
   border-radius: 9px;
   border: 1px solid var(--warn);
@@ -3522,10 +3525,18 @@
   height: 7px;
   border-radius: 999px;
   background: var(--warn);
+  flex-shrink: 0;
 }
 
 .reconnect-text {
   white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .reconnect-text {
+    white-space: normal;
+    text-align: center;
+  }
 }
 
 /* Live spend budget warning pills (topbar & thread header) */

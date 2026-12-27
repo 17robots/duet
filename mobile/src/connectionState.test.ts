@@ -115,12 +115,24 @@ describe("ConnectionHealthMachine", () => {
 
   test("Auth error immediately marks offline regardless of prior transport health", () => {
     const m = new ConnectionHealthMachine();
-    m.onSseUp(1_000);
-    m.onHttpUp(1_000);
+    let s = m.onSseUp(1_000);
+    expect(s.authFailed).toBe(false);
+    s = m.onHttpUp(1_000);
+    expect(s.authFailed).toBe(false);
 
-    const s = m.onAuthError();
+    s = m.onAuthError();
     expect(s.connected).toBe(false);
     expect(s.offlineBannerVisible).toBe(true);
+    expect(s.authFailed).toBe(true);
     expect(s.shouldClearGrace).toBe(true);
+
+    // Recovering via HTTP or reset clears authFailed
+    s = m.onHttpUp(2_000);
+    expect(s.connected).toBe(true);
+    expect(s.authFailed).toBe(false);
+
+    m.onAuthError();
+    s = m.reset(true);
+    expect(s.authFailed).toBe(false);
   });
 });

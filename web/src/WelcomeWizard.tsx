@@ -6,28 +6,14 @@ import { attachModalFocusTrap } from "./modalFocus";
 import {
   type AppearanceMode,
   type AppearancePrefs,
+  isWelcomeCompleted,
   loadAppearance,
+  markWelcomeCompleted,
   saveAndApplyAppearance,
 } from "./themes";
 import type { DiscoveredProject, DiscoveredTool } from "./types";
 
-const WELCOME_DONE_KEY = "duet.welcomeCompleted.v1";
-
-export function isWelcomeCompleted(): boolean {
-  try {
-    return localStorage.getItem(WELCOME_DONE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function markWelcomeCompleted(): void {
-  try {
-    localStorage.setItem(WELCOME_DONE_KEY, "1");
-  } catch {
-    // ignore
-  }
-}
+export { isWelcomeCompleted, markWelcomeCompleted };
 
 export interface WelcomeWizardProps {
   open: boolean;
@@ -64,7 +50,7 @@ const CORE_AGENTS: Array<{
     aliases: ["claude", "claude-code"],
     name: "Claude Code",
     providerKey: "claude",
-    loginCmd: "claude login",
+    loginCmd: "claude auth login",
     installHint: "npm i -g @anthropic-ai/claude-code",
   },
   {
@@ -80,7 +66,7 @@ const CORE_AGENTS: Array<{
     aliases: ["antigravity", "agy"],
     name: "Antigravity",
     providerKey: "antigravity",
-    loginCmd: "agy auth login",
+    loginCmd: "agy login",
     installHint: "Install Antigravity CLI (agy)",
   },
   {
@@ -104,7 +90,7 @@ const CORE_AGENTS: Array<{
     aliases: ["pi", "pi-coding-agent"],
     name: "Pi",
     providerKey: "pi",
-    loginCmd: "pi --login",
+    loginCmd: "pi auth",
     installHint: "npm i -g @mariozechner/pi-coding-agent",
   },
 ];

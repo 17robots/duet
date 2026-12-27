@@ -34,16 +34,24 @@ fn tell(message: str) {
 
 nocopy struct LocalServer {
   running: bool,
+  managed: bool,
   child: *process.Child,
   url: str,
   log_path: str,
+  argv0: str,
+  dir_override: str,
+  port: u16,
   exit_code: u32,
   exit_signal: u32,
 }
 
-fn usage() i32 {
+fn print_usage() {
   console.println("usage: duet-desktop [--port 4321] [--dir FOLDER]")
   console.println("       duet-desktop --url URL")
+}
+
+fn usage() i32 {
+  print_usage()
   return 2
 }
 
@@ -61,7 +69,10 @@ fn main() i32 {
     i: usize = 0
     for i < args.len {
       a := args[i]
-      if (a == "--help") || (a == "-h") { return usage() }
+      if (a == "--help") || (a == "-h") {
+        print_usage()
+        return 0
+      }
       if (a == "--url") {
         if i + 1 >= args.len { return usage() }
         url = args[i + 1]
@@ -126,6 +137,10 @@ fn main() i32 {
         if server.running {
           url = server.url
         } else {
+          server.managed = true
+          server.argv0 = self_arg
+          server.dir_override = dir_override
+          server.port = port
           url = strings.format("http://127.0.0.1:{}", port)
         }
       }
@@ -414,11 +429,99 @@ fn start_local_server(
   }
   return .{
     running: true,
+    managed: true,
     child: child,
     url: strings.format("http://127.0.0.1:{}", port),
     log_path: log_path,
+    argv0: argv0,
+    dir_override: dir_override,
+    port: port,
     exit_code: 0,
     exit_signal: 0,
+  }
+}
+
+fn restart_local_server(server: *LocalServer) bool in region out {
+  if server == nil || !server.managed { return false }
+  if server.running {
+    stop_local_server(server)
+  }
+  told_len = 0
+  region scratch {
+    self_exe := platform_self_exe(server.argv0)
+    exe_dir := directory_of(self_exe)
+    duet_home := resolve_duet_home(exe_dir, server.dir_override)
+    if duet_home.len == 0 {
+      tell("could not locate duet.dcf and schemas/.")
+      return false
+    }
+    duet_bin := resolve_duet_binary(exe_dir, duet_home)
+    if duet_bin.len == 0 {
+      tell("could not locate the `duet` server binary.")
+      return false
+    }
+    argv: [4]str = [
+      duet_bin,
+      "serve",
+      "--port",
+      strings.format("{}", server.port),
+    ]
+    env := inherit_all_env()
+    log_path := server.log_path
+    if log_path.len == 0 { log_path = platform_server_log_path() }
+    out_redir := process.Redirect{}
+    err_redir := process.Redirect{}
+    log_file: fs.File
+    log_open := false
+    if log_path.len > 0 {
+      fs.remove(log_path) catch {}
+      log_file = fs.create_private(log_path) catch .{}
+      if fs.is_open(&log_file) {
+        fs.set_permissions(&log_file, 0o600) catch {}
+        out_redir = process.redirect(log_file.descriptor)
+        err_redir = process.redirect(log_file.descriptor)
+        log_open = true
+      }
+    }
+    console.println("duet-desktop: restarting {} in {} on port {}", duet_bin, duet_home, server.port)
+    child: *process.Child = nil
+    spawn_ok := true
+    in out {
+      for {
+        child = process.spawn(
+          duet_bin,
+          argv[..],
+          .{
+            output: out_redir,
+            error: err_redir,
+            directory: duet_home,
+            environment: env,
+            group: true,
+          },
+        ) catch err {
+          spawn_ok = false
+          tell(strings.format("could not restart local duet server: {}", err))
+          break
+        }
+        break
+      }
+    }
+    if log_open { fs.close(&log_file) }
+    if !spawn_ok || child == nil { return false }
+    wait_until_listening(child, server.port, log_path) catch err {
+      process.terminate_tree(child) catch {}
+      _ = process.wait(child, false) catch .{}
+      process.close(child)
+      if told_len == 0 {
+        tell(strings.format("could not restart local duet server: {}", err))
+      }
+      return false
+    }
+    server.running = true
+    server.child = child
+    server.exit_code = 0
+    server.exit_signal = 0
+    return true
   }
 }
 

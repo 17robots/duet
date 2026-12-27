@@ -649,7 +649,7 @@
 .codex-voice-act.send {
   background: var(--accent);
   border-color: var(--accent);
-  color: #0b0d12;
+  color: var(--accent-fg, #0b0d12);
   font-weight: 600;
 }
 
