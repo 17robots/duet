@@ -14,8 +14,8 @@ permissions:
   contents: write
 
 env:
-  DYN_VERSION: 0.1.0-preview.94
-  DCF_VERSION: 0.18.11
+  DYN_VERSION: 0.1.0-preview.95
+  DCF_VERSION: 0.18.12
 
 jobs:
   web:
