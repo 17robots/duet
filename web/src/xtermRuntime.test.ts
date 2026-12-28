@@ -8,6 +8,7 @@ import {
   disposeAllDetachedTerminals,
   disposeDetachedTerminal,
   getCachedCellMetrics,
+  hasWebglRenderer,
   peekInitialPtySize,
   recordInitialPtySize,
   resetWebglRendererStateForTest,
@@ -119,6 +120,8 @@ describe("xtermRuntime", () => {
       }
       expect(activeWebglRendererCount()).toBe(4);
       expect(disposed).toEqual(["gl-1"]);
+      expect(hasWebglRenderer("term-1")).toBe(false);
+      expect(hasWebglRenderer("term-2")).toBe(true);
 
       // Clearing texture atlas delegates to the active addon
       clearWebglRendererAtlas("term-2");
@@ -127,6 +130,7 @@ describe("xtermRuntime", () => {
       // Context loss automatically detaches & disposes that renderer so xterm uses DOM fallback
       lossHandlers.get("gl-2")?.();
       expect(disposed).toContain("gl-2");
+      expect(hasWebglRenderer("term-2")).toBe(false);
       expect(activeWebglRendererCount()).toBe(3);
 
       // Explicit detach cleans up remaining renderers

@@ -174,6 +174,9 @@ export interface DetachedTerminalInstance {
   lastByteCursor: string;
   lastSentCols: number;
   lastSentRows: number;
+  themeKey?: string;
+  lastHostW?: number;
+  lastHostH?: number;
   dispose: () => void;
 }
 
@@ -274,6 +277,10 @@ export function touchWebglRenderer(termId: string): void {
   if (!existing) return;
   activeWebglRenderers.delete(termId);
   activeWebglRenderers.set(termId, existing);
+}
+
+export function hasWebglRenderer(termId: string): boolean {
+  return activeWebglRenderers.has(termId);
 }
 
 export function attachWebglRenderer(

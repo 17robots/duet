@@ -1208,9 +1208,12 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     encoded := json.marshal<TerminalChunkEvent>(.{ data: safe }) catch ""
     testing.expect(encoded.len > 0, "sanitized terminal output must marshal cleanly to JSON")
 
-    // 2. Nonexistent cwd falls back cleanly instead of failing pty.spawn
+    // 2. Nonexistent cwd falls back cleanly, and "" / "." resolve to the same absolute cwd for warm-PTY matching
     fallback_cwd := resolve_terminal_cwd("/nonexistent-duet-path-xyz-999")
     testing.expect(fallback_cwd != "/nonexistent-duet-path-xyz-999", "missing cwd should fall back")
+    empty_cwd := resolve_terminal_cwd("")
+    dot_cwd := resolve_terminal_cwd(".")
+    testing.expect(empty_cwd == dot_cwd && strings.starts_with(empty_cwd, "/"), "empty and '.' cwd must normalize identically for warm PTY matching")
 
     // 3. Incremental delta read + list_terminal_sessions advance byte cursor without duplicating output
     eng := init_engine_with_db_path("duet.dcf", "schemas/providers.schema.dcf", "schemas/workflow.schema.dcf", "web/dist", ":memory:") catch {

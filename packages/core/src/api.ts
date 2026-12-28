@@ -927,6 +927,13 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
         rows: payload?.rows ?? 30,
         ssh_target: payload?.ssh_target ?? "",
       }),
+    prewarmTerminal: (payload?: { cwd?: string; cols?: number; rows?: number }) =>
+      post<{ ok: boolean }>("/api/terminals/prewarm", {
+        cwd: payload?.cwd ?? ".",
+        cols: payload?.cols ?? 100,
+        rows: payload?.rows ?? 30,
+        ssh_target: "",
+      }),
     terminalRead: (id: string, after = 0, waitMs = 0) =>
       get<TerminalReadResponse>(
         `/api/terminals/${enc(id)}/read?after=${Math.max(0, Math.floor(after))}&wait=${Math.max(0, Math.floor(waitMs))}`,
