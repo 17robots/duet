@@ -94,8 +94,10 @@ export interface GlobalShortcutsAndLifecycleDeps {
   stepBoardPeekRail?: (dir: "left" | "right") => void;
   moveBoardSelectionDir?: (dir: "left" | "right" | "up" | "down") => void;
   archiveBoardFocused?: () => void;
+  settleBoardFocused?: (andNext: boolean) => Promise<void> | void;
   approveBoardFocused?: (andNext: boolean) => Promise<void> | void;
   snoozeBoardFocused?: () => void;
+  renameBoardFocused?: () => void;
   openBoardFocusedInStrip?: () => void;
   getSidebarJumpFn: () => ((idx1Based: number) => boolean) | null;
   focusColumn: (colId: string, ws?: string, smooth?: boolean) => void;
@@ -650,10 +652,18 @@ export function attachGlobalShortcutsAndLifecycle(
       deps.toggleInboxRail();
     } else if (matchAct("settleAndNext")) {
       e.preventDefault();
-      void deps.settleFocusedThread(true);
+      if (deps.isHomeBoardActive?.()) {
+        void deps.settleBoardFocused?.(true);
+      } else {
+        void deps.settleFocusedThread(true);
+      }
     } else if (matchAct("settleFocused")) {
       e.preventDefault();
-      void deps.settleFocusedThread(false);
+      if (deps.isHomeBoardActive?.()) {
+        void deps.settleBoardFocused?.(false);
+      } else {
+        void deps.settleFocusedThread(false);
+      }
     } else if (matchAct("snoozeFocused")) {
       e.preventDefault();
       if (deps.isHomeBoardActive?.()) {
@@ -663,7 +673,11 @@ export function attachGlobalShortcutsAndLifecycle(
       }
     } else if (matchAct("renameThread")) {
       e.preventDefault();
-      deps.renameFocusedThread();
+      if (deps.isHomeBoardActive?.()) {
+        deps.renameBoardFocused?.();
+      } else {
+        deps.renameFocusedThread();
+      }
     } else if (matchAct("newWorktreeChat")) {
       e.preventDefault();
       deps.setOverviewMode(false);

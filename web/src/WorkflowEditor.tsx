@@ -178,7 +178,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const secondProv = () =>
     availProviders().find((p) => p.id !== primaryProv())?.id || primaryProv();
 
-  const loadWorkflowItem = (item: WorkflowFileInfo) => {
+  const loadWorkflowItem = (item: WorkflowFileInfo, opts?: { preserveStatus?: boolean }) => {
     setOriginalFile(item.file);
     setLoadedWorkflowName(item.workflow.name || "");
     setWfName(item.workflow.name || "");
@@ -199,10 +199,10 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
     setConfirmSwitchVisual(false);
     setConfirmDelete(false);
     setViewMode("visual");
-    setStatus(null);
+    if (!opts?.preserveStatus) setStatus(null);
   };
 
-  const refreshList = async (selectName?: string) => {
+  const refreshList = async (selectName?: string, opts?: { preserveStatus?: boolean }) => {
     setLoading(true);
     try {
       const items = await api.workflows();
@@ -210,12 +210,12 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
       if (selectName) {
         const hit = items.find((w) => w.workflow.name === selectName);
         if (hit) {
-          loadWorkflowItem(hit);
+          loadWorkflowItem(hit, opts);
           return;
         }
       }
       if (!originalFile() && steps().length === 0 && items.length > 0) {
-        loadWorkflowItem(items[0]);
+        loadWorkflowItem(items[0], opts);
       }
     } catch {
       // ignore
@@ -462,8 +462,13 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
   const addStep = (kind: "agent" | "shell" | "gate") => {
     const cur = steps();
     const prevLast = cur[cur.length - 1];
-    const num = cur.length + 1;
-    const baseId = kind === "shell" ? `check_${num}` : kind === "gate" ? `gate_${num}` : `step_${num}`;
+    const prefix = kind === "shell" ? "check" : kind === "gate" ? "gate" : "step";
+    let num = cur.length + 1;
+    let baseId = `${prefix}_${num}`;
+    while (cur.some((s) => s.id === baseId)) {
+      num += 1;
+      baseId = `${prefix}_${num}`;
+    }
     const newStep: EditableStep = {
       uid: nextUid(),
       id: baseId,
@@ -543,7 +548,7 @@ export function WorkflowEditor(props: WorkflowEditorProps) {
       setRawDcfDirty(false);
       setConfirmSwitchVisual(false);
       setStatus({ ok: true, text: `Saved ${res.file} ✓ (validated against workflow.schema.dcf)` });
-      await refreshList(res.workflow.workflow.name || name);
+      await refreshList(res.workflow.workflow.name || name, { preserveStatus: true });
       props.onWorkflowsChanged?.();
     } catch (err) {
       setStatus({ ok: false, text: err instanceof Error ? err.message : "Failed saving workflow" });

@@ -529,6 +529,9 @@ function UnifiedDiffView(props: {
       setScrollTop(0);
       if (scrollEl) scrollEl.scrollTop = 0;
       setConfirmDiscardHunkIdx(null);
+      setActiveKey(null);
+      setRangeStartIdx(null);
+      setRangeEndIdx(null);
     },
   );
 
@@ -1173,6 +1176,7 @@ export function DiffPane(props: DiffPaneProps) {
   let branchesLoadSeq = 0;
   let jjLoadSeq = 0;
   let radarLoadSeq = 0;
+  let auditSeq = 0;
 
   const loadSyncStatus = async () => {
     const seq = ++syncStatusSeq;
@@ -1599,10 +1603,13 @@ export function DiffPane(props: DiffPaneProps) {
 
   const runAiAudit = async () => {
     if (auditBusy()) return;
+    const reqSeq = ++auditSeq;
+    const reqDir = props.dir;
     setAuditBusy(true);
     try {
       const diffText = activeDiffText();
-      const res = await api.diffAudit({ dir: props.dir, diff: diffText });
+      const res = await api.diffAudit({ dir: reqDir, diff: diffText });
+      if (reqSeq !== auditSeq || props.dir !== reqDir) return;
       setAuditRes(res);
       const initChecked: Record<number, boolean> = {};
       (res.findings || []).forEach((f, idx) => {
@@ -1610,6 +1617,7 @@ export function DiffPane(props: DiffPaneProps) {
       });
       setAuditChecked(initChecked);
     } catch (err) {
+      if (reqSeq !== auditSeq || props.dir !== reqDir) return;
       setAuditRes({
         ok: false,
         reviewer_provider: "",
@@ -1619,7 +1627,7 @@ export function DiffPane(props: DiffPaneProps) {
         error: err instanceof Error ? err.message : "AI audit failed",
       });
     } finally {
-      setAuditBusy(false);
+      if (reqSeq === auditSeq) setAuditBusy(false);
     }
   };
 
@@ -1821,6 +1829,9 @@ export function DiffPane(props: DiffPaneProps) {
       scopedDiffSeq++;
       shipLoadSeq++;
       branchesLoadSeq++;
+      auditSeq++;
+      setAuditBusy(false);
+      setAuditChecked({});
       setSelectedRev("@");
       setJjFeedback(null);
       setSyncFeedback(null);

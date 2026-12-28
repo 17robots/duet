@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { defaultKeybinds, formatChord, matchChord, matchesAction } from "./keybinds";
+import {
+  defaultKeybinds,
+  formatChord,
+  isComposerSubmitKey,
+  matchChord,
+  matchesAction,
+} from "./keybinds";
 
 function fakeKeyEvent(init: Partial<KeyboardEvent>): KeyboardEvent {
   return {
@@ -57,5 +63,22 @@ describe("keybinds", () => {
     expect(formatChord("")).toBe("Unassigned");
     expect(formatChord("Mod+K")).toBe("⌘/Ctrl+K");
     expect(formatChord("Alt+Up")).toBe("Alt+↑");
+  });
+
+  test("isComposerSubmitKey respects enter vs mod-enter modes cleanly", () => {
+    // Enter mode: plain Enter and Mod+Enter submit; Shift+Enter and Alt+Enter do not
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter" }), "enter")).toBe(true);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", ctrlKey: true }), "enter")).toBe(true);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", metaKey: true }), "enter")).toBe(true);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", shiftKey: true }), "enter")).toBe(false);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", altKey: true }), "enter")).toBe(false);
+
+    // mod-enter mode: plain Enter inserts newline (false); Ctrl/Cmd+Enter submits; Mod+Shift+Enter does not
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter" }), "mod-enter")).toBe(false);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", shiftKey: true }), "mod-enter")).toBe(false);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", ctrlKey: true }), "mod-enter")).toBe(true);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", metaKey: true }), "mod-enter")).toBe(true);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", ctrlKey: true, shiftKey: true }), "mod-enter")).toBe(false);
+    expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", metaKey: true, altKey: true }), "mod-enter")).toBe(false);
   });
 });

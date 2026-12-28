@@ -390,11 +390,11 @@ export function SettingsModal(props: SettingsModalProps) {
   };
 
   let knowledgeLoadSeq = 0;
-  const loadKnowledgeForWs = async (ws: string) => {
+  const loadKnowledgeForWs = async (ws: string, opts?: { preserveMsg?: boolean }) => {
     const seq = ++knowledgeLoadSeq;
     setKnowledgeWs(ws);
     setKnowledgeLoading(true);
-    setKnowledgeMsg("");
+    if (!opts?.preserveMsg) setKnowledgeMsg("");
     try {
       const dir = props.workspaceDirs[ws] || ".";
       const res = await api.knowledgeGet(dir, ws);
@@ -434,7 +434,7 @@ export function SettingsModal(props: SettingsModalProps) {
         }
         setKnowledgeMsg(`Saved ${doc.label} ✓`);
       }
-      await loadKnowledgeForWs(ws);
+      await loadKnowledgeForWs(ws, { preserveMsg: true });
     } catch (err) {
       setKnowledgeMsg(err instanceof Error ? err.message : "Save failed");
     } finally {

@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { type Accessor, For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   type AttachedCompanionEntry,
   buildKanbanBoard,
@@ -250,6 +250,28 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const prevColumnById = new Map<string, KanbanColumnId>();
   const arrivalTimers = new Map<string, number>();
   const lastSelectedByCol: Partial<Record<KanbanColumnId, string>> = {};
+  let activeDragCleanup: (() => void) | null = null;
+  let activePeekResizeCleanup: (() => void) | null = null;
+  let suppressClickCleanup: (() => void) | null = null;
+
+  const suppressNextClick = () => {
+    suppressClickCleanup?.();
+    const onSuppressClick = (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cleanup();
+    };
+    const timer = window.setTimeout(() => {
+      cleanup();
+    }, 0);
+    const cleanup = () => {
+      window.removeEventListener("click", onSuppressClick, true);
+      window.clearTimeout(timer);
+      if (suppressClickCleanup === cleanup) suppressClickCleanup = null;
+    };
+    suppressClickCleanup = cleanup;
+    window.addEventListener("click", onSuppressClick, true);
+  };
 
   const clearPeekTimers = () => {
     if (peekEnterRaf1 !== null) {
@@ -656,6 +678,9 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   );
 
   onCleanup(() => {
+    activeDragCleanup?.();
+    activePeekResizeCleanup?.();
+    suppressClickCleanup?.();
     clearPeekTimers();
     for (const t of arrivalTimers.values()) window.clearTimeout(t);
     arrivalTimers.clear();
@@ -781,10 +806,12 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     const target = e.target as HTMLElement | null;
     if (target?.closest("button, input, a, .kb-ws-popover, .kb-sub-row")) return;
 
+    activeDragCleanup?.();
+
     const startX = e.clientX;
     const startY = e.clientY;
     let moved = false;
-    const prevSelect = document.body.style.userSelect;
+    let prevSelect = "";
 
     const resolveDropTargets = (cx: number, cy: number) => {
       const els = document.elementsFromPoint(cx, cy);
@@ -810,6 +837,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       if (!moved && Math.hypot(dx, dy) < 6) return;
       if (!moved) {
         moved = true;
+        prevSelect = document.body.style.userSelect;
         document.body.style.userSelect = "none";
       }
       const { hoverCol, hoverWs } = resolveDropTargets(ev.clientX, ev.clientY);
@@ -829,7 +857,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       window.removeEventListener("pointermove", onMove, true);
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("pointercancel", onCancel, true);
-      document.body.style.userSelect = prevSelect;
+      if (moved) {
+        document.body.style.userSelect = prevSelect;
+      }
+      if (activeDragCleanup === cleanup) activeDragCleanup = null;
     };
 
     const onCancel = () => {
@@ -841,7 +872,9 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       cleanup();
       const st = dragState();
       setDragState(null);
-      if (!moved || !st) return;
+      if (!moved) return;
+      suppressNextClick();
+      if (!st) return;
 
       const { hoverCol, hoverWs } = resolveDropTargets(ev.clientX, ev.clientY);
 
@@ -877,6 +910,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       }
     };
 
+    activeDragCleanup = cleanup;
     window.addEventListener("pointermove", onMove, true);
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("pointercancel", onCancel, true);
@@ -886,33 +920,36 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const startPeekResize = (e: PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    activePeekResizeCleanup?.();
     const startX = e.clientX;
     const rootW = rootRef?.getBoundingClientRect().width ?? window.innerWidth;
     const hasSplit = Boolean(props.peekCompanion);
     const activeSavedW = hasSplit ? peekSplitWidthPx() : peekWidthPx();
     const startW =
-      activeSavedW ?? Math.round(rootW * (hasSplit ? 0.72 : peekWide() ? 0.62 : 0.46));
+      activeSavedW ?? Math.round(rootW * (hasSplit ? 0.88 : peekWide() ? 0.62 : 0.46));
     const prevSelect = document.body.style.userSelect;
     document.body.style.userSelect = "none";
     setPeekResizing(true);
 
     const onMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const minW = hasSplit ? 620 : 360;
-      const next = Math.max(minW, Math.min(Math.round(rootW * 0.88), startW + delta));
+      const minW = hasSplit ? 680 : 360;
+      const next = Math.max(minW, Math.min(Math.round(rootW * 0.92), startW + delta));
       if (hasSplit) setPeekSplitWidthPx(next);
       else setPeekWidthPx(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove, true);
-      window.removeEventListener("pointerup", onUp, true);
-      window.removeEventListener("pointercancel", onUp, true);
+      window.removeEventListener("pointerup", cleanup, true);
+      window.removeEventListener("pointercancel", cleanup, true);
       document.body.style.userSelect = prevSelect;
       setPeekResizing(false);
+      if (activePeekResizeCleanup === cleanup) activePeekResizeCleanup = null;
     };
+    activePeekResizeCleanup = cleanup;
     window.addEventListener("pointermove", onMove, true);
-    window.addEventListener("pointerup", onUp, true);
-    window.addEventListener("pointercancel", onUp, true);
+    window.addEventListener("pointerup", cleanup, true);
+    window.addEventListener("pointercancel", cleanup, true);
   };
 
   const peekCard = createMemo(() => {
@@ -950,63 +987,66 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     return (r?.workspace || HOME_WS).trim() || HOME_WS;
   });
 
-  const renderCard = (card: KanbanCard) => {
-    const isSelected = () => props.selectedCardId === card.id;
-    const isPeeked = () => props.peekTarget?.id === card.id;
+  const renderCard = (card: Accessor<KanbanCard>) => {
+    const isSelected = () => props.selectedCardId === card().id;
+    const isPeeked = () => props.peekTarget?.id === card().id;
     const isParentFocused = () =>
       isPeeked() && (!props.peekCompanion || props.peekFocusSlot === "parent");
-    const isDraggingThis = () => dragState()?.active && dragState()?.card.id === card.id;
-    const isArrived = () => arrivedIds().has(card.id);
-    const pill = () => statusPillLabel(card, props.nowMs);
-    const wsAccent = () => workspaceAccentIndex(card.workspace);
-    const wsLabel = () => (card.workspace === HOME_WS ? "Home" : card.workspace);
-    const isApproval = () => (card.status || "").toLowerCase() === "waiting_approval";
-    const isUrgent = () => isApproval() || card.lifecycle === "failed";
-    const menuOpen = () => wsMenuCardId() === card.id;
+    const isDraggingThis = () => dragState()?.active && dragState()?.card.id === card().id;
+    const isArrived = () => arrivedIds().has(card().id);
+    const pill = () => statusPillLabel(card(), props.nowMs);
+    const wsAccent = () => workspaceAccentIndex(card().workspace);
+    const wsLabel = () => (card().workspace === HOME_WS ? "Home" : card().workspace);
+    const isApproval = () => (card().status || "").toLowerCase() === "waiting_approval";
+    const isUrgent = () => isApproval() || card().lifecycle === "failed";
+    const menuOpen = () => wsMenuCardId() === card().id;
 
-    const subExpanded = () => Boolean(expandedSubsByCard()[card.id]);
-    const visibleSubs = () =>
-      subExpanded() || card.subItems.length <= 3 ? card.subItems : card.subItems.slice(0, 3);
-    const hiddenSubCount = () => Math.max(0, card.subItems.length - visibleSubs().length);
+    const subExpanded = () => Boolean(expandedSubsByCard()[card().id]);
+    const visibleSubs = () => {
+      const subs = card().subItems;
+      return subExpanded() || subs.length <= 3 ? subs : subs.slice(0, 3);
+    };
+    const hiddenSubCount = () => Math.max(0, card().subItems.length - visibleSubs().length);
 
     return (
       <div
-        class={`kb-card kind-${card.kind} col-${card.column} tone-${card.tone} ${
+        class={`kb-card kind-${card().kind} col-${card().column} tone-${card().tone} ${
           isUrgent() ? "is-urgent" : ""
         } ${isSelected() ? "is-selected" : ""} ${isPeeked() ? "is-peeked" : ""} ${
           isParentFocused() ? "is-peek-focused" : ""
         } ${isDraggingThis() ? "is-dragging" : ""} ${isArrived() ? "kb-card-arrived" : ""}`}
-        data-kb-card-id={card.id}
-        onPointerDown={(e) => startCardPointerDrag(e, card)}
-        onContextMenu={(e) => props.onCardContextMenu(e, card)}
+        data-kb-card-id={card().id}
+        onPointerDown={(e) => startCardPointerDrag(e, card())}
+        onContextMenu={(e) => props.onCardContextMenu(e, card())}
         onClick={(e) => {
           if ((e.target as HTMLElement | null)?.closest("button, .kb-ws-popover, .kb-sub-row")) return;
-          props.onSelectCard(card.id);
-          props.onOpenPeek({ kind: card.kind, id: card.id, openedColumn: card.column });
+          const c = card();
+          props.onSelectCard(c.id);
+          props.onOpenPeek({ kind: c.kind, id: c.id, openedColumn: c.column });
         }}
       >
         <div class="kb-card-top">
           <span
-            class={`kb-status-dot tone-${card.tone} ${
-              card.lifecycle === "working" ? "is-live" : ""
-            } ${card.kind === "draft" ? "is-draft" : ""}`}
+            class={`kb-status-dot tone-${card().tone} ${
+              card().lifecycle === "working" ? "is-live" : ""
+            } ${card().kind === "draft" ? "is-draft" : ""}`}
           />
-          <span class="kb-card-title" title={card.title}>
-            {card.title}
+          <span class="kb-card-title" title={card().title}>
+            {card().title}
           </span>
-          <Show when={card.pinned}>
+          <Show when={card().pinned}>
             <span class="kb-pin-star" title="Pinned">
               <IconStar size={11} filled />
             </span>
           </Show>
-          <Show when={card.updatedAt > 0 && !card.isSnoozed}>
-            <span class="kb-card-age">{formatAgo(card.updatedAt, props.nowMs)}</span>
+          <Show when={card().updatedAt > 0 && !card().isSnoozed}>
+            <span class="kb-card-age">{formatAgo(card().updatedAt, props.nowMs)}</span>
           </Show>
         </div>
 
-        <Show when={card.liveActivity || card.snippet}>
-          <div class={`kb-card-body ${card.liveActivity ? "is-live-act" : ""}`}>
-            {card.liveActivity || card.snippet}
+        <Show when={card().liveActivity || card().snippet}>
+          <div class={`kb-card-body ${card().liveActivity ? "is-live-act" : ""}`}>
+            {card().liveActivity || card().snippet}
           </div>
         </Show>
 
@@ -1018,7 +1058,8 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               title={`Workspace: ${wsLabel()} · click to reassign`}
               onClick={(e) => {
                 e.stopPropagation();
-                setWsMenuCardId((cur) => (cur === card.id ? null : card.id));
+                const id = card().id;
+                setWsMenuCardId((cur) => (cur === id ? null : id));
               }}
             >
               <span class={`kb-ws-dot ws-accent-${wsAccent()}`} />
@@ -1031,15 +1072,16 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   {(w) => (
                     <button
                       type="button"
-                      class={`kb-ws-pop-item ${w() === card.workspace ? "active" : ""}`}
+                      class={`kb-ws-pop-item ${w() === card().workspace ? "active" : ""}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         setWsMenuCardId(null);
-                        if (w() === card.workspace) return;
-                        if (card.kind === "draft") {
-                          props.onRetargetDraft(card.id, w());
+                        const c = card();
+                        if (w() === c.workspace) return;
+                        if (c.kind === "draft") {
+                          props.onRetargetDraft(c.id, w());
                         } else {
-                          props.onMoveRunWorkspace(card.id, card.workspace, w());
+                          props.onMoveRunWorkspace(c.id, c.workspace, w());
                         }
                       }}
                     >
@@ -1055,12 +1097,13 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   onClick={(e) => {
                     e.stopPropagation();
                     setWsMenuCardId(null);
+                    const c = card();
                     props.onAddWorkspace((newWs, newDir) => {
-                      if (newWs === card.workspace && (!newDir || card.kind !== "draft")) return;
-                      if (card.kind === "draft") {
-                        props.onRetargetDraft(card.id, newWs, newDir);
+                      if (newWs === c.workspace && (!newDir || c.kind !== "draft")) return;
+                      if (c.kind === "draft") {
+                        props.onRetargetDraft(c.id, newWs, newDir);
                       } else {
-                        props.onMoveRunWorkspace(card.id, card.workspace, newWs);
+                        props.onMoveRunWorkspace(c.id, c.workspace, newWs);
                       }
                     });
                   }}
@@ -1074,36 +1117,36 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
           <Show when={pill()}>
             <span
-              class={`kb-state-chip tone-${card.tone} ${
-                card.column === "needs_you" && card.naturalColumn === "ready" ? "is-anchored" : ""
+              class={`kb-state-chip tone-${card().tone} ${
+                card().column === "needs_you" && card().naturalColumn === "ready" ? "is-anchored" : ""
               }`}
             >
-              <Show when={card.isSnoozed}>
+              <Show when={card().isSnoozed}>
                 <IconClock size={10} />
               </Show>
               <span>{pill()}</span>
             </span>
           </Show>
 
-          <Show when={card.provider || card.model}>
-            <span class="kb-model-chip" title={`${card.provider} ${card.model}`.trim()}>
-              <Show when={card.provider}>
-                <ProviderIcon kind={card.provider} size={11} />
+          <Show when={card().provider || card().model}>
+            <span class="kb-model-chip" title={`${card().provider} ${card().model}`.trim()}>
+              <Show when={card().provider}>
+                <ProviderIcon kind={card().provider} size={11} />
               </Show>
-              <span>{shortModelName(card.model) || card.provider}</span>
+              <span>{shortModelName(card().model) || card().provider}</span>
             </span>
           </Show>
 
-          <Show when={card.useWorktree || card.branch}>
-            <span class="kb-branch-chip" title={card.branch || "Isolated worktree"}>
+          <Show when={card().useWorktree || card().branch}>
+            <span class="kb-branch-chip" title={card().branch || "Isolated worktree"}>
               <IconBranch size={10} />
-              <span>{card.branch ? card.branch.slice(0, 16) : "wt"}</span>
+              <span>{card().branch ? card().branch.slice(0, 16) : "wt"}</span>
             </span>
           </Show>
         </div>
 
         {/* Nested Sub-Items Tree (subagents, side chats, attached terminals/diffs/files) */}
-        <Show when={card.subItems.length > 0}>
+        <Show when={card().subItems.length > 0}>
           <div class="kb-sub-tree">
             <For each={visibleSubs()} keyed={(s) => s.id}>
               {(sub) => {
@@ -1119,9 +1162,11 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                     title={`${sub().label} · click to open in split peek (Alt+H/L to cycle)`}
                     onClick={(e) => {
                       e.stopPropagation();
+                      const c = card();
+                      const s = sub();
                       props.onOpenCompanion(
-                        { kind: sub().kind, id: sub().id, parentId: card.id },
-                        { kind: card.kind, id: card.id, openedColumn: card.column },
+                        { kind: s.kind, id: s.id, parentId: c.id },
+                        { kind: c.kind, id: c.id, openedColumn: c.column },
                       );
                     }}
                   >
@@ -1142,7 +1187,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                         title="Close companion"
                         onClick={(e) => {
                           e.stopPropagation();
-                          props.onDetachCompanion(card.id, sub().kind, sub().id);
+                          props.onDetachCompanion(card().id, sub().kind, sub().id);
                         }}
                       >
                         ×
@@ -1152,13 +1197,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                 );
               }}
             </For>
-            <Show when={hiddenSubCount() > 0 || (subExpanded() && card.subItems.length > 3)}>
+            <Show when={hiddenSubCount() > 0 || (subExpanded() && card().subItems.length > 3)}>
               <button
                 type="button"
                 class="kb-sub-more-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setExpandedSubsByCard((prev) => ({ ...prev, [card.id]: !prev[card.id] }));
+                  const id = card().id;
+                  setExpandedSubsByCard((prev) => ({ ...prev, [id]: !prev[id] }));
                 }}
               >
                 {subExpanded() ? "Show fewer" : `+${hiddenSubCount()} more`}
@@ -1170,17 +1216,17 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         {/* Contextual quick actions (urgent/draft always visible; quiet on Idle/Done until hover/select) */}
         <div
           class={`kb-card-actions ${
-            card.kind === "draft" || isApproval() || card.isSnoozed ? "always-show" : "hover-quiet"
+            card().kind === "draft" || isApproval() || card().isSnoozed ? "always-show" : "hover-quiet"
           }`}
         >
-          <Show when={card.kind === "draft" && !card.draft?.launching}>
+          <Show when={card().kind === "draft" && !card().draft?.launching}>
             <button
               type="button"
               class="kb-act-btn primary"
               title="Send & launch now"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onLaunchDraft(card.id);
+                props.onLaunchDraft(card().id);
               }}
             >
               <IconPlay size={10} />
@@ -1192,21 +1238,21 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               title="Discard draft"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onDiscardDraft(card.id);
+                props.onDiscardDraft(card().id);
               }}
             >
               <IconClose size={10} />
             </button>
           </Show>
 
-          <Show when={card.kind === "run" && card.isSnoozed}>
+          <Show when={card().kind === "run" && card().isSnoozed}>
             <button
               type="button"
               class="kb-act-btn primary"
               title="Wake snoozed thread"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onWakeRun(card.id);
+                props.onWakeRun(card().id);
               }}
             >
               <IconPlay size={10} />
@@ -1214,14 +1260,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             </button>
           </Show>
 
-          <Show when={card.kind === "run" && isApproval()}>
+          <Show when={card().kind === "run" && isApproval()}>
             <button
               type="button"
               class="kb-act-btn warn"
               title="Approve pending step / tool (Alt+Y)"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onApproveRun(card.id);
+                props.onApproveRun(card().id);
               }}
             >
               <IconCheck size={10} />
@@ -1229,14 +1275,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             </button>
           </Show>
 
-          <Show when={card.kind === "run" && card.column === "ready"}>
+          <Show when={card().kind === "run" && card().column === "ready"}>
             <button
               type="button"
               class="kb-act-btn subtle"
               title="Mark Done / archive (Alt+W)"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onArchiveRun(card.id);
+                props.onArchiveRun(card().id);
               }}
             >
               <IconCheck size={10} />
@@ -1244,14 +1290,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             </button>
           </Show>
 
-          <Show when={card.kind === "run" && card.column === "done"}>
+          <Show when={card().kind === "run" && card().column === "done"}>
             <button
               type="button"
               class="kb-act-btn subtle"
               title="Restore to active board"
               onClick={(e) => {
                 e.stopPropagation();
-                props.onRestoreRun(card.id);
+                props.onRestoreRun(card().id);
               }}
             >
               <IconRefresh size={10} />
@@ -1693,7 +1739,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                                 data-kanban-ws={ws()}
                               >
                                 <For each={cards()} keyed={(c) => c.id}>
-                                  {(card) => renderCard(card())}
+                                  {(card) => renderCard(card)}
                                 </For>
                               </div>
                             );
@@ -1787,7 +1833,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                           </div>
                         }
                       >
-                        {(card) => renderCard(card())}
+                        {(card) => renderCard(card)}
                       </For>
 
                       <Show when={col().id === "done" && snapshot().doneTotal > cards().length}>

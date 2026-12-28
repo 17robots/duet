@@ -1340,7 +1340,7 @@
   flex-direction: column;
   width: 46%;
   min-width: 400px;
-  max-width: 88%;
+  max-width: 92%;
   height: 100%;
   background: var(--surface);
   border-left: 1px solid var(--border-strong);
@@ -1392,8 +1392,8 @@
 }
 
 .kb-peek-drawer.is-split {
-  width: 72%;
-  min-width: 620px;
+  width: 88%;
+  min-width: 680px;
 }
 
 .kb-peek-resize-handle {
@@ -1577,6 +1577,16 @@
 
 .kb-peek-pane-parent {
   contain: layout style;
+}
+
+/* Preserve the single-pane parent width (46% / 88% = 52.2727%) when a side companion opens
+   so heavy parent threads do not reflow thousands of DOM nodes while the terminal mounts. */
+.kb-peek-drawer.is-split:not(.is-wide) .kb-peek-split.is-two-pane .kb-peek-pane-parent {
+  flex: 0 0 52.2727%;
+}
+
+.kb-peek-drawer.is-split.is-wide .kb-peek-split.is-two-pane .kb-peek-pane-parent {
+  flex: 1 1 54%;
 }
 
 .kb-peek-split.is-two-pane .kb-peek-pane.is-focused-pane {
@@ -1945,6 +1955,9 @@
 @media (max-width: 1100px) {
   .kb-peek-split.is-two-pane {
     flex-direction: column;
+  }
+  .kb-peek-drawer.is-split .kb-peek-split.is-two-pane .kb-peek-pane-parent {
+    flex: 1 1 0%;
   }
   .kb-peek-pane-companion {
     border-left: 0;

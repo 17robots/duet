@@ -4,7 +4,10 @@ import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { api } from "./api";
 import { terminalStreamHub, type TerminalSubscriptionHandle } from "./terminalStreamHub";
 import {
+  attachWebglRenderer,
   clearInitialPtySize,
+  clearWebglRendererAtlas,
+  detachWebglRenderer,
   disposeDetachedTerminal,
   getCachedCellMetrics,
   getLoadedXterm,
@@ -15,6 +18,7 @@ import {
   setCachedCellMetrics,
   stashDetachedTerminal,
   takeDetachedTerminal,
+  touchWebglRenderer,
   type DetachedTerminalInstance,
   type XtermRuntimeModules,
 } from "./xtermRuntime";
@@ -342,6 +346,7 @@ function TerminalSlot(props: {
   paneFocused: boolean;
   onActivate: () => void;
   onExited: () => void;
+  onRestartSplit?: () => void;
   onRequestCloseSplit?: () => void;
   onRegister: (id: string, handle: TerminalSlotHandle | null) => void;
   onSearchResults: (id: string, idx: number, count: number) => void;
@@ -359,6 +364,7 @@ function TerminalSlot(props: {
   let ensureMountedFn: (() => void) | null = null;
   let syncSizeFn: ((immediate?: boolean) => void) | null = null;
   const [streamDisconnected, setStreamDisconnected] = createSignal(false);
+  const [sessionLost, setSessionLost] = createSignal(false);
 
   createEffect(
     () => props.split.info.id,
@@ -368,10 +374,16 @@ function TerminalSlot(props: {
       let cleanupFn: (() => void) | null = null;
       let xtermMountStarted = false;
       setStreamDisconnected(false);
+      setSessionLost(false);
 
+      const WRITE_SLICE_MAX = 32768;
+      const MAX_PENDING_OUT_CHARS = 2 * 1024 * 1024;
+      const TRIM_KEEP_CHARS = 1536 * 1024;
       let pendingOut = "";
       let writeRafId = 0;
+      let writeInFlight = false;
       let exitedEarly = false;
+      let sessionLostEarly = false;
       let exitedInSession = false;
       let lastByteCursor = "";
       // Check if a live detached xterm instance exists for this terminal (e.g. reopening Board side-peek
@@ -381,6 +393,10 @@ function TerminalSlot(props: {
       if (cachedEntry?.lastByteCursor) {
         lastByteCursor = cachedEntry.lastByteCursor;
       }
+      const scheduleFlushOutput = () => {
+        if (disposed || writeInFlight || writeRafId || !pendingOut || !termInstance) return;
+        writeRafId = requestAnimationFrame(flushOutput);
+      };
       const flushOutput = () => {
         if (writeRafId) {
           cancelAnimationFrame(writeRafId);
@@ -390,9 +406,22 @@ function TerminalSlot(props: {
           if (disposed) pendingOut = "";
           return;
         }
-        const chunk = pendingOut;
-        pendingOut = "";
-        termInstance.write(chunk);
+        if (writeInFlight) return;
+        let slice: string;
+        if (pendingOut.length <= WRITE_SLICE_MAX) {
+          slice = pendingOut;
+          pendingOut = "";
+        } else {
+          slice = pendingOut.slice(0, WRITE_SLICE_MAX);
+          pendingOut = pendingOut.slice(WRITE_SLICE_MAX);
+        }
+        writeInFlight = true;
+        termInstance.write(slice, () => {
+          writeInFlight = false;
+          if (!disposed && pendingOut && termInstance) {
+            scheduleFlushOutput();
+          }
+        });
       };
 
       let activeSub: TerminalSubscriptionHandle | null = null;
@@ -401,7 +430,7 @@ function TerminalSlot(props: {
         activeSub = null;
       };
       const connectStream = () => {
-        if (disposed || props.split.exited || !props.visible) return;
+        if (disposed || props.split.exited || sessionLost() || !props.visible) return;
         activeSub?.close();
         setStreamDisconnected(false);
         const sub = terminalStreamHub.subscribe(termId, lastByteCursor, {
@@ -413,17 +442,31 @@ function TerminalSlot(props: {
             if (!disposed && streamDisconnected()) setStreamDisconnected(false);
             if (!chunk) return;
             pendingOut += chunk;
+            if (pendingOut.length > MAX_PENDING_OUT_CHARS) {
+              pendingOut = `\r\n[...output truncated to keep terminal responsive...]\r\n${pendingOut.slice(pendingOut.length - TRIM_KEEP_CHARS)}`;
+            }
             if (!termInstance) return;
-            if (pendingOut.length >= 32768) {
+            if (!writeInFlight && pendingOut.length >= WRITE_SLICE_MAX) {
               flushOutput();
-            } else if (!writeRafId) {
-              writeRafId = requestAnimationFrame(flushOutput);
+            } else {
+              scheduleFlushOutput();
             }
           },
-          onExit: () => {
+          onExit: (_code, reason) => {
             exitedInSession = true;
             disposeDetachedTerminal(termId);
-            if (termInstance) {
+            const vanished = reason === "not_found";
+            if (vanished) {
+              if (termInstance) {
+                flushOutput();
+                if (!disposed) {
+                  setStreamDisconnected(false);
+                  setSessionLost(true);
+                }
+              } else {
+                sessionLostEarly = true;
+              }
+            } else if (termInstance) {
               flushOutput();
               if (!disposed) setStreamDisconnected(false);
               props.onExited();
@@ -434,7 +477,7 @@ function TerminalSlot(props: {
             if (activeSub === sub) activeSub = null;
           },
           onError: () => {
-            if (!disposed && !props.split.exited) {
+            if (!disposed && !props.split.exited && !sessionLost()) {
               setStreamDisconnected(true);
             }
           },
@@ -637,6 +680,7 @@ function TerminalSlot(props: {
 
           const syncXtermTheme = () => {
             term.options.theme = readXtermTheme(true);
+            clearWebglRendererAtlas(termId);
             const nextFont = readTerminalFontPrefs();
             const fontChanged =
               term.options.fontFamily !== nextFont.fontFamily ||
@@ -644,6 +688,7 @@ function TerminalSlot(props: {
             if (fontChanged) {
               term.options.fontFamily = nextFont.fontFamily;
               term.options.fontSize = nextFont.fontSize;
+              clearWebglRendererAtlas(termId);
               try {
                 const proposed = fit.proposeDimensions();
                 if (proposed && proposed.cols >= 4 && proposed.rows >= 2) {
@@ -744,7 +789,10 @@ function TerminalSlot(props: {
           };
 
           if (pendingOut) flushOutput();
-          if (exitedEarly) {
+          if (sessionLostEarly) {
+            setStreamDisconnected(false);
+            setSessionLost(true);
+          } else if (exitedEarly) {
             setStreamDisconnected(false);
             props.onExited();
           }
@@ -801,7 +849,7 @@ function TerminalSlot(props: {
           });
 
           const dataDisp = term.onData((data) => {
-            if (props.overviewMode || props.split.exited) return;
+            if (props.overviewMode || props.split.exited || sessionLost()) return;
             enqueueInput(props.transformInput ? props.transformInput(data) : data);
           });
 
@@ -831,6 +879,7 @@ function TerminalSlot(props: {
             ensureMountedFn = null;
             syncSizeFn = null;
             props.onRegister(termId, null);
+            detachWebglRenderer(termId);
             fileLinkDisp.dispose();
             searchDisp?.dispose();
             unsubXtermTheme();
@@ -850,6 +899,7 @@ function TerminalSlot(props: {
                 lastSentCols,
                 lastSentRows,
                 dispose: () => {
+                  detachWebglRenderer(termId);
                   try {
                     term.dispose();
                   } catch {}
@@ -867,7 +917,12 @@ function TerminalSlot(props: {
           };
         };
 
-        const mountWithModules = ({ Terminal: XTerm, FitAddon: XFit, WebLinksAddon: XWebLinks }: XtermRuntimeModules) => {
+        const mountWithModules = ({
+          Terminal: XTerm,
+          FitAddon: XFit,
+          WebLinksAddon: XWebLinks,
+          WebglAddon: XWebgl,
+        }: XtermRuntimeModules) => {
           if (disposed || !hostRef) return;
           const fontPrefs = readTerminalFontPrefs();
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
@@ -912,6 +967,10 @@ function TerminalSlot(props: {
           term.loadAddon(fit);
           term.loadAddon(webLinks);
           term.open(containerEl);
+          // Attach hardware-accelerated WebGL2 renderer (falls back to DOM automatically on context loss or unsupported GPU).
+          if (!props.overviewMode) {
+            attachWebglRenderer(termId, term, XWebgl);
+          }
 
           wireTerm(
             term,
@@ -938,6 +997,16 @@ function TerminalSlot(props: {
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
           const fontKey = `${fontPrefs.fontFamily}|${fontPrefs.fontSize}|${dpr}`;
           hostRef.replaceChildren(reused.containerEl);
+          // Re-enable WebGL2 renderer on the next frame after layout settles
+          const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
+          if (webglCtor && !props.overviewMode) {
+            mountRafId = requestAnimationFrame(() => {
+              mountRafId = 0;
+              if (!disposed && props.visible && !props.overviewMode) {
+                attachWebglRenderer(termId, reused.term, webglCtor);
+              }
+            });
+          }
           // Defer size/focus sync onto the next rAF so drawer/strip layout settles first with zero forced reflow.
           wireTerm(
             reused.term,
@@ -1009,14 +1078,20 @@ function TerminalSlot(props: {
   createEffect(
     () => props.visible && !props.split.exited,
     (vis) => {
+      const id = props.split.info.id;
       if (vis) {
         ensureMountedFn?.();
         ensureStreamFn?.();
         if (termInstance) {
+          const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
+          if (webglCtor && !props.overviewMode) {
+            attachWebglRenderer(id, termInstance, webglCtor);
+          }
           requestAnimationFrame(() => syncSizeFn?.(true));
         }
       } else {
         disconnectStreamFn?.();
+        detachWebglRenderer(id);
       }
     },
   );
@@ -1026,6 +1101,15 @@ function TerminalSlot(props: {
     (shouldBlink) => {
       if (termInstance && termInstance.options.cursorBlink !== shouldBlink) {
         termInstance.options.cursorBlink = shouldBlink;
+      }
+      if (shouldBlink && termInstance) {
+        const id = props.split.info.id;
+        const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
+        if (webglCtor) {
+          attachWebglRenderer(id, termInstance, webglCtor);
+        } else {
+          touchWebglRenderer(id);
+        }
       }
       if (shouldBlink && termInstance && hostRef) {
         const rafId = requestAnimationFrame(() => {
@@ -1083,7 +1167,36 @@ function TerminalSlot(props: {
           </Show>
         </div>
       </Show>
-      <Show when={streamDisconnected() && !props.split.exited}>
+      <Show when={sessionLost() && !props.split.exited}>
+        <div class="t3-term-warn-bar">
+          <span>Shell session ended (server restarted). Scrollback preserved.</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <Show when={props.onRestartSplit}>
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onRestartSplit?.();
+                }}
+              >
+                New shell
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onExited();
+              }}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </Show>
+      <Show when={streamDisconnected() && !sessionLost() && !props.split.exited}>
         <div class="t3-term-warn-bar">
           <span>Terminal stream disconnected.</span>
           <button
@@ -1299,8 +1412,10 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
     }
   };
 
-  const restartActiveSplit = async () => {
-    const split = activeSplit();
+  const restartSplitById = async (targetTermId?: string) => {
+    const split = targetTermId
+      ? props.state.tabs.flatMap((t) => t.splits).find((s) => s.info.id === targetTermId) ?? activeSplit()
+      : activeSplit();
     if (!split || busyAction() || disposed) return;
     setBusyAction(true);
     setPaneError("");
@@ -1314,6 +1429,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
       }
       props.onStateChange(replaceTerminalInState(props.state, oldId, nextInfo));
       disposeDetachedTerminal(oldId);
+      queueMicrotask(() => disposeDetachedTerminal(oldId));
       void api.closeTerminal(oldId).catch(() => {});
       focusActiveTerminal();
     } catch (err) {
@@ -1324,6 +1440,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
       if (!disposed) setBusyAction(false);
     }
   };
+  const restartActiveSplit = () => restartSplitById();
 
   const finalizeCloseSurface = () => {
     setConfirmClose(null);
@@ -2002,6 +2119,7 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
                               // and closes the terminal column once the last shell exits.
                               finalizeCloseSplit(tab().id, split().info.id);
                             }}
+                            onRestartSplit={() => void restartSplitById(split().info.id)}
                             onRequestCloseSplit={
                               splitCount() > 1
                                 ? () => requestCloseSplit(tab().id, split().info.id)

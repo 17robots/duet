@@ -1,11 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  activeWebglRendererCount,
+  attachWebglRenderer,
   clearInitialPtySize,
+  clearWebglRendererAtlas,
+  detachWebglRenderer,
   disposeAllDetachedTerminals,
   disposeDetachedTerminal,
   getCachedCellMetrics,
   peekInitialPtySize,
   recordInitialPtySize,
+  resetWebglRendererStateForTest,
   setCachedCellMetrics,
   stashDetachedTerminal,
   takeDetachedTerminal,
@@ -75,5 +80,80 @@ describe("xtermRuntime", () => {
     disposeAllDetachedTerminals();
     expect(disposed).toContain("lru-2");
     expect(disposed).toContain("lru-6");
+  });
+
+  test("caps active WebGL renderers via LRU and falls back cleanly on context loss or error", () => {
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).window = { WebGL2RenderingContext: function () {} };
+    (globalThis as Record<string, unknown>).document = {};
+    resetWebglRendererStateForTest();
+
+    try {
+      const disposed: string[] = [];
+      const cleared: string[] = [];
+      const lossHandlers = new Map<string, () => void>();
+      let seq = 0;
+
+      class FakeWebglAddon {
+        id = `gl-${++seq}`;
+        onContextLoss = (cb: () => void) => {
+          lossHandlers.set(this.id, cb);
+          return { dispose: () => lossHandlers.delete(this.id) };
+        };
+        dispose = () => {
+          disposed.push(this.id);
+        };
+        clearTextureAtlas = () => {
+          cleared.push(this.id);
+        };
+        activate() {}
+      }
+
+      const fakeTerm = { loadAddon: () => {} } as unknown as import("@xterm/xterm").Terminal;
+      const ctor = FakeWebglAddon as unknown as typeof import("@xterm/addon-webgl").WebglAddon;
+
+      // Attach 5 terminals -> LRU cap (4) evicts gl-1
+      for (let i = 1; i <= 5; i++) {
+        expect(attachWebglRenderer(`term-${i}`, fakeTerm, ctor)).toBe(true);
+      }
+      expect(activeWebglRendererCount()).toBe(4);
+      expect(disposed).toEqual(["gl-1"]);
+
+      // Clearing texture atlas delegates to the active addon
+      clearWebglRendererAtlas("term-2");
+      expect(cleared).toEqual(["gl-2"]);
+
+      // Context loss automatically detaches & disposes that renderer so xterm uses DOM fallback
+      lossHandlers.get("gl-2")?.();
+      expect(disposed).toContain("gl-2");
+      expect(activeWebglRendererCount()).toBe(3);
+
+      // Explicit detach cleans up remaining renderers
+      detachWebglRenderer("term-3");
+      expect(activeWebglRendererCount()).toBe(2);
+
+      // Throwing constructor disables WebGL cleanly when no active renderers remain
+      resetWebglRendererStateForTest();
+      class FailingWebglAddon {
+        constructor() {
+          throw new Error("no webgl2");
+        }
+      }
+      expect(
+        attachWebglRenderer(
+          "term-fail",
+          fakeTerm,
+          FailingWebglAddon as unknown as typeof import("@xterm/addon-webgl").WebglAddon,
+        ),
+      ).toBe(false);
+      expect(activeWebglRendererCount()).toBe(0);
+    } finally {
+      resetWebglRendererStateForTest();
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+    }
   });
 });

@@ -643,7 +643,16 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
       if (cur.steps.some((s) => s.step_id === ev.step_id)) {
         nextSteps = cur.steps.map((s) =>
           s.step_id === ev.step_id
-            ? { ...s, status: "running", started_at: s.started_at || ts }
+            ? alreadyHasEvent
+              ? { ...s, status: "running", started_at: s.started_at || ts }
+              : {
+                  ...s,
+                  status: "running",
+                  output: "",
+                  error: "",
+                  started_at: ts,
+                  finished_at: 0,
+                }
             : s,
         );
       } else {
@@ -670,8 +679,17 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
           seq: cur.steps.length + 1,
         });
       }
-      if (cur.run.status !== "running") {
-        nextRun = { ...cur.run, status: "running", updated_at: ts };
+      if (cur.run.status !== "running" || cur.run.error || cur.run.finished_at) {
+        nextRun = {
+          ...cur.run,
+          status: "running",
+          error: "",
+          rate_limit_msg: "",
+          archived: false,
+          settled_at: 0,
+          finished_at: 0,
+          updated_at: ts,
+        };
       }
     } else if (ev.kind === "step_completed" && ev.step_id) {
       nextSteps = cur.steps.map((s) =>
@@ -856,7 +874,14 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         }
       }
       if (ev.kind === "config_reloaded") {
-        void api.providers().then((p) => deps.setProviders(p)).catch(() => {});
+        const seq = deps.getMachineSwitchSeq();
+        void api
+          .providers()
+          .then((p) => {
+            if (seq !== deps.getMachineSwitchSeq()) return;
+            deps.setProviders(p);
+          })
+          .catch(() => {});
         return;
       }
       if (ev.kind === "runs_imported") {
@@ -1155,12 +1180,19 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
           if (idx < 0) return prev;
           const cur = prev[idx];
           let upd: RunRecord | null = null;
-          if (ev.kind === "steer" || ev.kind === "run_started" || ev.kind === "rate_limit_resumed") {
+          if (
+            ev.kind === "steer" ||
+            ev.kind === "run_started" ||
+            ev.kind === "rate_limit_resumed" ||
+            (ev.kind === "step_started" && cur.status !== "running")
+          ) {
             upd = {
               ...cur,
               status: "running",
+              error: "",
               archived: false,
               settled_at: 0,
+              finished_at: 0,
               rate_limit_msg: "",
               updated_at: ts,
             };
@@ -1362,7 +1394,14 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
 
         // Auto-dispatch next queued follow-up message when a thread finishes a turn!
         if (ev.kind === "run_completed") {
-          void api.usageSummary().then((u) => deps.setUsageSummary(u)).catch(() => {});
+          const seq = deps.getMachineSwitchSeq();
+          void api
+            .usageSummary()
+            .then((u) => {
+              if (seq !== deps.getMachineSwitchSeq()) return;
+              deps.setUsageSummary(u);
+            })
+            .catch(() => {});
           deps.drainNextQueuedForRun(ev.run_id);
         }
         if (

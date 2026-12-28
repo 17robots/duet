@@ -269,6 +269,7 @@ export interface ThreadPaneProps {
   onSpawnSideChat: (prefill?: string, turnContext?: string) => void;
   projectFree?: boolean;
   isLiveMirror?: boolean;
+  initialVisibleTurns?: number;
   onJumpToProject?: () => void;
   unread?: boolean;
   unreadStartIndex?: number;
@@ -330,7 +331,7 @@ export interface ThreadPaneProps {
   onCancel: () => void;
   onApprove: (stepId: string, note: string) => void;
   onReject: (stepId: string, note: string) => void;
-  onRetry: (stepId: string, note: string) => void;
+  onRetry: (stepId: string, note: string) => void | Promise<void>;
   onSteer: (note: string, provider: string, model: string, effort?: string, mode?: string) => void | Promise<void>;
   onSecondOpinion?: (stepOutput: string, stepPrompt: string, currentProvider: string) => void;
   threadBudgetMicros?: number;
@@ -342,6 +343,35 @@ export interface ThreadPaneProps {
 }
 
 export function ThreadPane(props: ThreadPaneProps) {
+  const [retryingSteps, setRetryingSteps] = createSignal<Record<string, boolean>>({});
+  const [retryComposerStepId, setRetryComposerStepId] = createSignal("");
+  const [retryNoteText, setRetryNoteText] = createSignal("");
+  const [retrySwitchProv, setRetrySwitchProv] = createSignal("");
+  const triggerStepRetry = (stepId: string, note = "") => {
+    if (retryingSteps()[stepId]) return;
+    if (retryComposerStepId() === stepId) {
+      setRetryComposerStepId("");
+      setRetryNoteText("");
+    }
+    setRetryingSteps((prev) => ({ ...prev, [stepId]: true }));
+    Promise.resolve(props.onRetry(stepId, note)).finally(() => {
+      setRetryingSteps((prev) => {
+        if (!prev[stepId]) return prev;
+        const next = { ...prev };
+        delete next[stepId];
+        return next;
+      });
+    });
+  };
+  const openRetryComposer = (st: { step_id: string; provider: string }) => {
+    if (retryComposerStepId() === st.step_id) {
+      setRetryComposerStepId("");
+      return;
+    }
+    setRetryComposerStepId(st.step_id);
+    setRetryNoteText("");
+    setRetrySwitchProv(st.provider || props.defaultProvider);
+  };
   const draftKeyFor = (rid: string) => `duet.thread.draft.${rid}`;
   const draftStorageKey = () => draftKeyFor(props.detail.run.id);
   const loadSavedDraft = (rid = props.detail.run.id): { text: string; tags: ContextTag[] } => {
@@ -511,7 +541,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
-  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(12);
+  const defaultTurnWindow = () => Math.max(4, props.initialVisibleTurns ?? 12);
+  const trimTurnWindow = () => Math.max(4, defaultTurnWindow() - 2);
+  const [visibleTurnLimit, setVisibleTurnLimit] = createSignal(defaultTurnWindow());
   const [stickBottom, setStickBottom] = createSignal(true);
   const [projMenuOpen, setProjMenuOpen] = createSignal(false);
   const [outlineOpen, setOutlineOpen] = createSignal(false);
@@ -539,7 +571,9 @@ export function ThreadPane(props: ThreadPaneProps) {
         setComposerTags(restored.tags);
         setOptimisticMsg(null);
         setReplyingTo(null);
-        setVisibleTurnLimit(12);
+        setRetryComposerStepId("");
+        setRetryNoteText("");
+        setVisibleTurnLimit(defaultTurnWindow());
         setFocusedStepId("");
         setSelectionPop(null);
         setGhostSuggestion("");
@@ -1863,12 +1897,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   // When returning to bottom after scrolling up through history, trim mounted historical turns back
   // to the recent window so WebKitGTK frees decoded images, markdown DOM, and old HTML iframes.
   createEffect(
-    () => [stickBottom(), visibleTurnLimit() > 12] as const,
+    () => [stickBottom(), visibleTurnLimit() > defaultTurnWindow()] as const,
     ([atBottom, isExpanded]) => {
       if (!atBottom || !isExpanded) return;
       const t = window.setTimeout(() => {
-        if (stickBottom() && visibleTurnLimit() > 12 && !autoLoadingHistory) {
-          setVisibleTurnLimit(10);
+        if (stickBottom() && visibleTurnLimit() > defaultTurnWindow() && !autoLoadingHistory) {
+          setVisibleTurnLimit(trimTurnWindow());
           schedulePinBottom();
         }
       }, 2200);
@@ -1878,9 +1912,9 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   const jumpToBottom = () => {
     userScrollIntentUntil = 0;
-    const trimmed = visibleTurnLimit() > 12;
+    const trimmed = visibleTurnLimit() > defaultTurnWindow();
     if (trimmed) {
-      setVisibleTurnLimit(10);
+      setVisibleTurnLimit(trimTurnWindow());
       glideToBottom(20, true);
     } else {
       glideToBottom(20);
@@ -2229,17 +2263,38 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
 
+  let verifySeq = 0;
+  let settleInfoSeq = 0;
+
+  createEffect(
+    () => run().id,
+    () => {
+      verifySeq += 1;
+      settleInfoSeq += 1;
+      setVerifyBusy(false);
+      setVerifyResult(null);
+      setVerifyExpanded(false);
+      setSettleOpen(false);
+      setSettleInfo(null);
+      setSettleErr("");
+    },
+  );
+
   const runVerifyCheck = async () => {
+    const targetRunId = run().id;
     const dir = run().cwd || ".";
     const cmd = projCtx()?.verify_cmd || "";
     if (!cmd || verifyBusy()) return;
+    const seq = ++verifySeq;
     setVerifyBusy(true);
     setVerifyExpanded(false);
     try {
       const res = await api.projectsVerify(dir, cmd);
+      if (seq !== verifySeq || run().id !== targetRunId) return;
       setVerifyResult(res);
       if (!res.ok) setVerifyExpanded(true);
     } catch (err) {
+      if (seq !== verifySeq || run().id !== targetRunId) return;
       setVerifyResult({
         ok: false,
         command: cmd,
@@ -2249,7 +2304,7 @@ export function ThreadPane(props: ThreadPaneProps) {
       });
       setVerifyExpanded(true);
     } finally {
-      setVerifyBusy(false);
+      if (seq === verifySeq && run().id === targetRunId) setVerifyBusy(false);
     }
   };
 
@@ -2378,15 +2433,20 @@ export function ThreadPane(props: ThreadPaneProps) {
   });
 
   const openSettlePopover = async () => {
+    const targetRunId = run().id;
+    const seq = ++settleInfoSeq;
     setMoreMenuOpen(false);
     setShipOpen(false);
     setSettleErr("");
+    setSettleInfo(null);
     setSettleOpen(true);
     try {
-      const info = await api.settleInfo(run().id);
+      const info = await api.settleInfo(targetRunId);
+      if (seq !== settleInfoSeq || run().id !== targetRunId) return;
       setSettleInfo(info);
       setSettleCleanup(Boolean(info.worktree_path));
     } catch {
+      if (seq !== settleInfoSeq || run().id !== targetRunId) return;
       setSettleInfo(null);
     }
   };
@@ -2804,29 +2864,6 @@ export function ThreadPane(props: ThreadPaneProps) {
           e.stopPropagation();
           handleSend({ invertFollowUp: true });
           return;
-        }
-
-        // Respect reactive sendShortcut prop ("enter" vs "mod-enter")
-        const shortcut = props.sendShortcut || loadAppearance().sendShortcut || "enter";
-        if (shortcut === "mod-enter" && e.key === "Enter" && !e.altKey) {
-          if ((e.metaKey || e.ctrlKey) && !e.shiftKey) {
-            e.preventDefault();
-            e.stopPropagation();
-            handleSend();
-            return;
-          }
-          if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
-            e.preventDefault();
-            e.stopPropagation();
-            const start = ta.selectionStart ?? composerText().length;
-            const end = ta.selectionEnd ?? start;
-            const cur = ta.value;
-            const nextVal = `${cur.slice(0, start)}\n${cur.slice(end)}`;
-            setComposerText(nextVal);
-            requestAnimationFrame(() => {
-              ta.selectionStart = ta.selectionEnd = start + 1;
-            });
-          }
         }
       };
       formEl.addEventListener("keydown", onCaptureKeyDown, true);
@@ -4495,11 +4532,92 @@ export function ThreadPane(props: ThreadPaneProps) {
                         <button
                           type="button"
                           class="mini-btn"
-                          onClick={() => props.onRetry(step().step_id, "")}
+                          disabled={Boolean(retryingSteps()[step().step_id])}
+                          onClick={() => triggerStepRetry(step().step_id, "")}
                         >
-                          Retry
+                          {retryingSteps()[step().step_id] ? "Retrying…" : "Retry"}
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          title="Retry with steering note or switch provider"
+                          aria-label="Retry with note or switch provider"
+                          disabled={Boolean(retryingSteps()[step().step_id])}
+                          onClick={() => openRetryComposer(step())}
+                        >
+                          ⋯
                         </button>
                       </Show>
+                    </div>
+                  </Show>
+
+                  <Show when={retryComposerStepId() === step().step_id}>
+                    <div
+                      style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 8px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-elev);"
+                    >
+                      <input
+                        type="text"
+                        value={retryNoteText()}
+                        placeholder="Optional steering note for retry…"
+                        style="flex:1 1 180px;min-width:140px;padding:4px 8px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);"
+                        onInput={(e) => setRetryNoteText(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            triggerStepRetry(step().step_id, retryNoteText().trim());
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setRetryComposerStepId("");
+                          }
+                        }}
+                      />
+                      <Show when={props.providers.length > 1 && step().status === "failed"}>
+                        <select
+                          aria-label="Switch provider for retry"
+                          value={retrySwitchProv()}
+                          onChange={(e) => setRetrySwitchProv(e.currentTarget.value)}
+                          style="padding:4px 6px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);"
+                        >
+                          <For each={props.providers}>
+                            {(p) => <option value={p.id}>{p.id}</option>}
+                          </For>
+                        </select>
+                      </Show>
+                      <Show
+                        when={
+                          step().status === "failed" &&
+                          retrySwitchProv().trim() &&
+                          retrySwitchProv().trim() !== (step().provider || props.defaultProvider)
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={Boolean(retryingSteps()[step().step_id])}
+                          onClick={() => {
+                            const sw = retrySwitchProv().trim();
+                            setRetryComposerStepId("");
+                            props.onResumeRun(sw, "");
+                          }}
+                        >
+                          Switch to {retrySwitchProv().trim()}
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        disabled={Boolean(retryingSteps()[step().step_id])}
+                        onClick={() => triggerStepRetry(step().step_id, retryNoteText().trim())}
+                      >
+                        Run Retry
+                      </button>
+                      <button
+                        type="button"
+                        class="mini-btn"
+                        onClick={() => setRetryComposerStepId("")}
+                      >
+                        Cancel
+                      </button>
                     </div>
                   </Show>
 
@@ -5673,6 +5791,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               dir={run().cwd || "."}
               dataAttr={run().id}
               rows={1}
+              sendShortcut={props.sendShortcut || loadAppearance().sendShortcut || "enter"}
               threads={props.mentionThreads}
               currentRunId={run().id}
               placeholder={

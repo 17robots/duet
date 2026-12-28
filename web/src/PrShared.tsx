@@ -241,6 +241,7 @@ export async function togglePrFileViewedOptimistic(
   filePath: string,
   getSet: Accessor<Set<string>>,
   setSet: Setter<Set<string>>,
+  headSha?: string,
 ): Promise<void> {
   const next = !getSet().has(filePath);
   setSet((prev) => {
@@ -250,7 +251,7 @@ export async function togglePrFileViewedOptimistic(
     return s;
   });
   try {
-    const res = await api.prViewedSet(prNum, dir, filePath, next);
+    const res = await api.prViewedSet(prNum, dir, filePath, next, headSha);
     setSet(new Set(res.files));
   } catch {
     // Keep optimistic state

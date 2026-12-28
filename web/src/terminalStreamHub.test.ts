@@ -110,4 +110,63 @@ describe("terminalStreamHub", () => {
     expect(out).toEqual(["fallback-ok"]);
     s1.close();
   });
+
+  test("re-probes multiplexed streaming on reconnectAll if initial outage prevented any stream from opening", async () => {
+    const { streams, open } = makeFakeOpener();
+    const hub = createTerminalStreamHub(open);
+    const out: string[] = [];
+
+    const s1 = hub.subscribe("term-10", "0", {
+      onData: (d) => out.push(d),
+      onExit: () => {},
+      onError: () => {},
+    });
+    await Promise.resolve();
+    expect(streams.length).toBe(1);
+    expect(streams[0].path).toContain("/api/terminals/stream?subs=");
+
+    // Server is restarting at page load: mux fails twice, switching to fallback, which also never opens.
+    streams[0].emitError();
+    streams[0].emitError();
+    expect(streams.length).toBe(2);
+    expect(streams[1].path).toBe("/api/terminals/term-10/stream");
+
+    // Once main SSE reconnects (server is back), reconnectAll re-probes /api/terminals/stream.
+    hub.reconnectAll();
+    expect(streams.length).toBe(3);
+    expect(streams[1].closed).toBe(true);
+    expect(streams[2].path).toBe("/api/terminals/stream?subs=term-10%3A0");
+    streams[2].emitOpen();
+    streams[2].emit("data", JSON.stringify({ id: "term-10", cursor: 4, data: "back" }));
+    expect(out).toEqual(["back"]);
+    s1.close();
+  });
+
+  test("propagates exit reason (not_found vs exited) for both mux and fallback streams", async () => {
+    const { streams, open } = makeFakeOpener();
+    const hub = createTerminalStreamHub(open);
+    const exits: Array<{ id: string; code: number; reason?: string }> = [];
+
+    const s1 = hub.subscribe("term-lost", "0", {
+      onData: () => {},
+      onExit: (code, reason) => exits.push({ id: "term-lost", code, reason }),
+      onError: () => {},
+    });
+    const s2 = hub.subscribe("term-done", "0", {
+      onData: () => {},
+      onExit: (code, reason) => exits.push({ id: "term-done", code, reason }),
+      onError: () => {},
+    });
+    await Promise.resolve();
+    streams[0].emitOpen();
+    streams[0].emit("exit", JSON.stringify({ id: "term-lost", code: 0, reason: "not_found" }));
+    streams[0].emit("exit", JSON.stringify({ id: "term-done", code: 0, reason: "exited" }));
+
+    expect(exits).toEqual([
+      { id: "term-lost", code: 0, reason: "not_found" },
+      { id: "term-done", code: 0, reason: "exited" },
+    ]);
+    s1.close();
+    s2.close();
+  });
 });

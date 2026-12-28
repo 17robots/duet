@@ -247,6 +247,7 @@ export function isVirtualPaneId(id: string): boolean {
   return (
     id.startsWith("draft-") ||
     id.startsWith("term-") ||
+    id.startsWith("__term_pending__:") ||
     id.startsWith("files-") ||
     id.startsWith("diff-") ||
     id.startsWith("pr-") ||
