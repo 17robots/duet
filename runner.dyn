@@ -292,7 +292,7 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
       auto_reason := should_auto_compact_run(eng, &run, steps, step.provider, step.model, unix_ms())
       if auto_reason.len > 0 {
         emit_event(eng, run_id, step_id, "info", strings.format("Auto-compacting context ({})…", auto_reason))
-        _ = compact_run_db(eng, run_id, "", true, true) catch (.{})
+        _ = compact_run_db(eng, run_id, "", true, true) catch .{}
         // Reload run & steps so session_id='' and the new compact_* checkpoint are visible to this turn.
         run = get_run(eng, run_id) catch { return }
         steps = get_run_steps(eng, run_id)
@@ -313,7 +313,7 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
     // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
     has_native_resume := false
     if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
-      prov_check := find_provider_any(eng, step.provider) catch (.{})
+      prov_check := find_provider_any(eng, step.provider) catch .{}
       if prov_check.kind == "claude-cli" ||
         prov_check.kind == "codex-cli" ||
         prov_check.kind == "antigravity-cli" ||
@@ -1383,9 +1383,9 @@ fn reap_idle_shared_browser(now_ms: i64) in region {
         pid_clean := strings.format("{}", pid_num)
         neg_pid := strings.format("-{}", pid_num)
         argv: [4]str = [kill_exe, "-TERM", "--", neg_pid]
-        _ = run_lab_cmd(kill_exe, argv[..], ".") catch (.{})
+        _ = run_lab_cmd(kill_exe, argv[..], ".") catch .{}
         argv2: [4]str = [kill_exe, "-TERM", "--", pid_clean]
-        _ = run_lab_cmd(kill_exe, argv2[..], ".") catch (.{})
+        _ = run_lab_cmd(kill_exe, argv2[..], ".") catch .{}
       }
     }
   }
@@ -2061,7 +2061,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
                 gate_cwd := s.cwd
                 if gate_cwd.len == 0 { gate_cwd = "." }
                 gate_argv: [3]str = ["/bin/sh", "-c", gate_cmd]
-                gate_cap := run_lab_cmd_timeout("/bin/sh", gate_argv[..], gate_cwd, 64 * KiB, 30) catch (.{})
+                gate_cap := run_lab_cmd_timeout("/bin/sh", gate_argv[..], gate_cwd, 64 * KiB, 30) catch .{}
                 gate_ok = gate_cap.exit.code == 0 && gate_cap.exit.signal == 0 && !gate_cap.timed_out
               }
               if !gate_ok {

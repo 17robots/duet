@@ -631,7 +631,7 @@ fn compact_run_db(
     fail .InvalidInput
   }
   if bump_pending_step_id.len > 0 {
-    p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch (.{})
+    p_bump := sq_prepare(eng.db, "UPDATE run_steps SET seq = seq + 1 WHERE run_id = ?1 AND step_id = ?2") catch .{}
     if p_bump.statement.handle != nil {
       s_bump := p_bump.statement
       sqlite.run(&s_bump, run_id, bump_pending_step_id) catch {}

@@ -761,12 +761,12 @@ fn raise_desktop_window() {
       niri := process.find_executable("niri") catch ""
       if niri.len > 0 {
         list_argv: [4]str = [niri, "msg", "-j", "windows"]
-        res := run_lab_cmd_timeout(niri, list_argv[..], ".", 256 * KiB, 3) catch (.{})
+        res := run_lab_cmd_timeout(niri, list_argv[..], ".", 256 * KiB, 3) catch .{}
         win_id := parse_niri_duet_window_id(res.output)
         if win_id > 0 {
           id_str := strings.format("{}", win_id)
           focus_argv: [6]str = [niri, "msg", "action", "focus-window", "--id", id_str]
-          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch (.{})
+          _ = run_lab_cmd_timeout(niri, focus_argv[..], ".", 8 * KiB, 3) catch .{}
         }
       }
     }
@@ -808,7 +808,7 @@ fn run_notify_cmd_tracked(
     return .{}
   }
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch (.{})
+  dev_null := fs.open("/dev/null") catch .{}
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -1016,7 +1016,7 @@ fn spawn_desktop_notify(eng: *Engine, title: str, body: str, urg: str, run_id: s
       ns := process.find_executable("notify-send") catch ""
       if ns.len > 0 {
         argv: [8]str = [ns, "--app-name=duet", "--icon=duet", "-u", urg, "--", safe_title, safe_body]
-        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch (.{})
+        _ = run_lab_cmd_timeout(ns, argv[..], ".", 8 * KiB, 5) catch .{}
       }
       return
     }
@@ -1149,7 +1149,7 @@ fn api_open_url(response: *http.Response, request: *const http.Request, app: *Se
 
 fn api_bridge_test(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<BridgeTestRequest>(request.body) catch (.{})
+    req := json.unmarshal_bytes<BridgeTestRequest>(request.body) catch .{}
     msg := strings.trim(req.message)
     if msg.len == 0 {
       msg = "✦ Duet Home Conductor bridge connected!"
@@ -1787,7 +1787,7 @@ fn api_run_delegate(response: *http.Response, request: *const http.Request, app:
 fn api_run_promote(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     run_id := try http.param(request, "id")
-    req := json.unmarshal_bytes<PromoteRunRequest>(request.body) catch (.{})
+    req := json.unmarshal_bytes<PromoteRunRequest>(request.body) catch .{}
     existing := get_run(app.eng, run_id) catch {
       try send_api_error(response, 404, "run not found")
       return
@@ -1863,7 +1863,7 @@ fn api_run_board_list(response: *http.Response, request: *const http.Request, ap
     run_id := try http.param(request, "id")
     // If called from a subagent run_id, resolve up to its parent Lead's board automatically.
     board_id := run_id
-    rec := get_run(app.eng, run_id) catch (.{})
+    rec := get_run(app.eng, run_id) catch .{}
     if rec.thread_kind == "subagent" && rec.parent_run_id.len > 0 {
       board_id = rec.parent_run_id
     }
@@ -1885,7 +1885,7 @@ fn api_run_board_post(response: *http.Response, request: *const http.Request, ap
     }
     board_id := run_id
     author := req.author
-    rec := get_run(app.eng, run_id) catch (.{})
+    rec := get_run(app.eng, run_id) catch .{}
     if rec.thread_kind == "subagent" && rec.parent_run_id.len > 0 {
       board_id = rec.parent_run_id
       if author.len == 0 && rec.role.len > 0 { author = rec.role }
@@ -1986,7 +1986,7 @@ fn api_run_rewind(response: *http.Response, request: *const http.Request, app: *
       try send_api_error(response, 404, "run not found")
       return
     }
-    req := json.unmarshal_bytes<RewindRequest>(request.body) catch (.{})
+    req := json.unmarshal_bytes<RewindRequest>(request.body) catch .{}
     if !is_allowed_workspace_dir(app.eng, run.cwd) {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
@@ -2181,7 +2181,7 @@ fn api_computer_status(response: *http.Response, request: *const http.Request, a
 
 fn api_computer_screenshot(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
-    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch (.{ window_id: 0, show_pointer: true })
+    req := json.unmarshal_bytes<ComputerScreenshotRequest>(request.body) catch .{ window_id: 0, show_pointer: true }
     res := computer_capture_screenshot(app.eng, &req)
     status: u16 = 200
     if !res.ok { status = 400 }
@@ -2497,7 +2497,7 @@ fn api_run_prompts_create(response: *http.Response, request: *const http.Request
       }
     }
     rec := create_run_prompt_db(app.eng, run_id, &eff)
-    run := get_run(app.eng, run_id) catch (.{})
+    run := get_run(app.eng, run_id) catch .{}
     if run.status == "running" {
       update_run_status(app.eng, run_id, "waiting_input", "", false)
     }
@@ -2544,7 +2544,7 @@ fn api_run_prompt_answer(response: *http.Response, request: *const http.Request,
       return
     }
     if !has_pending_run_prompts_db(app.eng, run_id) {
-      run := get_run(app.eng, run_id) catch (.{})
+      run := get_run(app.eng, run_id) catch .{}
       if run.status == "waiting_input" {
         update_run_status(app.eng, run_id, "running", "", false)
       }
@@ -2564,7 +2564,7 @@ fn api_run_prompt_dismiss(response: *http.Response, request: *const http.Request
       return
     }
     if !has_pending_run_prompts_db(app.eng, run_id) {
-      run := get_run(app.eng, run_id) catch (.{})
+      run := get_run(app.eng, run_id) catch .{}
       if run.status == "waiting_input" {
         update_run_status(app.eng, run_id, "running", "", false)
       }

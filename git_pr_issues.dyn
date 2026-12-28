@@ -310,7 +310,7 @@ fn gpi_run_git(dir: str, extra: []const str, output_limit: usize, timeout_secs: 
     argv[argc] = extra[i]
     argc += 1
   }
-  return run_lab_cmd_timeout(git_bin, argv[..argc], ".", output_limit, timeout_secs) catch (.{ output: "", errors: "git command failed", exit: .{ code: 1, finished: true } })
+  return run_lab_cmd_timeout(git_bin, argv[..argc], ".", output_limit, timeout_secs) catch .{ output: "", errors: "git command failed", exit: .{ code: 1, finished: true } }
 }
 
 fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
@@ -331,7 +331,7 @@ fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i
   } else {
     cwd = "."
   }
-  return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch (.{ output: "", errors: "gh command failed", exit: .{ code: 1, finished: true } })
+  return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch .{ output: "", errors: "gh command failed", exit: .{ code: 1, finished: true } }
 }
 
 fn api_git_sync_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
@@ -416,7 +416,7 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       } else {
         hook_path = strings.format("{}/{}/hooks/pre-push", dir, git_dir)
       }
-      hm := fs.metadata(hook_path) catch (.{})
+      hm := fs.metadata(hook_path) catch .{}
       if fs.is_file(hm) && (hm.mode & 0o111) != 0 {
         has_pre_push_hook = true
       }
@@ -444,7 +444,7 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       ]
       for ti in 0..3 {
         tp := strings.format("{}/{}", tpl_root, tpl_cands[ti])
-        tm := fs.metadata(tp) catch (.{})
+        tm := fs.metadata(tp) catch .{}
         if fs.is_file(tm) {
           pr_template = truncate_utf8_bytes(fs.read_text_bounded(tp, 8192) catch "", 4000)
           break
@@ -653,8 +653,8 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
         try send_api_error(response, 403, "destination path is not permitted")
         return
       }
-      dm := fs.metadata(dest) catch (.{})
-      gm := fs.metadata(strings.format("{}/.git", dest)) catch (.{})
+      dm := fs.metadata(dest) catch .{}
+      gm := fs.metadata(strings.format("{}/.git", dest)) catch .{}
       if fs.is_directory(dm) && !fs.is_directory(gm) {
         dest = strings.format("{}/{}", trim_trailing_slash(dest), repo_slug)
       }
@@ -900,7 +900,7 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
       }
       wt := strings.format("{}/.duet/worktrees/{}", trim_trailing_slash(repo_root), br)
       fs.make_directory_all(diag_path_dirname(wt)) catch {}
-      wt_meta := fs.metadata(wt) catch (.{})
+      wt_meta := fs.metadata(wt) catch .{}
       if !fs.is_directory(wt_meta) {
         a_wt: [7]str = ["worktree", "add", "-B", br, "--", wt, "FETCH_HEAD"]
         c_wt := gpi_run_git(repo_root, a_wt[..], 128 * KiB, 30)
@@ -2591,7 +2591,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
       try send_api_error(response, 403, "protected directory path")
       return
     }
-    tmeta := fs.metadata(target) catch (.{})
+    tmeta := fs.metadata(target) catch .{}
     if root.len == 0 || target.len == 0 || !gpi_is_within(root, target) || !fs.is_directory(tmeta) {
       try http.json(response, 200, `{"entries":[],"error":"invalid directory"}`)
       return
@@ -2679,7 +2679,7 @@ fn api_files_tree_dir(response: *http.Response, request: *const http.Request, ap
       sz: u64 = 0
       region stat_scratch {
         full := strings.format("{}/{}", trim_trailing_slash(target), e.name)
-        meta := fs.metadata(full) catch (.{})
+        meta := fs.metadata(full) catch .{}
         is_dir = fs.is_directory(meta)
         if !is_dir { sz = meta.size }
       }
@@ -3059,7 +3059,7 @@ fn api_files_raw(response: *http.Response, request: *const http.Request, app: *S
     fs.check_name(canon_rel) catch { name_ok = false }
     raw: []u8
     if name_ok {
-      raw = fs.read_in(fs.Root{ path: canon_root }, canon_rel, 64 * 1024 * 1024) catch {
+      raw = fs.read_in(.{ path: canon_root }, canon_rel, 64 * 1024 * 1024) catch {
         try send_api_error(response, 500, "failed to read file")
         return
       }
@@ -3183,7 +3183,7 @@ fn gpi_is_safe_http_url_nospace(s: str) bool {
 
 fn gpi_capture_binary_timeout(exe: str, argv: []str, output_limit: usize, timeout_secs: i64) process.Captured!io.IoErr in region {
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch (.{})
+  dev_null := fs.open("/dev/null") catch .{}
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -3219,7 +3219,7 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
     json.array_begin(&w)
     if adb.len > 0 {
       argv: [3]str = [adb, "devices", "-l"]
-      cap := run_lab_cmd_timeout(adb, argv[..], ".", 64 * KiB, 5) catch (.{})
+      cap := run_lab_cmd_timeout(adb, argv[..], ".", 64 * KiB, 5) catch .{}
       // Skip header line
       pos := strings.find_byte(cap.output, '\n') catch cap.output.len
       if pos < cap.output.len { pos += 1 }
@@ -3274,7 +3274,7 @@ fn api_devices_list(response: *http.Response, _request: *const http.Request, _ap
     json.array_begin(&w)
     if em.len > 0 {
       argv: [2]str = [em, "-list-avds"]
-      cap := run_lab_cmd_timeout(em, argv[..], ".", 64 * KiB, 5) catch (.{})
+      cap := run_lab_cmd_timeout(em, argv[..], ".", 64 * KiB, 5) catch .{}
       pos: usize = 0
       for pos < cap.output.len {
         nl := pos

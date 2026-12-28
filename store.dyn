@@ -262,10 +262,10 @@ fn eng_stmt_acquire(eng: *Engine, slot: usize, sql: str) AcquiredStmt!io.IoErr {
       cs.stmt = prep.statement
     }
     cs.in_use = true
-    return AcquiredStmt{ slot: slot, cached: true, stmt: cs.stmt }
+    return .{ slot: slot, cached: true, stmt: cs.stmt }
   }
   prep := try sq_prepare(eng.db, sql)
-  return AcquiredStmt{ slot: slot, cached: false, stmt: prep.statement }
+  return .{ slot: slot, cached: false, stmt: prep.statement }
 }
 
 fn eng_stmt_release(eng: *Engine, acq: *AcquiredStmt) {
@@ -277,7 +277,7 @@ fn eng_stmt_release(eng: *Engine, acq: *AcquiredStmt) {
   } else {
     sqlite.finalize(&acq.stmt)
   }
-  acq.stmt = sqlite.Statement{}
+  acq.stmt = .{}
 }
 
 nocopy struct DuetStateDirCache {
@@ -2275,19 +2275,19 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
 
   // Keep at most 1 row for high-frequency sync notifications so SQLite never accumulates noise rows.
   if kind == "run_synced" {
-    a_del := eng_stmt_acquire(eng, StmtEmitDelRunSynced, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch (.{})
+    a_del := eng_stmt_acquire(eng, StmtEmitDelRunSynced, "DELETE FROM events WHERE run_id = ?1 AND kind = 'run_synced'") catch .{}
     if a_del.stmt.handle != nil {
       sqlite.run(&a_del.stmt, run_id) catch {}
       eng_stmt_release(eng, &a_del)
     }
   } else if kind == "sync_state" {
-    a_del := eng_stmt_acquire(eng, StmtEmitDelSyncState, "DELETE FROM events WHERE kind = 'sync_state'") catch (.{})
+    a_del := eng_stmt_acquire(eng, StmtEmitDelSyncState, "DELETE FROM events WHERE kind = 'sync_state'") catch .{}
     if a_del.stmt.handle != nil {
       sqlite.run(&a_del.stmt) catch {}
       eng_stmt_release(eng, &a_del)
     }
   } else if kind == "queued_updated" {
-    a_del := eng_stmt_acquire(eng, StmtEmitDelQueued, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch (.{})
+    a_del := eng_stmt_acquire(eng, StmtEmitDelQueued, "DELETE FROM events WHERE run_id = ?1 AND kind = 'queued_updated'") catch .{}
     if a_del.stmt.handle != nil {
       sqlite.run(&a_del.stmt, run_id) catch {}
       eng_stmt_release(eng, &a_del)
@@ -2664,7 +2664,7 @@ fn approve_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
   p_run := sq_prepare(
     eng.db,
     "UPDATE runs SET status = 'running', archived = 0, updated_at = ?1 WHERE id = ?2 AND status != 'cancelled'",
-  ) catch (.{})
+  ) catch .{}
   if p_run.statement.handle != nil {
     s_run := p_run.statement
     sqlite.run(&s_run, now, run_id) catch {}
@@ -2747,7 +2747,7 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
   p_skip := sq_prepare(
     eng.db,
     "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0 WHERE run_id = ?1 AND status = 'skipped' AND seq > ?2",
-  ) catch (.{})
+  ) catch .{}
   if p_skip.statement.handle != nil {
     s_skip := p_skip.statement
     sqlite.run(&s_skip, run_id, cur_seq) catch {}
@@ -2758,7 +2758,7 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
   p_clean := sq_prepare(
     eng.db,
     "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
-  ) catch (.{})
+  ) catch .{}
   if p_clean.statement.handle != nil {
     s_clean := p_clean.statement
     sqlite.run(&s_clean, run_id, step_id) catch {}
@@ -2770,7 +2770,7 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
   p_run := sq_prepare(
     eng.db,
     "UPDATE runs SET status = 'running', error = '', resume_at = 0, rate_limit_msg = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
-  ) catch (.{})
+  ) catch .{}
   if p_run.statement.handle != nil {
     s_run := p_run.statement
     sqlite.run(&s_run, now, run_id) catch {}
@@ -2984,7 +2984,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   prep_clr := sq_prepare(
     eng.db,
     "UPDATE run_steps SET status = 'completed', finished_at = ?1 WHERE run_id = ?2 AND step_id LIKE 'step-t%' AND status = 'running'",
-  ) catch (.{})
+  ) catch .{}
   if prep_clr.statement.handle != nil {
     stmt_clr := prep_clr.statement
     sqlite.run(&stmt_clr, now, run_id) catch {}
@@ -2994,7 +2994,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
   prep_upd := sq_prepare(
     eng.db,
     "UPDATE runs SET status = 'running', error = '', resume_at = 0, rate_limit_msg = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
-  ) catch (.{})
+  ) catch .{}
   if prep_upd.statement.handle != nil {
     stmt_upd := prep_upd.statement
     sqlite.run(&stmt_upd, now, run_id) catch {}
@@ -4077,7 +4077,7 @@ fn mark_schedule_once_triggered(eng: *Engine, id: str) {
 fn mark_schedule_triggered(eng: *Engine, id: str, interval_mins: i64) {
   region {
     now := unix_ms()
-    cur := get_schedule_by_id(eng, id) catch (.{ interval_mins: interval_mins, schedule_type: "interval" })
+    cur := get_schedule_by_id(eng, id) catch .{ interval_mins: interval_mins, schedule_type: "interval" }
     eff_mins := cur.interval_mins
     if eff_mins < 1 { eff_mins = interval_mins }
     next_at := compute_next_schedule_run_at(eng, cur.schedule_type, eff_mins, cur.weekdays, cur.run_at, now)
@@ -4389,7 +4389,7 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
     0,
   )
   if cached_json.len > 0 {
-    parsed := json.unmarshal<AppSettings>(cached_json) catch (.{})
+    parsed := json.unmarshal<AppSettings>(cached_json) catch .{}
     if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 { return parsed }
   }
   sync.lock(&eng.settings_lock)
@@ -4466,7 +4466,7 @@ fn load_app_settings_impl(eng: *Engine, resolve_op: bool) AppSettings in region 
      WHERE key IN ('telegram_bot_token','discord_webhook_url','github_token','linear_api_key',
                    'gitlab_token','jira_token','discord_bot_token','webhook_trigger_secret')
        AND value != ''`,
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     for sqlite.next(&stmt) catch false {
@@ -4785,7 +4785,7 @@ fn create_run_prompt_db(eng: *Engine, run_id: str, req: *const CreatePromptReque
     eng.db,
     `INSERT INTO run_prompts (id, run_id, step_id, title, description, spec_json, status, response_json, is_secret, created_at, answered_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '', ?7, ?8, 0)`,
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, pid, run_id, req.step_id, title, req.description, spec, sec_int, now) catch {}
@@ -4904,7 +4904,7 @@ fn answer_run_prompt_db(
     eng.db,
     `UPDATE run_prompts SET status = ?1, response_json = ?2, answered_at = ?3
      WHERE id = ?4 AND run_id = ?5 AND status = 'pending'`,
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, status, response_json, now, prompt_id, run_id) catch {}
@@ -5121,7 +5121,7 @@ fn set_pr_file_viewed_with_sha_db(eng: *Engine, repo_dir: str, pr_number: str, f
       `INSERT INTO pr_files_viewed (repo_dir, pr_number, file_path, viewed_at, head_sha)
        VALUES (?1, ?2, ?3, ?4, ?5)
        ON CONFLICT(repo_dir, pr_number, file_path) DO UPDATE SET viewed_at = excluded.viewed_at, head_sha = excluded.head_sha`,
-    ) catch (.{})
+    ) catch .{}
     if prep.statement.handle != nil {
       stmt := prep.statement
       sqlite.run(&stmt, repo_dir, pr_number, file_path, unix_ms(), head_sha) catch {}
@@ -5131,7 +5131,7 @@ fn set_pr_file_viewed_with_sha_db(eng: *Engine, repo_dir: str, pr_number: str, f
     prep := sq_prepare(
       eng.db,
       "DELETE FROM pr_files_viewed WHERE repo_dir = ?1 AND pr_number = ?2 AND file_path = ?3",
-    ) catch (.{})
+    ) catch .{}
     if prep.statement.handle != nil {
       stmt := prep.statement
       sqlite.run(&stmt, repo_dir, pr_number, file_path) catch {}
@@ -5196,7 +5196,7 @@ fn add_board_note_db(
   prep := sq_prepare(
     eng.db,
     "INSERT INTO board_notes (run_id, author, topic, content, files, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, run_id, a, t, content, files, now) catch {}
@@ -5254,7 +5254,7 @@ fn upsert_project_memory_db(
        cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE project_memory.cwd END,
        content = excluded.content,
        updated_at = excluded.updated_at`,
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, ws, cwd, content, now) catch {}
@@ -5341,7 +5341,7 @@ fn promote_run_to_project_db(
          cwd = CASE WHEN ?2 != '' THEN ?2 ELSE cwd END,
          updated_at = ?3
      WHERE id = ?4`,
-  ) catch (.{})
+  ) catch .{}
   if prep.statement.handle != nil {
     stmt := prep.statement
     sqlite.run(&stmt, ws, cwd, now, run_id) catch {}

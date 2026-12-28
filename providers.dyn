@@ -1078,7 +1078,7 @@ fn wait_child_bounded(child: *process.Child, max_wait_ms: i64) process.Exit {
 }
 
 fn poll_child_nonblocking(child: *process.Child) process.Exit {
-  return process.wait(child, true) catch (.{})
+  return process.wait(child, true) catch .{}
 }
 
 fn poll_and_unregister_child(eng: *Engine, child: *process.Child) process.Exit {
@@ -1257,7 +1257,7 @@ fn run_streaming_process_with_perm(
   // Redirect child stdin to /dev/null so non-interactive CLIs (like `codex exec`)
   // never block waiting for additional input from an inherited pipe.
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch (.{})
+  dev_null := fs.open("/dev/null") catch .{}
   if fs.is_open(&dev_null) {
     dev_null_open = true
   }
@@ -1831,7 +1831,7 @@ fn run_claude_adapter(
     push_arg(args_storage[..], &argc, step.system)
   }
   run_ws: str = ""
-  run_rec := get_run(eng, run_id) catch (.{})
+  run_rec := get_run(eng, run_id) catch .{}
   if run_rec.workspace.len > 0 { run_ws = run_rec.workspace }
   mcp_path := write_runtime_mcp_config_for(eng, run_ws)
   if mcp_path.len > 0 {
@@ -2476,7 +2476,7 @@ fn run_mock_adapter(
   }
   add_run_usage(eng, run_id, 1420, 385, 8400)
   if strings.contains(prompt, "subagent") || strings.contains(prompt, "delegate") {
-    cur_run := get_run(eng, run_id) catch (.{})
+    cur_run := get_run(eng, run_id) catch .{}
     if cur_run.thread_kind != "subagent" {
       emit_event(eng, run_id, step.step_id, "thought", "Splitting review across two specialized subagents in parallel...")
       c1 := spawn_subagent_run(eng, run_id, .{
@@ -2503,7 +2503,7 @@ fn run_mock_adapter(
       return .{ ok: true, output: res_text }
     }
   }
-  cur_sub := get_run(eng, run_id) catch (.{})
+  cur_sub := get_run(eng, run_id) catch .{}
   if cur_sub.thread_kind == "subagent" {
     emit_event(eng, run_id, step.step_id, "tool", "read_file(store.dyn, files.dyn)")
     time.sleep(140 * time.Millisecond)

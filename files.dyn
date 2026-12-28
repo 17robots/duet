@@ -127,7 +127,7 @@ fn canonical_parent_path_depth(path: str, depth: usize) str in region {
     cur = strings.format("{}/{}", trim_trailing_slash(cwd), cur)
   }
   for cur.len > 1 {
-    linfo := fs.link_metadata(cur) catch (.{})
+    linfo := fs.link_metadata(cur) catch .{}
     if fs.is_symbolic_link(linfo) {
       target := fs.read_link(cur) catch { return "" }
       if target.len == 0 { return "" }
@@ -528,7 +528,7 @@ fn read_project_file(root: str, rel_path: str) FileReadResponse!io.IoErr in regi
   fs.check_name(canon_rel) catch { name_ok = false }
   if name_ok {
     // Kernel-enforced openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) closes the TOCTOU window after canonical_path.
-    bytes_in := try fs.read_in(fs.Root{ path: canon_root }, canon_rel, 512 * KiB)
+    bytes_in := try fs.read_in(.{ path: canon_root }, canon_rel, 512 * KiB)
     raw = strings.from_bytes(bytes_in)
   } else {
     raw = try read_text_capped(canon_full, 512 * KiB)
@@ -573,7 +573,7 @@ fn write_project_file(
     return .{ ok: false, path: rel_path, error: "Refusing to write to protected path" }
   }
   // Reject writing directly through an existing symlink
-  linfo := fs.link_metadata(full) catch (.{})
+  linfo := fs.link_metadata(full) catch .{}
   if fs.is_symbolic_link(linfo) {
     return .{ ok: false, path: rel_path, error: "Refusing to write through symbolic link" }
   }
@@ -621,7 +621,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
       q,
       ".",
     ]
-    cap := run_lab_cmd(rg_exe, argv[..], dir) catch (.{})
+    cap := run_lab_cmd(rg_exe, argv[..], dir) catch .{}
     raw_out = cap.output
   } else {
     grep_exe := process.find_executable("grep") catch ""
@@ -643,7 +643,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
         q,
         ".",
       ]
-      cap := run_lab_cmd(grep_exe, argv[..], dir) catch (.{})
+      cap := run_lab_cmd(grep_exe, argv[..], dir) catch .{}
       raw_out = cap.output
     }
   }
@@ -704,7 +704,7 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
     jj_bin := process.find_executable("jj") catch ""
     if jj_bin.len > 0 {
       jj_argv: [5]str = [jj_bin, "diff", "--git", "--color", "never"]
-      jj_cap := run_lab_cmd(jj_bin, jj_argv[..], dir) catch (.{})
+      jj_cap := run_lab_cmd(jj_bin, jj_argv[..], dir) catch .{}
       if jj_cap.exit.code == 0 {
         files: u64 = 0
         ins: u64 = 0
@@ -1705,7 +1705,7 @@ fn spawn_detached_no_zombie(exe: str, argv: []str) !io.IoErr {
         group: true,
       },
     )
-    _ = process.wait(child, false) catch (.{})
+    _ = process.wait(child, false) catch .{}
     process.close(child)
   }
 }
@@ -1733,7 +1733,7 @@ fn get_github_pr_detail(cwd: str, number: str) PrDetailResponse in region {
   }
   author_obj := json.object_get(root, "author")
   diff_argv: [4]str = [gh_b, "pr", "diff", number]
-  dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch (.{})
+  dcap := run_lab_cmd(gh_b, diff_argv[..], dir) catch .{}
   num_node := json.object_get(root, "number")
   num_out := number
   if num_node != nil {
@@ -2049,7 +2049,7 @@ fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
 
   // Prune any stale worktree registrations so parallel thread creation never hits stale locks
   prune_argv: [3]str = [git_b, "worktree", "prune"]
-  _ = run_lab_cmd(git_b, prune_argv[..], repo_root) catch (.{})
+  _ = run_lab_cmd(git_b, prune_argv[..], repo_root) catch .{}
 
   wt_base := strings.format("{}/.duet/worktrees", repo_root)
   fs.make_directory_all(wt_base) catch {}
@@ -2059,7 +2059,7 @@ fn create_git_worktree(repo_dir: str, run_id: str, base_ref: str) WorktreeInfo i
   branch := strings.format("duet/{}", short)
   // Avoid collision if a previous run reused the same short suffix
   chk_argv: [4]str = [git_b, "rev-parse", "--verify", strings.format("refs/heads/{}", branch)]
-  chk_cap := run_lab_cmd(git_b, chk_argv[..], repo_root) catch (.{})
+  chk_cap := run_lab_cmd(git_b, chk_argv[..], repo_root) catch .{}
   if chk_cap.exit.code == 0 {
     branch = strings.format("duet/{}-{}", short, unix_ms() % 10000)
   }
@@ -2222,9 +2222,9 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
           "-F", "model=whisper-1",
           "--", "https://api.openai.com/v1/audio/transcriptions",
         ]
-        cap := run_lab_cmd(curl_bin, argv15[..], ".") catch (.{})
+        cap := run_lab_cmd(curl_bin, argv15[..], ".") catch .{}
         if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-          parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch (.{})
+          parsed := json.unmarshal<OpenAiWhisperJson>(cap.output) catch .{}
           if strings.trim(parsed.text).len > 0 {
             return .{
               ok: true,
@@ -2241,7 +2241,7 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   whisper_cli := process.find_executable("whisper-cli") catch ""
   if whisper_cli.len > 0 {
     argv: [3]str = [whisper_cli, "-nt", tmp_path]
-    cap := run_lab_cmd(whisper_cli, argv[..], ".") catch (.{})
+    cap := run_lab_cmd(whisper_cli, argv[..], ".") catch .{}
     if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
       return .{
         ok: true,
@@ -2254,7 +2254,7 @@ fn transcribe_voice_audio(req: *const VoiceTranscribeRequest) VoiceTranscribeRes
   whisper_py := process.find_executable("whisper") catch ""
   if whisper_py.len > 0 {
     argv: [6]str = [whisper_py, tmp_path, "--output_format", "txt", "--output_dir", ".duet/tmp"]
-    cap := run_lab_cmd(whisper_py, argv[..], ".") catch (.{})
+    cap := run_lab_cmd(whisper_py, argv[..], ".") catch .{}
     if cap.exit.code == 0 {
       out_trim := strings.trim(cap.output)
       if out_trim.len == 0 && fs.exists(txt_path) {
@@ -3085,10 +3085,10 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
       id_cap := CmdCaptured{}
       if repo.len > 0 {
         id_argv: [9]str = [gh, "run", "list", "-R", repo, "--status", "failure", "--json", "databaseId"]
-        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch .{}
       } else {
         id_argv: [7]str = [gh, "run", "list", "--status", "failure", "--json", "databaseId"]
-        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch (.{})
+        id_cap = run_lab_cmd(gh, id_argv[..], cwd) catch .{}
       }
       id_arr := json.parse_borrowed(strings.trim(id_cap.output)) catch nil
       if json.is_array(id_arr) && json.count(id_arr) > 0 {
@@ -3103,10 +3103,10 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
       lf_cap := CmdCaptured{}
       if repo.len > 0 {
         lf_argv: [7]str = [gh, "run", "view", run_id, "-R", repo, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch .{}
       } else {
         lf_argv: [5]str = [gh, "run", "view", run_id, "--log-failed"]
-        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
+        lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch .{}
       }
       txt := strings.trim(lf_cap.output)
       if txt.len > 8192 { txt = tail_utf8_bytes(txt, 8192) }
@@ -3221,7 +3221,7 @@ fn list_failed_workflow_run_ids_via_gh(
     n += 1
     argv_buf[n] = "databaseId,headSha"
     n += 1
-    cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch (.{})
+    cap := run_lab_cmd(gh, argv_buf[..n], cwd) catch .{}
     if cap.exit.code == 0 { return collect_failed_workflow_run_ids_from_json(cap.output, head_sha) }
   }
   argv_buf: [13]str

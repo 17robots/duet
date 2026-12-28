@@ -62,5 +62,5 @@ fn spawn_borrowed<T>(entry: fn(*T), ctx: *T) *posix.Thread!io.IoErr in region {
 }
 
 fn scope_spawn_borrowed<T>(scope: *thread.Scope, entry: fn(*T), ctx: *T) !io.IoErr in region {
-  try thread.scope_spawn_raw(scope, #cast(fn(rawptr), entry), #cast(rawptr, ctx), thread.SpawnOptions{})
+  try thread.scope_spawn_raw(scope, #cast(fn(rawptr), entry), #cast(rawptr, ctx), .{})
 }

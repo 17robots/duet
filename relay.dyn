@@ -650,7 +650,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                   if backoff_secs < 30 { backoff_secs *= 2 }
                   if backoff_secs > 30 { backoff_secs = 30 }
                 } else {
-                  reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch (.{})
+                  reg_resp := json.unmarshal_bytes<RelayRegisterResponse>(reg_http.body) catch .{}
                   if !reg_resp.ok || reg_resp.machine_token.len == 0 {
                     relay_rt_set_state(false, "Invalid relay registration response")
                     reg_ok = false
@@ -715,7 +715,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                       mem: region(label: "relay.exec_job", limit: 8 * MiB),
                     }
                     in job.mem {
-                      job.poll = json.unmarshal<RelayPollResponse>(poll_body) catch (.{})
+                      job.poll = json.unmarshal<RelayPollResponse>(poll_body) catch .{}
                     }
                     if job.poll.has_request && is_safe_relay_id(job.poll.req_id, 64) {
                       in job.mem {
@@ -727,7 +727,7 @@ fn relay_tunnel_entry(args: *RelayTunnelArgs) {
                       queued := sync.try_send(jobs, #take(&job)) catch false
                       if !queued {
                         // All worker slots + queue full: run inline rather than dropping the request.
-                        parsed := json.unmarshal<RelayPollResponse>(poll_body) catch (.{})
+                        parsed := json.unmarshal<RelayPollResponse>(poll_body) catch .{}
                         if parsed.has_request {
                           relay_execute_and_respond(
                             &inline_local_pool,
@@ -1876,7 +1876,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
   assets := http.Assets{}
   has_assets := false
   if web_dir.len > 0 && fs.exists(web_dir) {
-    loaded := http.load_directory(web_dir, asset_storage, 64 * MiB) catch (.{})
+    loaded := http.load_directory(web_dir, asset_storage, 64 * MiB) catch .{}
     if loaded.count > 0 {
       assets = loaded
       has_assets = true

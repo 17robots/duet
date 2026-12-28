@@ -248,7 +248,7 @@ fn get_compact_children_steps_db(eng: *Engine, parent_run_id: str) []StepRecord 
   defer sqlite.done(&stmt)
   empty_needs: []str
   for sqlite.next(&stmt) catch false {
-    #push(&out, StepRecord{
+    #push(&out, .{
       run_id: sq_text(&stmt, 0),
       step_id: sq_text(&stmt, 1),
       title: sq_text(&stmt, 2),
@@ -755,7 +755,7 @@ fn replace_imported_steps_db(
       eng,
       StmtImportHasActiveSteer,
       "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id LIKE 'steer_%' AND status IN ('pending', 'running') LIMIT 1",
-    ) catch (.{})
+    ) catch .{}
     if a_st.stmt.handle != nil {
       has_active_steer = sqlite.first(&a_st.stmt, run_id) catch false
       eng_stmt_release(eng, &a_st)

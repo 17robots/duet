@@ -69,7 +69,7 @@ fn run_lab_cmd_with_env(
   timeout_secs: i64,
 ) CmdCaptured!io.IoErr in region {
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch (.{})
+  dev_null := fs.open("/dev/null") catch .{}
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }
@@ -189,7 +189,7 @@ fn run_lab_sandboxed_cmd(
 ) CmdCaptured!io.IoErr in region {
   env := lab_safe_env(run_dir)
   dev_null_open := false
-  dev_null := fs.open("/dev/null") catch (.{})
+  dev_null := fs.open("/dev/null") catch .{}
   if fs.is_open(&dev_null) { dev_null_open = true }
   defer {
     if dev_null_open { fs.close(&dev_null) }

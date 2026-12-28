@@ -387,11 +387,11 @@ fn test_best_in_class_features() {
       verify_loop_cmd: "echo ok",
     }, false) catch ""
     testing.expect(rid.len > 0, "start_run with verify_loop should succeed")
-    rec := get_run(eng, rid) catch (.{})
+    rec := get_run(eng, rid) catch .{}
     testing.expect(rec.verify_loop_max == 3 && rec.verify_loop_cmd == "echo ok", "should persist verify_loop columns")
 
     testing.expect(set_run_verify_loop_db(eng, rid, 5, "deck run test"), "set_run_verify_loop_db should update run")
-    rec2 := get_run(eng, rid) catch (.{})
+    rec2 := get_run(eng, rid) catch .{}
     testing.expect(rec2.verify_loop_max == 5 && rec2.verify_loop_cmd == "deck run test", "updated verify_loop should persist")
 
     s := load_app_settings(eng)

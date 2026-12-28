@@ -211,7 +211,7 @@ fn save_workflow_file(dir_path: str, schema_path: str, req: SaveWorkflowRequest)
   orig := strings.trim(req.original_file)
   dir_prefix := strings.format("{}/", trim_trailing_slash(dir_path))
   if orig.len > 0 && orig != out_path && strings.starts_with(orig, dir_prefix) && !strings.contains(orig, "..") && strings.ends_with(orig, ".dcf") {
-    linfo := fs.link_metadata(orig) catch (.{})
+    linfo := fs.link_metadata(orig) catch .{}
     if !fs.is_symbolic_link(linfo) && is_path_within(dir_path, orig) {
       fs.remove(orig) catch {}
     }

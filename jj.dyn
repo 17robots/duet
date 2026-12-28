@@ -1084,7 +1084,7 @@ fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
       return .{ ok: false, vcs_kind: "jj", error: err_s }
     }
     n_args: [1]str = ["new"]
-    _ = run_jj_raw(dir, n_args[..]) catch (.{})
+    _ = run_jj_raw(dir, n_args[..]) catch .{}
     out := strings.trim(cap.errors)
     if out.len == 0 { out = "Described change and started new working copy." }
     return .{ ok: true, vcs_kind: "jj", output: out }
@@ -1093,7 +1093,7 @@ fn run_vcs_commit(cwd: str, message: str) VcsCommitResponse in region {
   git_bin := process.find_executable("git") catch ""
   if git_bin.len == 0 { return .{ ok: false, vcs_kind: "git", error: "git not found on PATH" } }
   add_argv: [3]str = [git_bin, "add", "-A"]
-  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch (.{})
+  _ = run_lab_cmd(git_bin, add_argv[..], dir) catch .{}
 
   cm_argv: [4]str = [git_bin, "commit", "-m", msg]
   cap := run_lab_cmd(git_bin, cm_argv[..], dir) catch err {
@@ -1246,7 +1246,7 @@ fn handoff_run_to_remote(eng: *Engine, run: *const RunRecord, conn: *const Conne
         error: strings.format("Remote peer returned HTTP {}", resp.status),
       }
     }
-    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(resp.body) catch (.{})
+    parsed := json.unmarshal_bytes<RemoteRunCreatedResp>(resp.body) catch .{}
     rem_id := parsed.run.id
     if rem_id.len == 0 { rem_id = parsed.run_id }
     emit_event(eng, run.id, "", "info", strings.format("Handed off thread to remote peer {} ({})", conn.name, base))

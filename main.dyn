@@ -1431,7 +1431,7 @@ fn cmd_hook_approve(args: []str) i32 in region out {
       defer http.pool_close(&n_pool)
       n_hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
       n_url := strings.format("{}/api/notify", trim_trailing_slash(base_url))
-      n_resp := http.client_fetch(&n_pool, n_url, "POST", n_hdrs[..], notify_body, 0) catch (.{})
+      n_resp := http.client_fetch(&n_pool, n_url, "POST", n_hdrs[..], notify_body, 0) catch .{}
       if n_resp.status >= 200 && n_resp.status < 300 {
         notified_via_server = true
       }
@@ -1529,7 +1529,7 @@ fn cmd_html_preview(args: []str) i32 in region {
 fn print_pairing_result(pair: *const ActivePairingCode) in region {
   console.println("Pairing code: {}  (valid 10 min, single-use)", pair.code)
   if pair.qr_payload.len > 0 {
-    parsed := json.unmarshal<QrPairPayload>(pair.qr_payload) catch (.{})
+    parsed := json.unmarshal<QrPairPayload>(pair.qr_payload) catch .{}
     if parsed.name.len > 0 {
       console.println("Host:         {}", parsed.name)
     }
@@ -1619,9 +1619,9 @@ fn cmd_pair(
       hdrs[hcnt] = .{ name: "X-Duet-UI-Session", value: ctrl_tok }
       hcnt += 1
     }
-    resp := http.client_fetch(&pool, pair_url, "POST", hdrs[..hcnt], "{}", 0) catch (.{})
+    resp := http.client_fetch(&pool, pair_url, "POST", hdrs[..hcnt], "{}", 0) catch .{}
     if resp.status >= 200 && resp.status < 300 && resp.body.len > 0 {
-      parsed := json.unmarshal_bytes<ActivePairingCode>(resp.body) catch (.{})
+      parsed := json.unmarshal_bytes<ActivePairingCode>(resp.body) catch .{}
       if parsed.code.len > 0 {
         print_pairing_result(&parsed)
         return 0

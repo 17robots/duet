@@ -911,7 +911,7 @@ fn pair_remote_duet_host(
     endpoint: url,
     scope: "global",
   }
-  _ = upsert_connection_db(eng, &conn_req) catch (.{})
+  _ = upsert_connection_db(eng, &conn_req) catch .{}
 
   return .{
     ok: true,

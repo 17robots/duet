@@ -217,7 +217,7 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       }
 
       argv: [3]str = [bin_path, "login", "--status"]
-      cap := run_lab_cmd(bin_path, argv[..], ".") catch (.{})
+      cap := run_lab_cmd(bin_path, argv[..], ".") catch .{}
       ok_login := cap.exit.code == 0
       c2 := sync.acquire(&g_agy_auth_cache)
       c2.valid = true
@@ -441,13 +441,13 @@ fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region 
       cap := CmdCaptured{}
       if item.id == "go" || item.id == "zig" || item.id == "tailscale" {
         argv_v: [2]str = [path, "version"]
-        cap = run_lab_cmd(path, argv_v[..], ".") catch (.{})
+        cap = run_lab_cmd(path, argv_v[..], ".") catch .{}
       } else if item.id == "kubectl" {
         argv_k: [3]str = [path, "version", "--client"]
-        cap = run_lab_cmd(path, argv_k[..], ".") catch (.{})
+        cap = run_lab_cmd(path, argv_k[..], ".") catch .{}
       } else {
         argv: [2]str = [path, "--version"]
-        cap = run_lab_cmd(path, argv[..], ".") catch (.{})
+        cap = run_lab_cmd(path, argv[..], ".") catch .{}
       }
       ver_raw = first_line_trimmed(cap.output)
       if ver_raw.len == 0 && cap.exit.code == 0 { ver_raw = first_line_trimmed(cap.errors) }
@@ -694,7 +694,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
             "--",
             c.endpoint,
           ]
-          _ = run_lab_cmd(curl, argv_pin[..], ".") catch (.{})
+          _ = run_lab_cmd(curl, argv_pin[..], ".") catch .{}
         } else {
           argv_lit: [15]str = [
             curl,
@@ -713,7 +713,7 @@ fn fire_webhooks(eng: *Engine, event_name: str, run: *const RunRecord) {
             "--",
             c.endpoint,
           ]
-          _ = run_lab_cmd(curl, argv_lit[..], ".") catch (.{})
+          _ = run_lab_cmd(curl, argv_lit[..], ".") catch .{}
         }
         continue
       }
@@ -744,18 +744,18 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
   repo_dir := resolve_worktree_repo_dir(run)
   if run.vcs_kind == "jj" && run.worktree_branch.len > 0 {
     args: [3]str = ["workspace", "forget", run.worktree_branch]
-    _ = run_jj_raw(repo_dir, args[..]) catch (.{})
+    _ = run_jj_raw(repo_dir, args[..]) catch .{}
   } else {
     git_b := process.find_executable("git") catch ""
     if git_b.len > 0 {
       argv: [5]str = [git_b, "worktree", "remove", "--force", run.worktree_path]
-      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch (.{})
+      _ = run_lab_cmd(git_b, argv[..], repo_dir) catch .{}
       prune_argv: [3]str = [git_b, "worktree", "prune"]
-      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch (.{})
+      _ = run_lab_cmd(git_b, prune_argv[..], repo_dir) catch .{}
       // Safe branch cleanup (-d only deletes merged/empty branches, never destroying unmerged commits)
       if run.worktree_branch.len > 0 && strings.starts_with(run.worktree_branch, "duet/") {
         br_argv: [4]str = [git_b, "branch", "-d", run.worktree_branch]
-        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch (.{})
+        _ = run_lab_cmd(git_b, br_argv[..], repo_dir) catch .{}
       }
     }
   }
@@ -768,7 +768,7 @@ fn cleanup_isolated_workspace(eng: *Engine, run: *const RunRecord, force_explici
     rm_bin := process.find_executable("rm") catch ""
     if rm_bin.len > 0 {
       rm_argv: [4]str = [rm_bin, "-rf", "--", canon_wt]
-      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch (.{})
+      _ = run_lab_cmd(rm_bin, rm_argv[..], repo_dir) catch .{}
     }
   }
 }

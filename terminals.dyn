@@ -187,7 +187,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     // Reap exited child rapidly with short progressive backoff so slot reuse never stalls
     reap_delays_ms: [10]i64 = [2, 5, 10, 15, 25, 40, 50, 50, 50, 50]
     for delay_ms in reap_delays_ms {
-      exit = pty.wait(wait_term_ptr, true) catch (.{ code: 0, finished: true })
+      exit = pty.wait(wait_term_ptr, true) catch .{ code: 0, finished: true }
       if exit.finished { break }
       time.sleep(delay_ms * time.Millisecond)
     }
