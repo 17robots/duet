@@ -299,7 +299,6 @@ export const ThreadComposer = memo(
     const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const recordingRef = useRef(false);
-    recordingRef.current = recording;
     const startingRecRef = useRef(false);
     const lastRecUriRef = useRef<string | null>(null);
     const handleToggleVoiceRef = useRef<() => Promise<void>>(async () => {});
@@ -587,6 +586,7 @@ export const ThreadComposer = memo(
           } catch {}
         };
         if (recordingRef.current) {
+          recordingRef.current = false;
           void audioRecorder
             .stop()
             .catch(() => {})
@@ -1271,6 +1271,7 @@ export const ThreadComposer = memo(
       onSetActionErr("");
       try {
         if (recordingRef.current) {
+          recordingRef.current = false;
           if (recTimerRef.current) {
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;
@@ -1346,6 +1347,7 @@ export const ThreadComposer = memo(
           audioRecorder.record();
           lastRecUriRef.current = audioRecorder.uri ?? null;
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+          recordingRef.current = true;
           setRecording(true);
           setRecordingSec(0);
           if (recTimerRef.current) {
@@ -1353,16 +1355,20 @@ export const ThreadComposer = memo(
             recTimerRef.current = null;
           }
           const MAX_VOICE_SEC = 180;
+          let elapsedSec = 0;
           recTimerRef.current = setInterval(() => {
-            setRecordingSec((s) => {
-              const next = s + 1;
-              if (next >= MAX_VOICE_SEC && recordingRef.current) {
-                void handleToggleVoiceRef.current();
+            elapsedSec += 1;
+            setRecordingSec(elapsedSec);
+            if (elapsedSec >= MAX_VOICE_SEC && recordingRef.current) {
+              if (recTimerRef.current) {
+                clearInterval(recTimerRef.current);
+                recTimerRef.current = null;
               }
-              return next;
-            });
+              void handleToggleVoiceRef.current();
+            }
           }, 1000);
         } catch (err) {
+          recordingRef.current = false;
           if (recTimerRef.current) {
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;

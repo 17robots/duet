@@ -133,6 +133,8 @@ export function TerminalScreen({
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const termRef = useRef<TerminalInfo | null>(null);
   termRef.current = term;
+  const allTermsRef = useRef<TerminalInfo[]>([]);
+  allTermsRef.current = allTerms;
   const lastResizeRef = useRef<{ id: string; cols: number; rows: number } | null>(null);
   const termWsRef = useRef("");
   termWsRef.current = termWs;
@@ -573,17 +575,27 @@ export function TerminalScreen({
     subRef.current?.close();
     subRef.current = null;
     const id = term.id;
-    lastCursorRef.current = { termId: "", cursor: 0 };
-    parserRef.current = createAnsiParserState();
-    setTerm(null);
-    setTermWs("");
-    setOutputLines([]);
-    setExited(false);
-    setStreamState("idle");
-    setErrMsg("");
+    const remaining = allTermsRef.current.filter((t) => t.id !== id);
+    const nextTerm = remaining.find((t) => !t.exited) ?? null;
     setActionsOpen(false);
-    setAllTerms((prev) => prev.filter((t) => t.id !== id));
-    onTerminalClosedRef.current?.(id);
+    setAllTerms(remaining);
+    if (nextTerm) {
+      const matchedWs =
+        workspaces.find((w) => workspaceDirsRef.current[w] && workspaceDirsRef.current[w] === nextTerm.cwd) ||
+        selectedWsRef.current;
+      attachTerminal(nextTerm, matchedWs);
+      onTerminalReadyRef.current?.(nextTerm);
+    } else {
+      lastCursorRef.current = { termId: "", cursor: 0 };
+      parserRef.current = createAnsiParserState();
+      setTerm(null);
+      setTermWs("");
+      setOutputLines([]);
+      setExited(false);
+      setStreamState("idle");
+      setErrMsg("");
+      onTerminalClosedRef.current?.(id);
+    }
     await duetApi.deleteTerminal(host, id).catch(() => {});
   };
 

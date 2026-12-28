@@ -872,6 +872,7 @@ export function subscribeDuetStream(
     typeof handlers.initialLastEventId === "number" && handlers.initialLastEventId > 0
       ? handlers.initialLastEventId
       : 0;
+  let skipUpToId = lastId;
   let seenBootId = 0;
   let readyCount = 0;
   let wasDisconnected = false;
@@ -926,7 +927,7 @@ export function subscribeDuetStream(
       wasRotating = true;
     },
     onFrame: (frame, ctrl) => {
-      if (frame.id) {
+      if (frame.id && frame.event !== "ready" && frame.event !== "duet") {
         const parsedId = Number(frame.id);
         if (!Number.isNaN(parsedId) && parsedId > lastId) lastId = parsedId;
       }
@@ -953,13 +954,23 @@ export function subscribeDuetStream(
             if (typeof info.last_event_id === "number") {
               if (bootChanged || (lastId > 0 && info.last_event_id < lastId)) {
                 lastId = Math.max(0, info.last_event_id);
+                skipUpToId = lastId;
                 gapDetected = true;
               } else if (lastId === 0 && info.last_event_id > 0) {
                 lastId = info.last_event_id;
+                skipUpToId = lastId;
+              } else if (info.resync && info.last_event_id > lastId) {
+                lastId = info.last_event_id;
+                skipUpToId = lastId;
+                gapDetected = true;
               } else if (lastId > 0 && info.last_event_id > lastId + 500) {
                 lastId = info.last_event_id;
+                skipUpToId = lastId;
                 gapDetected = true;
               }
+            } else if (bootChanged) {
+              lastId = 0;
+              skipUpToId = 0;
             }
           } catch {}
         }
@@ -983,7 +994,19 @@ export function subscribeDuetStream(
         handlers.onStatus(true);
         try {
           const parsed = JSON.parse(frame.data) as EventRecord;
-          if (parsed.id > lastId) lastId = parsed.id;
+          const eventId =
+            typeof parsed.id === "number" && !Number.isNaN(parsed.id)
+              ? parsed.id
+              : frame.id
+                ? Number(frame.id)
+                : NaN;
+          if (!Number.isNaN(eventId) && eventId > 0) {
+            if (eventId <= skipUpToId || eventId <= lastId) {
+              return;
+            }
+            lastId = eventId;
+            skipUpToId = eventId;
+          }
           handlers.onEvent(parsed);
         } catch {}
       }

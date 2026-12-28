@@ -1479,6 +1479,116 @@ async function run() {
       ),
       JSON.stringify({ ...renameCheck, newPageErrors: renameNewErrs }),
     );
+
+    // 25. Board Mode live Kanban card reactivity & side-peek terminal open/reopen
+    const boardErrBefore = pageErrors.length;
+    const boardCheck = await cdp.eval(`
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      for (let i = 0; i < 3 && document.querySelector(".nav-surface.mode-overview"); i++) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      // Navigate to Home (Alt+0)
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "0", code: "Digit0", altKey: true, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 300));
+      if (!document.querySelector(".kb-root")) {
+        const modePill = [...document.querySelectorAll(".nav-home-scope-pill")].find(
+          (b) => (b.textContent || "").trim() === "Strip",
+        );
+        if (modePill) {
+          modePill.click();
+          await new Promise((r) => setTimeout(r, 300));
+        } else {
+          // Open Command Palette to toggle Home View Mode if nav drawer is unpinned
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", ctrlKey: true, bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 200));
+          const palItem = [...document.querySelectorAll(".palette-item")].find((el) =>
+            (el.textContent || "").toLowerCase().includes("board"),
+          );
+          if (palItem) {
+            palItem.click();
+            await new Promise((r) => setTimeout(r, 300));
+          } else {
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          }
+        }
+      }
+      const board = document.querySelector(".kb-root");
+      if (!board) return { skipped: true };
+
+      // Pick a real run card on the board and verify in-place title reactivity via SSE/API
+      const card = [...board.querySelectorAll(".kb-card[data-kb-card-id]")].find((el) => {
+        const id = el.getAttribute("data-kb-card-id") || "";
+        return id && !id.startsWith("draft:") && !id.startsWith("pr:");
+      });
+      let liveRenameOk = true;
+      let updatedTitleSeen = "";
+      if (card) {
+        const runId = card.getAttribute("data-kb-card-id");
+        const titleEl = card.querySelector(".kb-card-title");
+        const origTitle = (titleEl?.textContent || "").trim();
+        const probeTitle = origTitle + " [kb-live]";
+        const r1 = await fetch(\`/api/runs/\${encodeURIComponent(runId)}/meta\`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: probeTitle, set_title: true }),
+        });
+        await new Promise((r) => setTimeout(r, 450));
+        const updatedEl = board.querySelector(\`.kb-card[data-kb-card-id="\${CSS.escape(runId)}"] .kb-card-title\`);
+        updatedTitleSeen = (updatedEl?.textContent || "").trim();
+        liveRenameOk = r1.ok && updatedTitleSeen === probeTitle;
+        // Restore original title
+        await fetch(\`/api/runs/\${encodeURIComponent(runId)}/meta\`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: origTitle, set_title: true }),
+        });
+        await new Promise((r) => setTimeout(r, 250));
+        // Open side-peek on this card
+        card.click();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+
+      // Open side-peek terminal via Alt+T, verify xterm mounts, close and reopen cleanly
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "t", code: "KeyT", altKey: true, bubbles: true, cancelable: true }));
+      let termMounted1 = false;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (document.querySelector(".kb-peek-drawer.is-open .xterm-screen")) {
+          termMounted1 = true;
+          break;
+        }
+      }
+      const closePeekBtn = document.querySelector('.kb-peek-drawer button[title="Close peek (Esc)"]');
+      if (closePeekBtn) closePeekBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      if (card) {
+        card.click();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "t", code: "KeyT", altKey: true, bubbles: true, cancelable: true }));
+      let termMounted2 = false;
+      for (let i = 0; i < 25; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (document.querySelector(".kb-peek-drawer.is-open .xterm-screen")) {
+          termMounted2 = true;
+          break;
+        }
+      }
+      const closePeekBtn2 = document.querySelector('.kb-peek-drawer button[title="Close peek (Esc)"]');
+      if (closePeekBtn2) closePeekBtn2.click();
+      await new Promise((r) => setTimeout(r, 200));
+      return { skipped: false, hasCard: Boolean(card), liveRenameOk, updatedTitleSeen, termMounted1, termMounted2 };
+    `);
+    const boardNewErrs = pageErrors.length - boardErrBefore;
+    record(
+      "board_live_card_reactivity_and_side_terminal",
+      Boolean(
+        boardNewErrs === 0 &&
+          (boardCheck.skipped || (boardCheck.liveRenameOk && boardCheck.termMounted1 && boardCheck.termMounted2)),
+      ),
+      JSON.stringify({ ...boardCheck, newPageErrors: boardNewErrs }),
+    );
   } finally {
     cdp?.close();
     try {

@@ -464,6 +464,55 @@ function stopEgressProxy() {
   } catch {}
 }
 
+async function isEgressProxyHealthy() {
+  const info = readProxyInfo();
+  if (!info || !isProxyPid(info.pid)) return false;
+  return await canConnectTcp("127.0.0.1", info.port);
+}
+
+async function stopChromeProcess() {
+  try {
+    const ver = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/version`, {
+      signal: AbortSignal.timeout(2_000),
+    });
+    if (ver?.webSocketDebuggerUrl) {
+      const cdp = new CdpSession(ver.webSocketDebuggerUrl);
+      await Promise.race([
+        (async () => {
+          await cdp.connect();
+          await cdp.send("Browser.close").catch(() => {});
+        })(),
+        new Promise((r) => setTimeout(r, 2_000)),
+      ]);
+      cdp.close();
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(PID_FILE)) {
+      const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+      if (pid > 1) {
+        let isChrome = false;
+        try {
+          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").toLowerCase();
+          isChrome = cmdline.includes("chrom") || cmdline.includes("brave") || cmdline.includes("edge");
+        } catch {
+          isChrome = process.platform !== "linux" && isProcessAlive(pid);
+        }
+        if (isChrome) {
+          try {
+            process.kill(-pid, "SIGTERM");
+          } catch {
+            try {
+              process.kill(pid, "SIGTERM");
+            } catch {}
+          }
+        }
+      }
+      fs.rmSync(PID_FILE, { force: true });
+    }
+  } catch {}
+}
+
 async function ensureEgressProxy() {
   const existing = readProxyInfo();
   if (existing && isProxyPid(existing.pid)) {
@@ -591,7 +640,17 @@ function runEgressProxy() {
     });
   });
 
-  const shutdown = () => {
+  let shuttingDown = false;
+  let watchdog = null;
+  const shutdown = async (stopChrome = false) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (watchdog) clearInterval(watchdog);
+    if (stopChrome) {
+      try {
+        await stopChromeProcess();
+      } catch {}
+    }
     try {
       const info = readProxyInfo();
       if (info && info.pid === process.pid) {
@@ -604,45 +663,52 @@ function runEgressProxy() {
     process.exit(0);
   };
 
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", () => void shutdown(false));
+  process.on("SIGINT", () => void shutdown(false));
 
   server.listen(0, "127.0.0.1", () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
-    if (!port) shutdown();
+    if (!port) {
+      void shutdown(false);
+      return;
+    }
     try {
       fs.mkdirSync(path.dirname(PROXY_FILE), { recursive: true });
       const tmp = `${PROXY_FILE}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, port, ts: Date.now() }), { mode: 0o600 });
       fs.renameSync(tmp, PROXY_FILE);
     } catch {
-      shutdown();
+      void shutdown(false);
     }
   });
 
-  // Self-reap when Chrome exits or after 5 minutes of inactivity.
-  const watchdog = setInterval(() => {
+  // Self-reap when Chrome exits or after 5 minutes of inactivity (closing Chrome too so it is not left pointing at a dead proxy).
+  watchdog = setInterval(() => {
+    if (shuttingDown) return;
     const now = Date.now();
     try {
       if (fs.existsSync(LAST_USED_FILE)) {
         const lastUsed = Number(fs.readFileSync(LAST_USED_FILE, "utf8").trim());
         if (Number.isFinite(lastUsed) && lastUsed > 0 && now - lastUsed > PROXY_IDLE_LIMIT_MS) {
-          shutdown();
+          void shutdown(true);
+          return;
         }
       }
     } catch {}
     if (now - startedAt > 15_000) {
       try {
         if (!fs.existsSync(PID_FILE)) {
-          shutdown();
+          void shutdown(false);
+          return;
         }
         const chromePid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
         if (!isProcessAlive(chromePid)) {
-          shutdown();
+          void shutdown(false);
+          return;
         }
       } catch {
-        shutdown();
+        void shutdown(false);
       }
     }
   }, 20_000);
@@ -843,12 +909,25 @@ function shouldDefaultNoSandbox() {
 async function ensureChrome() {
   touchLastUsed();
   let pages = await getPages();
-  if (pages !== null) return pages;
+  if (pages !== null && (await isEgressProxyHealthy())) {
+    return pages;
+  }
 
   await acquireBrowserLock();
   try {
     pages = await getPages();
-    if (pages !== null) return pages;
+    if (pages !== null) {
+      if (await isEgressProxyHealthy()) {
+        return pages;
+      }
+      // Headless Chrome is still running against a dead/missing egress proxy; recycle both cleanly.
+      await stopChromeProcess();
+      stopEgressProxy();
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        if ((await getPages()) === null) break;
+      }
+    }
 
     const chrome = findChrome();
     if (!chrome) {
@@ -1568,37 +1647,7 @@ async function cmdScreenshot(flags) {
 async function cmdClose() {
   const pages = await getPages();
   const count = pages ? pages.length : 0;
-  try {
-    const ver = await fetchJson(`http://127.0.0.1:${CDP_PORT}/json/version`);
-    if (ver?.webSocketDebuggerUrl) {
-      const cdp = new CdpSession(ver.webSocketDebuggerUrl);
-      await cdp.connect();
-      await cdp.send("Browser.close").catch(() => {});
-      cdp.close();
-    }
-  } catch {}
-  try {
-    if (fs.existsSync(PID_FILE)) {
-      const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
-      if (pid > 1) {
-        let isChrome = false;
-        try {
-          const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").toLowerCase();
-          isChrome = cmdline.includes("chrom") || cmdline.includes("brave") || cmdline.includes("edge");
-        } catch {}
-        if (isChrome) {
-          try {
-            process.kill(-pid, "SIGTERM");
-          } catch {
-            try {
-              process.kill(pid, "SIGTERM");
-            } catch {}
-          }
-        }
-      }
-      fs.rmSync(PID_FILE, { force: true });
-    }
-  } catch {}
+  await stopChromeProcess();
   stopEgressProxy();
   try {
     fs.rmSync(LAST_USED_FILE, { force: true });

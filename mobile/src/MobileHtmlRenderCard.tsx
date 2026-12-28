@@ -8,6 +8,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   useWindowDimensions,
@@ -859,7 +860,6 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   payload,
   host,
   onClose,
-  onPreviewImage,
   imagePreviewOpen = false,
 }: MobileHtmlFullscreenModalProps) {
   const { theme } = useTheme();
@@ -878,6 +878,24 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   const [reloadNonce, setReloadNonce] = useState(0);
   const [webViewErr, setWebViewErr] = useState("");
   const [copied, setCopied] = useState(false);
+
+  // Inline image lightbox overlay (rendered inside this Modal so iOS never presents two concurrent <Modal>s)
+  const [inlineLightbox, setInlineLightbox] = useState<{ source: AuthImageSource; name: string } | null>(null);
+  const [inlineLightboxScale, setInlineLightboxScale] = useState(1);
+  const inlineLightboxOpenRef = useRef(false);
+  inlineLightboxOpenRef.current = Boolean(inlineLightbox);
+
+  const closeInlineLightbox = useCallback(() => {
+    inlineLightboxOpenRef.current = false;
+    setInlineLightbox(null);
+  }, []);
+
+  const handleInlinePreviewImage = useCallback((source: AuthImageSource, alt: string) => {
+    if (inlineLightboxOpenRef.current) return;
+    inlineLightboxOpenRef.current = true;
+    setInlineLightboxScale(1);
+    setInlineLightbox({ source, name: alt || "Image" });
+  }, []);
 
   // On-demand PNG snapshot state
   const [pngUrl, setPngUrl] = useState("");
@@ -905,6 +923,9 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
   );
 
   useEffect(() => {
+    inlineLightboxOpenRef.current = false;
+    setInlineLightbox(null);
+    setInlineLightboxScale(1);
     if (!payload) return;
     frameIdRef.current = `mob-html-modal-${++mobileFrameSeq}`;
     setMode("live");
@@ -1050,7 +1071,13 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
       visible={Boolean(payload)}
       transparent
       animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        if (inlineLightboxOpenRef.current) {
+          closeInlineLightbox();
+          return;
+        }
+        onClose();
+      }}
     >
       <View style={[styles.modalRoot, { backgroundColor: theme.bg, paddingTop: Math.max(12, insets.top + 6) }]}>
         {/* Header */}
@@ -1155,8 +1182,8 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
                 reloadNonce={reloadNonce}
                 flexFill
                 onError={(msg) => setWebViewErr(msg)}
-                onPreviewImage={onPreviewImage}
-                imagePreviewOpen={imagePreviewOpen}
+                onPreviewImage={handleInlinePreviewImage}
+                imagePreviewOpen={Boolean(inlineLightbox) || imagePreviewOpen}
               />
             </View>
           )
@@ -1392,6 +1419,42 @@ export const MobileHtmlFullscreenModal = memo(function MobileHtmlFullscreenModal
             )}
           </View>
         )}
+        {inlineLightbox && (
+          <View style={styles.inlineLightboxBg}>
+            <View style={[styles.inlineLightboxHead, { top: Math.max(12, insets.top + 8) }]}>
+              <Text style={styles.inlineLightboxTitle} numberOfLines={1}>
+                {inlineLightbox.name || "Image"}
+                {inlineLightboxScale > 1.05 ? ` · ${inlineLightboxScale.toFixed(1)}×` : ""}
+              </Text>
+              {inlineLightbox.source?.uri ? (
+                <Pressable
+                  hitSlop={8}
+                  style={styles.inlineLightboxClose}
+                  onPress={() => {
+                    void Share.share({
+                      title: inlineLightbox.name || "Image",
+                      url: inlineLightbox.source.uri,
+                      message: inlineLightbox.source.uri,
+                    }).catch(() => {});
+                  }}
+                >
+                  <Text style={styles.inlineLightboxCloseTxt}>Share</Text>
+                </Pressable>
+              ) : null}
+              <Pressable hitSlop={8} style={styles.inlineLightboxClose} onPress={closeInlineLightbox}>
+                <Text style={styles.inlineLightboxCloseTxt}>Done</Text>
+              </Pressable>
+            </View>
+            <ZoomableImage
+              source={inlineLightbox.source}
+              onSwipeDismiss={closeInlineLightbox}
+              onScaleChange={setInlineLightboxScale}
+            />
+            <Text style={[styles.inlineLightboxHint, { bottom: Math.max(14, insets.bottom + 8) }]}>
+              Pinch or double-tap to zoom · Swipe down to close
+            </Text>
+          </View>
+        )}
       </View>
     </Modal>
   );
@@ -1573,5 +1636,50 @@ const styles = StyleSheet.create({
   actionTxt: {
     fontSize: 12,
     fontWeight: "600",
+  },
+  inlineLightboxBg: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 50,
+    backgroundColor: "rgba(0,0,0,0.96)",
+    justifyContent: "center",
+  },
+  inlineLightboxHead: {
+    position: "absolute",
+    left: 16,
+    right: 16,
+    zIndex: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  inlineLightboxTitle: {
+    color: "#e4e4e7",
+    fontSize: 13.5,
+    fontFamily: MONO_FONT,
+    flex: 1,
+  },
+  inlineLightboxClose: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: "rgba(255,255,255,0.14)",
+  },
+  inlineLightboxCloseTxt: {
+    color: "#ffffff",
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  inlineLightboxHint: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    textAlign: "center",
+    color: "rgba(255,255,255,0.48)",
+    fontSize: 11.5,
   },
 });

@@ -4928,22 +4928,14 @@ function DuetMobileInner() {
                     const next: Record<string, WorkspacePaneItem[]> = {};
                     for (const [ws, list] of Object.entries(prev)) {
                       const kept = list.filter(
-                        (p) =>
-                          !(
-                            p.kind === "term" &&
-                            (p.terminalId === termId ||
-                              (activePane && p.id === activePane.id))
-                          ),
+                        (p) => !(p.kind === "term" && p.terminalId === termId),
                       );
                       if (kept.length !== list.length) changed = true;
                       if (kept.length > 0) next[ws] = kept;
                     }
                     return changed ? next : prev;
                   });
-                  if (
-                    activePane &&
-                    (activePane.terminalId === termId || activePaneIdRef.current === activePane.id)
-                  ) {
+                  if (activePane && activePane.terminalId === termId) {
                     setActivePaneId(null);
                     setActiveTool(null);
                   }
@@ -5187,7 +5179,6 @@ function DuetMobileInner() {
           isUnread={Boolean(openRunId && unreadRunIds[openRunId])}
           queuedMsgs={openRunId ? queuedMsgsByRun[openRunId] : undefined}
           queuedMsgsByRun={queuedMsgsByRun}
-          showBoardBack={homeViewMode === "board"}
           waitingCount={waitingTriage.waiting.length}
           homeViewMode={homeViewMode}
           showTopTabStrip={showTopTabStrip}

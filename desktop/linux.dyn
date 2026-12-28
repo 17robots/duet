@@ -59,6 +59,7 @@ nocopy struct DesktopWindowState {
   inspector_open: bool,
   can_restart_server: bool,
   restart_requested: bool,
+  quit_requested: bool,
   base_host: str,
   start_url: str,
   raise_path: str,
@@ -96,6 +97,7 @@ extern fn window_is_maximized "gtk_window_is_maximized"(window: rawptr) c.int
 extern fn window_present "gtk_window_present"(window: rawptr)
 extern fn window_close "gtk_window_close"(window: rawptr)
 extern fn timeout_add "g_timeout_add"(interval_ms: u32, fn_ptr: rawptr, data: rawptr) u32
+extern fn unix_signal_add "g_unix_signal_add"(signum: c.int, fn_ptr: rawptr, data: rawptr) u32
 extern fn source_remove "g_source_remove"(tag: u32) c.int
 extern fn monotonic_time_us "g_get_monotonic_time"() i64
 extern fn show_uri_on_window "gtk_show_uri_on_window"(parent: rawptr, uri: cstr, timestamp: u32, err: rawptr) c.int
@@ -1523,6 +1525,19 @@ fn on_window_delete(_widget: rawptr, _event: rawptr, user_data: rawptr) c.int {
   return 0
 }
 
+fn on_unix_signal(user_data: rawptr) c.int {
+  if user_data != nil {
+    st := #cast(*DesktopWindowState, user_data)
+    st.quit_requested = true
+    if st.window != nil && widget_visible(st.window) != 0 {
+      sample_window_geometry(st)
+      widget_destroy(st.window)
+    }
+  }
+  // Keep source alive so deferred source_remove() cleans it up without GLib warnings.
+  return 1
+}
+
 fn platform_self_exe(argv0: str) str in region {
   exe: str = fs.read_link("/proc/self/exe") catch ""
   if exe.len > 0 { return exe }
@@ -1612,6 +1627,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     inspector_open: false,
     can_restart_server: server.managed && !server.running,
     restart_requested: false,
+    quit_requested: false,
     base_host: url_origin(url),
     start_url: url,
     raise_path: raise_path,
@@ -1644,7 +1660,7 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
 
   container_add(window, view)
   if problem.len > 0 {
-    load_html_safe(view, problem_page(problem, url))
+    load_html_safe(view, problem_page(problem, url, state.can_restart_server))
   } else {
     load_uri_safe(view, url)
   }
@@ -1660,6 +1676,16 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
     if pid_path.len > 0 {
       fs.remove(pid_path) catch {}
     }
+  }
+  // Register SIGHUP (1), SIGINT (2), and SIGTERM (15) on the GLib main loop so
+  // termination exits the GTK loop cleanly and runs defer cleanups + stop_local_server.
+  sighup_source_id := unix_signal_add(1, #cast(rawptr, on_unix_signal), &state)
+  sigint_source_id := unix_signal_add(2, #cast(rawptr, on_unix_signal), &state)
+  sigterm_source_id := unix_signal_add(15, #cast(rawptr, on_unix_signal), &state)
+  defer {
+    if sighup_source_id != 0 { _ = source_remove(sighup_source_id) }
+    if sigint_source_id != 0 { _ = source_remove(sigint_source_id) }
+    if sigterm_source_id != 0 { _ = source_remove(sigterm_source_id) }
   }
   state.raise_timeout_id = timeout_add(200, #cast(rawptr, on_raise_poll), &state)
   defer {
@@ -1677,10 +1703,10 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
 
   last_geo_ms: i64 = 0
   last_server_check_ms := monotonic_ms()
-  server_died := false
-  for widget_visible(window) != 0 {
+  server_died := problem.len > 0
+  for !state.quit_requested && widget_visible(window) != 0 {
     _ = main_iteration(1)
-    if widget_visible(window) == 0 { break }
+    if state.quit_requested || widget_visible(window) == 0 { break }
     now_ms := monotonic_ms()
     if last_geo_ms == 0 || now_ms - last_geo_ms >= 1000 || now_ms < last_geo_ms {
       last_geo_ms = now_ms
@@ -1692,13 +1718,16 @@ fn platform_run_window(url: str, problem: str, server: *LocalServer, register_in
         server_died = false
         state.can_restart_server = false
         last_server_check_ms = monotonic_ms()
-        load_uri_safe(state.view, server.url)
+        target_url := server.url
+        if target_url.len == 0 { target_url = state.start_url }
+        load_uri_safe(state.view, target_url)
       } else {
+        server_died = true
         state.can_restart_server = server.managed
         region scratch {
           err_msg := told_text()
           if err_msg.len > 0 {
-            load_html_safe(state.view, problem_page(err_msg, state.start_url))
+            load_html_safe(state.view, problem_page(err_msg, state.start_url, state.can_restart_server))
           } else {
             load_html_safe(state.view, server_exited_page(server.exit_code, server.exit_signal, server.log_path, state.start_url, server.managed))
           }

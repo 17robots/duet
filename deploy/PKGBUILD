@@ -7,7 +7,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/17robots/duet"
 license=('MIT')
 depends=('gtk3' 'webkit2gtk-4.1' 'sqlite' 'dcf')
-makedepends=('git' 'bun' 'dyn')
+makedepends=('git' 'bun' 'nodejs' 'dyn')
 optdepends=(
   'gst-plugins-good: inline HTML5 audio/video playback in the WebKitGTK desktop app'
   'jujutsu: native jj workspace & operation-log rewind support'

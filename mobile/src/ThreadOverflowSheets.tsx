@@ -159,6 +159,11 @@ export const ThreadOverflowSheets = memo(
     const [selectTextModal, setSelectTextModal] = useState<{ title: string; text: string } | null>(null);
     const [htmlModalPayload, setHtmlModalPayload] = useState<MobileHtmlFullscreenPayload | null>(null);
 
+    const closeLightbox = useCallback(() => {
+      lightboxOpenRef.current = false;
+      setLightbox(null);
+    }, []);
+
     const closeHtmlPreview = useCallback(() => {
       setHtmlModalPayload(null);
     }, []);
@@ -235,18 +240,11 @@ export const ThreadOverflowSheets = memo(
 
     return (
       <>
-        {/* Fullscreen Interactive HTML Viewer (Live WebView + Zoom/Fit + Source + PNG Snapshot) */}
+        {/* Fullscreen Interactive HTML Viewer (Live WebView + Zoom/Fit + Source + PNG Snapshot + Inline Lightbox) */}
         <MobileHtmlFullscreenModal
           payload={htmlModalPayload}
           host={host}
           onClose={closeHtmlPreview}
-          imagePreviewOpen={Boolean(lightbox)}
-          onPreviewImage={(source, name) => {
-            if (lightboxOpenRef.current) return;
-            lightboxOpenRef.current = true;
-            setLightboxScale(1);
-            setLightbox({ source, name });
-          }}
         />
 
         {/* Fullscreen Syntax-Highlighted Code Viewer Modal */}
@@ -1052,7 +1050,7 @@ export const ThreadOverflowSheets = memo(
                     <SheetActionRow
                       variant="list"
                       label="Guest Share Link ›"
-                      onPress={() => runAction(() => openGuestShare(run.id, title))}
+                      onPress={() => runAction(() => openGuestShare(run.id, title), true)}
                     />
                     <SheetActionRow
                       variant="list"
@@ -1128,7 +1126,7 @@ export const ThreadOverflowSheets = memo(
           visible={Boolean(lightbox)}
           transparent
           animationType="fade"
-          onRequestClose={() => setLightbox(null)}
+          onRequestClose={closeLightbox}
         >
           <View style={styles.lightboxBg}>
             <View style={[styles.lightboxHead, { top: Math.max(12, insets.top + 8) }]}>
@@ -1151,14 +1149,14 @@ export const ThreadOverflowSheets = memo(
                   <Text style={styles.lightboxCloseTxt}>Share</Text>
                 </Pressable>
               ) : null}
-              <Pressable hitSlop={8} style={styles.lightboxClose} onPress={() => setLightbox(null)}>
+              <Pressable hitSlop={8} style={styles.lightboxClose} onPress={closeLightbox}>
                 <Text style={styles.lightboxCloseTxt}>Done</Text>
               </Pressable>
             </View>
             {lightbox && (
               <ZoomableImage
                 source={lightbox.source}
-                onSwipeDismiss={() => setLightbox(null)}
+                onSwipeDismiss={closeLightbox}
                 onScaleChange={setLightboxScale}
               />
             )}
