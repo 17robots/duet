@@ -232,7 +232,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     }
     web_root := fs.Root{ path: app.eng.web_dir }
     target_rel := rel
-    if !fs.is_file(fs.metadata_in(web_root, target_rel) catch (.{})) {
+    if !fs.is_file(fs.metadata_in(web_root, target_rel) catch .{}) {
       if strings.starts_with(rel, "assets/") {
         try http.text(response, 404, "not found\n")
         return
@@ -254,14 +254,14 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
     chosen_enc: str = ""
     if accept_encoding_allows(accept_enc, "br") {
       br_rel := strings.format("{}.br", target_rel)
-      if fs.is_file(fs.metadata_in(web_root, br_rel) catch (.{})) {
+      if fs.is_file(fs.metadata_in(web_root, br_rel) catch .{}) {
         chosen_rel = br_rel
         chosen_enc = "br"
       }
     }
     if chosen_enc.len == 0 && accept_encoding_allows(accept_enc, "gzip") {
       gz_rel := strings.format("{}.gz", target_rel)
-      if fs.is_file(fs.metadata_in(web_root, gz_rel) catch (.{})) {
+      if fs.is_file(fs.metadata_in(web_root, gz_rel) catch .{}) {
         chosen_rel = gz_rel
         chosen_enc = "gzip"
       }
@@ -341,7 +341,7 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
           etag = strings.format(`W/"{}-{}-{}-raw"`, fb_meta.size, fb_meta.modified_seconds, fb_meta.modified_nanoseconds)
         }
       }
-    } else if body.len == 0 && !fs.is_file(fs.metadata_in(web_root, target_rel) catch (.{})) {
+    } else if body.len == 0 && !fs.is_file(fs.metadata_in(web_root, target_rel) catch .{}) {
       try http.text(response, 404, "not found\n")
       return
     }

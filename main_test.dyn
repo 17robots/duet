@@ -2346,7 +2346,7 @@ fn test_backend_group_b_audit_fixes() {
     if ln_bin.len > 0 {
       esc_link := strings.format("{}/escape_dir", sym_root)
       ln_argv: [4]str = [ln_bin, "-s", "/etc", esc_link]
-      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch (.{})
+      _ = run_lab_cmd(ln_bin, ln_argv[..], ".") catch .{}
       dangling_target := strings.format("{}/nonexistent-plan-file.md", esc_link)
       canon_dangling := canonical_parent_path(dangling_target)
       canon_etc := canonical_path("/etc")
@@ -3074,7 +3074,7 @@ fn test_perf_memory_optimizations() {
       fs.remove(tmp_jsonl) catch {}
     }
     jsonl_stat_clear_all()
-    m1 := fs.metadata(tmp_jsonl) catch (.{})
+    m1 := fs.metadata(tmp_jsonl) catch .{}
     jsonl_stat_store("claude:test-sess", tmp_jsonl, m1.size, m1.modified_seconds, m1.modified_nanoseconds)
     hint1: str = ""
     testing.expect(jsonl_file_unchanged("claude:test-sess", false, &hint1), "unchanged JSONL file must hit stat cache")
