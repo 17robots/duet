@@ -204,7 +204,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
       return
     }
     if new_cfg.workflows_dir.len > 0 &&
-      (strings.contains(new_cfg.workflows_dir, "..") || is_forbidden_system_dir(canonical_parent_path(new_cfg.workflows_dir)))
+      (strings.contains(new_cfg.workflows_dir, "..") || is_forbidden_system_dir(gpi_resolve_new_target_path(new_cfg.workflows_dir)))
     {
       try send_json_value<SaveConfigResponse>(response, 400, .{
         ok: false,
@@ -307,7 +307,7 @@ fn is_safe_provider_id(id: str) bool {
 fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
   d := strings.trim(raw_dir)
   if d.len == 0 { return false }
-  canon := canonical_parent_path(d)
+  canon := gpi_resolve_new_target_path(d)
   if canon.len == 0 || canon == "/" || is_forbidden_system_dir(canon) { return false }
   blocked: [12]str = [
     "/etc", "/proc", "/sys", "/root", "/usr", "/var",
@@ -317,7 +317,11 @@ fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
     if canon == b || strings.starts_with(canon, strings.format("{}/", b)) { return false }
   }
   home := trim_trailing_slash(strings.trim(process.environment_or("HOME", "")))
-  if home.len > 0 && is_path_within(home, canon) { return true }
+  if home.len > 0 {
+    if is_path_within(home, canon) { return true }
+    canon_home := trim_trailing_slash(canonical_path(home))
+    if canon_home.len > 0 && is_path_within(canon_home, canon) { return true }
+  }
   return is_allowed_workspace_dir(eng, canon)
 }
 

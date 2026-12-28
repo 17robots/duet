@@ -212,6 +212,16 @@ fn is_forbidden_system_dir(canon: str) bool in region {
     {
       return true
     }
+    ch := trim_trailing_slash(canonical_path(home))
+    if ch.len > 0 && ch != h {
+      if canon == strings.format("{}/.ssh", ch) || strings.starts_with(canon, strings.format("{}/.ssh/", ch)) ||
+        canon == strings.format("{}/.gnupg", ch) || strings.starts_with(canon, strings.format("{}/.gnupg/", ch)) ||
+        canon == strings.format("{}/.aws", ch) || strings.starts_with(canon, strings.format("{}/.aws/", ch)) ||
+        canon == strings.format("{}/.kube", ch) || strings.starts_with(canon, strings.format("{}/.kube/", ch))
+      {
+        return true
+      }
+    }
   }
   return false
 }

@@ -4862,11 +4862,13 @@ fn test_full_app_bug_audit_regressions() {
     sqlite.checkin(&eng.db_gate)
     testing.expect(got_sha == "deadbeef1234", "head_sha persisted in pr_files_viewed")
 
-    // 10. Sensitive $HOME directories blocked in project creation & root validation
+    // 10. Sensitive $HOME directories blocked in project creation & root validation (existing & non-existent)
     home := process.environment_or("HOME", "")
     if home.len > 0 {
       ssh_dir := strings.format("{}/.ssh", trim_trailing_slash(home))
       testing.expect(!is_safe_project_root_dir(eng, ssh_dir), "~/.ssh must be blocked as project root")
+      kube_nonexistent := strings.format("{}/.kube/nonexistent-subdir-audit", trim_trailing_slash(home))
+      testing.expect(!is_safe_project_root_dir(eng, kube_nonexistent), "non-existent ~/.kube subdir must be blocked as project root")
       cp_res := create_project_dir(.{ name: "evil", parent_dir: ssh_dir, vcs: "" })
       testing.expect(!cp_res.ok, "create_project_dir must reject ~/.ssh parent")
     }
