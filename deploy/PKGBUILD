@@ -1,13 +1,13 @@
 # Maintainer: 17robots <https://github.com/17robots/duet>
 pkgname=duet-git
-pkgver=0.1.52
+pkgver=0.1.53
 pkgrel=1
 pkgdesc="Local-first scrollable-tiling multi-agent orchestrator built with Dyn, DCF, and Solid 2.0"
 arch=('x86_64' 'aarch64')
 url="https://github.com/17robots/duet"
 license=('MIT')
 depends=('gtk3' 'webkit2gtk-4.1' 'sqlite' 'dcf')
-makedepends=('git' 'bun' 'dyn')
+makedepends=('git' 'bun' 'nodejs' 'dyn')
 optdepends=(
   'gst-plugins-good: inline HTML5 audio/video playback in the WebKitGTK desktop app'
   'jujutsu: native jj workspace & operation-log rewind support'

@@ -753,11 +753,12 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       get<PrDetailResponse>(`/api/prs/${enc(number)}?dir=${enc(dir)}`),
     prViewedGet: (number: string, dir = ".") =>
       get<PrViewedFilesResponse>(`/api/prs/${enc(number)}/viewed?dir=${enc(dir || ".")}`),
-    prViewedSet: (number: string, dir: string, path: string, viewed: boolean) =>
+    prViewedSet: (number: string, dir: string, path: string, viewed: boolean, head_sha?: string) =>
       post<PrViewedFilesResponse>(`/api/prs/${enc(number)}/viewed`, {
         dir: dir || ".",
         path,
         viewed,
+        ...(head_sha ? { head_sha } : {}),
       }),
     prChecks: (number: string, dir = ".", includeLogs = false) =>
       get<PrChecksResponse>(

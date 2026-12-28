@@ -141,15 +141,20 @@ fn is_script_user_agent(ua_lower: str) bool {
 
 fn should_mint_local_ui_cookie(request: *const http.Request, app: *ServerApp) bool in region {
   if app.ui_session_len == 0 { return false }
+  if request.method != "GET" { return false }
+  // Opt-in strict control-plane mode: disable header-based auto-minting and require
+  // out-of-band bootstrap redemption (?ui_bootstrap=<token>) or X-Duet-UI-Session.
+  if process.environment_or("DUET_STRICT_UI_SESSION", "") == "1" { return false }
   ctx := request_conn_ctx(request)
   if !ctx.peer.is_loopback || is_proxied_request(request) { return false }
   // Never re-mint if the request already carries a valid duet_ui_session cookie.
   expected := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
   existing_ck := strings.trim(http.cookie(request, "duet_ui_session") catch "")
   if existing_ck.len > 0 && constant_time_eq(existing_ck, expected) { return false }
-  // Never mint for agent/API callers carrying X-Duet-Run-Id or Authorization headers.
+  // Never mint for agent/API/XHR callers carrying X-Duet-Run-Id, Authorization, or X-Requested-With headers.
   if strings.trim(http.request_header(request, "X-Duet-Run-Id") catch "").len > 0 { return false }
   if strings.trim(http.request_header(request, "Authorization") catch "").len > 0 { return false }
+  if strings.trim(http.request_header(request, "X-Requested-With") catch "").len > 0 { return false }
   // Enforce strict Sec-Fetch-Site allowlist: must be empty, "none", or "same-origin".
   sfs := strings.trim(http.request_header(request, "Sec-Fetch-Site") catch "")
   if sfs.len > 0 && !eq_ascii_ci(sfs, "none") && !eq_ascii_ci(sfs, "same-origin") { return false }
@@ -175,6 +180,34 @@ fn serve_static_fallback(response: *http.Response, request: *const http.Request,
   if strings.starts_with(request.path, "/api/") {
     try send_api_error(response, 404, "API route not found")
     return
+  }
+  // Out-of-band loopback UI session bootstrap: redeem ?ui_bootstrap=<token> -> HttpOnly cookie + 302 to /.
+  if request.method == "GET" && app.ui_session_len > 0 && request.query.len > 0 {
+    ctx := request_conn_ctx(request)
+    if ctx.peer.is_loopback && !is_proxied_request(request) {
+      region boot_sec(label: "http.ui_bootstrap", limit: 16 * KiB) {
+        bt_buf: [256]u8
+        bt_tok := strings.trim(http.query_or(request, "ui_bootstrap", bt_buf[..], "") catch "")
+        if bt_tok.len > 0 {
+          expected := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
+          if constant_time_eq(bt_tok, expected) {
+            loc := request.path
+            if loc.len == 0 || loc[0] != '/' || strings.starts_with(loc, "//") { loc = "/" }
+            red_hdrs: [5]http.Header = [
+              .{ name: "Location", value: loc },
+              .{ name: "Set-Cookie", value: local_ui_session_cookie_header(app) },
+              .{ name: "Cache-Control", value: "no-store" },
+              .{ name: "Referrer-Policy", value: "no-referrer" },
+              .{ name: "X-Content-Type-Options", value: "nosniff" },
+            ]
+            try http.respond(response, "", .{ status: 302, content_type: "text/plain", headers: red_hdrs[..] })
+            return
+          }
+          try send_api_error(response, 403, "Invalid UI session bootstrap token")
+          return
+        }
+      }
+    }
   }
   if !app.has_assets {
     fb_hdrs: [4]http.Header = [
@@ -1011,7 +1044,8 @@ fn serve_dynamic_http(input: io.Reader, output: io.Writer, base_storage: []u8, c
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
-    region req_big(label: "http.large_req", limit: 28 * MiB) {
+    // 56 MiB covers geometric chunked-buffer doubling up to max_req_bytes (24 MiB) + framing overhead.
+    region req_big(label: "http.large_req", limit: 56 * MiB) {
       big_buf: []u8
       big_used := used
       if big_used > max_req_bytes {

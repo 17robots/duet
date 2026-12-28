@@ -678,3 +678,14 @@ export function formatChord(chord: string): string {
     .replace(/\bLeft\b/g, "←")
     .replace(/\bRight\b/g, "→");
 }
+
+export function isComposerSubmitKey(
+  e: Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey">,
+  sendShortcut: "enter" | "mod-enter" = "enter",
+): boolean {
+  if (e.key !== "Enter" || e.altKey) return false;
+  if (sendShortcut === "mod-enter") {
+    return (e.metaKey || e.ctrlKey) && !e.shiftKey;
+  }
+  return !e.shiftKey;
+}

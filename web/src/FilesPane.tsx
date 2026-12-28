@@ -716,10 +716,10 @@ export function FilesPane(props: FilesPaneProps) {
     setSaveNote("");
     try {
       const res = await api.filesWrite(reqDir, fd.path, savedContent);
+      const stillSameFile = props.dir === reqDir && fileData()?.path === fd.path;
       if (!res.ok) {
-        setSaveNote(res.error || "Save failed");
+        if (stillSameFile) setSaveNote(res.error || "Save failed");
       } else {
-        const stillSameFile = props.dir === reqDir && fileData()?.path === fd.path;
         if (stillSameFile) {
           setFileData({ ...fd, content: savedContent, size: res.size });
           if (editDraft() === savedContent) {
@@ -1058,10 +1058,33 @@ export function FilesPane(props: FilesPaneProps) {
     () => props.dir,
     () => {
       dirSeq += 1;
+      openSeq += 1;
+      searchSeq += 1;
+      if (searchTimer !== undefined) {
+        window.clearTimeout(searchTimer);
+        searchTimer = undefined;
+      }
+      flushPendingDrafts();
       const reqSeq = dirSeq;
       setDirEntries({});
       setExpandedDirs({});
       setLoadingDirs({});
+      setSelectedPath("");
+      setSelectedEntrySize(undefined);
+      setFileData(null);
+      setHighlightLine(0);
+      setLoading(false);
+      setFileError("");
+      setEditing(false);
+      setEditDraft("");
+      setRestoredDraft(false);
+      setSaveNote("");
+      setSearchHits([]);
+      setSearchTruncated(false);
+      setSearching(false);
+      setSelectedSnippet(null);
+      setQuoteComment("");
+      setAnchorLine(0);
       void loadDir("").then((items) => {
         if (reqSeq !== dirSeq) return;
         if (!selectedPath() && !props.initialPath) {

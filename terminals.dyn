@@ -2,6 +2,7 @@
 // Supports interactive shells (bash/zsh/sh), live SSE output streaming,
 // raw keystroke input, window resize (SIGWINCH), and clean teardown.
 
+use "core/fmt"
 use "core/io"
 use "core/strings"
 use "std/fs"
@@ -21,6 +22,10 @@ nocopy struct TerminalSlot {
   closing: bool,
   exited: bool,
   exited_at: i64,
+  warm_idle: bool,
+  warm_created_at: i64,
+  warm_cols: u16,
+  warm_rows: u16,
   reaped: bool,
   reaping: bool,
   needs_join: bool,
@@ -47,13 +52,32 @@ struct TermReaderArgs {
   slot_index: usize,
 }
 
+struct WarmTermArgs {
+  eng: *Engine,
+  cwd_buf: [512]u8,
+  cwd_len: usize,
+  cols: u16,
+  rows: u16,
+}
+
 fn find_terminal_slot_locked(eng: *Engine, id: str) isize {
+  if id.len == 0 { return -1 }
   for *slot, i in eng.terminals[..] {
-    if slot.active && !slot.starting && !slot.closing && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
+    if slot.active && !slot.warm_idle && !slot.starting && !slot.closing && strings.from_bytes(slot.id_buf[..slot.id_len]) == id {
       return #cast(isize, i)
     }
   }
   return -1
+}
+
+fn resolve_default_shell() str in region {
+  shell := strings.trim(process.environment_or("SHELL", ""))
+  if shell.len > 0 && fs.exists(shell) {
+    return shell
+  }
+  bash := process.find_executable("bash") catch ""
+  if bash.len > 0 { return bash }
+  return "/bin/sh"
 }
 
 fn append_terminal_bytes_locked(slot: *TerminalSlot, data: str) {
@@ -322,10 +346,337 @@ fn is_safe_ssh_target(t: str) bool {
   return true
 }
 
+const WarmTerminalMaxAgeMs: i64 = 5 * 60 * 1000
+
+fn warm_terminal_worker_entry(args: *WarmTermArgs) {
+  eng := args.eng
+  defer {
+    sync.lock(&eng.term_lock)
+    eng.warm_spawning = false
+    sync.condition_broadcast(&eng.term_cond)
+    sync.unlock(&eng.term_lock)
+  }
+  if eng == nil { return }
+
+  region warm_work(label: "terminal.warm_spawn", limit: 256 * KiB) {
+    cwd := #clone(strings.from_bytes(args.cwd_buf[..args.cwd_len]))
+    cols := args.cols
+    rows := args.rows
+    if cols == 0 { cols = 90 }
+    if rows == 0 { rows = 30 }
+    if cwd.len == 0 { return }
+
+    // Close any stale warm_idle slot pointing to a different cwd so we hold at most 1 idle PTY.
+    evict_idx: isize = -1
+    sync.lock(&eng.term_lock)
+    if !eng.warm_pool_enabled {
+      sync.unlock(&eng.term_lock)
+      return
+    }
+    for *slot, i in eng.terminals[..] {
+      if slot.active && slot.warm_idle && !slot.starting && !slot.closing {
+        if !slot.exited && slot.has_term && strings.from_bytes(slot.cwd_buf[..slot.cwd_len]) == cwd {
+          // Already have a healthy warm PTY for this cwd.
+          sync.unlock(&eng.term_lock)
+          return
+        }
+        evict_idx = #cast(isize, i)
+      }
+    }
+    sync.unlock(&eng.term_lock)
+
+    if evict_idx >= 0 {
+      _ = close_terminal_slot_by_index(eng, #cast(usize, evict_idx))
+    }
+
+    _ = spawn_warm_terminal_slot(eng, cwd, cols, rows) catch false
+  }
+}
+
+fn schedule_warm_terminal_replenish(eng: *Engine, cwd: str, cols: u16, rows: u16) {
+  if cwd.len == 0 { return }
+  sync.lock(&eng.term_lock)
+  if !eng.warm_pool_enabled || eng.warm_starting || eng.warm_spawning {
+    sync.unlock(&eng.term_lock)
+    return
+  }
+  active_count: usize = 0
+  for *slot in eng.terminals[..] {
+    if slot.active {
+      active_count += 1
+      if slot.warm_idle && !slot.starting && !slot.closing && !slot.exited && slot.has_term &&
+        strings.from_bytes(slot.cwd_buf[..slot.cwd_len]) == cwd
+      {
+        sync.unlock(&eng.term_lock)
+        return
+      }
+    }
+  }
+  if active_count >= MaxTerminals - 2 {
+    sync.unlock(&eng.term_lock)
+    return
+  }
+  eng.warm_starting = true
+  eng.warm_spawning = true
+  need_join := eng.warm_needs_join && eng.warm_thread_mem.thread != nil
+  if need_join {
+    eng.warm_needs_join = false
+  }
+  sync.unlock(&eng.term_lock)
+
+  if need_join {
+    posix.join(eng.warm_thread_mem.thread) catch {}
+    sync.lock(&eng.term_lock)
+    eng.warm_thread_mem.thread = nil
+    if !eng.warm_pool_enabled {
+      eng.warm_starting = false
+      eng.warm_spawning = false
+      sync.condition_broadcast(&eng.term_cond)
+      sync.unlock(&eng.term_lock)
+      return
+    }
+    sync.unlock(&eng.term_lock)
+  }
+
+  eng.warm_args.eng = eng
+  eng.warm_args.cwd_len = copy_small(eng.warm_args.cwd_buf[..], cwd)
+  eng.warm_args.cols = cols
+  eng.warm_args.rows = rows
+
+  #clear(&eng.warm_thread_mem.mem)
+  in eng.warm_thread_mem.mem {
+    eng.warm_thread_mem.thread = spawn_borrowed(warm_terminal_worker_entry, &eng.warm_args) catch {
+      sync.lock(&eng.term_lock)
+      eng.warm_starting = false
+      eng.warm_spawning = false
+      eng.warm_needs_join = false
+      sync.condition_broadcast(&eng.term_cond)
+      sync.unlock(&eng.term_lock)
+      return
+    }
+  }
+  sync.lock(&eng.term_lock)
+  eng.warm_needs_join = true
+  eng.warm_starting = false
+  sync.condition_broadcast(&eng.term_cond)
+  sync.unlock(&eng.term_lock)
+}
+
+fn spawn_warm_terminal_slot(eng: *Engine, cwd: str, req_cols: u16, req_rows: u16) bool!io.IoErr {
+  cols := req_cols
+  if cols == 0 { cols = 90 }
+  rows := req_rows
+  if rows == 0 { rows = 30 }
+
+  sync.lock(&eng.term_lock)
+  active_count: usize = 0
+  for *s in eng.terminals[..] {
+    if s.active { active_count += 1 }
+  }
+  if active_count >= MaxTerminals - 2 {
+    sync.unlock(&eng.term_lock)
+    return false
+  }
+  slot_idx: isize = -1
+  for *slot, i in eng.terminals[..] {
+    if !slot.active && !slot.starting && !slot.closing && !slot.needs_join {
+      slot_idx = #cast(isize, i)
+      break
+    }
+  }
+  if slot_idx < 0 {
+    sync.unlock(&eng.term_lock)
+    return false
+  }
+  idx := #cast(usize, slot_idx)
+  empty_ring_init: []u8
+  eng.terminals[idx].active = true
+  eng.terminals[idx].starting = true
+  eng.terminals[idx].closing = false
+  eng.terminals[idx].exited = false
+  eng.terminals[idx].exited_at = 0
+  eng.terminals[idx].warm_idle = true
+  eng.terminals[idx].warm_created_at = unix_ms()
+  eng.terminals[idx].warm_cols = cols
+  eng.terminals[idx].warm_rows = rows
+  eng.terminals[idx].reaped = false
+  eng.terminals[idx].reaping = false
+  eng.terminals[idx].in_use = 0
+  eng.terminals[idx].has_term = false
+  eng.terminals[idx].id_len = 0
+  eng.terminals[idx].shell_len = 0
+  eng.terminals[idx].cwd_len = 0
+  eng.terminals[idx].total_written = 0
+  eng.terminals[idx].ring = empty_ring_init
+  eng.terminals[idx].thread = nil
+  sync.unlock(&eng.term_lock)
+
+  shell_buf: [128]u8
+  shell_len: usize = 0
+  term_val := pty.Terminal{}
+
+  region scratch {
+    shell := resolve_default_shell()
+    shell_len = copy_small(shell_buf[..], shell)
+    base_env := inherit_environment()
+    env := #alloc([]str, base_env.len + 2)
+    ec: usize = 0
+    for item in base_env {
+      if !strings.starts_with(item, "TERM=") && !strings.starts_with(item, "COLORTERM=") {
+        env[ec] = item
+        ec += 1
+      }
+    }
+    env[ec] = "TERM=xterm-256color"
+    ec += 1
+    env[ec] = "COLORTERM=truecolor"
+    ec += 1
+
+    opts := pty.Options{
+      environment: env[..ec],
+      directory: cwd,
+      size: .{ columns: cols, rows: rows },
+    }
+    argv: [1]str = [shell]
+    eff_bin := shell
+    eff_argv := argv[..]
+    if should_use_systemd_agent_scope() {
+      eff_bin = SystemdRunPath
+      eff_argv = build_systemd_scope_argv_for_slice(SystemdTerminalSliceArg, shell, argv[..])
+    }
+    term_ptr := pty.spawn(eff_bin, eff_argv, opts) catch err {
+      sync.lock(&eng.term_lock)
+      eng.terminals[idx].active = false
+      eng.terminals[idx].starting = false
+      eng.terminals[idx].warm_idle = false
+      sync.unlock(&eng.term_lock)
+      fail err
+    }
+    term_val = #take(term_ptr)
+  }
+  errdefer pty.close(&term_val)
+
+  slot := &eng.terminals[idx]
+  #clear(&slot.mem)
+  in slot.mem {
+    slot.ring = #alloc([]u8, TermRingSize)
+  }
+
+  sync.lock(&eng.term_lock)
+  slot.active = true
+  slot.warm_idle = true
+  slot.warm_created_at = unix_ms()
+  slot.warm_cols = cols
+  slot.warm_rows = rows
+  slot.exited = false
+  slot.exit_code = 0
+  slot.id_len = 0
+  slot.shell_len = copy_small(slot.shell_buf[..], strings.from_bytes(shell_buf[..shell_len]))
+  slot.cwd_len = copy_small(slot.cwd_buf[..], cwd)
+  slot.term = #take(&term_val)
+  slot.has_term = true
+  slot.total_written = 0
+  slot.reader_args = .{ eng: eng, slot_index: idx }
+  slot.thread = nil
+  sync.unlock(&eng.term_lock)
+
+  in slot.mem {
+    slot.thread = spawn_borrowed(terminal_reader_entry, &slot.reader_args) catch err {
+      empty_ring: []u8
+      sync.lock(&eng.term_lock)
+      slot.closing = true
+      sync.condition_broadcast(&eng.term_cond)
+      for slot.in_use > 0 {
+        _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch .TimedOut
+      }
+      term_val = #take(&slot.term)
+      slot.active = false
+      slot.warm_idle = false
+      slot.closing = false
+      slot.starting = false
+      slot.has_term = false
+      slot.needs_join = false
+      slot.ring = empty_ring
+      sync.condition_broadcast(&eng.term_cond)
+      sync.unlock(&eng.term_lock)
+      fail err
+    }
+  }
+  sync.lock(&eng.term_lock)
+  slot.needs_join = true
+  slot.starting = false
+  sync.condition_broadcast(&eng.term_cond)
+  sync.unlock(&eng.term_lock)
+  return true
+}
+
 fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo!io.IoErr in region out {
   req_cwd_trim := strings.trim(req.cwd)
   checked_cwd := resolve_terminal_cwd(req.cwd)
   if req_cwd_trim.len > 0 && !is_allowed_workspace_dir(eng, checked_cwd) { fail .PermissionDenied }
+
+  req_cols := req.cols
+  if req_cols == 0 { req_cols = 90 }
+  req_rows := req.rows
+  if req_rows == 0 { req_rows = 30 }
+
+  // Fast path: claim a pre-warmed idle PTY for local interactive shells matching (cwd, shell).
+  if req.ssh_target.len == 0 {
+    desired_shell := resolve_default_shell()
+    now_claim := unix_ms()
+    expired_warm_idx: isize = -1
+    claimed := false
+    claimed_seq: u64 = 0
+    need_resize := false
+
+    sync.lock(&eng.term_lock)
+    for *slot, i in eng.terminals[..] {
+      if !slot.active || !slot.warm_idle || slot.starting || slot.closing { continue }
+      if slot.exited || !slot.has_term || (slot.warm_created_at > 0 && now_claim - slot.warm_created_at > WarmTerminalMaxAgeMs) {
+        if expired_warm_idx < 0 { expired_warm_idx = #cast(isize, i) }
+        continue
+      }
+      if strings.from_bytes(slot.cwd_buf[..slot.cwd_len]) == checked_cwd &&
+        strings.from_bytes(slot.shell_buf[..slot.shell_len]) == desired_shell
+      {
+        eng.term_seq += 1
+        claimed_seq = eng.term_seq
+        id_tmp_buf: [32]u8
+        id_tmp := fmt.format_to(id_tmp_buf[..], "term-{}", claimed_seq) catch ""
+        slot.warm_idle = false
+        slot.warm_created_at = 0
+        slot.id_len = copy_small(slot.id_buf[..], id_tmp)
+        need_resize = (slot.warm_cols != req_cols || slot.warm_rows != req_rows)
+        slot.warm_cols = req_cols
+        slot.warm_rows = req_rows
+        claimed = true
+        sync.condition_broadcast(&eng.term_cond)
+        break
+      }
+    }
+    sync.unlock(&eng.term_lock)
+
+    if expired_warm_idx >= 0 {
+      _ = close_terminal_slot_by_index(eng, #cast(usize, expired_warm_idx))
+    }
+
+    if claimed {
+      claimed_id := strings.format("term-{}", claimed_seq)
+      claimed_shell := #clone(desired_shell)
+      claimed_cwd := #clone(checked_cwd)
+      if need_resize {
+        resize_terminal_session(eng, claimed_id, req_cols, req_rows) catch {}
+      }
+      schedule_warm_terminal_replenish(eng, claimed_cwd, req_cols, req_rows)
+      return .{
+        id: claimed_id,
+        shell: claimed_shell,
+        cwd: claimed_cwd,
+        exited: false,
+      }
+    }
+  }
+
   sync.lock(&eng.term_lock)
   // Auto-reclaim exited terminal slots older than 60s (so abandoned exited shells never exhaust MaxTerminals).
   now_term := unix_ms()
@@ -407,6 +758,10 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   eng.terminals[idx].closing = false
   eng.terminals[idx].exited = false
   eng.terminals[idx].exited_at = 0
+  eng.terminals[idx].warm_idle = false
+  eng.terminals[idx].warm_created_at = 0
+  eng.terminals[idx].warm_cols = req_cols
+  eng.terminals[idx].warm_rows = req_rows
   eng.terminals[idx].reaped = false
   eng.terminals[idx].reaping = false
   eng.terminals[idx].in_use = 0
@@ -424,23 +779,10 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   term_val := pty.Terminal{}
 
   region scratch {
-    // Pick user's $SHELL or fall back cleanly to bash / sh.
-    shell := strings.trim(process.environment_or("SHELL", ""))
-    if shell.len == 0 || !fs.exists(shell) {
-      bash := process.find_executable("bash") catch ""
-      if bash.len > 0 {
-        shell = bash
-      } else {
-        shell = "/bin/sh"
-      }
-    }
-
+    shell := resolve_default_shell()
     cwd := checked_cwd
-
-    cols := req.cols
-    if cols == 0 { cols = 90 }
-    rows := req.rows
-    if rows == 0 { rows = 30 }
+    cols := req_cols
+    rows := req_rows
 
     base_env := inherit_environment()
     env := #alloc([]str, base_env.len + 2)
@@ -569,6 +911,10 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   sync.condition_broadcast(&eng.term_cond)
   sync.unlock(&eng.term_lock)
 
+  if req.ssh_target.len == 0 {
+    schedule_warm_terminal_replenish(eng, cwd_out, req_cols, req_rows)
+  }
+
   return .{
     id: id_text,
     shell: label_shell_out,
@@ -660,7 +1006,7 @@ fn list_terminal_sessions(eng: *Engine) []TerminalInfo in region {
   cnt: usize = 0
   sync.lock(&eng.term_lock)
   for *slot in eng.terminals[..] {
-    if !slot.active || slot.starting || slot.id_len == 0 { continue }
+    if !slot.active || slot.warm_idle || slot.starting || slot.id_len == 0 { continue }
     snaps[cnt].id_len = copy_small(snaps[cnt].id_buf[..], strings.from_bytes(slot.id_buf[..slot.id_len]))
     snaps[cnt].shell_len = copy_small(snaps[cnt].shell_buf[..], strings.from_bytes(slot.shell_buf[..slot.shell_len]))
     snaps[cnt].cwd_len = copy_small(snaps[cnt].cwd_buf[..], strings.from_bytes(slot.cwd_buf[..slot.cwd_len]))
@@ -755,14 +1101,10 @@ fn read_terminal_delta(
   }
 }
 
-fn close_terminal_session(eng: *Engine, id: str) bool {
+fn close_terminal_slot_matching(eng: *Engine, idx: usize, expected_id: str) bool {
+  if idx >= MaxTerminals { return false }
   sync.lock(&eng.term_lock)
-  idx := find_terminal_slot_locked(eng, id)
-  if idx < 0 {
-    sync.unlock(&eng.term_lock)
-    return false
-  }
-  slot := &eng.terminals[#cast(usize, idx)]
+  slot := &eng.terminals[idx]
   // Refuse/wait while spawn startup is in progress so we never race with errdefer pty.close
   for slot.starting {
     _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 100 * time.Millisecond) catch .TimedOut
@@ -771,9 +1113,14 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
     sync.unlock(&eng.term_lock)
     return false
   }
+  if expected_id.len > 0 && strings.from_bytes(slot.id_buf[..slot.id_len]) != expected_id {
+    sync.unlock(&eng.term_lock)
+    return false
+  }
   // Mark closing while keeping active=true so no concurrent spawn can reuse this slot until in_use drains.
   slot.closing = true
   slot.exited = true
+  slot.warm_idle = false
   if slot.exited_at == 0 { slot.exited_at = unix_ms() }
   has_term := slot.has_term && !slot.reaped && !slot.reaping
   term_ptr := &slot.term
@@ -807,23 +1154,38 @@ fn close_terminal_session(eng: *Engine, id: str) bool {
   return true
 }
 
+fn close_terminal_slot_by_index(eng: *Engine, idx: usize) bool {
+  return close_terminal_slot_matching(eng, idx, "")
+}
+
+fn close_terminal_session(eng: *Engine, id: str) bool {
+  if id.len == 0 { return false }
+  sync.lock(&eng.term_lock)
+  idx := find_terminal_slot_locked(eng, id)
+  sync.unlock(&eng.term_lock)
+  if idx < 0 { return false }
+  return close_terminal_slot_matching(eng, #cast(usize, idx), id)
+}
+
 fn shutdown_all_terminals(eng: *Engine) {
+  // Disable pre-warming and wait for any in-flight warm worker before tearing down slots.
+  sync.lock(&eng.term_lock)
+  eng.warm_pool_enabled = false
+  for eng.warm_starting || eng.warm_spawning {
+    _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 100 * time.Millisecond) catch .TimedOut
+  }
+  warm_join := eng.warm_needs_join && eng.warm_thread_mem.thread != nil
+  if warm_join { eng.warm_needs_join = false }
+  sync.unlock(&eng.term_lock)
+  if warm_join {
+    posix.join(eng.warm_thread_mem.thread) catch {}
+    sync.lock(&eng.term_lock)
+    eng.warm_thread_mem.thread = nil
+    sync.unlock(&eng.term_lock)
+  }
+
   for i in 0..MaxTerminals {
-    region scratch {
-      tid_buf: [32]u8
-      tid_len: usize = 0
-      sync.lock(&eng.term_lock)
-      slot := &eng.terminals[i]
-      if slot.active && slot.id_len > 0 {
-        tid_len = slot.id_len
-        if tid_len > tid_buf.len { tid_len = tid_buf.len }
-        for k in 0..tid_len { tid_buf[k] = slot.id_buf[k] }
-      }
-      sync.unlock(&eng.term_lock)
-      if tid_len > 0 {
-        _ = close_terminal_session(eng, strings.from_bytes(tid_buf[..tid_len]))
-      }
-    }
+    _ = close_terminal_slot_by_index(eng, i)
     sync.lock(&eng.term_lock)
     slot := &eng.terminals[i]
     if slot.needs_join && slot.thread != nil {

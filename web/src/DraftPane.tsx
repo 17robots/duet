@@ -624,6 +624,7 @@ export function DraftPane(props: DraftPaneProps) {
             dir={props.draft.cwd}
             dataAttr={props.rid}
             rows={2}
+            sendShortcut={app.appearance().sendShortcut || "enter"}
             disabled={props.draft.launching}
             threads={app.mentionThreads()}
             placeholder={
@@ -944,7 +945,11 @@ export function DraftPane(props: DraftPaneProps) {
                   props.draft.tags.length === 0) ||
                 (Boolean(props.draft.compareMode) && (props.draft.compareKeys ?? []).length < 2)
               }
-              title="Send (Enter)"
+              title={
+                app.appearance().sendShortcut === "mod-enter"
+                  ? "Send (Ctrl/Cmd+Enter)"
+                  : "Send (Enter)"
+              }
             >
               {props.draft.launching
                 ? "…"

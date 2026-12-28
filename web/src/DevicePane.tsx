@@ -192,18 +192,23 @@ export function DevicePane(props: DevicePaneProps) {
     }
   };
 
+  let logcatSeq = 0;
+
   const fetchLogcat = async () => {
     const serial = selectedSerial();
     if (!serial || logcatBusy()) return;
+    const seq = ++logcatSeq;
     setLogcatBusy(true);
     try {
       const res = await api.deviceAction({ serial, action: "logcat" });
+      if (unmounted || seq !== logcatSeq || selectedSerial() !== serial) return;
       if (res.ok) setLogcatText(res.output || "(No logcat entries)");
       else setErrMsg(res.error || "Failed to fetch logcat");
     } catch (err) {
+      if (unmounted || seq !== logcatSeq || selectedSerial() !== serial) return;
       setErrMsg(err instanceof Error ? err.message : "Failed to fetch logcat");
     } finally {
-      setLogcatBusy(false);
+      if (!unmounted && seq === logcatSeq) setLogcatBusy(false);
     }
   };
 
@@ -502,6 +507,9 @@ export function DevicePane(props: DevicePaneProps) {
             value={selectedSerial()}
             onChange={(e) => {
               const next = e.currentTarget.value;
+              logcatSeq += 1;
+              setLogcatBusy(false);
+              setLogcatText("");
               setSelectedSerial(next);
               setShotB64("");
               if (next) void captureScreen(next);

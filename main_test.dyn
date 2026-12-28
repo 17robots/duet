@@ -1260,8 +1260,18 @@ fn test_terminal_utf8_sanitize_and_delta_read() {
     // 4. Multiplexed terminal SSE events marshal cleanly and /api/terminals/stream is allowed for SSE token query
     mux_data := json.marshal<TerminalMuxChunkEvent>(.{ id: "term-test-1", cursor: 12, data: "ok" }) catch ""
     testing.expect(strings.contains(mux_data, `"id":"term-test-1"`) && strings.contains(mux_data, `"cursor":12`), "mux chunk event should marshal id and cursor")
-    mux_exit := json.marshal<TerminalMuxExitEvent>(.{ id: "term-test-1", code: 0 }) catch ""
-    testing.expect(strings.contains(mux_exit, `"id":"term-test-1"`) && strings.contains(mux_exit, `"code":0`), "mux exit event should marshal id and code")
+    mux_exit := json.marshal<TerminalMuxExitEvent>(.{ id: "term-test-1", code: 0, reason: "not_found" }) catch ""
+    testing.expect(
+      strings.contains(mux_exit, `"id":"term-test-1"`) &&
+        strings.contains(mux_exit, `"code":0`) &&
+        strings.contains(mux_exit, `"reason":"not_found"`),
+      "mux exit event should marshal id, code, and reason",
+    )
+    single_exit := json.marshal<TerminalExitEvent>(.{ code: 130, reason: "exited" }) catch ""
+    testing.expect(
+      strings.contains(single_exit, `"code":130`) && strings.contains(single_exit, `"reason":"exited"`),
+      "single terminal exit event should marshal code and reason",
+    )
     testing.expect(is_sse_token_query_allowed("/api/terminals/stream"), "multiplexed terminal SSE route should allow SSE token query")
   }
 }
@@ -4554,5 +4564,335 @@ fn test_systemd_scope_wrapper_and_step_worker_dedup() {
       if slot.active || slot.starting { active_count += 1 }
     }
     testing.expect(active_count == 1, "spawn_step_worker must not allocate a duplicate slot")
+
+    // Worker cancellation flag marks only matching active slots so killed workers never auto-retry.
+    eng.step_workers[0].eng = eng
+    testing.expect(!is_step_worker_cancelled(&eng.step_workers[0]), "fresh slot is not cancel-requested")
+    request_cancel_step_worker(eng, "run-dedup-1", "other_step")
+    testing.expect(!is_step_worker_cancelled(&eng.step_workers[0]), "mismatched step must not cancel slot")
+    request_cancel_step_worker(eng, "run-dedup-1", "steer_1")
+    testing.expect(is_step_worker_cancelled(&eng.step_workers[0]), "matching step marks slot cancel_requested")
+  }
+}
+
+fn test_retry_cancelled_run_and_skipped_downstream_steps() {
+  region {
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to init test engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // Seed a cancelled 2-step workflow where step 1 was cancelled and step 2 was skipped.
+    needs_step2: [1]str = ["step1"]
+    steps_seed: [2]StepRecord = [
+      .{
+        run_id: "run-retry-cancel-1",
+        step_id: "step1",
+        title: "Build",
+        kind: "agent",
+        provider: "mock",
+        prompt: "Build artifact",
+        status: "cancelled",
+        attempt: 1,
+        retry_max: 0,
+        output: "stale partial",
+        error: "Cancelled",
+        started_at: unix_ms() - 4000,
+        finished_at: unix_ms() - 1000,
+        seq: 0,
+      },
+      .{
+        run_id: "run-retry-cancel-1",
+        step_id: "step2",
+        title: "Verify",
+        kind: "agent",
+        provider: "mock",
+        needs: needs_step2[..],
+        prompt: "Verify artifact",
+        status: "skipped",
+        attempt: 0,
+        retry_max: 0,
+        error: "Skipped due to upstream failure",
+        finished_at: unix_ms() - 1000,
+        seq: 1,
+      },
+    ]
+    insert_run(
+      eng,
+      .{
+        id: "run-retry-cancel-1",
+        workspace: "main",
+        workflow_name: "quick",
+        title: "Cancelled retry regression",
+        prompt: "Build and verify",
+        status: "cancelled",
+        cwd: ".",
+        thread_kind: "main",
+        created_at: unix_ms() - 8000,
+        updated_at: unix_ms() - 1000,
+        finished_at: unix_ms() - 1000,
+        error: "Stopped by user",
+        archived: true,
+      },
+      steps_seed[..],
+    ) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+
+    // Seed a leftover chunk event from attempt 1 to confirm retry prunes it.
+    emit_event(eng, "run-retry-cancel-1", "step1", "chunk", "stale chunk from attempt 1")
+
+    // Resetting step1 must atomically revive runs.status='running', unarchive, re-queue skipped step2, and prune chunks.
+    testing.expect(reset_step_for_retry(eng, "run-retry-cancel-1", "step1", ""), "reset_step_for_retry should succeed")
+    revived := get_run(eng, "run-retry-cancel-1") catch {
+      testing.expect(false, "get_run failed")
+      return
+    }
+    testing.expect(revived.status == "running", "reset_step_for_retry must revive cancelled run to running atomically")
+    testing.expect(revived.error == "", "reset_step_for_retry must clear stale run error")
+    testing.expect(!revived.archived, "reset_step_for_retry must unarchive run")
+    steps_after := get_run_steps(eng, "run-retry-cancel-1")
+    testing.expect(steps_after.len == 2, "expected 2 steps")
+    testing.expect(steps_after[0].status == "pending", "step1 should be pending")
+    testing.expect(steps_after[1].status == "pending", "downstream skipped step2 must be re-queued to pending")
+    evs_after := get_run_events(eng, "run-retry-cancel-1", 0, 50)
+    stale_chunks: usize = 0
+    for ev in evs_after {
+      if ev.kind == "chunk" { stale_chunks += 1 }
+    }
+    testing.expect(stale_chunks == 0, "retry must prune stale chunk events from prior attempt")
+
+    // Run to completion: both step1 and downstream step2 must finish completed (never re-cancelled).
+    resume_run_if_stopped(eng, "run-retry-cancel-1")
+    deadline := unix_ms() + 5000
+    done := false
+    for unix_ms() < deadline {
+      region scratch {
+        r := get_run(eng, "run-retry-cancel-1") catch { break }
+        if r.status == "completed" || r.status == "failed" || r.status == "cancelled" {
+          done = true
+        }
+      }
+      if done { break }
+      time.sleep(25 * time.Millisecond)
+    }
+    testing.expect(done, "retried cancelled workflow should finish promptly")
+    final_run := get_run(eng, "run-retry-cancel-1") catch {
+      testing.expect(false, "get_run final failed")
+      return
+    }
+    final_steps := get_run_steps(eng, "run-retry-cancel-1")
+    testing.expect(final_run.status == "completed", "retried cancelled workflow should complete")
+    testing.expect(final_steps[0].status == "completed" && final_steps[1].status == "completed", "both retried and downstream steps must complete")
+
+    // Already-completed and nonexistent steps must be rejected by reset_step_for_retry.
+    testing.expect(!reset_step_for_retry(eng, "run-retry-cancel-1", "step1", ""), "completed step must not be reset")
+    testing.expect(!reset_step_for_retry(eng, "run-retry-cancel-1", "no-such-step", ""), "missing step must return false")
+    testing.expect(!approve_step_db(eng, "run-retry-cancel-1", "step1", ""), "non-waiting step must not approve")
+  }
+}
+
+fn test_stale_session_fallback_and_warm_pty_claim() {
+  region {
+    // 1. Stale native session error detection must be accurate and never fire on unrelated transient errors.
+    testing.expect(is_stale_session_resume_error("Error: No conversation found with session ID abc"), "claude missing conversation detected")
+    testing.expect(is_stale_session_resume_error("session not found: conv-123"), "session not found detected")
+    testing.expect(is_stale_session_resume_error("Failed to resume expired session"), "failed to resume detected")
+    testing.expect(!is_stale_session_resume_error("HTTP 503 service unavailable"), "unrelated 503 must not clear session")
+    testing.expect(!is_stale_session_resume_error("context deadline exceeded"), "timeout must not clear session")
+    testing.expect(!is_stale_session_resume_error(""), "empty error is not stale session")
+
+    // 2. clear_run_session_id clears persisted runs.session_id cleanly.
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to init test engine")
+      return
+    }
+    defer close_engine(eng)
+
+    empty_steps: [0]StepRecord
+    insert_run(
+      eng,
+      .{
+        id: "run-sess-clr-1",
+        workspace: "main",
+        workflow_name: "quick",
+        title: "Session clear test",
+        prompt: "hi",
+        status: "failed",
+        cwd: ".",
+        session_id: "stale-conv-99",
+        thread_kind: "main",
+        created_at: unix_ms(),
+        updated_at: unix_ms(),
+      },
+      empty_steps[..],
+    ) catch {
+      testing.expect(false, "insert_run failed")
+      return
+    }
+    clear_run_session_id(eng, "run-sess-clr-1")
+    after_clr := get_run(eng, "run-sess-clr-1") catch {
+      testing.expect(false, "get_run failed")
+      return
+    }
+    testing.expect(after_clr.session_id == "", "clear_run_session_id must clear persisted session_id")
+
+    // 3. A pre-warmed idle PTY slot is hidden from list_terminal_sessions and claimed immediately by matching spawn_terminal_session.
+    warm_ok := spawn_warm_terminal_slot(eng, ".", 90, 30) catch false
+    testing.expect(warm_ok, "spawn_warm_terminal_slot should succeed")
+    listed_before := list_terminal_sessions(eng)
+    testing.expect(listed_before.len == 0, "warm_idle slot must stay hidden from list_terminal_sessions")
+
+    claimed := spawn_terminal_session(eng, .{ cwd: ".", cols: 90, rows: 30 }) catch {
+      testing.expect(false, "spawn_terminal_session failed to claim warm slot")
+      return
+    }
+    testing.expect(strings.starts_with(claimed.id, "term-"), "claimed warm slot gets a real term-* ID")
+    listed_after := list_terminal_sessions(eng)
+    testing.expect(listed_after.len == 1 && listed_after[0].id == claimed.id, "claimed terminal is now visible")
+    _ = close_terminal_session(eng, claimed.id)
+  }
+}
+
+fn test_full_app_bug_audit_regressions() {
+  region {
+    // 1. Quoted secrets must not bypass diag_redact_cmdline
+    red1 := diag_redact_cmdline(`curl --token="sk-live-secret123" password='my pass' --api_key="a\"b" ok`)
+    testing.expect(!strings.contains(red1, "sk-live-secret123"), "double-quoted token must be redacted")
+    testing.expect(!strings.contains(red1, "my pass"), "single-quoted password must be redacted")
+    testing.expect(!strings.contains(red1, "a\\\"b"), "escaped quoted api_key must be redacted")
+    testing.expect(strings.contains(red1, "[REDACTED]"), "redaction marker present")
+    testing.expect(strings.ends_with(red1, " ok"), "trailing non-secret argument preserved")
+
+    // 2. Guest event filtering strips sensitive metadata events
+    evs: [5]EventRecord = [
+      .{ id: 1, kind: "run_created", text: `{"cwd":"/home/user/secret"}` },
+      .{ id: 2, kind: "prompt_needed", text: `{"id":"p1"}` },
+      .{ id: 3, kind: "tool", text: `read_file /etc/hosts` },
+      .{ id: 4, kind: "step_output", text: "Hello guest" },
+      .{ id: 5, kind: "guest_message", text: "Hi back" },
+    ]
+    safe_evs := filter_guest_safe_events(evs[..])
+    testing.expect(safe_evs.len == 2, "only allowlisted guest events should survive")
+    testing.expect(safe_evs[0].kind == "step_output" && safe_evs[1].kind == "guest_message", "safe guest events preserved")
+
+    // 3. External tracker URL validation blocks RFC1918 & CGNAT ranges
+    testing.expect(!is_safe_external_tracker_url("http://10.0.0.1/api"), "RFC1918 10/8 blocked")
+    testing.expect(!is_safe_external_tracker_url("http://172.16.5.4/api"), "RFC1918 172.16/12 blocked")
+    testing.expect(!is_safe_external_tracker_url("http://192.168.1.10/api"), "RFC1918 192.168/16 blocked")
+    testing.expect(!is_safe_external_tracker_url("http://100.64.0.1/api"), "CGNAT 100.64/10 blocked")
+    testing.expect(is_safe_external_tracker_url("https://gitlab.example.com"), "public HTTPS still allowed")
+
+    // 4. Computer Use launch_app allowlist blocks wrappers/versioned interpreters
+    testing.expect(!is_safe_app_binary_name("nohup"), "nohup wrapper blocked")
+    testing.expect(!is_safe_app_binary_name("timeout"), "timeout wrapper blocked")
+    testing.expect(!is_safe_app_binary_name("python3.12"), "versioned interpreter blocked")
+    testing.expect(!is_safe_app_binary_name("xdg-open"), "xdg-open blocked")
+    testing.expect(is_safe_app_binary_name("firefox"), "allowlisted firefox permitted")
+    testing.expect(is_safe_app_binary_name("org.mozilla.firefox.desktop"), ".desktop launcher permitted")
+
+    // 5. Usage pricing: Gemini Flash matches Flash tier and map_to falls through to built-ins
+    customs: [1]UsageCustomPrice = [
+      .{ model_id: "my-sonnet-alias", map_to: "claude-sonnet-4", in_per_m: 0.0, out_per_m: 0.0, cr_per_m: -1.0, cw_per_m: -1.0 },
+    ]
+    r_flash := usage_rate_for("gemini-2.5-flash", "gemini", customs[..])
+    testing.expect(r_flash.in_r < 0.5 && r_flash.out_r < 2.0, "gemini-2.5-flash must use Flash pricing")
+    r_alias := usage_rate_for("my-sonnet-alias", "custom", customs[..])
+    testing.expect(r_alias.in_r == 3.0 && r_alias.out_r == 15.0, "map_to built-in model must resolve to Sonnet rates")
+
+    // 6. Sensitive file diff guard
+    testing.expect(get_git_file_diff(".", "duet.dcf") == "", "duet.dcf must be blocked in get_git_file_diff")
+    testing.expect(get_git_file_diff(".", ".env") == "", ".env must be blocked in get_git_file_diff")
+
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      ":memory:",
+    ) catch {
+      testing.expect(false, "failed to init test engine")
+      return
+    }
+    defer close_engine(eng)
+
+    // 7. Unattached AI helper calls (run_id == "") must not be treated as cancelled
+    testing.expect(!is_run_cancelled(eng, ""), "empty run_id must not be cancelled")
+    testing.expect(is_run_cancelled(eng, "nonexistent-run-id"), "missing non-empty run_id remains cancelled")
+
+    // 8. Schedule next_run_at honors webhook, once, and daily_time
+    now_ms := unix_ms()
+    testing.expect(compute_next_schedule_run_at(eng, "webhook", 60, "", "", now_ms) == 0, "webhook schedule next_run_at is 0")
+    once_target := now_ms + 3600_000
+    once_ms := compute_next_schedule_run_at(eng, "once", 60, "", strings.format("{}", once_target), now_ms)
+    testing.expect(once_ms == once_target, "once schedule parses numeric target ms")
+    daily_ms := compute_next_schedule_run_at(eng, "time", 60, "Su,Mo,Tu,We,Th,Fr,Sa", "09:00", now_ms)
+    testing.expect(daily_ms > now_ms && daily_ms <= now_ms + 25 * 3600_000, "daily time schedule computes next future firing within 24h")
+
+    // 9. PR viewed files persist head_sha
+    set_pr_file_viewed_with_sha_db(eng, "/repo", "99", "src/main.ts", true, "deadbeef1234")
+    viewed_files := list_pr_viewed_files_db(eng, "/repo", "99")
+    testing.expect(viewed_files.len == 1 && viewed_files[0] == "src/main.ts", "viewed file recorded with head_sha")
+    sqlite.checkout(&eng.db_gate)
+    prep_sha := sq_prepare(eng.db, "SELECT head_sha FROM pr_files_viewed WHERE repo_dir=?1 AND pr_number=?2 AND file_path=?3") catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "prepare head_sha query failed")
+      return
+    }
+    st_sha := prep_sha.statement
+    got_sha := ""
+    if sqlite.first(&st_sha, "/repo", "99", "src/main.ts") catch false {
+      got_sha = sq_text(&st_sha, 0)
+    }
+    sqlite.finalize(&st_sha)
+    sqlite.checkin(&eng.db_gate)
+    testing.expect(got_sha == "deadbeef1234", "head_sha persisted in pr_files_viewed")
+
+    // 10. Sensitive $HOME directories blocked in project creation & root validation (existing & non-existent)
+    home := process.environment_or("HOME", "")
+    if home.len > 0 {
+      ssh_dir := strings.format("{}/.ssh", trim_trailing_slash(home))
+      testing.expect(!is_safe_project_root_dir(eng, ssh_dir), "~/.ssh must be blocked as project root")
+      kube_nonexistent := strings.format("{}/.kube/nonexistent-subdir-audit", trim_trailing_slash(home))
+      testing.expect(!is_safe_project_root_dir(eng, kube_nonexistent), "non-existent ~/.kube subdir must be blocked as project root")
+      cp_res := create_project_dir(.{ name: "evil", parent_dir: ssh_dir, vcs: "" })
+      testing.expect(!cp_res.ok, "create_project_dir must reject ~/.ssh parent")
+    }
+
+    // 11. Secondary SQLite indexes exist for usage, schedules, issues, and workflow questions
+    sqlite.checkout(&eng.db_gate)
+    prep_idx := sq_prepare(
+      eng.db,
+      `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
+         'idx_runs_updated_at', 'idx_runs_resume_at', 'idx_schedule_deliveries_sched',
+         'idx_thread_issue_links_key', 'idx_workflow_questions_status'
+       )`,
+    ) catch {
+      sqlite.checkin(&eng.db_gate)
+      testing.expect(false, "index verification prepare failed")
+      return
+    }
+    st_idx := prep_idx.statement
+    idx_cnt: i64 = 0
+    if sqlite.first(&st_idx) catch false {
+      idx_cnt = sqlite.integer(&st_idx, 0)
+    }
+    sqlite.finalize(&st_idx)
+    sqlite.checkin(&eng.db_gate)
+    testing.expect(idx_cnt == 5, "all 5 new secondary SQLite indexes must exist")
   }
 }

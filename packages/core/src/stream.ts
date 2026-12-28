@@ -234,11 +234,19 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
       seenEventIds.add(ev.id);
       if (!freshEvents) freshEvents = [];
       freshEvents.push(ev);
+      if (ev.kind === "step_started" && ev.step_id) {
+        // Discard any pre-retry attempt chunks buffered earlier in the same batch
+        // so Stage 2 does not re-append them after Stage 1b resets target.output.
+        chunkDeltas.delete(ev.step_id);
+      }
     }
   }
 
   let nextEvents = cur.events;
+  let freshEventIds: Set<number> | null = null;
   if (freshEvents && freshEvents.length > 0) {
+    freshEventIds = new Set<number>();
+    for (const fe of freshEvents) freshEventIds.add(fe.id);
     nextEvents = cur.events.concat(freshEvents);
     if (nextEvents.length > eventsCap) {
       nextEvents = nextEvents.slice(-eventsTrimTo);
@@ -301,6 +309,34 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
     nextRun = { ...nextRun, status: "running", archived: false, updated_at: ts };
   }
 
+  // Stage 1b: Reset retried/restarted steps BEFORE applying chunks in the same batch so attempt-1
+  // output/error/finished_at are never concatenated onto attempt-2 streaming text.
+  for (const ev of nonChunkEvs) {
+    if (ev.kind !== "step_started" || !ev.step_id) continue;
+    if (!freshEventIds?.has(ev.id)) continue;
+    const ts = ev.ts || nowFallback;
+    const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
+    if (si >= 0) {
+      const target = getMutableStep(si);
+      target.status = "running";
+      target.output = "";
+      target.error = "";
+      target.started_at = ts;
+      target.finished_at = 0;
+    } else {
+      missingStep = true;
+    }
+    nextRun = {
+      ...nextRun,
+      status: "running",
+      error: "",
+      rate_limit_msg: "",
+      archived: false,
+      finished_at: 0,
+      updated_at: ts,
+    };
+  }
+
   // Stage 2: Apply coalesced chunk deltas (O(1) clone per touched step; synthesize placeholder if unknown).
   if (chunkDeltas.size > 0) {
     for (const [sid, delta] of chunkDeltas) {
@@ -336,16 +372,33 @@ export function applyBatchToDetail<T extends StreamPatchDetail>(
     const ts = ev.ts || nowFallback;
 
     if (ev.kind === "step_started" && ev.step_id) {
+      const isFresh = Boolean(freshEventIds?.has(ev.id));
       const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);
       if (si >= 0) {
         const target = getMutableStep(si);
         target.status = "running";
-        if (!target.started_at) target.started_at = ts;
+        if (isFresh) {
+          target.error = "";
+          target.started_at = ts;
+          target.finished_at = 0;
+        } else if (!target.started_at) {
+          target.started_at = ts;
+        }
       } else {
         missingStep = true;
       }
-      if (nextRun.status !== "running") {
-        nextRun = { ...nextRun, status: "running", updated_at: ts };
+      if (isFresh) {
+        nextRun = {
+          ...nextRun,
+          status: "running",
+          error: "",
+          rate_limit_msg: "",
+          archived: false,
+          finished_at: 0,
+          updated_at: ts,
+        };
+      } else if (nextRun.status !== "running") {
+        nextRun = { ...nextRun, status: "running", error: "", rate_limit_msg: "", finished_at: 0, updated_at: ts };
       }
     } else if (ev.kind === "step_completed" && ev.step_id) {
       const si = nextSteps.findIndex((s) => s.step_id === ev.step_id);

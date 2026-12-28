@@ -62,6 +62,7 @@ import {
   type AttachedCompanionEntry,
   HOME_VIEW_MODE_STORAGE_KEY,
   type HomeViewMode,
+  KANBAN_COLUMNS,
   type KanbanCard,
   type KanbanColumnId,
   type KanbanSubItemKind,
@@ -1080,6 +1081,7 @@ function AppMain() {
     Record<string, TerminalSurfaceState>
   >({});
   const closeTerminalPaneSessions = (paneId: string) => {
+    if (paneId.startsWith("term-pending-") || paneId.startsWith("__term_pending__:")) return;
     const surface = terminalSurfaces()[paneId];
     const idsToDispose = surface ? collectSurfaceTerminalIds(surface) : [paneId];
     if (surface) {
@@ -3894,14 +3896,14 @@ function AppMain() {
     const cellW = cachedCell?.width ?? 7.95;
     const cellH = cachedCell?.height ?? 18.0;
     if (surface === "board-companion") {
-      // Split peek drawer is 72% of .kb-root (viewport minus pinned nav), min 620px, max 88%;
-      // companion owns the right half minus pane borders/padding/headers.
+      // Split peek drawer is 88% of .kb-root (min 680px, max 92%); parent keeps its 46% width
+      // (52.27% of drawer) and companion owns the remaining 47.73% minus borders/padding.
       const boardRootW =
         (typeof document !== "undefined"
           ? (document.querySelector(".kb-root") as HTMLElement | null)?.clientWidth
           : 0) || Math.max(480, window.innerWidth - navOffset);
-      const drawerW = Math.min(boardRootW * 0.88, Math.max(620, boardRootW * 0.72));
-      const availW = Math.max(240, drawerW / 2 - 38);
+      const drawerW = Math.min(boardRootW * 0.92, Math.max(680, boardRootW * 0.88));
+      const availW = Math.max(240, drawerW * 0.4773 - 38);
       const availH = Math.max(200, window.innerHeight - 134);
       const cols = Math.max(32, Math.min(180, Math.floor(availW / cellW)));
       const rows = Math.max(12, Math.min(80, Math.floor(availH / cellH)));
@@ -3928,32 +3930,75 @@ function AppMain() {
     const dir = (cwd ?? workspaceDirOf(ws)) || ".";
     const { cols, rows } = estimateInitialTerminalSize();
     const seq = machineSwitchSeq;
+    const colId = makeColId();
+    const pendingId = `term-pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    // Open the terminal column optimistically on frame 1 so the strip finishes inserting & scrolling
+    // into view WHILE POST /api/terminals spawns the PTY in parallel.
+    insertColumnsAfterFocused(ws, [
+      {
+        id: colId,
+        runIds: [pendingId],
+        activePane: 0,
+        width: appearance().defaultToolWidth,
+      },
+    ]);
+    if (isHomeWorkspace(ws) && homeViewMode() === "board") {
+      setHomeViewModeValue("strip", false);
+    }
+    setActiveWorkspace(ws);
+    setOverviewMode(false);
+    setZenFocusMode(false);
+    focusColumn(colId, ws);
+
+    const removePendingColumn = () => {
+      setColumnsByWs((prev) => {
+        const list = prev[ws];
+        if (!list || !list.some((c) => c.runIds.includes(pendingId))) return prev;
+        const nextList = list
+          .map((c) => {
+            if (!c.runIds.includes(pendingId)) return c;
+            const rem = c.runIds.filter((id) => id !== pendingId);
+            return rem.length > 0 ? { ...c, runIds: rem, activePane: Math.min(c.activePane, rem.length - 1) } : null;
+          })
+          .filter((c): c is StripColumn => c !== null);
+        return { ...prev, [ws]: nextList };
+      });
+    };
+
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: sshTarget });
-      if (seq !== machineSwitchSeq) return;
+      if (seq !== machineSwitchSeq) {
+        void api.closeTerminal(info.id).catch(() => {});
+        return;
+      }
+      // If the user closed the pending column before spawn returned, tear down the PTY cleanly.
+      const stillPresent = (columnsByWs()[ws] ?? []).some((c) => c.runIds.includes(pendingId));
+      if (!stillPresent) {
+        void api.closeTerminal(info.id).catch(() => {});
+        return;
+      }
       recordInitialPtySize(info.id, cols, rows);
-      const colId = makeColId();
       const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
       setTerminalSurfaces((prev) => ({
         ...prev,
         [info.id]: { tabs: [initialTab], activeTabId: initialTab.id },
       }));
-      insertColumnsAfterFocused(ws, [
-        {
-          id: colId,
-          runIds: [info.id],
-          activePane: 0,
-          width: appearance().defaultToolWidth,
-        },
-      ]);
-      if (isHomeWorkspace(ws) && homeViewMode() === "board") {
-        setHomeViewModeValue("strip", false);
-      }
-      setActiveWorkspace(ws);
-      setOverviewMode(false);
-      setZenFocusMode(false);
-      focusColumn(colId, ws);
+      setColumnsByWs((prev) => {
+        const list = prev[ws];
+        if (!list) return prev;
+        let replaced = false;
+        const nextList = list.map((c) => {
+          if (!c.runIds.includes(pendingId)) return c;
+          replaced = true;
+          return {
+            ...c,
+            runIds: c.runIds.map((id) => (id === pendingId ? info.id : id)),
+          };
+        });
+        return replaced ? { ...prev, [ws]: nextList } : prev;
+      });
       if (initCmd.trim()) {
         window.setTimeout(() => {
           if (seq !== machineSwitchSeq) return;
@@ -3962,8 +4007,24 @@ function AppMain() {
       }
     } catch (err) {
       if (seq !== machineSwitchSeq) return;
+      removePendingColumn();
       showError(err instanceof Error ? err.message : "Failed to open terminal");
     }
+  };
+
+  const inFlightStepRetries = new Set<string>();
+  const retryRunStepAction = (runId: string, stepId: string, note = ""): Promise<void> => {
+    const key = `${runId}:${stepId}`;
+    if (inFlightStepRetries.has(key)) return Promise.resolve();
+    inFlightStepRetries.add(key);
+    pendingDbConfirmAfterComplete.delete(runId);
+    return api
+      .retryStep(runId, stepId, note)
+      .then(() => ensureRunDetail(runId, true))
+      .catch((err) => showError(err instanceof Error ? err.message : "Retry failed"))
+      .finally(() => {
+        inFlightStepRetries.delete(key);
+      });
   };
 
   /** Toggles focus between the current thread/column and its adjacent Alt+T terminal column (opening one if none exists). */
@@ -3974,9 +4035,10 @@ function AppMain() {
     const fcIdx = col ? cols.findIndex((c) => c.id === col.id) : -1;
     const pid = col ? col.runIds[col.activePane] ?? col.runIds[0] : "";
     const terms = terminalsMap();
+    const isTerminalPaneId = (id: string) => Boolean(terms[id]) || id.startsWith("term-pending-");
 
     // Currently focused on a terminal: jump back to the previous non-terminal column (or neighbor).
-    if (pid && Boolean(terms[pid])) {
+    if (pid && isTerminalPaneId(pid)) {
       const prevColId = lastNonTermColByWs.get(ws);
       const prevCol = prevColId ? cols.find((c) => c.id === prevColId) : undefined;
       const fallback =
@@ -3996,7 +4058,7 @@ function AppMain() {
     // Prefer an immediate neighboring terminal column, then any terminal column on this strip.
     const findTermInCol = (c?: { id: string; runIds: string[] }) => {
       if (!c) return null;
-      const idx = c.runIds.findIndex((id) => Boolean(terms[id]));
+      const idx = c.runIds.findIndex((id) => isTerminalPaneId(id));
       return idx >= 0 ? { colId: c.id, paneIdx: idx } : null;
     };
     const neighborRight = fcIdx >= 0 ? findTermInCol(cols[fcIdx + 1]) : null;
@@ -5390,6 +5452,10 @@ function AppMain() {
 
   // Flow-preserving 1-key settle (Alt+Shift+S settle; Alt+Shift+D settle & jump to next thread)
   const settleFocusedThread = async (jumpNext = false) => {
+    if (isHomeBoardActive()) {
+      await settleBoardFocused(jumpNext);
+      return;
+    }
     const curCol = focusedCol();
     const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
     if (!curCol || !runId || isVirtualPaneId(runId)) {
@@ -5438,6 +5504,10 @@ function AppMain() {
   };
 
   const renameFocusedThread = () => {
+    if (isHomeBoardActive()) {
+      renameBoardFocused();
+      return;
+    }
     const curCol = focusedCol();
     const runId = curCol ? curCol.runIds[curCol.activePane] ?? curCol.runIds[0] : "";
     if (!curCol || !runId || isVirtualPaneId(runId)) {
@@ -6315,8 +6385,10 @@ function AppMain() {
         stepBoardPeekRail,
         moveBoardSelectionDir,
         archiveBoardFocused,
+        settleBoardFocused,
         approveBoardFocused,
         snoozeBoardFocused,
+        renameBoardFocused,
         openBoardFocusedInStrip,
         getSidebarJumpFn: () => sidebarJumpFn,
         focusColumn,
@@ -8650,7 +8722,10 @@ function AppMain() {
     openBoardCompanion({ kind: "term", id: pendingId, parentId: ctx.parentId });
     try {
       const info = await api.createTerminal({ cwd: dir, cols, rows, ssh_target: "" });
-      if (seq !== machineSwitchSeq) return;
+      if (seq !== machineSwitchSeq) {
+        void api.closeTerminal(info.id).catch(() => {});
+        return;
+      }
       recordInitialPtySize(info.id, cols, rows);
       const initialTab = makeTabGroup(info);
       setTerminalsMap((prev) => ({ ...prev, [info.id]: info }));
@@ -9290,6 +9365,133 @@ function AppMain() {
     if (rec) snoozeBoardRun(rec);
   };
 
+  const pickNextBoardRun = (skipRunId = ""): { run: RunRecord; column: KanbanColumnId } | null => {
+    const snap = buildKanbanBoard({
+      runs: runs(),
+      drafts: drafts(),
+      columnsByWs: columnsByWs(),
+      unreadRunIds: unreadRunIdSet(),
+      liveStatusById: liveStatusById(),
+      liveActivityById: liveActivityById(),
+      detailsMap: detailsMap(),
+      workspaceFilter: boardWorkspaceFilter(),
+      showDone: false,
+      nowMs: nowMs(),
+    });
+    const prefCols: KanbanColumnId[] = ["needs_you", "working", "ready", "queued"];
+    for (const col of prefCols) {
+      for (const card of snap.byColumn[col]) {
+        if (card.kind === "run" && card.run && card.id !== skipRunId && !isRunSettled(card.run)) {
+          return { run: card.run, column: card.column };
+        }
+      }
+    }
+    return null;
+  };
+
+  const settleBoardFocused = async (jumpNext = false) => {
+    const id = boardFocusedCardId();
+    const wasPeeking = Boolean(boardPeekTarget());
+    if (!id || id.startsWith("draft-")) {
+      if (jumpNext) {
+        const next = pickNextBoardRun();
+        if (next) {
+          setBoardSelectedCardId(next.run.id);
+          if (wasPeeking) {
+            openBoardPeek({ kind: "run", id: next.run.id, openedColumn: next.column });
+          }
+        } else {
+          showToast("Inbox clear — no other active threads.");
+        }
+      } else {
+        showToast("Focus a thread to settle it.");
+      }
+      return;
+    }
+    const rec = runsById().get(id);
+    if (!rec) {
+      showToast("Focus a thread to settle it.");
+      return;
+    }
+    const ws = (rec.workspace || HOME_WS).trim() || HOME_WS;
+    const col = (columnsByWs()[ws] ?? []).find((c) => c.runIds.includes(id));
+    try {
+      await settleRunAction(
+        id,
+        col?.id ?? "",
+        ws,
+        {
+          note: "",
+          cleanupWorktree: Boolean(rec.worktree_path),
+          commitMessage: "",
+        },
+        true,
+      );
+      if (jumpNext) {
+        const next = pickNextBoardRun(id);
+        if (next) {
+          setBoardSelectedCardId(next.run.id);
+          if (wasPeeking) {
+            openBoardPeek({ kind: "run", id: next.run.id, openedColumn: next.column });
+          }
+        } else {
+          if (boardPeekTarget()?.id === id) {
+            releaseBoardPeekFocus("drawer", true);
+            setBoardPeekTarget(null);
+          }
+          showToast("Inbox clear — no other active threads.");
+        }
+      } else if (boardPeekTarget()?.id === id) {
+        releaseBoardPeekFocus("drawer", true);
+        setBoardPeekTarget(null);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : "Failed settling thread");
+    }
+  };
+
+  const renameBoardFocused = () => {
+    const id = boardFocusedCardId();
+    if (!id || id.startsWith("draft-")) {
+      showToast("Focus a thread to rename it.");
+      return;
+    }
+    const rec = runsById().get(id);
+    if (!rec) {
+      showToast("Focus a thread to rename it.");
+      return;
+    }
+    if (boardPeekTarget()?.id === id) {
+      triggerPaneRename(id);
+      return;
+    }
+    const snap = buildKanbanBoard({
+      runs: runs(),
+      drafts: drafts(),
+      columnsByWs: columnsByWs(),
+      unreadRunIds: unreadRunIdSet(),
+      liveStatusById: liveStatusById(),
+      liveActivityById: liveActivityById(),
+      detailsMap: detailsMap(),
+      workspaceFilter: boardWorkspaceFilter(),
+      showDone: true,
+      nowMs: nowMs(),
+    });
+    let openedColumn: KanbanColumnId = "ready";
+    for (const col of KANBAN_COLUMNS) {
+      if (snap.byColumn[col.id].some((c) => c.id === id)) {
+        openedColumn = col.id;
+        break;
+      }
+    }
+    openBoardPeek({ kind: "run", id, openedColumn });
+    requestAnimationFrame(() => {
+      if (boardPeekTarget()?.id === id) {
+        triggerPaneRename(id);
+      }
+    });
+  };
+
   const openBoardFocusedInStrip = () => {
     const id = boardFocusedCardId();
     if (!id || id.startsWith("draft-")) return;
@@ -9836,7 +10038,30 @@ function AppMain() {
                     <Show
                       when={!isTerm()}
                       fallback={
-                        <Show when={terminalsMap()[rid()]}>
+                        <Show
+                          when={terminalsMap()[rid()]}
+                          fallback={
+                            <Show when={rid().startsWith("term-pending-")}>
+                              <article
+                                class={`thread-pane terminal-pane ${isFocusedPane() ? "focused" : ""} ${isZen() ? "zen-pane" : ""}`}
+                              >
+                                <div class="t3-term-surface is-pane">
+                                  <header class="t3-term-bar">
+                                    <div class="t3-term-bar-left">
+                                      <span class="t3-term-brand-ico" aria-hidden="true">
+                                        <IconTerminal size={12} />
+                                      </span>
+                                      <span class="t3-term-tab-label" style="color:var(--text-muted);font-size:11px;">
+                                        Starting shell…
+                                      </span>
+                                    </div>
+                                  </header>
+                                  <div class="term-host-wrap t3-term-body" />
+                                </div>
+                              </article>
+                            </Show>
+                          }
+                        >
                           {(tinfo) => (
                             <Loading fallback={<div class="virtual-shell-loading"><span class="mini-spinner" /><span>Loading…</span></div>}>
                               <TerminalPane
@@ -10066,6 +10291,7 @@ function AppMain() {
                     columnWidth={col().width}
                     isStacked={col().runIds.length > 1}
                     isLiveMirror={col().id.startsWith("live-") || isBoardPeek()}
+                    initialVisibleTurns={isBoardPeek() ? 6 : 12}
                     onJumpToProject={
                       col().id.startsWith("live-") || isBoardPeek()
                         ? () => {
@@ -10536,12 +10762,7 @@ function AppMain() {
                         .then(() => ensureRunDetail(rid()))
                         .catch((err) => showError(err.message))
                     }
-                    onRetry={(stepId, note) =>
-                      void api
-                        .retryStep(rid(), stepId, note)
-                        .then(() => ensureRunDetail(rid()))
-                        .catch((err) => showError(err.message))
-                    }
+                    onRetry={(stepId, note) => retryRunStepAction(rid(), stepId, note)}
                     onSteer={async (note, prov, model, eff, mode) => {
                       clearRunUnreadDivider(rid());
                       rememberWsModelPref(ws(), {

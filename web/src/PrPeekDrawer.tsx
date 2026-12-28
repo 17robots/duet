@@ -811,7 +811,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   };
 
   const toggleViewedFile = (filePath: string) =>
-    togglePrFileViewedOptimistic(props.pr.number, props.dir, filePath, viewedFilesSet, setViewedFilesSet);
+    togglePrFileViewedOptimistic(
+      props.pr.number,
+      props.dir,
+      filePath,
+      viewedFilesSet,
+      setViewedFilesSet,
+      String(fullData()?.pr?.headRefOid || openedHeadSha() || "") || undefined,
+    );
 
   const saveGuideStops = async (stops: PrGuideStop[]): Promise<boolean> => {
     setGuideStops(stops);

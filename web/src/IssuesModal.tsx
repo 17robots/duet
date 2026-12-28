@@ -52,12 +52,12 @@ export function IssuesModal(props: IssuesModalProps) {
 
   const issueIdKey = (it: IssueSummary) => `${it.source || "github"}:${it.key || it.number}`;
 
-  const loadDetail = async (it: IssueSummary) => {
+  const loadDetail = async (it: IssueSummary, opts?: { preserveFeedback?: boolean }) => {
     const seq = ++detailSeq;
     setSelectedIssue(it);
     setDetail(null);
     setConfirmClose(false);
-    setFeedback(null);
+    if (!opts?.preserveFeedback) setFeedback(null);
     setDetailLoading(true);
     try {
       const res = await api.issueDetail(String(it.number || it.key || ""), it.dir || props.dir);
@@ -274,7 +274,7 @@ export function IssuesModal(props: IssuesModalProps) {
       if (res.ok) {
         setConfirmClose(false);
         setFeedback({ ok: true, text: opts?.okMsg || `Issue ${action} succeeded` });
-        await loadDetail(sel);
+        await loadDetail(sel, { preserveFeedback: true });
         if (action === "close" || action === "reopen" || action === "add_label" || action === "remove_label") {
           void loadIssues();
         }

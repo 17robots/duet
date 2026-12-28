@@ -212,6 +212,16 @@ fn is_forbidden_system_dir(canon: str) bool in region {
     {
       return true
     }
+    ch := trim_trailing_slash(canonical_path(home))
+    if ch.len > 0 && ch != h {
+      if canon == strings.format("{}/.ssh", ch) || strings.starts_with(canon, strings.format("{}/.ssh/", ch)) ||
+        canon == strings.format("{}/.gnupg", ch) || strings.starts_with(canon, strings.format("{}/.gnupg/", ch)) ||
+        canon == strings.format("{}/.aws", ch) || strings.starts_with(canon, strings.format("{}/.aws/", ch)) ||
+        canon == strings.format("{}/.kube", ch) || strings.starts_with(canon, strings.format("{}/.kube/", ch))
+      {
+        return true
+      }
+    }
   }
   return false
 }
@@ -592,7 +602,7 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
   rg_exe := process.find_executable("rg") catch ""
   raw_out: str = ""
   if rg_exe.len > 0 {
-    argv: [11]str = [
+    argv: [23]str = [
       rg_exe,
       "--line-number",
       "--no-heading",
@@ -601,6 +611,12 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
       "--smart-case",
       "--max-count=8",
       "--max-filesize=512K",
+      "--glob", "!.duet",
+      "--glob", "!.jj",
+      "--glob", "!duet.dcf",
+      "--glob", "!.duet.dcf",
+      "--glob", "!.env",
+      "--glob", "!.env.*",
       "--",
       q,
       ".",
@@ -610,13 +626,19 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
   } else {
     grep_exe := process.find_executable("grep") catch ""
     if grep_exe.len > 0 {
-      argv: [9]str = [
+      argv: [15]str = [
         grep_exe,
         "-rnI",
         "-F",
         "-i",
         "--exclude-dir=.git",
+        "--exclude-dir=.duet",
+        "--exclude-dir=.jj",
         "--exclude-dir=node_modules",
+        "--exclude=duet.dcf",
+        "--exclude=.duet.dcf",
+        "--exclude=.env",
+        "--exclude=.env.*",
         "-e",
         q,
         ".",
@@ -646,10 +668,11 @@ fn search_project_files(root: str, query: str) FileSearchResponse in region {
     if second_colon == 0 || second_colon + 1 > rest.len { continue }
     rel := line[..first_colon]
     if strings.starts_with(rel, "./") { rel = rel[2..] }
+    if is_sensitive_rel_path(rel) { continue }
     ln_str := rest[..second_colon]
     ln := parse_u64_simple(ln_str)
     snippet := strings.trim(rest[second_colon + 1..])
-    if snippet.len > 220 { snippet = snippet[..220] }
+    if snippet.len > 220 { snippet = truncate_utf8_bytes(snippet, 220) }
     hits_buf[hit_count] = .{
       path: rel,
       line: ln,
@@ -677,6 +700,36 @@ fn parse_u64_simple(s: str) u64 {
 fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
+  if fs.exists(strings.format("{}/.jj", trim_trailing_slash(dir))) {
+    jj_bin := process.find_executable("jj") catch ""
+    if jj_bin.len > 0 {
+      jj_argv: [5]str = [jj_bin, "diff", "--git", "--color", "never"]
+      jj_cap := run_lab_cmd(jj_bin, jj_argv[..], dir) catch (.{})
+      if jj_cap.exit.code == 0 {
+        files: u64 = 0
+        ins: u64 = 0
+        del: u64 = 0
+        dlines := strings.lines(jj_cap.output)
+        for strings.next_line(&dlines) {
+          ln := dlines.item
+          if strings.starts_with(ln, "diff --git ") {
+            files += 1
+          } else if strings.starts_with(ln, "+") && !strings.starts_with(ln, "+++") {
+            ins += 1
+          } else if strings.starts_with(ln, "-") && !strings.starts_with(ln, "---") {
+            del += 1
+          }
+        }
+        return .{
+          is_repo: true,
+          branch: "jj",
+          files: files,
+          insertions: ins,
+          deletions: del,
+        }
+      }
+    }
+  }
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
   branch := strings.trim(run_git_capture(dir, branch_args[..]))
   if branch.len == 0 { return .{ is_repo: false } }
@@ -732,7 +785,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
   branch := strings.trim(run_git_capture(dir, branch_args[..]))
   if branch.len == 0 { return .{ is_repo: false, branch: "", diff: "" } }
 
-  status_args: [2]str = ["status", "--porcelain=v1"]
+  status_args: [4]str = ["-c", "core.quotepath=false", "status", "--porcelain=v1"]
   status_raw := run_git_capture(dir, status_args[..])
   changed_buf := #alloc([]GitChangedFile, 200)
   changed_cnt: usize = 0
@@ -740,8 +793,27 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
   for strings.next_line(&status_lines) {
     line := status_lines.item
     if line.len < 4 || changed_cnt >= changed_buf.len { continue }
-    code := strings.trim(line[..2])
+    x := line[0]
+    y := line[1]
+    code := line[..2]
+    if x == '?' && y == '?' {
+      code = "??"
+    } else if x != ' ' && y == ' ' {
+      // Preserve staged-vs-unstaged distinction (e.g. "M " vs " M", "A ")
+      code = line[..2]
+    } else if x == ' ' && y != ' ' {
+      code = line[..2]
+    }
     path := strings.trim(line[3..])
+    if (x == 'R' || x == 'C' || y == 'R' || y == 'C') {
+      arrow := strings.find(path, " -> ") catch path.len
+      if arrow < path.len {
+        path = strings.trim(path[(arrow + 4)..])
+      }
+    }
+    if path.len >= 2 && path[0] == '"' && path[path.len - 1] == '"' {
+      path = path[1..(path.len - 1)]
+    }
     if path.len == 0 { continue }
     changed_buf[changed_cnt] = .{ status: code, path: path }
     changed_cnt += 1
@@ -790,7 +862,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
 fn get_git_file_diff(cwd: str, path: str) str in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
-  if !is_safe_rel_path(path) { return "" }
+  if !is_safe_rel_path(path) || is_sensitive_rel_path(path) { return "" }
   args: [4]str = ["diff", "HEAD", "--", path]
   diff := run_git_capture(dir, args[..])
   if strings.trim(diff).len > 0 { return diff }
@@ -1579,6 +1651,10 @@ fn is_safe_external_tracker_url(raw_url: str) bool in region {
   {
     return false
   }
+  octs: [4]u8
+  if parse_ipv4_octets(host, &octs) && is_blocked_ipv4_octets(octs, false, false) {
+    return false
+  }
   return true
 }
 
@@ -1828,7 +1904,7 @@ fn first_meaningful_line(raw: str) str {
     }
     if line.len == 0 { continue }
     clean := strings.trim(strings.strip_prefix(line, "#"))
-    if clean.len > 90 { return clean[..90] }
+    if clean.len > 90 { return truncate_utf8_bytes(clean, 90) }
     return clean
   }
   return ""
@@ -2017,7 +2093,7 @@ fn capture_git_diff_snapshot(cwd: str) str in region {
   if dir.len == 0 { dir = "." }
   d_args: [2]str = ["diff", "HEAD"]
   d := run_git_capture_limited(dir, d_args[..], 33 * KiB)
-  if d.len > 32768 { return strings.format("{}\n... (diff truncated)", d[..32768]) }
+  if d.len > 32768 { return strings.format("{}\n... (diff truncated)", truncate_utf8_bytes(d, 32768)) }
   return d
 }
 
@@ -2306,7 +2382,7 @@ fn open_file_in_editor(rel_or_abs: str) OpenConfigResponse in region out {
   chosen_name: str = ""
   for cand, idx in candidates {
     if cand.len == 0 { continue }
-    if idx == 1 && is_tui_editor(cand) { continue }
+    if (idx == 0 || idx == 1) && is_tui_editor(cand) { continue }
     found := process.find_executable(cand) catch ""
     if found.len > 0 {
       chosen_exe = found
@@ -2539,6 +2615,8 @@ fn scan_projects_dir(
 ) in region {
   clean_root := trim_trailing_slash(root)
   if clean_root.len == 0 || !fs.exists(clean_root) { return }
+  canon_root := canonical_path(clean_root)
+  if is_forbidden_system_dir(clean_root) || (canon_root.len > 0 && is_forbidden_system_dir(canon_root)) { return }
   entries := fs.list(clean_root) catch { return }
   for entry in entries {
     if count.* >= out.len { return }
@@ -2614,8 +2692,8 @@ fn discover_projects(raw_query: str) ProjectDiscoverResponse in region {
 fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region {
   name := strings.trim(req.name)
   if name.len == 0 { return .{ ok: false, error: "Project name is required" } }
-  if strings.contains(name, "/") || strings.contains(name, "\\") || strings.contains(name, "..") {
-    return .{ ok: false, error: "Project name cannot contain path separators or .." }
+  if strings.contains(name, "/") || strings.contains(name, "\\") || strings.contains(name, "..") || is_sensitive_rel_path(name) {
+    return .{ ok: false, error: "Project name cannot contain path separators, .., or reserved names" }
   }
 
   parent := expand_home_path(req.parent_dir)
@@ -2623,9 +2701,17 @@ fn create_project_dir(req: CreateProjectRequest) CreateProjectResponse in region
     parent = default_projects_parent()
   }
   clean_parent := trim_trailing_slash(parent)
+  canon_parent := canonical_parent_path(clean_parent)
+  if is_forbidden_system_dir(clean_parent) || (canon_parent.len > 0 && is_forbidden_system_dir(canon_parent)) {
+    return .{ ok: false, name: name, error: "Cannot create project inside a protected or system directory" }
+  }
   full_path := strings.format("{}/{}", clean_parent, name)
   if clean_parent == "/" {
     full_path = strings.format("/{}", name)
+  }
+  canon_full := canonical_parent_path(full_path)
+  if is_forbidden_system_dir(full_path) || (canon_full.len > 0 && is_forbidden_system_dir(canon_full)) {
+    return .{ ok: false, name: name, error: "Cannot create project inside a protected or system directory" }
   }
 
   fs.make_directory_all(full_path) catch err {
@@ -3023,7 +3109,7 @@ fn get_pr_checks(raw_dir: str, pr_number: str, include_logs: bool) PrChecksRespo
         lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       }
       txt := strings.trim(lf_cap.output)
-      if txt.len > 8192 { txt = txt[txt.len - 8192..] }
+      if txt.len > 8192 { txt = tail_utf8_bytes(txt, 8192) }
       failed_logs = txt
     }
   }
@@ -3516,7 +3602,7 @@ fn inspect_github_pr(
         lf_cap = run_lab_cmd(gh, lf_argv[..], cwd) catch (.{})
       }
       txt := strings.trim(lf_cap.output)
-      if txt.len > 10240 { txt = txt[txt.len - 10240..] }
+      if txt.len > 10240 { txt = tail_utf8_bytes(txt, 10240) }
       failed_logs = txt
     }
   }
@@ -4022,6 +4108,11 @@ fn list_gitlab_issues(raw_url: str, token: str) []IssueSummary in region {
   base := trim_trailing_slash(strings.trim(raw_url))
   if base.len == 0 { base = "https://gitlab.com" }
   if !is_safe_external_tracker_url(base) { return empty_items }
+  gl_host: str = ""
+  gl_port: u16 = 0
+  gl_is_lit := false
+  gl_pinned := resolve_and_validate_endpoint_ip(base, false, false, &gl_host, &gl_port, &gl_is_lit)
+  if gl_pinned.len == 0 { return empty_items }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format("{}/api/v4/issues?state=opened&per_page=12", base)
@@ -4031,8 +4122,15 @@ fn list_gitlab_issues(raw_url: str, token: str) []IssueSummary in region {
   ))
   if cfg_path.len == 0 { return empty_items }
   defer fs.remove(cfg_path) catch {}
-  argv: [11]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-K", cfg_path, "--", url]
-  cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
+  cap := CmdCaptured{}
+  if !gl_is_lit {
+    resolve_arg := strings.format("{}:{}:{}", gl_host, gl_port, gl_pinned)
+    argv_pin: [13]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "--resolve", resolve_arg, "-K", cfg_path, "--", url]
+    cap = run_lab_cmd(curl, argv_pin[..], ".") catch { return empty_items }
+  } else {
+    argv: [11]str = [curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-K", cfg_path, "--", url]
+    cap = run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
+  }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
   return parse_gitlab_issues_json(cap.output)
 }
@@ -4095,6 +4193,11 @@ fn list_jira_issues(raw_url: str, email: str, token: str) []IssueSummary in regi
   em := strings.trim(email)
   tok := strings.trim(token)
   if base.len == 0 || em.len == 0 || tok.len == 0 || !is_safe_external_tracker_url(base) { return empty_items }
+  jr_host: str = ""
+  jr_port: u16 = 0
+  jr_is_lit := false
+  jr_pinned := resolve_and_validate_endpoint_ip(base, false, false, &jr_host, &jr_port, &jr_is_lit)
+  if jr_pinned.len == 0 { return empty_items }
   curl := process.find_executable("curl") catch ""
   if curl.len == 0 { return empty_items }
   url := strings.format("{}/rest/api/3/search/jql", base)
@@ -4106,12 +4209,23 @@ fn list_jira_issues(raw_url: str, email: str, token: str) []IssueSummary in regi
   if cfg_path.len == 0 { return empty_items }
   defer fs.remove(cfg_path) catch {}
   body := `{"jql":"statusCategory != Done ORDER BY updated DESC","maxResults":12,"fields":["summary","status","assignee","labels","project","updated"]}`
-  argv: [15]str = [
-    curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-X", "POST",
-    "-K", cfg_path,
-    "-d", body, "--", url,
-  ]
-  cap := run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
+  cap := CmdCaptured{}
+  if !jr_is_lit {
+    resolve_arg := strings.format("{}:{}:{}", jr_host, jr_port, jr_pinned)
+    argv_pin: [17]str = [
+      curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "--resolve", resolve_arg, "-X", "POST",
+      "-K", cfg_path,
+      "-d", body, "--", url,
+    ]
+    cap = run_lab_cmd(curl, argv_pin[..], ".") catch { return empty_items }
+  } else {
+    argv: [15]str = [
+      curl, "-sS", "-g", "--max-time", "8", "--proto", "=http,https", "-X", "POST",
+      "-K", cfg_path,
+      "-d", body, "--", url,
+    ]
+    cap = run_lab_cmd(curl, argv[..], ".") catch { return empty_items }
+  }
   if cap.exit.code != 0 || cap.output.len == 0 { return empty_items }
   return parse_jira_issues_json(cap.output, base)
 }
@@ -4123,14 +4237,50 @@ fn list_worktree_changed_files(wt_path: str) []str in region {
   empty_files: []str
   dir := trim_trailing_slash(strings.trim(wt_path))
   if dir.len == 0 || !fs.exists(dir) { return empty_files }
-  git := process.find_executable("git") catch ""
-  if git.len == 0 { return empty_files }
 
   buf := #alloc([]str, 128)
   cnt: usize = 0
 
+  // 0. Jujutsu (jj) workspace support
+  if fs.exists(strings.format("{}/.jj", dir)) {
+    jj_bin := process.find_executable("jj") catch ""
+    if jj_bin.len > 0 {
+      jj_argv: [5]str = [jj_bin, "diff", "--summary", "--color", "never"]
+      jj_cap := run_lab_cmd(jj_bin, jj_argv[..], dir) catch (.{})
+      if jj_cap.exit.code == 0 && jj_cap.output.len > 0 {
+        start: usize = 0
+        for i in 0..jj_cap.output.len + 1 {
+          if i == jj_cap.output.len || jj_cap.output[i] == '\n' {
+            ln := strings.trim(jj_cap.output[start..i])
+            start = i + 1
+            if ln.len > 2 && ln[1] == ' ' {
+              fp := strings.trim(ln[2..])
+              if fp.len > 0 && cnt < buf.len {
+                dup := false
+                for j in 0..cnt {
+                  if buf[j] == fp {
+                    dup = true
+                    break
+                  }
+                }
+                if !dup {
+                  buf[cnt] = fp
+                  cnt += 1
+                }
+              }
+            }
+          }
+        }
+        return buf[..cnt]
+      }
+    }
+  }
+
+  git := process.find_executable("git") catch ""
+  if git.len == 0 { return empty_files }
+
   // 1. Uncommitted working tree changes
-  st_argv: [4]str = [git, "status", "--porcelain", "-uall"]
+  st_argv: [6]str = [git, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
   st_cap := run_lab_cmd(git, st_argv[..], dir) catch (.{})
   if st_cap.exit.code == 0 && st_cap.output.len > 0 {
     start: usize = 0
@@ -4139,7 +4289,18 @@ fn list_worktree_changed_files(wt_path: str) []str in region {
         ln := st_cap.output[start..i]
         start = i + 1
         if ln.len > 3 {
+          x := ln[0]
+          y := ln[1]
           fp := strings.trim(ln[3..])
+          if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            arrow := strings.find(fp, " -> ") catch fp.len
+            if arrow < fp.len {
+              fp = strings.trim(fp[(arrow + 4)..])
+            }
+          }
+          if fp.len >= 2 && fp[0] == '"' && fp[fp.len - 1] == '"' {
+            fp = fp[1..(fp.len - 1)]
+          }
           if fp.len > 0 && cnt < buf.len {
             dup := false
             for j in 0..cnt {

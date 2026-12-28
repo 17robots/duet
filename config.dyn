@@ -390,6 +390,10 @@ fn resolve_available_default_provider(cfg: *const DuetConfig) str {
 
 fn probe_http_endpoint(endpoint: str) bool in region {
   if endpoint.len == 0 || !is_safe_probe_endpoint_url(endpoint) { return false }
+  p_host: str = ""
+  p_port: u16 = 0
+  p_lit := false
+  if resolve_and_validate_endpoint_ip(endpoint, true, true, &p_host, &p_port, &p_lit).len == 0 { return false }
   pool := http.ClientPool{ timeout_ns: 600 * time.Millisecond }
   defer http.pool_close(&pool)
   no_headers: []const http.Header

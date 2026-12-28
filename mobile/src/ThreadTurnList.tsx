@@ -505,6 +505,7 @@ export interface TurnRowProps {
   onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
   onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
   onRetry: (stepId: string) => void | Promise<void>;
+  retrying?: boolean;
   onOpenFile: (path: string, line?: number) => void;
   onOpenThread?: (runId: string) => void;
   onPreviewImage: (source: AuthImageSource, name: string) => void;
@@ -555,6 +556,7 @@ export const TurnRow = memo(function TurnRow({
   onSubmitInlinePrompt,
   onApprove,
   onRetry,
+  retrying = false,
   onOpenFile,
   onOpenThread,
   onPreviewImage,
@@ -1230,10 +1232,11 @@ export const TurnRow = memo(function TurnRow({
             {step.error}
           </Text>
           <Pressable
-            style={[styles.retryBtn, { borderColor: theme.borderStrong }]}
+            style={[styles.retryBtn, { borderColor: theme.borderStrong, opacity: retrying ? 0.55 : 1 }]}
+            disabled={retrying}
             onPress={() => onRetry(step.step_id)}
           >
-            <Text style={[styles.retryTxt, { color: theme.text }]}>Retry</Text>
+            <Text style={[styles.retryTxt, { color: theme.text }]}>{retrying ? "Retrying…" : "Retry"}</Text>
           </Pressable>
         </View>
       ) : null}

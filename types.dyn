@@ -377,6 +377,7 @@ struct TerminalChunkEvent {
 
 struct TerminalExitEvent {
   code: u32,
+  reason: str,
 }
 
 struct TerminalMuxChunkEvent {
@@ -388,6 +389,7 @@ struct TerminalMuxChunkEvent {
 struct TerminalMuxExitEvent {
   id: str,
   code: u32,
+  reason: str,
 }
 
 struct TerminalReadResponse {
@@ -1597,6 +1599,7 @@ struct PrViewedToggleRequest {
   dir: str,
   path: str,
   viewed: bool,
+  head_sha: str,
 }
 
 struct PrViewedFilesResponse {

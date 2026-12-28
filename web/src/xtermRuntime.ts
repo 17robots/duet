@@ -7,6 +7,7 @@ export interface XtermRuntimeModules {
   Terminal: typeof import("@xterm/xterm").Terminal;
   FitAddon: typeof import("@xterm/addon-fit").FitAddon;
   WebLinksAddon: typeof import("@xterm/addon-web-links").WebLinksAddon;
+  WebglAddon: typeof import("@xterm/addon-webgl").WebglAddon | null;
 }
 
 let xtermLoader: Promise<XtermRuntimeModules> | null = null;
@@ -23,13 +24,15 @@ export function loadXterm(): Promise<XtermRuntimeModules> {
       import("@xterm/xterm"),
       import("@xterm/addon-fit"),
       import("@xterm/addon-web-links"),
+      import("@xterm/addon-webgl").catch(() => null),
       import("@xterm/xterm/css/xterm.css"),
     ])
-      .then(([xt, fit, webLinks]) => {
+      .then(([xt, fit, webLinks, webgl]) => {
         const mods: XtermRuntimeModules = {
           Terminal: xt.Terminal,
           FitAddon: fit.FitAddon,
           WebLinksAddon: webLinks.WebLinksAddon,
+          WebglAddon: webgl?.WebglAddon ?? null,
         };
         loadedXtermSync = mods;
         return mods;
@@ -229,4 +232,104 @@ export function disposeAllDetachedTerminals(): void {
     } catch {}
   }
   detachedTerminals.clear();
+}
+
+// Bounded LRU pool of active WebGL2 xterm renderers (max 4 simultaneous contexts) so Chromium
+// and WebKitGTK never hit browser WebGL context limits; evicted or context-lost terminals fall
+// back transparently to xterm's DOM renderer without losing scrollback or cursor state.
+export interface ActiveWebglEntry {
+  dispose: () => void;
+  clearTextureAtlas?: () => void;
+}
+
+const MAX_ACTIVE_WEBGL_RENDERERS = 4;
+const activeWebglRenderers = new Map<string, ActiveWebglEntry>();
+let webglEnvironmentDisabled = false;
+
+export function isWebglRendererAvailable(): boolean {
+  if (webglEnvironmentDisabled) return false;
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  return typeof window.WebGL2RenderingContext !== "undefined";
+}
+
+export function detachWebglRenderer(termId: string): void {
+  const existing = activeWebglRenderers.get(termId);
+  if (!existing) return;
+  activeWebglRenderers.delete(termId);
+  try {
+    existing.dispose();
+  } catch {}
+}
+
+export function clearWebglRendererAtlas(termId: string): void {
+  const existing = activeWebglRenderers.get(termId);
+  if (!existing) return;
+  try {
+    existing.clearTextureAtlas?.();
+  } catch {}
+}
+
+export function touchWebglRenderer(termId: string): void {
+  const existing = activeWebglRenderers.get(termId);
+  if (!existing) return;
+  activeWebglRenderers.delete(termId);
+  activeWebglRenderers.set(termId, existing);
+}
+
+export function attachWebglRenderer(
+  termId: string,
+  term: import("@xterm/xterm").Terminal,
+  WebglAddonCtor: typeof import("@xterm/addon-webgl").WebglAddon | null,
+): boolean {
+  if (!termId || !WebglAddonCtor || !isWebglRendererAvailable()) return false;
+  if (activeWebglRenderers.has(termId)) {
+    touchWebglRenderer(termId);
+    return true;
+  }
+  while (activeWebglRenderers.size >= MAX_ACTIVE_WEBGL_RENDERERS) {
+    const oldestKey = activeWebglRenderers.keys().next().value;
+    if (oldestKey === undefined) break;
+    detachWebglRenderer(oldestKey);
+  }
+  try {
+    const addon = new WebglAddonCtor();
+    const lossDisp = addon.onContextLoss(() => {
+      detachWebglRenderer(termId);
+    });
+    term.loadAddon(addon);
+    const entry: ActiveWebglEntry = {
+      dispose: () => {
+        try {
+          lossDisp.dispose();
+        } catch {}
+        try {
+          addon.dispose();
+        } catch {}
+      },
+      clearTextureAtlas: () => {
+        try {
+          addon.clearTextureAtlas();
+        } catch {}
+      },
+    };
+    activeWebglRenderers.set(termId, entry);
+    return true;
+  } catch {
+    // WebGL2 context creation failed (e.g. headless/no-GPU); stick with DOM renderer cleanly.
+    if (activeWebglRenderers.size === 0) {
+      webglEnvironmentDisabled = true;
+    }
+    return false;
+  }
+}
+
+export function activeWebglRendererCount(): number {
+  return activeWebglRenderers.size;
+}
+
+export function resetWebglRendererStateForTest(): void {
+  for (const id of Array.from(activeWebglRenderers.keys())) {
+    detachWebglRenderer(id);
+  }
+  webglEnvironmentDisabled = false;
 }

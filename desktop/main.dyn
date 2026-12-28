@@ -137,12 +137,18 @@ fn main() i32 {
         if server.running {
           url = server.url
         } else {
+          url = strings.format("http://127.0.0.1:{}", port)
           server.managed = true
           server.argv0 = self_arg
           server.dir_override = dir_override
           server.port = port
-          url = strings.format("http://127.0.0.1:{}", port)
+          server.url = url
+          server.log_path = platform_server_log_path()
         }
+      }
+      // Attach the local 0600 control-session bootstrap token when present so strict UI session mode works seamlessly.
+      if problem.len == 0 {
+        url = attach_local_bootstrap_token(url, port)
       }
     }
 
@@ -150,7 +156,6 @@ fn main() i32 {
     if server.running {
       stop_local_server(&server)
     }
-    if problem.len > 0 { return 1 }
     return code
   }
 }
@@ -467,8 +472,12 @@ fn restart_local_server(server: *LocalServer) bool in region out {
       strings.format("{}", server.port),
     ]
     env := inherit_all_env()
+    if server.log_path.len == 0 {
+      in out {
+        server.log_path = platform_server_log_path()
+      }
+    }
     log_path := server.log_path
-    if log_path.len == 0 { log_path = platform_server_log_path() }
     out_redir := process.Redirect{}
     err_redir := process.Redirect{}
     log_file: fs.File
@@ -516,6 +525,10 @@ fn restart_local_server(server: *LocalServer) bool in region out {
         tell(strings.format("could not restart local duet server: {}", err))
       }
       return false
+    }
+    in out {
+      base_url := strings.format("http://127.0.0.1:{}", server.port)
+      server.url = attach_local_bootstrap_token(base_url, server.port)
     }
     server.running = true
     server.child = child
@@ -579,6 +592,45 @@ fn wait_until_listening(child: *process.Child, port: u16, log_path: str) !io.IoE
   fail .WouldBlock
 }
 
+fn attach_local_bootstrap_token(url: str, port: u16) str in region {
+  if strings.contains(url, "ui_bootstrap=") { return url }
+  candidates: [3]str
+  cnt: usize = 0
+  env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
+  if env_dir.len > 0 {
+    candidates[cnt] = strings.format("{}/control-session-{}.token", strings.strip_suffix(env_dir, "/"), port)
+    cnt += 1
+  }
+  home := strings.trim(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    candidates[cnt] = strings.format("{}/.local/share/duet/control-session-{}.token", strings.strip_suffix(home, "/"), port)
+    cnt += 1
+  }
+  candidates[cnt] = strings.format(".duet/control-session-{}.token", port)
+  cnt += 1
+
+  for i in 0..cnt {
+    tok := strings.trim(fs.read_text_bounded(candidates[i], 256) catch "")
+    if tok.len >= 32 {
+      valid_hex := true
+      for j in 0..tok.len {
+        ch := tok[j]
+        ok := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+        if !ok {
+          valid_hex = false
+          break
+        }
+      }
+      if valid_hex {
+        sep := "?"
+        if strings.contains(url, "?") { sep = "&" }
+        return strings.format("{}{}ui_bootstrap={}", url, sep, tok)
+      }
+    }
+  }
+  return url
+}
+
 fn is_duet_server_listening(port: u16) bool {
   fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
   defer socket.close(fd)
@@ -625,7 +677,7 @@ fn is_duet_server_listening(port: u16) bool {
   return false
 }
 
-fn problem_page(problem: str, retry_url: str) str in region {
+fn problem_page(problem: str, retry_url: str, can_restart: bool) str in region {
   text := strings.make_builder(problem.len + 64)
   for ch in problem {
     if ch == '&' {
@@ -642,7 +694,11 @@ fn problem_page(problem: str, retry_url: str) str in region {
       strings.push_byte(&text, ch)
     }
   }
-  action_html := `<button class="btn" onclick="location.reload()">Reload</button>`
+  restart_html := ""
+  if can_restart {
+    restart_html = `<a class="btn" href="duet-action://restart-server">Restart server</a>`
+  }
+  retry_html := ""
   if is_http_or_https_url(retry_url) {
     url_b := strings.make_builder(retry_url.len + 16)
     for ch in retry_url {
@@ -660,14 +716,20 @@ fn problem_page(problem: str, retry_url: str) str in region {
         strings.push_byte(&url_b, ch)
       }
     }
-    action_html = strings.format(
-      `<a class="btn" href="{}">Retry</a>`,
+    cls := "btn"
+    if can_restart { cls = "btn secondary" }
+    retry_html = strings.format(
+      `<a class="{}" href="{}">Retry</a>`,
+      cls,
       strings.text(&url_b),
     )
+  } else if !can_restart {
+    retry_html = `<button class="btn" onclick="location.reload()">Reload</button>`
   }
   return strings.format(
-    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px;white-space:pre-wrap;word-break:break-word}}.actions{{display:flex;align-items:center;gap:12px}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px;cursor:pointer}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>duet could not start</h1><p>{}</p><div class=\"actions\">{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to retry.</span></div></main></body></html>",
+    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px;white-space:pre-wrap;word-break:break-word}}.actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px;cursor:pointer}}.btn.secondary{{background:rgba(255,255,255,.09);color:#e5e7eb;border:1px solid rgba(255,255,255,.14)}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>duet could not start</h1><p>{}</p><div class=\"actions\">{}{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to retry.</span></div></main></body></html>",
     strings.text(&text),
-    action_html,
+    restart_html,
+    retry_html,
   )
 }

@@ -156,7 +156,6 @@ interface ThreadScreenProps {
   isUnread?: boolean;
   queuedMsgs?: QueuedFollowUpItem[];
   queuedMsgsByRun?: Record<string, QueuedFollowUpItem[]>;
-  showBoardBack?: boolean;
   waitingCount?: number;
   homeViewMode?: "strip" | "board";
   showTopTabStrip?: boolean;
@@ -197,7 +196,6 @@ export const ThreadScreen = memo(function ThreadScreen({
   isUnread = false,
   queuedMsgs = EMPTY_QUEUED_MSGS,
   queuedMsgsByRun,
-  showBoardBack = false,
   waitingCount = 0,
   homeViewMode = "strip",
   showTopTabStrip = false,
@@ -224,7 +222,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     goHome: onGoHome,
     toggleHomeViewMode: onToggleHomeViewMode,
     openPalette: onOpenPalette,
-    openHomeBoard: onOpenHomeBoard,
     startBlankChat: onNewChat,
     openToolsSheet: onOpenTools,
     selectTool: onSelectTool,
@@ -1735,16 +1732,25 @@ export const ThreadScreen = memo(function ThreadScreen({
     [host, onRefresh, onSelectColumn],
   );
 
+  const inFlightRetriesRef = useRef<Set<string>>(new Set());
+  const [retryingStepId, setRetryingStepId] = useState<string>("");
   const handleRetry = useCallback(
     async (stepId: string) => {
       const targetRunId = runIdRef.current;
       if (!targetRunId) return;
+      const key = `${targetRunId}:${stepId}`;
+      if (inFlightRetriesRef.current.has(key)) return;
+      inFlightRetriesRef.current.add(key);
+      setRetryingStepId(stepId);
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       try {
         await duetApi.retryStep(host, targetRunId, stepId);
         onRefresh();
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Retry failed");
+      } finally {
+        inFlightRetriesRef.current.delete(key);
+        setRetryingStepId((prev) => (prev === stepId ? "" : prev));
       }
     },
     [host, onRefresh],
@@ -2055,6 +2061,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           onSubmitInlinePrompt={handleSubmitInlinePrompt}
           onApprove={handleApprove}
           onRetry={handleRetry}
+          retrying={retryingStepId === step.step_id}
           onOpenFile={onOpenFile}
           onOpenThread={onOpenRunById}
           onPreviewImage={handlePreviewImage}
@@ -2109,6 +2116,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       handleSubmitInlinePrompt,
       handleApprove,
       handleRetry,
+      retryingStepId,
       onOpenFile,
       onOpenRunById,
       handlePreviewImage,
@@ -2821,7 +2829,6 @@ export const ThreadScreen = memo(function ThreadScreen({
               <Pressable
                 style={({ pressed }) => [
                   styles.syncPill,
-                  showBoardBack && styles.syncPillCompact,
                   { borderColor: theme.border, backgroundColor: theme.bgCard },
                   pressStyle(pressed, 0.95),
                 ]}
@@ -2831,13 +2838,7 @@ export const ThreadScreen = memo(function ThreadScreen({
               >
                 <StatusDot color={isRunning ? theme.warn : theme.ok} size={5} />
                 <Text style={[styles.syncTxt, { color: theme.textSoft }]} numberOfLines={1}>
-                  {showBoardBack
-                    ? syncing
-                      ? "…"
-                      : "↻"
-                    : syncing
-                      ? "Syncing…"
-                      : `${sourceLabel} ↻`}
+                  {syncing ? "Syncing…" : `${sourceLabel} ↻`}
                 </Text>
               </Pressable>
             ) : null}
@@ -2845,30 +2846,6 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Pressable>
 
         <View style={styles.headerRight}>
-          {showBoardBack && (
-            <Pressable
-              style={({ pressed }) => [
-                styles.hdrInfoPill,
-                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
-                pressStyle(pressed, 0.94),
-              ]}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel="Back to Kanban Board"
-              onPress={() => {
-                void Haptics.selectionAsync();
-                Keyboard.dismiss();
-                onOpenHomeBoard();
-              }}
-            >
-              <Text
-                style={[styles.hdrInfoTxt, { color: theme.accent, fontWeight: "700" }]}
-                numberOfLines={1}
-              >
-                ← Board
-              </Text>
-            </Pressable>
-          )}
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
@@ -4327,10 +4304,6 @@ const styles = StyleSheet.create({
     maxWidth: "55%",
     overflow: "hidden",
   },
-  syncPillCompact: {
-    flexShrink: 0,
-    maxWidth: undefined,
-  },
   syncTxt: { fontSize: 10.5, fontWeight: "500", flexShrink: 1 },
   moreBtn: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
   moreGlyph: { fontSize: 18, fontWeight: "700", letterSpacing: 1 },
@@ -4681,19 +4654,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   toolApproveBtnTxt: { fontSize: 12, fontWeight: "700" },
-  hdrInfoPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    height: 28,
-    paddingHorizontal: 9,
-    borderRadius: 8,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  hdrInfoTxt: {
-    fontSize: 12,
-    fontWeight: "600",
-  },
   sideDraftPill: {
     flexDirection: "row",
     alignItems: "center",

@@ -489,18 +489,29 @@ fn is_safe_app_binary_name(name: str) bool {
       ch == '_' || ch == '-' || ch == '.' || ch == '+'
     if !ok { return false }
   }
-  // Never allow launching shells, interpreters, or arbitrary network/system utilities via launch_app.
-  if name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "fish" ||
-    name == "python" || name == "python3" || name == "perl" || name == "ruby" || name == "node" ||
-    name == "bun" || name == "deno" || name == "php" || name == "lua" || name == "env" ||
-    name == "curl" || name == "wget" || name == "nc" || name == "ncat" || name == "socat" ||
-    name == "ssh" || name == "scp" || name == "rsync" || name == "sudo" || name == "su" ||
-    name == "doas" || name == "rm" || name == "dd" || name == "chmod" || name == "chown" ||
-    name == "awk" || name == "sed" || name == "xargs" || name == "find" || name == "kill"
-  {
-    return false
+  // Allow explicit .desktop launcher IDs (dispatched via gtk-launch with no extra args).
+  if strings.ends_with(name, ".desktop") && name.len > 8 {
+    return true
   }
-  return true
+  // Strict allowlist of desktop GUI applications (never shells, interpreters, wrappers, or system utilities).
+  return name == "firefox" || name == "firefox-esr" || name == "chromium" || name == "chromium-browser" ||
+    name == "google-chrome" || name == "google-chrome-stable" || name == "brave" || name == "brave-browser" ||
+    name == "vivaldi" || name == "vivaldi-stable" || name == "zen-browser" || name == "librewolf" ||
+    name == "epiphany" || name == "falkon" || name == "qutebrowser" ||
+    name == "code" || name == "codium" || name == "cursor" || name == "zed" || name == "subl" ||
+    name == "gedit" || name == "kate" || name == "gnome-text-editor" || name == "mousepad" || name == "geany" ||
+    name == "nautilus" || name == "dolphin" || name == "thunar" || name == "nemo" || name == "pcmanfm" || name == "caja" ||
+    name == "vlc" || name == "mpv" || name == "celluloid" || name == "totem" ||
+    name == "gimp" || name == "inkscape" || name == "krita" || name == "blender" || name == "obs" ||
+    name == "eog" || name == "loupe" || name == "gwenview" || name == "evince" || name == "okular" || name == "zathura" ||
+    name == "slack" || name == "discord" || name == "vesktop" || name == "spotify" || name == "obsidian" ||
+    name == "libreoffice" || name == "soffice" || name == "thunderbird" || name == "signal-desktop" ||
+    name == "telegram-desktop" || name == "element-desktop" || name == "zoom" ||
+    name == "gnome-calculator" || name == "kcalc" || name == "galculator" ||
+    name == "pavucontrol" || name == "blueman-manager" || name == "nm-connection-editor" ||
+    name == "gnome-system-monitor" || name == "plasma-systemmonitor" || name == "gnome-control-center" ||
+    name == "systemsettings" || name == "steam" || name == "postman" || name == "insomnia" || name == "dbeaver" ||
+    name == "duet-desktop"
 }
 
 fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) ComputerActionResponse in region {
@@ -580,8 +591,8 @@ fn computer_execute_action(eng: *Engine, req: *const ComputerActionRequest) Comp
         toks[tcnt] = cmd[start..pos]
         tcnt += 1
       }
-      if tcnt == 0 || !is_safe_app_binary_name(toks[0]) {
-        err_msg = "Invalid application executable name"
+      if tcnt != 1 || !is_safe_app_binary_name(toks[0]) {
+        err_msg = "Only a single allowlisted desktop application name or .desktop ID is permitted"
       } else if strings.ends_with(toks[0], ".desktop") && !strings.contains(toks[0], "/") {
         gtkl := cu_discover_binary("gtk-launch")
         if gtkl.len == 0 {

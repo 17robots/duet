@@ -243,12 +243,35 @@ fn build_steer_context_prompt(
   return strings.text(&ctx)
 }
 
+fn is_stale_session_resume_error(err_text: str) bool {
+  if err_text.len == 0 { return false }
+  region scratch {
+    low := strings.ascii_lower(err_text)
+    if strings.contains(low, "session not found") { return true }
+    if strings.contains(low, "no conversation found") { return true }
+    if strings.contains(low, "conversation not found") { return true }
+    if strings.contains(low, "no session found") { return true }
+    if strings.contains(low, "no such session") { return true }
+    if strings.contains(low, "session does not exist") { return true }
+    if strings.contains(low, "invalid session") { return true }
+    if strings.contains(low, "session expired") { return true }
+    if strings.contains(low, "unknown session") { return true }
+    if strings.contains(low, "invalid conversation") { return true }
+    if strings.contains(low, "conversation expired") { return true }
+    if strings.contains(low, "thread not found") { return true }
+    if strings.contains(low, "cannot resume") { return true }
+    if strings.contains(low, "failed to resume") { return true }
+  }
+  return false
+}
+
 fn step_worker_entry(slot: *StepWorkerSlot) {
   eng := slot.eng
   defer {
     sync.lock(&eng.worker_lock)
     slot.done = true
     slot.active = false
+    slot.cancel_requested = false
     sync.unlock(&eng.worker_lock)
   }
 
@@ -278,7 +301,8 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
       }
     }
 
-    rendered_prompt := render_template(step.prompt, run.prompt, steps)
+    raw_rendered_prompt := render_template(step.prompt, run.prompt, steps)
+    rendered_prompt := raw_rendered_prompt
     rendered_command := ""
     if step.kind == "shell" {
       rendered_command = render_shell_template(step.command, run.prompt, steps)
@@ -289,11 +313,12 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
     // (e.g., right after compaction, switching providers mid-thread, mock, or HTTP adapters).
     has_native_resume := false
     if run.session_id.len > 0 && strings.starts_with(step.step_id, "steer_") {
-      prov_check := eng_find_provider(eng, step.provider) catch (.{})
+      prov_check := find_provider_any(eng, step.provider) catch (.{})
       if prov_check.kind == "claude-cli" ||
         prov_check.kind == "codex-cli" ||
         prov_check.kind == "antigravity-cli" ||
-        prov_check.kind == "opencode-cli"
+        prov_check.kind == "opencode-cli" ||
+        prov_check.kind == "pi-cli"
       {
         // Match against the most recent completed non-compact turn's provider (not steps[0]).
         last_prev_prov: str = ""
@@ -314,14 +339,28 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
 
     max_attempts: u32 = step.retry_max + 1
     attempt: u32 = step.attempt
+    if max_attempts <= attempt {
+      max_attempts = attempt + 1
+    }
+    session_fallback_used := false
     for attempt < max_attempts {
+      if is_step_worker_cancelled(slot) {
+        if is_run_cancelled(eng, run_id) {
+          update_step_state(eng, run_id, step_id, "cancelled", attempt, "", "Cancelled", false, true)
+          emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+        }
+        return
+      }
       attempt += 1
       if is_run_cancelled(eng, run_id) {
         update_step_state(eng, run_id, step_id, "cancelled", attempt, "", "Cancelled", false, true)
         emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
         return
       }
-      update_step_state(eng, run_id, step_id, "running", attempt, "", "", attempt == 1, false)
+      if attempt > 1 {
+        prune_step_chunk_events(eng, run_id, step_id)
+      }
+      update_step_state(eng, run_id, step_id, "running", attempt, "", "", true, false)
       emit_event(
         eng,
         run_id,
@@ -353,6 +392,13 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         rendered_command,
         cwd,
       )
+      if is_step_worker_cancelled(slot) {
+        if is_run_cancelled(eng, run_id) {
+          update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
+          emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
+        }
+        return
+      }
       if res.ok {
         diff_snap := capture_vcs_diff_snapshot(cwd)
         if diff_snap.len > 0 {
@@ -375,6 +421,25 @@ fn step_worker_entry(slot: *StepWorkerSlot) {
         update_step_state(eng, run_id, step_id, "cancelled", attempt, res.output, "Cancelled", false, true)
         emit_event(eng, run_id, step_id, "step_cancelled", "Cancelled")
         return
+      }
+      // If a native CLI --resume/--conversation/--session fails because the upstream session expired
+      // or disappeared on disk, clear runs.session_id and retry once cleanly with injected thread context.
+      if has_native_resume && !session_fallback_used && is_stale_session_resume_error(res.error) {
+        session_fallback_used = true
+        has_native_resume = false
+        clear_run_session_id(eng, run_id)
+        rendered_prompt = build_steer_context_prompt(&run, steps, step.step_id, raw_rendered_prompt)
+        emit_event(
+          eng,
+          run_id,
+          step_id,
+          "info",
+          "Native session expired or unavailable — retrying cleanly with thread context…",
+        )
+        if attempt >= max_attempts {
+          max_attempts = attempt + 1
+        }
+        continue
       }
       if attempt < max_attempts {
         emit_event(
@@ -407,36 +472,45 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
     }
   }
   slot_idx: isize = -1
+  // Prefer a clean free slot that does not need pthread_join.
   for *slot, i in eng.step_workers[..] {
-    if !slot.active && !slot.starting {
-      if slot.needs_join && slot.tmem.thread != nil {
-        slot.starting = true
-        slot.needs_join = false
-        sync.unlock(&eng.worker_lock)
-        posix.join(slot.tmem.thread) catch {}
-        sync.lock(&eng.worker_lock)
-        slot.tmem.thread = nil
-        // Re-check for a duplicate worker spawned while worker_lock was dropped.
-        dup_found := false
-        for *other in eng.step_workers[..] {
-          if (other.active || other.starting) &&
-            strings.from_bytes(other.run_id[..other.run_id_len]) == run_id &&
-            strings.from_bytes(other.step_id[..other.step_id_len]) == step_id
-          {
-            dup_found = true
-            break
-          }
-        }
-        if dup_found {
-          slot.starting = false
+    if !slot.active && !slot.starting && !slot.needs_join {
+      slot_idx = #cast(isize, i)
+      break
+    }
+  }
+  if slot_idx < 0 {
+    for *slot, i in eng.step_workers[..] {
+      if !slot.active && !slot.starting {
+        if slot.needs_join && slot.tmem.thread != nil {
+          slot.starting = true
+          slot.needs_join = false
           sync.unlock(&eng.worker_lock)
-          return
+          posix.join(slot.tmem.thread) catch {}
+          sync.lock(&eng.worker_lock)
+          slot.tmem.thread = nil
+          // Re-check for a duplicate worker spawned while worker_lock was dropped.
+          dup_found := false
+          for *other in eng.step_workers[..] {
+            if (other.active || other.starting) &&
+              strings.from_bytes(other.run_id[..other.run_id_len]) == run_id &&
+              strings.from_bytes(other.step_id[..other.step_id_len]) == step_id
+            {
+              dup_found = true
+              break
+            }
+          }
+          if dup_found {
+            slot.starting = false
+            sync.unlock(&eng.worker_lock)
+            return
+          }
+          slot_idx = #cast(isize, i)
+          break
         }
         slot_idx = #cast(isize, i)
         break
       }
-      slot_idx = #cast(isize, i)
-      break
     }
   }
   if slot_idx < 0 {
@@ -447,6 +521,7 @@ fn spawn_step_worker(eng: *Engine, run_id: str, step_id: str, cwd: str) !io.IoEr
   slot.active = true
   slot.starting = true
   slot.done = false
+  slot.cancel_requested = false
   slot.eng = eng
   slot.run_id_len = copy_small(slot.run_id[..], run_id)
   slot.step_id_len = copy_small(slot.step_id[..], step_id)
@@ -1177,6 +1252,22 @@ nocopy struct ConfigWatchState {
   has_stat: bool,
 }
 
+fn apply_runtime_config_overrides(eng: *Engine, new_cfg: *DuetConfig) in region {
+  prev := eng_config_clone(eng)
+  if prev.port > 0 { new_cfg.port = prev.port }
+  if prev.database.len > 0 { new_cfg.database = prev.database }
+  if new_cfg.workflows_dir.len > 0 && !strings.starts_with(new_cfg.workflows_dir, "/") && !fs.exists(new_cfg.workflows_dir) {
+    cslash := strings.find_last_byte(eng.config_path, '/') catch eng.config_path.len
+    if cslash < eng.config_path.len && cslash > 0 {
+      cand_wf := strings.format("{}/{}", eng.config_path[..cslash], new_cfg.workflows_dir)
+      if fs.exists(cand_wf) {
+        new_cfg.workflows_dir = cand_wf
+      }
+    }
+  }
+  new_cfg.default_provider = resolve_available_default_provider(new_cfg)
+}
+
 fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
   meta_ok := true
   meta := fs.Metadata{}
@@ -1223,6 +1314,7 @@ fn check_config_hot_reload(eng: *Engine, watch: *ConfigWatchState) in region {
     break
   }
   if reloaded {
+    apply_runtime_config_overrides(eng, &new_cfg)
     eng_set_config(eng, &new_cfg)
     emit_event(eng, "", "", "config_reloaded", "Reloaded duet.dcf")
   }
@@ -1961,6 +2053,38 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
             } else {
               mark_schedule_triggered(eng, s.id, s.interval_mins)
             }
+            // Optional pre-run gate script: skip this cycle if it exits non-zero.
+            gate_cmd := strings.trim(s.gate_script)
+            if gate_cmd.len > 0 {
+              gate_ok := false
+              region scratch {
+                gate_cwd := s.cwd
+                if gate_cwd.len == 0 { gate_cwd = "." }
+                gate_argv: [3]str = ["/bin/sh", "-c", gate_cmd]
+                gate_cap := run_lab_cmd_timeout("/bin/sh", gate_argv[..], gate_cwd, 64 * KiB, 30) catch (.{})
+                gate_ok = gate_cap.exit.code == 0 && gate_cap.exit.signal == 0 && !gate_cap.timed_out
+              }
+              if !gate_ok {
+                continue
+              }
+            }
+            // Route to existing thread when thread_mode is "continue" or "steer" with a valid target_run_id.
+            if (s.thread_mode == "continue" || s.thread_mode == "steer") && strings.trim(s.target_run_id).len > 0 {
+              target_id := strings.trim(s.target_run_id)
+              has_target := true
+              for {
+                _ = get_run(eng, target_id) catch {
+                  has_target = false
+                  break
+                }
+                break
+              }
+              if has_target {
+                _ = append_steer_step(eng, target_id, s.prompt, s.provider, s.model)
+                resume_run_if_stopped(eng, target_id)
+                continue
+              }
+            }
             _ = start_run(eng, .{
               workspace: s.workspace,
               workflow: s.workflow,
@@ -1968,6 +2092,7 @@ fn scheduler_loop_entry(args: *SchedulerArgs) {
               provider: s.provider,
               model: s.model,
               cwd: s.cwd,
+              use_worktree: s.workspace_mode == "worktree",
               thread_kind: "main",
             }, true) catch {
               continue
@@ -2007,13 +2132,15 @@ fn resume_run_if_stopped(eng: *Engine, run_id: str) {
   region resume_work(label: "runner.resume", limit: 1 * MiB) {
     run := get_run(eng, run_id) catch { return }
     _ = set_run_archived(eng, run_id, false)
+    if run.status != "running" {
+      update_run_status(eng, run_id, "running", "", false)
+    }
     // Spawn a coordinator whenever no local coordinator is active for this run (even if
     // append_steer_step or an external T3 import already marked runs.status = 'running').
     if !has_active_coordinator(eng, run_id) {
-      if run.status != "running" {
-        update_run_status(eng, run_id, "running", "", false)
-      }
       spawn_run_coordinator(eng, run_id) catch {}
+    } else {
+      notify_events(eng)
     }
   }
 }

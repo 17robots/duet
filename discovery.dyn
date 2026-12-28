@@ -524,10 +524,13 @@ fn run_tool_update(eng: *Engine, id: str) UpdateToolResponse in region out {
       sh_bin: str = sh_found
       if sh_bin.len == 0 { sh_bin = "/bin/sh" }
       argv: [3]str = [sh_bin, "-c", cmd]
-      cap := run_lab_cmd(sh_bin, argv[..], ".") catch err {
+      cap := run_lab_cmd_timeout(sh_bin, argv[..], ".", 256 * KiB, 180) catch err {
         in out { return .{ ok: false, error: strings.format("update failed: {}", err) } }
       }
-      if cap.exit.code == 0 {
+      if cap.timed_out {
+        in out { return .{ ok: false, error: "tool update timed out after 180s" } }
+      }
+      if cap.exit.code == 0 && cap.exit.signal == 0 {
         _ = run_discovery(eng, true)
         in out { return .{ ok: true, output: #clone(strings.trim(cap.output)) } }
       }

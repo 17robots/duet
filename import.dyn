@@ -1191,7 +1191,7 @@ fn scan_t3_code(eng: *Engine, bag: *ScanBag) ImportSourceSummary in region out {
       settled_at_str := sq_text(&stmt, 11)
       unsettled_at_str := sq_text(&stmt, 12)
       archived_at_str := sq_text(&stmt, 13)
-      is_settled := settled_ov == "settled" || archived_at_str.len > 0 || (settled_at_str.len > 0 && unsettled_at_str.len == 0)
+      is_settled := compute_t3_settled(settled_ov, settled_at_str, unsettled_at_str, archived_at_str, "")
 
       mapped_prov: str = ""
       model: str = ""

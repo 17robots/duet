@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconBranch, IconCommand, IconFileCode, IconPaperclip, IconSparkles } from "./icons";
+import { isComposerSubmitKey } from "./keybinds";
 import { type PromptSnippet, loadPromptSnippets } from "./snippets";
 import type { CommandInfo, FileTreeEntry, SkillInfo } from "./types";
 
@@ -528,6 +529,7 @@ export interface MentionComposerProps {
   rows?: number;
   disabled?: boolean;
   dataAttr?: string;
+  sendShortcut?: "enter" | "mod-enter";
   forceOpenSignal?: { mode: "all" | "slash"; seq: number };
   attachPulse?: number;
   voiceInterim?: string;
@@ -714,6 +716,7 @@ function renderLiveMarkdownHtml(text: string): string {
 }
 
 export function MentionComposer(props: MentionComposerProps) {
+  const sendShortcut = () => props.sendShortcut ?? "enter";
   const [files, setFiles] = createSignal<FileTreeEntry[]>([]);
   const [skills, setSkills] = createSignal<SkillInfo[]>([]);
   const [commands, setCommands] = createSignal<CommandInfo[]>([]);
@@ -1910,7 +1913,7 @@ export function MentionComposer(props: MentionComposerProps) {
                           const start = ta.selectionStart ?? val.length;
                           const end = ta.selectionEnd ?? start;
                           // Ctrl/Cmd+Enter sends the whole message from inside a code block
-                          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                          if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
                             e.preventDefault();
                             recordPromptHistory(props.value);
                             setHistIdx(-1);
@@ -2023,7 +2026,9 @@ export function MentionComposer(props: MentionComposerProps) {
                       style={`height:${proseH()}px;`}
                       placeholder={
                         isLast()
-                          ? "Continue typing… (Enter to send, ``` for another code block)"
+                          ? sendShortcut() === "mod-enter"
+                            ? "Continue typing… (Ctrl/Cmd+Enter to send, ``` for another code block)"
+                            : "Continue typing… (Enter to send, ``` for another code block)"
                           : "Add text above code block…"
                       }
                       value={textSeg().text}
@@ -2136,7 +2141,7 @@ export function MentionComposer(props: MentionComposerProps) {
                           focusSegmentCode(segIdx() + 1, 0);
                           return;
                         }
-                        if (e.key === "Enter" && !e.shiftKey) {
+                        if (isComposerSubmitKey(e, sendShortcut())) {
                           e.preventDefault();
                           recordPromptHistory(props.value);
                           setHistIdx(-1);
@@ -2387,8 +2392,15 @@ export function MentionComposer(props: MentionComposerProps) {
               return;
             }
           }
-          // Shift+Enter inside a Markdown list (auto-continue bullets / numbered items, or outdent/exit empty bullet).
-          if (e.key === "Enter" && e.shiftKey && taRef) {
+          // Newline Enter inside a Markdown list (Shift+Enter in "enter" mode, or plain/Shift+Enter in "mod-enter" mode).
+          if (
+            e.key === "Enter" &&
+            !e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            (e.shiftKey || sendShortcut() === "mod-enter") &&
+            taRef
+          ) {
             const pos = taRef.selectionStart ?? props.value.length;
             const lineStart = props.value.lastIndexOf("\n", pos - 1) + 1;
             const curLine = props.value.slice(lineStart, pos);
@@ -2426,7 +2438,7 @@ export function MentionComposer(props: MentionComposerProps) {
               return;
             }
           }
-          if (e.key === "Enter" && !e.shiftKey) {
+          if (isComposerSubmitKey(e, sendShortcut())) {
             e.preventDefault();
             recordPromptHistory(props.value);
             setHistIdx(-1);
