@@ -3918,6 +3918,19 @@ function AppMain() {
     return { cols, rows };
   };
 
+  let lastPrewarmDir = "";
+  let lastPrewarmAt = 0;
+  const prewarmTerminalForDir = (dir?: string, surface: "strip" | "board-companion" = "strip") => {
+    const targetDir = (dir || workspaceDirOf(activeWorkspace()) || ".").trim();
+    if (!targetDir) return;
+    const now = Date.now();
+    if (targetDir === lastPrewarmDir && now - lastPrewarmAt < 15_000) return;
+    lastPrewarmDir = targetDir;
+    lastPrewarmAt = now;
+    const { cols, rows } = estimateInitialTerminalSize(surface);
+    void api.prewarmTerminal({ cwd: targetDir, cols, rows }).catch(() => {});
+  };
+
   const spawnTerminalColumn = async (
     ws = activeWorkspace(),
     cwd?: string,
@@ -8455,6 +8468,38 @@ function AppMain() {
     return { label: label.slice(0, 36), status: r?.status || "completed" };
   };
 
+  // Stable draft-only projection of columnsByWs for HomeKanbanBoard so adding/removing
+  // terminal or tool columns never invalidates buildKanbanBoard across the entire board.
+  let cachedBoardDraftCols: Record<string, StripColumn[]> = {};
+  let cachedBoardDraftColsKey = "";
+  const boardDraftColumnsByWs = createMemo(() => {
+    const raw = columnsByWs();
+    const parts: string[] = [];
+    const filtered: Record<string, StripColumn[]> = {};
+    for (const [ws, cols] of Object.entries(raw)) {
+      let wsDraftCols: StripColumn[] | null = null;
+      for (const c of cols) {
+        let hasDraft = false;
+        for (const rid of c.runIds) {
+          if (rid.startsWith("draft-")) {
+            hasDraft = true;
+            parts.push(`${ws}:${c.id}:${rid}`);
+          }
+        }
+        if (hasDraft) {
+          if (!wsDraftCols) wsDraftCols = [];
+          wsDraftCols.push(c);
+        }
+      }
+      if (wsDraftCols) filtered[ws] = wsDraftCols;
+    }
+    const key = parts.join("|");
+    if (key === cachedBoardDraftColsKey) return cachedBoardDraftCols;
+    cachedBoardDraftColsKey = key;
+    cachedBoardDraftCols = filtered;
+    return filtered;
+  });
+
   // --- Home Kanban Board actions & peek lifecycle ---
   const findDraftStripLoc = (draftId: string): { ws: string; colId: string } | null => {
     for (const [w, cols] of Object.entries(columnsByWs())) {
@@ -8502,6 +8547,9 @@ function AppMain() {
       if (!detailsMap()[target.id]) {
         void ensureRunDetail(target.id, false);
       }
+      const r = runsById().get(target.id);
+      const cardDir = r?.worktree_path || r?.cwd || workspaceDirOf(r?.workspace || HOME_WS);
+      if (cardDir) prewarmTerminalForDir(cardDir, "board-companion");
     }
     focusBoardPeekSlot("parent");
   };
@@ -8742,11 +8790,11 @@ function AppMain() {
       if (boardPeekCompanion()?.id === pendingId) {
         openBoardCompanion({ kind: "term", id: info.id, parentId: ctx.parentId });
       }
-      // Defer silent workspace-strip registration until after the companion terminal has mounted & painted
-      // so Board mode does not synchronously recompute buildKanbanBoard and mount a duplicate warm-strip pane on frame 1.
+      // Defer silent workspace-strip registration until browser idle so Board mode does not
+      // synchronously mount a duplicate hidden warm-strip pane while the terminal is opening.
       const regWs = ctx.ws;
       const regTermId = info.id;
-      window.setTimeout(() => {
+      const registerInStrip = () => {
         if (seq !== machineSwitchSeq || !terminalsMap()[regTermId]) return;
         setColumnsByWs((prev) => {
           const existingCols = prev[regWs] ?? [];
@@ -8762,7 +8810,17 @@ function AppMain() {
           ];
           return { ...prev, [regWs]: list };
         });
-      }, 240);
+      };
+      window.setTimeout(() => {
+        const ric = (
+          window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }
+        ).requestIdleCallback;
+        if (typeof ric === "function") {
+          ric(registerInStrip, { timeout: 1000 });
+        } else {
+          registerInStrip();
+        }
+      }, 600);
       if (initCmd.trim()) {
         window.setTimeout(() => {
           if (seq !== machineSwitchSeq) return;
@@ -11510,7 +11568,7 @@ function AppMain() {
               <HomeKanbanBoard
                 runs={runs()}
                 drafts={drafts()}
-                columnsByWs={columnsByWs()}
+                columnsByWs={boardDraftColumnsByWs()}
                 workspaces={visibleWorkspaces()}
                 unreadRunIds={unreadRunIdSet()}
                 liveStatusById={liveStatusById()}
@@ -11533,7 +11591,11 @@ function AppMain() {
                 onCloseCompanion={(destroy) => closeBoardCompanion(Boolean(destroy))}
                 onDetachCompanion={detachBoardCompanion}
                 onSpawnCompanion={(kind) => void spawnBoardCompanion(kind)}
-                onPreloadTerminal={preloadTerminalPaneAndXterm}
+                onPreloadTerminal={() => {
+                  preloadTerminalPaneAndXterm();
+                  const ctx = resolveBoardContextForParent();
+                  prewarmTerminalForDir(ctx.cwd || workspaceDirOf(ctx.ws), "board-companion");
+                }}
                 onCardContextMenu={openBoardCardContextMenu}
                 onWorkspaceContextMenu={(e, ws) => openWorkspaceContextMenu(e, ws)}
                 onOpenWorkspaceSettings={(ws) => openWorkspaceSettings(ws)}
@@ -11800,7 +11862,10 @@ function AppMain() {
                             <button
                               type="button"
                               class="mini-btn strip-empty-tool"
-                              onPointerEnter={() => preloadTerminalPaneAndXterm()}
+                              onPointerEnter={() => {
+                                preloadTerminalPaneAndXterm();
+                                prewarmTerminalForDir(workspaceDirOf(activeWorkspace()), "strip");
+                              }}
                               onMouseDown={() => preloadTerminalPaneAndXterm()}
                               onClick={() => void spawnTerminalColumn(stripWs())}
                             >

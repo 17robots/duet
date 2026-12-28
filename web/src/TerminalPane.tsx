@@ -11,6 +11,7 @@ import {
   disposeDetachedTerminal,
   getCachedCellMetrics,
   getLoadedXterm,
+  hasWebglRenderer,
   loadSearchAddon,
   loadXterm,
   peekInitialPtySize,
@@ -204,12 +205,18 @@ const THEME_ANSI: Record<string, Partial<ITheme>> = {
   },
 };
 
-function readXtermTheme(forceRefresh = false): ITheme {
+function readXtermThemeKey(): string {
   const root = document.documentElement;
   const themeId = root.getAttribute("data-theme") || "codex";
   const accentAttr = root.getAttribute("data-accent") || "";
   const styleAttr = root.getAttribute("style") || "";
-  const cacheKey = `${themeId}|${accentAttr}|${styleAttr}`;
+  return `${themeId}|${accentAttr}|${styleAttr}`;
+}
+
+function readXtermTheme(forceRefresh = false): ITheme {
+  const root = document.documentElement;
+  const themeId = root.getAttribute("data-theme") || "codex";
+  const cacheKey = readXtermThemeKey();
   if (!forceRefresh && cachedXtermTheme && cachedXtermThemeKey === cacheKey) {
     return cachedXtermTheme;
   }
@@ -363,6 +370,8 @@ function TerminalSlot(props: {
   let disconnectStreamFn: (() => void) | null = null;
   let ensureMountedFn: (() => void) | null = null;
   let syncSizeFn: ((immediate?: boolean) => void) | null = null;
+  let scheduleWebglAttachFn: (() => void) | null = null;
+  let cancelWebglAttachFn: (() => void) | null = null;
   const [streamDisconnected, setStreamDisconnected] = createSignal(false);
   const [sessionLost, setSessionLost] = createSignal(false);
 
@@ -509,6 +518,9 @@ function TerminalSlot(props: {
           initSentRows: number,
           cwInit: number,
           chInit: number,
+          reusedThemeKey?: string,
+          reusedHostW = 0,
+          reusedHostH = 0,
         ) => {
           const recordCellMetricsFromTerm = () => {
             try {
@@ -678,8 +690,11 @@ function TerminalSlot(props: {
           };
           props.onRegister(termId, handle);
 
+          let appliedThemeKey = reused ? (reusedThemeKey ?? "") : readXtermThemeKey();
           const syncXtermTheme = () => {
+            const nextKey = readXtermThemeKey();
             term.options.theme = readXtermTheme(true);
+            appliedThemeKey = nextKey;
             clearWebglRendererAtlas(termId);
             const nextFont = readTerminalFontPrefs();
             const fontChanged =
@@ -699,18 +714,72 @@ function TerminalSlot(props: {
           };
           const unsubXtermTheme = subscribeXtermThemeChange(syncXtermTheme);
           if (reused) {
-            term.options.theme = readXtermTheme();
-            term.options.cursorBlink = props.paneFocused && props.active && props.visible && !props.overviewMode;
+            const curThemeKey = readXtermThemeKey();
+            if (curThemeKey !== appliedThemeKey) {
+              term.options.theme = readXtermTheme();
+              appliedThemeKey = curThemeKey;
+            }
+            const wantBlink = props.paneFocused && props.active && props.visible && !props.overviewMode;
+            if (term.options.cursorBlink !== wantBlink) {
+              term.options.cursorBlink = wantBlink;
+            }
           }
 
           let lastSentCols = initSentCols;
           let lastSentRows = initSentRows;
-          let lastHostW = 0;
-          let lastHostH = 0;
+          let lastHostW = reused ? reusedHostW : 0;
+          let lastHostH = reused ? reusedHostH : 0;
           let fitRafId = 0;
           let roDebounceId = 0;
           let resizeTimerId = 0;
           let initTimerId = 0;
+          let webglTimerId = 0;
+          let webglIdleId = 0;
+
+          const cancelWebglAttach = () => {
+            if (webglTimerId) {
+              window.clearTimeout(webglTimerId);
+              webglTimerId = 0;
+            }
+            if (webglIdleId) {
+              const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+              if (typeof cic === "function") cic(webglIdleId);
+              webglIdleId = 0;
+            }
+          };
+
+          // Upgrade from DOM renderer to hardware-accelerated WebGL2 strictly off the open/paint critical path
+          // so first-ever WebGL2 context creation and glyph-atlas rasterization never freeze terminal open.
+          const scheduleWebglAttach = () => {
+            if (disposed || props.overviewMode || !props.visible) return;
+            if (hasWebglRenderer(termId)) {
+              touchWebglRenderer(termId);
+              return;
+            }
+            const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
+            if (!webglCtor) return;
+            if (webglTimerId || webglIdleId) return;
+            webglTimerId = window.setTimeout(() => {
+              webglTimerId = 0;
+              if (disposed || props.overviewMode || !props.visible || hasWebglRenderer(termId)) return;
+              const runUpgrade = () => {
+                webglIdleId = 0;
+                if (disposed || props.overviewMode || !props.visible || termInstance !== term) return;
+                const ctor = getLoadedXterm()?.WebglAddon ?? null;
+                if (ctor) attachWebglRenderer(termId, term, ctor);
+              };
+              const ric = (
+                window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }
+              ).requestIdleCallback;
+              if (typeof ric === "function") {
+                webglIdleId = ric(runUpgrade, { timeout: 600 });
+              } else {
+                runUpgrade();
+              }
+            }, 280);
+          };
+          scheduleWebglAttachFn = scheduleWebglAttach;
+          cancelWebglAttachFn = cancelWebglAttach;
 
           const sendPtyResize = (cols: number, rows: number, immediate: boolean) => {
             if (cols <= 0 || rows <= 0) return;
@@ -739,6 +808,19 @@ function TerminalSlot(props: {
             const cw = Math.round(hostRef.clientWidth);
             const ch = Math.round(hostRef.clientHeight);
             if (cw < 40 || ch < 40) return;
+            // Fast path: when reopening a stashed terminal into the exact same pixel dimensions,
+            // skip fit.proposeDimensions() + term.resize() to avoid any layout reflow.
+            if (
+              reused &&
+              cw === lastHostW &&
+              ch === lastHostH &&
+              term.cols >= 4 &&
+              term.rows >= 2 &&
+              term.cols === lastSentCols &&
+              term.rows === lastSentRows
+            ) {
+              return;
+            }
             lastHostW = cw;
             lastHostH = ch;
             try {
@@ -797,12 +879,17 @@ function TerminalSlot(props: {
             props.onExited();
           }
 
-          // Fit & focus against already-measured layout dimensions; if host was not yet sized, defer to RAF.
-          if (cwInit >= 40 && chInit >= 40) {
-            syncSize(true);
+          // Fit & focus: on fresh mount with already-estimated dimensions, paint immediately and verify
+          // fit on the next rAF to avoid a duplicate synchronous reflow right after term.open().
+          if (!reused && cwInit >= 40 && chInit >= 40) {
+            recordCellMetricsFromTerm();
             if (!disposed && props.paneFocused && props.active && props.visible && !props.overviewMode) {
               term.focus();
             }
+            fitRafId = requestAnimationFrame(() => {
+              fitRafId = 0;
+              syncSize(true);
+            });
           } else {
             fitRafId = requestAnimationFrame(() => {
               fitRafId = 0;
@@ -816,6 +903,7 @@ function TerminalSlot(props: {
               if (lastHostW === 0) syncSize(true);
             }, 120);
           }
+          scheduleWebglAttach();
 
           term.attachCustomKeyEventHandler((ev) => {
             if (isAltGraphOrComposing(ev)) return true;
@@ -870,6 +958,7 @@ function TerminalSlot(props: {
             if (roDebounceId) window.clearTimeout(roDebounceId);
             if (resizeTimerId) window.clearTimeout(resizeTimerId);
             if (initTimerId) window.clearTimeout(initTimerId);
+            cancelWebglAttach();
             pendingInput = "";
             pendingOut = "";
             pendingSearch = null;
@@ -878,8 +967,9 @@ function TerminalSlot(props: {
             disconnectStreamFn = null;
             ensureMountedFn = null;
             syncSizeFn = null;
+            scheduleWebglAttachFn = null;
+            cancelWebglAttachFn = null;
             props.onRegister(termId, null);
-            detachWebglRenderer(termId);
             fileLinkDisp.dispose();
             searchDisp?.dispose();
             unsubXtermTheme();
@@ -890,6 +980,8 @@ function TerminalSlot(props: {
             termInstance = null;
             searchInstance = null;
             if (!props.split.exited && !exitedInSession) {
+              // Keep WebGL2 renderer & glyph atlas warm inside the bounded 4-context LRU pool so
+              // reopening this terminal reattaches in <1ms with zero shader/atlas rebuild.
               term.options.cursorBlink = false;
               stashDetachedTerminal(termId, {
                 term,
@@ -898,6 +990,9 @@ function TerminalSlot(props: {
                 lastByteCursor,
                 lastSentCols,
                 lastSentRows,
+                themeKey: appliedThemeKey,
+                lastHostW,
+                lastHostH,
                 dispose: () => {
                   detachWebglRenderer(termId);
                   try {
@@ -909,6 +1004,7 @@ function TerminalSlot(props: {
                 },
               });
             } else {
+              detachWebglRenderer(termId);
               term.dispose();
               if (containerEl.parentNode) {
                 containerEl.parentNode.removeChild(containerEl);
@@ -921,7 +1017,6 @@ function TerminalSlot(props: {
           Terminal: XTerm,
           FitAddon: XFit,
           WebLinksAddon: XWebLinks,
-          WebglAddon: XWebgl,
         }: XtermRuntimeModules) => {
           if (disposed || !hostRef) return;
           const fontPrefs = readTerminalFontPrefs();
@@ -967,10 +1062,6 @@ function TerminalSlot(props: {
           term.loadAddon(fit);
           term.loadAddon(webLinks);
           term.open(containerEl);
-          // Attach hardware-accelerated WebGL2 renderer (falls back to DOM automatically on context loss or unsupported GPU).
-          if (!props.overviewMode) {
-            attachWebglRenderer(termId, term, XWebgl);
-          }
 
           wireTerm(
             term,
@@ -985,8 +1076,8 @@ function TerminalSlot(props: {
           );
         };
 
-        // Fast path: reattach an already-live detached XTerm instance on the next frame (or immediately)
-        // with zero XTerm construction, zero _measure() reflows, and zero scrollback replay.
+        // Fast path: reattach an already-live detached XTerm instance with zero XTerm construction,
+        // zero WebGL/atlas rebuild, zero _measure() reflows, and zero scrollback replay.
         const reused = cachedEntry ?? takeDetachedTerminal(termId);
         cachedEntry = null;
         if (reused) {
@@ -997,16 +1088,6 @@ function TerminalSlot(props: {
           const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
           const fontKey = `${fontPrefs.fontFamily}|${fontPrefs.fontSize}|${dpr}`;
           hostRef.replaceChildren(reused.containerEl);
-          // Re-enable WebGL2 renderer on the next frame after layout settles
-          const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
-          if (webglCtor && !props.overviewMode) {
-            mountRafId = requestAnimationFrame(() => {
-              mountRafId = 0;
-              if (!disposed && props.visible && !props.overviewMode) {
-                attachWebglRenderer(termId, reused.term, webglCtor);
-              }
-            });
-          }
           // Defer size/focus sync onto the next rAF so drawer/strip layout settles first with zero forced reflow.
           wireTerm(
             reused.term,
@@ -1018,6 +1099,9 @@ function TerminalSlot(props: {
             reused.lastSentRows,
             0,
             0,
+            reused.themeKey,
+            reused.lastHostW ?? 0,
+            reused.lastHostH ?? 0,
           );
           return;
         }
@@ -1066,6 +1150,8 @@ function TerminalSlot(props: {
           disconnectStreamFn = null;
           ensureMountedFn = null;
           syncSizeFn = null;
+          scheduleWebglAttachFn = null;
+          cancelWebglAttachFn = null;
           activeSub?.close();
           activeSub = null;
         }
@@ -1083,15 +1169,16 @@ function TerminalSlot(props: {
         ensureMountedFn?.();
         ensureStreamFn?.();
         if (termInstance) {
-          const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
-          if (webglCtor && !props.overviewMode) {
-            attachWebglRenderer(id, termInstance, webglCtor);
+          if (hasWebglRenderer(id)) {
+            touchWebglRenderer(id);
+          } else {
+            scheduleWebglAttachFn?.();
           }
           requestAnimationFrame(() => syncSizeFn?.(true));
         }
       } else {
+        cancelWebglAttachFn?.();
         disconnectStreamFn?.();
-        detachWebglRenderer(id);
       }
     },
   );
@@ -1104,11 +1191,10 @@ function TerminalSlot(props: {
       }
       if (shouldBlink && termInstance) {
         const id = props.split.info.id;
-        const webglCtor = getLoadedXterm()?.WebglAddon ?? null;
-        if (webglCtor) {
-          attachWebglRenderer(id, termInstance, webglCtor);
-        } else {
+        if (hasWebglRenderer(id)) {
           touchWebglRenderer(id);
+        } else {
+          scheduleWebglAttachFn?.();
         }
       }
       if (shouldBlink && termInstance && hostRef) {

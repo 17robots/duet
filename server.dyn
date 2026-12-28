@@ -3839,6 +3839,24 @@ fn api_terminals_create(response: *http.Response, request: *const http.Request, 
   }
 }
 
+fn api_terminals_prewarm(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  region {
+    req := json.unmarshal_bytes<CreateTerminalRequest>(request.body) catch (.{})
+    if req.ssh_target.len == 0 {
+      req_cwd_trim := strings.trim(req.cwd)
+      checked_cwd := resolve_terminal_cwd(req.cwd)
+      if req_cwd_trim.len == 0 || is_allowed_workspace_dir(app.eng, checked_cwd) {
+        cols := req.cols
+        if cols == 0 { cols = 100 }
+        rows := req.rows
+        if rows == 0 { rows = 30 }
+        schedule_warm_terminal_replenish(app.eng, checked_cwd, cols, rows)
+      }
+    }
+    try http.json(response, 200, `{"ok":true}`)
+  }
+}
+
 fn api_terminals_input(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     id := try http.param(request, "id")
@@ -4477,7 +4495,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
     g_audit_lock = sync.mutex()
     g_audit_cond = sync.condition()
 
-    routes: [249]http.Route<ServerApp> = [
+    routes: [250]http.Route<ServerApp> = [
       http.get<ServerApp>("/api/health", api_health),
       http.get<ServerApp>("/api/bootstrap", api_bootstrap),
       http.get<ServerApp>("/api/usage", api_usage_summary),
@@ -4643,6 +4661,7 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       http.get<ServerApp>("/api/stream", api_stream),
       http.get<ServerApp>("/api/terminals", api_terminals_list),
       http.post<ServerApp>("/api/terminals", api_terminals_create),
+      http.post<ServerApp>("/api/terminals/prewarm", api_terminals_prewarm),
       http.get<ServerApp>("/api/terminals/tail", api_terminals_tail),
       http.get<ServerApp>("/api/terminals/stream", api_terminals_stream_mux),
       http.get<ServerApp>("/api/terminals/:id/read", api_terminals_read),
@@ -4779,6 +4798,12 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       sync.lock(&eng.term_lock)
       eng.warm_pool_enabled = true
       sync.unlock(&eng.term_lock)
+      region prewarm_init {
+        init_cwd := resolve_terminal_cwd("")
+        if init_cwd.len > 0 {
+          schedule_warm_terminal_replenish(eng, init_cwd, 100, 30)
+        }
+      }
     }
 
     console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)
