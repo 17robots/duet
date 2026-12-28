@@ -225,6 +225,77 @@ describe("@duet/core stream", () => {
     expect(shallowRecordEquals({ x: 1 }, { x: 1 })).toBe(true);
     expect(shallowRecordEquals({ x: 1 }, { x: 2 })).toBe(false);
   });
+
+  test("applyBatchToDetail clears prior failed output/error on fresh step_started before applying retry chunks", () => {
+    const detail: RunDetailResponse = {
+      run: mkRun({ id: "r2", status: "failed", error: "boom", finished_at: 150, updated_at: 150 }),
+      steps: [
+        mkStep({
+          run_id: "r2",
+          step_id: "steer_1",
+          status: "failed",
+          output: "partial attempt 1",
+          error: "boom",
+          started_at: 100,
+          finished_at: 150,
+        }),
+      ],
+      events: [{ id: 10, run_id: "r2", step_id: "steer_1", kind: "step_failed", text: "boom", ts: 150 }],
+    };
+    const patched = applyBatchToDetail(detail, [
+      { id: 11, run_id: "r2", step_id: "steer_1", kind: "step_started", text: "Started Reply (attempt 2/2)", ts: 200 },
+      { id: 12, run_id: "r2", step_id: "steer_1", kind: "chunk", text: "fresh attempt 2", ts: 205 },
+    ]);
+    expect(patched).not.toBeNull();
+    expect(patched!.next.run.status).toBe("running");
+    expect(patched!.next.run.error).toBe("");
+    expect(patched!.next.run.finished_at).toBe(0);
+    expect(patched!.next.steps[0].status).toBe("running");
+    expect(patched!.next.steps[0].output).toBe("fresh attempt 2");
+    expect(patched!.next.steps[0].error).toBe("");
+    expect(patched!.next.steps[0].started_at).toBe(200);
+    expect(patched!.next.steps[0].finished_at).toBe(0);
+  });
+
+  test("applyBatchToDetail drops attempt-1 chunks buffered before an in-batch step_started retry", () => {
+    const detail: RunDetailResponse = {
+      run: mkRun({ id: "r3", status: "running", updated_at: 100 }),
+      steps: [
+        mkStep({
+          run_id: "r3",
+          step_id: "s1",
+          status: "running",
+          output: "old-prefix ",
+          started_at: 100,
+          finished_at: 0,
+        }),
+      ],
+      events: [{ id: 1, run_id: "r3", step_id: "s1", kind: "step_started", text: "attempt 1", ts: 100 }],
+    };
+
+    // Case 1: attempt-1 chunks + step_failed + fresh step_started + attempt-2 chunks in the same batch
+    const patched = applyBatchToDetail(detail, [
+      { id: 2, run_id: "r3", step_id: "s1", kind: "chunk", text: "attempt1-partA ", ts: 110 },
+      { id: 3, run_id: "r3", step_id: "s1", kind: "chunk", text: "attempt1-partB", ts: 120 },
+      { id: 4, run_id: "r3", step_id: "s1", kind: "step_failed", text: "transient error", ts: 130 },
+      { id: 5, run_id: "r3", step_id: "s1", kind: "step_started", text: "attempt 2", ts: 140 },
+      { id: 6, run_id: "r3", step_id: "s1", kind: "chunk", text: "attempt2-fresh", ts: 150 },
+    ]);
+    expect(patched).not.toBeNull();
+    expect(patched!.next.steps[0].output).toBe("attempt2-fresh");
+    expect(patched!.next.steps[0].status).toBe("running");
+    expect(patched!.next.steps[0].error).toBe("");
+    expect(patched!.next.steps[0].started_at).toBe(140);
+
+    // Case 2: attempt-1 chunks + fresh step_started with no attempt-2 chunks yet -> output must be empty
+    const patchedEmpty = applyBatchToDetail(detail, [
+      { id: 2, run_id: "r3", step_id: "s1", kind: "chunk", text: "attempt1-only", ts: 110 },
+      { id: 3, run_id: "r3", step_id: "s1", kind: "step_started", text: "attempt 2", ts: 140 },
+    ]);
+    expect(patchedEmpty).not.toBeNull();
+    expect(patchedEmpty!.next.steps[0].output).toBe("");
+    expect(patchedEmpty!.next.steps[0].started_at).toBe(140);
+  });
 });
 
 describe("@duet/core activity", () => {
@@ -460,6 +531,26 @@ describe("@duet/core api", () => {
     expect(seen).toEqual([
       { host: "host-a", path: "/api/runs/run%2F1/wake" },
       { host: "host-b", path: "/api/runs/run%2F2/wake" },
+    ]);
+  });
+
+  test("createCoreApi.prViewedSet sends optional head_sha when provided", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const client = createCoreApi(async <T>(path: string, opts?: CoreRequestOptions) => {
+      calls.push({ path, body: opts?.body ?? null });
+      return { ok: true, files: [] } as T;
+    });
+    await client.prViewedSet("42", "/repo", "src/a.ts", true);
+    await client.prViewedSet("42", "/repo", "src/b.ts", true, "deadbeef123");
+    expect(calls).toEqual([
+      {
+        path: "/api/prs/42/viewed",
+        body: { dir: "/repo", path: "src/a.ts", viewed: true },
+      },
+      {
+        path: "/api/prs/42/viewed",
+        body: { dir: "/repo", path: "src/b.ts", viewed: true, head_sha: "deadbeef123" },
+      },
     ]);
   });
 });
