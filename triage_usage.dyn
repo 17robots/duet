@@ -963,29 +963,42 @@ fn usage_round4(v: f64) f64 {
 }
 
 fn usage_rate_for(model: str, provider: str, custom_prices: []const UsageCustomPrice) UsageRateRes in region {
+  lookup_model := model
   for cp in custom_prices {
     if cp.model_id == model {
-      eff := cp
       if cp.map_to.len > 0 {
+        mapped_found := false
+        eff := cp
         for mp in custom_prices {
           if mp.model_id == cp.map_to {
             eff = mp
+            mapped_found = true
             break
           }
         }
+        if !mapped_found {
+          // Alias points to a built-in model tier: fall through to built-in lookup using cp.map_to.
+          lookup_model = cp.map_to
+          break
+        }
+        cr := eff.in_per_m * 0.1
+        if eff.cr_per_m >= 0.0 { cr = eff.cr_per_m }
+        cw := eff.in_per_m * 1.25
+        if eff.cw_per_m >= 0.0 { cw = eff.cw_per_m }
+        return .{ in_r: eff.in_per_m, out_r: eff.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
       }
-      cr := eff.in_per_m * 0.1
-      if eff.cr_per_m >= 0.0 {
-        cr = eff.cr_per_m
+      cr := cp.in_per_m * 0.1
+      if cp.cr_per_m >= 0.0 {
+        cr = cp.cr_per_m
       }
-      cw := eff.in_per_m * 1.25
-      if eff.cw_per_m >= 0.0 {
-        cw = eff.cw_per_m
+      cw := cp.in_per_m * 1.25
+      if cp.cw_per_m >= 0.0 {
+        cw = cp.cw_per_m
       }
-      return .{ in_r: eff.in_per_m, out_r: eff.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
+      return .{ in_r: cp.in_per_m, out_r: cp.out_per_m, cr_r: cr, cw_r: cw, known: true, is_custom: true }
     }
   }
-  ml := ascii_lower(model)
+  ml := ascii_lower(lookup_model)
   pl := ascii_lower(provider)
   if strings.contains(ml, "opus") || strings.contains(pl, "opus") {
     return .{ in_r: 15.0, out_r: 75.0, cr_r: 1.5, cw_r: 18.75, known: true, is_custom: false }
@@ -999,11 +1012,12 @@ fn usage_rate_for(model: str, provider: str, custom_prices: []const UsageCustomP
   if strings.contains(ml, "gpt-5") || strings.contains(pl, "gpt-5") || strings.contains(ml, "codex") || strings.contains(pl, "codex") {
     return .{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: true, is_custom: false }
   }
-  if strings.contains(ml, "gemini") || strings.contains(pl, "gemini") || strings.contains(ml, "antigravity") || strings.contains(pl, "antigravity") {
-    return .{ in_r: 1.25, out_r: 5.0, cr_r: 0.125, cw_r: 1.25, known: true, is_custom: false }
-  }
+  // Check "flash" before generic "gemini" so gemini-*-flash gets Flash pricing instead of Pro pricing.
   if strings.contains(ml, "flash") || strings.contains(pl, "flash") {
     return .{ in_r: 0.3, out_r: 1.2, cr_r: 0.03, cw_r: 0.3, known: true, is_custom: false }
+  }
+  if strings.contains(ml, "gemini") || strings.contains(pl, "gemini") || strings.contains(ml, "antigravity") || strings.contains(pl, "antigravity") {
+    return .{ in_r: 1.25, out_r: 5.0, cr_r: 0.125, cw_r: 1.25, known: true, is_custom: false }
   }
   return .{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: false, is_custom: false }
 }
@@ -1085,16 +1099,17 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
 
     p_runs := sq_prepare(
       eng.db,
-      `SELECT r.created_at, r.input_tokens, r.output_tokens, r.cost_micros,
+      `SELECT CASE WHEN r.updated_at > 0 THEN r.updated_at ELSE r.created_at END,
+              r.input_tokens, r.output_tokens, r.cost_micros,
               COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
               COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown'),
               COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
               r.resume_at, r.rate_limit_msg
-       FROM runs r WHERE r.created_at >= ?1`,
+       FROM runs r WHERE (CASE WHEN r.updated_at > 0 THEN r.updated_at ELSE r.created_at END) >= ?1 OR r.resume_at > ?2`,
     ) catch { return `{"ok":false}` }
     s_runs := p_runs.statement
     defer sqlite.finalize(&s_runs)
-    sqlite.query(&s_runs, query_since_ms) catch { return `{"ok":false}` }
+    sqlite.query(&s_runs, query_since_ms, now_ms) catch { return `{"ok":false}` }
     defer sqlite.done(&s_runs)
 
     for sqlite.next(&s_runs) catch false {
@@ -1837,7 +1852,7 @@ fn api_schedules_update(response: *http.Response, request: *const http.Request, 
     } else {
       wf = "quick"
     }
-    next_at := unix_ms() + mins * 60_000
+    next_at := compute_next_schedule_run_at(app.eng, stype, mins, req.weekdays, req.run_at, unix_ms())
     keep_secret: i64 = 0
     new_secret := req.webhook_secret
     if req.clear_webhook_secret {

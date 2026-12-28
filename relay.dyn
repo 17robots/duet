@@ -1310,7 +1310,6 @@ fn relay_proxy_machine_request(
       try send_api_error(response, 401, "Device authentication required for stream")
       return
     }
-    b64 := encode_base64(http.request_body_str(request))
 
     now_chk := unix_ms()
     sync.lock(&app.lock)
@@ -1379,7 +1378,9 @@ fn relay_proxy_machine_request(
       slot.content_type = #clone(ct)
       slot.auth_header = #clone(auth)
       slot.guest_token = #clone(guest_tok)
-      slot.body_b64 = #clone(b64)
+      // Encode directly into slot.req_mem so the outer proxy region isn't inflated by ~5.3 MiB
+      // while waiting for and decoding the response body.
+      slot.body_b64 = encode_base64(http.request_body_str(request))
     }
 
     sync.lock(&app.lock)
@@ -1707,7 +1708,8 @@ fn relay_serve_dynamic_http(
     if head_res.chunked && big_cap < used + 64 * KiB { big_cap = used + 64 * KiB }
     if big_cap > max_req_bytes { big_cap = max_req_bytes }
     keep := false
-    region req_big(label: "relay.large_req", limit: 6 * MiB) {
+    // 10 MiB covers geometric chunked-buffer doubling up to max_req_bytes (4 MiB) + framing overhead.
+    region req_big(label: "relay.large_req", limit: 10 * MiB) {
       big_buf: []u8
       big_used := used
       if big_used > max_req_bytes {
@@ -1881,7 +1883,7 @@ fn run_relay_server(host: str, port: u16, secret: str, web_dir: str) !io.IoErr i
     }
   }
   app := #alloc(RelayServerApp)
-  app.secret = secret
+  app.secret = clean_secret
   app.assets = assets
   app.has_assets = has_assets
   app.lock = sync.mutex()

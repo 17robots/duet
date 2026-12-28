@@ -2303,6 +2303,12 @@ fn run_openai_http_adapter(
   if !is_safe_probe_endpoint_url(prov.endpoint) {
     return .{ ok: false, error: "provider endpoint URL is invalid or targets a blocked metadata host" }
   }
+  ep_host: str = ""
+  ep_port: u16 = 0
+  ep_lit := false
+  if resolve_and_validate_endpoint_ip(prov.endpoint, true, true, &ep_host, &ep_port, &ep_lit).len == 0 {
+    return .{ ok: false, error: "provider endpoint URL resolved to a blocked metadata/link-local address" }
+  }
   if prov.api_key_env.len > 0 && !is_allowed_provider_api_key_env(prov.api_key_env) {
     return .{ ok: false, error: "provider api_key_env is not in the allowed LLM API key env allowlist" }
   }

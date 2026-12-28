@@ -178,6 +178,10 @@ fn api_git_file_diff(response: *http.Response, request: *const http.Request, app
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
+    if !is_safe_rel_path(rel) || is_sensitive_rel_path(rel) {
+      try send_api_error(response, 403, "access to sensitive file path is denied")
+      return
+    }
     diff := get_git_file_diff(dir, rel)
     try send_json_value<FileDiffResponse>(response, 200, .{ path: rel, diff: diff })
   }
@@ -263,7 +267,18 @@ fn api_prs_viewed_set(response: *http.Response, request: *const http.Request, ap
     dir := req.dir
     if dir.len == 0 { dir = "." }
     if req.path.len > 0 {
-      set_pr_file_viewed_db(app.eng, dir, number, req.path, req.viewed)
+      sha := strings.trim(req.head_sha)
+      if req.viewed && sha.len == 0 && is_allowed_workspace_dir(app.eng, dir) {
+        clean_num := normalize_pr_issue_num(number)
+        if clean_num.len > 0 {
+          gh_args: [7]str = ["pr", "view", clean_num, "--json", "headRefOid", "--jq", ".headRefOid"]
+          c_sha := gpi_run_gh(dir, gh_args[..], 8 * KiB, 6)
+          if c_sha.exit.code == 0 {
+            sha = strings.trim(c_sha.output)
+          }
+        }
+      }
+      set_pr_file_viewed_with_sha_db(app.eng, dir, number, req.path, req.viewed, sha)
     }
     files := list_pr_viewed_files_db(app.eng, dir, number)
     try send_json_value<PrViewedFilesResponse>(response, 200, .{

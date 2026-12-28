@@ -359,7 +359,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         return .{ ok: false, stderr: strings.format("clang failed: {}", err) }
       }
       return .{
-        ok: cap.exit.code == 0 && !cap.timed_out,
+        ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
         exit_code: cap.exit.code,
         timed_out: cap.timed_out,
         duration_ms: unix_ms() - start_ms,
@@ -371,7 +371,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
       return .{ ok: false, stderr: strings.format("clang failed: {}", err) }
     }
-    if c_cap.exit.code != 0 || c_cap.timed_out {
+    if c_cap.exit.code != 0 || c_cap.exit.signal != 0 || c_cap.timed_out {
       return .{
         ok: false,
         exit_code: c_cap.exit.code,
@@ -386,7 +386,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
       return .{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
     return .{
-      ok: r_cap.exit.code == 0 && !r_cap.timed_out,
+      ok: r_cap.exit.code == 0 && r_cap.exit.signal == 0 && !r_cap.timed_out,
       exit_code: r_cap.exit.code,
       timed_out: r_cap.timed_out,
       duration_ms: unix_ms() - start_ms,
@@ -402,7 +402,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
         return .{ ok: false, stderr: strings.format("rustc failed: {}", err) }
       }
       return .{
-        ok: cap.exit.code == 0 && !cap.timed_out,
+        ok: cap.exit.code == 0 && cap.exit.signal == 0 && !cap.timed_out,
         exit_code: cap.exit.code,
         timed_out: cap.timed_out,
         duration_ms: unix_ms() - start_ms,
@@ -414,7 +414,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
     c_cap := run_lab_sandboxed_cmd(exe, c_argv[..], abs_run_dir) catch err {
       return .{ ok: false, stderr: strings.format("rustc failed: {}", err) }
     }
-    if c_cap.exit.code != 0 || c_cap.timed_out {
+    if c_cap.exit.code != 0 || c_cap.exit.signal != 0 || c_cap.timed_out {
       return .{
         ok: false,
         exit_code: c_cap.exit.code,
@@ -429,7 +429,7 @@ fn execute_lab_snippet(eng: *Engine, req: LabRunRequest) LabRunResponse in regio
       return .{ ok: false, stderr: strings.format("exec failed: {}", err) }
     }
     return .{
-      ok: r_cap.exit.code == 0 && !r_cap.timed_out,
+      ok: r_cap.exit.code == 0 && r_cap.exit.signal == 0 && !r_cap.timed_out,
       exit_code: r_cap.exit.code,
       timed_out: r_cap.timed_out,
       duration_ms: unix_ms() - start_ms,

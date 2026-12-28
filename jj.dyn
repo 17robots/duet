@@ -547,6 +547,17 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
           latency_ms: unix_ms() - t0,
         }
       }
+      p_host: str = ""
+      p_port: u16 = 0
+      p_lit := false
+      if resolve_and_validate_endpoint_ip(probe_url, true, true, &p_host, &p_port, &p_lit).len == 0 {
+        return .{
+          ok: false,
+          status: "error",
+          detail: "endpoint URL resolved to a blocked metadata/link-local address",
+          latency_ms: unix_ms() - t0,
+        }
+      }
       hdrs: [1]http.Header
       hdr_cnt: usize = 0
       if conn.api_key_env.len > 0 {
@@ -615,6 +626,17 @@ fn probe_connection_live(conn: *const ConnectionRecord) ConnectionTestResponse i
           ok: false,
           status: "error",
           detail: "blocked unsafe or metadata MCP endpoint URL",
+          latency_ms: unix_ms() - t0,
+        }
+      }
+      m_host: str = ""
+      m_port: u16 = 0
+      m_lit := false
+      if resolve_and_validate_endpoint_ip(conn.endpoint, true, true, &m_host, &m_port, &m_lit).len == 0 {
+        return .{
+          ok: false,
+          status: "error",
+          detail: "MCP endpoint URL resolved to a blocked metadata/link-local address",
           latency_ms: unix_ms() - t0,
         }
       }

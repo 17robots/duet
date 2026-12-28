@@ -226,6 +226,7 @@ fn api_config_save(response: *http.Response, request: *const http.Request, app: 
         return
       }
     }
+    apply_runtime_config_overrides(app.eng, &new_cfg)
     eng_persist_config(app.eng, req.source, &new_cfg) catch err {
       try send_json_value<SaveConfigResponse>(response, 500, .{
         ok: false,
@@ -307,7 +308,7 @@ fn is_safe_project_root_dir(eng: *Engine, raw_dir: str) bool in region {
   d := strings.trim(raw_dir)
   if d.len == 0 { return false }
   canon := canonical_parent_path(d)
-  if canon.len == 0 || canon == "/" { return false }
+  if canon.len == 0 || canon == "/" || is_forbidden_system_dir(canon) { return false }
   blocked: [12]str = [
     "/etc", "/proc", "/sys", "/root", "/usr", "/var",
     "/dev", "/boot", "/bin", "/sbin", "/lib", "/lib64",
@@ -3353,7 +3354,7 @@ fn api_run_resume(response: *http.Response, request: *const http.Request, app: *
     } else {
       emit_event(app.eng, run_id, "", "rate_limit_resumed", "Manually resumed")
     }
-    spawn_run_coordinator(app.eng, run_id) catch {}
+    resume_run_if_stopped(app.eng, run_id)
     try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
@@ -3753,6 +3754,7 @@ fn api_step_approve(response: *http.Response, request: *const http.Request, app:
       return
     }
     emit_event(app.eng, run_id, step_id, "approved", "Approved by user")
+    resume_run_if_stopped(app.eng, run_id)
     try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
   }
 }
@@ -3776,16 +3778,37 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
     run_id := try http.param(request, "id")
     step_id := try http.param(request, "step")
     req := parse_note_request(http.request_body_str(request))
-    // If a stale local worker/subprocess is still alive for this step (e.g. after external DB status drift),
-    // terminate it and wait briefly for teardown so Retry never stacks duplicate agent processes.
-    if has_active_step_worker(app.eng, run_id, step_id) {
+    step_status := get_step_status_db(app.eng, run_id, step_id)
+    if step_status.len == 0 {
+      try send_api_error(response, 404, "step not found")
+      return
+    }
+    if step_status == "completed" {
+      try send_api_error(response, 409, "step already completed")
+      return
+    }
+    // Idempotent guard: a duplicate Retry click while already pending just ensures a coordinator is running.
+    if step_status == "pending" {
+      resume_run_if_stopped(app.eng, run_id)
+      try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: run_id })
+      return
+    }
+    // Never terminate a healthy actively-running step on an accidental double-click Retry.
+    if step_status == "running" {
+      if has_active_step_worker(app.eng, run_id, step_id) {
+        try send_api_error(response, 409, "step is already running; stop it before retrying")
+        return
+      }
+    } else if has_active_step_worker(app.eng, run_id, step_id) {
+      // A terminal/failed/cancelled step still has a lingering local worker (e.g. unwinding after Cancel or DB drift):
+      // request worker cancellation, terminate its child tree, and wait briefly so Retry never stacks duplicate processes.
       kill_step_children(app.eng, run_id, step_id)
       for _ in 0..30 {
         if !has_active_step_worker(app.eng, run_id, step_id) { break }
         time.sleep(50 * time.Millisecond)
       }
       if has_active_step_worker(app.eng, run_id, step_id) {
-        try send_api_error(response, 409, "step is still running; stop it before retrying")
+        try send_api_error(response, 409, "step is still stopping; wait a moment before retrying")
         return
       }
     }
@@ -3976,7 +3999,7 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
             idx := find_terminal_slot_locked(app.eng, tid)
             if idx < 0 {
               sync.unlock(&app.eng.term_lock)
-              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: 0 }) catch ""
+              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: 0, reason: "not_found" }) catch ""
               if encoded.len > 0 {
                 frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
                 io.write(writer, frame) catch { return }
@@ -4009,7 +4032,7 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
             if exited {
               code := slot.exit_code
               sync.unlock(&app.eng.term_lock)
-              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: code }) catch ""
+              encoded := json.marshal<TerminalMuxExitEvent>(.{ id: tid, code: code, reason: "exited" }) catch ""
               if encoded.len > 0 {
                 frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
                 io.write(writer, frame) catch { return }
@@ -4141,7 +4164,7 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
         idx := find_terminal_slot_locked(app.eng, id)
         if idx < 0 {
           sync.unlock(&app.eng.term_lock)
-          exit_frame := http.sse_event(frame_buf, "exit", "", `{"code":0}`) catch { return }
+          exit_frame := http.sse_event(frame_buf, "exit", "", `{"code":0,"reason":"not_found"}`) catch { return }
           io.write(writer, exit_frame) catch {}
           http.body_finish(&body) catch {}
           return
@@ -4173,8 +4196,8 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
         if slot.exited {
           code := slot.exit_code
           sync.unlock(&app.eng.term_lock)
-          encoded := json.marshal<TerminalExitEvent>(.{ code: code }) catch ""
-          if encoded.len == 0 { encoded = `{"code":0}` }
+          encoded := json.marshal<TerminalExitEvent>(.{ code: code, reason: "exited" }) catch ""
+          if encoded.len == 0 { encoded = `{"code":0,"reason":"exited"}` }
           frame := http.sse_event(frame_buf, "exit", "", encoded) catch { return }
           io.write(writer, frame) catch {}
           http.body_finish(&body) catch {}
@@ -4413,6 +4436,20 @@ fn cleanup_serve_pid_files(owns_db: bool, db_pid_path: str, is_default_db: bool,
       if cur_legacy == self_pid {
         fs.remove(".duet/serve.pid") catch {}
       }
+    }
+  }
+}
+
+fn control_session_token_path(port: u16) str in region {
+  return strings.format("{}/control-session-{}.token", duet_state_dir(), port)
+}
+
+fn cleanup_control_session_token(path: str, expected_tok: str) {
+  if path.len == 0 { return }
+  region {
+    cur := strings.trim(fs.read_text_bounded(path, 256) catch "")
+    if cur == expected_tok {
+      fs.remove(path) catch {}
     }
   }
 }
@@ -4726,9 +4763,18 @@ fn run_http_server(eng: *Engine, port: u16) !io.IoErr {
       }
     }
     defer cleanup_serve_pid_files(owns_db, db_pid_path, is_default_db, self_pid)
+    ctrl_tok_path := control_session_token_path(port)
+    ctrl_tok_val := strings.from_bytes(app.ui_session_token[..app.ui_session_len])
+    _ = write_private_text(ctrl_tok_path, ctrl_tok_val)
+    defer cleanup_control_session_token(ctrl_tok_path, ctrl_tok_val)
     if owns_db {
       start_scheduler_loop(eng)
       start_relay_tunnel(eng, port)
+    }
+    if process.environment_or("DUET_NO_WARM_PTY", "") != "1" {
+      sync.lock(&eng.term_lock)
+      eng.warm_pool_enabled = true
+      sync.unlock(&eng.term_lock)
     }
 
     console.println("duet listening on http://127.0.0.1:{} (Connect ready on 0.0.0.0:{})", port, port)

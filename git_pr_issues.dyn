@@ -624,6 +624,17 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
       try send_api_error(response, 403, "clone URL targets blocked loopback/private/metadata host")
       return
     }
+    if strings.starts_with(strings.ascii_lower(clean_clone_url), "http://") ||
+      strings.starts_with(strings.ascii_lower(clean_clone_url), "https://")
+    {
+      cl_host: str = ""
+      cl_port: u16 = 0
+      cl_lit := false
+      if resolve_and_validate_endpoint_ip(clean_clone_url, false, false, &cl_host, &cl_port, &cl_lit).len == 0 {
+        try send_api_error(response, 403, "clone URL resolved to blocked loopback/private/metadata IP")
+        return
+      }
+    }
 
     repo_slug := gpi_derive_repo_slug(clean_clone_url)
     ws_name := strings.trim(req.workspace_name)
@@ -691,7 +702,7 @@ fn api_git_clone(response: *http.Response, request: *const http.Request, _app: *
     if parent_dir.len > 0 {
       fs.make_directory_all(parent_dir) catch {}
     }
-    argv: [5]str = [git_bin, "clone", "--", clean_clone_url, abs_dest]
+    argv: [7]str = [git_bin, "-c", "http.followRedirects=false", "clone", "--", clean_clone_url, abs_dest]
     cap := run_lab_cmd_timeout(git_bin, argv[..], ".", 512 * KiB, 180) catch {
       try send_api_error(response, 500, "git clone failed")
       return
@@ -869,20 +880,44 @@ fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, a
     w := json.region_writer(512)
     json.object_begin(&w)
     if req.use_worktree {
-      a_fetch: [3]str = ["fetch", "origin", strings.format("pull/{}/head:{}", raw_num, br)]
-      _ = gpi_run_git(dir, a_fetch[..], 128 * KiB, 30)
-      wt := strings.format("{}/.duet/worktrees/{}", trim_trailing_slash(dir), br)
+      a_top: [2]str = ["rev-parse", "--show-toplevel"]
+      c_top := gpi_run_git(dir, a_top[..], 16 * KiB, 15)
+      repo_root := strings.trim(c_top.output)
+      if c_top.exit.code != 0 || repo_root.len == 0 {
+        repo_root = trim_trailing_slash(dir)
+      }
+      git_b := process.find_executable("git") catch ""
+      if git_b.len > 0 { ensure_duet_git_exclude(git_b, repo_root) }
+
+      a_fetch: [3]str = ["fetch", "origin", strings.format("pull/{}/head", raw_num)]
+      c_fetch := gpi_run_git(repo_root, a_fetch[..], 128 * KiB, 30)
+      if c_fetch.exit.code != 0 {
+        json.field(&w, "ok", false)
+        json.field(&w, "error", gpi_err_or_out(c_fetch.output, c_fetch.errors))
+        json.object_end(&w)
+        try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
+        return
+      }
+      wt := strings.format("{}/.duet/worktrees/{}", trim_trailing_slash(repo_root), br)
       fs.make_directory_all(diag_path_dirname(wt)) catch {}
       wt_meta := fs.metadata(wt) catch (.{})
       if !fs.is_directory(wt_meta) {
-        a_wt: [5]str = ["worktree", "add", "--", wt, br]
-        c_wt := gpi_run_git(dir, a_wt[..], 128 * KiB, 30)
+        a_wt: [7]str = ["worktree", "add", "-B", br, "--", wt, "FETCH_HEAD"]
+        c_wt := gpi_run_git(repo_root, a_wt[..], 128 * KiB, 30)
         if c_wt.exit.code != 0 {
           json.field(&w, "ok", false)
           json.field(&w, "error", gpi_err_or_out(c_wt.output, c_wt.errors))
           json.object_end(&w)
           try http.json(response, 200, json.finish(&w) catch `{"ok":false}`)
           return
+        }
+      } else {
+        // Update existing PR worktree cleanly to the newly fetched PR head if working tree is clean.
+        a_st: [2]str = ["status", "--porcelain"]
+        c_st := gpi_run_git(wt, a_st[..], 32 * KiB, 10)
+        if strings.trim(c_st.output).len == 0 {
+          a_rst: [3]str = ["reset", "--hard", "FETCH_HEAD"]
+          _ = gpi_run_git(wt, a_rst[..], 64 * KiB, 20)
         }
       }
       abs_wt := canonical_path(wt)
@@ -2380,6 +2415,19 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
       return
     }
     if req.action == "link" {
+      clean_run_id := strings.trim(req.run_id)
+      if clean_run_id.len == 0 {
+        try send_api_error(response, 400, "run_id is required to link an issue")
+        return
+      }
+      issue_key := normalize_pr_issue_num(req.number)
+      if issue_key.len == 0 {
+        issue_key = strings.trim(req.number)
+      }
+      if issue_key.len == 0 {
+        try send_api_error(response, 400, "issue number/key is required")
+        return
+      }
       now := unix_ms()
       sqlite.checkout(&app.eng.db_gate)
       prep := sq_prepare(
@@ -2393,10 +2441,10 @@ fn api_issues_mutate(response: *http.Response, request: *const http.Request, app
         return
       }
       stmt := prep.statement
-      sqlite.run(&stmt, req.run_id, req.number, req.url, req.title, now) catch {}
+      sqlite.run(&stmt, clean_run_id, issue_key, req.url, req.title, now) catch {}
       sqlite.finalize(&stmt)
       sqlite.checkin(&app.eng.db_gate)
-      try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.run_id })
+      try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: clean_run_id })
       return
     }
     dir := ""

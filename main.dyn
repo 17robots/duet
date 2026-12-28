@@ -1593,8 +1593,33 @@ fn cmd_pair(
     pair_url := strings.format("{}/api/connect/pair", trim_trailing_slash(eff_url))
     pool := http.ClientPool{ timeout_ns: 3 * time.Second }
     defer http.pool_close(&pool)
-    hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
-    resp := http.client_fetch(&pool, pair_url, "POST", hdrs[..], "{}", 0) catch (.{})
+    // Extract port from local loopback URL so we can authenticate with the running server's 0600 control token.
+    ctrl_tok := ""
+    if is_loopback_origin(eff_url) || strings.starts_with(eff_url, "http://127.0.0.1:") || strings.starts_with(eff_url, "http://localhost:") {
+      target_port: u16 = 4321
+      if port_override > 0 && !url_explicit {
+        target_port = port_override
+      } else {
+        colon_idx := strings.find_last_byte(eff_url, ':') catch eff_url.len
+        if colon_idx < eff_url.len {
+          p_str := eff_url[colon_idx + 1..]
+          slash_idx := strings.find_byte(p_str, '/') catch p_str.len
+          parsed_p := parse.value<u16>(p_str[..slash_idx]) catch 0
+          if parsed_p > 0 { target_port = parsed_p }
+        }
+      }
+      tok_path := control_session_token_path(target_port)
+      ctrl_tok = strings.trim(fs.read_text_bounded(tok_path, 256) catch "")
+    }
+    hdrs: [2]http.Header
+    hcnt: usize = 0
+    hdrs[hcnt] = .{ name: "Content-Type", value: "application/json" }
+    hcnt += 1
+    if ctrl_tok.len > 0 {
+      hdrs[hcnt] = .{ name: "X-Duet-UI-Session", value: ctrl_tok }
+      hcnt += 1
+    }
+    resp := http.client_fetch(&pool, pair_url, "POST", hdrs[..hcnt], "{}", 0) catch (.{})
     if resp.status >= 200 && resp.status < 300 && resp.body.len > 0 {
       parsed := json.unmarshal_bytes<ActivePairingCode>(resp.body) catch (.{})
       if parsed.code.len > 0 {

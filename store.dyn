@@ -75,6 +75,7 @@ nocopy struct StepWorkerSlot {
   starting: bool,
   done: bool,
   needs_join: bool,
+  cancel_requested: bool,
   eng: *Engine,
   run_id: [64]u8,
   run_id_len: usize,
@@ -170,6 +171,7 @@ nocopy struct Engine {
   settings_cache: JsonCache,
   settings_cache_len: atomic.AtomicU64,
   settings_cache_at: i64,
+  settings_gen: u64,
   usage_lock: sync.Mutex,
   usage_cache: JsonCache,
   usage_cache_len: atomic.AtomicU64,
@@ -195,6 +197,12 @@ nocopy struct Engine {
   term_cond: sync.Condition,
   term_seq: u64,
   terminals: [MaxTerminals]TerminalSlot,
+  warm_pool_enabled: bool,
+  warm_starting: bool,
+  warm_spawning: bool,
+  warm_needs_join: bool,
+  warm_args: WarmTermArgs,
+  warm_thread_mem: ThreadMem,
   thought_lock: sync.Mutex,
   thought_bufs: [MaxThoughtBufs]ThoughtBufSlot,
   pending_thought_count: atomic.AtomicU64,
@@ -1302,10 +1310,15 @@ fn init_engine_with_opts(
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_status_resume ON runs(status, resume_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_updated_at ON runs(updated_at);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_resume_at ON runs(resume_at) WHERE resume_at > 0;", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_archived_vault ON runs(archived, vault_archived_at);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_thread_group ON runs(thread_group_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_order ON run_steps(run_id, started_at, seq);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_seq ON run_steps(run_id, seq);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_schedule_deliveries_sched ON schedule_deliveries(schedule_id, created_at DESC);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_thread_issue_links_key ON thread_issue_links(issue_key);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_workflow_questions_status ON workflow_questions(status, created_at DESC);", schema_buf[..]) catch {}
   // O(1) runs ETag generation table + triggers (updated atomically on every INSERT/UPDATE/DELETE to runs).
   sq_execute(db, "CREATE TABLE IF NOT EXISTS runs_etag_meta (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL DEFAULT 1);", schema_buf[..]) catch {}
   sq_execute(db, "INSERT OR IGNORE INTO runs_etag_meta (id, gen) VALUES (1, 1);", schema_buf[..]) catch {}
@@ -1365,6 +1378,9 @@ fn init_engine_with_opts(
   eng.term_lock = sync.mutex()
   eng.term_cond = sync.condition()
   eng.term_seq = 0
+  eng.warm_pool_enabled = false
+  eng.warm_spawning = false
+  eng.warm_needs_join = false
   eng.thought_lock = sync.mutex()
   atomic.store_u64(&eng.pending_thought_count, 0, atomic.Release)
   eng.sched_lock = sync.mutex()
@@ -1600,7 +1616,10 @@ fn has_active_coordinator(eng: *Engine, run_id: str) bool {
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   for *slot in eng.coordinators[..] {
-    if (slot.active || slot.starting) && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
+    // Only treat slot.active as a live coordinator (spawn_run_coordinator sets active=true before
+    // unlocking, whereas detached_run_entry clears active=false while holding starting=true during
+    // its Dekker teardown check — treating starting as active causes lost wakeups).
+    if slot.active && strings.from_bytes(slot.run_id_buf[..slot.run_id_len]) == run_id {
       return true
     }
   }
@@ -1659,6 +1678,26 @@ fn has_active_step_worker(eng: *Engine, run_id: str, step_id: str) bool {
     }
   }
   return false
+}
+
+fn request_cancel_step_worker(eng: *Engine, run_id: str, step_id: str) {
+  sync.lock(&eng.worker_lock)
+  defer sync.unlock(&eng.worker_lock)
+  for *slot in eng.step_workers[..] {
+    if !(slot.active || slot.starting) { continue }
+    if strings.from_bytes(slot.run_id[..slot.run_id_len]) != run_id { continue }
+    if step_id.len == 0 || strings.from_bytes(slot.step_id[..slot.step_id_len]) == step_id {
+      slot.cancel_requested = true
+    }
+  }
+}
+
+fn is_step_worker_cancelled(slot: *StepWorkerSlot) bool {
+  eng := slot.eng
+  if eng == nil { return slot.cancel_requested }
+  sync.lock(&eng.worker_lock)
+  defer sync.unlock(&eng.worker_lock)
+  return slot.cancel_requested
 }
 
 fn fail_orphaned_run_steps(eng: *Engine, run_id: str, err_text: str) {
@@ -1731,6 +1770,7 @@ fn unregister_child(eng: *Engine, child: *process.Child) {
 }
 
 fn kill_run_children(eng: *Engine, run_id: str) {
+  request_cancel_step_worker(eng, run_id, "")
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   for *slot in eng.children[..] {
@@ -1743,6 +1783,7 @@ fn kill_run_children(eng: *Engine, run_id: str) {
 }
 
 fn kill_step_children(eng: *Engine, run_id: str, step_id: str) {
+  request_cancel_step_worker(eng, run_id, step_id)
   sync.lock(&eng.lock)
   defer sync.unlock(&eng.lock)
   for *slot in eng.children[..] {
@@ -2563,9 +2604,46 @@ fn update_run_options(eng: *Engine, run_id: str, effort: str, mode: str) {
   sqlite.run(&stmt, effort, mode, run_id) catch {}
 }
 
-fn approve_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
+fn prune_step_chunk_events(eng: *Engine, run_id: str, step_id: str) {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+  acq := eng_stmt_acquire(
+    eng,
+    StmtCleanStepChunks,
+    "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
+  ) catch { return }
+  sqlite.run(&acq.stmt, run_id, step_id) catch {}
+  eng_stmt_release(eng, &acq)
+}
+
+fn get_step_status_db(eng: *Engine, run_id: str, step_id: str) str in region {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(
+    eng.db,
+    "SELECT status FROM run_steps WHERE run_id = ?1 AND step_id = ?2 LIMIT 1",
+  ) catch { return "" }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  if sqlite.first(&stmt, run_id, step_id) catch false {
+    return sq_text(&stmt, 0)
+  }
+  return ""
+}
+
+fn approve_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
+  now := unix_ms()
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  p_chk := sq_prepare(
+    eng.db,
+    "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id = ?2 AND status = 'waiting_approval' LIMIT 1",
+  ) catch { return false }
+  s_chk := p_chk.statement
+  found := sqlite.first(&s_chk, run_id, step_id) catch false
+  sqlite.finalize(&s_chk)
+  if !found { return false }
+
   if note.len > 0 {
     prep := sq_prepare(
       eng.db,
@@ -2583,6 +2661,15 @@ fn approve_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
     defer sqlite.finalize(&stmt)
     sqlite.run(&stmt, run_id, step_id) catch { return false }
   }
+  p_run := sq_prepare(
+    eng.db,
+    "UPDATE runs SET status = 'running', archived = 0, updated_at = ?1 WHERE id = ?2 AND status != 'cancelled'",
+  ) catch (.{})
+  if p_run.statement.handle != nil {
+    s_run := p_run.statement
+    sqlite.run(&s_run, now, run_id) catch {}
+    sqlite.finalize(&s_run)
+  }
   notify_events(eng)
   return true
 }
@@ -2593,6 +2680,15 @@ fn reject_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
   now := unix_ms()
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+  p_chk := sq_prepare(
+    eng.db,
+    "SELECT 1 FROM run_steps WHERE run_id = ?1 AND step_id = ?2 AND status = 'waiting_approval' LIMIT 1",
+  ) catch { return false }
+  s_chk := p_chk.statement
+  found := sqlite.first(&s_chk, run_id, step_id) catch false
+  sqlite.finalize(&s_chk)
+  if !found { return false }
+
   prep := sq_prepare(
     eng.db,
     "UPDATE run_steps SET status = 'rejected', error = ?1, finished_at = ?2 WHERE run_id = ?3 AND step_id = ?4 AND status = 'waiting_approval'",
@@ -2605,8 +2701,30 @@ fn reject_step_db(eng: *Engine, run_id: str, step_id: str, note: str) bool {
 }
 
 fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool {
+  now := unix_ms()
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+
+  // Verify the step exists and inspect its sequence so downstream skipped steps can be re-queued atomically.
+  p_chk := sq_prepare(
+    eng.db,
+    "SELECT status, seq FROM run_steps WHERE run_id = ?1 AND step_id = ?2 LIMIT 1",
+  ) catch { return false }
+  s_chk := p_chk.statement
+  found := false
+  cur_seq: i64 = 0
+  region chk_scratch {
+    if sqlite.first(&s_chk, run_id, step_id) catch false {
+      cur_status := sq_text(&s_chk, 0)
+      cur_seq = sqlite.integer(&s_chk, 1)
+      if cur_status != "completed" {
+        found = true
+      }
+    }
+  }
+  sqlite.finalize(&s_chk)
+  if !found { return false }
+
   if note.len > 0 {
     prep := sq_prepare(
       eng.db,
@@ -2624,6 +2742,41 @@ fn reset_step_for_retry(eng: *Engine, run_id: str, step_id: str, note: str) bool
     defer sqlite.finalize(&stmt)
     sqlite.run(&stmt, run_id, step_id) catch { return false }
   }
+
+  // Re-queue downstream steps that were skipped because this upstream step previously failed/cancelled.
+  p_skip := sq_prepare(
+    eng.db,
+    "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0 WHERE run_id = ?1 AND status = 'skipped' AND seq > ?2",
+  ) catch (.{})
+  if p_skip.statement.handle != nil {
+    s_skip := p_skip.statement
+    sqlite.run(&s_skip, run_id, cur_seq) catch {}
+    sqlite.finalize(&s_skip)
+  }
+
+  // Prune any leftover streaming chunk events from the failed/cancelled attempt before the new attempt starts.
+  p_clean := sq_prepare(
+    eng.db,
+    "DELETE FROM events WHERE run_id = ?1 AND step_id = ?2 AND kind = 'chunk'",
+  ) catch (.{})
+  if p_clean.statement.handle != nil {
+    s_clean := p_clean.statement
+    sqlite.run(&s_clean, run_id, step_id) catch {}
+    sqlite.finalize(&s_clean)
+  }
+
+  // Atomically revive the parent run BEFORE broadcasting notify_events so an active coordinator
+  // never observes stale status='cancelled' and immediately re-cancels the retried step.
+  p_run := sq_prepare(
+    eng.db,
+    "UPDATE runs SET status = 'running', error = '', resume_at = 0, rate_limit_msg = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
+  ) catch (.{})
+  if p_run.statement.handle != nil {
+    s_run := p_run.statement
+    sqlite.run(&s_run, now, run_id) catch {}
+    sqlite.finalize(&s_run)
+  }
+
   notify_events(eng)
   return true
 }
@@ -2636,6 +2789,15 @@ fn set_run_session_id(eng: *Engine, run_id: str, session_id: str) {
   stmt := prep.statement
   defer sqlite.finalize(&stmt)
   sqlite.run(&stmt, session_id, run_id) catch {}
+}
+
+fn clear_run_session_id(eng: *Engine, run_id: str) {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  prep := sq_prepare(eng.db, "UPDATE runs SET session_id = '' WHERE id = ?1") catch { return }
+  stmt := prep.statement
+  defer sqlite.finalize(&stmt)
+  sqlite.run(&stmt, run_id) catch {}
 }
 
 fn is_run_vault_archived(eng: *Engine, run_id: str) bool {
@@ -2831,7 +2993,7 @@ fn append_steer_step(eng: *Engine, run_id: str, note: str, provider: str, model:
 
   prep_upd := sq_prepare(
     eng.db,
-    "UPDATE runs SET status = 'running', archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
+    "UPDATE runs SET status = 'running', error = '', resume_at = 0, rate_limit_msg = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
   ) catch (.{})
   if prep_upd.statement.handle != nil {
     stmt_upd := prep_upd.statement
@@ -3594,6 +3756,8 @@ fn get_events_after(eng: *Engine, after_id: i64, limit: i64) []EventRecord in re
 }
 
 fn is_run_cancelled(eng: *Engine, run_id: str) bool {
+  // Unattached AI helper calls (diff audit, commit message, compaction) pass empty run_id.
+  if run_id.len == 0 { return false }
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   acq := eng_stmt_acquire(eng, StmtIsRunCancelled, "SELECT status FROM runs WHERE id = ?1") catch { return false }
@@ -3708,38 +3872,193 @@ fn create_schedule_db(eng: *Engine, req: *const CreateScheduleRequest) ScheduleR
   }
 }
 
+fn schedule_weekday_matches(weekdays: str, dow: i64) bool in region {
+  trimmed := strings.trim(weekdays)
+  if trimmed.len == 0 { return true }
+  low := strings.ascii_lower(trimmed)
+  // SQLite strftime('%w', ...) returns 0=Sunday .. 6=Saturday
+  case dow {
+    0 => return strings.contains(low, "su") || strings.contains(low, "sun") || strings.contains(low, "0")
+    1 => return strings.contains(low, "mo") || strings.contains(low, "mon") || strings.contains(low, "1")
+    2 => return strings.contains(low, "tu") || strings.contains(low, "tue") || strings.contains(low, "2")
+    3 => return strings.contains(low, "we") || strings.contains(low, "wed") || strings.contains(low, "3")
+    4 => return strings.contains(low, "th") || strings.contains(low, "thu") || strings.contains(low, "4")
+    5 => return strings.contains(low, "fr") || strings.contains(low, "fri") || strings.contains(low, "5")
+    6 => return strings.contains(low, "sa") || strings.contains(low, "sat") || strings.contains(low, "6")
+    _ => return true
+  }
+}
+
+struct ParsedHhMm {
+  hour: i64,
+  minute: i64,
+  ok: bool,
+}
+
+fn parse_hhmm_valid(s: str) ParsedHhMm {
+  t := strings.trim(s)
+  colon := strings.find_byte(t, ':') catch { return .{ hour: 9, minute: 0, ok: false } }
+  hh := parse.value<i64>(strings.trim(t[..colon])) catch -1
+  rest := strings.trim(t[colon + 1..])
+  if rest.len > 2 { rest = rest[..2] }
+  mm := parse.value<i64>(rest) catch -1
+  if hh < 0 || hh > 23 || mm < 0 || mm > 59 { return .{ hour: 9, minute: 0, ok: false } }
+  return .{ hour: hh, minute: mm, ok: true }
+}
+
+// Computes the next firing timestamp (Unix ms) honoring schedule_type ("interval"|"time"|"daily_time"|"once"|"webhook"),
+// weekdays ("Su,Mo,Tu,We,Th,Fr,Sa"), and run_at ("HH:MM" for time/daily_time or ISO/local datetime for once).
+// Caller MUST NOT hold eng.db_gate.
+fn compute_next_schedule_run_at(
+  eng: *Engine,
+  schedule_type: str,
+  interval_mins: i64,
+  weekdays: str,
+  run_at: str,
+  now_ms: i64,
+) i64 in region {
+  mins := interval_mins
+  if mins < 1 { mins = 60 }
+  stype := strings.trim(schedule_type)
+  if stype == "webhook" { return 0 }
+  if stype == "once" {
+    ra := strings.trim(run_at)
+    if ra.len > 0 {
+      // Accept numeric epoch seconds or milliseconds directly.
+      all_digits := true
+      for i in 0..ra.len {
+        if ra[i] < '0' || ra[i] > '9' {
+          all_digits = false
+          break
+        }
+      }
+      if all_digits {
+        v := parse.value<i64>(ra) catch 0
+        if v > 0 {
+          if v < 10_000_000_000 { return v * 1000 }
+          return v
+        }
+      }
+      // Parse ISO/local datetime via SQLite (interpret naive "YYYY-MM-DDTHH:MM" as local time, or with Z/offset as UTC).
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      has_tz := strings.ends_with(ra, "Z") || strings.ends_with(ra, "z") ||
+        (ra.len >= 19 && (ra[ra.len - 6] == '+' || ra[ra.len - 6] == '-'))
+      sql := ""
+      if has_tz {
+        sql = "SELECT CAST(strftime('%s', replace(?1, 'T', ' ')) AS INTEGER)"
+      } else {
+        sql = "SELECT CAST(strftime('%s', replace(?1, 'T', ' '), 'utc') AS INTEGER)"
+      }
+      prep := sq_prepare(eng.db, sql) catch { return now_ms + mins * 60_000 }
+      stmt := prep.statement
+      defer sqlite.finalize(&stmt)
+      if sqlite.first(&stmt, ra) catch false {
+        sec := sqlite.integer(&stmt, 0)
+        if sec > 0 { return sec * 1000 }
+      }
+    }
+    return now_ms + mins * 60_000
+  }
+  if stype == "time" || stype == "daily_time" {
+    hm := parse_hhmm_valid(run_at)
+    hh := hm.hour
+    mm := hm.minute
+    if !hm.ok {
+      hh = 9
+      mm = 0
+    }
+    hh_s := strings.format("{}", hh)
+    if hh < 10 { hh_s = strings.format("0{}", hh) }
+    mm_s := strings.format("{}", mm)
+    if mm < 10 { mm_s = strings.format("0{}", mm) }
+    hhmm := strings.format("{}:{}:00", hh_s, mm_s)
+    now_sec := now_ms / 1000
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      `SELECT
+         CAST(strftime('%s', date(?1, 'unixepoch', 'localtime', ?2) || ' ' || ?3, 'utc') AS INTEGER),
+         CAST(strftime('%w', date(?1, 'unixepoch', 'localtime', ?2)) AS INTEGER)`,
+    ) catch { return now_ms + mins * 60_000 }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    for d in 0..8 {
+      cand_ms: i64 = 0
+      region scratch {
+        day_mod := strings.format("+{} days", d)
+        if sqlite.first(&stmt, now_sec, day_mod, hhmm) catch false {
+          cand_sec := sqlite.integer(&stmt, 0)
+          dow := sqlite.integer(&stmt, 1)
+          sqlite.done(&stmt)
+          if cand_sec * 1000 > now_ms && schedule_weekday_matches(weekdays, dow) {
+            cand_ms = cand_sec * 1000
+          }
+        } else {
+          sqlite.done(&stmt)
+        }
+      }
+      if cand_ms > 0 { return cand_ms }
+    }
+    return now_ms + 24 * 60 * 60_000
+  }
+  return now_ms + mins * 60_000
+}
+
+fn get_schedule_by_id(eng: *Engine, id: str) ScheduleRecord!io.IoErr in region {
+  all := list_schedules(eng)
+  for s in all {
+    if s.id == id { return s }
+  }
+  fail .NotFound
+}
+
 fn toggle_schedule_db(eng: *Engine, id: str) bool {
-  now := unix_ms()
-  sqlite.checkout(&eng.db_gate)
-  defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(
-    eng.db,
-    "UPDATE schedules SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END, next_run_at = ?1 + interval_mins * 60000 WHERE id = ?2",
-  ) catch { return false }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.run(&stmt, now, id) catch { return false }
-  return true
+  region {
+    now := unix_ms()
+    cur := get_schedule_by_id(eng, id) catch { return false }
+    next_en := !cur.enabled
+    next_at := cur.next_run_at
+    if next_en {
+      next_at = compute_next_schedule_run_at(eng, cur.schedule_type, cur.interval_mins, cur.weekdays, cur.run_at, now)
+    }
+    en_int: i64 = 0
+    if next_en { en_int = 1 }
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      "UPDATE schedules SET enabled = ?1, next_run_at = ?2 WHERE id = ?3",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, en_int, next_at, id) catch { return false }
+    return true
+  }
 }
 
 fn set_schedule_enabled_db(eng: *Engine, id: str, enabled: bool) bool {
-  now := unix_ms()
-  sqlite.checkout(&eng.db_gate)
-  defer sqlite.checkin(&eng.db_gate)
-  en_int: i64
-  if enabled {
-    en_int = 1
-  } else {
-    en_int = 0
+  region {
+    now := unix_ms()
+    cur := get_schedule_by_id(eng, id) catch { return false }
+    next_at := cur.next_run_at
+    if enabled {
+      next_at = compute_next_schedule_run_at(eng, cur.schedule_type, cur.interval_mins, cur.weekdays, cur.run_at, now)
+    }
+    en_int: i64 = 0
+    if enabled { en_int = 1 }
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      "UPDATE schedules SET enabled = ?1, next_run_at = ?2 WHERE id = ?3",
+    ) catch { return false }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, en_int, next_at, id) catch { return false }
+    return true
   }
-  prep := sq_prepare(
-    eng.db,
-    "UPDATE schedules SET enabled = ?1, next_run_at = CASE WHEN ?1 = 1 THEN ?2 + interval_mins * 60000 ELSE next_run_at END WHERE id = ?3",
-  ) catch { return false }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.run(&stmt, en_int, now, id) catch { return false }
-  return true
 }
 
 fn mark_schedule_once_triggered(eng: *Engine, id: str) {
@@ -3756,19 +4075,22 @@ fn mark_schedule_once_triggered(eng: *Engine, id: str) {
 }
 
 fn mark_schedule_triggered(eng: *Engine, id: str, interval_mins: i64) {
-  now := unix_ms()
-  mins := interval_mins
-  if mins < 1 { mins = 60 }
-  next_at := now + mins * 60 * 1000
-  sqlite.checkout(&eng.db_gate)
-  defer sqlite.checkin(&eng.db_gate)
-  prep := sq_prepare(
-    eng.db,
-    "UPDATE schedules SET last_run_at = ?1, next_run_at = ?2 WHERE id = ?3",
-  ) catch { return }
-  stmt := prep.statement
-  defer sqlite.finalize(&stmt)
-  sqlite.run(&stmt, now, next_at, id) catch {}
+  region {
+    now := unix_ms()
+    cur := get_schedule_by_id(eng, id) catch (.{ interval_mins: interval_mins, schedule_type: "interval" })
+    eff_mins := cur.interval_mins
+    if eff_mins < 1 { eff_mins = interval_mins }
+    next_at := compute_next_schedule_run_at(eng, cur.schedule_type, eff_mins, cur.weekdays, cur.run_at, now)
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    prep := sq_prepare(
+      eng.db,
+      "UPDATE schedules SET last_run_at = ?1, next_run_at = ?2 WHERE id = ?3",
+    ) catch { return }
+    stmt := prep.statement
+    defer sqlite.finalize(&stmt)
+    sqlite.run(&stmt, now, next_at, id) catch {}
+  }
 }
 
 fn delete_schedule_db(eng: *Engine, id: str) bool {
@@ -3990,10 +4312,29 @@ fn get_setting_raw(eng: *Engine, key: str, fallback: str) str in region {
 
 fn invalidate_app_settings_cache(eng: *Engine) {
   sync.lock(&eng.settings_lock)
+  eng.settings_gen += 1
   eng.settings_cache_at = 0
   eng.settings_cache.json = ""
   atomic.store_u64(&eng.settings_cache_len, 0, atomic.Release)
   sync.unlock(&eng.settings_lock)
+}
+
+fn store_app_settings_cache_if_gen(eng: *Engine, encoded: str, expected_gen: u64) {
+  next: JsonCache
+  in next.mem {
+    next.json = #clone(encoded)
+  }
+  ts := unix_ms()
+  old: JsonCache
+  sync.lock(&eng.settings_lock)
+  if eng.settings_gen == expected_gen {
+    old = #take(&eng.settings_cache)
+    eng.settings_cache = #take(&next)
+    eng.settings_cache_at = ts
+    atomic.store_u64(&eng.settings_cache_len, encoded.len, atomic.Release)
+  }
+  sync.unlock(&eng.settings_lock)
+  _ = old.json.len
 }
 
 fn set_setting_raw(eng: *Engine, key: str, value: str) {
@@ -4051,6 +4392,9 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
     parsed := json.unmarshal<AppSettings>(cached_json) catch (.{})
     if parsed.vcs_preferred.len > 0 || parsed.permission_policy.len > 0 { return parsed }
   }
+  sync.lock(&eng.settings_lock)
+  read_gen := eng.settings_gen
+  sync.unlock(&eng.settings_lock)
   out := default_app_settings()
   sqlite.checkout(&eng.db_gate)
   prep := sq_prepare(eng.db, "SELECT key, value FROM app_settings") catch {
@@ -4099,7 +4443,7 @@ fn load_app_settings_fast(eng: *Engine) AppSettings in region {
 
   encoded := json.marshal<AppSettings>(out) catch ""
   if encoded.len > 0 {
-    json_cache_store(&eng.settings_lock, &eng.settings_cache, &eng.settings_cache_len, &eng.settings_cache_at, encoded)
+    store_app_settings_cache_if_gen(eng, encoded, read_gen)
   }
   return out
 }
@@ -4309,9 +4653,15 @@ fn clear_run_rate_limit(eng: *Engine, run_id: str, new_provider: str, new_model:
   now := unix_ms()
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
+  p_chk := sq_prepare(eng.db, "SELECT 1 FROM runs WHERE id = ?1 LIMIT 1") catch { return false }
+  s_chk := p_chk.statement
+  exists := sqlite.first(&s_chk, run_id) catch false
+  sqlite.finalize(&s_chk)
+  if !exists { return false }
+
   p1 := sq_prepare(
     eng.db,
-    "UPDATE runs SET status = 'running', resume_at = 0, rate_limit_msg = '', error = '', updated_at = ?1 WHERE id = ?2",
+    "UPDATE runs SET status = 'running', resume_at = 0, rate_limit_msg = '', error = '', finished_at = 0, archived = 0, snoozed_until = 0, snoozed_at = 0, woke_from_snooze = 0, updated_at = ?1 WHERE id = ?2",
   ) catch { return false }
   s1 := p1.statement
   sqlite.run(&s1, now, run_id) catch {
@@ -4323,7 +4673,7 @@ fn clear_run_rate_limit(eng: *Engine, run_id: str, new_provider: str, new_model:
   if new_provider.len > 0 {
     p2 := sq_prepare(
       eng.db,
-      "UPDATE run_steps SET status = 'pending', error = '', provider = ?1, model = ?2, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?3 AND (status = 'rate_limited' OR status = 'failed')",
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, provider = ?1, model = ?2, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?3 AND (status = 'rate_limited' OR status = 'failed')",
     ) catch { return true }
     s2 := p2.statement
     sqlite.run(&s2, new_provider, new_model, run_id) catch {}
@@ -4331,7 +4681,7 @@ fn clear_run_rate_limit(eng: *Engine, run_id: str, new_provider: str, new_model:
   } else {
     p2 := sq_prepare(
       eng.db,
-      "UPDATE run_steps SET status = 'pending', error = '', retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?1 AND status = 'rate_limited'",
+      "UPDATE run_steps SET status = 'pending', error = '', output = '', finished_at = 0, retry_max = CASE WHEN retry_max < attempt THEN attempt ELSE retry_max END WHERE run_id = ?1 AND status = 'rate_limited'",
     ) catch { return true }
     s2 := p2.statement
     sqlite.run(&s2, run_id) catch {}
@@ -4762,19 +5112,19 @@ fn list_pr_viewed_files_db(eng: *Engine, repo_dir: str, pr_number: str) []str in
   return rows[..]
 }
 
-fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path: str, viewed: bool) {
+fn set_pr_file_viewed_with_sha_db(eng: *Engine, repo_dir: str, pr_number: str, file_path: str, viewed: bool, head_sha: str) {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
   if viewed {
     prep := sq_prepare(
       eng.db,
-      `INSERT INTO pr_files_viewed (repo_dir, pr_number, file_path, viewed_at)
-       VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(repo_dir, pr_number, file_path) DO UPDATE SET viewed_at = excluded.viewed_at`,
+      `INSERT INTO pr_files_viewed (repo_dir, pr_number, file_path, viewed_at, head_sha)
+       VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(repo_dir, pr_number, file_path) DO UPDATE SET viewed_at = excluded.viewed_at, head_sha = excluded.head_sha`,
     ) catch (.{})
     if prep.statement.handle != nil {
       stmt := prep.statement
-      sqlite.run(&stmt, repo_dir, pr_number, file_path, unix_ms()) catch {}
+      sqlite.run(&stmt, repo_dir, pr_number, file_path, unix_ms(), head_sha) catch {}
       sqlite.finalize(&stmt)
     }
   } else {
@@ -4788,6 +5138,10 @@ fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path:
       sqlite.finalize(&stmt)
     }
   }
+}
+
+fn set_pr_file_viewed_db(eng: *Engine, repo_dir: str, pr_number: str, file_path: str, viewed: bool) {
+  set_pr_file_viewed_with_sha_db(eng, repo_dir, pr_number, file_path, viewed, "")
 }
 
 // ============================================================
