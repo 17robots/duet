@@ -1047,6 +1047,7 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
         ev.kind === "command" ||
         ev.kind === "tool" ||
         ev.kind === "tasks" ||
+        ev.kind === "stall_warning" ||
         ev.kind === "info" ||
         ev.kind === "log";
       if (isStreamingDelta) {

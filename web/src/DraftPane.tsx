@@ -1,24 +1,61 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { api } from "./api";
 import { useAppContext } from "./AppContext";
+import { buildDefaultDuetDcf } from "./day1Presets";
 import { workspaceAccentIndex } from "./homeKanban";
 import {
   IconBranch,
   IconCheck,
   IconChevronDown,
+  IconFileCode,
   IconFolder,
   IconHome,
   IconPaperclip,
   IconPlus,
+  IconRefresh,
   IconSliders,
   ProviderIcon,
 } from "./icons";
 import { formatChord } from "./keybinds";
 import { MentionComposer, tagsToParsedAttachments } from "./MentionMenu";
 import { EffortModePicker, ModePicker, ModelPicker } from "./ModelPicker";
+import {
+  normalizeInterfaceMode,
+  shouldShowDraftRaceControls,
+  shouldShowDraftWorktreeControls,
+} from "./progressiveDisclosure";
 import { type DraftState, HOME_WS } from "./stripState";
-import type { ColumnWidthPreset } from "./types";
+import type { ColumnWidthPreset, ProjectContextResponse, RepoDuetConfig } from "./types";
 import { UserMessageBubble } from "./UserMessageBubble";
 import { VoiceInputButton } from "./VoiceInput";
+
+const draftProjCtxCache = new Map<string, Promise<ProjectContextResponse | null>>();
+const draftRepoCfgCache = new Map<string, Promise<RepoDuetConfig | null>>();
+
+function getCachedDraftProjectContext(dir: string): Promise<ProjectContextResponse | null> {
+  const key = (dir || "").trim();
+  if (!key) return Promise.resolve(null);
+  let p = draftProjCtxCache.get(key);
+  if (!p) {
+    p = api.projectsContext(key).catch(() => null);
+    draftProjCtxCache.set(key, p);
+  }
+  return p;
+}
+
+function getCachedDraftRepoConfig(dir: string, force = false): Promise<RepoDuetConfig | null> {
+  const key = (dir || "").trim();
+  if (!key) return Promise.resolve(null);
+  if (force) draftRepoCfgCache.delete(key);
+  let p = draftRepoCfgCache.get(key);
+  if (!p) {
+    p = api.projectConfig(key).catch(() => null);
+    draftRepoCfgCache.set(key, p);
+  }
+  return p;
+}
+
+export { buildDefaultDuetDcf };
 
 export interface DraftPaneProps {
   draft: DraftState;
@@ -55,9 +92,119 @@ export function DraftPane(props: DraftPaneProps) {
   const [wsPickerOpen, setWsPickerOpen] = createSignal(false);
   const [wsPickerQuery, setWsPickerQuery] = createSignal("");
   const [wsPickerIdx, setWsPickerIdx] = createSignal(0);
+  const [projCtx, setProjCtx] = createSignal<ProjectContextResponse | null>(null);
+  const [repoCfg, setRepoCfg] = createSignal<RepoDuetConfig | null>(null);
+  const [verifyEditorOpen, setVerifyEditorOpen] = createSignal(false);
+  const [creatingDcf, setCreatingDcf] = createSignal(false);
+  const [showMoreModes, setShowMoreModes] = createSignal(false);
+  const interfaceMode = () => normalizeInterfaceMode(app.appearance().interfaceMode);
+  const showRaceControls = () =>
+    shouldShowDraftRaceControls({
+      mode: interfaceMode(),
+      compareModeActive: Boolean(props.draft.compareMode),
+      canCompare: app.comparePresets().length >= 2,
+      isSideChat: Boolean(props.draft.sideOf),
+      expanded: showMoreModes(),
+    });
+  const showWorktreeControls = () =>
+    shouldShowDraftWorktreeControls({
+      mode: interfaceMode(),
+      worktreeActive: Boolean(props.draft.useWorktree),
+      isHome: isHome(),
+      expanded: showMoreModes(),
+    });
+  const hasHiddenDraftModes = () =>
+    interfaceMode() === "focused" &&
+    !showMoreModes() &&
+    ((!props.draft.sideOf && app.comparePresets().length >= 2 && !props.draft.compareMode) ||
+      (!isHome() && !props.draft.useWorktree));
   let articleRef: HTMLElement | undefined;
   let wsPickerRef: HTMLDivElement | undefined;
   let wsSearchInputRef: HTMLInputElement | undefined;
+
+  const activeContextDir = createMemo(() => {
+    if (isHome()) return "";
+    const d = rawDir();
+    return d && d !== "." ? d : "";
+  });
+
+  createEffect(
+    () => activeContextDir(),
+    (dir) => {
+      if (!dir) {
+        setProjCtx(null);
+        setRepoCfg(null);
+        setVerifyEditorOpen(false);
+        return;
+      }
+      let cancelled = false;
+      void getCachedDraftProjectContext(dir).then((ctx) => {
+        if (!cancelled) setProjCtx(ctx);
+      });
+      void getCachedDraftRepoConfig(dir).then((cfg) => {
+        if (!cancelled) setRepoCfg(cfg);
+      });
+      return () => {
+        cancelled = true;
+      };
+    },
+  );
+
+  const detectedVerifyCmd = createMemo(
+    () => (repoCfg()?.verify_cmd || projCtx()?.verify_cmd || "").trim(),
+  );
+  const effectiveVerifyCmd = createMemo(
+    () => (props.draft.verifyLoopCmd ?? "").trim() || detectedVerifyCmd(),
+  );
+  const effectiveVerifyLabel = createMemo(() => {
+    const custom = (props.draft.verifyLoopCmd ?? "").trim();
+    if (custom) return custom.length > 26 ? `${custom.slice(0, 24)}…` : custom;
+    if (repoCfg()?.verify_cmd) {
+      const vc = repoCfg()!.verify_cmd.trim();
+      return vc.length > 26 ? `${vc.slice(0, 24)}…` : vc;
+    }
+    return projCtx()?.verify_label || projCtx()?.verify_cmd || "";
+  });
+  const verifyLoopArmed = () => (props.draft.verifyLoopMax ?? 0) > 0;
+
+  const handleToggleVerifyLoop = () => {
+    const detected = effectiveVerifyCmd();
+    if (verifyLoopArmed()) {
+      setVerifyEditorOpen((v) => !v);
+    } else {
+      updateDraft((prev) => ({
+        ...prev,
+        verifyLoopMax: 3,
+        verifyLoopCmd: (prev.verifyLoopCmd ?? "").trim() || detected,
+      }));
+      setVerifyEditorOpen(true);
+    }
+  };
+
+  const handleCreateDuetDcf = async () => {
+    const dir = activeContextDir();
+    if (!dir || creatingDcf()) return;
+    setCreatingDcf(true);
+    try {
+      const content = buildDefaultDuetDcf(
+        props.draft.provider || app.defaultProvider(),
+        effectiveVerifyCmd(),
+      );
+      const res = await api.filesWrite(dir, ".duet.dcf", content);
+      if (res.ok === false) {
+        app.showToast(res.error || "Could not create .duet.dcf");
+        return;
+      }
+      const fresh = await getCachedDraftRepoConfig(dir, true);
+      setRepoCfg(fresh);
+      app.showToast("Created .duet.dcf");
+      app.spawnFilesColumn(props.ws, dir, ".duet.dcf");
+    } catch (err) {
+      app.showToast(err instanceof Error ? err.message : "Could not create .duet.dcf");
+    } finally {
+      setCreatingDcf(false);
+    }
+  };
 
   const isBoardNewDraft = () => Boolean(props.isBoardPeek && !props.draft.sideOf);
   const workspaceOptions = createMemo(() => {
@@ -374,7 +521,7 @@ export function DraftPane(props: DraftPaneProps) {
           </Show>
         </div>
         <div class="tp-actions">
-          <Show when={!props.draft.sideOf && app.comparePresets().length >= 2}>
+          <Show when={showRaceControls()}>
             <button
               type="button"
               class={`icon-btn ${props.draft.compareMode ? "active" : "tp-hover-only"}`}
@@ -458,6 +605,71 @@ export function DraftPane(props: DraftPaneProps) {
                       </span>
                       <div class="empty-chat-sub">
                         {isHome() ? "Home · no project" : `/${props.ws}`}
+                      </div>
+                      <div class="draft-mode-guide" role="group" aria-label="Thread launch mode">
+                        <button
+                          type="button"
+                          class={`draft-mode-pill ${!props.draft.compareMode && (props.draft.mode || "default") !== "conductor" ? "active" : ""}`}
+                          onClick={() =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              compareMode: false,
+                              mode: prev.mode === "conductor" ? "default" : prev.mode || "default",
+                            }))
+                          }
+                        >
+                          <strong>Quick</strong>
+                          <span>Direct single-agent chat</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={`draft-mode-pill ${!props.draft.compareMode && props.draft.mode === "conductor" ? "active" : ""}`}
+                          onClick={() =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              compareMode: false,
+                              mode: prev.mode === "conductor" ? "default" : "conductor",
+                            }))
+                          }
+                        >
+                          <strong>Conductor</strong>
+                          <span>Delegates parallel workers</span>
+                        </button>
+                        <Show when={showRaceControls()}>
+                          <button
+                            type="button"
+                            class={`draft-mode-pill ${props.draft.compareMode ? "active" : ""}`}
+                            onClick={() => toggleRaceMode()}
+                          >
+                            <strong>Race</strong>
+                            <span>Compare multiple models</span>
+                          </button>
+                        </Show>
+                        <Show when={showWorktreeControls()}>
+                          <button
+                            type="button"
+                            class={`draft-mode-pill ${props.draft.useWorktree ? "active" : ""}`}
+                            onClick={() => {
+                              const nextWt = !props.draft.useWorktree;
+                              app.rememberWsModelPref(props.ws, { defaultWorktree: nextWt });
+                              updateDraft((prev) => ({ ...prev, useWorktree: nextWt }));
+                            }}
+                          >
+                            <strong>Worktree</strong>
+                            <span>Isolated git branch</span>
+                          </button>
+                        </Show>
+                        <Show when={hasHiddenDraftModes()}>
+                          <button
+                            type="button"
+                            class="draft-mode-pill subtle"
+                            title="Reveal Race Arena & Git Worktree options (or switch to Full Mode in Settings)"
+                            onClick={() => setShowMoreModes(true)}
+                          >
+                            <strong>More…</strong>
+                            <span>Race &amp; worktree</span>
+                          </button>
+                        </Show>
                       </div>
                     </div>
                   }
@@ -572,6 +784,150 @@ export function DraftPane(props: DraftPaneProps) {
       </Show>
 
       <div class={props.isZen ? "zen-composer-wrap" : "strip-composer-wrap"}>
+        <Show
+          when={
+            !props.draft.launching &&
+            !props.draft.sideOf &&
+            activeContextDir() &&
+            (projCtx() || repoCfg())
+          }
+        >
+          <div
+            class="draft-active-context"
+            aria-label="Active project context"
+            style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 6px;padding:0 2px;"
+          >
+            <For each={projCtx()?.rules_files ?? []}>
+              {(fileName) => (
+                <button
+                  type="button"
+                  class="composer-pill quiet"
+                  style="font-size:11px;padding:2px 8px;height:22px;"
+                  title={`Auto-loaded project instructions (${fileName}) — click to open`}
+                  onClick={() => app.spawnFilesColumn(props.ws, activeContextDir(), fileName)}
+                >
+                  <IconFileCode size={11} />
+                  <span>{fileName}</span>
+                </button>
+              )}
+            </For>
+
+            <Show when={effectiveVerifyCmd() || verifyLoopArmed()}>
+              <button
+                type="button"
+                class={`composer-pill ${verifyLoopArmed() ? "tinted" : "quiet"}`}
+                style="font-size:11px;padding:2px 8px;height:22px;"
+                title={
+                  verifyLoopArmed()
+                    ? `Loop until green armed (${props.draft.verifyLoopMax}× · ${effectiveVerifyCmd() || "auto"}) — click to edit or disarm`
+                    : `Detected verify command: ${effectiveVerifyCmd()} — click to arm Loop until green`
+                }
+                onClick={() => handleToggleVerifyLoop()}
+              >
+                <Show when={verifyLoopArmed()} fallback={<IconCheck size={11} />}>
+                  <IconRefresh size={11} />
+                </Show>
+                <span>
+                  {verifyLoopArmed()
+                    ? `Loop ${props.draft.verifyLoopMax}× · ${effectiveVerifyLabel() || "verify"}`
+                    : effectiveVerifyLabel() || "verify"}
+                </span>
+              </button>
+            </Show>
+
+            <Show
+              when={repoCfg()?.found}
+              fallback={
+                <button
+                  type="button"
+                  class="composer-pill quiet"
+                  style="font-size:11px;padding:2px 8px;height:22px;opacity:0.82;"
+                  disabled={creatingDcf()}
+                  title="Generate a project-local .duet.dcf with detected verify_cmd & preferred provider"
+                  onClick={() => void handleCreateDuetDcf()}
+                >
+                  <IconPlus size={10} />
+                  <span>{creatingDcf() ? "Creating…" : "Add .duet.dcf"}</span>
+                </button>
+              }
+            >
+              <button
+                type="button"
+                class="composer-pill quiet"
+                style="font-size:11px;padding:2px 8px;height:22px;"
+                title={`Active project config (${repoCfg()?.path || ".duet.dcf"}) — click to open`}
+                onClick={() => {
+                  const cfgPath = repoCfg()?.path || "";
+                  const rel = cfgPath.endsWith(".duet/config.dcf") ? ".duet/config.dcf" : ".duet.dcf";
+                  app.spawnFilesColumn(props.ws, activeContextDir(), rel);
+                }}
+              >
+                <IconSliders size={10} />
+                <span>.duet.dcf</span>
+              </button>
+            </Show>
+          </div>
+
+          <Show when={verifyEditorOpen()}>
+            <div
+              style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 6px;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-elevated);font-size:11.5px;"
+            >
+              <span style="color:var(--text-muted);font-weight:500;white-space:nowrap;">
+                Loop until green:
+              </span>
+              <input
+                type="text"
+                class="ws-slim-input mono"
+                style="flex:1;min-width:140px;height:24px;font-size:11px;padding:2px 7px;"
+                placeholder="e.g. deck run check && deck run test"
+                value={props.draft.verifyLoopCmd ?? detectedVerifyCmd()}
+                onInput={(e) => {
+                  const val = e.currentTarget.value;
+                  updateDraft((prev) => ({
+                    ...prev,
+                    verifyLoopCmd: val,
+                    verifyLoopMax: prev.verifyLoopMax && prev.verifyLoopMax > 0 ? prev.verifyLoopMax : 3,
+                  }));
+                }}
+              />
+              <select
+                class="settings-select slim"
+                style="height:24px;font-size:11px;padding:0 6px;"
+                title="Max auto-fix rounds"
+                value={String(props.draft.verifyLoopMax ?? 3)}
+                onChange={(e) => {
+                  const n = Number(e.currentTarget.value) || 0;
+                  updateDraft((prev) => ({ ...prev, verifyLoopMax: n }));
+                }}
+              >
+                <option value="1">1×</option>
+                <option value="2">2×</option>
+                <option value="3">3×</option>
+                <option value="5">5×</option>
+              </select>
+              <button
+                type="button"
+                class="mini-btn"
+                style="height:24px;font-size:10.5px;padding:0 7px;"
+                onClick={() => {
+                  updateDraft((prev) => ({ ...prev, verifyLoopMax: 0 }));
+                  setVerifyEditorOpen(false);
+                }}
+              >
+                Disarm
+              </button>
+              <button
+                type="button"
+                class="primary-btn"
+                style="height:24px;font-size:10.5px;padding:0 8px;"
+                onClick={() => setVerifyEditorOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          </Show>
+        </Show>
+
         <Show when={props.draft.compareMode && !props.draft.sideOf}>
           <div class="ql-compare-bar" style="margin:0 0 6px;border-radius:10px;border:1px solid var(--border);">
             <div class="ql-compare-top">
@@ -829,7 +1185,7 @@ export function DraftPane(props: DraftPaneProps) {
               />
             </Show>
 
-            <Show when={!isHome()}>
+            <Show when={showWorktreeControls()}>
               <button
                 type="button"
                 class={`composer-pill quiet ${props.draft.useWorktree ? "tinted" : ""}`}

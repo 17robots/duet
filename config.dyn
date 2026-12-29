@@ -53,9 +53,51 @@ fn resolve_dcf_file(file_path: str, schema_path: str) DcfResolveResult in region
   }
 }
 
-fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region {
+fn default_builtin_config() DuetConfig in region {
+  provs := #alloc([]ProviderConfig, 8)
+  provs[0] = .{ id: "claude", label: "Claude Code", kind: "claude-cli", command: "claude" }
+  provs[1] = .{ id: "codex", label: "Codex CLI", kind: "codex-cli", command: "codex" }
+  provs[2] = .{ id: "gemini", label: "Gemini CLI", kind: "gemini-cli", command: "gemini" }
+  provs[3] = .{ id: "antigravity", label: "Antigravity", kind: "antigravity-cli", command: "agy" }
+  provs[4] = .{ id: "opencode", label: "OpenCode", kind: "opencode-cli", command: "opencode" }
+  provs[5] = .{ id: "pi", label: "Pi Agent", kind: "pi-cli", command: "pi" }
+  provs[6] = .{
+    id: "ollama",
+    label: "Ollama (Local)",
+    kind: "openai-http",
+    endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+    model: "qwen2.5-coder:latest",
+  }
+  provs[7] = .{ id: "mock", label: "Mock Simulator", kind: "mock" }
+  return .{
+    default_provider: "auto",
+    port: 4321,
+    database: ".duet/duet.sqlite3",
+    workflows_dir: "workflows",
+    stall_warn_secs: 60,
+    providers: provs,
+  }
+}
+
+fn load_config_with_fallback(
+  config_path: str,
+  schema_path: str,
+  allow_builtin_fallback: bool,
+) DuetConfig!io.IoErr in region {
+  has_files := config_path.len > 0 && fs.exists(config_path) && schema_path.len > 0 && fs.exists(schema_path)
+  if !has_files {
+    if allow_builtin_fallback {
+      return default_builtin_config()
+    }
+    console.eprintln("duet: failed loading config {}: file or schema not found", config_path)
+    fail .InvalidInput
+  }
   resolved := resolve_dcf_file(config_path, schema_path)
   if !resolved.ok {
+    if allow_builtin_fallback && strings.contains(resolved.error, "dcf executable not found") {
+      console.eprintln("duet: `dcf` not on PATH — using built-in default provider config")
+      return default_builtin_config()
+    }
     console.eprintln("duet: failed loading config {}: {}", config_path, resolved.error)
     fail .InvalidInput
   }
@@ -64,6 +106,10 @@ fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region
     fail .InvalidInput
   }
   return cfg
+}
+
+fn load_config(config_path: str, schema_path: str) DuetConfig!io.IoErr in region {
+  return try load_config_with_fallback(config_path, schema_path, false)
 }
 
 fn validate_workflow_needs(wf: *const WorkflowDef) str in region {
@@ -339,13 +385,36 @@ fn find_workflow_by_name(dir_path: str, schema_path: str, name: str) WorkflowDef
 
 fn find_provider(cfg: *const DuetConfig, id: str) ProviderConfig!io.IoErr {
   target := id
-  if target.len == 0 {
-    target = cfg.default_provider
+  if target.len == 0 || target == "auto" {
+    target = resolve_available_default_provider(cfg)
   }
   for item in cfg.providers {
     if item.id == target { return item }
   }
   fail .NotFound
+}
+
+fn is_loopback_url(url: str) bool {
+  raw := strings.trim(url)
+  if raw.len == 0 { return false }
+  rest := ""
+  if strings.starts_with(raw, "http://") {
+    rest = raw[7..]
+  } else if strings.starts_with(raw, "https://") {
+    rest = raw[8..]
+  } else {
+    return false
+  }
+  slash := strings.find_byte(rest, '/') catch rest.len
+  qmark := strings.find_byte(rest, '?') catch rest.len
+  end := slash
+  if qmark < end { end = qmark }
+  host_port := rest[..end]
+  if host_port == "localhost" || host_port == "127.0.0.1" || host_port == "[::1]" { return true }
+  if strings.starts_with(host_port, "localhost:") && is_digits_only(host_port[10..]) { return true }
+  if strings.starts_with(host_port, "127.0.0.1:") && is_digits_only(host_port[10..]) { return true }
+  if strings.starts_with(host_port, "[::1]:") && is_digits_only(host_port[6..]) { return true }
+  return false
 }
 
 fn is_provider_available_fast(item: *const ProviderConfig) bool {
@@ -360,6 +429,9 @@ fn is_provider_available_fast(item: *const ProviderConfig) bool {
         if item.api_key_env.len > 0 {
           return process.environment_or(item.api_key_env, "").len > 0
         }
+        if item.endpoint.len > 0 && is_loopback_url(item.endpoint) {
+          return probe_http_endpoint(item.endpoint)
+        }
         return false
       }
       _ => { return false }
@@ -367,11 +439,19 @@ fn is_provider_available_fast(item: *const ProviderConfig) bool {
   }
 }
 
-// If cfg.default_provider is not installed/available on this machine, cleanly fall back
-// to the first available non-mock provider (or mock as last resort) so Duet works out of the box.
+// If cfg.default_provider is "auto", empty, or not installed/available on this machine,
+// cleanly pick the first available non-mock provider (preferring installed CLIs over HTTP,
+// then Ollama/HTTP, and mock as a last resort) so Duet works out of the box.
 fn resolve_available_default_provider(cfg: *const DuetConfig) str {
+  if cfg.default_provider.len > 0 && cfg.default_provider != "auto" {
+    for item in cfg.providers {
+      if item.id == cfg.default_provider && is_provider_available_fast(&item) {
+        return item.id
+      }
+    }
+  }
   for item in cfg.providers {
-    if item.id == cfg.default_provider && is_provider_available_fast(&item) {
+    if item.kind != "mock" && item.kind != "openai-http" && is_provider_available_fast(&item) {
       return item.id
     }
   }
@@ -384,6 +464,9 @@ fn resolve_available_default_provider(cfg: *const DuetConfig) str {
     if item.kind == "mock" {
       return item.id
     }
+  }
+  if cfg.providers.len > 0 {
+    return cfg.providers[0].id
   }
   return cfg.default_provider
 }
@@ -455,7 +538,11 @@ fn serialize_duet_config(cfg: *const DuetConfig) str in region {
   strings.push_format(&b, "default_provider = {}\n", dcf_quote(cfg.default_provider))
   strings.push_format(&b, "port = {}\n", cfg.port)
   strings.push_format(&b, "database = {}\n", dcf_quote(cfg.database))
-  strings.push_format(&b, "workflows_dir = {}\n\n", dcf_quote(cfg.workflows_dir))
+  strings.push_format(&b, "workflows_dir = {}\n", dcf_quote(cfg.workflows_dir))
+  if cfg.stall_warn_secs != 60 && cfg.stall_warn_secs >= 0 {
+    strings.push_format(&b, "stall_warn_secs = {}\n", cfg.stall_warn_secs)
+  }
+  strings.push(&b, "\n")
   strings.push(&b, "providers = [\n")
   for p in cfg.providers {
     strings.push(&b, "  {\n")

@@ -66,85 +66,104 @@ export const KEYBIND_GROUPS: KeybindGroup[] = [
   "Chat & Input",
 ];
 
+export type KeybindTier = "essential" | "power";
+
 export interface KeybindMeta {
   id: KeybindActionId;
   group: KeybindGroup;
+  tier: KeybindTier;
   label: string;
   defaultChord: string;
+  defaultExtras?: string[];
   defaultWhen?: string;
 }
 
 export const KEYBIND_DEFS: KeybindMeta[] = [
   // Workspaces
-  { id: "goHome", group: "Workspaces", label: "Jump to Home · Live row", defaultChord: "Alt+0" },
-  { id: "toggleLiveHome", group: "Workspaces", label: "Toggle Home Live strip ↔ previous repo", defaultChord: "Mod+Shift+L" },
-  { id: "toggleHomeFeedScope", group: "Workspaces", label: "Toggle Home strip: Live ↔ All Open threads", defaultChord: "Alt+Shift+0" },
-  { id: "wsDown", group: "Workspaces", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
-  { id: "wsUp", group: "Workspaces", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
-  { id: "moveWsDown", group: "Workspaces", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
-  { id: "moveWsUp", group: "Workspaces", label: "Reorder workspace up", defaultChord: "Alt+Shift+K" },
-  { id: "moveColWsDown", group: "Workspaces", label: "Move column to workspace below", defaultChord: "Ctrl+Alt+J" },
-  { id: "moveColWsUp", group: "Workspaces", label: "Move column to workspace above", defaultChord: "Ctrl+Alt+K" },
+  { id: "goHome", group: "Workspaces", tier: "essential", label: "Jump to Home · Live row", defaultChord: "Alt+0" },
+  { id: "toggleLiveHome", group: "Workspaces", tier: "power", label: "Toggle Home Live strip ↔ previous repo", defaultChord: "Mod+Shift+L" },
+  { id: "toggleHomeFeedScope", group: "Workspaces", tier: "power", label: "Toggle Home strip: Live ↔ All Open threads", defaultChord: "Alt+Shift+0" },
+  { id: "wsDown", group: "Workspaces", tier: "essential", label: "Focus window below / workspace down", defaultChord: "Alt+J" },
+  { id: "wsUp", group: "Workspaces", tier: "essential", label: "Focus window above / workspace up", defaultChord: "Alt+K" },
+  { id: "moveWsDown", group: "Workspaces", tier: "power", label: "Reorder workspace down", defaultChord: "Alt+Shift+J" },
+  { id: "moveWsUp", group: "Workspaces", tier: "power", label: "Reorder workspace up", defaultChord: "Alt+Shift+K" },
+  { id: "moveColWsDown", group: "Workspaces", tier: "power", label: "Move column to workspace below", defaultChord: "Ctrl+Alt+J" },
+  { id: "moveColWsUp", group: "Workspaces", tier: "power", label: "Move column to workspace above", defaultChord: "Ctrl+Alt+K" },
 
   // Columns
-  { id: "focusLeft", group: "Columns", label: "Focus window / column left", defaultChord: "Alt+H" },
-  { id: "focusRight", group: "Columns", label: "Focus window / column right", defaultChord: "Alt+L" },
-  { id: "moveColLeft", group: "Columns", label: "Move column left", defaultChord: "Alt+Shift+H" },
-  { id: "moveColRight", group: "Columns", label: "Move column right", defaultChord: "Alt+Shift+L" },
-  { id: "movePaneUp", group: "Columns", label: "Move window up in column", defaultChord: "Alt+Shift+Up" },
-  { id: "movePaneDown", group: "Columns", label: "Move window down in column", defaultChord: "Alt+Shift+Down" },
-  { id: "consumeOrExpelLeft", group: "Columns", label: "Stack into left column / expel left", defaultChord: "Alt+[" },
-  { id: "consumeOrExpelRight", group: "Columns", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
-  { id: "toggleTabbed", group: "Columns", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
-  { id: "toggleCollapse", group: "Columns", label: "Minimize / expand column to spine", defaultChord: "Alt+M" },
-  { id: "cycleWidth", group: "Columns", label: "Cycle column width", defaultChord: "Alt+R" },
-  { id: "consumeRight", group: "Columns", label: "Stack right window under focused", defaultChord: "Alt+C" },
-  { id: "expelPane", group: "Columns", label: "Expel window into own column", defaultChord: "Alt+E" },
-  { id: "closePane", group: "Columns", label: "Close / archive focused window", defaultChord: "Alt+W" },
-  { id: "reopenClosed", group: "Columns", label: "Reopen last closed thread or draft", defaultChord: "Alt+Shift+T" },
+  { id: "focusLeft", group: "Columns", tier: "essential", label: "Focus window / column left", defaultChord: "Alt+H" },
+  { id: "focusRight", group: "Columns", tier: "essential", label: "Focus window / column right", defaultChord: "Alt+L" },
+  { id: "moveColLeft", group: "Columns", tier: "power", label: "Move column left", defaultChord: "Alt+Shift+H" },
+  { id: "moveColRight", group: "Columns", tier: "power", label: "Move column right", defaultChord: "Alt+Shift+L" },
+  { id: "movePaneUp", group: "Columns", tier: "power", label: "Move window up in column", defaultChord: "Alt+Shift+Up" },
+  { id: "movePaneDown", group: "Columns", tier: "power", label: "Move window down in column", defaultChord: "Alt+Shift+Down" },
+  { id: "consumeOrExpelLeft", group: "Columns", tier: "power", label: "Stack into left column / expel left", defaultChord: "Alt+[" },
+  { id: "consumeOrExpelRight", group: "Columns", tier: "power", label: "Stack into right column / expel right", defaultChord: "Alt+]" },
+  { id: "toggleTabbed", group: "Columns", tier: "power", label: "Toggle overlapping (tabbed) column", defaultChord: "Alt+G" },
+  { id: "toggleCollapse", group: "Columns", tier: "power", label: "Minimize / expand column to spine", defaultChord: "Alt+M" },
+  { id: "cycleWidth", group: "Columns", tier: "power", label: "Cycle column width", defaultChord: "Alt+R" },
+  { id: "consumeRight", group: "Columns", tier: "power", label: "Stack right window under focused", defaultChord: "Alt+C" },
+  { id: "expelPane", group: "Columns", tier: "power", label: "Expel window into own column", defaultChord: "Alt+E" },
+  { id: "closePane", group: "Columns", tier: "essential", label: "Close / archive focused window", defaultChord: "Alt+W" },
+  { id: "reopenClosed", group: "Columns", tier: "power", label: "Reopen last closed thread or draft", defaultChord: "Alt+Shift+T" },
 
   // Open & Views
-  { id: "newChat", group: "Open & Views", label: "New Chat", defaultChord: "Alt+N" },
-  { id: "newWorktreeChat", group: "Open & Views", label: "New Chat in Isolated Worktree", defaultChord: "Alt+Shift+W" },
-  { id: "stackNewChat", group: "Open & Views", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
-  { id: "sideChat", group: "Open & Views", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
-  { id: "quickLaunch", group: "Open & Views", label: "New Race / Multi-Model Chat", defaultChord: "Alt+X" },
-  { id: "toggleInbox", group: "Open & Views", label: "Toggle Active threads filter (Navigator & Overview)", defaultChord: "Alt+A" },
-  { id: "jumpAttention", group: "Open & Views", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
-  { id: "navBack", group: "Workspaces", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
-  { id: "navForward", group: "Workspaces", label: "Navigate forward in visit history", defaultChord: "Alt+=" },
-  { id: "approveFocused", group: "Chat & Input", label: "Approve waiting gate in focused thread", defaultChord: "Alt+Y" },
-  { id: "approveAndNext", group: "Chat & Input", label: "Approve waiting gate & jump to next attention", defaultChord: "Alt+Shift+Y" },
-  { id: "settleFocused", group: "Chat & Input", label: "Settle focused thread", defaultChord: "Alt+Shift+S" },
-  { id: "settleAndNext", group: "Chat & Input", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
-  { id: "snoozeFocused", group: "Chat & Input", label: "Snooze focused thread", defaultChord: "Alt+Z" },
+  { id: "newChat", group: "Open & Views", tier: "essential", label: "New Chat", defaultChord: "Alt+N" },
+  { id: "newWorktreeChat", group: "Open & Views", tier: "power", label: "New Chat in Isolated Worktree", defaultChord: "Alt+Shift+W" },
+  { id: "stackNewChat", group: "Open & Views", tier: "power", label: "Stack New Chat underneath", defaultChord: "Alt+Shift+N" },
+  { id: "sideChat", group: "Open & Views", tier: "power", label: "Open Side Chat from thread", defaultChord: "Alt+S" },
+  { id: "quickLaunch", group: "Open & Views", tier: "power", label: "New Race / Multi-Model Chat", defaultChord: "Alt+X" },
+  { id: "toggleInbox", group: "Open & Views", tier: "power", label: "Toggle Active threads filter (Navigator & Overview)", defaultChord: "Alt+A" },
+  { id: "jumpAttention", group: "Open & Views", tier: "power", label: "Jump to next thread needing attention", defaultChord: "Alt+U" },
+  { id: "navBack", group: "Workspaces", tier: "power", label: "Navigate back to previous thread/row", defaultChord: "Alt+-" },
+  { id: "navForward", group: "Workspaces", tier: "power", label: "Navigate forward in visit history", defaultChord: "Alt+=" },
+  { id: "approveFocused", group: "Chat & Input", tier: "essential", label: "Approve waiting gate in focused thread", defaultChord: "Alt+Y" },
+  { id: "approveAndNext", group: "Chat & Input", tier: "power", label: "Approve waiting gate & jump to next attention", defaultChord: "Alt+Shift+Y" },
+  { id: "settleFocused", group: "Chat & Input", tier: "power", label: "Settle focused thread", defaultChord: "Alt+Shift+S" },
+  { id: "settleAndNext", group: "Chat & Input", tier: "power", label: "Settle focused thread & jump to next", defaultChord: "Alt+Shift+D" },
+  { id: "snoozeFocused", group: "Chat & Input", tier: "power", label: "Snooze focused thread", defaultChord: "Alt+Z" },
   {
     id: "renameThread",
     group: "Chat & Input",
+    tier: "power",
     label: "Rename focused thread",
     defaultChord: "F2",
     defaultWhen: "!inInput && !inTerminal && !hasModal",
   },
-  { id: "newTerminal", group: "Open & Views", label: "New Terminal Column", defaultChord: "Alt+T" },
-  { id: "toggleTerminalDrawer", group: "Open & Views", label: "Toggle / Focus Terminal", defaultChord: "Mod+J" },
-  { id: "openFiles", group: "Open & Views", label: "Open Files Viewer", defaultChord: "Alt+P" },
-  { id: "openDiff", group: "Open & Views", label: "Open PR & Diff", defaultChord: "Alt+D" },
-  { id: "openPreview", group: "Open & Views", label: "Open Dev Preview", defaultChord: "Alt+V" },
-  { id: "openComputerUse", group: "Open & Views", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
-  { id: "openThread", group: "Open & Views", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
-  { id: "toggleVerticalTabs", group: "Open & Views", label: "Toggle Workspace Navigator", defaultChord: "Mod+B" },
-  { id: "toggleThreadInfo", group: "Open & Views", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
-  { id: "toggleFocus", group: "Open & Views", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
-  { id: "toggleOverview", group: "Open & Views", label: "Toggle Workspace Overview", defaultChord: "Alt+O" },
-  { id: "openPalette", group: "Open & Views", label: "Command Palette", defaultChord: "Mod+K" },
-  { id: "showShortcuts", group: "Open & Views", label: "Keyboard Shortcuts Cheatsheet", defaultChord: "Alt+/" },
-  { id: "openSettings", group: "Open & Views", label: "Open Settings", defaultChord: "Alt+," },
+  { id: "newTerminal", group: "Open & Views", tier: "essential", label: "New Terminal Column", defaultChord: "Alt+T" },
+  { id: "toggleTerminalDrawer", group: "Open & Views", tier: "essential", label: "Toggle / Focus Terminal", defaultChord: "Mod+J" },
+  { id: "openFiles", group: "Open & Views", tier: "essential", label: "Open Files Viewer", defaultChord: "Alt+P" },
+  { id: "openDiff", group: "Open & Views", tier: "essential", label: "Open PR & Diff", defaultChord: "Alt+D" },
+  { id: "openPreview", group: "Open & Views", tier: "power", label: "Open Dev Preview", defaultChord: "Alt+V" },
+  { id: "openComputerUse", group: "Open & Views", tier: "power", label: "Open Computer Use studio", defaultChord: "Alt+Shift+C" },
+  { id: "openThread", group: "Open & Views", tier: "essential", label: "Open Thread quick switcher", defaultChord: "Mod+O" },
+  { id: "toggleVerticalTabs", group: "Open & Views", tier: "essential", label: "Toggle Workspace Navigator", defaultChord: "Mod+B" },
+  { id: "toggleThreadInfo", group: "Open & Views", tier: "power", label: "Toggle Thread Info (PRs, side chats, subagents)", defaultChord: "Alt+I" },
+  { id: "toggleFocus", group: "Open & Views", tier: "essential", label: "Toggle Focus Mode", defaultChord: "Alt+F" },
+  { id: "toggleOverview", group: "Open & Views", tier: "essential", label: "Toggle Workspace Overview", defaultChord: "Alt+O" },
+  {
+    id: "openPalette",
+    group: "Open & Views",
+    tier: "essential",
+    label: "Command Palette",
+    defaultChord: "Mod+K",
+    defaultExtras: ["Mod+P"],
+  },
+  { id: "showShortcuts", group: "Open & Views", tier: "essential", label: "Keyboard Shortcuts Cheatsheet", defaultChord: "Alt+/" },
+  {
+    id: "openSettings",
+    group: "Open & Views",
+    tier: "essential",
+    label: "Open Settings",
+    defaultChord: "Alt+,",
+    defaultExtras: ["Mod+,"],
+  },
 
   // Chat & Input
-  { id: "toggleVoice", group: "Chat & Input", label: "Voice Mode (toggle / hold)", defaultChord: "Alt+Space" },
-  { id: "stopResponse", group: "Chat & Input", label: "Stop active agent response", defaultChord: "Alt+." },
-  { id: "prevTurn", group: "Chat & Input", label: "Jump to previous turn", defaultChord: "Alt+Shift+[" },
-  { id: "nextTurn", group: "Chat & Input", label: "Jump to next turn", defaultChord: "Alt+Shift+]" },
+  { id: "toggleVoice", group: "Chat & Input", tier: "essential", label: "Voice Mode (toggle / hold)", defaultChord: "Alt+Shift+V" },
+  { id: "stopResponse", group: "Chat & Input", tier: "essential", label: "Stop active agent response", defaultChord: "Alt+." },
+  { id: "prevTurn", group: "Chat & Input", tier: "power", label: "Jump to previous turn", defaultChord: "Alt+Shift+[" },
+  { id: "nextTurn", group: "Chat & Input", tier: "power", label: "Jump to next turn", defaultChord: "Alt+Shift+]" },
 ];
 
 export type KeybindMap = Record<KeybindActionId, string>;
@@ -169,7 +188,10 @@ export interface KeybindWhenContext {
 
 const KEYBINDS_STORAGE_KEY = "duet.keybinds.v1";
 const KEYBINDS_V2_STORAGE_KEY = "duet.keybinds.v2";
+const TERMINAL_ALT_READLINE_STORAGE_KEY = "duet.terminal.altReadline.v1";
 const VALID_ACTION_IDS = new Set<string>(KEYBIND_DEFS.map((d) => d.id));
+
+export type KeymapPresetId = "spatial" | "wm-safe";
 
 let cachedV2Extras: Record<string, string[]> = {};
 let cachedV2When: Record<string, string> = {};
@@ -181,6 +203,95 @@ export function defaultKeybinds(): KeybindMap {
     out[def.id] = def.defaultChord;
   }
   return out;
+}
+
+/**
+ * WM / macOS-safe keymap preset: remaps Alt+ pane/navigation chords to Mod+Shift+ (Ctrl+Shift / Cmd+Shift)
+ * and Alt+Shift+ chords to Ctrl+Alt+ so Niri/Hyprland/i3/Sway & macOS Option typing have zero collisions.
+ */
+export function wmSafeKeybinds(): KeybindMap {
+  const out = {} as KeybindMap;
+  for (const def of KEYBIND_DEFS) {
+    const ch = def.defaultChord;
+    if (def.id === "toggleLiveHome") {
+      out[def.id] = "Ctrl+Alt+Shift+L";
+    } else if (ch.startsWith("Ctrl+Alt+")) {
+      out[def.id] = `Ctrl+Alt+Shift+${ch.slice("Ctrl+Alt+".length)}`;
+    } else if (ch.startsWith("Alt+Shift+")) {
+      out[def.id] = `Ctrl+Alt+${ch.slice("Alt+Shift+".length)}`;
+    } else if (ch.startsWith("Alt+")) {
+      out[def.id] = `Mod+Shift+${ch.slice("Alt+".length)}`;
+    } else {
+      out[def.id] = ch;
+    }
+  }
+  return out;
+}
+
+export function keybindsForPreset(preset: KeymapPresetId): KeybindMap {
+  return preset === "wm-safe" ? wmSafeKeybinds() : defaultKeybinds();
+}
+
+export function applyKeymapPreset(preset: KeymapPresetId): KeybindMap {
+  const next = keybindsForPreset(preset);
+  saveKeybinds(next);
+  return next;
+}
+
+export function detectKeymapPreset(map: KeybindMap): KeymapPresetId | "custom" {
+  const spatial = defaultKeybinds();
+  let isSpatial = true;
+  for (const def of KEYBIND_DEFS) {
+    if ((map[def.id] ?? def.defaultChord) !== spatial[def.id]) {
+      isSpatial = false;
+      break;
+    }
+  }
+  if (isSpatial) return "spatial";
+
+  const wmSafe = wmSafeKeybinds();
+  let isWmSafe = true;
+  for (const def of KEYBIND_DEFS) {
+    if ((map[def.id] ?? def.defaultChord) !== wmSafe[def.id]) {
+      isWmSafe = false;
+      break;
+    }
+  }
+  if (isWmSafe) return "wm-safe";
+  return "custom";
+}
+
+export function isTerminalReadlinePassThroughEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(TERMINAL_ALT_READLINE_STORAGE_KEY);
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // default true
+  }
+  return true;
+}
+
+export function setTerminalReadlinePassThrough(enabled: boolean): void {
+  try {
+    localStorage.setItem(TERMINAL_ALT_READLINE_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Standard bash/zsh/readline Alt chords inside interactive terminals:
+ * Alt+B (back word), Alt+F (forward word), Alt+D (delete word forward), Alt+Backspace (delete word back).
+ */
+export function isTerminalReadlineAltChord(
+  e: Pick<KeyboardEvent, "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey">,
+): boolean {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+  if (e.code === "KeyB" || e.code === "KeyF" || e.code === "KeyD" || e.code === "Backspace") {
+    return true;
+  }
+  const low = (e.key || "").toLowerCase();
+  return low === "b" || low === "f" || low === "d" || e.key === "Backspace";
 }
 
 function sanitizeExtras(raw: unknown): Record<string, string[]> {
@@ -308,10 +419,15 @@ export function getChordsForAction(
 ): string[] {
   ensureV2Cache();
   const primary = getChord(action, map).trim();
-  const extras = (extraBindings ?? cachedV2Extras)[action] ?? [];
+  const extrasMap = extraBindings ?? cachedV2Extras;
+  const userExtras = extrasMap[action] ?? [];
+  const defExtras =
+    primary && !Object.prototype.hasOwnProperty.call(extrasMap, action)
+      ? (KEYBIND_DEFS.find((d) => d.id === action)?.defaultExtras ?? [])
+      : [];
   const all: string[] = [];
   if (primary) all.push(primary);
-  for (const ch of extras) {
+  for (const ch of [...defExtras, ...userExtras]) {
     const trimmed = ch.trim();
     if (trimmed && !all.includes(trimmed)) all.push(trimmed);
   }
@@ -438,6 +554,14 @@ function normalizeKeyName(key: string, code?: string): string {
   if (key === "ArrowDown") return "Down";
   if (key === "ArrowLeft") return "Left";
   if (key === "ArrowRight") return "Right";
+  // Prefer ASCII key characters so non-QWERTY layouts (Dvorak/Colemak/AZERTY) keep
+  // their logical letter/digit/punctuation bindings, while macOS Option+<key> (which
+  // yields non-ASCII characters like "˙", "¬", "Ô", "¡") still falls back to e.code.
+  if (key.length === 1 && /^[a-zA-Z0-9[\].,/`\-=]$/.test(key)) {
+    return key.toUpperCase();
+  }
+  if (code && code.startsWith("Key") && code.length === 4) return code.slice(3).toUpperCase();
+  if (code && code.startsWith("Digit") && code.length === 6) return code.slice(5);
   if (code === "BracketLeft") return "[";
   if (code === "BracketRight") return "]";
   if (code === "Period") return ".";
@@ -496,11 +620,7 @@ export function findKeybindConflicts(
   const extras = extraBindings ?? cachedV2Extras;
   const buckets = new Map<string, KeybindActionId[]>();
   for (const def of KEYBIND_DEFS) {
-    const primary = typeof map[def.id] === "string" ? map[def.id].trim() : def.defaultChord;
-    const chords = [
-      ...(primary ? [primary] : []),
-      ...(extras[def.id] ?? []),
-    ];
+    const chords = getChordsForAction(def.id, map, extras);
     for (const raw of chords) {
       if (!raw.trim()) continue;
       const norm = canonicalChordKey(raw);

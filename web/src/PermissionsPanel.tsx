@@ -2,6 +2,8 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "so
 import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
 import { SettingsSectionCard, SettingsSegmentedRow, SettingsToggleRow } from "./SettingsPrimitives";
+import { getProviderPermissionCapability, type ProviderPermCapability } from "./stallAndPermissions";
+export { getProviderPermissionCapability, type ProviderPermCapability };
 import type {
   AppSettings,
   BudgetStatusResponse,
@@ -125,10 +127,10 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
             props.settings.permission_policy === "read_only"
               ? "Safe read-only — agents can inspect & plan, never edit files or run shell commands."
               : props.settings.permission_policy === "ask"
-                ? "Live approval cards in Duet before edits & shell commands (press Alt+Y to approve)."
+                ? "Prompt before edits & shell commands: pops live Duet approval cards (Alt+Y) on Live Hook providers (Claude Code, Antigravity), and applies Sandbox Policy / CLI Flags on others."
                 : props.settings.permission_policy === "full_auto"
                   ? "Skip tool confirmation prompts across providers (auto-approve edits & commands)."
-                  : "Auto-approve file edits; pop a live Duet approval card before shell commands."
+                  : "Auto-approve file edits; pop live Duet approval cards before shell commands on Live Hook providers (Claude Code, Antigravity) and apply workspace-write / CLI flags on others."
           }
           value={(props.settings.permission_policy || "accept_edits") as PermissionPolicy}
           options={[
@@ -169,6 +171,7 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
             {(prov) => {
               const ov = () => parsedProviderPerms()[prov().id] ?? {};
               const isOpen = () => expandedProv() === prov().id;
+              const cap = () => getProviderPermissionCapability(prov().kind, prov().id);
               const hasCustom = () =>
                 Boolean(
                   ov().policy ||
@@ -189,6 +192,12 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                     >
                       <ProviderIcon provider={prov().id} size={13} />
                       <strong>{prov().label}</strong>
+                      <span
+                        class={`perm-cap-badge perm-cap-${cap().tone}`}
+                        title={cap().summary}
+                      >
+                        {cap().badge}
+                      </span>
                       <Show when={hasCustom()}>
                         <span class="tp-tag">custom</span>
                       </Show>
@@ -209,6 +218,7 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
                   </div>
                   <Show when={isOpen()}>
                     <div class="perm-prov-body">
+                      <div class="perm-cap-note">{cap().summary}</div>
                       <div class="perm-field-row">
                         <label>Policy override</label>
                         <select

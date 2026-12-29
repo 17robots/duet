@@ -512,6 +512,7 @@ fn eng_config_clone(eng: *Engine) DuetConfig in region {
       out.port = src.port
       out.database = tb_str(&tb, src.database)
       out.workflows_dir = tb_str(&tb, src.workflows_dir)
+      out.stall_warn_secs = src.stall_warn_secs
       ai: usize = 0
       for p, i in src.providers {
         a_start := ai
@@ -601,6 +602,13 @@ fn eng_port(eng: *Engine) u16 {
   p := eng.config_box.value.port
   sync.unlock(&eng.config_lock)
   return p
+}
+
+fn eng_stall_warn_secs(eng: *Engine) i64 {
+  sync.lock(&eng.config_lock)
+  secs := eng.config_box.value.stall_warn_secs
+  sync.unlock(&eng.config_lock)
+  return secs
 }
 
 fn eng_find_provider(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
@@ -850,7 +858,27 @@ fn init_engine_with_opts(
   db_path_override: str,
   recover_orphans: bool,
 ) *Engine!io.IoErr in region {
-  cfg := try load_config(config_path, providers_schema)
+  return try init_engine_with_fallback(
+    config_path,
+    providers_schema,
+    workflow_schema,
+    web_dir,
+    db_path_override,
+    recover_orphans,
+    false,
+  )
+}
+
+fn init_engine_with_fallback(
+  config_path: str,
+  providers_schema: str,
+  workflow_schema: str,
+  web_dir: str,
+  db_path_override: str,
+  recover_orphans: bool,
+  allow_builtin_config: bool,
+) *Engine!io.IoErr in region {
+  cfg := try load_config_with_fallback(config_path, providers_schema, allow_builtin_config)
   cfg.default_provider = resolve_available_default_provider(&cfg)
   if cfg.workflows_dir.len > 0 && !strings.starts_with(cfg.workflows_dir, "/") && !fs.exists(cfg.workflows_dir) {
     cslash := strings.find_last_byte(config_path, '/') catch config_path.len
@@ -864,10 +892,15 @@ fn init_engine_with_opts(
   db_path := cfg.database
   if db_path_override.len > 0 {
     db_path = db_path_override
-  } else if db_path == ".duet/duet.sqlite3" && strings.starts_with(config_path, "/") {
-    home := process.environment_or("HOME", "")
-    if home.len > 0 {
-      db_path = strings.format("{}/.local/share/duet/duet.sqlite3", home)
+  } else if db_path == ".duet/duet.sqlite3" && (strings.starts_with(config_path, "/") || !fs.exists(config_path)) {
+    xdg_data := strings.trim(process.environment_or("XDG_DATA_HOME", ""))
+    if xdg_data.len > 0 {
+      db_path = strings.format("{}/duet/duet.sqlite3", trim_trailing_slash(xdg_data))
+    } else {
+      home := process.environment_or("HOME", "")
+      if home.len > 0 {
+        db_path = strings.format("{}/.local/share/duet/duet.sqlite3", trim_trailing_slash(home))
+      }
     }
   }
   // Keep resolved DB path in config so Python helpers (usage dashboard, vault, PRs) always open the exact DB.
@@ -1824,6 +1857,7 @@ fn intern_event_kind(kind: str) str {
     "step_cancelled" => return "step_cancelled"
     "step_skipped" => return "step_skipped"
     "rate_limited" => return "rate_limited"
+    "stall_warning" => return "stall_warning"
     "config_reloaded" => return "config_reloaded"
     "prompt_created" => return "prompt_created"
     "prompt_needed" => return "prompt_needed"
@@ -2242,8 +2276,8 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
     invalidate_workflows_cache(eng)
   }
   ts := unix_ms()
-  // Fast path: ephemeral streaming token chunks never touch SQLite — served straight from RAM ring.
-  if kind == "chunk" {
+  // Fast path: ephemeral streaming token chunks and stall warnings never touch SQLite — served straight from RAM ring.
+  if kind == "chunk" || kind == "stall_warning" {
     sync.lock(&eng.lock)
     id := eng.last_event_id + 1
     eng.last_event_id = id
@@ -3764,6 +3798,17 @@ fn is_run_cancelled(eng: *Engine, run_id: str) bool {
   defer eng_stmt_release(eng, &acq)
   if !(sqlite.first(&acq.stmt, run_id) catch false) { return true }
   return strings.from_bytes(sqlite.bytes(&acq.stmt, 0)) == "cancelled"
+}
+
+fn is_run_waiting_for_user(eng: *Engine, run_id: str) bool {
+  if run_id.len == 0 { return false }
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  acq := eng_stmt_acquire(eng, StmtIsRunCancelled, "SELECT status FROM runs WHERE id = ?1") catch { return false }
+  defer eng_stmt_release(eng, &acq)
+  if !(sqlite.first(&acq.stmt, run_id) catch false) { return false }
+  st := strings.from_bytes(sqlite.bytes(&acq.stmt, 0))
+  return st == "waiting_input" || st == "waiting_approval" || st == "rate_limited"
 }
 
 // ============================================================

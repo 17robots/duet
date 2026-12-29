@@ -105,14 +105,16 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
 
 if [[ "${INSTALL_SERVICE}" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
-  mkdir -p "${HOME}/.config/systemd/user" "${HOME}/.local/share/duet"
-  DB_PATH="${HOME}/.local/share/duet/duet.sqlite3"
-  validate_safe_path "DB_PATH" "${DB_PATH}"
-  SAFE_PATH="${PATH//\\/\\\\}"
-  SAFE_PATH="${SAFE_PATH//\"/\\\"}"
-  SAFE_PATH="${SAFE_PATH//$'\n'/}"
-  SAFE_PATH="${SAFE_PATH//$'\r'/}"
-  cat > "${HOME}/.config/systemd/user/duet.service" <<EOF
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p "${HOME}/.config/systemd/user" "${HOME}/.local/share/duet"
+    DB_PATH="${DUET_DB:-${HOME}/.local/share/duet/duet.sqlite3}"
+    validate_safe_path "DB_PATH" "${DB_PATH}"
+    mkdir -p "$(dirname "${DB_PATH}")"
+    SAFE_PATH="${PATH//\\/\\\\}"
+    SAFE_PATH="${SAFE_PATH//\"/\\\"}"
+    SAFE_PATH="${SAFE_PATH//$'\n'/}"
+    SAFE_PATH="${SAFE_PATH//$'\r'/}"
+    cat > "${HOME}/.config/systemd/user/duet.service" <<EOF
 [Unit]
 Description=duet Local Multi-Agent Orchestrator
 After=network-online.target
@@ -129,9 +131,18 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 EOF
-  systemctl --user daemon-reload
-  systemctl --user enable --now duet.service
-  echo "Installed & started systemd user service: duet.service (http://127.0.0.1:${PORT}, db ${DB_PATH})"
+    systemctl --user daemon-reload
+    if systemctl --user is-active --quiet duet.service; then
+      systemctl --user enable duet.service
+      systemctl --user restart duet.service
+      echo "Updated & restarted systemd user service: duet.service (http://127.0.0.1:${PORT}, db ${DB_PATH})"
+    else
+      systemctl --user enable --now duet.service
+      echo "Installed & started systemd user service: duet.service (http://127.0.0.1:${PORT}, db ${DB_PATH})"
+    fi
+  else
+    echo "Skipping systemd user service (no active systemd user session; pass --no-service to silence)." >&2
+  fi
 fi
 
 echo "Installed duet into ${PREFIX}/bin"

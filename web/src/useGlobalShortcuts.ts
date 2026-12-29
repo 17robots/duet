@@ -3,6 +3,8 @@ import {
   type KeybindActionId,
   type KeybindMap,
   type KeybindWhenContext,
+  isTerminalReadlineAltChord,
+  isTerminalReadlinePassThroughEnabled,
   matchesAction,
 } from "./keybinds";
 import type { SettingsTabId } from "./SettingsModal";
@@ -374,6 +376,11 @@ export function attachGlobalShortcutsAndLifecycle(
       !e.shiftKey &&
       (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "o")
     ) {
+      return;
+    }
+
+    // KB-3: allow standard readline Alt+B / Alt+F / Alt+D / Alt+Backspace inside terminals
+    if (inTerminal && isTerminalReadlinePassThroughEnabled() && isTerminalReadlineAltChord(e)) {
       return;
     }
 

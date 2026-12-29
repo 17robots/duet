@@ -26,7 +26,12 @@ import {
 import { WIDTH_LABELS } from "./paneWidths";
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from "./ContextMenu";
 import { IconClose, IconPlus, IconSearch, IconTerminal } from "./icons";
-import { isAltGraphOrComposing, matchesAnyBoundAction } from "./keybinds";
+import {
+  isAltGraphOrComposing,
+  isTerminalReadlineAltChord,
+  isTerminalReadlinePassThroughEnabled,
+  matchesAnyBoundAction,
+} from "./keybinds";
 import { loadAppearance } from "./themes";
 import { findTerminalFileLinks, resolveTerminalFilePath } from "./terminalLinks";
 import {
@@ -928,6 +933,9 @@ function TerminalSlot(props: {
               return false;
             }
             if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && (lowKey === "k" || lowKey === "o")) {
+              return true;
+            }
+            if (isTerminalReadlinePassThroughEnabled() && isTerminalReadlineAltChord(ev)) {
               return true;
             }
             if (matchesAnyBoundAction(ev, undefined, { inTerminal: true, inInput: false })) {

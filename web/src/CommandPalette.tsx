@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { type KeybindActionId, type KeybindMap, formatChord, getChord } from "./keybinds";
 import { attachModalFocusTrap } from "./modalFocus";
+import type { InterfaceMode } from "./progressiveDisclosure";
 import type {
   RunRecord,
   RunSearchHit,
@@ -67,6 +68,8 @@ export interface CommandPaletteProps {
   onOpenGuestShare?: () => void;
   onCloneRepo?: () => void;
   onOpenWelcome?: () => void;
+  interfaceMode?: InterfaceMode;
+  onToggleInterfaceMode?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -457,6 +460,26 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onOpenDevices?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleInterfaceMode
+        ? [
+            {
+              id: "act-interface-mode",
+              group: "Actions",
+              title:
+                props.interfaceMode === "full"
+                  ? "Interface: Switch to Focused Mode (Calm Day-1 UI)"
+                  : "Interface: Show All Power Tools (Full Mode)",
+              sub:
+                props.interfaceMode === "full"
+                  ? "Tuck Kanban, Race, Worktrees, Workflows & Schedules out of everyday chrome"
+                  : "Reveal Kanban Board, Race Arena, Worktrees, Workflows, Schedules & Secrets up front",
+              run: () => {
+                props.onClose();
+                props.onToggleInterfaceMode?.();
               },
             },
           ]

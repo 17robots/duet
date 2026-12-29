@@ -39,6 +39,12 @@ import {
 } from "./overviewNav";
 import { HOME_WS, isVirtualPaneId } from "./stripState";
 import {
+  type InterfaceMode,
+  normalizeInterfaceMode,
+  shouldShowHomeBoardToggle,
+  shouldShowPowerNavTools,
+} from "./progressiveDisclosure";
+import {
   NAV_SCOPE_KEY,
   TILE_JUMP_KEYS,
   classifyRunState,
@@ -92,6 +98,8 @@ export interface WorkspaceNavigatorProps {
   /** Home view mode: scrollable horizontal strip vs live Kanban board */
   homeViewMode?: "strip" | "board";
   onToggleHomeViewMode?: () => void;
+  /** Progressive disclosure interface mode (Focused vs Full) */
+  interfaceMode?: InterfaceMode;
   /** Alt key held (reveals 0..9 workspace jump badges and peeks sidebar when hidden) */
   altPeek: boolean;
   /** Ctrl key held (reveals 1..9 item jump badges and peeks sidebar when hidden) */
@@ -267,6 +275,19 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
   const [footerBucket, setFooterBucket] = createSignal<NavFooterBucket>("active");
   const [navScope, setNavScope] = createSignal<NavScopeFilter>(loadNavScope());
   const [toolsOpen, setToolsOpen] = createSignal(false);
+  const [moreToolsOpen, setMoreToolsOpen] = createSignal(false);
+  const interfaceMode = () => normalizeInterfaceMode(props.interfaceMode);
+  const showHomeBoardPill = () =>
+    shouldShowHomeBoardToggle({
+      mode: interfaceMode(),
+      homeViewMode: props.homeViewMode,
+    });
+  const showPowerTools = () =>
+    shouldShowPowerNavTools({
+      mode: interfaceMode(),
+      hasRemotes: Boolean(props.machineLabel),
+      expanded: moreToolsOpen(),
+    });
   const [collapsedWs, setCollapsedWs] = createSignal<Set<string>>(loadCollapsedSet());
 
   const updateNavScope = (next: NavScopeFilter) => {
@@ -2112,7 +2133,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           >
                             <IconPlus size={11} />
                           </button>
-                          <Show when={isHome() && props.onToggleHomeViewMode}>
+                          <Show when={isHome() && props.onToggleHomeViewMode && showHomeBoardPill()}>
                             <button
                               type="button"
                               class={`nav-home-scope-pill ${props.homeViewMode === "board" ? "is-all" : ""}`}
@@ -3066,36 +3087,54 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                     >
                       <span class="menu-row-label">Issues</span>
                     </button>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setToolsOpen(false);
-                        props.onOpenUsage();
-                      }}
+                    <Show
+                      when={showPowerTools()}
+                      fallback={
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMoreToolsOpen(true);
+                          }}
+                        >
+                          <span class="menu-row-label" style="color:var(--text-muted);">
+                            More tools (Usage, Devices, Pairing)…
+                          </span>
+                        </button>
+                      }
                     >
-                      <span class="menu-row-label">Usage &amp; Limits</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setToolsOpen(false);
-                        props.onOpenDevices();
-                      }}
-                    >
-                      <span class="menu-row-label">Devices</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setToolsOpen(false);
-                        props.onOpenConnect();
-                      }}
-                    >
-                      <span class="menu-row-label">Phone &amp; Remote Pairing…</span>
-                    </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setToolsOpen(false);
+                          props.onOpenUsage();
+                        }}
+                      >
+                        <span class="menu-row-label">Usage &amp; Limits</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setToolsOpen(false);
+                          props.onOpenDevices();
+                        }}
+                      >
+                        <span class="menu-row-label">Devices</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setToolsOpen(false);
+                          props.onOpenConnect();
+                        }}
+                      >
+                        <span class="menu-row-label">Phone &amp; Remote Pairing…</span>
+                      </button>
+                    </Show>
                     <div class="menu-divider" />
                     <button
                       type="button"

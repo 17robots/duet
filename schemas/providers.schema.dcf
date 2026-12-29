@@ -1,7 +1,7 @@
 // Schema for duet provider configuration (duet.dcf).
 
-/// Provider ID used when a step or quick run omits `provider`.
-default_provider: string = claude
+/// Provider ID used when a step or quick run omits `provider` ("auto" selects the first available CLI).
+default_provider: string = "auto"
 
 /// Port for `duet serve`.
 port: u16 = 4321 min 1
@@ -11,6 +11,9 @@ database: string = ".duet/duet.sqlite3"
 
 /// Directory containing workflow `.dcf` files.
 workflows_dir: string = "workflows"
+
+/// Seconds of silence during an active agent run before emitting a non-fatal stall warning (0 disables).
+stall_warn_secs: i64 = 60 min 0
 
 /// Configured AI providers and local/subscription adapters.
 providers: [{

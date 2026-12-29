@@ -1,10 +1,12 @@
-// duet-desktop: native GTK 3 + WebKitGTK 4.1 desktop app for duet (matching Trackr).
+// duet-desktop: cross-platform native desktop app for duet via `deps/kit/webview`
+// (Linux GTK 3 + WebKitGTK, macOS Cocoa + WKWebView, Windows Win32 + Edge WebView2).
 //
 // Usage:
-//   duet-desktop                connect to running duet or start local server on :4321
+//   duet-desktop                connect to running duet or start local server on :4321 (auto-fallback if busy)
 //   duet-desktop --port PORT    use a specific local port
-//   duet-desktop --dir FOLDER   use a specific duet workspace directory (with duet.dcf)
+//   duet-desktop --dir FOLDER   use a specific duet workspace directory (with duet.dcf / web/dist)
 //   duet-desktop --url URL      open an existing/remote duet server directly
+//   duet-desktop --devtools     enable WebView DevTools / Inspector
 
 use "core/io"
 use "core/parse"
@@ -12,14 +14,34 @@ use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
-use "std/net/socket"
 use "std/process"
-use "std/time"
+use kitwebview "../deps/kit/webview"
 
 const DefaultPort: u16 = 4321
+const FallbackPortBase: u16 = 24321
+const FallbackPortSpan: u16 = 1000
+const DuetHealthPath: str = "/api/health"
+const DuetHealthToken: str = `"service":"duet"`
 
-told_buf: [1024]u8
-told_len: usize = 0
+// Cross-platform environment variables forwarded to the managed `duet serve` process.
+const ForwardedEnvNames: [48]str = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+  "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+  "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_DATA_DIRS",
+  "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+  "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "PATHEXT",
+  "DUET_HOME", "DUET_BIN", "DUET_DB", "DUET_PORT", "DUET_STATE_DIR", "DUET_STALL_WARN_SECS",
+  "DUET_ALLOW_INSECURE_REMOTE", "DUET_DESKTOP_DEVTOOLS",
+  "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+  "OLLAMA_HOST", "GH_TOKEN", "GITHUB_TOKEN",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+]
+
+thread_local told_buf: [1024]u8
+thread_local told_len: usize = 0
+
+thread_local g_managed_running: bool = false
+thread_local g_managed_child: *process.Child = nil
 
 fn told_text() str {
   return strings.from_bytes(told_buf[..told_len])
@@ -34,25 +56,35 @@ fn tell(message: str) {
 
 nocopy struct LocalServer {
   running: bool,
-  managed: bool,
   child: *process.Child,
   url: str,
   log_path: str,
-  argv0: str,
-  dir_override: str,
   port: u16,
-  exit_code: u32,
-  exit_signal: u32,
 }
 
 fn print_usage() {
-  console.println("usage: duet-desktop [--port 4321] [--dir FOLDER]")
-  console.println("       duet-desktop --url URL")
+  console.println("usage: duet-desktop [--port 4321] [--dir FOLDER] [--devtools]")
+  console.println("       duet-desktop --url URL [--devtools]")
 }
 
 fn usage() i32 {
   print_usage()
   return 2
+}
+
+fn check_managed_server_exit(_ctx: rawptr) i32 {
+  if !g_managed_running || g_managed_child == nil { return 0 }
+  status := process.wait(g_managed_child, true) catch .{ finished: true }
+  if status.finished {
+    g_managed_running = false
+    console.eprintln(
+      "duet-desktop: local duet server stopped (exit {}, signal {})",
+      status.code,
+      status.signal,
+    )
+    return 1
+  }
+  return 0
 }
 
 fn main() i32 {
@@ -65,19 +97,26 @@ fn main() i32 {
     url: str = ""
     dir_override: str = ""
     port: u16 = DefaultPort
+    explicit_port := false
+    devtools := strings.trim(process.environment_or("DUET_DESKTOP_DEVTOOLS", "")) == "1"
 
     i: usize = 0
     for i < args.len {
       a := args[i]
-      if (a == "--help") || (a == "-h") {
+      if a == "--help" || a == "-h" {
         print_usage()
         return 0
       }
-      if (a == "--url") {
+      if a == "--devtools" {
+        devtools = true
+        i += 1
+        continue
+      }
+      if a == "--url" {
         if i + 1 >= args.len { return usage() }
         url = args[i + 1]
-        if !is_http_or_https_url(url) { return usage() }
-        if is_insecure_remote_url(url) {
+        if !kitwebview.is_safe_http_url(url) { return usage() }
+        if kitwebview.is_insecure_remote_url(url) {
           allow_insecure := false
           region scratch(label: "duet_desktop.env", limit: 16 * 1024) {
             allow_insecure = strings.trim(process.environment_or("DUET_ALLOW_INSECURE_REMOTE", "")) == "1"
@@ -91,140 +130,123 @@ fn main() i32 {
         i += 2
         continue
       }
-      if (a == "--dir") {
+      if a == "--dir" {
         if i + 1 >= args.len { return usage() }
         dir_override = args[i + 1]
         i += 2
         continue
       }
-      if (a == "--port") {
+      if a == "--port" {
         if i + 1 >= args.len { return usage() }
         parsed := parse.value<u64>(args[i + 1]) catch 0
         if parsed == 0 || parsed > 65535 { return usage() }
         port = #cast(u16, parsed)
+        explicit_port = true
         i += 2
         continue
       }
       i += 1
     }
 
-    explicit_target := url.len > 0 || dir_override.len > 0 || port != DefaultPort
-
-    // Raise an already-running desktop window BEFORE probing or spawning a local server,
-    // unless an explicit --url, --dir, or non-default --port was passed.
-    if !explicit_target && platform_try_raise_existing() { return 0 }
-
+    state_dir := resolve_state_dir()
     server: LocalServer
     problem: str = ""
     if url.len == 0 {
-      // If a duet server (e.g. systemd duet.service or manual `duet serve`) is already listening,
-      // verify its /api/health identity before attaching so an unrelated local service is never opened.
+      // Probe requested port for an existing Duet server (e.g. systemd duet.service or `duet serve`).
       if is_duet_server_listening(port) {
         url = strings.format("http://127.0.0.1:{}", port)
       } else {
-        self_arg: str = ""
-        if raw_args.len > 0 { self_arg = raw_args[0] }
-        for {
-          server = start_local_server(self_arg, dir_override, port) catch err {
-            if told_len == 0 {
-              tell(strings.format("could not start local duet server: {}", err))
+        target_port := port
+        if !kitwebview.is_tcp_port_free("127.0.0.1", target_port) {
+          if !explicit_port {
+            picked := kitwebview.pick_available_port(DefaultPort, FallbackPortBase, FallbackPortSpan)
+            if picked == 0 {
+              tell(strings.format("port {} is occupied and no fallback loopback port could be bound", target_port))
+              problem = told_text()
+            } else {
+              console.println(
+                "duet-desktop: port {} is in use by another process; using free port {}",
+                target_port,
+                picked,
+              )
+              target_port = picked
             }
+          } else {
+            tell(strings.format("requested port {} is already in use by another service (not duet)", target_port))
             problem = told_text()
+          }
+        }
+
+        if problem.len == 0 {
+          self_arg: str = ""
+          if raw_args.len > 0 { self_arg = raw_args[0] }
+          for {
+            server = start_local_server(self_arg, dir_override, state_dir, target_port) catch err {
+              if told_len == 0 {
+                tell(strings.format("could not start local duet server: {}", err))
+              }
+              problem = told_text()
+              break
+            }
             break
           }
-          break
-        }
-        if server.running {
-          url = server.url
-        } else {
-          url = strings.format("http://127.0.0.1:{}", port)
-          server.managed = true
-          server.argv0 = self_arg
-          server.dir_override = dir_override
-          server.port = port
-          server.url = url
-          server.log_path = platform_server_log_path()
+          if server.running {
+            url = server.url
+            port = server.port
+          }
         }
       }
-      // Attach the local 0600 control-session bootstrap token when present so strict UI session mode works seamlessly.
-      if problem.len == 0 {
+
+      if problem.len == 0 && url.len > 0 {
         url = attach_local_bootstrap_token(url, port)
       }
     }
 
-    code := platform_run_window(url, problem, &server, !explicit_target)
+    cfg := kitwebview.default_config("duet", "duet", url)
+    cfg.width = 1440
+    cfg.height = 920
+    cfg.min_width = 640
+    cfg.min_height = 480
+    cfg.icon_name = "duet"
+    cfg.background_hex = "#0d1118"
+    cfg.devtools = devtools
+    cfg.allow_clipboard = true
+    cfg.allow_popups = true
+    cfg.open_external_links = true
+    cfg.persist_state = true
+    cfg.persist_cookies = true
+    cfg.state_dir = state_dir
+    if state_dir.len > 0 {
+      cfg.desktop_url_file = strings.format("{}/desktop.url", kitwebview.trimmed_slashes(state_dir))
+    }
+    cfg.enable_media = true
+    cfg.enable_media_stream = true
+    cfg.enable_webgl = true
+    cfg.cache_model_browser = true
+    cfg.zoom_shortcuts = true
+    cfg.fullscreen_shortcut = true
+    cfg.reload_shortcuts = true
+    cfg.double_ctrl_q_guard = true
+
+    if problem.len > 0 {
+      cfg.url = ""
+      cfg.html = kitwebview.problem_page_html("duet", "duet could not start", problem, "#0d1118")
+    } else if server.running {
+      g_managed_child = server.child
+      g_managed_running = true
+      cfg.check_exit = check_managed_server_exit
+      cfg.check_exit_ctx = nil
+    }
+
+    code := kitwebview.run_webview(cfg)
+    g_managed_running = false
+    g_managed_child = nil
     if server.running {
       stop_local_server(&server)
     }
+    if problem.len > 0 { return 1 }
     return code
   }
-}
-
-fn ascii_lower_byte(ch: u8) u8 {
-  if ch >= 'A' && ch <= 'Z' { return ch + 32 }
-  return ch
-}
-
-fn starts_with_ascii_ci(s: str, prefix: str) bool {
-  if s.len < prefix.len { return false }
-  for i in 0..prefix.len {
-    if ascii_lower_byte(s[i]) != ascii_lower_byte(prefix[i]) { return false }
-  }
-  return true
-}
-
-fn is_loopback_ipv4_host(host: str) bool {
-  if !strings.starts_with(host, "127.") { return false }
-  parts: i32 = 0
-  start: usize = 0
-  for i in 0..(host.len + 1) {
-    if i == host.len || host[i] == '.' {
-      seg := host[start..i]
-      if seg.len == 0 || seg.len > 3 { return false }
-      if seg.len > 1 && seg[0] == '0' { return false }
-      for j in 0..seg.len {
-        if seg[j] < '0' || seg[j] > '9' { return false }
-      }
-      val := parse.value<u64>(seg) catch 999
-      if val > 255 { return false }
-      if parts == 0 && val != 127 { return false }
-      parts += 1
-      start = i + 1
-    }
-  }
-  return parts == 4
-}
-
-fn is_loopback_host(host: str) bool {
-  if host.len == 0 { return false }
-  if host == "[::1]" { return true }
-  if starts_with_ascii_ci(host, "localhost") && host.len == 9 { return true }
-  return is_loopback_ipv4_host(host)
-}
-
-fn is_insecure_remote_url(url: str) bool {
-  if starts_with_ascii_ci(url, "https://") { return false }
-  if !starts_with_ascii_ci(url, "http://") { return false }
-  rest := url[7..]
-  auth_end := rest.len
-  for i in 0..rest.len {
-    ch := rest[i]
-    if ch == '/' || ch == '?' || ch == '#' {
-      auth_end = i
-      break
-    }
-  }
-  auth := rest[..auth_end]
-  if auth.len == 0 || strings.contains(auth, "@") || strings.contains(auth, "\\") { return true }
-  host := auth
-  if auth[0] == '[' {
-    close_idx := strings.find_byte(auth, ']') catch { return true }
-    host = auth[..close_idx + 1]
-  } else {
-    colon_idx := strings.find_byte(auth, ':') catch auth.len
-    host = auth[..colon_idx]
-  }
-  return !is_loopback_host(host)
 }
 
 fn read_log_tail(log_path: str, max_bytes: usize) str in region {
@@ -234,7 +256,6 @@ fn read_log_tail(log_path: str, max_bytes: usize) str in region {
   if trimmed.len == 0 { return "" }
   if trimmed.len <= max_bytes { return trimmed }
   start := trimmed.len - max_bytes
-  // Advance to next newline if available so we don't slice mid-line
   nl := strings.find_byte(trimmed[start..], '\n') catch 0
   if nl > 0 && start + nl + 1 < trimmed.len {
     start = start + nl + 1
@@ -242,160 +263,246 @@ fn read_log_tail(log_path: str, max_bytes: usize) str in region {
   return strings.trim(trimmed[start..])
 }
 
-fn is_http_or_https_url(url: str) bool {
-  prefix_len: usize = 0
-  if starts_with_ascii_ci(url, "http://") {
-    prefix_len = 7
-  } else if starts_with_ascii_ci(url, "https://") {
-    prefix_len = 8
-  } else {
-    return false
+fn resolve_state_dir() str in region {
+  env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
+  if env_dir.len > 0 {
+    fs.make_directory_all(env_dir) catch {}
+    return kitwebview.trimmed_slashes(env_dir)
   }
-  if url.len <= prefix_len { return false }
-  first := url[prefix_len]
-  if first == '/' || first == '?' || first == '#' || first == '\\' { return false }
-  for i in 0..url.len {
-    ch := url[i]
-    if ch <= 0x20 || ch == 0x7f { return false }
+  xdg_state := strings.trim(process.environment_or("XDG_STATE_HOME", ""))
+  if xdg_state.len > 0 {
+    d := strings.format("{}/duet", kitwebview.trimmed_slashes(xdg_state))
+    fs.make_directory_all(d) catch {}
+    return d
   }
-  return true
-}
-
-fn trimmed_slashes(path: str) str {
-  n := path.len
-  for n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\') { n -= 1 }
-  return path[..n]
-}
-
-fn directory_of(path: str) str {
-  i := path.len
-  for i > 0 {
-    i -= 1
-    if path[i] == '/' || path[i] == '\\' { return path[..i] }
+  local_app := strings.trim(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    d := strings.format("{}/duet", kitwebview.trimmed_slashes(local_app))
+    fs.make_directory_all(d) catch {}
+    return d
+  }
+  home := strings.trim(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    h := kitwebview.trimmed_slashes(home)
+    mac_lib := strings.format("{}/Library/Application Support", h)
+    if fs.exists(mac_lib) {
+      d := strings.format("{}/duet", mac_lib)
+      fs.make_directory_all(d) catch {}
+      return d
+    }
+    d := strings.format("{}/.local/state/duet", h)
+    fs.make_directory_all(d) catch {}
+    return d
   }
   return ""
+}
+
+fn server_log_path_for(state_dir: str) str in region {
+  if state_dir.len == 0 { return "" }
+  return strings.format("{}/desktop-server.log", kitwebview.trimmed_slashes(state_dir))
+}
+
+fn find_web_dist_in(dir: str) str in region {
+  if dir.len == 0 { return "" }
+  clean := kitwebview.trimmed_slashes(dir)
+  if clean.len == 0 || clean.len > 4000 { return "" }
+  c1 := strings.format("{}/web/dist", clean)
+  if fs.exists(strings.format("{}/index.html", c1)) { return c1 }
+  c2 := strings.format("{}/web-dist", clean)
+  if fs.exists(strings.format("{}/index.html", c2)) { return c2 }
+  return ""
+}
+
+fn has_web_dist(dir: str) bool {
+  if dir.len == 0 { return false }
+  clean := kitwebview.trimmed_slashes(dir)
+  if clean.len == 0 || clean.len > 4000 { return false }
+  buf: [8192]u8
+  region scratch(buf[..]) {
+    return fs.exists(strings.format("{}/web/dist/index.html", clean)) ||
+      fs.exists(strings.format("{}/web-dist/index.html", clean))
+  }
 }
 
 fn is_duet_home(dir: str) bool {
   if dir.len == 0 { return false }
-  clean := trimmed_slashes(dir)
+  clean := kitwebview.trimmed_slashes(dir)
   if clean.len == 0 || clean.len > 4000 { return false }
   buf: [8192]u8
   region scratch(buf[..]) {
-    return fs.exists(strings.format("{}/duet.dcf", clean)) &&
+    if fs.exists(strings.format("{}/duet.dcf", clean)) &&
       fs.exists(strings.format("{}/schemas/providers.schema.dcf", clean))
+    {
+      return true
+    }
+    return has_web_dist(clean)
   }
 }
 
 fn resolve_duet_home(exe_dir: str, override_dir: str) str in region {
-  if override_dir.len > 0 && is_duet_home(override_dir) { return trimmed_slashes(override_dir) }
-  env_home := process.environment_or("DUET_HOME", "")
-  if env_home.len > 0 && is_duet_home(env_home) { return trimmed_slashes(env_home) }
-  // If launched from build/duet-desktop or <prefix>/bin/duet-desktop (e.g. mise / tarball),
-  // check <prefix>/share/duet first, then the parent directory (repo root).
-  parent := directory_of(exe_dir)
-  if parent.len > 0 {
-    share_cand := strings.format("{}/share/duet", trimmed_slashes(parent))
-    if is_duet_home(share_cand) { return share_cand }
+  if override_dir.len > 0 && is_duet_home(override_dir) {
+    return kitwebview.trimmed_slashes(override_dir)
   }
-  if is_duet_home(parent) { return parent }
-  if is_duet_home(exe_dir) { return exe_dir }
+  env_home := strings.trim(process.environment_or("DUET_HOME", ""))
+  if env_home.len > 0 && is_duet_home(env_home) {
+    return kitwebview.trimmed_slashes(env_home)
+  }
 
-  home := trimmed_slashes(process.environment_or("HOME", ""))
+  // Binary-relative lookup first (<prefix>/share/duet, <repo-root>, <exe_dir>) so moving
+  // a git checkout never silently breaks an installed desktop binary.
+  if exe_dir.len > 0 {
+    parent := kitwebview.directory_of(exe_dir)
+    if parent.len > 0 {
+      share_cand := strings.format("{}/share/duet", kitwebview.trimmed_slashes(parent))
+      if is_duet_home(share_cand) { return share_cand }
+      if is_duet_home(parent) { return kitwebview.trimmed_slashes(parent) }
+    }
+    if is_duet_home(exe_dir) { return kitwebview.trimmed_slashes(exe_dir) }
+  }
+
+  // Cross-platform user data directories (XDG / macOS Application Support / Windows LocalAppData).
+  xdg_data := strings.trim(process.environment_or("XDG_DATA_HOME", ""))
+  if xdg_data.len > 0 {
+    xdg_cand := strings.format("{}/duet", kitwebview.trimmed_slashes(xdg_data))
+    if is_duet_home(xdg_cand) { return xdg_cand }
+  }
+  local_app := strings.trim(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    win_cand := strings.format("{}/duet", kitwebview.trimmed_slashes(local_app))
+    if is_duet_home(win_cand) { return win_cand }
+  }
+  home := strings.trim(process.environment_or("HOME", ""))
   if home.len > 0 {
-    xdg := strings.format("{}/.local/share/duet", home)
+    h := kitwebview.trimmed_slashes(home)
+    xdg := strings.format("{}/.local/share/duet", h)
     if is_duet_home(xdg) { return xdg }
-    // Also check a recorded root path file written by `deck run install-desktop`.
-    root_hint_path := strings.format("{}/.local/share/duet/root", home)
+    mac := strings.format("{}/Library/Application Support/duet", h)
+    if is_duet_home(mac) { return mac }
+    root_hint_path := strings.format("{}/root", xdg)
     raw_hint := fs.read_text(root_hint_path) catch ""
     hint := strings.trim(raw_hint)
-    if hint.len > 0 && is_duet_home(hint) { return trimmed_slashes(hint) }
+    if hint.len > 0 && is_duet_home(hint) { return kitwebview.trimmed_slashes(hint) }
   }
 
+  if is_duet_home("/usr/local/share/duet") { return "/usr/local/share/duet" }
+  if is_duet_home("/usr/share/duet") { return "/usr/share/duet" }
+
   cwd: str = process.current_directory() catch ""
-  if is_duet_home(cwd) { return trimmed_slashes(cwd) }
+  if is_duet_home(cwd) { return kitwebview.trimmed_slashes(cwd) }
   return ""
 }
 
 fn resolve_duet_binary(exe_dir: str, duet_home: str) str in region {
-  env_bin := process.environment_or("DUET_BIN", "")
+  env_bin := strings.trim(process.environment_or("DUET_BIN", ""))
   if env_bin.len > 0 && fs.exists(env_bin) { return env_bin }
 
-  sib := strings.format("{}/duet", trimmed_slashes(exe_dir))
-  if fs.exists(sib) { return sib }
+  if exe_dir.len > 0 {
+    clean_exe := kitwebview.trimmed_slashes(exe_dir)
+    sib := strings.format("{}/duet", clean_exe)
+    if fs.exists(sib) { return sib }
+    sib_exe := strings.format("{}/duet.exe", clean_exe)
+    if fs.exists(sib_exe) { return sib_exe }
+  }
 
   if duet_home.len > 0 {
-    built := strings.format("{}/build/duet", trimmed_slashes(duet_home))
+    clean_home := kitwebview.trimmed_slashes(duet_home)
+    built := strings.format("{}/build/duet", clean_home)
     if fs.exists(built) { return built }
+    built_exe := strings.format("{}/build/duet.exe", clean_home)
+    if fs.exists(built_exe) { return built_exe }
   }
 
   found := process.find_executable("duet") catch ""
-  return found
+  if found.len > 0 { return found }
+  found_exe := process.find_executable("duet.exe") catch ""
+  return found_exe
 }
 
-fn inherit_all_env() []str in region {
-  raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch err {
-    console.eprintln("duet-desktop: warning: could not read /proc/self/environ ({}); spawning server with empty environment", err)
-    empty_env: []str
-    return empty_env
-  }
-  if raw.len == 0 {
-    empty_env: []str
-    return empty_env
-  }
-  count: usize = 0
-  start: usize = 0
-  for i in 0..(raw.len + 1) {
-    if i == raw.len || raw[i] == 0 {
-      entry := strings.from_bytes(raw[start..i])
-      if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
-        count += 1
+fn forwarded_environment() []str in region {
+  // Forward cross-platform environment variables without depending on Linux-only /proc/self/environ.
+  // If /proc/self/environ exists (Linux), preserve extra user/provider env vars too.
+  if fs.exists("/proc/self/environ") {
+    raw := fs.read_all("/proc/self/environ", 4 * 1024 * 1024) catch []
+    if raw.len > 0 {
+      count: usize = 0
+      start: usize = 0
+      for i in 0..(raw.len + 1) {
+        if i == raw.len || raw[i] == 0 {
+          entry := strings.from_bytes(raw[start..i])
+          if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
+            count += 1
+          }
+          start = i + 1
+        }
       }
-      start = i + 1
+      if count > 0 {
+        out := #alloc([]str, count)
+        idx: usize = 0
+        start = 0
+        for i in 0..(raw.len + 1) {
+          if i == raw.len || raw[i] == 0 {
+            entry := strings.from_bytes(raw[start..i])
+            if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
+              out[idx] = entry
+              idx += 1
+            }
+            start = i + 1
+          }
+        }
+        return out[..idx]
+      }
     }
   }
-  out := #alloc([]str, count)
-  idx: usize = 0
-  start = 0
-  for i in 0..(raw.len + 1) {
-    if i == raw.len || raw[i] == 0 {
-      entry := strings.from_bytes(raw[start..i])
-      if entry.len > 0 && strings.contains(entry, "=") && !strings.starts_with(entry, "=") {
-        out[idx] = entry
-        idx += 1
-      }
-      start = i + 1
-    }
+
+  out := #alloc([]str, ForwardedEnvNames.len)
+  n: usize = 0
+  for name in ForwardedEnvNames {
+    value := process.environment(name) catch { continue }
+    out[n] = strings.format("{}={}", name, value)
+    n += 1
   }
-  return out[..idx]
+  return out[..n]
 }
 
 fn start_local_server(
   argv0: str,
   dir_override: str,
+  state_dir: str,
   port: u16,
 ) LocalServer!io.IoErr in region {
-  self_exe := platform_self_exe(argv0)
-  exe_dir := directory_of(self_exe)
+  self_exe := kitwebview.self_executable_path(argv0, "duet-desktop")
+  exe_dir := kitwebview.directory_of(self_exe)
   duet_home := resolve_duet_home(exe_dir, dir_override)
-  if duet_home.len == 0 {
-    tell("could not locate duet.dcf and schemas/. Run `deck run install-desktop` inside your duet repo or pass --dir FOLDER.")
-    fail .NotFound
-  }
   duet_bin := resolve_duet_binary(exe_dir, duet_home)
   if duet_bin.len == 0 {
     tell("could not locate the `duet` server binary next to duet-desktop or on PATH.")
     fail .NotFound
   }
+  launch_dir := duet_home
+  if launch_dir.len == 0 {
+    launch_dir = process.current_directory() catch exe_dir
+  }
+  web_dir := find_web_dist_in(duet_home)
 
-  argv: [4]str = [
-    duet_bin,
-    "serve",
-    "--port",
-    strings.format("{}", port),
-  ]
-  env := inherit_all_env()
-  log_path := platform_server_log_path()
+  argv: [6]str
+  argc: usize = 0
+  argv[argc] = duet_bin
+  argc += 1
+  argv[argc] = "serve"
+  argc += 1
+  argv[argc] = "--port"
+  argc += 1
+  argv[argc] = strings.format("{}", port)
+  argc += 1
+  if web_dir.len > 0 {
+    argv[argc] = "--web"
+    argc += 1
+    argv[argc] = web_dir
+    argc += 1
+  }
+
+  env := forwarded_environment()
+  log_path := server_log_path_for(state_dir)
   out_redir := process.Redirect{}
   err_redir := process.Redirect{}
   log_file: fs.File
@@ -410,14 +517,15 @@ fn start_local_server(
       log_open = true
     }
   }
-  console.println("duet-desktop: starting {} in {} on port {}", duet_bin, duet_home, port)
+
+  console.println("duet-desktop: starting {} in {} on port {}", duet_bin, launch_dir, port)
   child := process.spawn(
     duet_bin,
-    argv[..],
+    argv[..argc],
     .{
       output: out_redir,
       error: err_redir,
-      directory: duet_home,
+      directory: launch_dir,
       environment: env,
       group: true,
     },
@@ -426,115 +534,37 @@ fn start_local_server(
     fail err
   }
   if log_open { fs.close(&log_file) }
-  wait_until_listening(child, port, log_path) catch err {
+
+  kitwebview.wait_for_http_health(
+    child,
+    "127.0.0.1",
+    port,
+    DuetHealthPath,
+    DuetHealthToken,
+    15000,
+  ) catch err {
     process.terminate_tree(child) catch {}
     _ = process.wait(child, false) catch .{}
     process.close(child)
+    region {
+      tail := read_log_tail(log_path, 400)
+      if tail.len > 0 {
+        tell(strings.format("duet server failed to start on port {} ({}):\n{}", port, err, tail))
+      } else if log_path.len > 0 {
+        tell(strings.format("duet server failed to start on port {} ({}). Check logs at {}", port, err, log_path))
+      } else {
+        tell(strings.format("duet server failed to start on port {} ({})", port, err))
+      }
+    }
     fail err
   }
+
   return .{
     running: true,
-    managed: true,
     child: child,
     url: strings.format("http://127.0.0.1:{}", port),
     log_path: log_path,
-    argv0: argv0,
-    dir_override: dir_override,
     port: port,
-    exit_code: 0,
-    exit_signal: 0,
-  }
-}
-
-fn restart_local_server(server: *LocalServer) bool in region out {
-  if server == nil || !server.managed { return false }
-  if server.running {
-    stop_local_server(server)
-  }
-  told_len = 0
-  region scratch {
-    self_exe := platform_self_exe(server.argv0)
-    exe_dir := directory_of(self_exe)
-    duet_home := resolve_duet_home(exe_dir, server.dir_override)
-    if duet_home.len == 0 {
-      tell("could not locate duet.dcf and schemas/.")
-      return false
-    }
-    duet_bin := resolve_duet_binary(exe_dir, duet_home)
-    if duet_bin.len == 0 {
-      tell("could not locate the `duet` server binary.")
-      return false
-    }
-    argv: [4]str = [
-      duet_bin,
-      "serve",
-      "--port",
-      strings.format("{}", server.port),
-    ]
-    env := inherit_all_env()
-    if server.log_path.len == 0 {
-      in out {
-        server.log_path = platform_server_log_path()
-      }
-    }
-    log_path := server.log_path
-    out_redir := process.Redirect{}
-    err_redir := process.Redirect{}
-    log_file: fs.File
-    log_open := false
-    if log_path.len > 0 {
-      fs.remove(log_path) catch {}
-      log_file = fs.create_private(log_path) catch .{}
-      if fs.is_open(&log_file) {
-        fs.set_permissions(&log_file, 0o600) catch {}
-        out_redir = process.redirect(log_file.descriptor)
-        err_redir = process.redirect(log_file.descriptor)
-        log_open = true
-      }
-    }
-    console.println("duet-desktop: restarting {} in {} on port {}", duet_bin, duet_home, server.port)
-    child: *process.Child = nil
-    spawn_ok := true
-    in out {
-      for {
-        child = process.spawn(
-          duet_bin,
-          argv[..],
-          .{
-            output: out_redir,
-            error: err_redir,
-            directory: duet_home,
-            environment: env,
-            group: true,
-          },
-        ) catch err {
-          spawn_ok = false
-          tell(strings.format("could not restart local duet server: {}", err))
-          break
-        }
-        break
-      }
-    }
-    if log_open { fs.close(&log_file) }
-    if !spawn_ok || child == nil { return false }
-    wait_until_listening(child, server.port, log_path) catch err {
-      process.terminate_tree(child) catch {}
-      _ = process.wait(child, false) catch .{}
-      process.close(child)
-      if told_len == 0 {
-        tell(strings.format("could not restart local duet server: {}", err))
-      }
-      return false
-    }
-    in out {
-      base_url := strings.format("http://127.0.0.1:{}", server.port)
-      server.url = attach_local_bootstrap_token(base_url, server.port)
-    }
-    server.running = true
-    server.child = child
-    server.exit_code = 0
-    server.exit_signal = 0
-    return true
   }
 }
 
@@ -546,64 +576,47 @@ fn stop_local_server(server: *LocalServer) {
   process.close(server.child)
 }
 
-fn server_has_exited(server: *LocalServer) bool {
-  if !server.running { return false }
-  status := process.wait(server.child, true) catch .{ finished: true }
-  if status.finished {
-    server.running = false
-    server.exit_code = status.code
-    server.exit_signal = status.signal
-    process.close(server.child)
-    console.eprintln("duet-desktop: local duet server stopped (exit {}, signal {})", status.code, status.signal)
-    return true
-  }
-  return false
-}
-
-fn wait_until_listening(child: *process.Child, port: u16, log_path: str) !io.IoErr {
-  for _ in 0..300 {
-    status := try process.wait(child, true)
-    if status.finished {
-      region {
-        tail := read_log_tail(log_path, 400)
-        if tail.len > 0 {
-          tell(strings.format("duet serve exited (code {}, signal {}):\n{}", status.code, status.signal, tail))
-        } else if log_path.len > 0 {
-          tell(strings.format("duet serve exited (code {}, signal {}). Check logs at {}", status.code, status.signal, log_path))
-        } else {
-          tell(strings.format("duet serve exited (code {}, signal {})", status.code, status.signal))
-        }
-      }
-      fail .Unsupported
-    }
-    if is_duet_server_listening(port) { return }
-    time.sleep(50 * time.Millisecond)
-  }
-  region {
-    tail := read_log_tail(log_path, 400)
-    if tail.len > 0 {
-      tell(strings.format("timed out waiting for duet server on port {}:\n{}", port, tail))
-    } else if log_path.len > 0 {
-      tell(strings.format("timed out waiting for duet server on port {}. Check logs at {}", port, log_path))
-    } else {
-      tell(strings.format("timed out waiting for duet server on port {}", port))
-    }
-  }
-  fail .WouldBlock
+fn is_duet_server_listening(port: u16) bool {
+  return kitwebview.probe_http_health("127.0.0.1", port, DuetHealthPath, DuetHealthToken)
 }
 
 fn attach_local_bootstrap_token(url: str, port: u16) str in region {
   if strings.contains(url, "ui_bootstrap=") { return url }
-  candidates: [3]str
+  candidates: [6]str
   cnt: usize = 0
   env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
   if env_dir.len > 0 {
-    candidates[cnt] = strings.format("{}/control-session-{}.token", strings.strip_suffix(env_dir, "/"), port)
+    candidates[cnt] = strings.format(
+      "{}/control-session-{}.token",
+      kitwebview.trimmed_slashes(env_dir),
+      port,
+    )
+    cnt += 1
+  }
+  xdg_data := strings.trim(process.environment_or("XDG_DATA_HOME", ""))
+  if xdg_data.len > 0 {
+    candidates[cnt] = strings.format(
+      "{}/duet/control-session-{}.token",
+      kitwebview.trimmed_slashes(xdg_data),
+      port,
+    )
+    cnt += 1
+  }
+  local_app := strings.trim(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    candidates[cnt] = strings.format(
+      "{}/duet/control-session-{}.token",
+      kitwebview.trimmed_slashes(local_app),
+      port,
+    )
     cnt += 1
   }
   home := strings.trim(process.environment_or("HOME", ""))
   if home.len > 0 {
-    candidates[cnt] = strings.format("{}/.local/share/duet/control-session-{}.token", strings.strip_suffix(home, "/"), port)
+    h := kitwebview.trimmed_slashes(home)
+    candidates[cnt] = strings.format("{}/.local/share/duet/control-session-{}.token", h, port)
+    cnt += 1
+    candidates[cnt] = strings.format("{}/Library/Application Support/duet/control-session-{}.token", h, port)
     cnt += 1
   }
   candidates[cnt] = strings.format(".duet/control-session-{}.token", port)
@@ -629,107 +642,4 @@ fn attach_local_bootstrap_token(url: str, port: u16) str in region {
     }
   }
   return url
-}
-
-fn is_duet_server_listening(port: u16) bool {
-  fd := socket.open(socket.AddressFamilyIpv4, socket.SocketStream, 0) catch { return false }
-  defer socket.close(fd)
-  socket.send_timeout(fd, 400 * time.Millisecond) catch {}
-  socket.receive_timeout(fd, 400 * time.Millisecond) catch {}
-  address := socket.ipv4(127, 0, 0, 1, port)
-  socket.connect_ipv4(fd, &address) catch { return false }
-  req_buf: [160]u8
-  region scratch(req_buf[..]) {
-    req := strings.format(
-      "GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-      port,
-    )
-    raw_req := strings.as_bytes(req)
-    sent: usize = 0
-    for sent < raw_req.len {
-      w := socket.send(fd, raw_req[sent..], 0) catch { return false }
-      if w == 0 { return false }
-      sent += w
-    }
-  }
-  resp_buf: [1024]u8
-  total: usize = 0
-  for total < resp_buf.len {
-    n := socket.receive(fd, resp_buf[total..], 0) catch { break }
-    if n == 0 { break }
-    total += n
-    resp := strings.from_bytes(resp_buf[..total])
-    if strings.contains(resp, "\r\n") &&
-      !strings.starts_with(resp, "HTTP/1.1 200 ") &&
-      !strings.starts_with(resp, "HTTP/1.0 200 ") &&
-      !strings.starts_with(resp, "HTTP/1.1 200\r") &&
-      !strings.starts_with(resp, "HTTP/1.0 200\r") {
-      return false
-    }
-    sep := strings.find(resp, "\r\n\r\n") catch total
-    if sep + 4 <= total {
-      body := resp[sep + 4..]
-      has_ok := strings.contains(body, `"ok":true`) || strings.contains(body, `"ok": true`)
-      has_svc := strings.contains(body, `"service":"duet"`) || strings.contains(body, `"service": "duet"`)
-      if has_ok && has_svc { return true }
-    }
-  }
-  return false
-}
-
-fn problem_page(problem: str, retry_url: str, can_restart: bool) str in region {
-  text := strings.make_builder(problem.len + 64)
-  for ch in problem {
-    if ch == '&' {
-      strings.push(&text, "&amp;")
-    } else if ch == '<' {
-      strings.push(&text, "&lt;")
-    } else if ch == '>' {
-      strings.push(&text, "&gt;")
-    } else if ch == '"' {
-      strings.push(&text, "&quot;")
-    } else if ch == '\'' {
-      strings.push(&text, "&#39;")
-    } else {
-      strings.push_byte(&text, ch)
-    }
-  }
-  restart_html := ""
-  if can_restart {
-    restart_html = `<a class="btn" href="duet-action://restart-server">Restart server</a>`
-  }
-  retry_html := ""
-  if is_http_or_https_url(retry_url) {
-    url_b := strings.make_builder(retry_url.len + 16)
-    for ch in retry_url {
-      if ch == '&' {
-        strings.push(&url_b, "&amp;")
-      } else if ch == '<' {
-        strings.push(&url_b, "&lt;")
-      } else if ch == '>' {
-        strings.push(&url_b, "&gt;")
-      } else if ch == '"' {
-        strings.push(&url_b, "&quot;")
-      } else if ch == '\'' {
-        strings.push(&url_b, "&#39;")
-      } else {
-        strings.push_byte(&url_b, ch)
-      }
-    }
-    cls := "btn"
-    if can_restart { cls = "btn secondary" }
-    retry_html = strings.format(
-      `<a class="{}" href="{}">Retry</a>`,
-      cls,
-      strings.text(&url_b),
-    )
-  } else if !can_restart {
-    retry_html = `<button class="btn" onclick="location.reload()">Reload</button>`
-  }
-  return strings.format(
-    "<!doctype html><html><head><meta charset=utf-8><title>duet</title><style>body{{background:#0d1118;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}}main{{max-width:600px;padding:24px;border:1px solid rgba(255,255,255,.1);border-radius:14px;background:#131722}}h1{{font-size:18px;margin:0 0 10px;color:#7dd3fc}}p{{line-height:1.5;color:#94a3b8;margin:0 0 16px;white-space:pre-wrap;word-break:break-word}}.actions{{display:flex;align-items:center;gap:12px;flex-wrap:wrap}}.btn{{display:inline-block;padding:8px 14px;border-radius:8px;border:none;background:#2563eb;color:#fff;text-decoration:none;font-weight:500;font-size:14px;cursor:pointer}}.btn.secondary{{background:rgba(255,255,255,.09);color:#e5e7eb;border:1px solid rgba(255,255,255,.14)}}.hint{{font-size:13px;color:#64748b}}</style></head><body><main><h1>duet could not start</h1><p>{}</p><div class=\"actions\">{}{}<span class=\"hint\">Press F5 or Ctrl+Shift+R to retry.</span></div></main></body></html>",
-    strings.text(&text),
-    restart_html,
-    retry_html,
-  )
 }

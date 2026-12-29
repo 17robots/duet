@@ -125,6 +125,16 @@ export function AppModalsDock() {
             }}
             onCloneRepo={() => app.openProjectCreator("clone")}
             onOpenWelcome={() => app.setWelcomeOpen(true)}
+            interfaceMode={app.appearance().interfaceMode ?? "focused"}
+            onToggleInterfaceMode={() => {
+              const next = (app.appearance().interfaceMode ?? "focused") === "full" ? "focused" : "full";
+              app.updateAppearance({ interfaceMode: next });
+              app.showToast(
+                next === "full"
+                  ? "Interface: Full Mode (all power tools visible)"
+                  : "Interface: Focused Mode (calm day-1 layout)",
+              );
+            }}
             onSpawnDraft={(wf, prefill) => {
               app.setZenFocusMode(false);
               app.spawnDraftColumn(wf ?? "quick", app.activeWorkspace(), prefill ?? "");
@@ -267,6 +277,7 @@ export function AppModalsDock() {
             onRemoveWorkspace={(ws) => app.removeWorkspace(ws)}
             onMoveWorkspaceOrder={(ws, delta) => app.moveWorkspaceOrder(ws, delta)}
             onUpdateKeybind={(action, chord) => app.updateKeybind(action, chord)}
+            onApplyKeybinds={(next) => app.applyKeybinds(next)}
             onResetKeybinds={() => app.resetKeybinds()}
             onConfigReloaded={(defProv, provs) => {
               app.setDefaultProvider(defProv);

@@ -1,8 +1,10 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import type { Terminal } from "@xterm/xterm";
 import { api } from "./api";
-import { IconCheck, IconFolder, IconSparkles, ProviderIcon } from "./icons";
+import { IconCheck, IconFolder, IconSparkles, IconTerminal, ProviderIcon } from "./icons";
 import { t } from "./i18n";
 import { attachModalFocusTrap } from "./modalFocus";
+import { terminalStreamHub, type TerminalSubscriptionHandle } from "./terminalStreamHub";
 import {
   type AppearanceMode,
   type AppearancePrefs,
@@ -11,9 +13,13 @@ import {
   markWelcomeCompleted,
   saveAndApplyAppearance,
 } from "./themes";
+import { type InterfaceMode, normalizeInterfaceMode } from "./progressiveDisclosure";
 import type { DiscoveredProject, DiscoveredTool } from "./types";
+import { CORE_AGENTS, canRunAgentCommand, isAgentCardReady } from "./day1Presets";
+import { safeExternalOpenUrl } from "./urlSafety";
+import { loadXterm } from "./xtermRuntime";
 
-export { isWelcomeCompleted, markWelcomeCompleted };
+export { CORE_AGENTS, canRunAgentCommand, isAgentCardReady, isWelcomeCompleted, markWelcomeCompleted };
 
 export interface WelcomeWizardProps {
   open: boolean;
@@ -35,68 +41,11 @@ interface AgentCliCard {
   authDetail: string;
   loginCmd: string;
   installHint: string;
+  tagline: string;
 }
 
-const CORE_AGENTS: Array<{
-  id: string;
-  aliases: string[];
-  name: string;
-  providerKey: string;
-  loginCmd: string;
-  installHint: string;
-}> = [
-  {
-    id: "claude",
-    aliases: ["claude", "claude-code"],
-    name: "Claude Code",
-    providerKey: "claude",
-    loginCmd: "claude auth login",
-    installHint: "npm i -g @anthropic-ai/claude-code",
-  },
-  {
-    id: "codex",
-    aliases: ["codex", "openai"],
-    name: "Codex CLI",
-    providerKey: "codex",
-    loginCmd: "codex login",
-    installHint: "npm i -g @openai/codex",
-  },
-  {
-    id: "antigravity",
-    aliases: ["antigravity", "agy"],
-    name: "Antigravity",
-    providerKey: "antigravity",
-    loginCmd: "agy login",
-    installHint: "Install Antigravity CLI (agy)",
-  },
-  {
-    id: "gemini",
-    aliases: ["gemini", "gemini-cli"],
-    name: "Gemini CLI",
-    providerKey: "gemini",
-    loginCmd: "gemini",
-    installHint: "npm i -g @google/gemini-cli",
-  },
-  {
-    id: "opencode",
-    aliases: ["opencode"],
-    name: "OpenCode",
-    providerKey: "opencode",
-    loginCmd: "opencode auth login",
-    installHint: "curl -fsSL https://opencode.ai/install | bash",
-  },
-  {
-    id: "pi",
-    aliases: ["pi", "pi-coding-agent"],
-    name: "Pi",
-    providerKey: "pi",
-    loginCmd: "pi auth",
-    installHint: "npm i -g @mariozechner/pi-coding-agent",
-  },
-];
-
 function authBadgeStyle(status: string): { label: string; color: string; bg: string; border: string } {
-  if (status === "logged_in" || status === "api_key" || status === "local") {
+  if (isAgentCardReady(status)) {
     return {
       label: status === "api_key" ? "API key" : status === "local" ? "Local" : "Logged in",
       color: "var(--ok)",
@@ -123,11 +72,24 @@ function authBadgeStyle(status: string): { label: string; color: string; bg: str
 export function WelcomeWizard(props: WelcomeWizardProps) {
   const [step, setStep] = createSignal<1 | 2 | 3>(1);
 
-  // Step 1: Discovery
+  // Step 1: Discovery & inline PTY login/install drawer
   const [tools, setTools] = createSignal<DiscoveredTool[]>([]);
   const [discLoading, setDiscLoading] = createSignal(false);
   const [discError, setDiscError] = createSignal("");
   const [copiedCmd, setCopiedCmd] = createSignal("");
+  const [activeTerm, setActiveTerm] = createSignal<{
+    id: string;
+    agentName: string;
+    command: string;
+    exited: boolean;
+    starting: boolean;
+    error: string;
+  } | null>(null);
+  let termHostRef: HTMLDivElement | undefined;
+  let activeXterm: Terminal | null = null;
+  let activeTermSub: TerminalSubscriptionHandle | null = null;
+  let activeTermCleanup: (() => void) | null = null;
+  let termLaunchSeq = 0;
 
   // Step 2: Projects & Git Clone
   const [projQuery, setProjQuery] = createSignal("");
@@ -152,6 +114,9 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   );
   const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
     props.prefs?.followUpMode ?? loadAppearance().followUpMode ?? "queue",
+  );
+  const [interfaceMode, setInterfaceMode] = createSignal<InterfaceMode>(
+    normalizeInterfaceMode(props.prefs?.interfaceMode ?? loadAppearance().interfaceMode),
   );
 
   const loadDiscovery = async (refresh = false) => {
@@ -239,7 +204,159 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
     }
   };
 
+  const teardownInlineTerminal = (closeRemote: boolean, rescan: boolean) => {
+    termLaunchSeq += 1;
+    const cur = activeTerm();
+    activeTermCleanup?.();
+    activeTermCleanup = null;
+    activeTermSub?.close();
+    activeTermSub = null;
+    try {
+      activeXterm?.dispose();
+    } catch {}
+    activeXterm = null;
+    setActiveTerm(null);
+    if (closeRemote && cur?.id) {
+      void api.closeTerminal(cur.id).catch(() => {});
+    }
+    if (rescan) {
+      void loadDiscovery(true);
+    }
+  };
+
+  onCleanup(() => {
+    teardownInlineTerminal(true, false);
+  });
+
+  const runInInlineTerminal = async (card: AgentCliCard, cmd: string) => {
+    const cleanCmd = cmd.trim();
+    if (!cleanCmd || !canRunAgentCommand(cleanCmd)) return;
+    teardownInlineTerminal(true, false);
+    const seq = ++termLaunchSeq;
+    setActiveTerm({
+      id: "",
+      agentName: card.name,
+      command: cleanCmd,
+      exited: false,
+      starting: true,
+      error: "",
+    });
+    try {
+      const created = await api.createTerminal({ cwd: ".", cols: 88, rows: 14 });
+      if (seq !== termLaunchSeq) {
+        void api.closeTerminal(created.id).catch(() => {});
+        return;
+      }
+      setActiveTerm({
+        id: created.id,
+        agentName: card.name,
+        command: cleanCmd,
+        exited: false,
+        starting: false,
+        error: "",
+      });
+
+      const rt = await loadXterm();
+      if (seq !== termLaunchSeq) {
+        void api.closeTerminal(created.id).catch(() => {});
+        return;
+      }
+
+      const mountNow = () => {
+        if (seq !== termLaunchSeq || !termHostRef) return;
+        termHostRef.innerHTML = "";
+        const term = new rt.Terminal({
+          cols: 88,
+          rows: 14,
+          cursorBlink: true,
+          fontSize: 12,
+          fontFamily: "var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+          theme: {
+            background: "#0d0f14",
+            foreground: "#e4e8f0",
+            cursor: "#7dd3fc",
+          },
+        });
+        const fit = new rt.FitAddon();
+        term.loadAddon(fit);
+        term.loadAddon(
+          new rt.WebLinksAddon((_ev, uri) => {
+            const safe = safeExternalOpenUrl(uri);
+            if (!safe) return;
+            void api.openExternalUrl(safe).catch(() => {
+              window.open(safe, "_blank", "noopener,noreferrer");
+            });
+          }),
+        );
+        term.open(termHostRef);
+        try {
+          fit.fit();
+          if (term.cols >= 20 && term.rows >= 4) {
+            void api.terminalResize(created.id, term.cols, term.rows).catch(() => {});
+          }
+        } catch {}
+        term.focus();
+        activeXterm = term;
+
+        const dataDisp = term.onData((data) => {
+          void api.terminalInput(created.id, data).catch(() => {});
+        });
+
+        const ro = new ResizeObserver(() => {
+          try {
+            fit.fit();
+            if (term.cols >= 20 && term.rows >= 4) {
+              void api.terminalResize(created.id, term.cols, term.rows).catch(() => {});
+            }
+          } catch {}
+        });
+        ro.observe(termHostRef);
+
+        activeTermCleanup = () => {
+          dataDisp.dispose();
+          ro.disconnect();
+        };
+
+        activeTermSub = terminalStreamHub.subscribe(created.id, "0", {
+          onData: (chunk) => {
+            if (chunk && activeXterm === term) {
+              term.write(chunk);
+            }
+          },
+          onExit: () => {
+            setActiveTerm((prev) =>
+              prev && prev.id === created.id ? { ...prev, exited: true } : prev,
+            );
+            void loadDiscovery(true);
+          },
+          onError: () => {
+            // Stream hub retries automatically
+          },
+        });
+
+        // Dispatch the login/install command after the shell prompt initializes
+        window.setTimeout(() => {
+          if (seq !== termLaunchSeq) return;
+          void api.terminalInput(created.id, `${cleanCmd}\n`).catch(() => {});
+        }, 180);
+      };
+
+      requestAnimationFrame(mountNow);
+    } catch (err) {
+      if (seq !== termLaunchSeq) return;
+      setActiveTerm({
+        id: "",
+        agentName: card.name,
+        command: cleanCmd,
+        exited: true,
+        starting: false,
+        error: err instanceof Error ? err.message : "Could not spawn Duet PTY terminal",
+      });
+    }
+  };
+
   const handleFinish = () => {
+    teardownInlineTerminal(true, false);
     markWelcomeCompleted();
     props.onClose();
   };
@@ -265,12 +382,13 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
         authDetail: match?.auth_detail || "",
         loginCmd: core.loginCmd,
         installHint: core.installHint,
+        tagline: core.tagline || "",
       };
     });
   });
 
   const installedCount = createMemo(
-    () => agentCards().filter((a) => a.found).length,
+    () => agentCards().filter((a) => a.found || isAgentCardReady(a.authStatus)).length,
   );
 
   const filteredProjects = createMemo(() => {
@@ -286,7 +404,10 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   createEffect(
     () => props.open,
     (isOpen) => {
-      if (!isOpen) return;
+      if (!isOpen) {
+        teardownInlineTerminal(true, false);
+        return;
+      }
       setStep(1);
       setProjQuery("");
       setCloneUrl("");
@@ -303,6 +424,15 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
 
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
+          if (activeTerm()) {
+            // Let the user interact with the inline terminal (e.g. CLI menus) without closing the wizard
+            if (termHostRef && document.activeElement && termHostRef.contains(document.activeElement)) {
+              return;
+            }
+            e.preventDefault();
+            teardownInlineTerminal(true, true);
+            return;
+          }
           e.preventDefault();
           handleFinish();
         }
@@ -313,6 +443,15 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
         window.removeEventListener("keydown", onKey);
         cleanupTrap();
       };
+    },
+  );
+
+  createEffect(
+    () => step(),
+    (s) => {
+      if (s !== 1 && activeTerm()) {
+        teardownInlineTerminal(true, false);
+      }
     },
   );
 
@@ -392,7 +531,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                     Detected Coding Agent CLIs ({installedCount()} / {CORE_AGENTS.length} installed)
                   </strong>
                   <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
-                    Duet orchestrates the local agent CLIs already installed on your machine. Copy any login or install command below to run in your terminal.
+                    Duet auto-selects your first available CLI (Claude Code, Codex, Gemini, OpenCode, Pi, or local Ollama). Run login or install commands right inside Duet or copy them below.
                   </div>
                 </div>
                 <button
@@ -405,17 +544,83 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                 </button>
               </div>
 
+              <Show when={!discLoading() && installedCount() === 0}>
+                <div style="padding:10px 12px;border-radius:9px;border:1px solid var(--focus-border);background:var(--accent-soft);font-size:12px;color:var(--text-soft);line-height:1.45;">
+                  <strong style="color:var(--text);">No coding CLI detected yet.</strong>{" "}
+                  Install any popular provider below (Claude Code, Codex CLI, Gemini CLI, OpenCode, or Ollama for 100% local models) and Duet will pick it automatically — no manual config required.
+                </div>
+              </Show>
+
               <Show when={discError()}>
                 <div role="alert" style="padding:8px 11px;border-radius:8px;border:1px solid rgba(251,113,133,0.4);background:rgba(251,113,133,0.1);color:var(--err);font-size:12px;">
                   {discError()}
                 </div>
               </Show>
 
+              <Show when={activeTerm()}>
+                {(termState) => (
+                  <div
+                    class="terminal-pane"
+                    style="border-radius:10px;border:1px solid var(--focus-border);background:#0d0f14;overflow:hidden;display:flex;flex-direction:column;"
+                  >
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 11px;background:var(--surface-2);border-bottom:1px solid var(--border);">
+                      <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                        <IconTerminal size={13} />
+                        <strong style="font-size:12px;color:var(--text);white-space:nowrap;">
+                          {termState().agentName}
+                        </strong>
+                        <code style="font-family:var(--mono);font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                          {termState().command}
+                        </code>
+                        <Show when={termState().exited && !termState().error}>
+                          <span
+                            class="status-pill"
+                            style="background:rgba(52,211,153,0.12);border-color:rgba(52,211,153,0.34);color:var(--ok);font-size:10px;"
+                          >
+                            Finished
+                          </span>
+                        </Show>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                        <button
+                          type="button"
+                          class="primary-btn"
+                          style="height:24px;padding:0 10px;font-size:11px;"
+                          onClick={() => teardownInlineTerminal(true, true)}
+                        >
+                          Done &amp; Re-scan
+                        </button>
+                      </div>
+                    </div>
+                    <Show
+                      when={!termState().error}
+                      fallback={
+                        <div style="padding:12px;color:var(--err);font-size:12px;">
+                          {termState().error}
+                        </div>
+                      }
+                    >
+                      <Show when={termState().starting}>
+                        <div style="padding:12px;color:var(--text-muted);font-size:12px;font-family:var(--mono);">
+                          Starting interactive terminal…
+                        </div>
+                      </Show>
+                      <div
+                        ref={(el) => (termHostRef = el)}
+                        style="height:220px;width:100%;padding:6px 8px;box-sizing:border-box;"
+                      />
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:10px;">
                 <For each={agentCards()}>
                   {(card) => {
                     const badge = () => authBadgeStyle(card.authStatus);
-                    const cmdToCopy = () => (card.found ? card.loginCmd : card.installHint);
+                    const isReady = () => isAgentCardReady(card.authStatus);
+                    const cmdToRun = () => (card.found ? card.loginCmd : card.installHint);
+                    const runnable = () => canRunAgentCommand(cmdToRun());
                     return (
                       <div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-elevated);display:flex;flex-direction:column;gap:8px;">
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -436,28 +641,61 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                             ? card.version
                               ? `v${card.version.replace(/^v/, "")}`
                               : "Installed"
-                            : "Not found on PATH"}
+                            : card.id === "ollama" && isReady()
+                              ? "Listening on :11434"
+                              : "Not found on PATH"}
                         </div>
+                        <Show when={card.tagline}>
+                          <div style="font-size:11px;color:var(--text-muted);margin-top:-4px;line-height:1.35;">
+                            {card.tagline}
+                          </div>
+                        </Show>
 
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;border-radius:6px;background:var(--canvas);border:1px solid var(--border);">
-                          <code style="font-family:var(--mono);font-size:10.5px;color:var(--text-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                            {cmdToCopy()}
-                          </code>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            style="flex-shrink:0;font-size:10.5px;padding:2px 7px;"
-                            onClick={() => void copyCommand(cmdToCopy())}
-                          >
-                            {copiedCmd() === cmdToCopy() ? (
-                              <>
-                                <IconCheck size={10} /> Copied
-                              </>
-                            ) : (
-                              "Copy"
-                            )}
-                          </button>
-                        </div>
+                        <Show
+                          when={!isReady()}
+                          fallback={
+                            <div
+                              title={card.authDetail || "Ready to run"}
+                              style="display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:6px;background:rgba(52,211,153,0.09);border:1px solid rgba(52,211,153,0.28);color:var(--ok);font-size:11.5px;font-weight:500;"
+                            >
+                              <IconCheck size={12} />
+                              <span>Ready to run</span>
+                            </div>
+                          }
+                        >
+                          <div style="display:flex;flex-direction:column;gap:6px;">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;border-radius:6px;background:var(--canvas);border:1px solid var(--border);">
+                              <code style="font-family:var(--mono);font-size:10.5px;color:var(--text-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                                {cmdToRun()}
+                              </code>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                style="flex-shrink:0;font-size:10.5px;padding:2px 7px;"
+                                onClick={() => void copyCommand(cmdToRun())}
+                              >
+                                {copiedCmd() === cmdToRun() ? (
+                                  <>
+                                    <IconCheck size={10} /> Copied
+                                  </>
+                                ) : (
+                                  "Copy"
+                                )}
+                              </button>
+                            </div>
+                            <Show when={runnable()}>
+                              <button
+                                type="button"
+                                class="primary-btn"
+                                style="height:26px;font-size:11px;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:100%;"
+                                onClick={() => void runInInlineTerminal(card, cmdToRun())}
+                              >
+                                <IconTerminal size={11} />
+                                <span>Run in Terminal</span>
+                              </button>
+                            </Show>
+                          </div>
+                        </Show>
                       </div>
                     );
                   }}
@@ -615,6 +853,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                   class="mini-btn"
                   style="background:var(--surface);border-color:var(--focus-border);font-weight:500;padding:6px 12px;"
                   onClick={() => {
+                    teardownInlineTerminal(true, false);
                     markWelcomeCompleted();
                     props.onClose();
                     props.onOpenImport();
@@ -709,6 +948,37 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                       }}
                     >
                       Steer
+                    </button>
+                  </div>
+                </div>
+
+                <div class="settings-opt-row">
+                  <div>
+                    <strong>Interface Complexity</strong>
+                    <div class="settings-prov-detail">
+                      Focused keeps chat calm on day 1; Full surfaces Kanban, Race Arena, Worktrees, Workflows &amp; Schedules up front.
+                    </div>
+                  </div>
+                  <div class="segmented-group">
+                    <button
+                      type="button"
+                      class={`seg-btn ${interfaceMode() === "focused" ? "active" : ""}`}
+                      onClick={() => {
+                        setInterfaceMode("focused");
+                        applyQuickPref({ interfaceMode: "focused" });
+                      }}
+                    >
+                      Focused
+                    </button>
+                    <button
+                      type="button"
+                      class={`seg-btn ${interfaceMode() === "full" ? "active" : ""}`}
+                      onClick={() => {
+                        setInterfaceMode("full");
+                        applyQuickPref({ interfaceMode: "full" });
+                      }}
+                    >
+                      Full
                     </button>
                   </div>
                 </div>

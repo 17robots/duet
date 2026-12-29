@@ -1311,10 +1311,10 @@ fn test_codex_permission_flags_and_verify_guard() {
     push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: false }, true)
     testing.expect(argc == 1 && args[0] == "--dangerously-bypass-approvals-and-sandbox", "codex resume full_auto with guard off should pass --dangerously-bypass-approvals-and-sandbox")
 
-    // Full Auto + Dangerous Command Guard ON (auto sandbox) -> stays in --full-auto / workspace-write
+    // Full Auto + Dangerous Command Guard ON (auto sandbox) -> stays in workspace-write sandbox
     argc = 0
     push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: true }, false)
-    testing.expect(argc == 1 && args[0] == "--full-auto", "codex full_auto with guard on should stay on --full-auto")
+    testing.expect(argc == 2 && args[0] == "--sandbox" && args[1] == "workspace-write", "codex full_auto with guard on should use --sandbox workspace-write")
 
     argc = 0
     push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", dangerous_guard: true }, true)
@@ -1323,7 +1323,7 @@ fn test_codex_permission_flags_and_verify_guard() {
     // Explicit Codex sandbox override is respected even when guard is OFF
     argc = 0
     push_codex_perm_args(args[..], &argc, .{ policy: "full_auto", sandbox: "workspace-write", dangerous_guard: false }, false)
-    testing.expect(argc == 3 && args[0] == "--sandbox" && args[1] == "workspace-write" && args[2] == "--full-auto", "explicit codex sandbox override must not be bypassed")
+    testing.expect(argc == 2 && args[0] == "--sandbox" && args[1] == "workspace-write", "explicit codex sandbox override must not be bypassed")
 
     // Project verify respects dangerous_guard flag (eval true is flagged dangerous by is_dangerous_shell_cmd)
     blocked := run_project_verify_with_guard(&ProjectVerifyRequest{ cwd: ".", command: "eval true" }, true)
@@ -4897,5 +4897,216 @@ fn test_full_app_bug_audit_regressions() {
     sqlite.finalize(&st_idx)
     sqlite.checkin(&eng.db_gate)
     testing.expect(idx_cnt == 5, "all 5 new secondary SQLite indexes must exist")
+  }
+}
+
+g_mock_ollama_port: sync.Locked<u16>
+
+struct MockOllamaServerArgs {
+  start_port: u16,
+}
+
+fn mock_ollama_once_entry(args: MockOllamaServerArgs) {
+  listener := net.Listener{}
+  bound_port: u16 = 0
+  for p in args.start_port..(args.start_port + 40) {
+    addr := socket.ipv4(127, 0, 0, 1, p)
+    listener = net.listen_tcp_ipv4(&addr, 4) catch { continue }
+    bound_port = p
+    break
+  }
+  gp := sync.acquire(&g_mock_ollama_port)
+  gp.* = bound_port
+  sync.release(&g_mock_ollama_port)
+  if bound_port == 0 { return }
+  defer net.listener_close(&listener)
+  conn := net.listener_accept(&listener) catch { return }
+  defer net.connection_close(&conn)
+  buf: [1024]u8
+  r := net.connection_reader(&conn)
+  _ = io.read(r, buf[..]) catch 0
+  w := net.connection_writer(&conn)
+  resp := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}"
+  _ = io.write(w, resp) catch {}
+}
+
+fn test_day1_ux_cli_ollama_and_standalone_resilience() {
+  region {
+    // 1. CLI subcommand & directory routing helpers
+    testing.expect(is_known_subcommand("doctor"), "doctor must be a known subcommand")
+    testing.expect(is_known_subcommand("init"), "init must be a known subcommand")
+    testing.expect(is_known_subcommand("open"), "open must be a known subcommand")
+    testing.expect(!is_known_subcommand("."), "directory path '.' should not be treated as a subcommand name")
+    testing.expect(is_existing_dir_path("."), "'.' must be detected as an existing directory")
+    testing.expect(!is_existing_dir_path("--help"), "flags must not be treated as directories")
+    testing.expect(!is_existing_dir_path("definitely-nonexistent-duet-dir-99999"), "nonexistent path must return false")
+    testing.expect(parse_port_from_url("http://127.0.0.1:4399/api", 4321) == 4399, "parse_port_from_url should extract explicit port")
+    testing.expect(parse_port_from_url("http://127.0.0.1", 4321) == 4321, "parse_port_from_url should fall back when port omitted")
+    testing.expect(!arg_takes_value_in_sub("doctor", "--json"), "doctor --json is a boolean flag")
+    testing.expect(!arg_takes_value_in_sub("init", "-f"), "init -f is a boolean flag")
+    testing.expect(arg_takes_value_in_sub("html-preview", "-f"), "html-preview -f still takes a file value")
+
+    home := process.environment_or("HOME", "")
+    if home.len > 0 {
+      exp := expand_tilde_path("~/sub")
+      testing.expect(strings.starts_with(exp, cli_trimmed_slashes(home)), "expand_tilde_path should expand leading ~")
+      testing.expect(strings.ends_with(exp, "/sub"), "expand_tilde_path should preserve suffix")
+    }
+
+    // 2. duet init creates commented .duet.dcf, refuses overwrite without --force, succeeds with --force
+    tmp_dir := strings.format("/tmp/duet-day1-init-{}", unix_ms())
+    fs.make_directory_all(tmp_dir) catch {
+      testing.expect(false, "failed creating temp init dir")
+      return
+    }
+    defer {
+      fs.remove(strings.format("{}/.duet.dcf", tmp_dir)) catch {}
+      fs.remove(strings.format("{}/Cargo.toml", tmp_dir)) catch {}
+      fs.remove(strings.format("{}/AGENTS.md", tmp_dir)) catch {}
+      fs.remove(tmp_dir) catch {}
+    }
+    fs.write_text(strings.format("{}/Cargo.toml", tmp_dir), "[package]\nname = \"demo\"\n") catch {}
+    fs.write_text(strings.format("{}/AGENTS.md", tmp_dir), "# Agents\n") catch {}
+
+    init_args1: [1]str = [tmp_dir]
+    rc1 := cmd_init(init_args1[..])
+    testing.expect(rc1 == 0, "cmd_init should succeed in fresh project dir")
+    rc2 := cmd_init(init_args1[..])
+    testing.expect(rc2 == 1, "cmd_init without --force must refuse overwriting existing .duet.dcf")
+    init_args_force: [2]str = [tmp_dir, "--force"]
+    rc3 := cmd_init(init_args_force[..])
+    testing.expect(rc3 == 0, "cmd_init --force must overwrite existing .duet.dcf")
+
+    loaded_repo_cfg := load_repo_duet_config(tmp_dir)
+    testing.expect(loaded_repo_cfg.found, "generated .duet.dcf must be parsed by load_repo_duet_config")
+    testing.expect(loaded_repo_cfg.verify_cmd == "cargo test", "generated .duet.dcf must auto-detect Cargo.toml verify_cmd")
+    testing.expect(loaded_repo_cfg.provider.len > 0, "generated .duet.dcf must set preferred provider")
+
+    // 3. duet doctor report covers agents, Ollama, tools, and CWD project context
+    doc_rep := build_doctor_report(tmp_dir)
+    testing.expect(doc_rep.agents.len == 7, "doctor report should check all 7 core agents including Ollama")
+    testing.expect(doc_rep.agents[6].id == "ollama", "7th doctor agent entry must be ollama")
+    testing.expect(doc_rep.tools.len == 6, "doctor report should inspect git/jj/gh/browser/pty/dcf")
+    testing.expect(doc_rep.project.duet_dcf_found, "doctor project info must detect .duet.dcf")
+    testing.expect(doc_rep.project.verify_cmd == "cargo test", "doctor project info must report verify_cmd")
+    testing.expect(doc_rep.project.verify_source == ".duet.dcf", "doctor project info must attribute verify_cmd to .duet.dcf")
+    testing.expect(doc_rep.project.rules_files.len == 1 && doc_rep.project.rules_files[0] == "AGENTS.md", "doctor project info must detect AGENTS.md")
+    testing.expect(doctor_agent_fix_cmd("claude", true, "not_logged_in") == "claude auth login", "doctor fix cmd for unauthenticated claude")
+    testing.expect(doctor_agent_fix_cmd("ollama", true, "not_logged_in") == "ollama serve", "doctor fix cmd for stopped ollama")
+    testing.expect(doctor_agent_fix_cmd("claude", true, "logged_in") == "", "doctor fix cmd empty when already authenticated")
+
+    // 4. config.dyn Ollama loopback URL check & automatic selection over mock when local HTTP endpoint responds
+    testing.expect(is_loopback_url("http://127.0.0.1:11434/v1/chat/completions"), "127.0.0.1 Ollama endpoint must be loopback")
+    testing.expect(is_loopback_url("http://localhost:11434/v1/models"), "localhost endpoint must be loopback")
+    testing.expect(is_loopback_url("http://[::1]:11434/api/tags"), "IPv6 ::1 endpoint must be loopback")
+    testing.expect(!is_loopback_url("https://api.openai.com/v1/chat/completions"), "public API URL must not be loopback")
+
+    // Bind a tiny ephemeral localhost HTTP server to verify Ollama-only users pick "ollama" instead of "mock"
+    gp_init := sync.acquire(&g_mock_ollama_port)
+    gp_init.* = 0
+    sync.release(&g_mock_ollama_port)
+    th := posix.spawn(mock_ollama_once_entry, MockOllamaServerArgs{ start_port: 39100 }, .{}) catch {
+      testing.expect(false, "failed spawning mock ollama thread")
+      return
+    }
+    test_port: u16 = 0
+    for _ in 0..50 {
+      gp_chk := sync.acquire(&g_mock_ollama_port)
+      test_port = gp_chk.*
+      sync.release(&g_mock_ollama_port)
+      if test_port > 0 { break }
+      time.sleep(10 * time.Millisecond)
+    }
+    testing.expect(test_port > 0, "should bind an ephemeral loopback port for mock Ollama test")
+    if test_port > 0 {
+      ollama_provs := #alloc([]ProviderConfig, 3)
+      ollama_provs[0] = .{ id: "missing-cli", label: "Missing", kind: "claude-cli", command: "nonexistent-duet-cli-bin-xyz" }
+      ollama_provs[1] = .{
+        id: "ollama",
+        label: "Ollama (Local)",
+        kind: "openai-http",
+        endpoint: strings.format("http://127.0.0.1:{}/v1/chat/completions", test_port),
+        model: "qwen2.5-coder:latest",
+      }
+      ollama_provs[2] = .{ id: "mock", label: "Mock", kind: "mock" }
+      ollama_cfg := DuetConfig{
+        default_provider: "missing-cli",
+        port: 4321,
+        database: ":memory:",
+        workflows_dir: "workflows",
+        providers: ollama_provs,
+      }
+      resolved_prov := resolve_available_default_provider(&ollama_cfg)
+      posix.join(th) catch {}
+      testing.expect(resolved_prov == "ollama", "Ollama-only user with reachable localhost endpoint must select ollama instead of mock")
+    } else {
+      posix.join(th) catch {}
+    }
+
+    // 5. Standalone binary built-in config fallback & web dist resilience
+    builtin_cfg := default_builtin_config()
+    testing.expect(builtin_cfg.providers.len == 8, "default_builtin_config must include all 8 providers")
+    missing_strict := false
+    for {
+      _ = load_config_with_fallback("/tmp/nonexistent-duet-cfg-99999.dcf", "/tmp/nonexistent-schema.dcf", false) catch {
+        missing_strict = true
+        break
+      }
+      break
+    }
+    testing.expect(missing_strict, "explicit/strict load_config_with_fallback must fail on missing file")
+    fallback_cfg := load_config_with_fallback("/tmp/nonexistent-duet-cfg-99999.dcf", "/tmp/nonexistent-schema.dcf", true) catch {
+      testing.expect(false, "allow_builtin_fallback=true must succeed when duet.dcf is absent")
+      return
+    }
+    testing.expect(fallback_cfg.providers.len == 8, "fallback config must contain built-in providers")
+
+    standalone_eng := init_engine_with_fallback(
+      "/tmp/nonexistent-duet-cfg-99999.dcf",
+      "/tmp/nonexistent-schema.dcf",
+      "/tmp/nonexistent-wf-schema.dcf",
+      "web/dist",
+      ":memory:",
+      false,
+      true,
+    ) catch {
+      testing.expect(false, "init_engine_with_fallback should boot standalone without duet.dcf on disk")
+      return
+    }
+    defer close_engine(standalone_eng)
+    testing.expect(eng_port(standalone_eng) == 4321, "standalone engine should default to port 4321")
+  }
+}
+
+fn test_wave4c_doctor_auto_and_stall() {
+  region {
+    // 1. default_provider="auto" cleanly resolves first available provider and never stays literal "auto"
+    builtin_cfg := default_builtin_config()
+    testing.expect(builtin_cfg.default_provider == "auto", "default_builtin_config must use default_provider='auto'")
+    testing.expect(builtin_cfg.stall_warn_secs == 60, "default stall_warn_secs should be 60")
+    auto_provs := #alloc([]ProviderConfig, 2)
+    auto_provs[0] = .{ id: "missing-cli", label: "Missing", kind: "claude-cli", command: "nonexistent-duet-cli-bin-xyz" }
+    auto_provs[1] = .{ id: "mock", label: "Mock", kind: "mock" }
+    auto_cfg := DuetConfig{
+      default_provider: "auto",
+      port: 4321,
+      database: ":memory:",
+      workflows_dir: "workflows",
+      stall_warn_secs: 60,
+      providers: auto_provs,
+    }
+    testing.expect(resolve_available_default_provider(&auto_cfg) == "mock", "auto default_provider should resolve to first available provider")
+
+    // 2. kit doctor checks include database, port, git, jj, dcf, and format cleanly as JSON
+    doc_rep := build_doctor_report(".")
+    doc_json := format_duet_doctor_json(&doc_rep, 4321)
+    testing.expect(strings.contains(doc_json, `"tool":"duet"`), "kit doctor JSON must include tool name")
+    testing.expect(strings.contains(doc_json, `"name":"database"`), "kit doctor JSON must check database health")
+    testing.expect(strings.contains(doc_json, `"name":"port 4321"`), "kit doctor JSON must check port availability")
+
+    // 3. Stall warning JSON payload formatting & event kind interning
+    sw_payload := format_stall_warning_payload(60, "step_1")
+    testing.expect(sw_payload == `{"silent_secs":60,"step_id":"step_1"}`, "stall warning payload should serialize cleanly")
+    testing.expect(intern_event_kind("stall_warning") == "stall_warning", "stall_warning must intern cleanly")
   }
 }

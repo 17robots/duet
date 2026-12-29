@@ -770,10 +770,10 @@ export function ModePicker(props: ModePickerProps) {
 }
 
 const INTERACTION_MODES = [
-  { id: "default", label: "Default", hint: "Direct coding" },
-  { id: "conductor", label: "Conductor", hint: "Orchestrate & delegate" },
-  { id: "plan", label: "Plan", hint: "Read-only plan" },
-  { id: "auto", label: "Auto", hint: "Full auto" },
+  { id: "default", label: "Quick", hint: "Single-agent direct coding" },
+  { id: "conductor", label: "Conductor", hint: "Delegates parallel workers" },
+  { id: "plan", label: "Plan", hint: "Read-only architecture & plan" },
+  { id: "auto", label: "Auto", hint: "Full auto edits & commands" },
 ];
 
 const EFFORT_LEVELS = [

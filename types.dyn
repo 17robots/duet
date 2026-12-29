@@ -20,6 +20,7 @@ struct DuetConfig {
   port: u16,
   database: str,
   workflows_dir: str,
+  stall_warn_secs: i64 = 60,
   providers: []ProviderConfig,
 }
 

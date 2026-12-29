@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { type JSX, Portal } from "@solidjs/web";
 import { api, onApiTargetChange } from "./api";
+import { TRACKR_VAULT_MCP_PRESET } from "./day1Presets";
 import { safeCssColor } from "./urlSafety";
 import {
   ConnGroup,
@@ -28,6 +29,8 @@ import type {
   ProviderStatus,
   VcsToolsStatus,
 } from "./types";
+
+export { TRACKR_VAULT_MCP_PRESET };
 
 export interface SettingsConnectionsTabProps {
   providers: ProviderStatus[];
@@ -140,7 +143,34 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   };
 
   const [testingId, setTestingId] = createSignal("");
+  const [connectingTrackr, setConnectingTrackr] = createSignal(false);
   const [discoveredTools, setDiscoveredTools] = createSignal<DiscoveredTool[]>([]);
+
+  const trackrConnected = createMemo(() =>
+    connections().some(
+      (c) =>
+        c.kind === "mcp" &&
+        (c.name.toLowerCase() === "trackr" ||
+          (c.command.trim() === "trackr" && c.args.trim() === "mcp")),
+    ),
+  );
+
+  const connectTrackrVault = async () => {
+    if (connectingTrackr() || trackrConnected()) return;
+    setConnectingTrackr(true);
+    try {
+      await api.connectionSave(TRACKR_VAULT_MCP_PRESET);
+      await loadConnections();
+      notifyUser("Connected Trackr Vault MCP (`trackr mcp`).");
+    } catch (err) {
+      notifyUser(
+        err instanceof Error ? err.message : "Failed connecting Trackr Vault MCP",
+        false,
+      );
+    } finally {
+      setConnectingTrackr(false);
+    }
+  };
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
   const [updatingToolId, setUpdatingToolId] = createSignal("");
 
@@ -791,6 +821,13 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       setCModel("qwen2.5-coder:32b");
       setCApiKeyEnv("");
       setCCommand("");
+    } else if (preset === "trackr-mcp") {
+      setCKind("mcp");
+      setCName(TRACKR_VAULT_MCP_PRESET.name);
+      setCCommand(TRACKR_VAULT_MCP_PRESET.command);
+      setCArgs(TRACKR_VAULT_MCP_PRESET.args);
+      setCEndpoint("");
+      setCScope(TRACKR_VAULT_MCP_PRESET.scope);
     } else if (preset === "github-mcp") {
       setCKind("mcp");
       setCName("github");
@@ -1087,6 +1124,24 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         />
         <span class="spacer" />
         <div class="conn-net-flags">
+          <Show when={connFilter() === "all" || connFilter() === "mcp"}>
+            <button
+              type="button"
+              class={`ws-add-pill ${trackrConnected() ? "active" : ""}`}
+              disabled={connectingTrackr() || trackrConnected()}
+              title={
+                trackrConnected()
+                  ? "Trackr Vault MCP (`trackr mcp`) is connected"
+                  : "1-click add Trackr Vault MCP server (`trackr mcp`)"
+              }
+              onClick={() => void connectTrackrVault()}
+            >
+              <Show when={trackrConnected()} fallback={<span>{connectingTrackr() ? "Connecting…" : "Connect Trackr Vault"}</span>}>
+                <IconCheck size={11} />
+                <span>Trackr Vault</span>
+              </Show>
+            </button>
+          </Show>
           <Show when={props.onOpenImport}>
             <button
               type="button"
@@ -1160,6 +1215,13 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 </button>
               </Show>
               <Show when={cKind() === "mcp"}>
+                <button
+                  type="button"
+                  class="preset-chip"
+                  onClick={() => applyConnPreset("trackr-mcp")}
+                >
+                  Trackr Vault
+                </button>
                 <button
                   type="button"
                   class="preset-chip"
@@ -1534,18 +1596,31 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                 ? "No remote SSH hosts or Tailscale duet peers linked yet."
                 : "No outgoing webhooks configured yet."}
           </span>
-          <button
-            type="button"
-            class="mini-btn"
-            onClick={() => openAddForm(connFilter() as ConnectionKind)}
-          >
-            + Add{" "}
-            {connFilter() === "mcp"
-              ? "MCP Server"
-              : connFilter() === "remote"
-                ? "Remote Host"
-                : "Webhook"}
-          </button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <Show when={connFilter() === "mcp" && !trackrConnected()}>
+              <button
+                type="button"
+                class="primary-btn"
+                style="height:26px;padding:0 10px;font-size:11.5px;"
+                disabled={connectingTrackr()}
+                onClick={() => void connectTrackrVault()}
+              >
+                {connectingTrackr() ? "Connecting…" : "Connect Trackr Vault"}
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => openAddForm(connFilter() as ConnectionKind)}
+            >
+              + Add{" "}
+              {connFilter() === "mcp"
+                ? "MCP Server"
+                : connFilter() === "remote"
+                  ? "Remote Host"
+                  : "Webhook"}
+            </button>
+          </div>
         </div>
       </Show>
 

@@ -13,6 +13,18 @@ vars {
 }
 
 recipes {
+  setup {
+    doc = "Install frontend and mobile JS dependencies with bun"
+    steps {
+      web {
+        sh = "cd web && {{bun}} install"
+      }
+      mobile {
+        sh = "cd mobile && {{bun}} install"
+      }
+    }
+  }
+
   check {
     doc = "Validate DCF schemas, Dyn backend & desktop shell, Solid web UI, and Expo mobile app"
     steps {
@@ -84,7 +96,7 @@ recipes {
   }
 
   "build-desktop" {
-    doc = "Build optimized native GTK 3 + WebKitGTK desktop shell into build/duet-desktop"
+    doc = "Build optimized cross-platform native desktop shell (kit/webview) into build/duet-desktop"
     sh = """
       mkdir -p build
       {{dyn}} build desktop --release --output build/duet-desktop.new
@@ -132,25 +144,28 @@ recipes {
   }
 
   desktop {
-    doc = "Build and launch the native GTK/WebKitGTK desktop app"
+    doc = "Build and launch the cross-platform native desktop app"
     deps = ["build-all"]
     sh = "./build/duet-desktop --port {{port}}"
   }
 
   "install-desktop" {
-    doc = "Install duet + duet-desktop binaries, .desktop launcher, and icon into ~/.local"
+    doc = "Install self-contained duet + duet-desktop binaries, web assets, .desktop launcher, and icon into ~/.local"
     deps = ["build-all"]
     sh = """
       PREFIX_DIR="{{prefix}}"
       PREFIX_DIR="${PREFIX_DIR/#\\~/$HOME}"
-      BAD_CHARS='[[:cntrl:]\\"'"'"'`]'
+      BAD_CHARS='[[:cntrl:]\\"'"'"'`%]'
       if [[ -z "$PREFIX_DIR" || "$PREFIX_DIR" == *$'\\n'* || "$PREFIX_DIR" == *$'\\r'* || "$PREFIX_DIR" =~ $BAD_CHARS ]]; then
         echo "error: PREFIX contains disallowed characters" >&2
         exit 1
       fi
-      mkdir -p "$PREFIX_DIR/bin" "$PREFIX_DIR/share/applications" "$PREFIX_DIR/share/duet" "$PREFIX_DIR/share/icons/hicolor/scalable/apps"
+      mkdir -p "$PREFIX_DIR/bin" "$PREFIX_DIR/share/applications" "$PREFIX_DIR/share/duet/web" "$PREFIX_DIR/share/icons/hicolor/scalable/apps"
       install -m 755 build/duet build/duet-desktop "$PREFIX_DIR/bin/"
-      printf '%s\\n' "$(pwd)" > "$PREFIX_DIR/share/duet/root"
+      rm -rf "$PREFIX_DIR/share/duet/web/dist"
+      cp -a web/dist "$PREFIX_DIR/share/duet/web/dist"
+      cp -a schemas workflows duet.dcf "$PREFIX_DIR/share/duet/"
+      printf '%s\\n' "$PREFIX_DIR/share/duet" > "$PREFIX_DIR/share/duet/root"
       DESKTOP_EXEC="$PREFIX_DIR/bin/duet-desktop"
       if [[ "$DESKTOP_EXEC" == *[[:space:]]* ]]; then
         DESKTOP_EXEC="\\"$DESKTOP_EXEC\\""
@@ -166,7 +181,7 @@ recipes {
       install -m 644 web/public/icon.svg "$PREFIX_DIR/share/icons/hicolor/scalable/apps/duet.svg"
       command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX_DIR/share/applications" 2>/dev/null || true
       command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$PREFIX_DIR/share/icons/hicolor" 2>/dev/null || true
-      echo "Installed duet-desktop. Launch 'duet' from fuzzel / your app menu, or run duet-desktop."
+      echo "Installed self-contained duet-desktop into $PREFIX_DIR. Launch 'duet' from your app menu, or run duet-desktop."
     """
   }
 
@@ -176,7 +191,7 @@ recipes {
     sh = """
       WORKDIR="$(pwd)"
       PORT="{{port}}"
-      BAD_CHARS='[[:cntrl:]\\"'"'"'`]'
+      BAD_CHARS='[[:cntrl:]\\"'"'"'`%]'
       if [[ -z "$WORKDIR" || "$WORKDIR" == *$'\\n'* || "$WORKDIR" == *$'\\r'* || "$WORKDIR" =~ $BAD_CHARS ]]; then
         echo "error: working directory contains disallowed characters" >&2
         exit 1
@@ -189,17 +204,22 @@ recipes {
       SAFE_PATH="${SAFE_PATH//\\"/\\\\\\"}"
       SAFE_PATH="${SAFE_PATH//$'\\n'/}"
       SAFE_PATH="${SAFE_PATH//$'\\r'/}"
-      mkdir -p "$HOME/.config/systemd/user"
-      printf '[Unit]\\nDescription=duet Local Multi-Agent Orchestrator\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUMask=0077\\nWorkingDirectory="%s"\\nEnvironment="PATH=%s"\\nExecStart="%s/build/duet" serve --port %s\\nRestart=on-failure\\nRestartSec=2\\n\\n[Install]\\nWantedBy=default.target\\n' "$WORKDIR" "$SAFE_PATH" "$WORKDIR" "$PORT" > "$HOME/.config/systemd/user/duet.service"
+      mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/share/duet"
+      DB_PATH="${DUET_DB:-$HOME/.local/share/duet/duet.sqlite3}"
+      if [[ -z "$DB_PATH" || "$DB_PATH" == *$'\\n'* || "$DB_PATH" == *$'\\r'* || "$DB_PATH" =~ $BAD_CHARS ]]; then
+        echo "error: DUET_DB contains disallowed characters" >&2
+        exit 1
+      fi
+      printf '[Unit]\\nDescription=duet Local Multi-Agent Orchestrator\\nAfter=network-online.target\\n\\n[Service]\\nType=simple\\nUMask=0077\\nWorkingDirectory="%s"\\nEnvironment="PATH=%s"\\nExecStart="%s/build/duet" serve --port %s --db "%s"\\nRestart=on-failure\\nRestartSec=2\\n\\n[Install]\\nWantedBy=default.target\\n' "$WORKDIR" "$SAFE_PATH" "$WORKDIR" "$PORT" "$DB_PATH" > "$HOME/.config/systemd/user/duet.service"
       systemctl --user daemon-reload
       systemctl --user reset-failed duet.service 2>/dev/null || true
       systemctl --user enable duet.service
       if systemctl --user is-active --quiet duet.service; then
         systemctl --user restart duet.service
-        echo "Updated & restarted duet.service at http://127.0.0.1:{{port}}"
+        echo "Updated & restarted duet.service at http://127.0.0.1:{{port}} (db $DB_PATH)"
       else
         systemctl --user start duet.service
-        echo "Installed & started duet.service at http://127.0.0.1:{{port}}"
+        echo "Installed & started duet.service at http://127.0.0.1:{{port}} (db $DB_PATH)"
       fi
     """
   }

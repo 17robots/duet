@@ -1391,6 +1391,11 @@ function AppMain() {
     });
   };
 
+  const applyKeybinds = (next: KeybindMap) => {
+    saveKeybinds(next);
+    setKeybinds({ ...next });
+  };
+
   const resetKeybinds = () => {
     const def = resetAllKeybinds();
     setKeybinds(def);
@@ -7540,7 +7545,12 @@ function AppMain() {
           throw new Error("Pick at least 2 models to race side-by-side.");
         }
         const useWt = draft.useWorktree && ws !== HOME_WS;
-        const vLoop = draft.raceAutoVerify !== false ? 2 : 0;
+        const vLoop = draft.verifyLoopMax && draft.verifyLoopMax > 0
+          ? draft.verifyLoopMax
+          : draft.raceAutoVerify !== false
+            ? 2
+            : 0;
+        const vCmd = draft.verifyLoopCmd || "";
         const created = await Promise.all(
           targets.map((t) =>
             api.createRun({
@@ -7553,6 +7563,7 @@ function AppMain() {
               thread_kind: "main",
               use_worktree: useWt,
               verify_loop_max: vLoop,
+              verify_loop_cmd: vCmd,
               effort: draft.effort || defaultEffortSetting(),
               mode: draft.mode || defaultModeSetting(),
             }),
@@ -7611,6 +7622,8 @@ function AppMain() {
         parent_run_id: draft.sideOf?.parentRunId ?? "",
         thread_kind: draft.sideOf ? "side" : "main",
         use_worktree: draft.useWorktree,
+        verify_loop_max: draft.verifyLoopMax ?? 0,
+        verify_loop_cmd: draft.verifyLoopCmd ?? "",
         effort: draft.effort,
         mode: draft.mode,
       });
@@ -11164,7 +11177,7 @@ function AppMain() {
       }
     },
     createAndSwitchWorkspace, renameWorkspace, removeWorkspace, moveWorkspaceOrder,
-    updateKeybind, resetKeybinds, launchWorkspacePreset, applyWidthToOpenChats, applyWidthToOpenTools,
+    updateKeybind, applyKeybinds, resetKeybinds, launchWorkspacePreset, applyWidthToOpenChats, applyWidthToOpenTools,
     applySettingsChanged: (s) => {
       setDefaultEffortSetting(s.default_effort || "");
       setDefaultModeSetting(s.default_mode || "default");
@@ -11257,6 +11270,7 @@ function AppMain() {
           onToggleHomeFeedScope={toggleHomeFeedScope}
           homeViewMode={homeViewMode()}
           onToggleHomeViewMode={toggleHomeViewMode}
+          interfaceMode={appearance().interfaceMode ?? "focused"}
           altPeek={altPeek()}
           ctrlPeek={ctrlPeek()}
           connected={connected()}

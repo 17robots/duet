@@ -2468,7 +2468,8 @@ button.conn-badge.clickable:hover {
 /* ============================================================
    RATE-LIMIT AUTO-RESUME BANNER, TURN ACTIONS, USAGE & DISCOVERY
    ============================================================ */
-.rate-limit-card {
+.rate-limit-card,
+.stall-warn-card {
   margin-top: 8px;
   padding: 12px 14px;
   border-radius: 11px;
@@ -2477,6 +2478,45 @@ button.conn-badge.clickable:hover {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.stall-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stall-title {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-soft);
+}
+
+.stall-raw-log {
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--canvas);
+  max-height: 180px;
+  overflow: auto;
+}
+
+.stall-raw-log pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.stall-raw-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
 }
 
 .rl-head,
@@ -2612,6 +2652,36 @@ button.conn-badge.clickable:hover {
 
 .settings-nav-group:first-of-type {
   padding-top: 2px;
+}
+
+.settings-nav-disclosure {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 10px 4px;
+  border: none;
+  background: transparent;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  cursor: pointer;
+  text-align: left;
+}
+
+.settings-nav-disclosure:hover {
+  color: var(--text-soft);
+}
+
+.settings-nav-disclosure-meta {
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--text-muted);
 }
 
 .settings-nav-btn.active::before {

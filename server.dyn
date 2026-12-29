@@ -1118,7 +1118,18 @@ fn api_open_dir(response: *http.Response, request: *const http.Request, app: *Se
     if dir.len == 0 || dir == "." {
       dir = cu_resolve_abs_cwd()
     }
-    if !is_allowed_workspace_dir(app.eng, dir) {
+    allowed := is_allowed_workspace_dir(app.eng, dir)
+    if !allowed && app.ui_session_len > 0 && verify_local_ui_session(request, app) {
+      canon := canonical_path(dir)
+      if canon.len > 0 && !is_forbidden_system_dir(canon) {
+        meta := fs.metadata(canon) catch .{}
+        if fs.is_directory(meta) {
+          dir = canon
+          allowed = true
+        }
+      }
+    }
+    if !allowed {
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }

@@ -1,5 +1,11 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { ActivityWindow } from "./ActivityWindow";
+import {
+  formatStallDuration,
+  parseStallWarningState,
+  type StallWarningState,
+} from "./stallAndPermissions";
+export { formatStallDuration, parseStallWarningState, type StallWarningState };
 import { api } from "./api";
 import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
@@ -2241,6 +2247,9 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
   const [switchProv, setSwitchProv] = createSignal("");
+  const [stallRawLogOpen, setStallRawLogOpen] = createSignal(false);
+  const [stallSwitchOpen, setStallSwitchOpen] = createSignal(false);
+  const [stallBusy, setStallBusy] = createSignal(false);
   const [projCtx, setProjCtx] = createSignal<ProjectContextResponse | null>(null);
   const [verifyBusy, setVerifyBusy] = createSignal(false);
   const [verifyResult, setVerifyResult] = createSignal<ProjectVerifyResponse | null>(null);
@@ -2424,6 +2433,82 @@ export function ThreadPane(props: ThreadPaneProps) {
     const cur = steps()[0]?.provider || "";
     return props.providers.filter((p) => p.available && p.id !== cur);
   });
+
+  const activeStall = createMemo(() =>
+    parseStallWarningState(run().status, props.detail.events || EMPTY_ARR, props.nowMs),
+  );
+
+  const stallRawLogLines = createMemo(() => {
+    const st = activeStall();
+    if (!st || !stallRawLogOpen()) return [] as string[];
+    const all = props.detail.events || EMPTY_ARR;
+    const filtered = all.filter((e) => {
+      if (st.stepId && e.step_id && e.step_id !== st.stepId) return false;
+      return (
+        e.kind === "log" ||
+        e.kind === "command" ||
+        e.kind === "tool" ||
+        e.kind === "info" ||
+        e.kind === "error" ||
+        e.kind === "thought"
+      );
+    });
+    return filtered
+      .slice(-40)
+      .map((e) => `[${e.kind}] ${(e.text || "").replace(/\s+/g, " ").trim()}`);
+  });
+
+  const waitForRunToStop = async (runId: string) => {
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      await new Promise((r) => window.setTimeout(r, 120));
+      try {
+        const latest = await api.runDetail(runId, { tailSteps: 1, tailEvents: 1 });
+        if (latest.run.status !== "running") return;
+      } catch {
+        return;
+      }
+    }
+  };
+
+  const handleStallStopAndRetry = async () => {
+    const st = activeStall();
+    if (!st || stallBusy()) return;
+    setStallBusy(true);
+    try {
+      const targetRunId = run().id;
+      const runningStep =
+        steps().find((s) => s.step_id === st.stepId) ||
+        steps().find((s) => s.status === "running") ||
+        steps()[steps().length - 1];
+      await api.cancelRun(targetRunId).catch(() => {});
+      await waitForRunToStop(targetRunId);
+      if (runningStep?.step_id) {
+        await Promise.resolve(props.onRetry(runningStep.step_id, ""));
+      } else {
+        props.onResumeRun();
+      }
+      setStallRawLogOpen(false);
+      setStallSwitchOpen(false);
+    } finally {
+      setStallBusy(false);
+    }
+  };
+
+  const handleStallSwitchProvider = async (targetProv: string) => {
+    if (!targetProv || stallBusy()) return;
+    setStallBusy(true);
+    try {
+      const targetRunId = run().id;
+      await api.cancelRun(targetRunId).catch(() => {});
+      await waitForRunToStop(targetRunId);
+      props.onResumeRun(targetProv, "");
+      setStallRawLogOpen(false);
+      setStallSwitchOpen(false);
+    } finally {
+      setStallBusy(false);
+    }
+  };
 
   const displayTitle = createMemo(() => {
     const r = run();
@@ -5209,6 +5294,89 @@ export function ThreadPane(props: ThreadPaneProps) {
             )}
           </Show>
 
+          {/* Mid-stream Stall Watchdog Recovery Banner */}
+          <Show when={activeStall()}>
+            {(st) => (
+              <div class="stall-warn-card" role="status" aria-live="polite">
+                <div class="stall-head">
+                  <span class="status-pill st-warn">Stalled · {formatStallDuration(st().silentSecs)}</span>
+                  <span class="stall-title">
+                    No activity for {formatStallDuration(st().silentSecs)} — agent may be waiting on network or auth
+                  </span>
+                </div>
+                <div class="rl-actions">
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => setStallRawLogOpen((v) => !v)}
+                  >
+                    {stallRawLogOpen() ? "Hide Raw Log" : "View Raw Log"}
+                  </button>
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    disabled={stallBusy()}
+                    onClick={() => void handleStallStopAndRetry()}
+                  >
+                    {stallBusy() ? "Restarting…" : "Stop & Retry"}
+                  </button>
+                  <Show when={otherAvailableProviders().length > 0}>
+                    <Show
+                      when={stallSwitchOpen()}
+                      fallback={
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={stallBusy()}
+                          onClick={() => setStallSwitchOpen(true)}
+                        >
+                          Switch Provider
+                        </button>
+                      }
+                    >
+                      <div class="rl-switch-wrap">
+                        <select
+                          class="rl-select"
+                          value={switchProv() || otherAvailableProviders()[0]?.id || ""}
+                          onChange={(e) => setSwitchProv(e.currentTarget.value)}
+                        >
+                          <For each={otherAvailableProviders()}>
+                            {(p) => <option value={p.id}>Switch to {p.label}</option>}
+                          </For>
+                        </select>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          disabled={stallBusy()}
+                          onClick={() => {
+                            const target = switchProv() || otherAvailableProviders()[0]?.id || "";
+                            if (target) void handleStallSwitchProvider(target);
+                          }}
+                        >
+                          Switch
+                        </button>
+                      </div>
+                    </Show>
+                  </Show>
+                </div>
+                <Show when={stallRawLogOpen()}>
+                  <div class="stall-raw-log">
+                    <Show
+                      when={stallRawLogLines().length > 0}
+                      fallback={
+                        <div class="stall-raw-empty">
+                          No raw output emitted yet for this turn — the agent CLI may be waiting on login, OAuth refresh, or an upstream API response.
+                        </div>
+                      }
+                    >
+                      <pre>{stallRawLogLines().join("\n")}</pre>
+                    </Show>
+                  </div>
+                </Show>
+              </div>
+            )}
+          </Show>
+
           {/* Rate-Limit / Usage Exhaustion Auto-Resume Banner */}
           <Show when={run().status === "rate_limited"}>
             <div class="rate-limit-card">
@@ -5958,7 +6126,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               <VoiceInputButton
                 soundEnabled={props.soundEnabled}
                 activeShortcut={props.focused && !isInactive()}
-                shortcutChord={props.keybinds?.toggleVoice ?? "Alt+Space"}
+                shortcutChord={props.keybinds?.toggleVoice ?? "Alt+Shift+V"}
                 speakEnabled={speakReplies()}
                 onSpeakToggle={(en) => {
                   setSpeakReplies(en);

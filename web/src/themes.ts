@@ -1,5 +1,6 @@
 import type { ColumnWidthPreset } from "./types";
 import { setLocale, setScreenReaderMode, setTimeFormat } from "./i18n";
+import { type InterfaceMode, normalizeInterfaceMode } from "./progressiveDisclosure";
 
 export type ThemeId =
   | "codex"
@@ -117,6 +118,7 @@ export interface AppearancePrefs {
 
   // Extended visual studio, typography, composer, triage, localization & guard prefs
   appearanceMode?: AppearanceMode;
+  interfaceMode?: InterfaceMode;
   customThemeVars?: Record<string, string>;
   customCss?: string;
   uiFont?: string;
@@ -392,6 +394,9 @@ export function loadAppearance(): AppearancePrefs {
         parsed.appearanceMode === "light"
       ) {
         out.appearanceMode = parsed.appearanceMode;
+      }
+      if (parsed.interfaceMode !== undefined) {
+        out.interfaceMode = normalizeInterfaceMode(parsed.interfaceMode);
       }
       const customVars = sanitizeCustomVars(parsed.customThemeVars);
       if (customVars) out.customThemeVars = customVars;

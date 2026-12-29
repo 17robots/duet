@@ -1158,14 +1158,14 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   const ACTIVE_MODAL_SELECTOR =
     '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop';
 
-  // Voice shortcut when focused (default Alt+Space): toggle Voice Mode, Esc cancels while recording
+  // Voice shortcut when focused (default Alt+Shift+V): toggle Voice Mode, Esc cancels while recording
   createEffect(
     () => Boolean(props.activeShortcut),
     (enabled) => {
       if (!enabled) return;
       const onKey = (e: KeyboardEvent) => {
         if (document.querySelector(ACTIVE_MODAL_SELECTOR)) return;
-        const chord = props.shortcutChord || "Alt+Space";
+        const chord = props.shortcutChord || "Alt+Shift+V";
         if (matchChord(e, chord)) {
           e.preventDefault();
           toggleVoice();
@@ -1230,7 +1230,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             <button
               type="button"
               class="composer-pill quiet voice-btn"
-              title={`Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Space")} (hold to push-to-talk; right-click for mic settings)`}
+              title={`Voice Mode — Click or ${formatChord(props.shortcutChord || "Alt+Shift+V")} (hold to push-to-talk; right-click for mic settings)`}
               onPointerDown={(e) => {
                 if (e.button !== 0 || recording() || transcribing()) return;
                 holdStartedAt = Date.now();

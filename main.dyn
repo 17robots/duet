@@ -18,6 +18,8 @@ use "std/sync"
 use "std/thread"
 use "std/thread/posix"
 use "std/time"
+use kit "deps/kit"
+use kitwebview "deps/kit/webview"
 
 const VersionFile: str = #load("VERSION")
 
@@ -74,6 +76,16 @@ fn cli_self_exe(argv0: str) str in region {
   return ""
 }
 
+fn cli_has_web_dist(dir: str) str in region {
+  if dir.len == 0 { return "" }
+  clean := cli_trimmed_slashes(dir)
+  cand1 := strings.format("{}/web/dist", clean)
+  if fs.exists(strings.format("{}/index.html", cand1)) { return cand1 }
+  cand2 := strings.format("{}/web-dist", clean)
+  if fs.exists(strings.format("{}/index.html", cand2)) { return cand2 }
+  return ""
+}
+
 fn cli_resolve_runtime_home(argv0: str) str in region {
   if fs.exists("duet.dcf") && fs.exists("schemas/providers.schema.dcf") { return "" }
   env_home := process.environment_or("DUET_HOME", "")
@@ -89,16 +101,85 @@ fn cli_resolve_runtime_home(argv0: str) str in region {
     }
     if cli_is_duet_home(exe_dir) { return cli_trimmed_slashes(exe_dir) }
   }
+  xdg_data := cli_trimmed_slashes(process.environment_or("XDG_DATA_HOME", ""))
+  if xdg_data.len > 0 {
+    xdg_cand := strings.format("{}/duet", xdg_data)
+    if cli_is_duet_home(xdg_cand) { return xdg_cand }
+  }
+  local_app := cli_trimmed_slashes(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    win_cand := strings.format("{}/duet", local_app)
+    if cli_is_duet_home(win_cand) { return win_cand }
+  }
   home := cli_trimmed_slashes(process.environment_or("HOME", ""))
   if home.len > 0 {
     xdg := strings.format("{}/.local/share/duet", home)
     if cli_is_duet_home(xdg) { return xdg }
+    mac := strings.format("{}/Library/Application Support/duet", home)
+    if cli_is_duet_home(mac) { return mac }
     raw_hint := fs.read_text(strings.format("{}/root", xdg)) catch ""
     hint := strings.trim(raw_hint)
     if hint.len > 0 && cli_is_duet_home(hint) { return cli_trimmed_slashes(hint) }
   }
+  if cli_is_duet_home("/usr/local/share/duet") { return "/usr/local/share/duet" }
   if cli_is_duet_home("/usr/share/duet") { return "/usr/share/duet" }
   return ""
+}
+
+fn cli_resolve_web_dir(argv0: str, runtime_home: str) str in region {
+  if fs.exists("web/dist/index.html") { return "web/dist" }
+  if runtime_home.len > 0 {
+    hit := cli_has_web_dist(runtime_home)
+    if hit.len > 0 { return hit }
+  }
+  env_home := process.environment_or("DUET_HOME", "")
+  if env_home.len > 0 {
+    hit := cli_has_web_dist(env_home)
+    if hit.len > 0 { return hit }
+  }
+  self_exe := cli_self_exe(argv0)
+  if self_exe.len > 0 {
+    exe_dir := cli_directory_of(self_exe)
+    parent := cli_directory_of(exe_dir)
+    if parent.len > 0 {
+      hit_share := cli_has_web_dist(strings.format("{}/share/duet", cli_trimmed_slashes(parent)))
+      if hit_share.len > 0 { return hit_share }
+      hit_parent := cli_has_web_dist(parent)
+      if hit_parent.len > 0 { return hit_parent }
+    }
+    hit_exe := cli_has_web_dist(exe_dir)
+    if hit_exe.len > 0 { return hit_exe }
+  }
+  xdg_data := cli_trimmed_slashes(process.environment_or("XDG_DATA_HOME", ""))
+  if xdg_data.len > 0 {
+    hit_xdg := cli_has_web_dist(strings.format("{}/duet", xdg_data))
+    if hit_xdg.len > 0 { return hit_xdg }
+  }
+  local_app := cli_trimmed_slashes(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    hit_win := cli_has_web_dist(strings.format("{}/duet", local_app))
+    if hit_win.len > 0 { return hit_win }
+  }
+  home := cli_trimmed_slashes(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    local_share := strings.format("{}/.local/share/duet", home)
+    hit_local := cli_has_web_dist(local_share)
+    if hit_local.len > 0 { return hit_local }
+    mac_share := strings.format("{}/Library/Application Support/duet", home)
+    hit_mac := cli_has_web_dist(mac_share)
+    if hit_mac.len > 0 { return hit_mac }
+    raw_hint := fs.read_text(strings.format("{}/root", local_share)) catch ""
+    hint := strings.trim(raw_hint)
+    if hint.len > 0 {
+      hit_hint := cli_has_web_dist(hint)
+      if hit_hint.len > 0 { return hit_hint }
+    }
+  }
+  hit_usr_local := cli_has_web_dist("/usr/local/share/duet")
+  if hit_usr_local.len > 0 { return hit_usr_local }
+  hit_usr := cli_has_web_dist("/usr/share/duet")
+  if hit_usr.len > 0 { return hit_usr }
+  return "web/dist"
 }
 
 struct LaunchAppArgs {
@@ -157,6 +238,10 @@ fn print_usage() {
   console.println("duet — fluid local multi-agent orchestrator (Dyn + DCF + Solid 2.0)")
   console.println("")
   console.println("Usage:")
+  console.println("  duet [DIR] [--port 4321]                     Open/focus a folder in Duet (auto-launches if needed)")
+  console.println("  duet doctor [--json]                         Check agent CLIs, Ollama, tools, and CWD project config")
+  console.println("  duet init [--force]                          Generate a commented .duet.dcf for the current project")
+  console.println("  duet open [dir] [--port 4321] [--url URL]    Open/focus a folder workspace in Duet (auto-launches)")
   console.println("  duet serve [--port 4321] [--config duet.dcf] [--web web/dist] [--db path] [--app | --open]")
   console.println("  duet relay [--host 127.0.0.1] [--port 8443] --secret TOKEN [--web web/dist]")
   console.println("  duet pair [--port 4321] [--url URL] [--config duet.dcf] [--db path]")
@@ -165,7 +250,6 @@ fn print_usage() {
   console.println("  duet html-render --title <t> --file <path.html> [--height 520]")
   console.println("  duet ask --json <spec> | --question <q> [--options \"A,B\"] [--secret --delivery file]")
   console.println("  duet hook-approve                            Claude PreToolUse hook -> live Duet approval card")
-  console.println("  duet open [dir] [--port 4321] [--url URL]    Open/focus a folder workspace in running Duet")
   console.println("  duet run <workflow-name|file.dcf> [--input TEXT] [--provider ID] [--cwd DIR]")
   console.println("  duet run --prompt TEXT [--provider ID] [--cwd DIR]")
   console.println("  duet delegate --role ROLE --prompt TEXT [--parent RUN_ID] [--provider ID] [--model M] [--worktree]")
@@ -178,11 +262,34 @@ fn print_usage() {
 fn is_known_subcommand(sub: str) bool {
   return sub == "serve" || sub == "relay" || sub == "pair" || sub == "mcp" ||
     sub == "html-preview" || sub == "html-render" || sub == "ask" ||
-    sub == "hook-approve" || sub == "open" || sub == "providers" ||
-    sub == "workflows" || sub == "run" || sub == "delegate"
+    sub == "hook-approve" || sub == "open" || sub == "doctor" || sub == "init" ||
+    sub == "providers" || sub == "workflows" || sub == "run" || sub == "delegate"
+}
+
+fn expand_tilde_path(raw: str) str in region {
+  t := strings.trim(raw)
+  if t.len == 0 { return "" }
+  if t == "~" || strings.starts_with(t, "~/") {
+    home := cli_trimmed_slashes(process.environment_or("HOME", ""))
+    if home.len > 0 {
+      if t.len == 1 { return #clone(home) }
+      return strings.format("{}{}", home, t[1..])
+    }
+  }
+  return #clone(t)
+}
+
+fn is_existing_dir_path(raw: str) bool in region {
+  if raw.len == 0 || strings.starts_with(raw, "-") { return false }
+  expanded := expand_tilde_path(raw)
+  if expanded.len == 0 { return false }
+  meta := fs.metadata(expanded) catch .{}
+  return fs.is_directory(meta)
 }
 
 fn arg_takes_value_in_sub(sub: str, a: str) bool {
+  if a == "-f" && sub == "init" { return false }
+  if a == "--json" && sub == "doctor" { return false }
   if a == "--config" || a == "--web" || a == "--db" || a == "--port" || a == "--url" ||
     a == "--host" || a == "--input" || a == "--prompt" || a == "-p" || a == "--provider" ||
     a == "--model" || a == "--cwd" || a == "--workflow" || a == "--parent" || a == "--role" ||
@@ -215,7 +322,12 @@ fn sub_has_help_flag(sub: str, args: []str) bool {
 fn cmd_providers(eng: *Engine) i32 in region {
   cfg := eng_config_clone(eng)
   items := detect_providers(&cfg)
-  console.println("Configured providers (default: {}):", cfg.default_provider)
+  resolved_def := resolve_available_default_provider(&cfg)
+  if cfg.default_provider == "auto" && resolved_def.len > 0 {
+    console.println("Configured providers (default: auto -> {}):", resolved_def)
+  } else {
+    console.println("Configured providers (default: {}):", cfg.default_provider)
+  }
   for item in items {
     state: str = "unavailable"
     if item.available { state = "ready" }
@@ -1608,8 +1720,7 @@ fn cmd_pair(
           if parsed_p > 0 { target_port = parsed_p }
         }
       }
-      tok_path := control_session_token_path(target_port)
-      ctrl_tok = strings.trim(fs.read_text_bounded(tok_path, 256) catch "")
+      ctrl_tok = read_control_session_token(target_port, "")
     }
     hdrs: [2]http.Header
     hcnt: usize = 0
@@ -1635,13 +1746,14 @@ fn cmd_pair(
 
   // Fallback for headless/VPS setups when server isn't listening yet or --db was specified:
   // generate and persist a pairing code directly in SQLite.
-  eng := init_engine_with_opts(
+  eng := init_engine_with_fallback(
     config_path,
     providers_schema,
     workflow_schema,
     web_dir,
     db_override,
     false,
+    true,
   ) catch err {
     console.eprintln("duet pair: failed to open duet store from {}: {}", config_path, err)
     return 1
@@ -1658,7 +1770,126 @@ fn cmd_pair(
   return 0
 }
 
-fn cmd_open(args: []str, port_override_in: u16) i32 in region {
+fn parse_port_from_url(url: str, fallback: u16) u16 {
+  raw := strings.trim(url)
+  rest := ""
+  if strings.starts_with(raw, "http://") {
+    rest = raw[7..]
+  } else if strings.starts_with(raw, "https://") {
+    rest = raw[8..]
+  } else {
+    return fallback
+  }
+  slash := strings.find_byte(rest, '/') catch rest.len
+  host_port := rest[..slash]
+  colon := strings.find_last_byte(host_port, ':') catch host_port.len
+  if colon < host_port.len {
+    p := parse.value<u16>(host_port[colon + 1..]) catch 0
+    if p > 0 { return p }
+  }
+  return fallback
+}
+
+fn probe_duet_health(base_url: str) bool in region {
+  health_url := strings.format("{}/api/health", trim_trailing_slash(base_url))
+  pool := http.ClientPool{ timeout_ns: 600 * time.Millisecond }
+  defer http.pool_close(&pool)
+  no_hdrs: []const http.Header
+  resp := http.client_fetch(&pool, health_url, "GET", no_hdrs, "", 0) catch {
+    return false
+  }
+  return resp.status >= 200 && resp.status < 300
+}
+
+fn has_gui_display() bool in region {
+  if process.environment_or("DISPLAY", "").len > 0 { return true }
+  if process.environment_or("WAYLAND_DISPLAY", "").len > 0 { return true }
+  return false
+}
+
+fn resolve_duet_desktop_bin(argv0: str) str in region {
+  self_exe := cli_self_exe(argv0)
+  if self_exe.len > 0 {
+    exe_dir := cli_directory_of(self_exe)
+    if exe_dir.len > 0 {
+      sib := strings.format("{}/duet-desktop", cli_trimmed_slashes(exe_dir))
+      if fs.exists(sib) { return sib }
+    }
+  }
+  return discover_binary("duet-desktop")
+}
+
+fn read_control_session_token(port: u16, argv0: str) str in region {
+  candidates: [8]str
+  cnt: usize = 0
+  candidates[cnt] = control_session_token_path(port)
+  cnt += 1
+  env_dir := strings.trim(process.environment_or("DUET_STATE_DIR", ""))
+  if env_dir.len > 0 {
+    candidates[cnt] = strings.format("{}/control-session-{}.token", cli_trimmed_slashes(env_dir), port)
+    cnt += 1
+  }
+  xdg_data := strings.trim(process.environment_or("XDG_DATA_HOME", ""))
+  if xdg_data.len > 0 {
+    candidates[cnt] = strings.format("{}/duet/control-session-{}.token", cli_trimmed_slashes(xdg_data), port)
+    cnt += 1
+  }
+  local_app := strings.trim(process.environment_or("LOCALAPPDATA", ""))
+  if local_app.len > 0 {
+    candidates[cnt] = strings.format("{}/duet/control-session-{}.token", cli_trimmed_slashes(local_app), port)
+    cnt += 1
+  }
+  home := strings.trim(process.environment_or("HOME", ""))
+  if home.len > 0 {
+    h := cli_trimmed_slashes(home)
+    candidates[cnt] = strings.format("{}/.local/share/duet/control-session-{}.token", h, port)
+    cnt += 1
+    candidates[cnt] = strings.format("{}/Library/Application Support/duet/control-session-{}.token", h, port)
+    cnt += 1
+  }
+  if argv0.len > 0 {
+    rt_home := cli_resolve_runtime_home(argv0)
+    if rt_home.len > 0 {
+      candidates[cnt] = strings.format("{}/.duet/control-session-{}.token", cli_trimmed_slashes(rt_home), port)
+      cnt += 1
+    }
+  }
+  candidates[cnt] = strings.format(".duet/control-session-{}.token", port)
+  cnt += 1
+
+  for i in 0..cnt {
+    tok := strings.trim(fs.read_text_bounded(candidates[i], 256) catch "")
+    if tok.len >= 32 {
+      return tok
+    }
+  }
+  return ""
+}
+
+fn auto_launch_local_duet(argv0: str, port: u16) str in region {
+  port_str := strings.format("{}", port)
+  if has_gui_display() {
+    desktop_bin := resolve_duet_desktop_bin(argv0)
+    if desktop_bin.len > 0 {
+      d_argv: [3]str = [desktop_bin, "--port", port_str]
+      desktop_ok := true
+      spawn_detached_no_zombie(desktop_bin, d_argv[..]) catch { desktop_ok = false }
+      if desktop_ok { return "duet-desktop" }
+    }
+  }
+  duet_bin := cli_self_exe(argv0)
+  if duet_bin.len == 0 {
+    duet_bin = discover_binary("duet")
+  }
+  if duet_bin.len == 0 { return "" }
+  s_argv: [5]str = [duet_bin, "serve", "--port", port_str, "--open"]
+  spawn_detached_no_zombie(duet_bin, s_argv[..]) catch {
+    return ""
+  }
+  return "duet serve --open"
+}
+
+fn cmd_open(argv0: str, args: []str, port_override_in: u16) i32 in region {
   target_dir: str = "."
   has_target := false
   port_override := port_override_in
@@ -1701,21 +1932,61 @@ fn cmd_open(args: []str, port_override_in: u16) i32 in region {
     }
   }
   pwd := cu_resolve_abs_cwd()
-  resolved := target_dir
-  if target_dir == "." || target_dir.len == 0 {
+  expanded_target := expand_tilde_path(target_dir)
+  resolved := expanded_target
+  if expanded_target == "." || expanded_target.len == 0 {
     resolved = pwd
-  } else if target_dir[0] != '/' {
-    resolved = strings.format("{}/{}", pwd, target_dir)
+  } else if expanded_target[0] != '/' {
+    resolved = strings.format("{}/{}", pwd, expanded_target)
   }
+  canon := canonical_path(resolved)
+  if canon.len > 0 { resolved = canon }
+
   if port_override > 0 && !url_explicit {
     base_url = strings.format("http://127.0.0.1:{}", port_override)
   }
+  target_port := parse_port_from_url(base_url, 4321)
+  if port_override > 0 && !url_explicit { target_port = port_override }
+
+  // If Duet isn't listening on the local target port yet, auto-launch it and wait briefly for /api/health.
+  if !probe_duet_health(base_url) &&
+    is_loopback_url(base_url) &&
+    process.environment_or("DUET_NO_AUTO_LAUNCH", "") != "1"
+  {
+    launched := auto_launch_local_duet(argv0, target_port)
+    if launched.len > 0 {
+      console.println("Starting Duet ({}) on :{}…", launched, target_port)
+      ready := false
+      for _ in 0..55 {
+        time.sleep(150 * time.Millisecond)
+        if probe_duet_health(base_url) {
+          ready = true
+          break
+        }
+      }
+      if !ready {
+        console.eprintln("duet open: launched {}, but Duet did not become ready at {} in time.", launched, base_url)
+        return 1
+      }
+    }
+  }
+
   url := strings.format("{}/api/open-dir", trim_trailing_slash(base_url))
   req_body: str = json.marshal<OpenDirRequest>(.{ dir: resolved }) catch "{}"
   pool := http.ClientPool{ timeout_ns: 5 * time.Second }
   defer http.pool_close(&pool)
-  hdrs: [1]http.Header = [.{ name: "Content-Type", value: "application/json" }]
-  resp := http.client_fetch(&pool, url, "POST", hdrs[..], req_body, 0) catch err {
+  hdrs: [2]http.Header
+  hcnt: usize = 0
+  hdrs[hcnt] = .{ name: "Content-Type", value: "application/json" }
+  hcnt += 1
+  if is_loopback_url(base_url) {
+    ctrl_tok := read_control_session_token(target_port, argv0)
+    if ctrl_tok.len > 0 {
+      hdrs[hcnt] = .{ name: "X-Duet-UI-Session", value: ctrl_tok }
+      hcnt += 1
+    }
+  }
+  resp := http.client_fetch(&pool, url, "POST", hdrs[..hcnt], req_body, 0) catch err {
     console.eprintln("duet open: could not reach Duet at {} ({}). Start with `duet serve`.", base_url, err)
     return 1
   }
@@ -1724,6 +1995,585 @@ fn cmd_open(args: []str, port_override_in: u16) i32 in region {
     return 1
   }
   console.println("Opened {} in Duet ({})", resolved, base_url)
+  return 0
+}
+
+struct DoctorAgentEntry {
+  id: str,
+  name: str,
+  installed: bool,
+  path: str,
+  auth_status: str,
+  detail: str,
+  fix_cmd: str,
+}
+
+struct DoctorToolEntry {
+  id: str,
+  name: str,
+  available: bool,
+  path: str,
+  detail: str,
+}
+
+struct DoctorProjectInfo {
+  cwd: str,
+  duet_dcf_found: bool,
+  duet_dcf_path: str,
+  provider: str,
+  rules_files: []str,
+  verify_cmd: str,
+  verify_source: str,
+}
+
+struct DoctorReport {
+  ok: bool,
+  ready_agents: i64,
+  ollama_reachable: bool,
+  ollama_url: str,
+  agents: []DoctorAgentEntry,
+  tools: []DoctorToolEntry,
+  project: DoctorProjectInfo,
+}
+
+fn doctor_agent_fix_cmd(id: str, found: bool, auth_status: str) str {
+  if auth_status == "logged_in" || auth_status == "api_key" || auth_status == "local" {
+    return ""
+  }
+  if !found {
+    case id {
+      "claude" => { return "npm i -g @anthropic-ai/claude-code" }
+      "codex" => { return "npm i -g @openai/codex" }
+      "gemini" => { return "npm i -g @google/gemini-cli" }
+      "antigravity" => { return "Install Antigravity CLI (`agy`)" }
+      "opencode" => { return "curl -fsSL https://opencode.ai/install | bash" }
+      "pi" => { return "npm i -g @mariozechner/pi-coding-agent" }
+      "ollama" => { return "curl -fsSL https://ollama.com/install.sh | sh" }
+      _ => { return "" }
+    }
+  }
+  case id {
+    "claude" => { return "claude auth login" }
+    "codex" => { return "codex login" }
+    "gemini" => { return "gemini" }
+    "antigravity" => { return "agy login" }
+    "opencode" => { return "opencode auth login" }
+    "pi" => { return "pi auth" }
+    "ollama" => { return "ollama serve" }
+    _ => { return "" }
+  }
+}
+
+fn detect_browser_binary() str in region {
+  cands: [9]str = [
+    "helium-browser",
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "brave",
+    "brave-browser",
+    "firefox",
+    "xdg-open",
+  ]
+  for name in cands {
+    exe := discover_binary(name)
+    if exe.len > 0 { return exe }
+  }
+  return ""
+}
+
+fn build_doctor_report(cwd: str) DoctorReport in region {
+  agent_ids: [7]str = ["claude", "codex", "gemini", "antigravity", "opencode", "pi", "ollama"]
+  agent_names: [7]str = [
+    "Claude Code",
+    "Codex CLI",
+    "Gemini CLI",
+    "Antigravity",
+    "OpenCode",
+    "Pi Agent",
+    "Ollama (Local)",
+  ]
+  agent_bins: [7]str = ["claude", "codex", "gemini", "agy", "opencode", "pi", "ollama"]
+
+  agents := #alloc([]DoctorAgentEntry, 7)
+  ready_agents: i64 = 0
+  for i in 0..7 {
+    id := agent_ids[i]
+    bin_path := ""
+    if id == "antigravity" {
+      bin_path = discover_antigravity_binary()
+    } else {
+      bin_path = discover_binary(agent_bins[i])
+    }
+    found := bin_path.len > 0
+    auth := check_tool_auth(id, found, bin_path)
+    if auth.status == "logged_in" || auth.status == "api_key" || auth.status == "local" {
+      ready_agents += 1
+    }
+    agents[i] = .{
+      id: id,
+      name: agent_names[i],
+      installed: found,
+      path: bin_path,
+      auth_status: auth.status,
+      detail: auth.detail,
+      fix_cmd: doctor_agent_fix_cmd(id, found, auth.status),
+    }
+  }
+
+  ollama_url := "http://127.0.0.1:11434/api/tags"
+  ollama_ok := probe_http_endpoint(ollama_url)
+  if ollama_ok && !agents[6].installed {
+    // Remote/containerized Ollama listening on localhost without CLI binary still counts as ready!
+    agents[6].auth_status = "local"
+    agents[6].detail = "Local Ollama HTTP endpoint listening on :11434"
+    agents[6].fix_cmd = ""
+    ready_agents += 1
+  }
+
+  tools := #alloc([]DoctorToolEntry, 6)
+  git_bin := discover_binary("git")
+  git_detail := "install git"
+  if git_bin.len > 0 { git_detail = "ready" }
+  tools[0] = .{
+    id: "git",
+    name: "Git",
+    available: git_bin.len > 0,
+    path: git_bin,
+    detail: git_detail,
+  }
+  jj_bin := discover_binary("jj")
+  jj_detail := "optional — install jj for Jujutsu workspaces"
+  if jj_bin.len > 0 { jj_detail = "ready" }
+  tools[1] = .{
+    id: "jj",
+    name: "Jujutsu (jj)",
+    available: jj_bin.len > 0,
+    path: jj_bin,
+    detail: jj_detail,
+  }
+  gh_bin := discover_binary("gh")
+  gh_auth := check_tool_auth("gh", gh_bin.len > 0, gh_bin)
+  tools[2] = .{
+    id: "gh",
+    name: "GitHub CLI (gh)",
+    available: gh_bin.len > 0 && (gh_auth.status == "logged_in" || gh_auth.status == "api_key"),
+    path: gh_bin,
+    detail: gh_auth.detail,
+  }
+  browser_bin := detect_browser_binary()
+  browser_detail := "no browser or xdg-open found on PATH"
+  if browser_bin.len > 0 { browser_detail = browser_bin }
+  tools[3] = .{
+    id: "browser",
+    name: "Browser / Opener",
+    available: browser_bin.len > 0,
+    path: browser_bin,
+    detail: browser_detail,
+  }
+  pty_ok := fs.exists("/dev/ptmx")
+  pty_path := ""
+  pty_detail := "/dev/ptmx unavailable"
+  if pty_ok {
+    pty_path = "/dev/ptmx"
+    pty_detail = "interactive terminals supported"
+  }
+  tools[4] = .{
+    id: "pty",
+    name: "Native PTY (/dev/ptmx)",
+    available: pty_ok,
+    path: pty_path,
+    detail: pty_detail,
+  }
+  dcf_bin := discover_binary("dcf")
+  dcf_detail := "optional — using built-in default config fallback"
+  if dcf_bin.len > 0 { dcf_detail = "ready" }
+  tools[5] = .{
+    id: "dcf",
+    name: "DCF Schema Validator",
+    available: dcf_bin.len > 0,
+    path: dcf_bin,
+    detail: dcf_detail,
+  }
+
+  eff_cwd := cwd
+  if eff_cwd.len == 0 || eff_cwd == "." {
+    eff_cwd = cu_resolve_abs_cwd()
+  }
+  repo_cfg := load_repo_duet_config(eff_cwd)
+  ctx := inspect_project_context(eff_cwd)
+  vcmd := repo_cfg.verify_cmd
+  vsrc := ""
+  if vcmd.len > 0 {
+    vsrc = ".duet.dcf"
+  } else if ctx.verify_cmd.len > 0 {
+    vcmd = ctx.verify_cmd
+    vsrc = "auto-detected"
+  }
+
+  return .{
+    ok: ready_agents > 0 && git_bin.len > 0,
+    ready_agents: ready_agents,
+    ollama_reachable: ollama_ok,
+    ollama_url: ollama_url,
+    agents: agents,
+    tools: tools,
+    project: .{
+      cwd: eff_cwd,
+      duet_dcf_found: repo_cfg.found,
+      duet_dcf_path: repo_cfg.path,
+      provider: repo_cfg.provider,
+      rules_files: ctx.rules_files,
+      verify_cmd: vcmd,
+      verify_source: vsrc,
+    },
+  }
+}
+
+fn doctor_check_db_path() kit.DoctorCheck in region {
+  db_path := strings.trim(process.environment_or("DUET_DB", ""))
+  if db_path.len == 0 {
+    xdg := cli_trimmed_slashes(strings.trim(process.environment_or("XDG_DATA_HOME", "")))
+    if xdg.len > 0 {
+      db_path = strings.format("{}/duet/duet.sqlite3", xdg)
+    } else {
+      home := cli_trimmed_slashes(process.environment_or("HOME", ""))
+      if home.len > 0 {
+        db_path = strings.format("{}/.local/share/duet/duet.sqlite3", home)
+      } else {
+        db_path = ".duet/duet.sqlite3"
+      }
+    }
+  }
+  if fs.exists(db_path) {
+    return .{
+      name: "database",
+      status: .Ok,
+      detail: strings.format("{} (ready)", db_path),
+    }
+  }
+  parent := cli_directory_of(db_path)
+  if parent.len == 0 || fs.exists(parent) {
+    return .{
+      name: "database",
+      status: .Ok,
+      detail: strings.format("{} (will initialize on first run)", db_path),
+    }
+  }
+  grand := cli_directory_of(parent)
+  if grand.len > 0 && fs.exists(grand) {
+    return .{
+      name: "database",
+      status: .Ok,
+      detail: strings.format("{} (directory will be created)", db_path),
+    }
+  }
+  return .{
+    name: "database",
+    status: .Fail,
+    detail: strings.format("parent directory missing for {}", db_path),
+    hint: "Set DUET_DB or pass --db <path> to a writable location",
+  }
+}
+
+fn doctor_check_port(port: u16) kit.DoctorCheck in region {
+  check_name := strings.format("port {}", port)
+  if kitwebview.probe_http_health("127.0.0.1", port, "/api/health", "\"service\":\"duet\"") {
+    return .{
+      name: check_name,
+      status: .Ok,
+      detail: strings.format("127.0.0.1:{} (duet server running)", port),
+    }
+  }
+  if kitwebview.is_tcp_port_free("127.0.0.1", port) {
+    return .{
+      name: check_name,
+      status: .Ok,
+      detail: strings.format("127.0.0.1:{} available", port),
+    }
+  }
+  return .{
+    name: check_name,
+    status: .Warn,
+    detail: strings.format("127.0.0.1:{} in use by another process", port),
+    hint: "duet-desktop auto-selects a free port, or pass --port <PORT> to `duet serve`",
+  }
+}
+
+fn build_kit_doctor_checks(report: *const DoctorReport, port: u16) []kit.DoctorCheck in region {
+  // 1 summary + 7 agents + 5 tools (git, jj, dcf, gh, pty) + db + port + project = 16 checks
+  checks := #alloc([]kit.DoctorCheck, 16)
+  idx: usize = 0
+
+  ready_names := strings.make_builder(128)
+  for ag in report.agents {
+    ready := ag.auth_status == "logged_in" || ag.auth_status == "api_key" || ag.auth_status == "local"
+    if ready {
+      if strings.len(&ready_names) > 0 { strings.push(&ready_names, ", ") }
+      strings.push(&ready_names, ag.id)
+    }
+  }
+  if report.ready_agents > 0 {
+    checks[idx] = .{
+      name: "providers",
+      status: .Ok,
+      detail: strings.format("{} ready ({})", report.ready_agents, strings.text(&ready_names)),
+    }
+  } else {
+    checks[idx] = .{
+      name: "providers",
+      status: .Warn,
+      detail: "0 ready (falling back to mock simulator)",
+      hint: "Install & authenticate any coding CLI (e.g. `claude auth login`, `codex login`) or run `ollama serve`",
+    }
+  }
+  idx += 1
+
+  for ag in report.agents {
+    ready := ag.auth_status == "logged_in" || ag.auth_status == "api_key" || ag.auth_status == "local"
+    check_name := strings.format("agent:{}", ag.id)
+    if ready {
+      det := ag.auth_status
+      if ag.detail.len > 0 {
+        det = strings.format("{} — {}", ag.auth_status, ag.detail)
+      }
+      checks[idx] = .{
+        name: check_name,
+        status: .Ok,
+        detail: det,
+      }
+    } else if ag.installed {
+      checks[idx] = .{
+        name: check_name,
+        status: .Warn,
+        detail: strings.format("installed ({})", ag.auth_status),
+        hint: ag.fix_cmd,
+      }
+    } else {
+      checks[idx] = .{
+        name: check_name,
+        status: .Warn,
+        detail: "not installed (optional)",
+        hint: ag.fix_cmd,
+      }
+    }
+    idx += 1
+  }
+
+  checks[idx] = kit.check_binary_on_path("git", true, "Install git for repository diff & worktree support")
+  idx += 1
+  checks[idx] = kit.check_binary_on_path("jj", false, "Optional: install Jujutsu (`jj`) for jj workspace support")
+  idx += 1
+  checks[idx] = kit.check_binary_on_path("dcf", false, "Optional: install `dcf` for schema validation (built-in fallback active)")
+  idx += 1
+
+  gh_tool := report.tools[2]
+  if gh_tool.available {
+    checks[idx] = .{
+      name: "gh",
+      status: .Ok,
+      detail: gh_tool.detail,
+    }
+  } else {
+    checks[idx] = .{
+      name: "gh",
+      status: .Warn,
+      detail: gh_tool.detail,
+      hint: "Optional: run `gh auth login` for GitHub PR & CI integration",
+    }
+  }
+  idx += 1
+
+  pty_tool := report.tools[4]
+  if pty_tool.available {
+    checks[idx] = .{
+      name: "pty",
+      status: .Ok,
+      detail: pty_tool.detail,
+    }
+  } else {
+    checks[idx] = .{
+      name: "pty",
+      status: .Warn,
+      detail: pty_tool.detail,
+    }
+  }
+  idx += 1
+
+  checks[idx] = doctor_check_db_path()
+  idx += 1
+  checks[idx] = doctor_check_port(port)
+  idx += 1
+
+  if report.project.duet_dcf_found {
+    proj_det := report.project.duet_dcf_path
+    if report.project.verify_cmd.len > 0 {
+      proj_det = strings.format("{} (verify: {})", proj_det, report.project.verify_cmd)
+    }
+    checks[idx] = .{
+      name: "project",
+      status: .Ok,
+      detail: proj_det,
+    }
+  } else {
+    proj_det := strings.format("{} (no .duet.dcf)", report.project.cwd)
+    if report.project.verify_cmd.len > 0 {
+      proj_det = strings.format("{} (auto verify: {})", report.project.cwd, report.project.verify_cmd)
+    }
+    checks[idx] = .{
+      name: "project",
+      status: .Warn,
+      detail: proj_det,
+      hint: "Run `duet init` to create a project-local .duet.dcf",
+    }
+  }
+  idx += 1
+
+  return checks[..idx]
+}
+
+fn format_duet_doctor_json(report: *const DoctorReport, port: u16) str in region {
+  checks := build_kit_doctor_checks(report, port)
+  return kit.format_doctor_report("duet", duet_version(), checks, true, false)
+}
+
+fn cmd_doctor(args: []str) i32 in region {
+  as_json := false
+  port: u16 = 4321
+  env_port := strings.trim(process.environment_or("DUET_PORT", ""))
+  if env_port.len > 0 {
+    p := parse.value<u64>(env_port) catch 0
+    if p >= 1 && p <= 65535 { port = #cast(u16, p) }
+  }
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--json" {
+      as_json = true
+      i += 1
+    } else if a == "--port" && i + 1 < args.len {
+      p := parse.value<u64>(args[i + 1]) catch 0
+      if p < 1 || p > 65535 {
+        console.eprintln("duet doctor: invalid --port `{}`", args[i + 1])
+        return 2
+      }
+      port = #cast(u16, p)
+      i += 2
+    } else {
+      console.eprintln("duet doctor: unknown option `{}`", a)
+      return 2
+    }
+  }
+
+  report := build_doctor_report(".")
+  checks := build_kit_doctor_checks(&report, port)
+  return kit.run_doctor_report("duet", duet_version(), checks, as_json)
+}
+
+fn detect_preferred_provider_for_init() str {
+  order: [7]str = ["claude", "codex", "antigravity", "gemini", "opencode", "pi", "ollama"]
+  bins: [7]str = ["claude", "codex", "agy", "gemini", "opencode", "pi", "ollama"]
+  first_installed := ""
+  for i in 0..7 {
+    id := order[i]
+    is_ready := false
+    is_found := false
+    region scratch {
+      bin_path := ""
+      if id == "antigravity" {
+        bin_path = discover_antigravity_binary()
+      } else {
+        bin_path = discover_binary(bins[i])
+      }
+      is_found = bin_path.len > 0
+      if id == "ollama" {
+        is_ready = probe_http_endpoint("http://127.0.0.1:11434/api/tags")
+      } else if is_found {
+        auth := check_tool_auth(id, true, bin_path)
+        is_ready = auth.status == "logged_in" || auth.status == "api_key" || auth.status == "local"
+      }
+    }
+    if is_found && first_installed.len == 0 {
+      first_installed = id
+    }
+    if is_ready {
+      return id
+    }
+  }
+  if first_installed.len > 0 { return first_installed }
+  return "claude"
+}
+
+fn build_duet_init_dcf(provider: str, verify_cmd: str) str in region {
+  prov := strings.trim(provider)
+  if prov.len == 0 { prov = "claude" }
+  b := strings.make_builder(512)
+  strings.push(&b, "// Project-local Duet configuration (loaded automatically when opening this repo).\n")
+  strings.push(&b, "// Docs: https://github.com/17robots/duet\n\n")
+  strings.push(&b, "provider = ")
+  strings.push(&b, dcf_quote(prov))
+  strings.push(&b, "\n")
+  if strings.trim(verify_cmd).len > 0 {
+    strings.push(&b, "verify_cmd = ")
+    strings.push(&b, dcf_quote(strings.trim(verify_cmd)))
+    strings.push(&b, "\n")
+  } else {
+    strings.push(&b, "// verify_cmd = \"npm test\"\n")
+  }
+  strings.push(&b, "\n// Optional overrides:\n")
+  strings.push(&b, "// model = \"\"\n")
+  strings.push(&b, "// effort = \"medium\"              // low | medium | high\n")
+  strings.push(&b, "// permission_policy = \"ask\"    // read_only | ask | accept_edits | full_auto\n")
+  strings.push(&b, "// system_prompt = \"\"\n")
+  return strings.text(&b)
+}
+
+fn cmd_init(args: []str) i32 in region {
+  force := false
+  target_dir := "."
+  has_dir := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--force" || a == "-f" {
+      force = true
+      i += 1
+    } else if strings.starts_with(a, "-") {
+      console.eprintln("duet init: unknown option `{}`", a)
+      return 2
+    } else if !has_dir {
+      target_dir = expand_tilde_path(a)
+      has_dir = true
+      i += 1
+    } else {
+      console.eprintln("duet init: unexpected argument `{}`", a)
+      return 2
+    }
+  }
+
+  out_path := strings.format("{}/.duet.dcf", cli_trimmed_slashes(target_dir))
+  if target_dir == "." { out_path = ".duet.dcf" }
+  if fs.exists(out_path) && !force {
+    console.eprintln("duet init: {} already exists (pass --force to overwrite)", out_path)
+    return 1
+  }
+
+  ctx := inspect_project_context(target_dir)
+  prov := detect_preferred_provider_for_init()
+  content := build_duet_init_dcf(prov, ctx.verify_cmd)
+  fs.write_text(out_path, content) catch err {
+    console.eprintln("duet init: failed writing {}: {}", out_path, err)
+    return 1
+  }
+
+  console.println("Created {}", out_path)
+  console.println("  provider   = {}", prov)
+  if ctx.verify_cmd.len > 0 {
+    console.println("  verify_cmd = {} ({})", ctx.verify_cmd, ctx.verify_label)
+  } else {
+    console.println("  verify_cmd = (none detected — uncomment in .duet.dcf to configure)")
+  }
   return 0
 }
 
@@ -1737,6 +2587,9 @@ fn main() i32 {
       return 0
     }
 
+    argv0: str = ""
+    if args.len > 0 { argv0 = args[0] }
+
     sub := args[1]
     if sub == "help" || sub == "--help" || sub == "-h" {
       print_usage()
@@ -1747,6 +2600,9 @@ fn main() i32 {
       return 0
     }
     if !is_known_subcommand(sub) {
+      if is_existing_dir_path(sub) {
+        return cmd_open(argv0, args[1..], 0)
+      }
       console.eprintln("duet: unknown command `{}`", sub)
       print_usage()
       return 2
@@ -1755,6 +2611,9 @@ fn main() i32 {
       print_usage()
       return 0
     }
+
+    if sub == "doctor" { return cmd_doctor(args[2..]) }
+    if sub == "init" { return cmd_init(args[2..]) }
 
     config_path: str = "duet.dcf"
     config_explicit := false
@@ -1836,8 +2695,6 @@ fn main() i32 {
       }
     }
 
-    argv0: str = ""
-    if args.len > 0 { argv0 = args[0] }
     region boot(label: "duet.boot", limit: 256 * KiB) {
       runtime_home := cli_resolve_runtime_home(argv0)
       if runtime_home.len > 0 {
@@ -1848,16 +2705,11 @@ fn main() i32 {
           providers_schema = strings.format("{}/schemas/providers.schema.dcf", runtime_home)
           workflow_schema = strings.format("{}/schemas/workflow.schema.dcf", runtime_home)
         }
-        if !web_explicit {
-          cand_web := strings.format("{}/web/dist", runtime_home)
-          cand_web_alt := strings.format("{}/web-dist", runtime_home)
-          if fs.exists(cand_web) {
-            in app { web_dir = #clone(cand_web) }
-          } else if fs.exists(cand_web_alt) {
-            in app { web_dir = #clone(cand_web_alt) }
-          } else {
-            in app { web_dir = #clone(cand_web) }
-          }
+      }
+      if !web_explicit {
+        resolved_web := cli_resolve_web_dir(argv0, runtime_home)
+        if resolved_web.len > 0 {
+          in app { web_dir = #clone(resolved_web) }
         }
       }
     }
@@ -1883,17 +2735,18 @@ fn main() i32 {
     if sub == "html-render" { return cmd_html_render(args[2..]) }
     if sub == "ask" { return cmd_ask(args[2..]) }
     if sub == "hook-approve" { return cmd_hook_approve(args[2..]) }
-    if sub == "open" { return cmd_open(args[2..], port_override) }
+    if sub == "open" { return cmd_open(argv0, args[2..], port_override) }
 
     // Defer orphan recovery until run_http_server binds the TCP port and verifies DB ownership
     // so a duplicate/failing `duet serve` never marks active runs in a live daemon as failed.
-    eng := init_engine_with_opts(
+    eng := init_engine_with_fallback(
       config_path,
       providers_schema,
       workflow_schema,
       web_dir,
       db_override,
       false,
+      !config_explicit,
     ) catch err {
       console.eprintln("duet: failed to initialize engine from {}: {}", config_path, err)
       return 1

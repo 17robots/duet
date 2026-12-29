@@ -222,6 +222,7 @@ export interface AppContextValue {
   removeWorkspace: (ws: string) => void;
   moveWorkspaceOrder: (ws: string, delta: -1 | 1) => void;
   updateKeybind: (action: KeybindActionId, chord: string) => void;
+  applyKeybinds: (next: KeybindMap) => void;
   resetKeybinds: () => void;
   launchWorkspacePreset: (ws: string, preset: WorkspacePreset) => void;
   applyWidthToOpenChats: (w: ColumnWidthPreset) => void;

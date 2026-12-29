@@ -968,6 +968,41 @@ enum StreamParser {
   Plain,
 }
 
+fn resolve_stall_warn_ms(eng: *Engine) i64 {
+  const MaxStallSecs: i64 = 86400
+  region scratch {
+    raw_env := strings.trim(process.environment_or("DUET_STALL_WARN_SECS", ""))
+    if raw_env.len > 0 {
+      parsed := parse.value<i64>(raw_env) catch -1
+      if parsed == 0 { return 0 }
+      if parsed > 0 {
+        if parsed > MaxStallSecs { parsed = MaxStallSecs }
+        return parsed * 1000
+      }
+    }
+  }
+  secs := eng_stall_warn_secs(eng)
+  if secs == 0 { return 0 }
+  if secs < 0 { return 60 * 1000 }
+  if secs > MaxStallSecs { secs = MaxStallSecs }
+  return secs * 1000
+}
+
+fn format_stall_warning_payload(silent_secs: i64, step_id: str) str in region {
+  b := strings.make_builder(128)
+  strings.push_format(&b, "{{\"silent_secs\":{},\"step_id\":\"", silent_secs)
+  for ch in step_id {
+    if ch == '"' || ch == '\\' {
+      strings.push_byte(&b, '\\')
+    }
+    if ch >= 0x20 {
+      strings.push_byte(&b, ch)
+    }
+  }
+  strings.push(&b, "\"}")
+  return strings.text(&b)
+}
+
 fn run_streaming_process(
   eng: *Engine,
   run_id: str,
@@ -1311,6 +1346,9 @@ fn run_streaming_process_with_perm(
   result_is_error := false
   finished_via_terminal_result := false
   last_wait_poll_at: i64 = 0
+  last_activity_ms: i64 = unix_ms()
+  stall_warn_ms: i64 = resolve_stall_warn_ms(eng)
+  last_stall_warn_at: i64 = 0
 
   for {
     ready_ev := socket.wait(pipe.input, socket.PollReadable, 250 * time.Millisecond) catch socket.PollReadable
@@ -1342,9 +1380,35 @@ fn run_streaming_process_with_perm(
       process.terminate_tree(child) catch {}
       break
     }
-    if ready_ev == 0 { continue }
+    if ready_ev == 0 {
+      // Mid-stream stall watchdog: if a live agent produces zero stdout/stderr/tool activity
+      // for stall_warn_ms (default 60s), emit a throttled non-fatal `stall_warning` SSE event.
+      if stall_warn_ms > 0 &&
+        run_id.len > 0 &&
+        child_exited_at == 0 &&
+        result_seen_at == 0 &&
+        now_ms - last_activity_ms >= stall_warn_ms &&
+        (last_stall_warn_at == 0 || now_ms - last_stall_warn_at >= 30_000)
+      {
+        if is_run_waiting_for_user(eng, run_id) {
+          last_activity_ms = now_ms
+          last_stall_warn_at = 0
+        } else {
+          silent_secs := (now_ms - last_activity_ms) / 1000
+          if silent_secs < 1 { silent_secs = 1 }
+          region scratch {
+            payload := format_stall_warning_payload(silent_secs, step_id)
+            emit_event(eng, run_id, step_id, "stall_warning", payload)
+          }
+          last_stall_warn_at = now_ms
+        }
+      }
+      continue
+    }
     n := process.read_pipe(pipe.input, buf[..]) catch { break }
     if n == 0 { break }
+    last_activity_ms = now_ms
+    last_stall_warn_at = 0
     chunk := strings.from_bytes(buf[..n])
     if seen_json_lines == 0 && strings.len(&out) == 0 && strings.len(&raw_all) < 65536 {
       avail := 65536 - strings.len(&raw_all)
@@ -1893,37 +1957,27 @@ fn format_codex_mcp_args(raw_args: str) str in region {
 }
 
 fn push_codex_perm_args(args: []str, count: *usize, perm: ResolvedProviderPerm, resuming: bool) in region {
-  // Note: `codex exec resume` does NOT accept `--sandbox` or `--full-auto`;
-  // use `--dangerously-bypass-approvals-and-sandbox` or `-c sandbox_mode=...` when resuming.
+  // Note: `codex exec` removed `--full-auto` in newer Codex CLIs and runs non-interactively
+  // with `--sandbox <mode>`. `codex exec resume` does not accept `--sandbox`, so use
+  // `--dangerously-bypass-approvals-and-sandbox` or `-c sandbox_mode=...` when resuming.
   if perm.policy == "full_auto" && (perm.sandbox == "danger-full-access" || (perm.sandbox.len == 0 && !perm.dangerous_guard)) {
     push_arg(args, count, "--dangerously-bypass-approvals-and-sandbox")
-  } else if perm.sandbox.len > 0 {
-    if resuming {
-      push_arg(args, count, "-c")
-      push_arg(args, count, strings.format("sandbox_mode={}", marshal_json_str(perm.sandbox, `"workspace-write"`)))
+    return
+  }
+  sb_mode := perm.sandbox
+  if sb_mode.len == 0 {
+    if perm.policy == "read_only" {
+      sb_mode = "read-only"
     } else {
-      push_arg(args, count, "--sandbox")
-      push_arg(args, count, perm.sandbox)
-      if perm.policy == "full_auto" || perm.policy == "accept_edits" {
-        push_arg(args, count, "--full-auto")
-      }
+      sb_mode = "workspace-write"
     }
-  } else if perm.policy == "read_only" {
-    if resuming {
-      push_arg(args, count, "-c")
-      push_arg(args, count, `sandbox_mode="read-only"`)
-    } else {
-      push_arg(args, count, "--sandbox")
-      push_arg(args, count, "read-only")
-    }
-  } else if !resuming && (perm.policy == "full_auto" || perm.policy == "accept_edits") {
-    push_arg(args, count, "--full-auto")
-  } else if !resuming {
-    push_arg(args, count, "--sandbox")
-    push_arg(args, count, "workspace-write")
-  } else {
+  }
+  if resuming {
     push_arg(args, count, "-c")
-    push_arg(args, count, `sandbox_mode="workspace-write"`)
+    push_arg(args, count, strings.format("sandbox_mode={}", marshal_json_str(sb_mode, `"workspace-write"`)))
+  } else {
+    push_arg(args, count, "--sandbox")
+    push_arg(args, count, sb_mode)
   }
 }
 
@@ -1967,7 +2021,7 @@ fn run_codex_adapter(
   }
   if effort.len > 0 {
     push_arg(args_storage[..], &argc, "-c")
-    push_arg(args_storage[..], &argc, strings.format("model_reasoning_effort={}", effort))
+    push_arg(args_storage[..], &argc, strings.format("model_reasoning_effort={}", marshal_json_str(effort, `"medium"`)))
   }
   perm := apply_repo_perm_override(resolve_provider_perm(eng, prov.id, mode), cwd, mode)
   push_codex_perm_args(args_storage[..], &argc, perm, resuming)

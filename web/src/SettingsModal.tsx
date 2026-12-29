@@ -56,6 +56,11 @@ import {
   THEMES,
 } from "./themes";
 import {
+  isPowerSettingsTab,
+  normalizeInterfaceMode,
+  shouldShowSettingsTab,
+} from "./progressiveDisclosure";
+import {
   PROJECT_COLOR_PRESETS,
   PROJECT_ICON_PRESETS,
 } from "./ProjectCreatorModal";
@@ -118,6 +123,7 @@ interface SettingsSearchEntry {
 }
 
 const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  { id: "gen-interface", tab: "general", label: "Interface Mode (Focused / Full)", sub: "General", keywords: "interface mode focused full simple calm power tools progressive disclosure kanban race worktree" },
   { id: "gen-provider", tab: "general", label: "Default Provider & Effort", sub: "General", keywords: "provider model default reasoning effort mode plan auto" },
   { id: "gen-chat", tab: "general", label: "Chat & Composer", sub: "General", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message" },
   { id: "gen-confirm", tab: "general", label: "Confirmations & Guardrails", sub: "General", keywords: "confirm delete settle terminal unpin quit guard hold double press" },
@@ -220,6 +226,7 @@ export interface SettingsModalProps {
     onSelectWorkspace?: (ws: string, dir?: string) => void,
   ) => void;
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
+  onApplyKeybinds?: (next: KeybindMap) => void;
   onResetKeybinds: () => void;
   onConfigReloaded: (defaultProvider: string, providers: ProviderStatus[]) => void;
   onWorkflowsChanged?: () => void;
@@ -269,10 +276,19 @@ export function SettingsModal(props: SettingsModalProps) {
     return set;
   });
 
-  const isTabVisibleInNav = (id: SettingsTabId) => {
+  const [powerTabsExpanded, setPowerTabsExpanded] = createSignal(false);
+  const interfaceMode = () => normalizeInterfaceMode(props.appearance.interfaceMode);
+  const isTabVisibleInNav = (id: SettingsTabId, badgeCount = 0) => {
     const set = matchingTabSet();
-    if (!set) return true;
-    return set.has(id);
+    if (set) return set.has(id);
+    return shouldShowSettingsTab({
+      tab: id,
+      mode: interfaceMode(),
+      powerExpanded: powerTabsExpanded(),
+      isSearching: Boolean(settingsQuery().trim()),
+      activeTab: tab(),
+      badgeCount,
+    });
   };
 
   // Workspaces form, inline rename, project metadata & per-row config disclosure
@@ -1091,11 +1107,20 @@ export function SettingsModal(props: SettingsModalProps) {
                 each={
                   [
                     {
-                      group: "Workspace",
+                      group: "Essentials",
+                      powerGroup: false,
                       items: [
                         { id: "general", label: "General", icon: () => <IconSettings size={13} /> },
                         { id: "appearance", label: "Layout & Theme", icon: () => <IconSparkles size={13} /> },
                         { id: "projects", label: "Workspaces", icon: () => <IconFolder size={13} /> },
+                        { id: "connections", label: "Connections", icon: () => <IconGlobe size={13} />, count: connectionsCount },
+                        { id: "keys", label: "Keybinds", icon: () => <IconKeyboard size={13} /> },
+                      ],
+                    },
+                    {
+                      group: "Power Features",
+                      powerGroup: true,
+                      items: [
                         {
                           id: "workflows",
                           label: "Workflows",
@@ -1103,27 +1128,16 @@ export function SettingsModal(props: SettingsModalProps) {
                           count: () => pendingWorkflowQuestions().length,
                           countStyle: "background:var(--warn-soft);color:var(--warn);",
                         },
-                        { id: "prompts", label: "Prompts & Stats", icon: () => <IconFlask size={13} /> },
-                        { id: "keys", label: "Keybinds", icon: () => <IconKeyboard size={13} /> },
-                      ],
-                    },
-                    {
-                      group: "Integrations",
-                      items: [
-                        { id: "vcs", label: "VCS", icon: () => <IconBranch size={13} /> },
-                        { id: "connections", label: "Connections", icon: () => <IconGlobe size={13} />, count: connectionsCount },
                         { id: "schedules", label: "Schedules", icon: () => <IconSliders size={13} />, count: schedulesCount },
+                        { id: "prompts", label: "Prompts & Stats", icon: () => <IconFlask size={13} /> },
+                        { id: "vcs", label: "VCS", icon: () => <IconBranch size={13} /> },
                         { id: "secrets", label: "Secrets", icon: () => <IconLock size={13} />, count: () => secretsData()?.secrets.length ?? 0 },
-                      ],
-                    },
-                    {
-                      group: "System",
-                      items: [
                         { id: "diagnostics", label: "Diagnostics", icon: () => <IconInfo size={13} /> },
                       ],
                     },
                   ] as Array<{
                     group: string;
+                    powerGroup?: boolean;
                     items: Array<{
                       id: SettingsTabId;
                       label: string;
@@ -1134,32 +1148,60 @@ export function SettingsModal(props: SettingsModalProps) {
                   }>
                 }
               >
-                {(sec) => (
-                  <>
-                    <Show when={sec.items.some((it) => isTabVisibleInNav(it.id))}>
-                      <div class="settings-nav-group">{sec.group}</div>
-                    </Show>
-                    <For each={sec.items}>
-                      {(it) => (
-                        <Show when={isTabVisibleInNav(it.id)}>
-                          <button
-                            type="button"
-                            class={`settings-nav-btn ${tab() === it.id ? "active" : ""}`}
-                            onClick={() => setTab(it.id)}
-                          >
-                            {it.icon()}
-                            <span>{it.label}</span>
-                            <Show when={it.count && it.count() > 0}>
-                              <span class="nav-count" style={it.countStyle}>
-                                {it.count!()}
-                              </span>
-                            </Show>
-                          </button>
-                        </Show>
-                      )}
-                    </For>
-                  </>
-                )}
+                {(sec) => {
+                  const hiddenPowerCount = () =>
+                    sec.powerGroup
+                      ? sec.items.filter((it) => !isTabVisibleInNav(it.id, it.count ? it.count() : 0)).length
+                      : 0;
+                  const anyVisible = () =>
+                    sec.items.some((it) => isTabVisibleInNav(it.id, it.count ? it.count() : 0));
+                  return (
+                    <>
+                      <Show when={sec.powerGroup && interfaceMode() === "focused" && !matchingTabSet()}>
+                        <button
+                          type="button"
+                          class="settings-nav-disclosure"
+                          aria-expanded={powerTabsExpanded() || hiddenPowerCount() === 0 ? "true" : "false"}
+                          onClick={() => setPowerTabsExpanded((v) => !v)}
+                        >
+                          <span>{sec.group}</span>
+                          <span class="settings-nav-disclosure-meta">
+                            {powerTabsExpanded()
+                              ? "▾"
+                              : hiddenPowerCount() > 0
+                                ? `${hiddenPowerCount()} more ▸`
+                                : "▾"}
+                          </span>
+                        </button>
+                      </Show>
+                      <Show when={(!sec.powerGroup || interfaceMode() === "full" || Boolean(matchingTabSet())) && anyVisible()}>
+                        <div class="settings-nav-group">{sec.group}</div>
+                      </Show>
+                      <For each={sec.items}>
+                        {(it) => (
+                          <Show when={isTabVisibleInNav(it.id, it.count ? it.count() : 0)}>
+                            <button
+                              type="button"
+                              class={`settings-nav-btn ${tab() === it.id ? "active" : ""}`}
+                              onClick={() => {
+                                if (isPowerSettingsTab(it.id)) setPowerTabsExpanded(true);
+                                setTab(it.id);
+                              }}
+                            >
+                              {it.icon()}
+                              <span>{it.label}</span>
+                              <Show when={it.count && it.count() > 0}>
+                                <span class="nav-count" style={it.countStyle}>
+                                  {it.count!()}
+                                </span>
+                              </Show>
+                            </button>
+                          </Show>
+                        )}
+                      </For>
+                    </>
+                  );
+                }}
               </For>
 
               <div class="spacer" />
@@ -1290,6 +1332,16 @@ export function SettingsModal(props: SettingsModalProps) {
               <Show when={tab() === "general"}>
                 <div class="settings-scroll">
                   <SettingsSectionCard>
+                    <SettingsSegmentedRow
+                      title="Interface Mode"
+                      description="Focused keeps everyday chat serene and tucks Kanban, Race, Worktrees, Workflows & Schedules until needed. Command Palette & shortcuts always work."
+                      value={interfaceMode()}
+                      options={[
+                        { id: "focused", label: "Focused" },
+                        { id: "full", label: "Full" },
+                      ]}
+                      onChange={(m) => props.onUpdateAppearance({ interfaceMode: m })}
+                    />
                     <SettingsSelectRow
                       title="Default Provider"
                       description="Used automatically for new threads and scheduled runs."
@@ -2471,6 +2523,7 @@ export function SettingsModal(props: SettingsModalProps) {
                   keybinds={props.keybinds}
                   headerSlot={headerActionsSlot()}
                   onUpdateKeybind={props.onUpdateKeybind}
+                  onApplyKeybinds={props.onApplyKeybinds}
                   onResetKeybinds={props.onResetKeybinds}
                   onNotify={notifyUser}
                 />

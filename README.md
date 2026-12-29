@@ -6,11 +6,44 @@ A fluid, local-first multi-agent orchestrator built with **Dyn**, **DCF**, and *
 
 ## Quick Start
 
+Install Duet (release tarball, Arch `PKGBUILD`, or `deck run install-desktop`), then launch directly from any repository:
+
 ```sh
+# Open the current repo in Duet (auto-launches duet-desktop or browser UI if not running)
+duet .
+
+# Check installed agent CLIs, auth status, Ollama, Git/jj/gh, DCF, DB health, and port availability
+duet doctor
+duet doctor --json
+
+# Generate a project-local .duet.dcf with auto-detected verify_cmd and preferred provider
+duet init
+
+# Start the local web server directly and open it in your browser
+duet serve --open
+
+# Headless CLI runs & workflows
+duet providers
+duet workflows
+duet run --prompt "Summarize this repo" --provider claude
+duet run demo-flow --input "Design a tiny HTTP cache"
+```
+
+> **Window Manager & macOS Users:** Open **Settings → Keybindings** to switch in one click between **Duet Spatial (`Alt+…`)** and **WM / macOS Safe (`Ctrl+Shift+…` / `⌘⇧…`)**, avoiding Niri/Hyprland/i3/Sway & macOS Option-key collisions. Standard terminal readline chords (`Alt+B`, `Alt+F`, `Alt+D`, `Alt+Backspace`) pass straight through to focused terminals by default.
+
+## Contributing / Building from Source
+
+Duet pins its toolchain (**Dyn**, **DCF**, **Deck**, and **Bun**) in [`mise.toml`](mise.toml).
+
+```sh
+# Install pinned toolchain binaries via mise and JS dependencies (web + mobile)
+mise install
+deck run setup
+
 # Validate DCF schemas, Dyn backend & desktop shell, Solid 2.0 web UI, and Expo mobile app
 deck run check
 
-# Run Dyn unit tests
+# Run Dyn backend, shared core, web, and mobile unit tests
 deck run test
 
 # Build Solid 2.0 UI and native duet binary
@@ -19,18 +52,12 @@ deck run build
 # Start the live server + UI at http://127.0.0.1:4321
 deck run serve
 
-# Or launch the native GTK/WebKitGTK desktop shell / Expo mobile app
+# Launch the native GTK/WebKitGTK desktop shell or Expo mobile companion
 deck run desktop
 deck run mobile
 
 # Run headless Chrome E2E verification suite against the running server
 deck run e2e
-
-# CLI usage
-./build/duet providers
-./build/duet workflows
-./build/duet run demo-flow --input "Design a tiny HTTP cache"
-./build/duet run --prompt "Summarize this repo" --provider codex
 ```
 
 ## Features
@@ -52,10 +79,10 @@ deck run e2e
 ### Native Terminals, Files, Diff/VCS & Live Preview
 - **Native PTY Terminal Columns (`terminals.dyn`, `web/src/TerminalPane.tsx`)**: Press `Alt+T` for a real shell (`std/process/pty` + `xterm.js`) with in-buffer search (`Ctrl+Shift+F` / `⌕`), one-click **`↗ Agent`** (sends selection or last 40 lines to the focused thread), and **`↻`** restart.
 - **Files Viewer & Git / Jujutsu (`jj`) Diff Columns (`files.dyn`, `jj.dyn`, `web/src/DiffPane.tsx`)**: Press `Alt+P` to browse & run files inline; press `Alt+D` for unified diffs, per-file **`+ Stage` / `− Unstage` / `↺ Discard`**, GitHub PR & CI check inspection (`gh`), and full **Jujutsu (`jj`)** change graph, isolated workspaces, and reversible `jj op` rewinds.
-- **Live Dev Preview (`Alt+V`) & Polyglot Code Lab (`Alt+B`)**: Preview local dev servers with `Full / 768 / 390` viewports, and execute runnable markdown code blocks inline (Dyn, DCF, TypeScript/Bun, Python, Rust, Go, C, Zig, Lua, Bash).
+- **Live Dev Preview (`Alt+V`) & Inline Code Execution**: Preview local dev servers with `Full / 768 / 390` viewports, and execute runnable markdown code blocks inline (Dyn, DCF, TypeScript/Bun, Python, Rust, Go, C, Zig, Lua, Bash).
 
 ### Native Desktop Shell & Mobile Companion App
-- **Native Linux Desktop (`desktop/linux.dyn`)**: Zero-Electron GTK 3 + WebKitGTK shell with persisted zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), `F11` fullscreen, `Ctrl+R`/`F5` reload, and automatic external-browser link interception.
+- **Cross-Platform Native Desktop (`desktop/` via `deps/kit/webview`)**: Zero-Electron native WebView shell for **Linux** (GTK 3 + WebKitGTK), **macOS** (Cocoa + WKWebView), and **Windows** (Win32 + Edge WebView2) with automatic port-collision fallback, persisted zoom (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), `F11` fullscreen, `Ctrl+R`/`F5` reload, and automatic external-browser link interception.
 - **Expo Mobile Companion (`mobile/`)**: QR-paired iOS/Android client with live SSE streaming, workspace switching & overview, quick copy chips, `Approve & Next`, and a dedicated **Controls & Schedules** sheet for changing permission policies, running/pausing scheduled jobs, and broadcasting prompts across active threads.
 
 ## Installation & Packaging
@@ -94,10 +121,11 @@ cd deploy && makepkg -si
 | Approve next pending step or live tool-approval card | `Alt+Y` (`Alt+Shift+Y` to reject) |
 | Hold for spatial shortcut hints & topbar auto-peek | Hold `Alt` |
 | Open new chat / side chat column right | `Alt+N` / `Alt+S` |
-| Open Terminal / Files / PR & Diff / Preview / Code Lab | `Alt+T` / `Alt+P` / `Alt+D` / `Alt+V` / `Alt+B` |
+| Open Terminal / Files / PR & Diff / Preview | `Alt+T` / `Alt+P` / `Alt+D` / `Alt+V` |
 | Terminal in-buffer search | `Ctrl+Shift+F` |
 | Toggle single-thread Focus Mode / Workspace Overview | `Alt+F` / `Alt+O` (`Esc` to exit) |
 | Cycle column width (`⅓` · `½` · `⅔` · `1`) | `Alt+R` |
 | Stack right column into current / expel pane | `Alt+C` / `Alt+E` |
 | Archive / close focused pane | `Alt+W` |
-| Command Palette / Settings / Shortcut Cheatsheet | `Cmd/Ctrl+K` / `Ctrl+,` (`Alt+,`) / `Alt+/` (`?`) |
+| Voice Mode (toggle / push-to-talk) | `Alt+Shift+V` |
+| Command Palette / Settings / Shortcut Cheatsheet | `Cmd/Ctrl+K` (`Cmd/Ctrl+P`) / `Cmd/Ctrl+,` (`Alt+,`) / `Alt+/` (`?`) |

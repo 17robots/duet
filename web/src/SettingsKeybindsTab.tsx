@@ -6,7 +6,10 @@ import {
   KEYBIND_GROUPS,
   type KeybindActionId,
   type KeybindMap,
+  type KeymapPresetId,
   addExtraBinding,
+  applyKeymapPreset,
+  detectKeymapPreset,
   eventToChord,
   exportKeybindsJson,
   findKeybindConflicts,
@@ -14,16 +17,20 @@ import {
   getChordsForAction,
   getWhenClause,
   importKeybindsJson,
+  isTerminalReadlinePassThroughEnabled,
   loadKeybindsV2,
   removeExtraBinding,
+  setTerminalReadlinePassThrough,
   setWhenClause,
   unassignAction,
 } from "./keybinds";
+import { SegmentedGroup, ToggleSwitch } from "./SettingsPrimitives";
 
 export interface SettingsKeybindsTabProps {
   keybinds: KeybindMap;
   headerSlot?: HTMLDivElement;
   onUpdateKeybind: (action: KeybindActionId, chord: string) => void;
+  onApplyKeybinds?: (next: KeybindMap) => void;
   onResetKeybinds: () => void;
   onNotify: (text: string, ok?: boolean) => void;
 }
@@ -32,13 +39,37 @@ export function SettingsKeybindsTab(props: SettingsKeybindsTabProps) {
   const [recordingId, setRecordingId] = createSignal<KeybindActionId | null>(null);
   const [recordingExtraId, setRecordingExtraId] = createSignal<KeybindActionId | null>(null);
   const [keyFilter, setKeyFilter] = createSignal("");
+  const [tierFilter, setTierFilter] = createSignal<"essential" | "all" | "power">("essential");
   const [kbVersion, setKbVersion] = createSignal(0);
   const [kbImportOpen, setKbImportOpen] = createSignal(false);
   const [kbImportDraft, setKbImportDraft] = createSignal("");
   const [kbImportError, setKbImportError] = createSignal("");
   const [kbWhenOpenId, setKbWhenOpenId] = createSignal<KeybindActionId | null>(null);
   const [confirmResetKb, setConfirmResetKb] = createSignal(false);
+  const [termReadlineAlt, setTermReadlineAlt] = createSignal(isTerminalReadlinePassThroughEnabled());
   let confirmResetKbTimer: number | undefined;
+
+  const activePreset = createMemo(() => {
+    kbVersion();
+    return detectKeymapPreset(props.keybinds);
+  });
+
+  const handleSelectPreset = (preset: KeymapPresetId) => {
+    const next = applyKeymapPreset(preset);
+    if (props.onApplyKeybinds) {
+      props.onApplyKeybinds(next);
+    } else {
+      for (const def of KEYBIND_DEFS) {
+        props.onUpdateKeybind(def.id, next[def.id]);
+      }
+    }
+    setKbVersion((v) => v + 1);
+    props.onNotify(
+      preset === "wm-safe"
+        ? "Applied WM / macOS Safe keymap (Ctrl+Shift / ⌘⇧ — zero Alt+ collisions)."
+        : "Applied Duet Spatial keymap (Alt+…).",
+    );
+  };
 
   onCleanup(() => {
     if (confirmResetKbTimer !== undefined) {
@@ -46,6 +77,9 @@ export function SettingsKeybindsTab(props: SettingsKeybindsTabProps) {
       confirmResetKbTimer = undefined;
     }
   });
+
+  const essentialCount = KEYBIND_DEFS.filter((d) => d.tier === "essential").length;
+  const powerCount = KEYBIND_DEFS.filter((d) => d.tier === "power").length;
 
   const keyConflicts = createMemo(() => {
     kbVersion();
@@ -233,13 +267,72 @@ export function SettingsKeybindsTab(props: SettingsKeybindsTabProps) {
           </div>
         </Show>
 
-        <div class="keybind-toolbar">
+        <div
+          class="settings-section-card"
+          style="display:flex;flex-direction:column;gap:10px;margin-bottom:10px;padding:10px 12px;"
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:12px;color:var(--text);">Keymap Preset</strong>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:1px;">
+                Avoid Niri / Hyprland / i3 / Sway &amp; macOS Option-key collisions in one click.
+              </div>
+            </div>
+            <SegmentedGroup
+              value={activePreset() === "custom" ? "" : activePreset()}
+              options={[
+                { id: "spatial" as const, label: "Duet Spatial (Alt+…)" },
+                { id: "wm-safe" as const, label: "WM / macOS Safe (Ctrl+Shift / ⌘⇧)" },
+              ]}
+              onChange={(id) => {
+                if (id === "spatial" || id === "wm-safe") handleSelectPreset(id);
+              }}
+            />
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:8px;border-top:1px solid var(--border);">
+            <div>
+              <span style="font-size:11.5px;color:var(--text);">
+                Terminal readline <code style="font-family:var(--mono);font-size:11px;">Alt+B / F / D / ⌫</code> pass-through
+              </span>
+              <div style="font-size:10.5px;color:var(--text-muted);">
+                Let bash/zsh word-navigation &amp; word-delete chords pass directly to focused terminals.
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={termReadlineAlt()}
+              label="Pass Alt+B, Alt+F, Alt+D, and Alt+Backspace to focused terminal"
+              onChange={() => {
+                const next = !termReadlineAlt();
+                setTermReadlineAlt(next);
+                setTerminalReadlinePassThrough(next);
+                props.onNotify(
+                  next
+                    ? "Terminal Alt+B/F/D/⌫ readline pass-through enabled."
+                    : "Terminal Alt+B/F/D/⌫ readline pass-through disabled.",
+                );
+              }}
+            />
+          </div>
+        </div>
+
+        <div class="keybind-toolbar" style="flex-wrap:wrap;gap:8px;">
           <input
             type="text"
             class="settings-input keybind-search"
             placeholder="Filter keybinds by action or key (e.g. voice, turn, Alt+N)…"
             value={keyFilter()}
             onInput={(e) => setKeyFilter(e.currentTarget.value)}
+          />
+          <SegmentedGroup
+            value={tierFilter()}
+            options={[
+              { id: "essential" as const, label: `Essential (${essentialCount})` },
+              { id: "power" as const, label: `Power User (${powerCount})` },
+              { id: "all" as const, label: `All (${KEYBIND_DEFS.length})` },
+            ]}
+            onChange={(id) => {
+              if (id === "essential" || id === "power" || id === "all") setTierFilter(id);
+            }}
           />
           <Show when={keyConflicts().size > 0}>
             <span class="keybind-conflict-summary">
@@ -252,8 +345,10 @@ export function SettingsKeybindsTab(props: SettingsKeybindsTabProps) {
             const items = createMemo(() => {
               kbVersion();
               const q = keyFilter().trim().toLowerCase();
+              const tf = tierFilter();
               return KEYBIND_DEFS.filter((d) => {
                 if (d.group !== group) return false;
+                if (!q && tf !== "all" && d.tier !== tf) return false;
                 if (!q) return true;
                 const allChords = getChordsForAction(d.id, props.keybinds).join(" ").toLowerCase();
                 const whenStr = getWhenClause(d.id).toLowerCase();
@@ -430,6 +525,17 @@ export function SettingsKeybindsTab(props: SettingsKeybindsTabProps) {
             );
           }}
         </For>
+        <Show when={!keyFilter().trim() && tierFilter() === "essential"}>
+          <div style="display:flex;justify-content:center;padding:8px 0 4px;">
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => setTierFilter("all")}
+            >
+              Show {powerCount} Power User shortcuts (tiling, stacking &amp; triage)
+            </button>
+          </div>
+        </Show>
       </div>
     </>
   );

@@ -64,6 +64,8 @@ export interface DraftState {
   compareMode?: boolean;
   compareKeys?: string[];
   raceAutoVerify?: boolean;
+  verifyLoopMax?: number;
+  verifyLoopCmd?: string;
   sideOf?: {
     parentRunId: string;
     parentTitle: string;
@@ -108,6 +110,8 @@ export function loadSavedDrafts(machineId?: string | null): Record<string, Draft
           workspace: typeof v.workspace === "string" ? v.workspace : undefined,
           queued: Boolean(v.queued),
           createdAt: typeof v.createdAt === "number" ? v.createdAt : undefined,
+          verifyLoopMax: typeof v.verifyLoopMax === "number" ? v.verifyLoopMax : undefined,
+          verifyLoopCmd: typeof v.verifyLoopCmd === "string" ? v.verifyLoopCmd : undefined,
           sideOf: v.sideOf,
         };
       }

@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  KEYBIND_DEFS,
   defaultKeybinds,
+  detectKeymapPreset,
+  eventToChord,
+  findKeybindConflicts,
   formatChord,
   isComposerSubmitKey,
+  isTerminalReadlineAltChord,
   matchChord,
   matchesAction,
+  wmSafeKeybinds,
 } from "./keybinds";
 
 function fakeKeyEvent(init: Partial<KeyboardEvent>): KeyboardEvent {
@@ -80,5 +86,75 @@ describe("keybinds", () => {
     expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", metaKey: true }), "mod-enter")).toBe(true);
     expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", ctrlKey: true, shiftKey: true }), "mod-enter")).toBe(false);
     expect(isComposerSubmitKey(fakeKeyEvent({ key: "Enter", metaKey: true, altKey: true }), "mod-enter")).toBe(false);
+  });
+
+  test("eventToChord normalizes macOS Option+<letter> and Option+<digit> via e.code instead of garbled Unicode", () => {
+    // macOS Option+H produces key="˙", code="KeyH"
+    expect(eventToChord(fakeKeyEvent({ key: "˙", code: "KeyH", altKey: true }))).toBe("Alt+H");
+    // macOS Option+L produces key="¬", code="KeyL"
+    expect(eventToChord(fakeKeyEvent({ key: "¬", code: "KeyL", altKey: true }))).toBe("Alt+L");
+    // macOS Option+Shift+J produces key="Ô", code="KeyJ"
+    expect(eventToChord(fakeKeyEvent({ key: "Ô", code: "KeyJ", altKey: true, shiftKey: true }))).toBe("Alt+Shift+J");
+    // macOS Option+1 produces key="¡", code="Digit1"
+    expect(eventToChord(fakeKeyEvent({ key: "¡", code: "Digit1", altKey: true }))).toBe("Alt+1");
+    // Non-QWERTY layout (e.g., Dvorak physical KeyD produces logical 'e') keeps logical key
+    expect(eventToChord(fakeKeyEvent({ key: "e", code: "KeyD", ctrlKey: true }))).toBe("Ctrl+E");
+    expect(eventToChord(fakeKeyEvent({ key: "k", code: "KeyV", altKey: true }))).toBe("Alt+K");
+  });
+
+  test("wmSafeKeybinds has zero conflicts, zero bare Alt+/Alt+Shift+ chords, and detectKeymapPreset distinguishes presets", () => {
+    const spatial = defaultKeybinds();
+    const wmSafe = wmSafeKeybinds();
+
+    expect(findKeybindConflicts(spatial).size).toBe(0);
+    expect(findKeybindConflicts(wmSafe).size).toBe(0);
+
+    for (const def of KEYBIND_DEFS) {
+      const chord = wmSafe[def.id];
+      expect(chord.startsWith("Alt+")).toBe(false);
+    }
+    expect(wmSafe.focusLeft).toBe("Mod+Shift+H");
+    expect(wmSafe.focusRight).toBe("Mod+Shift+L");
+    expect(wmSafe.wsDown).toBe("Mod+Shift+J");
+    expect(wmSafe.wsUp).toBe("Mod+Shift+K");
+    expect(wmSafe.moveColLeft).toBe("Ctrl+Alt+H");
+    expect(wmSafe.moveColWsDown).toBe("Ctrl+Alt+Shift+J");
+    expect(wmSafe.openPalette).toBe("Mod+K");
+
+    expect(detectKeymapPreset(spatial)).toBe("spatial");
+    expect(detectKeymapPreset(wmSafe)).toBe("wm-safe");
+    expect(detectKeymapPreset({ ...spatial, newChat: "Ctrl+Alt+N" })).toBe("custom");
+  });
+
+  test("isTerminalReadlineAltChord matches Alt+B, Alt+F, Alt+D, and Alt+Backspace only", () => {
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "b", code: "KeyB", altKey: true }))).toBe(true);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "∫", code: "KeyB", altKey: true }))).toBe(true);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "f", code: "KeyF", altKey: true }))).toBe(true);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "d", code: "KeyD", altKey: true }))).toBe(true);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "Backspace", code: "Backspace", altKey: true }))).toBe(true);
+
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "h", code: "KeyH", altKey: true }))).toBe(false);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "b", code: "KeyB", altKey: true, shiftKey: true }))).toBe(false);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "f", code: "KeyF", altKey: true, ctrlKey: true }))).toBe(false);
+    expect(isTerminalReadlineAltChord(fakeKeyEvent({ key: "d", code: "KeyD", altKey: false }))).toBe(false);
+  });
+
+  test("Voice Mode avoids Alt+Space collision and Mod+P / Mod+, aliases match Command Palette & Settings", () => {
+    const map = defaultKeybinds();
+    expect(map.toggleVoice).toBe("Alt+Shift+V");
+    expect(matchesAction(fakeKeyEvent({ key: " ", code: "Space", altKey: true }), "toggleVoice", map)).toBe(false);
+    expect(matchesAction(fakeKeyEvent({ key: "V", code: "KeyV", altKey: true, shiftKey: true }), "toggleVoice", map)).toBe(true);
+
+    // 17robots shared aliases: Mod+P alongside Mod+K for Command Palette, Mod+, alongside Alt+, for Settings
+    expect(matchesAction(fakeKeyEvent({ key: "p", code: "KeyP", ctrlKey: true }), "openPalette", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: "k", code: "KeyK", metaKey: true }), "openPalette", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: ",", code: "Comma", ctrlKey: true }), "openSettings", map)).toBe(true);
+    expect(matchesAction(fakeKeyEvent({ key: ",", code: "Comma", altKey: true }), "openSettings", map)).toBe(true);
+
+    // Essential vs Power tiers are populated
+    const essentials = KEYBIND_DEFS.filter((d) => d.tier === "essential");
+    const powers = KEYBIND_DEFS.filter((d) => d.tier === "power");
+    expect(essentials.length).toBeGreaterThanOrEqual(12);
+    expect(powers.length).toBeGreaterThanOrEqual(20);
   });
 });
