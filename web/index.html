@@ -19,27 +19,35 @@
           var bgByTheme = {
             codex: "#0c0c0d",
             obsidian: "#08090c",
+            "warm-charcoal": "#171513",
             "tokyo-night": "#13141c",
             catppuccin: "#11111b",
             "rose-pine": "#16141f",
             nord: "#222730",
-            paper: "#eef0f4"
+            paper: "#eef0f4",
+            sepia: "#f2eadc"
           };
           var raw = localStorage.getItem("duet.appearance.v1");
           var prefs = raw ? JSON.parse(raw) : {};
           var theme = prefs && bgByTheme[prefs.theme] ? prefs.theme : "codex";
+          var isLightId = function (t) { return t === "paper" || t === "sepia"; };
           var mode = prefs && prefs.appearanceMode;
           if (mode === "light") {
-            theme = "paper";
+            if (!isLightId(theme)) theme = "paper";
+          } else if (mode === "dark") {
+            if (isLightId(theme)) theme = "codex";
           } else if (mode === "system") {
             var sysLight =
               typeof window.matchMedia === "function" &&
               window.matchMedia("(prefers-color-scheme: light)").matches;
-            if (sysLight) theme = "paper";
-            else if (theme === "paper") theme = "codex";
+            if (sysLight) {
+              if (!isLightId(theme)) theme = "paper";
+            } else if (isLightId(theme)) {
+              theme = "codex";
+            }
           }
           var bg = bgByTheme[theme];
-          var isLight = theme === "paper";
+          var isLight = isLightId(theme);
           var customCanvas = prefs && prefs.customThemeVars && prefs.customThemeVars["--canvas"];
           if (typeof customCanvas === "string" && /^#[0-9a-fA-F]{6}$/.test(customCanvas.trim())) {
             bg = customCanvas.trim();

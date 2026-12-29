@@ -866,6 +866,9 @@ body.is-pointer-dragging iframe {
 }
 
 /* Centered T3-style reading column for chats while tool panes stay edge-to-edge */
+[data-reading-width="book"] {
+  --reading-max-w: 640px;
+}
 [data-reading-width="balanced"] {
   --reading-max-w: 860px;
 }

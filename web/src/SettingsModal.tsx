@@ -54,6 +54,9 @@ import {
   type AppearanceMode,
   type AppearancePrefs,
   THEMES,
+  THREAD_FONT_PRESETS,
+  type ThreadLineHeightMode,
+  isLightThemeId,
 } from "./themes";
 import {
   isPowerSettingsTab,
@@ -125,7 +128,7 @@ interface SettingsSearchEntry {
 const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "gen-interface", tab: "general", label: "Interface Mode (Focused / Full)", sub: "General", keywords: "interface mode focused full simple calm power tools progressive disclosure kanban race worktree" },
   { id: "gen-provider", tab: "general", label: "Default Provider & Effort", sub: "General", keywords: "provider model default reasoning effort mode plan auto" },
-  { id: "gen-chat", tab: "general", label: "Chat & Composer", sub: "General", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message" },
+  { id: "gen-chat", tab: "general", label: "Chat & Composer", sub: "General", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message collapse turns wrap code fold lines" },
   { id: "gen-confirm", tab: "general", label: "Confirmations & Guardrails", sub: "General", keywords: "confirm delete settle terminal unpin quit guard hold double press" },
   { id: "gen-autosettle", tab: "general", label: "Auto-Settle Policies", sub: "General", keywords: "auto settle inactivity days pr merge strip ai agent credits co-authored" },
   { id: "gen-notify", tab: "general", label: "Notifications & Chimes", sub: "General", keywords: "notifications sound chime desktop in-app alerts off both" },
@@ -135,6 +138,7 @@ const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { id: "gen-welcome", tab: "general", label: "Welcome Wizard & Usage Dashboard", sub: "General", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
   { id: "app-studio", tab: "appearance", label: "Visual Theme Studio & Typography", sub: "Layout & Theme", keywords: "theme studio custom css fonts typography contrast glass opacity" },
   { id: "app-mode", tab: "appearance", label: "Appearance Mode", sub: "Layout & Theme", keywords: "system dark light appearance" },
+  { id: "app-font-size", tab: "appearance", label: "Reading Ergonomics & Font Sizes", sub: "Layout & Theme", keywords: "font size text thread prose code diff terminal zoom larger smaller compact comfortable scale line height serif reader mode book 640px sepia warm charcoal" },
   { id: "app-layout", tab: "appearance", label: "Column Widths & Color Themes", sub: "Layout & Theme", keywords: "column width presets reading width accent motion scale" },
   { id: "proj-ws", tab: "projects", label: "Workspaces & Project Roots", sub: "Workspaces", keywords: "workspace project folder path dev cmd preview url import" },
   { id: "wf-editor", tab: "workflows", label: "Workflow Editor & Pipelines", sub: "Workflows", keywords: "workflow dcf pipeline steps approval gate" },
@@ -1473,6 +1477,39 @@ export function SettingsModal(props: SettingsModalProps) {
                         })
                       }
                     />
+                    <SettingsToggleRow
+                      title="Collapse Older Turns"
+                      description="Fold earlier completed turns into 1-line summaries so long threads read like an outline (click any turn to expand)."
+                      checked={Boolean(props.appearance.autoCollapseOldTurns)}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          autoCollapseOldTurns: !props.appearance.autoCollapseOldTurns,
+                        })
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Wrap Code Blocks by Default"
+                      description="Soft-wrap long lines inside markdown code blocks to avoid horizontal scrolling."
+                      checked={Boolean(props.appearance.codeWrapDefault)}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          codeWrapDefault: !props.appearance.codeWrapDefault,
+                        })
+                      }
+                    />
+                    <SettingsSegmentedRow
+                      title="Auto-Fold Long Code Blocks"
+                      description="Collapse code fences longer than N lines until clicked (Off shows full blocks)."
+                      value={props.appearance.codeFoldLines ?? 44}
+                      options={[
+                        { id: 0, label: "Off" },
+                        { id: 24, label: "24L" },
+                        { id: 44, label: "44L" },
+                        { id: 80, label: "80L" },
+                        { id: 120, label: "120L" },
+                      ]}
+                      onChange={(lines) => props.onUpdateAppearance({ codeFoldLines: lines })}
+                    />
                   </SettingsSectionCard>
 
                   <SettingsSectionCard label="Confirmations & Guardrails">
@@ -1786,14 +1823,37 @@ export function SettingsModal(props: SettingsModalProps) {
                       description="Follow OS color scheme automatically or lock to dark or light mode."
                       value={
                         (props.appearance.appearanceMode ??
-                          (props.appearance.theme === "paper" ? "light" : "dark")) as AppearanceMode
+                          (isLightThemeId(props.appearance.theme) ? "light" : "dark")) as AppearanceMode
                       }
                       options={[
                         { id: "system" as AppearanceMode, label: "System" },
                         { id: "dark" as AppearanceMode, label: "Dark" },
                         { id: "light" as AppearanceMode, label: "Light" },
                       ]}
-                      onChange={(id) => props.onUpdateAppearance({ appearanceMode: id })}
+                      onChange={(id) =>
+                        props.onUpdateAppearance(
+                          id === "light"
+                            ? {
+                                appearanceMode: "light",
+                                theme: isLightThemeId(props.appearance.theme)
+                                  ? props.appearance.theme
+                                  : "paper",
+                              }
+                            : id === "dark" && isLightThemeId(props.appearance.theme)
+                              ? { appearanceMode: "dark", theme: "codex" }
+                              : { appearanceMode: id },
+                        )
+                      }
+                    />
+                    <SettingsToggleRow
+                      title="Reader Mode"
+                      description={
+                        <>Tuck the composer and dim header chrome for distraction-free reading; enables <code>j</code>/<code>k</code>, <code>[</code>/<code>]</code>, and <code>g</code>/<code>G</code> reading keys (<code>Alt+Shift+R</code>).</>
+                      }
+                      checked={Boolean(props.appearance.readerMode)}
+                      onChange={() =>
+                        props.onUpdateAppearance({ readerMode: !props.appearance.readerMode })
+                      }
                     />
                   </SettingsSectionCard>
 
@@ -1828,10 +1888,11 @@ export function SettingsModal(props: SettingsModalProps) {
                     <SettingsSegmentedRow
                       title="Full-Screen Reading Width"
                       description={
-                        <>Centered prose column width when a chat is at <code>100%</code> width.</>
+                        <>Centered prose column width when a chat is at <code>100%</code> width (<code>640px</code> ≈ 65ch optimal reading measure).</>
                       }
                       value={props.appearance.readingWidth}
                       options={[
+                        { id: "book" as const, label: "Book 640px" },
                         { id: "t3" as const, label: "768px" },
                         { id: "balanced" as const, label: "860px" },
                         { id: "wide" as const, label: "Wide" },
@@ -1848,11 +1909,11 @@ export function SettingsModal(props: SettingsModalProps) {
                         title: `${w.label} (${w.pct})`,
                       }))}
                       onChange={(id) => props.onUpdateAppearance({ defaultToolWidth: id })}
-                      extra={
+                      trailing={
                         <Show when={props.onApplyWidthToOpenTools}>
                           <button
                             type="button"
-                            class="seg-apply-btn"
+                            class="mini-btn"
                             title="Resize all open tool panes to this width"
                             onClick={() =>
                               props.onApplyWidthToOpenTools?.(props.appearance.defaultToolWidth)
@@ -1933,7 +1994,12 @@ export function SettingsModal(props: SettingsModalProps) {
                           <button
                             type="button"
                             class={`theme-card ${active() ? "active" : ""}`}
-                            onClick={() => props.onUpdateAppearance({ theme: th().id })}
+                            onClick={() =>
+                              props.onUpdateAppearance({
+                                theme: th().id,
+                                appearanceMode: th().mode,
+                              })
+                            }
                           >
                             <div
                               class="theme-preview"
@@ -2037,6 +2103,211 @@ export function SettingsModal(props: SettingsModalProps) {
                       ]}
                       onChange={(id) => props.onUpdateAppearance({ fontScale: id })}
                     />
+                    <SettingsOptRow
+                      title="Thread Text Font Size"
+                      description={
+                        <>Adjust prose size inside threads (11–20px). Quick zoom anytime with <code>Ctrl/⌘ + =</code>, <code>−</code>, or <code>0</code>.</>
+                      }
+                    >
+                      {(() => {
+                        const effectiveThreadPx = () =>
+                          props.appearance.threadFontSize ??
+                          props.appearance.uiFontSize ??
+                          (props.appearance.fontScale === "compact"
+                            ? 12.5
+                            : props.appearance.fontScale === "comfortable"
+                              ? 14.5
+                              : 13.5);
+                        const stepThreadPx = (delta: number) => {
+                          const next = Math.round(
+                            Math.min(20, Math.max(11, effectiveThreadPx() + delta)) * 2,
+                          ) / 2;
+                          props.onUpdateAppearance({ threadFontSize: next });
+                        };
+                        return (
+                          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+                            <div class="segmented-group">
+                              {(
+                                [
+                                  { px: 12, label: "12" },
+                                  { px: 13.5, label: "13.5" },
+                                  { px: 15, label: "15" },
+                                  { px: 16.5, label: "16.5" },
+                                  { px: 18, label: "18" },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  type="button"
+                                  class={`seg-btn ${Math.abs(effectiveThreadPx() - opt.px) < 0.05 ? "active" : ""}`}
+                                  title={`Set thread text size to ${opt.px}px`}
+                                  onClick={() =>
+                                    props.onUpdateAppearance({ threadFontSize: opt.px })
+                                  }
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                            <div style="display:inline-flex;align-items:center;gap:4px;">
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                title="Decrease thread text size"
+                                disabled={effectiveThreadPx() <= 11}
+                                onClick={() => stepThreadPx(-0.5)}
+                              >
+                                −
+                              </button>
+                              <span
+                                style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);"
+                              >
+                                {effectiveThreadPx()}px
+                              </span>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                title="Increase thread text size"
+                                disabled={effectiveThreadPx() >= 20}
+                                onClick={() => stepThreadPx(0.5)}
+                              >
+                                +
+                              </button>
+                              <Show when={props.appearance.threadFontSize !== undefined}>
+                                <button
+                                  type="button"
+                                  class="mini-btn"
+                                  title="Reset thread text size to follow Interface Scale"
+                                  onClick={() =>
+                                    props.onUpdateAppearance({ threadFontSize: undefined })
+                                  }
+                                >
+                                  Reset
+                                </button>
+                              </Show>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </SettingsOptRow>
+                    <SettingsSelectRow
+                      title="Thread Reading Font"
+                      description="Choose a serif or high-legibility reading font for thread prose while keeping UI chrome crisp."
+                      value={props.appearance.threadFont ?? ""}
+                      options={(() => {
+                        const cur = props.appearance.threadFont ?? "";
+                        const hasCur = !cur || THREAD_FONT_PRESETS.some((p) => p.value === cur);
+                        return hasCur
+                          ? THREAD_FONT_PRESETS
+                          : [...THREAD_FONT_PRESETS, { value: cur, label: `Custom: ${cur}` }];
+                      })()}
+                      ariaLabel="Thread Reading Font"
+                      onChange={(val) =>
+                        props.onUpdateAppearance({ threadFont: val || undefined })
+                      }
+                    />
+                    <SettingsSegmentedRow
+                      title="Thread Line Height"
+                      description="Line leading and paragraph breathing room for long reading sessions."
+                      value={(props.appearance.threadLineHeight ?? "balanced") as ThreadLineHeightMode}
+                      options={[
+                        { id: "tight" as ThreadLineHeightMode, label: "Tight" },
+                        { id: "balanced" as ThreadLineHeightMode, label: "Balanced" },
+                        { id: "airy" as ThreadLineHeightMode, label: "Airy" },
+                      ]}
+                      onChange={(id) => props.onUpdateAppearance({ threadLineHeight: id })}
+                    />
+                    <SettingsOptRow
+                      title="Code & Diffs Font Size"
+                      description="Font size for markdown code blocks, diffs, and file previews (11–18px)."
+                    >
+                      {(() => {
+                        const codePx = () => props.appearance.codeFontSize ?? 12.5;
+                        const stepCodePx = (delta: number) => {
+                          const next = Math.round(Math.min(18, Math.max(11, codePx() + delta)) * 2) / 2;
+                          props.onUpdateAppearance({ codeFontSize: next });
+                        };
+                        return (
+                          <div style="display:inline-flex;align-items:center;gap:4px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              title="Decrease code font size"
+                              disabled={codePx() <= 11}
+                              onClick={() => stepCodePx(-0.5)}
+                            >
+                              −
+                            </button>
+                            <span style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);">
+                              {codePx()}px
+                            </span>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              title="Increase code font size"
+                              disabled={codePx() >= 18}
+                              onClick={() => stepCodePx(0.5)}
+                            >
+                              +
+                            </button>
+                            <Show when={props.appearance.codeFontSize !== undefined}>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() => props.onUpdateAppearance({ codeFontSize: undefined })}
+                              >
+                                Reset
+                              </button>
+                            </Show>
+                          </div>
+                        );
+                      })()}
+                    </SettingsOptRow>
+                    <SettingsOptRow
+                      title="Terminal Font Size"
+                      description="Font size for embedded PTY terminals (11–18px)."
+                    >
+                      {(() => {
+                        const termPx = () => props.appearance.terminalFontSize ?? 13;
+                        const stepTermPx = (delta: number) => {
+                          const next = Math.round(Math.min(18, Math.max(11, termPx() + delta)) * 2) / 2;
+                          props.onUpdateAppearance({ terminalFontSize: next });
+                        };
+                        return (
+                          <div style="display:inline-flex;align-items:center;gap:4px;">
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              title="Decrease terminal font size"
+                              disabled={termPx() <= 11}
+                              onClick={() => stepTermPx(-0.5)}
+                            >
+                              −
+                            </button>
+                            <span style="min-width:42px;text-align:center;font-family:var(--mono);font-size:11.5px;color:var(--text);">
+                              {termPx()}px
+                            </span>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              title="Increase terminal font size"
+                              disabled={termPx() >= 18}
+                              onClick={() => stepTermPx(0.5)}
+                            >
+                              +
+                            </button>
+                            <Show when={props.appearance.terminalFontSize !== undefined}>
+                              <button
+                                type="button"
+                                class="mini-btn"
+                                onClick={() => props.onUpdateAppearance({ terminalFontSize: undefined })}
+                              >
+                                Reset
+                              </button>
+                            </Show>
+                          </div>
+                        );
+                      })()}
+                    </SettingsOptRow>
                   </SettingsSectionCard>
                 </div>
               </Show>

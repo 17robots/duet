@@ -1145,6 +1145,8 @@ function AppMain() {
   const [draftAttachPulse, setDraftAttachPulse] = createSignal<Record<string, number>>({});
   const [draftVoiceInterim, setDraftVoiceInterim] = createSignal<Record<string, string>>({});
   const [soundEnabled, setSoundEnabled] = createSignal(true);
+  const [autoMinimizeSides, setAutoMinimizeSides] = createSignal(false);
+  const [autoAuditConductor, setAutoAuditConductor] = createSignal(false);
   const [lightboxImage, setLightboxImage] = createSignal<{
     url: string;
     name: string;
@@ -1382,6 +1384,27 @@ function AppMain() {
       return next;
     });
   };
+
+  createEffect(
+    () => true,
+    () => {
+      if (typeof window === "undefined") return;
+      const onToolVisChange = (e: Event) => {
+        const mode = (e as CustomEvent<"all" | "hide_ok" | "zen">).detail;
+        if (mode !== "all" && mode !== "hide_ok" && mode !== "zen") return;
+        if (appearance().toolVisibility === mode) return;
+        setAppearance((prev) => {
+          const next = { ...prev, toolVisibility: mode };
+          try {
+            localStorage.setItem("duet.appearance.v1", JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+      };
+      window.addEventListener("duet:tool-visibility-change", onToolVisChange);
+      onCleanup(() => window.removeEventListener("duet:tool-visibility-change", onToolVisChange));
+    },
+  );
 
   const updateKeybind = (action: KeybindActionId, chord: string) => {
     setKeybinds((prev) => {
@@ -5917,6 +5940,14 @@ function AppMain() {
           setDefaultEffortSetting(s.default_effort || "");
           setDefaultModeSetting(s.default_mode || "default");
           setSoundEnabled(s.sound_enabled !== false);
+          if (typeof s.notify_enabled === "boolean") {
+            setNotifyEnabled(s.notify_enabled);
+            try {
+              localStorage.setItem("duet.notify", s.notify_enabled ? "1" : "0");
+            } catch {}
+          }
+          setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+          setAutoAuditConductor(Boolean(s.auto_audit_conductor));
           setHiddenProviders(parseHiddenProviders(s.hidden_providers));
           if (s.workspace_presets_json) {
             try {
@@ -6277,6 +6308,7 @@ function AppMain() {
         },
         soundEnabled,
         notifyEnabled,
+        autoAuditConductor,
         appearance,
         drainNextQueuedForRun: (runId) => drainNextQueuedForRun(runId),
         setUsageSummary,
@@ -6344,6 +6376,8 @@ function AppMain() {
         runsById,
         setNowMs,
         appearance,
+        updateAppearance,
+        showToast,
         unreadRunIds,
         focusedCol,
         focusedColId,
@@ -7844,6 +7878,52 @@ function AppMain() {
       );
     } catch (err) {
       showError(err instanceof Error ? err.message : "Bulk settle failed");
+    }
+  };
+
+  const maybeAutoSettleOnMerge = async (info: {
+    runId?: string;
+    headBranch?: string;
+    dir?: string;
+    label?: string;
+  }) => {
+    if (!appearance().autoSettleOnMerge) return;
+    const targets = new Set<string>();
+    const allRuns = runs();
+    if (info.runId) {
+      const r = runsById().get(info.runId);
+      if (r && !r.archived && r.thread_kind !== "subagent") targets.add(r.id);
+    }
+    const branch = (info.headBranch || "").trim();
+    if (branch) {
+      for (const r of allRuns) {
+        if (r.archived || r.thread_kind === "subagent") continue;
+        if (r.worktree_branch && r.worktree_branch.trim() === branch) {
+          targets.add(r.id);
+        }
+      }
+    }
+    const ids = Array.from(targets);
+    if (ids.length === 0) return;
+    try {
+      const res = await api.bulkTriageRuns({ run_ids: ids, action: "settle" });
+      if (res.ok && res.count > 0) {
+        setColumnsByWs((prev) => {
+          const next: Record<string, StripColumn[]> = {};
+          for (const [w, list] of Object.entries(prev)) {
+            next[w] = list
+              .map((c) => ({ ...c, runIds: c.runIds.filter((id) => !targets.has(id)) }))
+              .filter((c) => c.runIds.length > 0);
+          }
+          return next;
+        });
+        await refreshRunsAndUsage();
+        showToast(
+          `Auto-settled ${res.count} linked thread${res.count === 1 ? "" : "s"} after merging${info.label ? ` ${info.label}` : ""}`,
+        );
+      }
+    } catch {
+      // Non-fatal auto-settle attempt
     }
   };
 
@@ -9713,6 +9793,7 @@ function AppMain() {
                               <PrPane
                                 pr={prInfo().pr}
                                 dir={prInfo().dir}
+                                activeRunId={prInfo().sourceRunId}
                                 focused={isFocusedPane()}
                                 zenFocused={isZen()}
                                 overviewMode={false}
@@ -9784,6 +9865,14 @@ function AppMain() {
                                   }
                                 }}
                                 onNotify={(msg) => showToast(msg)}
+                                onMerged={(info) => {
+                                  void maybeAutoSettleOnMerge({
+                                    runId: info.sourceRunId,
+                                    headBranch: info.headBranch,
+                                    dir: info.dir,
+                                    label: `PR #${info.prNumber}`,
+                                  });
+                                }}
                               />
                             </Loading>
                           )}
@@ -10091,6 +10180,13 @@ function AppMain() {
                                   } else {
                                     spawnDraftColumn("quick", ws(), prompt);
                                   }
+                                }}
+                                onWorktreeMerged={(mergedRunId) => {
+                                  void maybeAutoSettleOnMerge({
+                                    runId: mergedRunId,
+                                    dir: dinfo().dir,
+                                    label: "worktree",
+                                  });
                                 }}
                                 onClosePane={() => {
                                   setZenFocusMode(false);
@@ -10567,6 +10663,9 @@ function AppMain() {
                         .steerRun(parentRunId, note, defaultProvider(), "")
                         .then(() => ensureRunDetail(parentRunId))
                         .catch((err) => showError(err.message));
+                      if (autoMinimizeSides() && !col().collapsed) {
+                        toggleCollapseColumn(col().id, ws());
+                      }
                       if (parent) jumpToRun(parent);
                     }}
                     onOpenSubagentColumn={(subRunId) => {
@@ -11162,7 +11261,7 @@ function AppMain() {
       const next = toggleActiveScopeFn?.();
       if (next) showToast(next === "active" ? "Showing active threads only" : "Showing all threads");
     },
-    toggleThreadInfoForRun, settleAllAction, snoozeFocusedThread, renameFocusedThread,
+    toggleThreadInfoForRun, settleAllAction, maybeAutoSettleOnMerge, snoozeFocusedThread, renameFocusedThread,
     refreshRunsAndUsage, refreshBudgetStatus, refreshLinkedRemotes, switchActiveMachine,
     openProjectCreator: (tab, opts) => {
       openProjectCreator(tab, opts);
@@ -11182,6 +11281,14 @@ function AppMain() {
       setDefaultEffortSetting(s.default_effort || "");
       setDefaultModeSetting(s.default_mode || "default");
       setSoundEnabled(s.sound_enabled !== false);
+      if (typeof s.notify_enabled === "boolean") {
+        setNotifyEnabled(s.notify_enabled);
+        try {
+          localStorage.setItem("duet.notify", s.notify_enabled ? "1" : "0");
+        } catch {}
+      }
+      setAutoMinimizeSides(Boolean(s.auto_minimize_sides));
+      setAutoAuditConductor(Boolean(s.auto_audit_conductor));
       setHiddenProviders(parseHiddenProviders(s.hidden_providers));
       if (s.workspace_presets_json) {
         try {

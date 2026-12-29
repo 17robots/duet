@@ -326,12 +326,88 @@ function parseLocalFileHref(rawHref: string): { path: string; line: string } | n
   return null;
 }
 
-function isMathEnabled(): boolean {
+function readMarkdownPrefs(): { renderMath: boolean; codeWrapDefault: boolean; codeFoldLines: number } {
   try {
-    return typeof localStorage === "undefined" || localStorage.getItem("duet.renderMath") !== "false";
+    if (typeof localStorage === "undefined") {
+      return { renderMath: true, codeWrapDefault: false, codeFoldLines: 44 };
+    }
+    const rawApp = localStorage.getItem("duet.appearance.v1");
+    if (rawApp) {
+      const parsed = JSON.parse(rawApp) as {
+        renderMath?: unknown;
+        codeWrapDefault?: unknown;
+        codeFoldLines?: unknown;
+      };
+      const renderMath =
+        typeof parsed.renderMath === "boolean"
+          ? parsed.renderMath
+          : localStorage.getItem("duet.renderMath") !== "false";
+      const codeWrapDefault = typeof parsed.codeWrapDefault === "boolean" ? parsed.codeWrapDefault : false;
+      const codeFoldLines =
+        typeof parsed.codeFoldLines === "number" && Number.isFinite(parsed.codeFoldLines)
+          ? Math.max(0, Math.min(500, Math.round(parsed.codeFoldLines)))
+          : 44;
+      return { renderMath, codeWrapDefault, codeFoldLines };
+    }
+    return {
+      renderMath: localStorage.getItem("duet.renderMath") !== "false",
+      codeWrapDefault: false,
+      codeFoldLines: 44,
+    };
   } catch {
-    return true;
+    return { renderMath: true, codeWrapDefault: false, codeFoldLines: 44 };
   }
+}
+
+const initialMdPrefs = readMarkdownPrefs();
+const [mathEnabledSignal, setMathEnabledSignal] = createSignal<boolean>(initialMdPrefs.renderMath);
+const [codeWrapDefaultSignal, setCodeWrapDefaultSignal] = createSignal<boolean>(
+  initialMdPrefs.codeWrapDefault,
+);
+const [codeFoldLinesSignal, setCodeFoldLinesSignal] = createSignal<number>(
+  initialMdPrefs.codeFoldLines,
+);
+let mathPrefListenerAttached = false;
+
+function ensureMathPrefListener(): void {
+  if (mathPrefListenerAttached || typeof window === "undefined") return;
+  mathPrefListenerAttached = true;
+  const syncAll = (detail?: {
+    renderMath?: boolean;
+    codeWrapDefault?: boolean;
+    codeFoldLines?: number;
+  }) => {
+    const fallback = readMarkdownPrefs();
+    setMathEnabledSignal(
+      detail && typeof detail.renderMath === "boolean" ? detail.renderMath : fallback.renderMath,
+    );
+    setCodeWrapDefaultSignal(
+      detail && typeof detail.codeWrapDefault === "boolean"
+        ? detail.codeWrapDefault
+        : fallback.codeWrapDefault,
+    );
+    setCodeFoldLinesSignal(
+      detail && typeof detail.codeFoldLines === "number" && Number.isFinite(detail.codeFoldLines)
+        ? Math.max(0, Math.min(500, Math.round(detail.codeFoldLines)))
+        : fallback.codeFoldLines,
+    );
+  };
+  window.addEventListener("duet:appearance-change", (e: Event) => {
+    syncAll(
+      (e as CustomEvent<{ renderMath?: boolean; codeWrapDefault?: boolean; codeFoldLines?: number }>)
+        .detail,
+    );
+  });
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (e.key === "duet.appearance.v1" || e.key === "duet.renderMath") {
+      syncAll();
+    }
+  });
+}
+
+function isMathEnabled(): boolean {
+  ensureMathPrefListener();
+  return mathEnabledSignal();
 }
 
 function shieldInlineCodeSpans(md: string): { text: string; codeSpans: string[] } {
@@ -2101,21 +2177,31 @@ function CodeBlock(props: {
   onRunInTerminal?: (cmd: string) => void;
   onPreviewImage?: (url: string, alt: string, images?: string[], initialIndex?: number) => void;
 }) {
+  ensureMathPrefListener();
   const [copied, setCopied] = createSignal(false);
   const [running, setRunning] = createSignal(false);
   const [runResult, setRunResult] = createSignal<LabRunResponse | null>(null);
   const [hlReady, setHlReady] = createSignal(Boolean(cachedHl));
   const [htmlPreviewOpen, setHtmlPreviewOpen] = createSignal(false);
-  const [wrapped, setWrapped] = createSignal(false);
+  const [wrappedOverride, setWrappedOverride] = createSignal<boolean | null>(null);
+  const wrapped = () => wrappedOverride() ?? codeWrapDefaultSignal();
+  const setWrapped = (next: boolean | ((prev: boolean) => boolean)) => {
+    setWrappedOverride((prev) => {
+      const cur = prev ?? codeWrapDefaultSignal();
+      return typeof next === "function" ? next(cur) : next;
+    });
+  };
   const [expanded, setExpanded] = createSignal(false);
   const [showLineNums, setShowLineNums] = createSignal(false);
   const [fullscreen, setFullscreen] = createSignal(false);
 
   const lineCount = createMemo(() => countLines(props.text));
-  const isLongCode = () => props.closed !== false && lineCount() > 40;
+  const foldThreshold = () => codeFoldLinesSignal();
+  const isLongCode = () =>
+    props.closed !== false && foldThreshold() > 0 && lineCount() > foldThreshold();
   const isFolded = () => isLongCode() && !expanded();
   const visibleLineCount = () =>
-    isFolded() && !fullscreen() ? Math.min(lineCount(), FOLDED_CODE_PREVIEW_LINES) : lineCount();
+    isFolded() && !fullscreen() ? Math.min(lineCount(), foldThreshold()) : lineCount();
   const lineNumsText = createMemo(() =>
     showLineNums() && !wrapped()
       ? Array.from({ length: visibleLineCount() }, (_, i) => String(i + 1)).join("\n")
@@ -2144,10 +2230,10 @@ function CodeBlock(props: {
     if (props.closed === false) return "";
     if (!hlReady() || !cachedHl) return "";
     void cachedHl.highlighterGrammarVersion();
-    // While a long code block (>40L) is folded inline, highlight only the visible top slice until expanded or opened fullscreen
+    // While a long code block is folded inline, highlight only the visible top slice until expanded or opened fullscreen
     const src =
       isFolded() && !fullscreen()
-        ? sliceFirstLines(props.text, FOLDED_CODE_PREVIEW_LINES)
+        ? sliceFirstLines(props.text, foldThreshold() || FOLDED_CODE_PREVIEW_LINES)
         : props.text;
     return cachedHl.highlightCode(src, props.lang);
   });
@@ -2408,7 +2494,7 @@ function ProseSegment(props: {
 
   const html = createMemo(() => {
     const txt = effectiveText();
-    if (hasMathSyntax(txt)) void katexReady();
+    if (isMathEnabled() && hasMathSyntax(txt)) void katexReady();
     return renderProseHtml(
       txt,
       props.hasFileOpener,
@@ -2645,6 +2731,45 @@ export function RichText(props: {
   const handleProseClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+
+    // Collapsible h2/h3 report sections
+    const heading = target.closest(".md-html h2, .md-html h3") as HTMLElement | null;
+    if (heading && !target.closest("a, button, input")) {
+      e.preventDefault();
+      const level = Number(heading.tagName.slice(1));
+      const collapsed = heading.classList.toggle("is-heading-collapsed");
+      let sib = heading.nextElementSibling as HTMLElement | null;
+      let nestedHideUntilLevel = 0;
+      while (sib) {
+        const tag = sib.tagName;
+        if (/^H[1-4]$/.test(tag)) {
+          const sibLevel = Number(tag.slice(1));
+          if (sibLevel <= level) break;
+          if (!collapsed) {
+            if (nestedHideUntilLevel && sibLevel <= nestedHideUntilLevel) {
+              nestedHideUntilLevel = 0;
+            }
+            if (!nestedHideUntilLevel) {
+              sib.classList.remove("md-section-folded");
+              if (sib.classList.contains("is-heading-collapsed")) {
+                nestedHideUntilLevel = sibLevel;
+              }
+            }
+          } else {
+            sib.classList.add("md-section-folded");
+          }
+          sib = sib.nextElementSibling as HTMLElement | null;
+          continue;
+        }
+        if (collapsed) {
+          sib.classList.add("md-section-folded");
+        } else if (!nestedHideUntilLevel) {
+          sib.classList.remove("md-section-folded");
+        }
+        sib = sib.nextElementSibling as HTMLElement | null;
+      }
+      return;
+    }
 
     // Clickable sortable table column headers (asc -> desc -> original)
     const sortTh = target.closest("th.md-th-sortable") as HTMLTableCellElement | null;

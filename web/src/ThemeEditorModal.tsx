@@ -4,6 +4,9 @@ import { attachModalFocusTrap } from "./modalFocus";
 import {
   type AppearanceMode,
   type AppearancePrefs,
+  THREAD_FONT_PRESETS,
+  type ThreadLineHeightMode,
+  isLightThemeId,
   sanitizeCustomCss,
   sanitizeCustomVars,
   sanitizeFontFamily,
@@ -798,7 +801,20 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                     <button
                       type="button"
                       class={`seg-btn ${(props.prefs.appearanceMode ?? "dark") === m.id ? "active" : ""}`}
-                      onClick={() => props.onUpdatePrefs({ appearanceMode: m.id })}
+                      onClick={() =>
+                        props.onUpdatePrefs(
+                          m.id === "light"
+                            ? {
+                                appearanceMode: "light",
+                                theme: isLightThemeId(props.prefs.theme)
+                                  ? props.prefs.theme
+                                  : "paper",
+                              }
+                            : m.id === "dark" && isLightThemeId(props.prefs.theme)
+                              ? { appearanceMode: "dark", theme: "codex" }
+                              : { appearanceMode: m.id },
+                        )
+                      }
                     >
                       {m.label}
                     </button>
@@ -1066,7 +1082,7 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                       Typography &amp; Density Engine
                     </strong>
                     <div style="font-size:11.5px;color:var(--text-muted);">
-                      Configure independent fonts and pixel sizes for Interface, Composer, Code &amp; Diffs, and Terminal.
+                      Configure independent fonts and pixel sizes for Interface, Thread Text, Composer, Code &amp; Diffs, and Terminal.
                     </div>
                   </div>
                   <button
@@ -1118,6 +1134,93 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                         props.onUpdatePrefs({ uiFontSize: Number(e.currentTarget.value) })
                       }
                     />
+                  </div>
+
+                  {/* Thread Text Font & Size */}
+                  <div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-elevated);display:flex;flex-direction:column;gap:8px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+                      <strong>Thread Text</strong>
+                      <div style="display:flex;align-items:center;gap:6px;">
+                        <span style="font-family:var(--mono);color:var(--accent);">
+                          {props.prefs.threadFontSize ??
+                            props.prefs.uiFontSize ??
+                            (props.prefs.fontScale === "compact"
+                              ? 12.5
+                              : props.prefs.fontScale === "comfortable"
+                                ? 14.5
+                                : 13.5)}
+                          px
+                        </span>
+                        <Show when={props.prefs.threadFontSize !== undefined}>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            style="height:19px;padding:0 6px;font-size:10px;"
+                            onClick={() => props.onUpdatePrefs({ threadFontSize: undefined })}
+                          >
+                            Reset
+                          </button>
+                        </Show>
+                      </div>
+                    </div>
+                    <select
+                      class="settings-input"
+                      value={props.prefs.threadFont ?? ""}
+                      onChange={(e) =>
+                        props.onUpdatePrefs({
+                          threadFont: sanitizeFontFamily(e.currentTarget.value),
+                        })
+                      }
+                    >
+                      {THREAD_FONT_PRESETS.map((p) => (
+                        <option value={p.value}>{p.label}</option>
+                      ))}
+                      <For each={uiFonts()}>
+                        {(f) => (
+                          <option value={`"${f.family}", sans-serif`}>
+                            {f.family} {f.mono ? "[Mono]" : ""}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                    <input
+                      type="range"
+                      min="11"
+                      max="20"
+                      step="0.5"
+                      value={
+                        props.prefs.threadFontSize ??
+                        props.prefs.uiFontSize ??
+                        (props.prefs.fontScale === "compact"
+                          ? 12.5
+                          : props.prefs.fontScale === "comfortable"
+                            ? 14.5
+                            : 13.5)
+                      }
+                      onInput={(e) =>
+                        props.onUpdatePrefs({ threadFontSize: Number(e.currentTarget.value) })
+                      }
+                    />
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                      <span style="font-size:11px;color:var(--text-muted);">Line height</span>
+                      <div class="segmented-group">
+                        {(
+                          [
+                            { id: "tight", label: "Tight" },
+                            { id: "balanced", label: "Balanced" },
+                            { id: "airy", label: "Airy" },
+                          ] as Array<{ id: ThreadLineHeightMode; label: string }>
+                        ).map((lh) => (
+                          <button
+                            type="button"
+                            class={`seg-btn ${(props.prefs.threadLineHeight ?? "balanced") === lh.id ? "active" : ""}`}
+                            onClick={() => props.onUpdatePrefs({ threadLineHeight: lh.id })}
+                          >
+                            {lh.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
 
                   {/* Composer Font */}
@@ -1297,11 +1400,23 @@ export function ThemeEditorModal(props: ThemeEditorModalProps) {
                 {/* Live Typography Preview */}
                 <div style="padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--canvas);display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
                   <div style="padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);">
-                    <div style="font-size:10px;color:var(--text-muted);margin-bottom:4px;">INTERFACE &amp; COMPOSER PREVIEW</div>
+                    <div style="font-size:10px;color:var(--text-muted);margin-bottom:4px;">THREAD &amp; COMPOSER PREVIEW</div>
                     <div
-                      style={`font-family:${sanitizeFontFamily(props.prefs.uiFont) || "var(--sans)"};font-size:${
-                        props.prefs.uiFontSize ?? 13.5
-                      }px;color:var(--text);margin-bottom:6px;`}
+                      style={`font-family:${sanitizeFontFamily(props.prefs.threadFont) || sanitizeFontFamily(props.prefs.uiFont) || "var(--sans)"};font-size:${
+                        props.prefs.threadFontSize ??
+                        props.prefs.uiFontSize ??
+                        (props.prefs.fontScale === "compact"
+                          ? 12.5
+                          : props.prefs.fontScale === "comfortable"
+                            ? 14.5
+                            : 13.5)
+                      }px;line-height:${
+                        props.prefs.threadLineHeight === "tight"
+                          ? 1.45
+                          : props.prefs.threadLineHeight === "airy"
+                            ? 1.78
+                            : 1.6
+                      };color:var(--text);margin-bottom:6px;`}
                     >
                       Reviewing 3 modified files on <strong>feat/theme-studio</strong>
                     </div>

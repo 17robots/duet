@@ -135,6 +135,16 @@ export function AppModalsDock() {
                   : "Interface: Focused Mode (calm day-1 layout)",
               );
             }}
+            readerMode={Boolean(app.appearance().readerMode)}
+            onToggleReaderMode={() => {
+              const next = !app.appearance().readerMode;
+              app.updateAppearance({ readerMode: next });
+              app.showToast(
+                next
+                  ? "Reader Mode on · j/k scroll, [/] turns, i to reply"
+                  : "Reader Mode off",
+              );
+            }}
             onSpawnDraft={(wf, prefill) => {
               app.setZenFocusMode(false);
               app.spawnDraftColumn(wf ?? "quick", app.activeWorkspace(), prefill ?? "");
@@ -413,6 +423,13 @@ export function AppModalsDock() {
             onSendPrompt={(prompt) => {
               app.setPrInboxOpen(false);
               app.spawnDraftColumn("quick", app.activeWorkspace(), prompt);
+            }}
+            onPrMerged={(info) => {
+              void app.maybeAutoSettleOnMerge({
+                headBranch: info.headBranch,
+                dir: info.dir,
+                label: `PR #${info.prNumber}`,
+              });
             }}
           />
         </Loading>

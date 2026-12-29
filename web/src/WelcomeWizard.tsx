@@ -113,7 +113,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
     props.prefs?.sendShortcut ?? loadAppearance().sendShortcut ?? "enter",
   );
   const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
-    props.prefs?.followUpMode ?? loadAppearance().followUpMode ?? "queue",
+    props.prefs?.followUpMode ?? loadAppearance().followUpMode ?? "steer",
   );
   const [interfaceMode, setInterfaceMode] = createSignal<InterfaceMode>(
     normalizeInterfaceMode(props.prefs?.interfaceMode ?? loadAppearance().interfaceMode),
@@ -420,7 +420,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
       const cur = props.prefs ?? loadAppearance();
       setAppearanceMode(cur.appearanceMode ?? "system");
       setSendShortcut(cur.sendShortcut ?? "enter");
-      setFollowUpMode(cur.followUpMode ?? "queue");
+      setFollowUpMode(cur.followUpMode ?? "steer");
 
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {

@@ -19,6 +19,7 @@ import {
   prSummaryChecksCounts,
 } from "./PrShared";
 import type { PrSummary, SavedViewRecord } from "./types";
+import { loadAppearance } from "./themes";
 import { safeHttpUrl } from "./urlSafety";
 
 export interface PullRequestsModalProps {
@@ -30,6 +31,7 @@ export interface PullRequestsModalProps {
   onOpenPr: (pr: PrReference, dir: string) => void;
   onCheckoutPr?: (prNumber: string, dir: string) => void;
   onSendPrompt?: (prompt: string) => void;
+  onPrMerged?: (info: { prNumber: string; headBranch?: string; dir: string }) => void;
 }
 
 interface InboxPrRow {
@@ -453,9 +455,16 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
         dir: item.dir,
         action,
         method: "squash",
-        strip_agent_credits: true,
+        strip_agent_credits: Boolean(loadAppearance().stripAgentCreditsOnMerge),
       });
       if (res.ok) {
+        if (action === "merge_clean") {
+          props.onPrMerged?.({
+            prNumber: item.pr.number,
+            headBranch: item.pr.head_ref || item.pr.branch || "",
+            dir: item.dir,
+          });
+        }
         setStatusMsg({
           ok: true,
           text:

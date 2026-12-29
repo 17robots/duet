@@ -70,6 +70,8 @@ export interface CommandPaletteProps {
   onOpenWelcome?: () => void;
   interfaceMode?: InterfaceMode;
   onToggleInterfaceMode?: () => void;
+  readerMode?: boolean;
+  onToggleReaderMode?: () => void;
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -480,6 +482,23 @@ export function CommandPalette(props: CommandPaletteProps) {
               run: () => {
                 props.onClose();
                 props.onToggleInterfaceMode?.();
+              },
+            },
+          ]
+        : []),
+      ...(props.onToggleReaderMode
+        ? [
+            {
+              id: "act-reader-mode",
+              group: "Actions",
+              title: props.readerMode ? "Reader Mode: Turn Off" : "Reader Mode: Distraction-Free Reading",
+              sub: props.readerMode
+                ? "Restore full header chrome & composer bar"
+                : "Tuck composer, dim chrome & enable j/k, [/], g/G keyboard reading",
+              shortcut: "Alt+Shift+R",
+              run: () => {
+                props.onClose();
+                props.onToggleReaderMode?.();
               },
             },
           ]

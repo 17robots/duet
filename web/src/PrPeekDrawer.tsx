@@ -31,6 +31,7 @@ import {
   togglePrFileViewedOptimistic,
 } from "./PrShared";
 import { safeHttpUrl } from "./urlSafety";
+import { loadAppearance } from "./themes";
 
 export interface PrPeekDrawerProps {
   pr: PrReference;
@@ -47,6 +48,7 @@ export interface PrPeekDrawerProps {
   onCheckoutPr?: (prNumber: string, path: string, branch: string) => void;
   onOpenRun?: (runId: string) => void;
   onNotify?: (msg: string) => void;
+  onMerged?: (info: { prNumber: string; headBranch?: string; dir: string; sourceRunId?: string }) => void;
 }
 
 const DEFAULT_DIFF_PREVIEW_LINES = 260;
@@ -118,7 +120,22 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
   const [actionFeedback, setActionFeedback] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [mergeMethod, setMergeMethod] = createSignal<"squash" | "merge" | "rebase">("squash");
   const [deleteBranch, setDeleteBranch] = createSignal(false);
-  const [stripAgentCredits, setStripAgentCredits] = createSignal(true);
+  const [stripAgentCredits, setStripAgentCredits] = createSignal(
+    Boolean(loadAppearance().stripAgentCreditsOnMerge),
+  );
+  createEffect(
+    () => true,
+    () => {
+      if (typeof window === "undefined") return;
+      const onAppChange = (e: Event) => {
+        const val = (e as CustomEvent<{ stripAgentCreditsOnMerge?: boolean }>).detail
+          ?.stripAgentCreditsOnMerge;
+        if (typeof val === "boolean") setStripAgentCredits(val);
+      };
+      window.addEventListener("duet:appearance-change", onAppChange);
+      onCleanup(() => window.removeEventListener("duet:appearance-change", onAppChange));
+    },
+  );
   const [confirmMerge, setConfirmMerge] = createSignal(false);
   const [confirmMergeStack, setConfirmMergeStack] = createSignal(false);
   const [confirmClosePr, setConfirmClosePr] = createSignal(false);
@@ -556,6 +573,14 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         const msg = opts?.okMsg || res.output || `PR ${action} succeeded`;
         setActionFeedback({ ok: true, text: msg });
         props.onNotify?.(msg);
+        if (action === "merge_clean" || action === "merge_stack") {
+          props.onMerged?.({
+            prNumber: props.pr.number,
+            headBranch: fullData()?.pr?.headRefName || info()?.head_ref || "",
+            dir: props.dir,
+            sourceRunId: props.activeRunId,
+          });
+        }
         await loadInfo(true, {
           resetSha: action === "update_branch" || action === "rebase_stack",
           skipStack: action !== "rebase_stack" && action !== "merge_stack",
@@ -647,6 +672,12 @@ export function PrPeekDrawer(props: PrPeekDrawerProps) {
         }
         setActionFeedback({ ok: true, text: res.message || "Pull request merged!" });
         props.onNotify?.(`Merged PR #${props.pr.number}`);
+        props.onMerged?.({
+          prNumber: props.pr.number,
+          headBranch: fullData()?.pr?.headRefName || info()?.head_ref || "",
+          dir: props.dir,
+          sourceRunId: props.activeRunId,
+        });
         await loadInfo(true, { skipStack: true });
         return true;
       },

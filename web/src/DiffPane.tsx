@@ -1084,6 +1084,7 @@ export interface DiffPaneProps {
   onExpel: () => void;
   onSpawnChatWithPrompt: (prompt: string) => void;
   onClosePane: () => void;
+  onWorktreeMerged?: (runId: string) => void;
 }
 
 type DiffScope = "uncommitted" | "commits" | "base_vs_head";
@@ -1799,6 +1800,7 @@ export function DiffPane(props: DiffPaneProps) {
       });
       setMergeFeedback((prev) => ({ ...prev, [runId]: res }));
       if (res.ok) {
+        props.onWorktreeMerged?.(runId);
         await Promise.all([loadRadar(), loadGit()]);
       }
     } catch (err) {

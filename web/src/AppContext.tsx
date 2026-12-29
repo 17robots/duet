@@ -202,6 +202,12 @@ export interface AppContextValue {
   toggleActiveFilter: () => void;
   toggleThreadInfoForRun: () => void;
   settleAllAction: (ws: string) => Promise<void> | void;
+  maybeAutoSettleOnMerge: (info: {
+    runId?: string;
+    headBranch?: string;
+    dir?: string;
+    label?: string;
+  }) => Promise<void> | void;
   snoozeFocusedThread: () => void;
   renameFocusedThread: () => void;
   refreshRunsAndUsage: () => Promise<void> | void;

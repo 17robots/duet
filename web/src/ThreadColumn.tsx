@@ -52,9 +52,21 @@ import { cancelSpringScroll, isSpringScrolling, springScrollTo } from "./spring"
 import { evaluateStreamScroll } from "./streamScroll";
 import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, selectActiveTasks } from "./TaskProgressCard";
-import { loadAppearance } from "./themes";
+import { loadAppearance, saveAndApplyAppearance } from "./themes";
+import {
+  loadThreadScrollState,
+  resolveUnreadDividerStepId,
+  saveThreadScrollState,
+  summarizeTurnForOutline,
+} from "./threadReadingState";
 import { UserMessageBubble, buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
-import { VoiceInputButton, speakAssistantReply, speakTextRich } from "./VoiceInput";
+import {
+  VoiceInputButton,
+  speakAssistantReply,
+  speakTextRich,
+  stopSpeakingReply,
+  useReadAloudState,
+} from "./VoiceInput";
 import {
   importSourceLabel,
   type BoardNoteRecord,
@@ -597,7 +609,21 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [stashOpen, setStashOpen] = createSignal(false);
   const [ghostSuggestion, setGhostSuggestion] = createSignal("");
   const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
-    loadAppearance().followUpMode === "steer" ? "steer" : "queue",
+    loadAppearance().followUpMode === "queue" ? "queue" : "steer",
+  );
+  createEffect(
+    () => true,
+    () => {
+      if (typeof window === "undefined") return;
+      const onAppChange = (e: Event) => {
+        const mode = (e as CustomEvent<{ followUpMode?: "queue" | "steer" }>).detail?.followUpMode;
+        if (mode === "queue" || mode === "steer") {
+          setFollowUpMode(mode);
+        }
+      };
+      window.addEventListener("duet:appearance-change", onAppChange);
+      onCleanup(() => window.removeEventListener("duet:appearance-change", onAppChange));
+    },
   );
   const [regeneratingTitle, setRegeneratingTitle] = createSignal(false);
   let lastSuggestedKey = "";
@@ -1305,15 +1331,73 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [hoveredTickId, setHoveredTickId] = createSignal("");
   const [speakReplies, setSpeakReplies] = createSignal(false);
+  const [speakingTurnId, setSpeakingTurnId] = createSignal("");
+  const ttsState = useReadAloudState();
+  const [readerMode, setReaderMode] = createSignal(Boolean(loadAppearance().readerMode));
+  const [autoCollapseOldTurns, setAutoCollapseOldTurns] = createSignal(
+    Boolean(loadAppearance().autoCollapseOldTurns),
+  );
+  const [turnCollapseOverrides, setTurnCollapseOverrides] = createSignal<Record<string, boolean>>({});
+  const [savedLastSeenStepId, setSavedLastSeenStepId] = createSignal("");
+  let scrollSaveTimer: number | undefined;
   let lastSpokenStepId = "";
+
+  createEffect(
+    () => ttsState().active,
+    (active) => {
+      if (!active && speakingTurnId()) setSpeakingTurnId("");
+    },
+  );
+
+  createEffect(
+    () => true,
+    () => {
+      if (typeof window === "undefined") return;
+      const onReadingPrefs = (e: Event) => {
+        const d = (
+          e as CustomEvent<{ readerMode?: boolean; autoCollapseOldTurns?: boolean }>
+        ).detail;
+        if (d) {
+          if (typeof d.readerMode === "boolean") setReaderMode(d.readerMode);
+          if (typeof d.autoCollapseOldTurns === "boolean") {
+            setAutoCollapseOldTurns(d.autoCollapseOldTurns);
+          }
+        }
+      };
+      window.addEventListener("duet:appearance-change", onReadingPrefs);
+      onCleanup(() => {
+        window.removeEventListener("duet:appearance-change", onReadingPrefs);
+        if (scrollSaveTimer !== undefined) window.clearTimeout(scrollSaveTimer);
+        if (streamRef) {
+          const rid = run().id;
+          const list = steps();
+          const lastStepId = list[list.length - 1]?.step_id || "";
+          const atBottom =
+            streamRef.scrollHeight - streamRef.scrollTop - streamRef.clientHeight < 64;
+          saveThreadScrollState(rid, {
+            scrollTop: streamRef.scrollTop,
+            atBottom,
+            lastSeenStepId: lastStepId,
+          });
+        }
+      });
+    },
+  );
+
+  const toggleReaderMode = () => {
+    const cur = loadAppearance();
+    const next = !cur.readerMode;
+    saveAndApplyAppearance({ ...cur, readerMode: next });
+    props.onNotify?.(
+      next ? "Reader Mode on · j/k scroll, [/] turns, i to reply" : "Reader Mode off",
+    );
+  };
 
   // PERF-2: narrow memos to avoid scanning full steps() array per turn inside <For each={displayedSteps()}>
   const firstStepProvider = createMemo(() => steps()[0]?.provider || props.defaultProvider);
-  const unreadStepId = createMemo(() => {
-    const uIdx = props.unreadStartIndex;
-    if (uIdx === undefined || uIdx <= 0) return "";
-    return steps()[uIdx]?.step_id || "";
-  });
+  const unreadStepId = createMemo(() =>
+    resolveUnreadDividerStepId(steps(), props.unreadStartIndex, savedLastSeenStepId()),
+  );
 
   const displayedSteps = createMemo(() => {
     const list = steps();
@@ -1601,9 +1685,25 @@ export function ThreadPane(props: ThreadPaneProps) {
         initialScrollAppliedForRun = rid;
         lastStreamSig = sig;
         lastRenderedStepCount = steps().length;
-        let openAtLast = false;
+        setTurnCollapseOverrides({});
+        const savedScroll = loadThreadScrollState(rid);
+        setSavedLastSeenStepId(savedScroll?.lastSeenStepId || "");
+        if (savedScroll && !savedScroll.atBottom && savedScroll.scrollTop > 40) {
+          setStickBottom(false);
+          setHasUnreadBelow(false);
+          requestAnimationFrame(() => {
+            if (!streamRef) return;
+            const maxScroll = Math.max(0, streamRef.scrollHeight - streamRef.clientHeight);
+            const targetTop = Math.min(savedScroll.scrollTop, maxScroll);
+            programmaticScrollUntil = performance.now() + 260;
+            streamRef.scrollTop = targetTop;
+            lastObservedScrollTop = streamRef.scrollTop;
+          });
+          return;
+        }
+        let openAtLast = true;
         try {
-          openAtLast = Boolean(loadAppearance().openAtLastMessage);
+          openAtLast = loadAppearance().openAtLastMessage !== false;
         } catch {}
         if (openAtLast) {
           setStickBottom(false);
@@ -1616,9 +1716,10 @@ export function ThreadPane(props: ThreadPaneProps) {
           });
           return;
         }
-        setStickBottom(true);
+        setStickBottom(false);
         setHasUnreadBelow(false);
-        schedulePinBottom();
+        streamRef.scrollTop = 0;
+        lastObservedScrollTop = 0;
         return;
       }
       const changed = lastStreamSig !== -1 && sig !== lastStreamSig;
@@ -1733,18 +1834,86 @@ export function ThreadPane(props: ThreadPaneProps) {
         const nextChord = props.keybinds?.nextTurn ?? "Alt+Shift+]";
         const isPrev = matchChord(e, prevChord);
         const isNext = !isPrev && matchChord(e, nextChord);
-        if (!isPrev && !isNext) return;
-        const list = steps();
-        if (list.length < 2) return;
-        e.preventDefault();
-        const curId = activeTurnId() || list[list.length - 1]?.step_id || "";
-        let idx = list.findIndex((s) => s.step_id === curId);
-        if (idx < 0) idx = list.length - 1;
-        const nextIdx = isPrev ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
-        const target = list[nextIdx];
-        if (target) {
-          setActiveTurnId(target.step_id);
-          scrollToTurn(target.step_id);
+        if (isPrev || isNext) {
+          const list = steps();
+          if (list.length < 2) return;
+          e.preventDefault();
+          const curId = activeTurnId() || list[list.length - 1]?.step_id || "";
+          let idx = list.findIndex((s) => s.step_id === curId);
+          if (idx < 0) idx = list.length - 1;
+          const nextIdx = isPrev ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
+          const target = list[nextIdx];
+          if (target) {
+            setActiveTurnId(target.step_id);
+            scrollToTurn(target.step_id);
+          }
+          return;
+        }
+
+        // Keyboard-first reading navigation when not typing in an input
+        const ae = document.activeElement as HTMLElement | null;
+        const inEditable = Boolean(
+          ae &&
+            (ae.tagName === "INPUT" ||
+              ae.tagName === "TEXTAREA" ||
+              ae.tagName === "SELECT" ||
+              ae.isContentEditable),
+        );
+        if (inEditable) {
+          if (readerMode() && e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            ae?.blur();
+          }
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey || !streamRef) return;
+
+        const smoothBy = (deltaY: number) => {
+          unstickForUser(400);
+          streamRef!.scrollBy({ top: deltaY, behavior: "smooth" });
+        };
+
+        if (e.key === " ") {
+          e.preventDefault();
+          smoothBy((e.shiftKey ? -1 : 1) * Math.max(160, Math.round(streamRef.clientHeight * 0.82)));
+          return;
+        }
+        if (!readerMode()) return;
+
+        if (e.key === "j") {
+          e.preventDefault();
+          smoothBy(100);
+        } else if (e.key === "k") {
+          e.preventDefault();
+          smoothBy(-100);
+        } else if (e.key === "d") {
+          e.preventDefault();
+          smoothBy(Math.max(140, Math.round(streamRef.clientHeight * 0.5)));
+        } else if (e.key === "u") {
+          e.preventDefault();
+          smoothBy(-Math.max(140, Math.round(streamRef.clientHeight * 0.5)));
+        } else if (e.key === "g") {
+          e.preventDefault();
+          unstickForUser(400);
+          streamRef.scrollTo({ top: 0, behavior: "smooth" });
+        } else if (e.key === "G") {
+          e.preventDefault();
+          smoothScrollToBottom();
+        } else if (e.key === "[" || e.key === "]") {
+          const list = steps();
+          if (list.length < 2) return;
+          e.preventDefault();
+          const curId = activeTurnId() || list[list.length - 1]?.step_id || "";
+          let idx = list.findIndex((s) => s.step_id === curId);
+          if (idx < 0) idx = list.length - 1;
+          const nextIdx = e.key === "[" ? Math.max(0, idx - 1) : Math.min(list.length - 1, idx + 1);
+          const target = list[nextIdx];
+          if (target) {
+            setActiveTurnId(target.step_id);
+            scrollToTurn(target.step_id);
+          }
+        } else if (e.key === "i") {
+          e.preventDefault();
+          focusComposerTextarea();
         }
       };
       window.addEventListener("keydown", onTurnNav);
@@ -1857,6 +2026,21 @@ export function ThreadPane(props: ThreadPaneProps) {
         setHasUnreadBelow(false);
       }
     }
+
+    // Persist per-thread reading scroll position (throttled)
+    const ridForScroll = run().id;
+    const atBottomForSave = pinnedNow || curHeight - curTop - curClientH < 64;
+    if (scrollSaveTimer !== undefined) window.clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = window.setTimeout(() => {
+      scrollSaveTimer = undefined;
+      const list = steps();
+      const lastStepId = list[list.length - 1]?.step_id || "";
+      saveThreadScrollState(ridForScroll, {
+        scrollTop: curTop,
+        atBottom: atBottomForSave,
+        lastSeenStepId: lastStepId,
+      });
+    }, 260);
 
     // Seamless auto-load earlier turns when scrolling near top
     if (curTop < 140 && hiddenTurnCount() > 0 && !autoLoadingHistory) {
@@ -3441,6 +3625,27 @@ export function ThreadPane(props: ThreadPaneProps) {
               </button>
             </Show>
 
+            <button
+              type="button"
+              class={`icon-btn reader-mode-btn ${readerMode() ? "active" : ""}`}
+              title={
+                readerMode()
+                  ? "Exit Reader Mode (Alt+Shift+R)"
+                  : "Reader Mode: tuck composer, dim chrome & enable j/k reading keys (Alt+Shift+R)"
+              }
+              aria-label="Toggle Reader Mode"
+              aria-pressed={readerMode() ? "true" : "false"}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleReaderMode();
+              }}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+                <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+              </svg>
+            </button>
+
             {/* Thread Info Badge — only appears in header when open, awaiting action, or live subagents are running (otherwise Alt+I / ⋯) */}
             <Show
               when={
@@ -4516,6 +4721,23 @@ export function ThreadPane(props: ThreadPaneProps) {
                 return true;
               };
               const isLiveStep = () => step().status === "running" || step().status === "pending";
+              const isLatestDisplayedStep = () => {
+                const list = displayedSteps();
+                return list.length > 0 && list[list.length - 1]?.step_id === step().step_id;
+              };
+              const isTurnCollapsed = () => {
+                if (isCompact() || isLiveStep() || isFindHit()) return false;
+                const manual = turnCollapseOverrides()[step().step_id];
+                if (manual !== undefined) return manual;
+                if (!autoCollapseOldTurns()) return false;
+                if (isLatestDisplayedStep() || isTurnBookmarked(step().step_id)) return false;
+                return step().status === "completed";
+              };
+              const toggleTurnCollapsed = () => {
+                const sid = step().step_id;
+                const next = !isTurnCollapsed();
+                setTurnCollapseOverrides((prev) => ({ ...prev, [sid]: next }));
+              };
 
               return (
                 <div
@@ -4529,6 +4751,31 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <span class="unread-turn-line" />
                     </div>
                   </Show>
+                  <Show
+                    when={!isTurnCollapsed()}
+                    fallback={(() => {
+                      const summary = createMemo(() => {
+                        const rawP =
+                          step().seq <= 1 && !step().prompt?.trim() ? run().prompt : step().prompt;
+                        return summarizeTurnForOutline(rawP || "", step().output || "", `Turn ${step().seq}`);
+                      });
+                      return (
+                        <button
+                          type="button"
+                          class="turn-collapsed-card"
+                          title="Click to expand this turn"
+                          onClick={toggleTurnCollapsed}
+                        >
+                          <span class={statusDotClass(step().status)} />
+                          <span class="turn-collapsed-idx">#{step().seq || 1}</span>
+                          <span class="turn-collapsed-prompt">{summary().promptLine}</span>
+                          <span class="turn-collapsed-arrow" aria-hidden="true">→</span>
+                          <span class="turn-collapsed-preview">{summary().outputLine}</span>
+                          <span class="turn-collapsed-chev" aria-hidden="true">▸</span>
+                        </button>
+                      );
+                    })()}
+                  >
                   <Show
                     when={!isCompact()}
                     fallback={
@@ -4928,6 +5175,49 @@ export function ThreadPane(props: ThreadPaneProps) {
                             >
                               <span>Fork</span>
                             </button>
+                            <button
+                              type="button"
+                              class="turn-act-btn turn-act-secondary"
+                              title="Collapse this turn into a 1-line summary"
+                              onClick={toggleTurnCollapsed}
+                            >
+                              <span>Fold</span>
+                            </button>
+                          </Show>
+                          <Show when={typeof window !== "undefined" && "speechSynthesis" in window && Boolean(step().output?.trim())}>
+                            <button
+                              type="button"
+                              class={`turn-act-btn turn-act-secondary ${speakingTurnId() === step().step_id && ttsState().active ? "speaking" : ""}`}
+                              title={
+                                speakingTurnId() === step().step_id && ttsState().active
+                                  ? "Stop reading aloud"
+                                  : "Read this response aloud"
+                              }
+                              aria-label={
+                                speakingTurnId() === step().step_id && ttsState().active
+                                  ? "Stop reading aloud"
+                                  : "Read response aloud"
+                              }
+                              onClick={() => {
+                                if (speakingTurnId() === step().step_id && ttsState().active) {
+                                  stopSpeakingReply();
+                                  setSpeakingTurnId("");
+                                } else {
+                                  setSpeakingTurnId(step().step_id);
+                                  speakTextRich(step().output, {
+                                    onEnd: () => {
+                                      if (speakingTurnId() === step().step_id) setSpeakingTurnId("");
+                                    },
+                                  });
+                                }
+                              }}
+                            >
+                              <span>
+                                {speakingTurnId() === step().step_id && ttsState().active
+                                  ? "■ Stop"
+                                  : "🔊 Listen"}
+                              </span>
+                            </button>
                           </Show>
                           <Show when={isTurnBookmarked(step().step_id)}>
                             <button
@@ -5213,6 +5503,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           : undefined
                       }
                     />
+                  </Show>
                   </Show>
                   </Show>
                 </div>

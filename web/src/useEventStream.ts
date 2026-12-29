@@ -115,6 +115,7 @@ export interface EventStreamDeps {
   activePeekRunIds?: () => Set<string>;
   soundEnabled: () => boolean;
   notifyEnabled: () => boolean;
+  autoAuditConductor?: () => boolean;
   appearance: () => AppearancePrefs;
   drainNextQueuedForRun: (runId: string) => void;
   setUsageSummary: (u: UsageSummaryResponse) => void;
@@ -1404,9 +1405,23 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
             })
             .catch(() => {});
           deps.drainNextQueuedForRun(ev.run_id);
+          if (deps.autoAuditConductor?.() && rec?.interaction_mode === "conductor") {
+            const cLabel = (
+              (rec.title || "").trim() ||
+              cleanPromptText(rec.prompt || "", "Conductor")
+            ).slice(0, 48);
+            const cWs = rec.workspace || deps.activeWorkspace();
+            const cDir = rec.cwd || deps.workspaceDirOf(cWs);
+            deps.showToast(`Conductor "${cLabel}" finished — ready for diff audit`, {
+              actionLabel: "Audit Diff",
+              onClick: () => deps.spawnDiffColumn(cWs, cDir),
+            });
+          }
         }
+        const wantDesktopNotify = deps.notifyEnabled();
+        const wantInAppNotify = !document.hidden && deps.appearance().inAppNotifications !== false;
         if (
-          deps.notifyEnabled() &&
+          (wantDesktopNotify || wantInAppNotify) &&
           !muted &&
           (ev.kind === "run_completed" ||
             ev.kind === "run_failed" ||
@@ -1458,15 +1473,17 @@ export function attachEventStream(deps: EventStreamDeps): () => void {
               ev.kind === "run_failed"
                 ? "critical"
                 : "normal";
-            void api.desktopNotify(title, body, urg, ev.run_id);
-            if (typeof Notification !== "undefined" && Notification.permission === "granted") {
-              const n = new Notification(title, { body });
-              n.onclick = () => {
-                window.focus();
-                deps.focusRunById(ev.run_id);
-              };
+            if (wantDesktopNotify) {
+              void api.desktopNotify(title, body, urg, ev.run_id);
+              if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+                const n = new Notification(title, { body });
+                n.onclick = () => {
+                  window.focus();
+                  deps.focusRunById(ev.run_id);
+                };
+              }
             }
-            if (!document.hidden && deps.appearance().inAppNotifications !== false) {
+            if (wantInAppNotify) {
               deps.showToast(`${title} — ${body}`, {
                 actionLabel: "Open",
                 onClick: () => deps.focusRunById(ev.run_id),
