@@ -42,6 +42,8 @@ export interface GlobalShortcutsAndLifecycleDeps {
   runsById: () => Map<string, RunRecord>;
   setNowMs: (ms: number) => void;
   appearance: () => AppearancePrefs;
+  updateAppearance?: (patch: Partial<AppearancePrefs>) => void;
+  showToast?: (msg: string) => void;
   unreadRunIds: () => string[];
   focusedCol: () => StripColumn | null | undefined;
   focusedColId: () => string;
@@ -381,6 +383,98 @@ export function attachGlobalShortcutsAndLifecycle(
 
     // KB-3: allow standard readline Alt+B / Alt+F / Alt+D / Alt+Backspace inside terminals
     if (inTerminal && isTerminalReadlinePassThroughEnabled() && isTerminalReadlineAltChord(e)) {
+      return;
+    }
+
+    // On-the-fly font size zoom (Ctrl/Cmd + = / - / 0) for thread text, code/diffs, or terminal
+    if (
+      !hasModal &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      deps.updateAppearance &&
+      (e.key === "=" ||
+        e.key === "+" ||
+        e.key === "-" ||
+        e.key === "_" ||
+        e.key === "0" ||
+        e.code === "Equal" ||
+        e.code === "Minus" ||
+        e.code === "Digit0" ||
+        e.code === "NumpadAdd" ||
+        e.code === "NumpadSubtract" ||
+        e.code === "Numpad0")
+    ) {
+      const isReset = e.key === "0" || e.code === "Digit0" || e.code === "Numpad0";
+      const isInc =
+        e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd";
+      const isDec =
+        e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract";
+      if (isReset || isInc || isDec) {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = deps.appearance();
+        const inCodePane = Boolean(
+          inDiff || targetEl?.closest(".files-pane") || curPaneId?.startsWith("diff-") || curPaneId?.startsWith("files-"),
+        );
+        const inTermPane = Boolean(inTerminal || curPaneId?.startsWith("term-"));
+        if (inTermPane) {
+          if (isReset) {
+            deps.updateAppearance({ terminalFontSize: undefined });
+            deps.showToast?.("Terminal font size: Default (13px)");
+          } else {
+            const base = cur.terminalFontSize ?? 13;
+            const next = Math.round(Math.min(18, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
+            deps.updateAppearance({ terminalFontSize: next });
+            deps.showToast?.(`Terminal font size: ${next}px`);
+          }
+        } else if (inCodePane) {
+          if (isReset) {
+            deps.updateAppearance({ codeFontSize: undefined });
+            deps.showToast?.("Code & diffs font size: Default (12.5px)");
+          } else {
+            const base = cur.codeFontSize ?? 12.5;
+            const next = Math.round(Math.min(18, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
+            deps.updateAppearance({ codeFontSize: next });
+            deps.showToast?.(`Code & diffs font size: ${next}px`);
+          }
+        } else {
+          if (isReset) {
+            deps.updateAppearance({ threadFontSize: undefined });
+            deps.showToast?.("Thread text size: Default");
+          } else {
+            const base =
+              cur.threadFontSize ??
+              cur.uiFontSize ??
+              (cur.fontScale === "compact" ? 12.5 : cur.fontScale === "comfortable" ? 14.5 : 13.5);
+            const next = Math.round(Math.min(20, Math.max(11, base + (isInc ? 0.5 : -0.5))) * 2) / 2;
+            deps.updateAppearance({ threadFontSize: next });
+            deps.showToast?.(`Thread text size: ${next}px`);
+          }
+        }
+        return;
+      }
+    }
+
+    // Alt+Shift+R: toggle distraction-free Reader Mode
+    if (
+      !hasModal &&
+      !inTerminal &&
+      e.altKey &&
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      e.key.toLowerCase() === "r" &&
+      deps.updateAppearance
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = !deps.appearance().readerMode;
+      deps.updateAppearance({ readerMode: next });
+      deps.showToast?.(
+        next
+          ? "Reader Mode on · j/k scroll, [/] turns, i to reply"
+          : "Reader Mode off",
+      );
       return;
     }
 
@@ -917,6 +1011,7 @@ export function attachGlobalShortcutsAndLifecycle(
       !e.altKey &&
       e.key.length === 1 &&
       e.key !== " " &&
+      !deps.appearance().readerMode &&
       !deps.overviewMode() &&
       !deps.modalOpen() &&
       !deps.importModalOpen() &&

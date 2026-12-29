@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api } from "./api";
 import { IconChevronDown, ProviderIcon } from "./icons";
+import { formatTimePref } from "./i18n";
 import { SettingsSectionCard, SettingsSegmentedRow, SettingsToggleRow } from "./SettingsPrimitives";
 import { getProviderPermissionCapability, type ProviderPermCapability } from "./stallAndPermissions";
 export { getProviderPermissionCapability, type ProviderPermCapability };
@@ -112,11 +113,7 @@ export function PermissionsPanel(props: PermissionsPanelProps) {
 
   const fmtTime = (ts: number) => {
     if (!ts) return "";
-    try {
-      return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    } catch {
-      return "";
-    }
+    return formatTimePref(ts, { includeSeconds: true });
   };
 
   return (

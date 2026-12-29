@@ -37,6 +37,7 @@ export interface PrPaneProps {
   onCheckoutPr?: (prNumber: string, path: string, branch: string) => void;
   onOpenRun?: (runId: string) => void;
   onNotify?: (msg: string) => void;
+  onMerged?: (info: { prNumber: string; headBranch?: string; dir: string; sourceRunId?: string }) => void;
 }
 
 export function PrPane(props: PrPaneProps) {
@@ -192,6 +193,7 @@ export function PrPane(props: PrPaneProps) {
           onCheckoutPr={props.onCheckoutPr}
           onOpenRun={props.onOpenRun}
           onNotify={props.onNotify}
+          onMerged={props.onMerged}
         />
       </div>
     </article>

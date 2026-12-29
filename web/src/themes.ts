@@ -5,16 +5,23 @@ import { type InterfaceMode, normalizeInterfaceMode } from "./progressiveDisclos
 export type ThemeId =
   | "codex"
   | "obsidian"
+  | "warm-charcoal"
   | "tokyo-night"
   | "catppuccin"
   | "rose-pine"
   | "nord"
-  | "paper";
+  | "paper"
+  | "sepia";
 
 export type AccentId = "default" | "sky" | "violet" | "emerald" | "amber" | "rose";
 export type MotionPref = "smooth" | "reduced";
 export type FontScale = "compact" | "default" | "comfortable";
 export type AppearanceMode = "system" | "dark" | "light";
+export type ThreadLineHeightMode = "tight" | "balanced" | "airy";
+
+export function isLightThemeId(id: ThemeId): boolean {
+  return id === "paper" || id === "sepia";
+}
 
 export interface ThemeDef {
   id: ThemeId;
@@ -38,6 +45,13 @@ export const THEMES: ThemeDef[] = [
     tagline: "Deep ink-black · calm ice sky",
     mode: "dark",
     swatches: ["#08090c", "#111318", "#7dd3fc", "#eceef2"],
+  },
+  {
+    id: "warm-charcoal",
+    name: "Warm Charcoal",
+    tagline: "Low-glare warm slate · soft cream text for long sessions",
+    mode: "dark",
+    swatches: ["#171513", "#1f1c19", "#e2b36b", "#e6ddd0"],
   },
   {
     id: "tokyo-night",
@@ -74,6 +88,22 @@ export const THEMES: ThemeDef[] = [
     mode: "light",
     swatches: ["#f4f5f7", "#ffffff", "#0284c7", "#14171f"],
   },
+  {
+    id: "sepia",
+    name: "Warm Sepia",
+    tagline: "E-ink parchment · low-glare espresso ink",
+    mode: "light",
+    swatches: ["#f2eadc", "#faf5eb", "#a45a2a", "#2c241b"],
+  },
+];
+
+export const THREAD_FONT_PRESETS: Array<{ value: string; label: string }> = [
+  { value: "", label: "Default (UI Sans)" },
+  { value: 'Georgia, "Iowan Old Style", Charter, serif', label: "Book Serif (Georgia / Charter)" },
+  { value: '"Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif', label: "Atkinson Hyperlegible" },
+  { value: '"Newsreader", "Source Serif 4", Georgia, serif', label: "Editorial Serif (Newsreader)" },
+  { value: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', label: "System Humanist Sans" },
+  { value: '"JetBrains Mono", ui-monospace, monospace', label: "Monospace" },
 ];
 
 export const ACCENTS: Array<{ id: AccentId; label: string; color: string }> = [
@@ -102,7 +132,7 @@ export const ALL_WIDTH_PRESETS: Array<{
 
 const VALID_WIDTHS = new Set<ColumnWidthPreset>(["narrow", "half", "wide", "full"]);
 
-export type ReadingWidthMode = "t3" | "balanced" | "wide";
+export type ReadingWidthMode = "book" | "t3" | "balanced" | "wide";
 
 export interface AppearancePrefs {
   theme: ThemeId;
@@ -123,6 +153,13 @@ export interface AppearancePrefs {
   customCss?: string;
   uiFont?: string;
   uiFontSize?: number;
+  threadFont?: string;
+  threadFontSize?: number;
+  threadLineHeight?: ThreadLineHeightMode;
+  readerMode?: boolean;
+  autoCollapseOldTurns?: boolean;
+  codeWrapDefault?: boolean;
+  codeFoldLines?: number;
   composerFont?: string;
   composerFontSize?: number;
   codeFont?: string;
@@ -371,7 +408,9 @@ export function loadAppearance(): AppearancePrefs {
           ? parsed.columnGaps
           : "default";
       const validReading: ReadingWidthMode =
-        parsed.readingWidth === "balanced" || parsed.readingWidth === "wide"
+        parsed.readingWidth === "book" ||
+        parsed.readingWidth === "balanced" ||
+        parsed.readingWidth === "wide"
           ? parsed.readingWidth
           : "t3";
 
@@ -405,6 +444,26 @@ export function loadAppearance(): AppearancePrefs {
       if (uiFont) out.uiFont = uiFont;
       const uiFontSize = clampNum(parsed.uiFontSize, 12, 19);
       if (uiFontSize !== undefined) out.uiFontSize = uiFontSize;
+      const threadFont = sanitizeFontFamily(parsed.threadFont);
+      if (threadFont) out.threadFont = threadFont;
+      const threadFontSize = clampNum(parsed.threadFontSize, 11, 20);
+      if (threadFontSize !== undefined) out.threadFontSize = threadFontSize;
+      if (
+        parsed.threadLineHeight === "tight" ||
+        parsed.threadLineHeight === "balanced" ||
+        parsed.threadLineHeight === "airy"
+      ) {
+        out.threadLineHeight = parsed.threadLineHeight;
+      }
+      if (typeof parsed.readerMode === "boolean") out.readerMode = parsed.readerMode;
+      if (typeof parsed.autoCollapseOldTurns === "boolean") {
+        out.autoCollapseOldTurns = parsed.autoCollapseOldTurns;
+      }
+      if (typeof parsed.codeWrapDefault === "boolean") {
+        out.codeWrapDefault = parsed.codeWrapDefault;
+      }
+      const codeFoldLines = clampNum(parsed.codeFoldLines, 0, 500);
+      if (codeFoldLines !== undefined) out.codeFoldLines = Math.round(codeFoldLines);
       const composerFont = sanitizeFontFamily(parsed.composerFont);
       if (composerFont) out.composerFont = composerFont;
       const composerFontSize = clampNum(parsed.composerFontSize, 12, 19);
@@ -551,11 +610,13 @@ export function saveAndApplyAppearance(prefs: AppearancePrefs): void {
 export const THEME_CANVAS_HEX: Record<ThemeId, string> = {
   codex: "#0c0c0d",
   obsidian: "#08090c",
+  "warm-charcoal": "#171513",
   "tokyo-night": "#13141c",
   catppuccin: "#11111b",
   "rose-pine": "#16141f",
   nord: "#222730",
   paper: "#eef0f4",
+  sepia: "#f2eadc",
 };
 
 let lastPersistedNativeBg = "";
@@ -579,17 +640,17 @@ function resolveEffectiveTheme(prefs: AppearancePrefs): { theme: ThemeId; isLigh
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-color-scheme: light)").matches;
     if (prefersLight) {
-      return { theme: "paper", isLight: true };
+      return { theme: isLightThemeId(prefs.theme) ? prefs.theme : "paper", isLight: true };
     }
-    return { theme: prefs.theme === "paper" ? "codex" : prefs.theme, isLight: false };
+    return { theme: isLightThemeId(prefs.theme) ? "codex" : prefs.theme, isLight: false };
   }
   if (mode === "light") {
-    return { theme: "paper", isLight: true };
+    return { theme: isLightThemeId(prefs.theme) ? prefs.theme : "paper", isLight: true };
   }
   if (mode === "dark") {
-    return { theme: prefs.theme === "paper" ? "codex" : prefs.theme, isLight: false };
+    return { theme: isLightThemeId(prefs.theme) ? "codex" : prefs.theme, isLight: false };
   }
-  return { theme: prefs.theme, isLight: prefs.theme === "paper" };
+  return { theme: prefs.theme, isLight: isLightThemeId(prefs.theme) };
 }
 
 function syncSystemSchemeListener(prefs: AppearancePrefs): void {
@@ -636,11 +697,18 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   const { theme: effectiveTheme, isLight } = resolveEffectiveTheme(prefs);
 
   root.setAttribute("data-theme", effectiveTheme);
+  root.setAttribute("data-theme-mode", isLight ? "light" : "dark");
   root.setAttribute("data-accent", prefs.accent);
   root.setAttribute("data-motion", prefs.motion);
   root.setAttribute("data-font-scale", prefs.fontScale);
   root.setAttribute("data-gaps", prefs.columnGaps);
   root.setAttribute("data-reading-width", prefs.readingWidth);
+  root.setAttribute("data-line-height", prefs.threadLineHeight ?? "balanced");
+  if (prefs.readerMode) {
+    root.setAttribute("data-reader-mode", "on");
+  } else {
+    root.removeAttribute("data-reader-mode");
+  }
   if (prefs.appearanceMode) {
     root.setAttribute("data-appearance-mode", prefs.appearanceMode);
   } else {
@@ -686,10 +754,12 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   };
 
   const safeUiFont = sanitizeFontFamily(prefs.uiFont);
+  const safeThreadFont = sanitizeFontFamily(prefs.threadFont);
   const safeComposerFont = sanitizeFontFamily(prefs.composerFont);
   const safeCodeFont = sanitizeFontFamily(prefs.codeFont);
   const safeTerminalFont = sanitizeFontFamily(prefs.terminalFont);
   const safeUiFontSize = clampNum(prefs.uiFontSize, 12, 19);
+  const safeThreadFontSize = clampNum(prefs.threadFontSize, 11, 20);
   const safeComposerFontSize = clampNum(prefs.composerFontSize, 12, 19);
   const safeCodeFontSize = clampNum(prefs.codeFontSize, 11, 18);
   const safeTerminalFontSize = clampNum(prefs.terminalFontSize, 11, 18);
@@ -701,10 +771,29 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     root.style.removeProperty("--sans");
   }
   setOrClearVar("--duet-ui-font-size", safeUiFontSize ? `${safeUiFontSize}px` : undefined);
+  setOrClearVar("--duet-thread-font", safeThreadFont);
+  const effectiveThreadFontSize = safeThreadFontSize ?? safeUiFontSize;
+  setOrClearVar(
+    "--duet-thread-font-size",
+    effectiveThreadFontSize ? `${effectiveThreadFontSize}px` : undefined,
+  );
+  const lhMode = prefs.threadLineHeight ?? "balanced";
+  setOrClearVar(
+    "--duet-thread-line-height",
+    lhMode === "tight" ? "1.45" : lhMode === "airy" ? "1.78" : "1.6",
+  );
+  setOrClearVar(
+    "--duet-thread-p-gap",
+    lhMode === "tight" ? "7px" : lhMode === "airy" ? "15px" : "10px",
+  );
   setOrClearVar("--duet-composer-font", safeComposerFont);
   setOrClearVar(
     "--duet-composer-font-size",
     safeComposerFontSize ? `${safeComposerFontSize}px` : undefined,
+  );
+  setOrClearVar(
+    "--duet-composer-line-height",
+    safeComposerFontSize ? `${Math.round(safeComposerFontSize * 1.46)}px` : undefined,
   );
   setOrClearVar("--duet-code-font", safeCodeFont);
   if (safeCodeFont) {
@@ -740,16 +829,22 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   if (safeUiFontSize) {
     typoRules.push(`html, body, #app { font-size: ${safeUiFontSize}px; }`);
   }
-  if (safeComposerFont || safeComposerFontSize) {
+  if (!smoothingOn) {
     typoRules.push(
-      `.composer-textarea, .mention-textarea, .chat-input textarea { ${
+      `html, body, #app { -webkit-font-smoothing: auto; -moz-osx-font-smoothing: auto; }`,
+    );
+  }
+  if (safeComposerFont || safeComposerFontSize) {
+    const composerLh = safeComposerFontSize ? `${Math.round(safeComposerFontSize * 1.46)}px` : "";
+    typoRules.push(
+      `.tp-input, .md-composer-backdrop, .composer-textarea, .mention-textarea, .chat-input textarea { ${
         safeComposerFont ? `font-family: ${safeComposerFont};` : ""
-      } ${safeComposerFontSize ? `font-size: ${safeComposerFontSize}px;` : ""} }`,
+      } ${safeComposerFontSize ? `font-size: ${safeComposerFontSize}px; line-height: ${composerLh};` : ""} }`,
     );
   }
   if (safeCodeFont || safeCodeFontSize) {
     typoRules.push(
-      `pre, code, .diff-code, .diff-line-text, .code-block { ${
+      `pre, code, .md-code-pre, .md-shell-pre, .md-html code, .diff-code, .diff-line-text, .code-block { ${
         safeCodeFont ? `font-family: ${safeCodeFont};` : ""
       } ${safeCodeFontSize ? `font-size: ${safeCodeFontSize}px;` : ""} }`,
     );
@@ -764,7 +859,7 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   if (glassVal < 100) {
     const pct = Math.max(30, Math.min(100, glassVal));
     typoRules.push(
-      `.glass-dialog, .ql-modal, .connect-modal { background: color-mix(in srgb, var(--surface) ${pct}%, var(--canvas)); }`,
+      `.glass-dialog, .glass-menu, .ql-modal, .connect-modal { background: color-mix(in srgb, var(--surface) ${pct}%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }`,
     );
   }
   if (contrastVal > 105 && !customVars?.["--border"]) {
@@ -773,6 +868,13 @@ export function applyAppearance(prefs: AppearancePrefs): void {
     const rgb = isLight ? "0, 0, 0" : "255, 255, 255";
     typoRules.push(
       `:root { --border: rgba(${rgb}, ${boost.toFixed(3)}); --border-strong: rgba(${rgb}, ${strongBoost.toFixed(3)}); }`,
+    );
+  } else if (contrastVal < 95 && !customVars?.["--border"]) {
+    const soften = Math.max(0.03, 0.062 - ((100 - contrastVal) / 35) * 0.035);
+    const strongSoften = Math.max(0.06, 0.13 - ((100 - contrastVal) / 35) * 0.06);
+    const rgb = isLight ? "0, 0, 0" : "255, 255, 255";
+    typoRules.push(
+      `:root { --border: rgba(${rgb}, ${soften.toFixed(3)}); --border-strong: rgba(${rgb}, ${strongSoften.toFixed(3)}); }`,
     );
   }
   updateDynamicStyleTag("duet-typography-vars", typoRules.join("\n"));
@@ -801,6 +903,7 @@ export function applyAppearance(prefs: AppearancePrefs): void {
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("duet:theme-change"));
+    window.dispatchEvent(new CustomEvent("duet:appearance-change", { detail: prefs }));
   }
 }
 

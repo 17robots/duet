@@ -1883,6 +1883,158 @@ button.conn-badge.clickable:hover {
   border-color: rgba(15, 23, 42, 0.16);
 }
 
+/* Warm Charcoal — Low-glare night reading theme (reduced blue light & halation) */
+[data-theme="warm-charcoal"] {
+  --canvas: #171513;
+  --surface: #1f1c19;
+  --surface-elevated: #27231f;
+  --surface-2: rgba(235, 219, 198, 0.042);
+  --surface-3: rgba(235, 219, 198, 0.082);
+  --border: rgba(235, 219, 198, 0.09);
+  --border-strong: rgba(235, 219, 198, 0.18);
+  --focus-ring: rgba(226, 179, 107, 0.38);
+  --focus-border: rgba(226, 179, 107, 0.36);
+  --accent-soft: rgba(226, 179, 107, 0.12);
+  --text: #e6ddd0;
+  --text-soft: #c5b9a8;
+  --text-muted: #978b7b;
+  --text-dim: #6f6558;
+  --accent: #e2b36b;
+  --accent-fg: #1a1612;
+  --accent-indigo: #d39c72;
+  --ok: #8ec07c;
+  --warn: #e5b567;
+  --err: #e07a7a;
+  --glass-bg: rgba(31, 28, 25, 0.96);
+  --code-bg: #1b1815;
+}
+
+[data-theme="warm-charcoal"] .msg-user-bubble {
+  background: rgba(235, 219, 198, 0.065);
+  border: none;
+}
+
+[data-theme="warm-charcoal"] .tp-composer {
+  background: #231f1b;
+  border-color: rgba(235, 219, 198, 0.12);
+}
+
+/* Warm Sepia — E-ink / book parchment daylight reading theme */
+[data-theme="sepia"] {
+  --canvas: #f2eadc;
+  --surface: #faf5eb;
+  --surface-elevated: #f5eee0;
+  --surface-2: rgba(68, 50, 32, 0.045);
+  --surface-3: rgba(68, 50, 32, 0.085);
+  --accent-soft: rgba(164, 90, 42, 0.11);
+  --focus-border: rgba(164, 90, 42, 0.36);
+  --warn-soft: rgba(180, 110, 20, 0.11);
+  --warn-border: rgba(180, 110, 20, 0.32);
+  --border: rgba(68, 50, 32, 0.12);
+  --border-strong: rgba(68, 50, 32, 0.22);
+  --focus-ring: rgba(164, 90, 42, 0.32);
+  --text: #2c241b;
+  --text-soft: #4c3f32;
+  --text-muted: #766656;
+  --text-dim: #9c8c7b;
+  --accent: #a45a2a;
+  --accent-fg: #fdf9f2;
+  --accent-indigo: #7c4d6b;
+  --ok: #2f7a57;
+  --warn: #b46e14;
+  --err: #b54040;
+  --glass-bg: rgba(250, 245, 235, 0.95);
+  --code-bg: #f3ecde;
+}
+
+[data-theme="sepia"] select {
+  color-scheme: light;
+}
+
+[data-theme="sepia"] .glass-menu,
+[data-theme="sepia"] .glass-dialog,
+[data-theme="sepia"] .settings-card {
+  background: var(--glass-bg);
+  box-shadow: 0 20px 48px rgba(68, 50, 32, 0.14);
+}
+
+[data-theme="sepia"] .floating-minimap {
+  background: rgba(250, 245, 235, 0.94);
+  color: var(--text);
+  border-color: var(--border);
+  box-shadow: 0 6px 20px rgba(68, 50, 32, 0.1);
+}
+
+[data-theme="sepia"] .composer-pill {
+  background: rgba(68, 50, 32, 0.055);
+  border-color: var(--border);
+}
+
+[data-theme="sepia"] .settings-nav {
+  background: #f3ebdc;
+}
+
+[data-theme="sepia"] .thread-pane,
+[data-theme="sepia"] .settings-prov-card,
+[data-theme="sepia"] .settings-section-card {
+  box-shadow: 0 2px 10px rgba(68, 50, 32, 0.05);
+}
+
+[data-theme="sepia"] .md-code-pre,
+[data-theme="sepia"] .md-shell-pre,
+[data-theme="sepia"] .turn-diff-box {
+  background: var(--code-bg);
+  color: #362c22;
+}
+
+[data-theme="sepia"] .subagent-card,
+[data-theme="sepia"] .conn-add-card {
+  background: #f5eee0;
+}
+
+[data-theme="sepia"] .msg-user-bubble {
+  background: rgba(164, 90, 42, 0.09);
+  border-color: rgba(164, 90, 42, 0.2);
+}
+
+[data-theme="sepia"] .msg-att-chip {
+  background: rgba(68, 50, 32, 0.05);
+  border-color: rgba(68, 50, 32, 0.12);
+  color: #4c3f32;
+}
+
+[data-theme="sepia"] .segmented-group {
+  background: rgba(68, 50, 32, 0.06);
+}
+
+[data-theme="sepia"] .settings-select,
+[data-theme="sepia"] .settings-path-input,
+[data-theme="sepia"] .dcf-editor {
+  background: #fdf9f2;
+  color: var(--text);
+}
+
+[data-theme="sepia"] .settings-input {
+  background: rgba(68, 50, 32, 0.04);
+  border-color: rgba(68, 50, 32, 0.12);
+  color: var(--text);
+}
+
+[data-theme="sepia"] .hljs-keyword,
+[data-theme="sepia"] .hljs-selector-tag,
+[data-theme="sepia"] .hljs-built_in { color: #7c3a6e; }
+[data-theme="sepia"] .hljs-string,
+[data-theme="sepia"] .hljs-attr { color: #2f704c; }
+[data-theme="sepia"] .hljs-number,
+[data-theme="sepia"] .hljs-literal { color: #a45a2a; }
+[data-theme="sepia"] .hljs-title,
+[data-theme="sepia"] .hljs-section { color: #2b5f8a; }
+[data-theme="sepia"] .hljs-comment,
+[data-theme="sepia"] .hljs-quote { color: #8c7b68; font-style: italic; }
+[data-theme="sepia"] .hljs-variable,
+[data-theme="sepia"] .hljs-params,
+[data-theme="sepia"] .hljs-property { color: #362c22; }
+
 /* Accent Color Overrides */
 [data-accent="sky"] {
   --accent: #7dd3fc;
@@ -1906,8 +2058,14 @@ button.conn-badge.clickable:hover {
 }
 
 /* Interface Font Scale */
+[data-font-scale="compact"] {
+  --duet-thread-font-size: 12.5px;
+}
 [data-font-scale="compact"] body {
   font-size: 12.5px;
+}
+[data-font-scale="comfortable"] {
+  --duet-thread-font-size: 14.5px;
 }
 [data-font-scale="comfortable"] body {
   font-size: 14.5px;

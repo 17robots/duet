@@ -1,10 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { IconChevronDown, IconTerminal } from "./icons";
+import { formatTimePref } from "./i18n";
+import { loadAppearance, type AppearancePrefs } from "./themes";
 import type { EventRecord, RunPromptRecord } from "./types";
 import {
   filterTimelineByVisibility,
   filterTimelineItems,
-  formatClockTime,
   formatFriendlyToolSummary,
   groupConsecutiveToolRuns,
   normalizeTimeline,
@@ -21,6 +22,8 @@ const TOOL_VISIBILITY_EVENT = "duet:tool-visibility-change";
 
 export function getSavedToolVisibility(): ToolVisibilityMode {
   try {
+    const fromApp = loadAppearance().toolVisibility;
+    if (fromApp === "hide_ok" || fromApp === "zen" || fromApp === "all") return fromApp;
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(TOOL_VISIBILITY_KEY) : null;
     if (raw === "hide_ok" || raw === "zen" || raw === "all") return raw;
   } catch {}
@@ -39,8 +42,20 @@ function ensureSharedVisListeners(): void {
       setSharedToolVis(detail);
     }
   });
+  window.addEventListener("duet:appearance-change", (e: Event) => {
+    const detail = (e as CustomEvent<AppearancePrefs>).detail;
+    const mode = detail?.toolVisibility;
+    if (mode === "all" || mode === "hide_ok" || mode === "zen") {
+      setSharedToolVis(mode);
+      try {
+        localStorage.setItem(TOOL_VISIBILITY_KEY, mode);
+      } catch {}
+    }
+  });
   window.addEventListener("storage", (e: StorageEvent) => {
-    if (e.key === TOOL_VISIBILITY_KEY) setSharedToolVis(getSavedToolVisibility());
+    if (e.key === TOOL_VISIBILITY_KEY || e.key === "duet.appearance.v1") {
+      setSharedToolVis(getSavedToolVisibility());
+    }
   });
 }
 
@@ -69,11 +84,7 @@ function formatWorkedDuration(startMs: number, endMs: number, nowMs: number): st
 
 function formatClock(ts: number): string {
   if (!ts) return "";
-  try {
-    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  } catch {
-    return "";
-  }
+  return formatTimePref(ts, { includeSeconds: true });
 }
 
 const VISIBILITY_OPTIONS: Array<{ id: ToolVisibilityMode; label: string; title: string }> = [
@@ -196,10 +207,10 @@ export function ActivityWindow(props: ActivityWindowProps) {
   const finishedClock = createMemo(() => {
     if (props.running) return "";
     const fin = props.finishedAt ?? 0;
-    if (fin > 0) return formatClockTime(fin);
+    if (fin > 0) return formatTimePref(fin);
     const list = items();
     const lastTs = list.length > 0 ? list[list.length - 1].ts : 0;
-    return lastTs > 0 ? formatClockTime(lastTs) : "";
+    return lastTs > 0 ? formatTimePref(lastTs) : "";
   });
 
   const naturalSummary = createMemo(() => summarizeActivityNatural(items()));
