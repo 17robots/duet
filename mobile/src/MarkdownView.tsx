@@ -15,6 +15,11 @@ import {
 import { type AuthImageSource, authImageSource, openSafeExternalUrl } from "./api";
 import { MobileHtmlRenderCard, type MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
 import { MobilePromptCard } from "./MobilePromptCard";
+import {
+  getInlinePromptResolution,
+  makeInlinePromptKey,
+  setInlinePromptResolution,
+} from "./promptUtils";
 import { isShellLang, tokenizeCode, type SyntaxTokenKind } from "./syntaxHighlight";
 import {
   computeTableColumnWidths,
@@ -37,7 +42,7 @@ type ListItem = { depth: number; marker: string; text: string };
 type CalloutKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
 
 type Block =
-  | { type: "code"; lang?: string; text: string }
+  | { type: "code"; lang?: string; text: string; closed: boolean }
   | { type: "duet_ask"; specJson: string; title: string; questions: string[] }
   | { type: "visual_card"; label: string; lang: string; code: string; closed: boolean }
   | { type: "table"; headers: string[]; aligns: TableAlign[]; rows: string[][] }
@@ -120,9 +125,11 @@ function parseDuetAskBlock(raw: string): { specJson: string; title: string; ques
 
 function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
   const blocks: Block[] = [];
-  const cleaned = alreadyCleaned
-    ? raw || ""
-    : (raw || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+  let cleaned = raw || "";
+  if (!alreadyCleaned) {
+    if (cleaned.includes("\r")) cleaned = cleaned.replace(/\r\n/g, "\n");
+    if (cleaned.includes("<!--")) cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "");
+  }
   const lines = cleaned.split("\n");
   let i = 0;
 
@@ -175,7 +182,7 @@ function parseBlocks(raw: string, alreadyCleaned = false): Block[] {
         });
         continue;
       }
-      blocks.push({ type: "code", lang, text: body });
+      blocks.push({ type: "code", lang, text: body, closed });
       continue;
     }
 
@@ -343,6 +350,7 @@ export const HighlightedCodeLines = memo(function HighlightedCodeLines({
   maxLines,
   selectable = true,
   highlightQuery = "",
+  closed = true,
 }: {
   code: string;
   lang?: string;
@@ -353,10 +361,17 @@ export const HighlightedCodeLines = memo(function HighlightedCodeLines({
   maxLines?: number;
   selectable?: boolean;
   highlightQuery?: string;
+  closed?: boolean;
 }) {
   // Slice before tokenizing so collapsed large code blocks do not tokenize hidden lines
   const visibleCode = useMemo(() => sliceFirstLines(code, maxLines), [code, maxLines]);
-  const visible = useMemo(() => tokenizeCode(visibleCode, lang), [visibleCode, lang]);
+  const visible = useMemo(() => {
+    // Skip O(N^2) syntax highlighting on every token while a code fence is still streaming
+    if (!closed) {
+      return visibleCode.split("\n").map((ln) => [{ kind: "plain" as const, text: ln }]);
+    }
+    return tokenizeCode(visibleCode, lang);
+  }, [visibleCode, lang, closed]);
   const numWidth = showLineNumbers ? Math.max(22, String(visible.length).length * 8 + 10) : 0;
 
   const renderTokenText = (text: string, color: string, key: string) => {
@@ -458,6 +473,7 @@ export const HighlightedCodeLines = memo(function HighlightedCodeLines({
 const CodeBlock = memo(function CodeBlock({
   lang,
   code,
+  closed = true,
   host,
   selectable = true,
   highlightQuery = "",
@@ -468,6 +484,7 @@ const CodeBlock = memo(function CodeBlock({
 }: {
   lang?: string;
   code: string;
+  closed?: boolean;
   host?: PairedHost;
   selectable?: boolean;
   highlightQuery?: string;
@@ -537,6 +554,7 @@ const CodeBlock = memo(function CodeBlock({
       maxLines={isExpanded ? undefined : COLLAPSE_CODE_LINES}
       selectable={selectable}
       highlightQuery={highlightQuery}
+      closed={closed}
     />
   );
 
@@ -1405,6 +1423,8 @@ const MarkdownTable = memo(function MarkdownTable({
 const MarkdownBlockView = memo(
   function MarkdownBlockView({
     block: b,
+    blockIdx,
+    stepId,
     theme,
     readingScale,
     host,
@@ -1420,6 +1440,8 @@ const MarkdownBlockView = memo(
     onRunCommand,
   }: {
     block: Block;
+    blockIdx: number;
+    stepId?: string;
     theme: ThemePalette;
     readingScale: ReadingScale;
     host?: PairedHost;
@@ -1442,6 +1464,7 @@ const MarkdownBlockView = memo(
         <CodeBlock
           lang={b.lang}
           code={b.text}
+          closed={b.closed}
           host={host}
           selectable={selectable}
           highlightQuery={highlightQuery}
@@ -1453,15 +1476,35 @@ const MarkdownBlockView = memo(
       );
     }
     if (b.type === "duet_ask") {
+      const inlineKey = makeInlinePromptKey(stepId, blockIdx, b.specJson);
+      const savedResolution = getInlinePromptResolution(inlineKey);
       return (
         <MobilePromptCard
           specJson={b.specJson}
           title={b.title}
+          status={savedResolution?.status}
+          responseJson={
+            savedResolution ? JSON.stringify({ answers: savedResolution.answers }) : undefined
+          }
           inlineMode
           hostUrl={host?.activeUrl ?? ""}
           onSubmit={
             onSubmitInlinePrompt
-              ? (_ans, formatted) => onSubmitInlinePrompt(formatted)
+              ? async (ans, formatted) => {
+                  await onSubmitInlinePrompt(formatted);
+                  const parsedSpec = parsePromptSpec(b.specJson, b.title);
+                  const isSecret = Boolean(
+                    parsedSpec?.is_secret ||
+                      parsedSpec?.questions.some((q) => q.type === "secret"),
+                  );
+                  const persistedAnswers: Record<string, unknown> = isSecret
+                    ? Object.fromEntries(Object.keys(ans).map((k) => [k, "••••••••"]))
+                    : ans;
+                  setInlinePromptResolution(inlineKey, {
+                    status: "answered",
+                    answers: persistedAnswers,
+                  });
+                }
               : undefined
           }
         />
@@ -1659,6 +1702,8 @@ const MarkdownBlockView = memo(
     );
   },
   (prev, next) =>
+    prev.blockIdx === next.blockIdx &&
+    prev.stepId === next.stepId &&
     prev.theme === next.theme &&
     prev.readingScale === next.readingScale &&
     prev.selectable === next.selectable &&
@@ -1768,6 +1813,7 @@ function stabilizeStreamingTail(md: string): string {
 
 export const MarkdownView = memo(function MarkdownView({
   text,
+  stepId,
   host,
   selectable = true,
   streaming = false,
@@ -1782,6 +1828,7 @@ export const MarkdownView = memo(function MarkdownView({
   onRunCommand,
 }: {
   text: string;
+  stepId?: string;
   host?: PairedHost;
   selectable?: boolean;
   streaming?: boolean;
@@ -1803,7 +1850,9 @@ export const MarkdownView = memo(function MarkdownView({
   });
 
   const blocks = useMemo(() => {
-    const cleaned = (text || "").replace(/\r\n/g, "\n").replace(/<!--[\s\S]*?-->/g, "");
+    let cleaned = text || "";
+    if (cleaned.includes("\r")) cleaned = cleaned.replace(/\r\n/g, "\n");
+    if (cleaned.includes("<!--")) cleaned = cleaned.replace(/<!--[\s\S]*?-->/g, "");
     if (!cleaned) {
       prefixCacheRef.current = { prefix: "", blocks: [], isSplitPrefix: false };
       return [];
@@ -1849,6 +1898,8 @@ export const MarkdownView = memo(function MarkdownView({
         <MarkdownBlockView
           key={idx}
           block={b}
+          blockIdx={idx}
+          stepId={stepId}
           theme={theme}
           readingScale={readingScale}
           host={host}

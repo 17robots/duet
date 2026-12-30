@@ -6,10 +6,12 @@ use "core/encoding/json"
 use "core/math"
 use "core/mem"
 use "core/strings"
+use "core/sync/atomic"
 use "std/fs"
 use "std/net/http"
 use "std/process"
 use "std/sync"
+use "std/thread"
 use "std/time"
 
 nocopy struct AgyAuthCache {
@@ -33,6 +35,13 @@ fn invalidate_agy_auth_cache() {
   c.checked_at_ms = 0
   c.fail_streak = 0
   sync.release(&g_agy_auth_cache)
+}
+
+fn invalidate_agy_auth_cache_db(eng: *Engine) {
+  invalidate_agy_auth_cache()
+  if eng != nil {
+    set_setting_raw(eng, "agy_auth_probe", "")
+  }
 }
 
 fn ascii_lower(s: str) str in region {
@@ -160,6 +169,10 @@ struct AuthProbe {
 }
 
 fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
+  return check_tool_auth_with_engine(nil, id, found, bin_path)
+}
+
+fn check_tool_auth_with_engine(eng: *Engine, id: str, found: bool, bin_path: str) AuthProbe in region {
   if !found { return .{ status: "not_installed", detail: "Binary not found" } }
   home := process.environment_or("HOME", "")
 
@@ -218,9 +231,37 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
         return .{ status: "not_logged_in", detail: "Click Sign in (or run `agy login`) to authenticate" }
       }
 
+      // Check persisted TTL probe in app_settings so `duet providers` CLI and fresh boots skip 222ms subprocess.
+      if eng != nil {
+        saved := get_setting_raw(eng, "agy_auth_probe", "")
+        if saved.len > 0 {
+          parts := strings.split(saved, "\t")
+          if parts.len >= 4 {
+            saved_ok := parts[0] == "1"
+            saved_at := parse_i64_decimal(parts[1])
+            saved_ttl := parse_i64_decimal(parts[2])
+            saved_bin := parts[3]
+            if saved_bin == bin_path && saved_ttl > 0 && now_ms >= saved_at && (now_ms - saved_at) < saved_ttl {
+              c_db := sync.acquire(&g_agy_auth_cache)
+              c_db.valid = true
+              c_db.logged_in = saved_ok
+              c_db.checked_at_ms = saved_at
+              c_db.ttl_ms = saved_ttl
+              c_db.bin_len = copy_fixed(c_db.bin_buf[..], bin_path)
+              sync.release(&g_agy_auth_cache)
+              if saved_ok {
+                return .{ status: "logged_in", detail: "Antigravity Google session active" }
+              }
+              return .{ status: "not_logged_in", detail: "Click Sign in (or run `agy login`) to authenticate" }
+            }
+          }
+        }
+      }
+
       argv: [3]str = [bin_path, "login", "--status"]
       cap := run_lab_cmd(bin_path, argv[..], ".") catch .{}
       ok_login := cap.exit.code == 0
+      chosen_ttl: i64 = 300_000
       c2 := sync.acquire(&g_agy_auth_cache)
       c2.valid = true
       c2.logged_in = ok_login
@@ -229,6 +270,7 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
       if ok_login {
         c2.fail_streak = 0
         c2.ttl_ms = 300_000
+        chosen_ttl = 300_000
       } else {
         if c2.fail_streak < 4 { c2.fail_streak += 1 }
         ttl: i64 = 60_000
@@ -240,8 +282,14 @@ fn check_tool_auth(id: str, found: bool, bin_path: str) AuthProbe in region {
           ttl = 300_000
         }
         c2.ttl_ms = ttl
+        chosen_ttl = ttl
       }
       sync.release(&g_agy_auth_cache)
+      if eng != nil {
+        ok_flag := "0"
+        if ok_login { ok_flag = "1" }
+        set_setting_raw(eng, "agy_auth_probe", strings.format("{}\t{}\t{}\t{}", ok_flag, now_ms, chosen_ttl, bin_path))
+      }
       if ok_login { return .{ status: "logged_in", detail: "Antigravity Google session active" } }
     }
     return .{ status: "not_logged_in", detail: "Click Sign in (or run `antigravity login`) to authenticate" }
@@ -425,77 +473,202 @@ fn suggest_update_cmd(item: ToolCatalogItem, bin_path: str) str in region {
   return ""
 }
 
-fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region {
+const MaxDiscoveryWorkers: usize = 8
+
+struct DiscoveryProbeSlot {
+  found: bool,
+  upd_avail: bool,
+  latest_fetched: bool,
+  path_buf: [512]u8,
+  path_len: usize,
+  ver_buf: [64]u8,
+  ver_len: usize,
+  latest_buf: [64]u8,
+  latest_len: usize,
+  auth_status_buf: [32]u8,
+  auth_status_len: usize,
+  auth_detail_buf: [256]u8,
+  auth_detail_len: usize,
+  update_cmd_buf: [256]u8,
+  update_cmd_len: usize,
+}
+
+nocopy struct DiscoveryWorkerCtx {
+  eng: *Engine,
+  items: []ToolCatalogItem,
+  slots: []DiscoveryProbeSlot,
+  count: usize,
+  fetch_updates: bool,
+  next_idx: atomic.AtomicU64,
+}
+
+fn probe_discovery_item(eng: *Engine, item: ToolCatalogItem, slot: *DiscoveryProbeSlot, fetch_updates: bool) in region {
+  path: str = ""
+  if item.id == "antigravity" {
+    path = discover_antigravity_binary()
+  } else {
+    path = discover_binary(item.binary)
+  }
+  found := path.len > 0
+  ver_raw: str = ""
+  ver: str = ""
+  if found {
+    cap := CmdCaptured{}
+    if item.id == "go" || item.id == "zig" || item.id == "tailscale" {
+      argv_v: [2]str = [path, "version"]
+      cap = run_lab_cmd(path, argv_v[..], ".") catch .{}
+    } else if item.id == "kubectl" {
+      argv_k: [3]str = [path, "version", "--client"]
+      cap = run_lab_cmd(path, argv_k[..], ".") catch .{}
+    } else {
+      argv: [2]str = [path, "--version"]
+      cap = run_lab_cmd(path, argv[..], ".") catch .{}
+    }
+    ver_raw = first_line_trimmed(cap.output)
+    if ver_raw.len == 0 && cap.exit.code == 0 { ver_raw = first_line_trimmed(cap.errors) }
+    ver = extract_semver(ver_raw)
+    if ver.len == 0 && cap.exit.code == 0 && ver_raw.len <= 32 { ver = ver_raw }
+  }
+  auth := check_tool_auth_with_engine(eng, item.id, found, path)
+
+  latest := strings.from_bytes(slot.latest_buf[..slot.latest_len])
+  if fetch_updates && found {
+    fetched: str = ""
+    if item.npm_pkg.len > 0 {
+      fetched = fetch_npm_latest(item.npm_pkg)
+    } else if item.gh_repo.len > 0 {
+      fetched = fetch_github_release_latest(item.gh_repo)
+    }
+    if fetched.len > 0 {
+      slot.latest_len = copy_fixed(slot.latest_buf[..], fetched)
+      slot.latest_fetched = true
+      latest = strings.from_bytes(slot.latest_buf[..slot.latest_len])
+    }
+  }
+
+  slot.found = found
+  slot.upd_avail = found && is_semver_older(ver, latest)
+  slot.path_len = copy_fixed(slot.path_buf[..], path)
+  slot.ver_len = copy_fixed(slot.ver_buf[..], ver)
+  slot.auth_status_len = copy_fixed(slot.auth_status_buf[..], auth.status)
+  slot.auth_detail_len = copy_fixed(slot.auth_detail_buf[..], auth.detail)
+  slot.update_cmd_len = copy_fixed(slot.update_cmd_buf[..], suggest_update_cmd(item, path))
+}
+
+fn discovery_worker_entry(ctx: *DiscoveryWorkerCtx) {
+  for {
+    idx := #cast(usize, atomic.fetch_add_u64(&ctx.next_idx, 1, atomic.AcqRel))
+    if idx >= ctx.count { break }
+    region item_scratch(label: "discovery.item", limit: 2 * MiB) {
+      probe_discovery_item(ctx.eng, ctx.items[idx], &ctx.slots[idx], ctx.fetch_updates)
+    }
+  }
+}
+
+fn run_discovery(eng: *Engine, fetch_updates: bool) DiscoveryResponse in region out_reg {
   cat := catalog_items()
   out := #alloc_many(DiscoveredTool, cat.len)
 
-  for item, i in cat {
-    path: str = ""
-    if item.id == "antigravity" {
-      path = discover_antigravity_binary()
+  // Batch-load all cached latest_ver_* keys and discovery_checked_at in a single SQLite query.
+  cached_settings: map[str]str
+  if eng != nil {
+    sqlite.checkout(&eng.db_gate)
+    defer sqlite.checkin(&eng.db_gate)
+    p_set := sq_prepare(
+      eng.db,
+      "SELECT key, value FROM app_settings WHERE key LIKE 'latest_ver_%' OR key = 'discovery_checked_at'",
+    ) catch .{}
+    if p_set.statement.handle != nil {
+      s_set := p_set.statement
+      q_ok := true
+      sqlite.query(&s_set) catch { q_ok = false }
+      if q_ok {
+        for sqlite.next(&s_set) catch false {
+          k := sq_text(&s_set, 0)
+          v := sq_text(&s_set, 1)
+          if k.len > 0 {
+            #set(&cached_settings, k, v)
+          }
+        }
+        sqlite.done(&s_set)
+      }
+      sqlite.finalize(&s_set)
+    }
+  }
+
+  region probe_mem(label: "discovery.fanout", limit: 256 * KiB) {
+    // Pre-warm filtered process environment cache on main thread before parallel subprocess fan-out.
+    _ = inherit_environment()
+
+    slots := #alloc_many(DiscoveryProbeSlot, cat.len)
+    for item, i in cat {
+      slots[i] = .{}
+      region key_scratch(label: "discovery.key", limit: 4 * KiB) {
+        cache_key := strings.format("latest_ver_{}", item.id)
+        latest_ptr := #get(&cached_settings, cache_key) catch nil
+        if latest_ptr != nil && latest_ptr.*.len > 0 {
+          slots[i].latest_len = copy_fixed(slots[i].latest_buf[..], latest_ptr.*)
+        }
+      }
+    }
+
+    ctx := DiscoveryWorkerCtx{
+      eng: eng,
+      items: cat,
+      slots: slots,
+      count: cat.len,
+      fetch_updates: fetch_updates,
+    }
+    atomic.store_u64(&ctx.next_idx, 0, atomic.Release)
+
+    worker_threads: usize = MaxDiscoveryWorkers
+    if cat.len < worker_threads { worker_threads = cat.len }
+    if worker_threads > 1 {
+      scope := thread.scope()
+      for _ in 1..worker_threads {
+        scope_spawn_borrowed(&scope, discovery_worker_entry, &ctx) catch {}
+      }
+      discovery_worker_entry(&ctx)
+      thread.scope_join(&scope)
     } else {
-      path = discover_binary(item.binary)
-    }
-    found := path.len > 0
-    ver_raw: str = ""
-    ver: str = ""
-    if found {
-      cap := CmdCaptured{}
-      if item.id == "go" || item.id == "zig" || item.id == "tailscale" {
-        argv_v: [2]str = [path, "version"]
-        cap = run_lab_cmd(path, argv_v[..], ".") catch .{}
-      } else if item.id == "kubectl" {
-        argv_k: [3]str = [path, "version", "--client"]
-        cap = run_lab_cmd(path, argv_k[..], ".") catch .{}
-      } else {
-        argv: [2]str = [path, "--version"]
-        cap = run_lab_cmd(path, argv[..], ".") catch .{}
-      }
-      ver_raw = first_line_trimmed(cap.output)
-      if ver_raw.len == 0 && cap.exit.code == 0 { ver_raw = first_line_trimmed(cap.errors) }
-      ver = extract_semver(ver_raw)
-      if ver.len == 0 && cap.exit.code == 0 && ver_raw.len <= 32 { ver = ver_raw }
-    }
-    auth := check_tool_auth(item.id, found, path)
-
-    cache_key := strings.format("latest_ver_{}", item.id)
-    latest := get_setting_raw(eng, cache_key, "")
-    if fetch_updates && found {
-      fetched: str = ""
-      if item.npm_pkg.len > 0 {
-        fetched = fetch_npm_latest(item.npm_pkg)
-      } else if item.gh_repo.len > 0 {
-        fetched = fetch_github_release_latest(item.gh_repo)
-      }
-      if fetched.len > 0 {
-        latest = fetched
-        set_setting_raw(eng, cache_key, fetched)
-      }
+      discovery_worker_entry(&ctx)
     }
 
-    upd_avail := found && is_semver_older(ver, latest)
-    out[i] = .{
-      id: item.id,
-      name: item.name,
-      category: item.category,
-      binary: item.binary,
-      path: path,
-      found: found,
-      version: ver,
-      latest_version: latest,
-      update_available: upd_avail,
-      auth_status: auth.status,
-      auth_detail: auth.detail,
-      update_cmd: suggest_update_cmd(item, path),
+    for item, i in cat {
+      s := &slots[i]
+      latest_s := strings.from_bytes(s.latest_buf[..s.latest_len])
+      if eng != nil && s.latest_fetched && latest_s.len > 0 {
+        set_setting_raw(eng, strings.format("latest_ver_{}", item.id), latest_s)
+      }
+      in out_reg {
+        out[i] = .{
+          id: item.id,
+          name: item.name,
+          category: item.category,
+          binary: item.binary,
+          path: mem.clone(strings.from_bytes(s.path_buf[..s.path_len])),
+          found: s.found,
+          version: mem.clone(strings.from_bytes(s.ver_buf[..s.ver_len])),
+          latest_version: mem.clone(latest_s),
+          update_available: s.upd_avail,
+          auth_status: mem.clone(strings.from_bytes(s.auth_status_buf[..s.auth_status_len])),
+          auth_detail: mem.clone(strings.from_bytes(s.auth_detail_buf[..s.auth_detail_len])),
+          update_cmd: mem.clone(strings.from_bytes(s.update_cmd_buf[..s.update_cmd_len])),
+        }
+      }
     }
   }
 
   checked_at: i64 = 0
   if fetch_updates {
     checked_at = unix_ms()
-    set_setting_raw(eng, "discovery_checked_at", strings.format_i64(checked_at))
+    if eng != nil {
+      set_setting_raw(eng, "discovery_checked_at", strings.format_i64(checked_at))
+    }
   } else {
-    raw_ts := get_setting_raw(eng, "discovery_checked_at", "0")
+    raw_ts_ptr := #get(&cached_settings, "discovery_checked_at") catch nil
+    raw_ts := "0"
+    if raw_ts_ptr != nil { raw_ts = raw_ts_ptr.* }
     ts_val: i64 = 0
     for idx_c in 0..raw_ts.len {
       ch := raw_ts[idx_c]

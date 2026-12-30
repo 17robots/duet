@@ -2,6 +2,12 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { api } from "./api";
 import { type KeybindActionId, type KeybindMap, formatChord, getChord } from "./keybinds";
 import { attachModalFocusTrap } from "./modalFocus";
+import {
+  MAX_PALETTE_RECENTS,
+  rankPaletteItems,
+  readRecentCommandIds,
+  writeRecentCommandIds,
+} from "./paletteSearch";
 import type { InterfaceMode } from "./progressiveDisclosure";
 import type {
   RunRecord,
@@ -78,9 +84,18 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [selectedIdx, setSelectedIdx] = createSignal(0);
   const [searchHits, setSearchHits] = createSignal<RunSearchHit[]>([]);
+  const [recentIds, setRecentIds] = createSignal<string[]>(readRecentCommandIds());
+  const [showAllEmpty, setShowAllEmpty] = createSignal(false);
   let inputRef: HTMLInputElement | undefined;
   let dialogRef: HTMLDivElement | undefined;
   let listRef: HTMLDivElement | undefined;
+
+  const recordRecent = (id: string) => {
+    if (!id) return;
+    const next = [id, ...recentIds().filter((x) => x !== id)].slice(0, MAX_PALETTE_RECENTS);
+    setRecentIds(next);
+    writeRecentCommandIds(next);
+  };
 
   const kbHint = (action: KeybindActionId): string | undefined => {
     const ch = getChord(action, props.keybinds);
@@ -94,6 +109,8 @@ export function CommandPalette(props: CommandPaletteProps) {
       setQuery("");
       setSelectedIdx(0);
       setSearchHits([]);
+      setShowAllEmpty(false);
+      setRecentIds(readRecentCommandIds());
       requestAnimationFrame(() => inputRef?.focus());
       const cleanup = attachModalFocusTrap(dialogRef, {
         initialFocus: () => inputRef ?? null,
@@ -136,18 +153,25 @@ export function CommandPalette(props: CommandPaletteProps) {
     title: string;
     sub: string;
     shortcut?: string;
+    featured?: boolean;
     run: () => void;
   };
 
-  // Static actions + workflows + workspaces separated from query filtering
+  const executeItem = (item: PaletteItem) => {
+    recordRecent(item.id);
+    item.run();
+  };
+
+  // Static actions + workflows + workspaces grouped into logical categories
   const baseItems = createMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [
       {
         id: "act-new",
-        group: "Actions",
+        group: "Quick Actions",
         title: "New Chat",
         sub: "Opens a fresh chat column immediately to the right",
         shortcut: kbHint("newChat"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onSpawnDraft();
@@ -155,7 +179,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-side",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Open Side Chat",
         sub: "Branch a side conversation from the focused thread (or type /side)",
         shortcut: kbHint("sideChat"),
@@ -166,7 +190,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-term-drawer",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Toggle / Focus Terminal",
         sub: "Focus the adjacent terminal column, or open one beside this thread",
         shortcut: kbHint("toggleTerminalDrawer"),
@@ -177,10 +201,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-term",
-        group: "Actions",
+        group: "Quick Actions",
         title: "New Terminal Column",
         sub: "Opens a full-height interactive shell (native Dyn PTY) beside your chat",
         shortcut: kbHint("newTerminal"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onSpawnTerminal();
@@ -188,10 +213,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-files",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Open Files Viewer",
-        sub: "Browse project files with syntax highlighting, inline Run, and Ask Chat",
+        sub: "Browse workspace files with syntax highlighting, inline Run, and Ask Chat",
         shortcut: kbHint("openFiles"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onSpawnFiles();
@@ -199,10 +225,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-diff",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Open PR & Diff View",
         sub: "Inspect local Git changes, recent commits, and GitHub Pull Requests",
         shortcut: kbHint("openDiff"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onSpawnDiff();
@@ -210,10 +237,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-preview",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Open Live Dev Preview",
         sub: "Preview localhost dev servers (5173, 3000, 8080…) with viewport presets",
         shortcut: kbHint("openPreview"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onSpawnPreview();
@@ -221,10 +249,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-settings",
-        group: "Actions",
+        group: "Quick Actions",
         title: "Open Settings",
-        sub: "Workspace project roots, providers & models, duet.dcf config, keybindings",
+        sub: "Workspaces, providers & models, duet.dcf config, keybindings",
         shortcut: kbHint("openSettings"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onOpenSettings();
@@ -232,10 +261,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       {
         id: "act-overview",
-        group: "Actions",
+        group: "Navigation",
         title: "Toggle Workspace Overview",
         sub: "Zoom out to inspect all workspaces and live columns",
         shortcut: kbHint("toggleOverview"),
+        featured: true,
         run: () => {
           props.onClose();
           props.onToggleOverview();
@@ -245,7 +275,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-toggle-rail",
-              group: "Actions",
+              group: "Navigation",
               title: "Toggle Workspace Navigator",
               sub: "Pin or hide the unified Workspace Navigator (hover left edge or hold Alt/Ctrl to peek)",
               shortcut: kbHint("toggleVerticalTabs"),
@@ -260,7 +290,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-toggle-active-filter",
-              group: "Actions",
+              group: "Navigation",
               title: "Toggle Active Threads Only Filter",
               sub: "Show only running, waiting, failed, or unread threads in Navigator & Overview",
               shortcut: kbHint("toggleInbox"),
@@ -275,7 +305,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-toggle-thread-info",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Toggle Thread Info",
               sub: "Inspect PRs, non-empty side chats, and active subagents for the focused thread",
               shortcut: kbHint("toggleThreadInfo"),
@@ -288,7 +318,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         : []),
       {
         id: "act-width",
-        group: "Actions",
+        group: "Layout & View",
         title: "Cycle Focused Column Width",
         sub: "1/3 → 1/2 → 2/3 → Full",
         shortcut: kbHint("cycleWidth"),
@@ -301,9 +331,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-go-home",
-              group: "Actions",
-              title: "Jump to Home Row (No Project)",
-              sub: "Project-free scratchpad & combined cross-repo strip",
+              group: "Navigation",
+              title: "Jump to Home Row (No Workspace)",
+              sub: "Workspace-free scratchpad & combined cross-repo strip",
               shortcut: kbHint("goHome"),
               run: () => {
                 props.onClose();
@@ -316,7 +346,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-toggle-home-feed-scope",
-              group: "Actions",
+              group: "Layout & View",
               title:
                 props.homeFeedScope === "all"
                   ? "Home Strip: Switch to Live Threads Only"
@@ -324,7 +354,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               sub:
                 props.homeFeedScope === "all"
                   ? "Show only active, waiting, failed & unread threads on Home"
-                  : "See every non-settled open thread across all workspaces on one strip (even done)",
+                  : "See every active open thread across all workspaces on one strip",
               shortcut: kbHint("toggleHomeFeedScope"),
               run: () => {
                 props.onClose();
@@ -337,7 +367,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-toggle-home-view-mode",
-              group: "Actions",
+              group: "Layout & View",
               title:
                 props.homeViewMode === "board"
                   ? "Home: Switch to Horizontal Strip"
@@ -357,7 +387,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-quick-launch",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "New Race / Multi-Model Chat",
               sub: "Compare 2–3 models side-by-side on the same prompt",
               shortcut: kbHint("quickLaunch"),
@@ -372,9 +402,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-project-creator",
-              group: "Actions",
-              title: "Open or Create Project…",
-              sub: "Pick an existing repo on disk or create a new project folder with git/jj",
+              group: "Tools & Workspace",
+              title: "Open or Create Workspace…",
+              sub: "Pick an existing repo on disk or create a new workspace folder with git/jj",
               run: () => {
                 props.onClose();
                 props.onOpenProjectCreator?.();
@@ -386,9 +416,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-import-apps",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Import from Other Apps…",
-              sub: "Import projects, resumable threads & MCP servers from T3 Code, Claude Code, Codex, OpenCode, or files",
+              sub: "Import workspaces, resumable threads & MCP servers from T3 Code, Claude Code, Codex, OpenCode, or files",
               run: () => {
                 props.onClose();
                 props.onOpenImport?.();
@@ -400,7 +430,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-connect-phone",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Duet Connect — Pair Phone & Live Sync…",
               sub: "Show Tailscale / LAN QR code, one-time pairing code & paired mobile devices",
               run: () => {
@@ -414,7 +444,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-usage-dashboard",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Usage & Rate-Limits Dashboard",
               sub: "Live 5h/7d quotas with even-pace markers, cache economics, charts & custom model pricing",
               run: () => {
@@ -428,8 +458,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-pr-inbox",
-              group: "Actions",
-              title: "Pull Requests Inbox (All Projects)",
+              group: "Tools & Workspace",
+              title: "Pull Requests Inbox (All Workspaces)",
               sub: "Search, filter, saved views, stacked PRs, formal reviews & speed actions",
               run: () => {
                 props.onClose();
@@ -442,7 +472,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-issues-browser",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Issues Browser & Tracker",
               sub: "Browse, filter, comment, edit labels/assignees & link issues to threads",
               run: () => {
@@ -456,7 +486,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-device-hub",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Mobile Device Hub (Emulators & ADB)",
               sub: "Live interactive Android/mobile stream, 3D frame, deep links, dark mode & logcat",
               run: () => {
@@ -470,7 +500,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-interface-mode",
-              group: "Actions",
+              group: "Layout & View",
               title:
                 props.interfaceMode === "full"
                   ? "Interface: Switch to Focused Mode (Calm Day-1 UI)"
@@ -490,7 +520,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-reader-mode",
-              group: "Actions",
+              group: "Layout & View",
               title: props.readerMode ? "Reader Mode: Turn Off" : "Reader Mode: Distraction-Free Reading",
               sub: props.readerMode
                 ? "Restore full header chrome & composer bar"
@@ -507,7 +537,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-theme-studio",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Visual Theme Studio & Typography",
               sub: "System Light/Dark sync, 2-color generator, live eyedropper, VS Code JSON import & local fonts",
               run: () => {
@@ -521,7 +551,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-diagnostics",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Diagnostics & System Resource Monitor",
               sub: "Live process tree (CPU/RAM/IO), SQLite VACUUM, worktree cleanup & CLI PATH installer",
               run: () => {
@@ -535,7 +565,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-secrets-vault",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Secrets Vault & 1Password (op://)",
               sub: "Manage 0600 write-only secrets and test 1Password secret resolution",
               run: () => {
@@ -549,7 +579,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-guest-share",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Share Focused Thread with Guest…",
               sub: "Create a live read/moderated-reply link for a teammate",
               run: () => {
@@ -563,7 +593,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-clone-repo",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Clone Git Repository…",
               sub: "Clone a remote repo with submodules and register it as a workspace",
               run: () => {
@@ -577,9 +607,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-welcome-wizard",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Welcome & Onboarding Wizard",
-              sub: "Discover agent CLIs, add or clone projects, and import threads",
+              sub: "Discover agent CLIs, add or clone workspaces, and import threads",
               run: () => {
                 props.onClose();
                 props.onOpenWelcome?.();
@@ -591,7 +621,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-collapse-spine",
-              group: "Actions",
+              group: "Layout & View",
               title: "Collapse / Expand Column",
               sub: "Minimize focused column to a slim vertical spine on the strip",
               shortcut: kbHint("toggleCollapse"),
@@ -606,7 +636,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-reopen-closed",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Reopen Last Closed Thread or Draft",
               sub: "Undo the most recent Alt+W close and pop it back into its strip",
               shortcut: kbHint("reopenClosed"),
@@ -621,7 +651,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-broadcast",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Broadcast Prompt to Multiple Columns…",
               sub: "Fan out one prompt simultaneously to 2+ open agent columns",
               run: () => {
@@ -635,7 +665,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-schedules",
-              group: "Actions",
+              group: "Tools & Workspace",
               title: "Scheduled & Recurring Agent Jobs…",
               sub: "Manage automated background cron/interval agent runs",
               run: () => {
@@ -649,7 +679,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-approve-focused",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Approve Waiting Gate in Focused Thread",
               sub: "Approve the active approval prompt without touching the mouse",
               shortcut: kbHint("approveFocused"),
@@ -664,7 +694,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-approve-next",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Approve Gate & Jump to Next Attention",
               sub: "Approve focused thread and immediately jump to the next waiting agent",
               shortcut: kbHint("approveAndNext"),
@@ -679,7 +709,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-nav-back",
-              group: "Actions",
+              group: "Navigation",
               title: "Navigate Back to Previous Thread / Row",
               sub: "Step backward through your recent workspace & column visits",
               shortcut: kbHint("navBack"),
@@ -694,7 +724,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-nav-forward",
-              group: "Actions",
+              group: "Navigation",
               title: "Navigate Forward in Visit History",
               sub: "Step forward through your recent workspace & column visits",
               shortcut: kbHint("navForward"),
@@ -709,7 +739,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-mute-focused",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Mute / Unmute Focused Thread Notifications",
               sub: "Silence desktop alerts and completion chimes for the current thread",
               run: () => {
@@ -723,7 +753,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-copy-link",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Copy Deep-Link to Focused Thread",
               sub: "Copy a /?run=... URL that jumps directly to this thread",
               run: () => {
@@ -737,7 +767,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-reset-width",
-              group: "Actions",
+              group: "Layout & View",
               title: "Reset Focused Column Custom Width",
               sub: "Snap focused column back to its preset width",
               run: () => {
@@ -751,7 +781,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-tuck-others",
-              group: "Actions",
+              group: "Layout & View",
               title: "Tuck Other Columns in Current Row",
               sub: "Park every other column in this row to the Parked bucket",
               run: () => {
@@ -765,7 +795,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-shortcuts-cheatsheet",
-              group: "Actions",
+              group: "Navigation",
               title: "Show Keyboard Shortcuts Cheatsheet",
               sub: "Quick 3-column reference of all live workspace & thread chords",
               shortcut: kbHint("showShortcuts"),
@@ -780,7 +810,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-jump-attention",
-              group: "Actions",
+              group: "Navigation",
               title: "Jump to Next Thread Needing Attention",
               sub: "Cycle across workspaces to approval gates, failures, or finished runs",
               shortcut: kbHint("jumpAttention"),
@@ -795,7 +825,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-rename-focused",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Rename Focused Thread",
               sub: "Edit the current thread's title inline",
               shortcut: kbHint("renameThread"),
@@ -810,7 +840,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-snooze-focused",
-              group: "Actions",
+              group: "Thread Actions",
               title: "Snooze Focused Thread",
               sub: "Tuck current thread away until a chosen time (press 1–5 for quick preset)",
               shortcut: kbHint("snoozeFocused"),
@@ -825,9 +855,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         ? [
             {
               id: "act-settle-all",
-              group: "Actions",
-              title: "Settle All Finished Threads",
-              sub: "Sweep completed threads in this workspace into Settled (skips pinned)",
+              group: "Thread Actions",
+              title: "Mark All Finished Threads Done",
+              sub: "Move completed threads in this workspace to Done (skips pinned)",
               run: () => {
                 props.onClose();
                 props.onSettleAll?.();
@@ -867,15 +897,11 @@ export function CommandPalette(props: CommandPaletteProps) {
     return list;
   });
 
-  const items = createMemo<PaletteItem[]>(() => {
-    const q = query().trim().toLowerCase();
-    const threadsOnly = props.mode === "threads";
-    const list: PaletteItem[] = threadsOnly ? [] : [...baseItems()];
-
-    const runPool = q || threadsOnly ? props.runs : props.runs.slice(0, 25);
-    for (const r of runPool) {
+  const runItems = createMemo<PaletteItem[]>(() => {
+    const out: PaletteItem[] = [];
+    for (const r of props.runs) {
       if (r.thread_kind === "subagent") continue;
-      list.push({
+      out.push({
         id: `run-${r.id}`,
         group: r.archived ? "Done Threads" : "Threads",
         title: (r.title || "").trim() || r.prompt || r.workflow_name,
@@ -886,31 +912,124 @@ export function CommandPalette(props: CommandPaletteProps) {
         },
       });
     }
+    return out;
+  });
+
+  const totalCatalogCount = createMemo(() => baseItems().length + runItems().length);
+
+  const items = createMemo<PaletteItem[]>(() => {
+    const q = query().trim();
+    const threadsOnly = props.mode === "threads";
+    const recents = recentIds();
+    const runs = runItems();
+
+    const fullPool: PaletteItem[] = threadsOnly ? runs : [...baseItems(), ...runs];
 
     if (!q) {
-      if (threadsOnly && props.onOpenImport) {
-        list.push({
-          id: "act-import-external-threads",
-          group: "External Apps",
-          title: "Import from T3 Code, Codex, Claude & OpenCode…",
-          sub: "Scan and import threads from other local AI coding apps",
-          run: () => {
-            props.onClose();
-            props.onOpenImport?.();
-          },
-        });
+      if (threadsOnly) {
+        const out = runs.slice(0, 60);
+        if (props.onOpenImport) {
+          out.push({
+            id: "act-import-external-threads",
+            group: "External Apps",
+            title: "Import from T3 Code, Codex, Claude & OpenCode…",
+            sub: "Scan and import threads from other local AI coding apps",
+            run: () => {
+              props.onClose();
+              props.onOpenImport?.();
+            },
+          });
+        }
+        return out;
       }
-      return threadsOnly ? list.slice(0, 60) : list;
+
+      const byId = new Map<string, PaletteItem>();
+      for (const it of fullPool) byId.set(it.id, it);
+
+      const usedIds = new Set<string>();
+      const out: PaletteItem[] = [];
+
+      // 1. Recent section at the top when query is empty
+      for (const rid of recents) {
+        if (out.length >= 5) break;
+        const found = byId.get(rid);
+        if (!found || usedIds.has(found.id)) continue;
+        usedIds.add(found.id);
+        out.push({ ...found, group: "Recent" });
+      }
+
+      if (showAllEmpty()) {
+        // Grouped full catalog when user explicitly clicks "Show all"
+        const categoryOrder = [
+          "Quick Actions",
+          "Navigation",
+          "Thread Actions",
+          "Layout & View",
+          "Tools & Workspace",
+          "Workflows (.dcf)",
+          "Workspaces",
+          "Threads",
+          "Done Threads",
+        ];
+        const buckets = new Map<string, PaletteItem[]>();
+        for (const it of fullPool) {
+          if (usedIds.has(it.id)) continue;
+          const arr = buckets.get(it.group) ?? [];
+          arr.push(it);
+          buckets.set(it.group, arr);
+        }
+        for (const cat of categoryOrder) {
+          const arr = buckets.get(cat);
+          if (!arr) continue;
+          const capped = cat === "Threads" || cat === "Done Threads" ? arr.slice(0, 15) : arr;
+          for (const it of capped) {
+            usedIds.add(it.id);
+            out.push(it);
+          }
+          buckets.delete(cat);
+        }
+        for (const [, arr] of buckets) {
+          for (const it of arr) {
+            usedIds.add(it.id);
+            out.push(it);
+          }
+        }
+        return out;
+      }
+
+      // 2. Compact curated default view: featured quick actions + top threads + workflows + workspaces
+      const featuredActions = baseItems().filter((it) => it.featured && !usedIds.has(it.id));
+      for (const it of featuredActions.slice(0, 7)) {
+        usedIds.add(it.id);
+        out.push(it);
+      }
+
+      const activeThreads = runs.filter((it) => it.group === "Threads" && !usedIds.has(it.id));
+      for (const it of activeThreads.slice(0, 5)) {
+        usedIds.add(it.id);
+        out.push(it);
+      }
+
+      const workflowItems = baseItems().filter(
+        (it) => it.group === "Workflows (.dcf)" && !usedIds.has(it.id),
+      );
+      for (const it of workflowItems.slice(0, 4)) {
+        usedIds.add(it.id);
+        out.push(it);
+      }
+
+      const workspaceItems = baseItems().filter(
+        (it) => it.group === "Workspaces" && !usedIds.has(it.id),
+      );
+      for (const it of workspaceItems.slice(0, 4)) {
+        usedIds.add(it.id);
+        out.push(it);
+      }
+
+      return out;
     }
 
-    const filtered = list
-      .filter(
-        (item) =>
-          item.title.toLowerCase().includes(q) ||
-          item.sub.toLowerCase().includes(q) ||
-          item.group.toLowerCase().includes(q),
-      )
-      .slice(0, 50);
+    const filtered = rankPaletteItems(fullPool, q, recents, 50);
 
     // Append full-text SQLite transcript hits not already listed
     const seenIds = new Set(filtered.map((x) => x.id));
@@ -1026,7 +1145,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                   e.preventDefault();
                   const idx = Math.max(0, Math.min(selectedIdx(), list.length - 1));
                   const picked = list[idx];
-                  if (picked) picked.run();
+                  if (picked) executeItem(picked);
                 }
               }}
             />
@@ -1039,29 +1158,83 @@ export function CommandPalette(props: CommandPaletteProps) {
               keyed={(item) => item.id}
               fallback={<div class="palette-empty">No matching {props.mode === "threads" ? "threads" : "commands or threads"}.</div>}
             >
-              {(item, idx) => (
-                <button
-                  type="button"
-                  id={`duet-palette-opt-${idx()}`}
-                  role="option"
-                  aria-selected={selectedIdx() === idx() ? "true" : "false"}
-                  data-palette-idx={idx()}
-                  class={`palette-item ${selectedIdx() === idx() ? "active" : ""}`}
-                  onMouseEnter={() => setSelectedIdx(idx())}
-                  onClick={() => item().run()}
-                >
-                  <div class="palette-item-left">
-                    <span class="palette-group">{item().group}</span>
-                    <span class="palette-title">{item().title}</span>
-                    <span class="palette-sub">{item().sub}</span>
-                  </div>
-                  <Show when={item().shortcut}>
-                    <span class="kbd">{item().shortcut}</span>
-                  </Show>
-                </button>
-              )}
+              {(item, idx) => {
+                const showGroupHeader = () =>
+                  !query().trim() && (idx() === 0 || items()[idx() - 1]?.group !== item().group);
+                return (
+                  <>
+                    <Show when={showGroupHeader()}>
+                      <div
+                        class="menu-section-label"
+                        style={idx() > 0 ? "margin-top:6px;padding-top:6px;border-top:1px solid var(--border);" : undefined}
+                      >
+                        {item().group}
+                      </div>
+                    </Show>
+                    <button
+                      type="button"
+                      id={`duet-palette-opt-${idx()}`}
+                      role="option"
+                      aria-selected={selectedIdx() === idx() ? "true" : "false"}
+                      data-palette-idx={idx()}
+                      class={`palette-item ${selectedIdx() === idx() ? "active" : ""}`}
+                      onMouseEnter={() => setSelectedIdx(idx())}
+                      onClick={() => executeItem(item())}
+                    >
+                      <div class="palette-item-left">
+                        <Show when={query().trim().length > 0}>
+                          <span class="palette-group">{item().group}</span>
+                        </Show>
+                        <span class="palette-title">{item().title}</span>
+                        <span class="palette-sub">{item().sub}</span>
+                      </div>
+                      <Show when={item().shortcut}>
+                        <span class="kbd">{item().shortcut}</span>
+                      </Show>
+                    </button>
+                  </>
+                );
+              }}
             </For>
           </div>
+          <Show when={!query().trim() && props.mode === "palette" && !showAllEmpty() && totalCatalogCount() > items().length}>
+            <div
+              style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);"
+            >
+              <span>Type to fuzzy-search all {totalCatalogCount()} commands, workflows &amp; threads</span>
+              <button
+                type="button"
+                class="mini-btn"
+                style="font-size:10.5px;padding:2px 8px;"
+                onClick={() => {
+                  setShowAllEmpty(true);
+                  setSelectedIdx(0);
+                  inputRef?.focus();
+                }}
+              >
+                Browse all ({totalCatalogCount()})
+              </button>
+            </div>
+          </Show>
+          <Show when={!query().trim() && props.mode === "palette" && showAllEmpty()}>
+            <div
+              style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 14px;border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);"
+            >
+              <span>Showing all grouped commands ({items().length})</span>
+              <button
+                type="button"
+                class="mini-btn"
+                style="font-size:10.5px;padding:2px 8px;"
+                onClick={() => {
+                  setShowAllEmpty(false);
+                  setSelectedIdx(0);
+                  inputRef?.focus();
+                }}
+              >
+                Show compact
+              </button>
+            </div>
+          </Show>
         </div>
       </div>
     </Show>

@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { duetApi, openSafeExternalUrl } from "./api";
 import { INFO_INSPECT_TOOLS } from "./AppSheets";
+import { useBackHandler } from "./backHandlerStack";
 import type { ToolId } from "./MobileContexts";
 import { PrReviewView } from "./PrReviewView";
 import {
@@ -29,6 +30,7 @@ import {
   prStateLabel,
   subscribePrCache,
 } from "./prUtils";
+import { formatRunStatusLabel } from "./runFilters";
 import { MONO_FONT, useTheme } from "./theme";
 import type { EventRecord, PairedHost, PrInspectResponse, RunRecord, StepRecord } from "./types";
 
@@ -522,8 +524,26 @@ export function ThreadInfoModal({
   const selKind = selectedPr ? prStateKind(selectedPrInfo, selectedPr.draftHint) : "open";
   const selChecks = prChecksSummary(selectedPrInfo);
 
+  const handleRequestClose = useCallback(() => {
+    if (selectedPr && !openedDirectlyToPr) {
+      void Haptics.selectionAsync();
+      setSelectedPr(null);
+      return;
+    }
+    onClose();
+  }, [selectedPr, openedDirectlyToPr, onClose]);
+
+  useBackHandler(() => {
+    if (selectedPr && !openedDirectlyToPr) {
+      void Haptics.selectionAsync();
+      setSelectedPr(null);
+      return true;
+    }
+    return false;
+  }, visible && Boolean(selectedPr) && !openedDirectlyToPr);
+
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={handleRequestClose}>
       <SafeAreaView style={[styles.wrap, { backgroundColor: theme.bg }]} edges={["top", "bottom"]}>
         {selectedPr ? (
           /* ================= PR DETAIL VIEW ================= */
@@ -1188,7 +1208,7 @@ export function ThreadInfoModal({
                           {sc.title}
                         </Text>
                         <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                          {sc.run.status}
+                          {formatRunStatusLabel(sc.run.status)}
                           {(sc.prCount ?? 0) > 0 ? ` · ${sc.prCount} PR` : ""}
                           {(sc.subagentCount ?? 0) > 0
                             ? ` · ${(sc.liveSubagents ?? 0) > 0 ? `${sc.liveSubagents}/${sc.subagentCount} live` : `${sc.subagentCount} sub`}`
@@ -1257,7 +1277,7 @@ export function ThreadInfoModal({
                             {subagentLabel(sub)}
                           </Text>
                           <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
-                            {sub.steps?.[0]?.provider || "agent"} · {sub.run.status}
+                            {sub.steps?.[0]?.provider || "agent"} · {formatRunStatusLabel(sub.run.status)}
                           </Text>
                         </View>
                         <Text style={[styles.rowArrow, { color: theme.textDim }]}>›</Text>

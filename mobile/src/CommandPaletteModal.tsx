@@ -10,7 +10,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
-import { cleanSnippet } from "./runFilters";
+import { cleanSnippet, formatRunStatusLabel } from "./runFilters";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { PairedHost, RunRecord, RunSearchHit } from "./types";
 import { deferModal, SectionLabel, SheetModal } from "./ui";
@@ -177,7 +177,7 @@ export function CommandPaletteModal({
                   {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                 </Text>
                 <Text style={s.rowSub} numberOfLines={1}>
-                  /{run.workspace || "home"} · {run.status}
+                  /{run.workspace || "home"} · {formatRunStatusLabel(run.status)}
                 </Text>
               </Pressable>
             ))}
@@ -215,6 +215,8 @@ export function CommandPaletteModal({
               {matchingWorkspaces.map((ws) => (
                 <Pressable
                   key={ws}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch to ${ws === "home" ? "Home" : `/${ws}`} workspace`}
                   onPress={() => {
                     void Haptics.selectionAsync();
                     onClose();
@@ -248,7 +250,7 @@ export function CommandPaletteModal({
                     {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                   </Text>
                   <Text style={s.rowSub} numberOfLines={1}>
-                    /{run.workspace || "home"} · {run.status}
+                    /{run.workspace || "home"} · {formatRunStatusLabel(run.status)}
                     {snippet ? ` · ${snippet.replace(/\s+/g, " ").trim()}` : ""}
                   </Text>
                 </View>

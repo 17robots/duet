@@ -701,6 +701,13 @@ fn parse_u64_simple(s: str) u64 {
 fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
+  cached := git_read_cache_get("diffstat", dir, false)
+  if cached.len > 0 {
+    parsed := json.unmarshal<GitDiffStatResponse>(cached) catch .{}
+    if parsed.is_repo || parsed.branch.len == 0 {
+      return parsed
+    }
+  }
   if fs.exists(strings.format("{}/.jj", trim_trailing_slash(dir))) {
     jj_bin := process.find_executable("jj") catch ""
     if jj_bin.len > 0 {
@@ -721,13 +728,18 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
             del += 1
           }
         }
-        return .{
+        jj_res := GitDiffStatResponse{
           is_repo: true,
           branch: "jj",
           files: files,
           insertions: ins,
           deletions: del,
         }
+        enc_jj := json.marshal<GitDiffStatResponse>(jj_res) catch ""
+        if enc_jj.len > 0 {
+          git_read_cache_put("diffstat", dir, enc_jj)
+        }
+        return jj_res
       }
     }
   }
@@ -752,17 +764,22 @@ fn get_git_diffstat(cwd: str) GitDiffStatResponse in region {
       }
     }
   }
-  return .{
+  res := GitDiffStatResponse{
     is_repo: true,
     branch: branch,
     files: files,
     insertions: ins,
     deletions: del,
   }
+  enc := json.marshal<GitDiffStatResponse>(res) catch ""
+  if enc.len > 0 {
+    git_read_cache_put("diffstat", dir, enc)
+  }
+  return res
 }
 
 fn run_git_capture_limited(cwd: str, args: []str, output_limit: usize) str in region {
-  git_b := process.find_executable("git") catch ""
+  git_b := cached_git_executable()
   if git_b.len == 0 { return "" }
   argv := #alloc_many(str, args.len + 1)
   argv[0] = git_b
@@ -781,6 +798,14 @@ fn run_git_capture(cwd: str, args: []str) str in region {
 fn get_git_overview(cwd: str) GitOverviewResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
+
+  cached := git_read_cache_get("overview", dir, false)
+  if cached.len > 0 {
+    parsed := json.unmarshal<GitOverviewResponse>(cached) catch .{}
+    if parsed.is_repo {
+      return parsed
+    }
+  }
 
   branch_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
   branch := strings.trim(run_git_capture(dir, branch_args[..]))
@@ -850,7 +875,7 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
     }
   }
 
-  return .{
+  ov_res := GitOverviewResponse{
     is_repo: true,
     branch: branch,
     diff_label: diff_label,
@@ -858,6 +883,11 @@ fn get_git_overview(cwd: str) GitOverviewResponse in region {
     changed: changed_buf[..changed_cnt],
     commits: commit_buf[..commit_cnt],
   }
+  enc := json.marshal<GitOverviewResponse>(ov_res) catch ""
+  if enc.len > 0 {
+    git_read_cache_put("overview", dir, enc)
+  }
+  return ov_res
 }
 
 fn get_git_file_diff(cwd: str, path: str) str in region {
@@ -869,6 +899,198 @@ fn get_git_file_diff(cwd: str, path: str) str in region {
   if strings.trim(diff).len > 0 { return diff }
   show_args: [4]str = ["show", "HEAD", "--", path]
   return run_git_capture(dir, show_args[..])
+}
+
+const GitReadCacheCap: usize = 32
+const GitReadCacheTtlMs: i64 = 2_500
+
+nocopy struct GitReadCacheEntry {
+  used: bool,
+  cached_at_ms: i64,
+  key_buf: [768]u8,
+  key_len: usize,
+  payload: JsonCache,
+}
+
+nocopy struct GitReadCache {
+  entries: [GitReadCacheCap]GitReadCacheEntry,
+}
+
+g_git_read_cache: sync.Locked<GitReadCache>
+
+fn resolve_git_dir_fast(canon_dir: str) str in region {
+  cur := trim_trailing_slash(canon_dir)
+  if cur.len == 0 { return "" }
+  for _ in 0..12 {
+    dot_git := strings.format("{}/.git", cur)
+    m := fs.metadata(dot_git) catch .{}
+    if fs.is_directory(m) {
+      return dot_git
+    }
+    if fs.is_file(m) {
+      txt := strings.trim(fs.read_text_bounded(dot_git, 1024) catch "")
+      if strings.starts_with(txt, "gitdir:") {
+        gd := strings.trim(txt[7..])
+        nl := strings.find_byte(gd, '\n') catch gd.len
+        gd = strings.trim(gd[..nl])
+        if gd.len > 0 {
+          if gd[0] == '/' { return gd }
+          return strings.format("{}/{}", cur, gd)
+        }
+      }
+      return ""
+    }
+    slash := strings.find_last_byte(cur, '/') catch 0
+    if slash == 0 { break }
+    cur = cur[..slash]
+  }
+  return ""
+}
+
+fn git_read_cache_key(kind: str, raw_dir: str) str in region {
+  cdir := pr_cache_canon_dir(raw_dir)
+  gdir := resolve_git_dir_fast(cdir)
+  if gdir.len == 0 {
+    return strings.format("{}:{}\t0:0\t0:0\t0:0", kind, cdir)
+  }
+  hm := fs.metadata(strings.format("{}/HEAD", gdir)) catch .{}
+  im := fs.metadata(strings.format("{}/index", gdir)) catch .{}
+  rm := fs.Metadata{}
+  head_txt := strings.trim(fs.read_text_bounded(strings.format("{}/HEAD", gdir), 256) catch "")
+  if strings.starts_with(head_txt, "ref:") {
+    ref_rel := strings.trim(head_txt[4..])
+    nl := strings.find_byte(ref_rel, '\n') catch ref_rel.len
+    ref_rel = strings.trim(ref_rel[..nl])
+    if ref_rel.len > 0 && !strings.contains(ref_rel, "..") {
+      rm = fs.metadata(strings.format("{}/{}", gdir, ref_rel)) catch .{}
+    }
+  }
+  return strings.format(
+    "{}:{}\t{}:{}\t{}:{}\t{}:{}",
+    kind,
+    cdir,
+    hm.modified_seconds,
+    hm.modified_nanoseconds,
+    im.modified_seconds,
+    im.modified_nanoseconds,
+    rm.modified_seconds,
+    rm.modified_nanoseconds,
+  )
+}
+
+fn git_read_cache_get(kind: str, raw_dir: str, force: bool) str in region {
+  if force { return "" }
+  key := git_read_cache_key(kind, raw_dir)
+  if key.len == 0 || key.len > 768 { return "" }
+  now_ms := unix_ms()
+  cap: usize = 4096
+  for _ in 0..4 {
+    buf := #alloc_many(u8, cap)
+    n: usize = 0
+    need: usize = 0
+    stale: JsonCache
+    gc := sync.acquire(&g_git_read_cache)
+    for i in 0..GitReadCacheCap {
+      ent := &gc.entries[i]
+      if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
+        fresh :=
+          ent.payload.json.len > 0 &&
+          now_ms >= ent.cached_at_ms &&
+          (now_ms - ent.cached_at_ms) < GitReadCacheTtlMs
+        if fresh {
+          if ent.payload.json.len <= buf.len {
+            n = slice.copy<u8>(buf[..ent.payload.json.len], ent.payload.json)
+          } else {
+            need = ent.payload.json.len
+          }
+        } else {
+          stale = #take(&ent.payload)
+          ent.used = false
+          ent.cached_at_ms = 0
+          ent.key_len = 0
+        }
+        break
+      }
+    }
+    sync.release(&g_git_read_cache)
+    _ = stale.json.len
+    if n > 0 { return #cast(str, buf[..n]) }
+    if need == 0 { return "" }
+    cap = need
+  }
+  return ""
+}
+
+fn git_read_cache_put(kind: str, raw_dir: str, json_text: str) {
+  if json_text.len == 0 { return }
+  region key_reg {
+    key := git_read_cache_key(kind, raw_dir)
+    if key.len == 0 || key.len > 768 { return }
+    now_ms := unix_ms()
+    next: JsonCache
+    in next.mem {
+      next.json = mem.clone(json_text)
+    }
+    old: JsonCache
+    gc := sync.acquire(&g_git_read_cache)
+    target_idx: isize = -1
+    free_idx: isize = -1
+    oldest_idx: usize = 0
+    oldest_ts: i64 = 0
+    have_oldest := false
+    for i in 0..GitReadCacheCap {
+      ent := &gc.entries[i]
+      if ent.used && ent.key_len == key.len && strings.from_bytes(ent.key_buf[..ent.key_len]) == key {
+        target_idx = #cast(isize, i)
+        break
+      }
+      if !ent.used {
+        if free_idx < 0 { free_idx = #cast(isize, i) }
+        continue
+      }
+      expired := now_ms < ent.cached_at_ms || (now_ms - ent.cached_at_ms) >= GitReadCacheTtlMs
+      if expired && free_idx < 0 {
+        free_idx = #cast(isize, i)
+      }
+      if !have_oldest || ent.cached_at_ms < oldest_ts {
+        have_oldest = true
+        oldest_ts = ent.cached_at_ms
+        oldest_idx = i
+      }
+    }
+    slot_idx: usize = oldest_idx
+    if target_idx >= 0 {
+      slot_idx = #cast(usize, target_idx)
+    } else if free_idx >= 0 {
+      slot_idx = #cast(usize, free_idx)
+    }
+    slot := &gc.entries[slot_idx]
+    if slot.used {
+      old = #take(&slot.payload)
+    }
+    slot.payload = #take(&next)
+    slot.used = true
+    slot.cached_at_ms = now_ms
+    slot.key_len = copy_fixed(slot.key_buf[..], key)
+    sync.release(&g_git_read_cache)
+    _ = old.json.len
+  }
+}
+
+fn invalidate_git_read_cache() {
+  old_payloads: [GitReadCacheCap]JsonCache
+  gc := sync.acquire(&g_git_read_cache)
+  for i in 0..GitReadCacheCap {
+    ent := &gc.entries[i]
+    if ent.used {
+      old_payloads[i] = #take(&ent.payload)
+      ent.used = false
+      ent.cached_at_ms = 0
+      ent.key_len = 0
+    }
+  }
+  sync.release(&g_git_read_cache)
+  _ = old_payloads[0].json.len
 }
 
 const PrCacheCap: usize = 32
@@ -932,6 +1154,10 @@ fn pr_cache_inspect_key(raw_dir: str, target: str) str in region {
 
 fn pr_cache_stack_key(raw_dir: str) str in region {
   return strings.format("stack:{}", pr_cache_canon_dir(raw_dir))
+}
+
+fn pr_cache_ship_key(raw_dir: str, branch: str) str in region {
+  return strings.format("ship:{}\t{}", pr_cache_canon_dir(raw_dir), strings.trim(branch))
 }
 
 fn pr_cache_get(key: str, force: bool, now_ms: i64) str in region {

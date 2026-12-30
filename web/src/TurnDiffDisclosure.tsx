@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import {
   type ParsedDiffFile,
   parseNumberedDiffLines,
@@ -12,7 +12,7 @@ export function TurnDiffDisclosure(props: {
   diff: string;
   opId?: string;
   projectFree?: boolean;
-  onRewind: (opId?: string) => void;
+  onRewind: (opId?: string) => void | Promise<void>;
   onCommit?: () => void;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenDiff?: () => void;
@@ -20,6 +20,41 @@ export function TurnDiffDisclosure(props: {
   const [open, setOpen] = createSignal(false);
   const [expandedFile, setExpandedFile] = createSignal<string | null>(null);
   const [uncappedFiles, setUncappedFiles] = createSignal<Record<string, boolean>>({});
+  const [confirmRewind, setConfirmRewind] = createSignal(false);
+  const [rewinding, setRewinding] = createSignal(false);
+  let confirmBtnRef: HTMLButtonElement | undefined;
+
+  createEffect(
+    () => confirmRewind(),
+    (active) => {
+      if (!active) return;
+      queueMicrotask(() => confirmBtnRef?.focus());
+      const timer = window.setTimeout(() => {
+        if (!rewinding()) setConfirmRewind(false);
+      }, 6500);
+      const onGlobalKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setConfirmRewind(false);
+        }
+      };
+      window.addEventListener("keydown", onGlobalKey, true);
+      onCleanup(() => {
+        window.clearTimeout(timer);
+        window.removeEventListener("keydown", onGlobalKey, true);
+      });
+    },
+  );
+
+  const runConfirmedRewind = () => {
+    if (rewinding()) return;
+    setRewinding(true);
+    void Promise.resolve(props.onRewind(props.opId)).finally(() => {
+      setRewinding(false);
+      setConfirmRewind(false);
+    });
+  };
   const parsedFiles = createMemo(() => parseUnifiedDiffFiles(props.diff));
   const stats = createMemo(() => {
     let adds = 0;
@@ -78,8 +113,8 @@ export function TurnDiffDisclosure(props: {
               </Show>
             </div>
           </Show>
-          <div class="turn-diff-acts">
-            <Show when={!props.projectFree && props.onOpenDiff}>
+          <div class={`turn-diff-acts ${confirmRewind() ? "is-confirming" : ""}`}>
+            <Show when={!confirmRewind() && !props.projectFree && props.onOpenDiff}>
               <button
                 type="button"
                 class="turn-diff-ghost-btn"
@@ -89,7 +124,7 @@ export function TurnDiffDisclosure(props: {
                 Diff ↗
               </button>
             </Show>
-            <Show when={!props.projectFree && props.onCommit}>
+            <Show when={!confirmRewind() && !props.projectFree && props.onCommit}>
               <button
                 type="button"
                 class="turn-diff-ghost-btn"
@@ -99,18 +134,63 @@ export function TurnDiffDisclosure(props: {
                 Commit
               </button>
             </Show>
-            <button
-              type="button"
-              class="turn-diff-ghost-btn"
-              title={
-                props.opId
-                  ? `Restore jj operation ${props.opId}`
-                  : "Discard working-tree edits back to HEAD"
+            <Show
+              when={confirmRewind()}
+              fallback={
+                <button
+                  type="button"
+                  class="turn-diff-ghost-btn"
+                  title={
+                    props.opId
+                      ? `Restore jj operation ${props.opId}`
+                      : "Discard working-tree edits back to HEAD"
+                  }
+                  onClick={() => setConfirmRewind(true)}
+                >
+                  {props.opId ? `↺ ${props.opId.slice(0, 6)}` : "↺ Rewind"}
+                </button>
               }
-              onClick={() => props.onRewind(props.opId)}
             >
-              {props.opId ? `↺ ${props.opId.slice(0, 6)}` : "↺ Rewind"}
-            </button>
+              <div
+                class="turn-diff-confirm"
+                role="group"
+                aria-label="Confirm rewind"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setConfirmRewind(false);
+                  }
+                }}
+                onFocusOut={(e) => {
+                  const next = e.relatedTarget as Node | null;
+                  if (!rewinding() && (!next || !e.currentTarget.contains(next))) {
+                    setConfirmRewind(false);
+                  }
+                }}
+              >
+                <span class="turn-diff-confirm-lbl">
+                  {props.opId ? `Rewind to ${props.opId.slice(0, 6)}?` : "Confirm rewind?"}
+                </span>
+                <button
+                  ref={confirmBtnRef}
+                  type="button"
+                  class="turn-diff-confirm-btn danger"
+                  disabled={rewinding()}
+                  onClick={() => runConfirmedRewind()}
+                >
+                  {rewinding() ? "Rewinding…" : "Yes, Rewind"}
+                </button>
+                <button
+                  type="button"
+                  class="turn-diff-confirm-btn"
+                  disabled={rewinding()}
+                  onClick={() => setConfirmRewind(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </Show>
           </div>
         </div>
         <Show when={open()}>

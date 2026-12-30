@@ -10,6 +10,7 @@ import {
   filterBucketRuns,
   filterDrawerRuns,
   formatAgo,
+  formatRunStatusLabel,
   isRunSettled,
   reconcileHostTerminalPanes,
 } from "./runFilters";
@@ -351,5 +352,17 @@ describe("mobile runFilters", () => {
     ];
     expect(filterBucketRuns({ runs, bucket: "settled", now }).map((r) => r.id)).toEqual(["s2", "s1"]);
     expect(filterBucketRuns({ runs, bucket: "snoozed", now }).map((r) => r.id)).toEqual(["z2", "z1"]);
+  });
+
+  test("formatRunStatusLabel humanizes snake_case status enums", () => {
+    expect(formatRunStatusLabel("waiting_approval")).toBe("Waiting approval");
+    expect(formatRunStatusLabel("rate_limited")).toBe("Rate limited");
+    expect(formatRunStatusLabel("waiting_input")).toBe("Needs input");
+    expect(formatRunStatusLabel("in_progress")).toBe("Running");
+    expect(formatRunStatusLabel("running")).toBe("Running");
+    expect(formatRunStatusLabel("completed")).toBe("Completed");
+    expect(formatRunStatusLabel("cancelled")).toBe("Stopped");
+    expect(formatRunStatusLabel("custom_new_state")).toBe("Custom new state");
+    expect(formatRunStatusLabel("")).toBe("Idle");
   });
 });

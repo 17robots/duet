@@ -17,14 +17,25 @@ export interface IncrementalSplitState {
   segments: MarkdownSegment[];
   frozenCount: number;
   frozenOffset: number;
+  frozenOrderedNum?: number;
 }
 
 interface PositionedSegment {
   seg: MarkdownSegment;
   startOffset: number;
+  orderedNumBefore: number;
 }
 
-function splitMarkdownSegmentsWithOffsets(source: string): PositionedSegment[] {
+const MAX_PROSE_SEGMENT_CHARS = 4096;
+const LIST_CONT_RE = /^(\s*(?:[-*+]|\d+\.)\s|\s{2,})/;
+const TOP_ORDERED_ITEM_RE = /^(\d+)(\.\s.*)$/;
+const TOP_UNORDERED_ITEM_RE = /^[-*+]\s/;
+const TOP_HEADING_RE = /^#{1,6}\s/;
+
+function splitMarkdownSegmentsWithOffsets(
+  source: string,
+  initialOrderedNum = 0,
+): PositionedSegment[] {
   const out: PositionedSegment[] = [];
   if (!source) return out;
 
@@ -45,26 +56,36 @@ function splitMarkdownSegmentsWithOffsets(source: string): PositionedSegment[] {
   let proseLines: string[] = [];
   let proseStarts: number[] = [];
   let i = 0;
+  let pendingInitialOrderedNum = initialOrderedNum;
 
   const flushProse = () => {
-    if (proseLines.length === 0) return;
+    if (proseLines.length === 0) {
+      pendingInitialOrderedNum = 0;
+      return;
+    }
     let chunk: string[] = [];
     let chunkStart = -1;
+    let chunkLen = 0;
+    let chunkOrderedNumBefore = 0;
     let inMathBlock = false;
+    let orderedCount = pendingInitialOrderedNum;
+    pendingInitialOrderedNum = 0;
     const emitChunk = () => {
       const joined = chunk.join("\n").trim();
       if (joined.length > 0) {
         out.push({
           seg: { kind: "markdown", text: joined },
           startOffset: chunkStart >= 0 ? chunkStart : 0,
+          orderedNumBefore: chunkOrderedNumBefore,
         });
       }
       chunk = [];
       chunkStart = -1;
+      chunkLen = 0;
     };
     for (let j = 0; j < proseLines.length; j++) {
-      const line = proseLines[j];
-      const trimmed = line.trim();
+      const rawLine = proseLines[j];
+      const trimmed = rawLine.trim();
       if (trimmed.startsWith("$$")) {
         const endsWithDouble = trimmed.length > 2 && trimmed.endsWith("$$");
         if (!endsWithDouble) {
@@ -75,20 +96,63 @@ function splitMarkdownSegmentsWithOffsets(source: string): PositionedSegment[] {
         let k = j + 1;
         while (k < proseLines.length && proseLines[k].trim().length === 0) k++;
         const nextLine = k < proseLines.length ? proseLines[k] : "";
-        const continuesList = /^(\s*(?:[-*+]|\d+\.)\s|\s{2,})/.test(nextLine);
+        const continuesList = LIST_CONT_RE.test(nextLine);
         if (!continuesList && chunk.length > 0) {
           emitChunk();
+          orderedCount = 0;
           j = k - 1;
           continue;
         }
+        if (
+          continuesList &&
+          chunk.length > 0 &&
+          chunkLen >= MAX_PROSE_SEGMENT_CHARS &&
+          (TOP_ORDERED_ITEM_RE.test(nextLine) || TOP_UNORDERED_ITEM_RE.test(nextLine))
+        ) {
+          emitChunk();
+          if (!TOP_ORDERED_ITEM_RE.test(nextLine)) {
+            orderedCount = 0;
+          }
+          j = k - 1;
+          continue;
+        }
+      }
+      if (
+        !inMathBlock &&
+        chunk.length > 0 &&
+        chunkLen >= MAX_PROSE_SEGMENT_CHARS &&
+        (TOP_ORDERED_ITEM_RE.test(rawLine) ||
+          TOP_UNORDERED_ITEM_RE.test(rawLine) ||
+          TOP_HEADING_RE.test(rawLine))
+      ) {
+        emitChunk();
       }
       if (chunk.length === 0) {
         if (trimmed.length === 0 && !inMathBlock) {
           continue;
         }
         chunkStart = proseStarts[j];
+        chunkOrderedNumBefore = orderedCount;
+      }
+      let line = rawLine;
+      if (!inMathBlock) {
+        const ordMatch = TOP_ORDERED_ITEM_RE.exec(rawLine);
+        if (ordMatch) {
+          const explicitNum = Number.parseInt(ordMatch[1], 10);
+          orderedCount = orderedCount > 0 ? orderedCount + 1 : explicitNum;
+          if (chunk.length === 0 && explicitNum !== orderedCount) {
+            line = `${orderedCount}${ordMatch[2]}`;
+          }
+        } else if (
+          trimmed.length > 0 &&
+          rawLine.charCodeAt(0) !== 32 &&
+          rawLine.charCodeAt(0) !== 9
+        ) {
+          orderedCount = 0;
+        }
       }
       chunk.push(line);
+      chunkLen += line.length + 1;
     }
     emitChunk();
     proseLines = [];
@@ -125,6 +189,7 @@ function splitMarkdownSegmentsWithOffsets(source: string): PositionedSegment[] {
       out.push({
         seg: { kind: "code", lang, text: codeLines.join("\n"), closed },
         startOffset,
+        orderedNumBefore: 0,
       });
       continue;
     }
@@ -152,6 +217,7 @@ export function splitSegmentsIncremental(
 
   let baseFrozenSegments: MarkdownSegment[] = [];
   let baseOffset = 0;
+  let baseOrderedNum = 0;
 
   if (
     prev &&
@@ -163,10 +229,11 @@ export function splitSegmentsIncremental(
   ) {
     baseFrozenSegments = prev.segments.slice(0, prev.frozenCount);
     baseOffset = prev.frozenOffset;
+    baseOrderedNum = prev.frozenOrderedNum ?? 0;
   }
 
   const tailSource = baseOffset > 0 ? source.slice(baseOffset) : source;
-  const tailPositioned = splitMarkdownSegmentsWithOffsets(tailSource);
+  const tailPositioned = splitMarkdownSegmentsWithOffsets(tailSource, baseOrderedNum);
 
   const segments: MarkdownSegment[] =
     baseFrozenSegments.length > 0
@@ -193,6 +260,7 @@ export function splitSegmentsIncremental(
   // segment has a terminated first line (so future appends can never alter the split).
   let frozenCount = baseFrozenSegments.length;
   let frozenOffset = baseOffset;
+  let frozenOrderedNum = baseOrderedNum;
   if (tailPositioned.length >= 2) {
     const lastIdx = tailPositioned.length - 1;
     const prevTail = tailPositioned[lastIdx - 1];
@@ -204,9 +272,11 @@ export function splitSegmentsIncremental(
     ) {
       frozenCount = baseFrozenSegments.length + lastIdx;
       frozenOffset = lastAbsStart;
+      frozenOrderedNum = lastTail.orderedNumBefore;
     } else if (lastIdx >= 2) {
       frozenCount = baseFrozenSegments.length + lastIdx - 1;
       frozenOffset = baseOffset + prevTail.startOffset;
+      frozenOrderedNum = prevTail.orderedNumBefore;
     }
   }
 
@@ -215,6 +285,7 @@ export function splitSegmentsIncremental(
     segments,
     frozenCount,
     frozenOffset,
+    frozenOrderedNum,
   };
 }
 

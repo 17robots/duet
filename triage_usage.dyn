@@ -1022,8 +1022,48 @@ fn usage_rate_for(model: str, provider: str, custom_prices: []const UsageCustomP
   return .{ in_r: 2.0, out_r: 8.0, cr_r: 0.2, cw_r: 2.0, known: false, is_custom: false }
 }
 
+const UsageDashCacheTtlMs: i64 = 15_000
+
+fn usage_dash_period_slot(period: str) isize {
+  if period == "24h" { return 0 }
+  if period == "7d" || period.len == 0 { return 1 }
+  if period == "30d" { return 2 }
+  return -1
+}
+
 fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
   now_ms := unix_ms()
+  slot_idx := usage_dash_period_slot(period)
+  cur_runs_gen: i64 = 0
+  cur_dash_gen: u64 = 0
+  if slot_idx >= 0 {
+    cur_runs_gen = runs_list_gen(eng)
+    cur_dash_gen = atomic.load_u64(&eng.usage_dash_gen, atomic.Acquire)
+    cap: usize = 4096
+    for _ in 0..4 {
+      buf := #alloc_many(u8, cap)
+      n: usize = 0
+      need: usize = 0
+      sync.lock(&eng.usage_dash_lock)
+      sl := &eng.usage_dash_slots[#cast(usize, slot_idx)]
+      if sl.cache.json.len > 0 &&
+        sl.runs_gen == cur_runs_gen &&
+        sl.dash_gen == cur_dash_gen &&
+        now_ms >= sl.cached_at &&
+        (now_ms - sl.cached_at) < UsageDashCacheTtlMs
+      {
+        if sl.cache.json.len <= buf.len {
+          n = slice.copy<u8>(buf[..sl.cache.json.len], sl.cache.json)
+        } else {
+          need = sl.cache.json.len
+        }
+      }
+      sync.unlock(&eng.usage_dash_lock)
+      if n > 0 { return #cast(str, buf[..n]) }
+      if need == 0 { break }
+      cap = need
+    }
+  }
   hours: i64 = 24 * 7
   bucket_ms: i64 = 86400 * 1000
   if period == "24h" {
@@ -1099,13 +1139,24 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
 
     p_runs := sq_prepare(
       eng.db,
-      `SELECT CASE WHEN r.updated_at > 0 THEN r.updated_at ELSE r.created_at END,
-              r.input_tokens, r.output_tokens, r.cost_micros,
-              COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
-              COALESCE((SELECT s.provider FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), 'unknown'),
-              COALESCE((SELECT s.model FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1), ''),
-              r.resume_at, r.rate_limit_msg
-       FROM runs r WHERE (CASE WHEN r.updated_at > 0 THEN r.updated_at ELSE r.created_at END) >= ?1 OR r.resume_at > ?2`,
+      `WITH matched_runs AS (
+         SELECT r.id,
+                CASE WHEN r.updated_at > 0 THEN r.updated_at ELSE r.created_at END AS eff_ts,
+                r.input_tokens, r.output_tokens, r.cost_micros,
+                COALESCE(r.cache_read_tokens, 0) AS cache_read_tokens,
+                COALESCE(r.cache_write_tokens, 0) AS cache_write_tokens,
+                COALESCE(r.reasoning_tokens, 0) AS reasoning_tokens,
+                r.resume_at, r.rate_limit_msg,
+                (SELECT s.rowid FROM run_steps s WHERE s.run_id = r.id ORDER BY s.seq ASC LIMIT 1) AS first_step_rowid
+         FROM runs r
+         WHERE r.updated_at >= ?1 OR (r.updated_at = 0 AND r.created_at >= ?1) OR r.resume_at > ?2
+       )
+       SELECT m.eff_ts, m.input_tokens, m.output_tokens, m.cost_micros,
+              m.cache_read_tokens, m.cache_write_tokens, m.reasoning_tokens,
+              COALESCE(s.provider, 'unknown'), COALESCE(s.model, ''),
+              m.resume_at, m.rate_limit_msg
+       FROM matched_runs m
+       LEFT JOIN run_steps s ON s.rowid = m.first_step_rowid`,
     ) catch { return `{"ok":false}` }
     s_runs := p_runs.statement
     defer sqlite.finalize(&s_runs)
@@ -1436,14 +1487,31 @@ fn build_usage_dashboard_json(eng: *Engine, period: str) str in region {
   json.array_end(&w)
 
   json.object_end(&w)
-  return json.finish(&w) catch `{"ok":false}`
+  result := json.finish(&w) catch `{"ok":false}`
+  if slot_idx >= 0 && result.len > 16 {
+    next: JsonCache
+    in next.mem {
+      next.json = mem.clone(result)
+    }
+    old: JsonCache
+    sync.lock(&eng.usage_dash_lock)
+    sl := &eng.usage_dash_slots[#cast(usize, slot_idx)]
+    old = #take(&sl.cache)
+    sl.cache = #take(&next)
+    sl.cached_at = now_ms
+    sl.runs_gen = cur_runs_gen
+    sl.dash_gen = cur_dash_gen
+    sync.unlock(&eng.usage_dash_lock)
+    _ = old.json.len
+  }
+  return result
 }
 
 fn api_usage_dashboard(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     period := qparam(request, "period", "7d")
     body := build_usage_dashboard_json(app.eng, period)
-    try http.json(response, 200, body)
+    try send_json_raw(response, 200, body)
   }
 }
 
@@ -1475,6 +1543,7 @@ fn api_usage_pricing_save(response: *http.Response, request: *const http.Request
     sqlite.run(&stmt, strings.trim(req.model_id), req.map_to, req.input_per_m, req.output_per_m, req.cache_read_per_m, req.cache_write_per_m, now) catch {}
     sqlite.finalize(&stmt)
     sqlite.checkin(&app.eng.db_gate)
+    _ = atomic.fetch_add_u64(&app.eng.usage_dash_gen, 1, atomic.AcqRel)
     try send_json_value<ApiOk>(response, 200, .{ ok: true, run_id: req.model_id })
   }
 }

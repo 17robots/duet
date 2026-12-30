@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CLEAN_SNIPPET_CACHE_MAX,
   applyBatchToDetail,
   buildCompactAnswerSummary,
   classifyRunState,
   cleanSnippet,
+  cleanSnippetCacheSize,
+  clearCleanSnippetCache,
   computeRunStatusTone,
   createCoreApi,
   createHostBoundCoreApi,
@@ -170,6 +173,54 @@ describe("@duet/core types & triage", () => {
     expect(normalizeWorkspaceSlug("  My App!! ")).toBe("my-app");
     expect(wsDigitForIndex(0, true)).toBe(0);
     expect(wsDigitForIndex(0, false)).toBe(1);
+  });
+
+  test("cleanSnippet memoizes repeated calls and enforces bounded LRU eviction", () => {
+    clearCleanSnippetCache();
+    expect(cleanSnippetCacheSize()).toBe(0);
+
+    // Empty input short-circuits without polluting the cache
+    expect(cleanSnippet("")).toBe("");
+    expect(cleanSnippetCacheSize()).toBe(0);
+
+    // Complex <file> + <duet_context> + attachment snippet produces identical output across cold & warm calls
+    const withFile =
+      '<duet_context>meta</duet_context>\n<file path="src/app.ts">\nconst x = 1;\n</file>\n' +
+      '[Attached file "notes.md" (text/markdown) saved at: /tmp/notes.md]\n' +
+      "<USER_REQUEST>  Fix   diff   scroll  </USER_REQUEST>";
+    const first = cleanSnippet(withFile);
+    expect(first).toBe("Fix diff scroll");
+    expect(cleanSnippetCacheSize()).toBe(1);
+
+    // Repeated call hits cache without growing size
+    for (let i = 0; i < 10; i++) {
+      expect(cleanSnippet(withFile)).toBe(first);
+    }
+    expect(cleanSnippetCacheSize()).toBe(1);
+
+    // Unclosed leading wrapper returns empty string and caches cleanly
+    expect(cleanSnippet("  <duet_context>truncated mid tag")).toBe("");
+    expect(cleanSnippet("  <duet_context>truncated mid tag")).toBe("");
+    expect(cleanSnippetCacheSize()).toBe(2);
+
+    // Bounded eviction: inserting > CLEAN_SNIPPET_CACHE_MAX unique inputs caps map size
+    clearCleanSnippetCache();
+    const total = CLEAN_SNIPPET_CACHE_MAX + 150;
+    for (let i = 0; i < CLEAN_SNIPPET_CACHE_MAX; i++) {
+      expect(cleanSnippet(`<file path="f${i}.ts">body</file> prompt-${i}`)).toBe(`prompt-${i}`);
+    }
+    expect(cleanSnippetCacheSize()).toBe(CLEAN_SNIPPET_CACHE_MAX);
+
+    // Promote oldest entry to MRU, then push 150 new entries -> size stays capped at CLEAN_SNIPPET_CACHE_MAX
+    expect(cleanSnippet('<file path="f0.ts">body</file> prompt-0')).toBe("prompt-0");
+    for (let i = CLEAN_SNIPPET_CACHE_MAX; i < total; i++) {
+      expect(cleanSnippet(`<file path="f${i}.ts">body</file> prompt-${i}`)).toBe(`prompt-${i}`);
+    }
+    expect(cleanSnippetCacheSize()).toBe(CLEAN_SNIPPET_CACHE_MAX);
+    // Re-querying evicted and retained entries still yields exact output
+    expect(cleanSnippet('<file path="f0.ts">body</file> prompt-0')).toBe("prompt-0");
+    expect(cleanSnippet('<file path="f1.ts">body</file> prompt-1')).toBe("prompt-1");
+    expect(cleanSnippetCacheSize()).toBe(CLEAN_SNIPPET_CACHE_MAX);
   });
 });
 

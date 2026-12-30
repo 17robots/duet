@@ -345,7 +345,7 @@ export interface ThreadPaneProps {
     model: string;
     useWorktree: boolean;
   }) => void;
-  onRewind: (opId?: string) => void;
+  onRewind: (opId?: string) => void | Promise<void>;
   onResumeRun: (provider?: string, model?: string) => void;
   onRefreshDetail?: () => void;
   onSyncRun?: () => Promise<void> | void;
@@ -668,8 +668,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [stashOpen, setStashOpen] = createSignal(false);
   const [ghostSuggestion, setGhostSuggestion] = createSignal("");
   const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
-    loadAppearance().followUpMode === "queue" ? "queue" : "steer",
+    loadAppearance().followUpMode === "steer" ? "steer" : "queue",
   );
+  let submitComposer: (() => void) | null = null;
   createEffect(
     () => true,
     () => {
@@ -1165,6 +1166,13 @@ export function ThreadPane(props: ThreadPaneProps) {
     },
   );
   const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
+  const [moreMenuExpanded, setMoreMenuExpanded] = createSignal(false);
+  createEffect(
+    () => moreMenuOpen(),
+    (open) => {
+      if (!open && moreMenuExpanded()) setMoreMenuExpanded(false);
+    },
+  );
   const [settleOpen, setSettleOpen] = createSignal(false);
   const [settleInfo, setSettleInfo] = createSignal<SettleInfoResponse | null>(null);
   const [settleNote, setSettleNote] = createSignal("");
@@ -3685,10 +3693,10 @@ export function ThreadPane(props: ThreadPaneProps) {
             const curWs = () => run().workspace || "main";
             const otherWorkspaces = () => (props.workspaces ?? []).filter((w) => w !== curWs());
             const fullTip = () => {
-              if (isHome()) return "Home · no project bound — click to move to a project";
+              if (isHome()) return "Home · no workspace bound — click to move to a workspace";
               const d = rawDir();
               return d && d !== "."
-                ? `Project: ${d} (/${curWs()}) — click for Files or Move`
+                ? `Workspace: ${d} (/${curWs()}) — click for Files or Move`
                 : `Workspace /${curWs()} — click for Files or Move`;
             };
             return (
@@ -4295,6 +4303,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   class="glass-menu thread-more-menu"
                   onMouseDown={(e) => e.stopPropagation()}
                 >
+                  {/* Primary daily actions (8 concise, non-overlapping items) */}
                   <button
                     type="button"
                     class="menu-row"
@@ -4318,18 +4327,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <span class="menu-row-label">{settlingBusy() ? "Finishing…" : "Mark Done"}</span>
                     <kbd>{formatChord(props.keybinds?.settleFocused || "Alt+Shift+S")}</kbd>
                   </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void openSettlePopover();
-                    }}
-                  >
-                    <span class="menu-glyph">✓</span>
-                    <span class="menu-row-label">Done with note / commit…</span>
-                    <kbd>/settle</kbd>
-                  </button>
                   <Show when={props.onSnoozeRun}>
                     <button
                       type="button"
@@ -4344,124 +4341,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <kbd>{formatChord(props.keybinds?.snoozeFocused || "Alt+Z")}</kbd>
                     </button>
                   </Show>
-                  <div class="menu-sep" />
-                  <Show when={props.onToggleInfoDrawer}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onToggleInfoDrawer?.();
-                      }}
-                    >
-                      <span class="menu-glyph">ⓘ</span>
-                      <span class="menu-row-label">Thread Info</span>
-                      <kbd>{formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}</kbd>
-                    </button>
-                  </Show>
-                  <Show when={hasOutlineContent()}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        setOutlineOpen(true);
-                      }}
-                    >
-                      <span class="menu-glyph">↕</span>
-                      <span class="menu-row-label">
-                        {totalOutlineHeadings() > 0
-                          ? `Contents & turns (${steps().length}t · ${totalOutlineHeadings()}§)`
-                          : `Jump to turn (${steps().length})`}
-                      </span>
-                    </button>
-                  </Show>
-                  <Show when={threadUsage().totalTok > 0}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        setThreadUsageOpen(true);
-                        props.onRefreshUsage?.();
-                      }}
-                    >
-                      <span class="menu-glyph">%</span>
-                      <span class="menu-row-label">
-                        Context &amp; Usage{contextBudget().used > 0 ? ` (${contextBudget().pct}%)` : ""}
-                      </span>
-                    </button>
-                  </Show>
-                  <Show when={!props.projectFree && projCtx()?.verify_cmd}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      disabled={verifyBusy()}
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        void runVerifyCheck();
-                      }}
-                    >
-                      <IconCheck size={13} />
-                      <span class="menu-row-label">
-                        {verifyBusy() ? "Running verify…" : "Run verify check"}
-                      </span>
-                      <kbd>/verify</kbd>
-                    </button>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        const active = (run().verify_loop_max ?? 0) > 0;
-                        const nextMax = active ? 0 : 4;
-                        void api
-                          .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
-                          .then(() => {
-                            props.onNotify?.(
-                              active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
-                            );
-                            props.onRefreshDetail?.();
-                          })
-                          .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
-                      }}
-                    >
-                      <span class="menu-glyph">↻</span>
-                      <span class="menu-row-label">
-                        {(run().verify_loop_max ?? 0) > 0 ? "Disable verify loop" : "Loop until green (4×)"}
-                      </span>
-                      <kbd>/loop</kbd>
-                    </button>
-                  </Show>
-                  <Show when={composerText().trim().length > 0}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        stashCurrentDraft();
-                      }}
-                    >
-                      <span class="menu-glyph">⊡</span>
-                      <span class="menu-row-label">Stash current draft</span>
-                    </button>
-                  </Show>
-                  <Show when={canLiveSync() && props.onSyncRun}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      disabled={syncingNow()}
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        if (syncingNow()) return;
-                        setSyncingNow(true);
-                        void Promise.resolve(props.onSyncRun?.()).finally(() => setSyncingNow(false));
-                      }}
-                    >
-                      <span class="menu-glyph">↻</span>
-                      <span class="menu-row-label">Sync from {sourceAppTag()}</span>
-                    </button>
-                  </Show>
                   <Show when={!props.projectFree}>
                     <button
                       type="button"
@@ -4473,212 +4352,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <kbd>/ship</kbd>
                     </button>
                   </Show>
-                  <Show when={props.onToggleMute}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onToggleMute?.();
-                      }}
-                    >
-                      {props.muted ? <IconBell size={13} /> : <IconBellOff size={13} />}
-                      <span class="menu-row-label">
-                        {props.muted ? "Unmute notifications" : "Mute notifications"}
-                      </span>
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      props.onSpawnSideChat();
-                    }}
-                  >
-                    <IconBranch size={13} />
-                    <span class="menu-row-label">Open Side Chat</span>
-                    <kbd>{formatChord(props.keybinds?.sideChat || "Alt+S")}</kbd>
-                  </button>
-                  <Show when={props.onCollapseColumn}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onCollapseColumn?.();
-                      }}
-                    >
-                      <span class="menu-glyph">⇥</span>
-                      <span class="menu-row-label">Minimize column</span>
-                      <kbd>{formatChord(props.keybinds?.toggleCollapse || "Alt+M")}</kbd>
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      props.onUpdateMeta({ pinned: !run().pinned });
-                    }}
-                  >
-                    <IconStar size={13} filled={Boolean(run().pinned)} />
-                    <span class="menu-row-label">{run().pinned ? "Unpin thread" : "Pin thread"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      startEditingTitle();
-                    }}
-                  >
-                    <IconEdit size={13} />
-                    <span class="menu-row-label">Rename title</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    disabled={regeneratingTitle()}
-                    onClick={() => {
-                      if (regeneratingTitle()) return;
-                      setMoreMenuOpen(false);
-                      setRegeneratingTitle(true);
-                      void api
-                        .regenerateTitle(run().id)
-                        .then((res) => {
-                          if (res.ok) {
-                            props.onRefreshDetail?.();
-                            props.onRefreshRuns?.();
-                            props.onNotify?.(
-                              res.title ? `Renamed to "${res.title}"` : "Title regenerated",
-                            );
-                          }
-                        })
-                        .catch((err) =>
-                          props.onNotify?.(err instanceof Error ? err.message : "Regenerate title failed"),
-                        )
-                        .finally(() => setRegeneratingTitle(false));
-                    }}
-                  >
-                    <IconSparkles size={13} />
-                    <span class="menu-row-label">
-                      {regeneratingTitle() ? "Regenerating title…" : "Regenerate title"}
-                    </span>
-                  </button>
-                  <Show when={!props.projectFree && Boolean(run().worktree_path || run().cwd)}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        const dir = run().worktree_path || run().cwd || ".";
-                        void api
-                          .editorsOpen(dir)
-                          .then((res) => {
-                            if (res.ok) {
-                              props.onNotify?.(
-                                res.editor ? `Opened in ${res.editor}` : "Opened in Editor",
-                              );
-                            } else {
-                              props.onNotify?.(res.error || "Could not open editor");
-                            }
-                          })
-                          .catch((err) =>
-                            props.onNotify?.(err instanceof Error ? err.message : "Open in Editor failed"),
-                          );
-                      }}
-                    >
-                      <IconFolder size={13} />
-                      <span class="menu-row-label">Open in Editor</span>
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      if (props.onOpenGuestShare) {
-                        props.onOpenGuestShare(run().id, displayTitle());
-                      } else {
-                        void api
-                          .guestShareCreate(run().id, displayTitle())
-                          .then((res) => {
-                            if (res.ok && res.url_path) {
-                              const fullUrl = `${window.location.origin}${res.url_path}`;
-                              void copyTextToClipboard(fullUrl);
-                              props.onNotify?.("Guest share link copied to clipboard");
-                            }
-                          })
-                          .catch((err) =>
-                            props.onNotify?.(err instanceof Error ? err.message : "Guest share failed"),
-                          );
-                      }
-                    }}
-                  >
-                    <IconLink size={13} />
-                    <span class="menu-row-label">Share with guest…</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      if (props.onMarkUnread) {
-                        props.onMarkUnread(run().id);
-                      } else {
-                        window.dispatchEvent(
-                          new CustomEvent("duet:mark-unread", { detail: { runId: run().id } }),
-                        );
-                        props.onNotify?.("Marked thread unread");
-                      }
-                    }}
-                  >
-                    <span class="t-dot ok" />
-                    <span class="menu-row-label">Mark unread</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      window.open(
-                        `/?popout=${encodeURIComponent(run().id)}`,
-                        "_blank",
-                        "width=920,height=840,noopener,noreferrer",
-                      );
-                    }}
-                  >
-                    <span class="menu-glyph">↗</span>
-                    <span class="menu-row-label">Pop out window</span>
-                  </button>
                   <div class="menu-sep" />
-                  <Show when={props.onToggleAutoTileWorkers}>
-                    <button
-                      type="button"
-                      class="menu-row"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        props.onToggleAutoTileWorkers?.();
-                      }}
-                    >
-                      <span class="menu-glyph">{props.autoTileWorkers ? "✓" : "⊟"}</span>
-                      <span class="menu-row-label">Auto-tile worker columns</span>
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setBoardOpen((v) => !v);
-                    }}
-                  >
-                    <IconSparkles size={13} />
-                    <span class="menu-row-label">
-                      Blackboard &amp; Memory{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
-                    </span>
-                  </button>
                   <button
                     type="button"
                     class="menu-row"
@@ -4697,26 +4371,53 @@ export function ThreadPane(props: ThreadPaneProps) {
                     class="menu-row"
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      props.onForkRun();
+                      props.onSpawnSideChat();
                     }}
                   >
                     <IconBranch size={13} />
-                    <span class="menu-row-label">Fork thread</span>
-                    <kbd>/fork</kbd>
+                    <span class="menu-row-label">Open Side Chat</span>
+                    <kbd>{formatChord(props.keybinds?.sideChat || "Alt+S")}</kbd>
                   </button>
                   <button
                     type="button"
                     class="menu-row"
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      props.onCompactRun();
+                      startEditingTitle();
                     }}
                   >
-                    <span class="menu-glyph">⇳</span>
-                    <span class="menu-row-label">Compact context</span>
-                    <kbd>/compact</kbd>
+                    <IconEdit size={13} />
+                    <span class="menu-row-label">Rename title</span>
                   </button>
-                  <Show when={props.onCopyRun}>
+                  <button
+                    type="button"
+                    class="menu-row"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      props.onUpdateMeta({ pinned: !run().pinned });
+                    }}
+                  >
+                    <IconStar size={13} filled={Boolean(run().pinned)} />
+                    <span class="menu-row-label">{run().pinned ? "Unpin thread" : "Pin thread"}</span>
+                  </button>
+                  <Show
+                    when={props.onCopyRun}
+                    fallback={
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void copyTextToClipboard(buildTurnLink(run().id)).then((ok) => {
+                            if (ok) props.onNotify?.("Copied thread link");
+                          });
+                        }}
+                      >
+                        <IconLink size={13} />
+                        <span class="menu-row-label">Copy thread link</span>
+                      </button>
+                    }
+                  >
                     <button
                       type="button"
                       class="menu-row"
@@ -4730,52 +4431,404 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <kbd>/copy</kbd>
                     </button>
                   </Show>
+
+                  <div class="menu-sep" />
                   <button
                     type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void copyTextToClipboard(buildTurnLink(run().id)).then((ok) => {
-                        if (ok) props.onNotify?.("Copied thread link");
-                      });
+                    class={`menu-row menu-more-toggle ${moreMenuExpanded() ? "is-open" : ""}`}
+                    aria-expanded={moreMenuExpanded() ? "true" : "false"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMoreMenuExpanded((v) => !v);
                     }}
                   >
-                    <IconLink size={13} />
-                    <span class="menu-row-label">Copy thread link</span>
+                    <span class="menu-glyph">{moreMenuExpanded() ? "▾" : "▸"}</span>
+                    <span class="menu-row-label">More actions</span>
                   </button>
-                  <button
-                    type="button"
-                    class="menu-row"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      props.onExportRun();
-                    }}
-                  >
-                    <span class="menu-glyph">↓</span>
-                    <span class="menu-row-label">Export Markdown</span>
-                    <kbd>.md</kbd>
-                  </button>
-                  <Show when={(props.remoteConnections?.length ?? 0) > 0}>
-                    <div class="menu-sep" />
-                    <div class="menu-section-label">Hand Off to Remote</div>
-                    <For each={props.remoteConnections!}>
-                      {(rc) => (
+
+                  <Show when={moreMenuExpanded()}>
+                    <div class="menu-more-group">
+                      <div class="menu-section-label">Session &amp; Navigation</div>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void openSettlePopover();
+                        }}
+                      >
+                        <span class="menu-glyph">✓</span>
+                        <span class="menu-row-label">Mark Done with note / commit…</span>
+                        <kbd>/done</kbd>
+                      </button>
+                      <Show when={props.onToggleInfoDrawer}>
                         <button
                           type="button"
                           class="menu-row"
                           onClick={() => {
                             setMoreMenuOpen(false);
-                            props.onHandoffRun(rc.id);
+                            props.onToggleInfoDrawer?.();
                           }}
                         >
-                          <span class="t-dot ok" />
-                          <span class="menu-row-label">{rc.name}</span>
-                          <span class="menu-row-path">
-                            {rc.endpoint ? "peer" : "ssh"}
+                          <span class="menu-glyph">ⓘ</span>
+                          <span class="menu-row-label">Thread Info</span>
+                          <kbd>{formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}</kbd>
+                        </button>
+                      </Show>
+                      <Show when={hasOutlineContent()}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setOutlineOpen(true);
+                          }}
+                        >
+                          <span class="menu-glyph">↕</span>
+                          <span class="menu-row-label">
+                            {totalOutlineHeadings() > 0
+                              ? `Contents & turns (${steps().length}t · ${totalOutlineHeadings()}§)`
+                              : `Jump to turn (${steps().length})`}
                           </span>
                         </button>
-                      )}
-                    </For>
+                      </Show>
+                      <Show when={threadUsage().totalTok > 0}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setThreadUsageOpen(true);
+                            props.onRefreshUsage?.();
+                          }}
+                        >
+                          <span class="menu-glyph">%</span>
+                          <span class="menu-row-label">
+                            Context &amp; Usage{contextBudget().used > 0 ? ` (${contextBudget().pct}%)` : ""}
+                          </span>
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onForkRun();
+                        }}
+                      >
+                        <IconBranch size={13} />
+                        <span class="menu-row-label">Fork thread</span>
+                        <kbd>/fork</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onCompactRun();
+                        }}
+                      >
+                        <span class="menu-glyph">⇳</span>
+                        <span class="menu-row-label">Compact context</span>
+                        <kbd>/compact</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        disabled={regeneratingTitle()}
+                        onClick={() => {
+                          if (regeneratingTitle()) return;
+                          setMoreMenuOpen(false);
+                          setRegeneratingTitle(true);
+                          void api
+                            .regenerateTitle(run().id)
+                            .then((res) => {
+                              if (res.ok) {
+                                props.onRefreshDetail?.();
+                                props.onRefreshRuns?.();
+                                props.onNotify?.(
+                                  res.title ? `Renamed to "${res.title}"` : "Title regenerated",
+                                );
+                              }
+                            })
+                            .catch((err) =>
+                              props.onNotify?.(err instanceof Error ? err.message : "Regenerate title failed"),
+                            )
+                            .finally(() => setRegeneratingTitle(false));
+                        }}
+                      >
+                        <IconSparkles size={13} />
+                        <span class="menu-row-label">
+                          {regeneratingTitle() ? "Regenerating title…" : "Regenerate title"}
+                        </span>
+                      </button>
+                      <Show when={composerText().trim().length > 0}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            stashCurrentDraft();
+                          }}
+                        >
+                          <span class="menu-glyph">⊡</span>
+                          <span class="menu-row-label">Stash current draft</span>
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          if (props.onMarkUnread) {
+                            props.onMarkUnread(run().id);
+                          } else {
+                            window.dispatchEvent(
+                              new CustomEvent("duet:mark-unread", { detail: { runId: run().id } }),
+                            );
+                            props.onNotify?.("Marked thread unread");
+                          }
+                        }}
+                      >
+                        <span class="t-dot ok" />
+                        <span class="menu-row-label">Mark unread</span>
+                      </button>
+                      <Show when={props.onToggleMute}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            props.onToggleMute?.();
+                          }}
+                        >
+                          {props.muted ? <IconBell size={13} /> : <IconBellOff size={13} />}
+                          <span class="menu-row-label">
+                            {props.muted ? "Unmute notifications" : "Mute notifications"}
+                          </span>
+                        </button>
+                      </Show>
+
+                      <div class="menu-sep" />
+                      <div class="menu-section-label">Workspace &amp; Tools</div>
+                      <Show when={!props.projectFree && projCtx()?.verify_cmd}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          disabled={verifyBusy()}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void runVerifyCheck();
+                          }}
+                        >
+                          <IconCheck size={13} />
+                          <span class="menu-row-label">
+                            {verifyBusy() ? "Running verify…" : "Run verify check"}
+                          </span>
+                          <kbd>/verify</kbd>
+                        </button>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            const active = (run().verify_loop_max ?? 0) > 0;
+                            const nextMax = active ? 0 : 4;
+                            void api
+                              .setRunLoop(run().id, nextMax, active ? "" : run().verify_loop_cmd || "")
+                              .then(() => {
+                                props.onNotify?.(
+                                  active ? "Verify loop disarmed" : "↻ Loop until green armed (4 rounds)",
+                                );
+                                props.onRefreshDetail?.();
+                              })
+                              .catch((e) => props.onNotify?.(`Loop toggle failed: ${String(e)}`));
+                          }}
+                        >
+                          <span class="menu-glyph">↻</span>
+                          <span class="menu-row-label">
+                            {(run().verify_loop_max ?? 0) > 0 ? "Disable verify loop" : "Loop until green (4×)"}
+                          </span>
+                          <kbd>/loop</kbd>
+                        </button>
+                      </Show>
+                      <Show when={canLiveSync() && props.onSyncRun}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          disabled={syncingNow()}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            if (syncingNow()) return;
+                            setSyncingNow(true);
+                            void Promise.resolve(props.onSyncRun?.()).finally(() => setSyncingNow(false));
+                          }}
+                        >
+                          <span class="menu-glyph">↻</span>
+                          <span class="menu-row-label">Sync from {sourceAppTag()}</span>
+                        </button>
+                      </Show>
+                      <Show when={!props.projectFree && Boolean(run().worktree_path || run().cwd)}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            const dir = run().worktree_path || run().cwd || ".";
+                            void api
+                              .editorsOpen(dir)
+                              .then((res) => {
+                                if (res.ok) {
+                                  props.onNotify?.(
+                                    res.editor ? `Opened in ${res.editor}` : "Opened in Editor",
+                                  );
+                                } else {
+                                  props.onNotify?.(res.error || "Could not open editor");
+                                }
+                              })
+                              .catch((err) =>
+                                props.onNotify?.(err instanceof Error ? err.message : "Open in Editor failed"),
+                              );
+                          }}
+                        >
+                          <IconFolder size={13} />
+                          <span class="menu-row-label">Open in Editor</span>
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setBoardOpen((v) => !v);
+                        }}
+                      >
+                        <IconSparkles size={13} />
+                        <span class="menu-row-label">
+                          Blackboard &amp; Memory{boardNotes().length > 0 ? ` (${boardNotes().length})` : ""}
+                        </span>
+                      </button>
+                      <Show when={props.onCollapseColumn}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            props.onCollapseColumn?.();
+                          }}
+                        >
+                          <span class="menu-glyph">⇥</span>
+                          <span class="menu-row-label">Minimize column</span>
+                          <kbd>{formatChord(props.keybinds?.toggleCollapse || "Alt+M")}</kbd>
+                        </button>
+                      </Show>
+                      <Show when={props.onToggleAutoTileWorkers}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            props.onToggleAutoTileWorkers?.();
+                          }}
+                        >
+                          <span class="menu-glyph">{props.autoTileWorkers ? "✓" : "⊟"}</span>
+                          <span class="menu-row-label">Auto-tile worker columns</span>
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          window.open(
+                            `/?popout=${encodeURIComponent(run().id)}`,
+                            "_blank",
+                            "width=920,height=840,noopener,noreferrer",
+                          );
+                        }}
+                      >
+                        <span class="menu-glyph">↗</span>
+                        <span class="menu-row-label">Pop out window</span>
+                      </button>
+
+                      <div class="menu-sep" />
+                      <div class="menu-section-label">Share &amp; Export</div>
+                      <Show when={props.onCopyRun}>
+                        <button
+                          type="button"
+                          class="menu-row"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void copyTextToClipboard(buildTurnLink(run().id)).then((ok) => {
+                              if (ok) props.onNotify?.("Copied thread link");
+                            });
+                          }}
+                        >
+                          <IconLink size={13} />
+                          <span class="menu-row-label">Copy thread link</span>
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          if (props.onOpenGuestShare) {
+                            props.onOpenGuestShare(run().id, displayTitle());
+                          } else {
+                            void api
+                              .guestShareCreate(run().id, displayTitle())
+                              .then((res) => {
+                                if (res.ok && res.url_path) {
+                                  const fullUrl = `${window.location.origin}${res.url_path}`;
+                                  void copyTextToClipboard(fullUrl);
+                                  props.onNotify?.("Guest share link copied to clipboard");
+                                }
+                              })
+                              .catch((err) =>
+                                props.onNotify?.(err instanceof Error ? err.message : "Guest share failed"),
+                              );
+                          }
+                        }}
+                      >
+                        <IconLink size={13} />
+                        <span class="menu-row-label">Share with guest…</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="menu-row"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          props.onExportRun();
+                        }}
+                      >
+                        <span class="menu-glyph">↓</span>
+                        <span class="menu-row-label">Export Markdown</span>
+                        <kbd>.md</kbd>
+                      </button>
+                      <Show when={(props.remoteConnections?.length ?? 0) > 0}>
+                        <div class="menu-sep" />
+                        <div class="menu-section-label">Hand Off to Remote</div>
+                        <For each={props.remoteConnections!}>
+                          {(rc) => (
+                            <button
+                              type="button"
+                              class="menu-row"
+                              onClick={() => {
+                                setMoreMenuOpen(false);
+                                props.onHandoffRun(rc.id);
+                              }}
+                            >
+                              <span class="t-dot ok" />
+                              <span class="menu-row-label">{rc.name}</span>
+                              <span class="menu-row-path">
+                                {rc.endpoint ? "peer" : "ssh"}
+                              </span>
+                            </button>
+                          )}
+                        </For>
+                      </Show>
+                    </div>
                   </Show>
                 </div>
               </Show>
@@ -4891,6 +4944,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           notes={boardNotes()}
           onNotesChange={(next) => setBoardNotes(next)}
           onClose={() => setBoardOpen(false)}
+          onNotify={props.onNotify}
         />
       </Show>
 
@@ -6810,7 +6864,8 @@ export function ThreadPane(props: ThreadPaneProps) {
             class="tp-composer"
             onSubmit={(e) => {
               e.preventDefault();
-              handleSend();
+              if (submitComposer) submitComposer();
+              else handleSend();
             }}
           >
             <MentionComposer
@@ -6823,8 +6878,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               placeholder={
                 run().external_ref?.startsWith("t3code:")
                   ? "Reply locally…"
-                  : run().status === "running"
-                    ? "Follow up…"
+                  : isActiveRun()
+                    ? followUpMode() === "steer"
+                      ? "Interrupt & steer…"
+                      : "Queue follow-up…"
                     : "Ask anything…"
               }
               value={composerText()}
@@ -6845,7 +6902,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   setDelegateOpen(true);
                   return;
                 }
-                if (cmd === "settle") {
+                if (cmd === "done" || cmd === "settle") {
                   if (arg.trim()) setSettleNote(arg.trim());
                   void openSettlePopover();
                   return;
@@ -6903,6 +6960,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                 props.onBuiltinCommand(cmd, arg);
               }}
               onSubmit={handleSend}
+              submitRef={(fn) => {
+                submitComposer = fn;
+              }}
             />
             <div class="tp-composer-foot">
               <ModelPicker
@@ -6947,7 +7007,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   <span>↻ {run().verify_loop_max}</span>
                 </button>
               </Show>
-              <Show when={isActiveRun() && (composerText().trim().length > 0 || composerTags().length > 0)}>
+              <Show when={isActiveRun()}>
                 <button
                   type="button"
                   class={`composer-pill quiet ${followUpMode() === "steer" ? "tinted" : ""}`}
@@ -6998,7 +7058,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }}
                 onAutoSend={(txt) => {
                   setComposerText((prev) => (prev.trim() ? `${prev.trim()} ${txt}` : txt));
-                  queueMicrotask(() => void handleSend());
+                  queueMicrotask(() => {
+                    if (submitComposer) submitComposer();
+                    else void handleSend();
+                  });
                 }}
                 onStatusChange={(st) => setVoiceInterim(st.interim)}
                 onError={(msg) => props.onNotify?.(msg)}

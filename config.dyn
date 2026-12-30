@@ -610,6 +610,10 @@ fn provider_login_cmd(kind: str, bin_path: str, cmd_in: str) str in region {
 }
 
 fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
+  return detect_providers_with_engine(cfg, nil)
+}
+
+fn detect_providers_with_engine(cfg: *const DuetConfig, eng: *Engine) []ProviderStatus in region out_reg {
   out := #alloc_many(ProviderStatus, cfg.providers.len)
   for item, i in cfg.providers {
     region scratch {
@@ -636,7 +640,7 @@ fn detect_providers(cfg: *const DuetConfig) []ProviderStatus in region out_reg {
             "pi-cli" => { probe_id = "pi" }
             _ => {}
           }
-          probe := check_tool_auth(probe_id, found.len > 0, found)
+          probe := check_tool_auth_with_engine(eng, probe_id, found.len > 0, found)
           auth_status = probe.status
           if found.len > 0 {
             available = true

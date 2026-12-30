@@ -28,6 +28,7 @@ export type BuiltinSlashCommand =
   | "delegate"
   | "verify"
   | "loop"
+  | "done"
   | "settle"
   | "compact"
   | "ship"
@@ -53,8 +54,9 @@ export interface BuiltinCommandDef {
 }
 
 export const BUILTIN_COMMANDS: BuiltinCommandDef[] = [
-  { id: "settle", name: "settle", desc: "Settle this thread, optionally commit & clean up worktree" },
-  { id: "verify", name: "verify", desc: "Run the project's verification command (tests / checks)" },
+  { id: "done", name: "done", desc: "Mark this thread Done, optionally commit & clean up worktree" },
+  { id: "settle", name: "settle", desc: "Alias for /done — mark this thread Done" },
+  { id: "verify", name: "verify", desc: "Run the workspace's verification command (tests / checks)" },
   { id: "loop", name: "loop", desc: "Loop until verify/tests pass — /loop [rounds] [cmd] (or /loop 0 to disable)" },
   { id: "ship", name: "ship", desc: "Commit changes or open a GitHub Pull Request" },
   { id: "compact", name: "compact", desc: "Compact earlier turns into a concise context summary" },
@@ -426,6 +428,34 @@ export interface MentionComposerProps {
   onTagsChange: (tags: ContextTag[]) => void;
   onBuiltinCommand?: (cmd: BuiltinSlashCommand, arg: string) => void;
   onSubmit: () => void;
+  submitRef?: (submit: () => void) => void;
+}
+
+export type ComposerSlashAction =
+  | { kind: "builtin"; cmd: BuiltinSlashCommand; arg: string }
+  | { kind: "snippet"; expandedText: string };
+
+export function resolveComposerSlashAction(
+  rawValue: string,
+  snippets: readonly PromptSnippet[],
+): ComposerSlashAction | null {
+  const trimmed = rawValue.trim();
+  const m = trimmed.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return null;
+  const key = m[1].toLowerCase();
+  const arg = (m[2] ?? "").trim();
+  const cmdId = BUILTIN_MAP.get(key);
+  if (cmdId) {
+    return { kind: "builtin", cmd: cmdId, arg };
+  }
+  const sn = snippets.find((s) => s.name.toLowerCase() === key);
+  if (sn) {
+    return {
+      kind: "snippet",
+      expandedText: arg ? `${sn.body}\n\n${arg}` : sn.body,
+    };
+  }
+  return null;
 }
 
 function escapeComposerHtml(s: string): string {
@@ -1104,34 +1134,29 @@ export function MentionComposer(props: MentionComposerProps) {
   });
 
   const executeOrSubmit = () => {
-    const trimmed = props.value.trim();
-    const m = trimmed.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
-    if (m) {
-      const cmdId = BUILTIN_MAP.get(m[1].toLowerCase());
-      if (cmdId) {
-        const arg = (m[2] ?? "").trim();
-        if (cmdId === "clear") {
-          props.onValueChange("");
-          props.onTagsChange([]);
-          setTrigger(null);
-          return;
-        }
+    const action = resolveComposerSlashAction(props.value, snippets());
+    if (action?.kind === "builtin") {
+      if (action.cmd === "clear") {
         props.onValueChange("");
+        props.onTagsChange([]);
         setTrigger(null);
-        props.onBuiltinCommand?.(cmdId, arg);
         return;
       }
-      const sn = snippets().find((s) => s.name.toLowerCase() === m[1].toLowerCase());
-      if (sn) {
-        const extra = (m[2] ?? "").trim();
-        props.onValueChange(extra ? `${sn.body}\n\n${extra}` : sn.body);
-        setTrigger(null);
-        queueMicrotask(() => props.onSubmit());
-        return;
-      }
+      props.onValueChange("");
+      setTrigger(null);
+      props.onBuiltinCommand?.(action.cmd, action.arg);
+      return;
+    }
+    if (action?.kind === "snippet") {
+      props.onValueChange(action.expandedText);
+      setTrigger(null);
+      queueMicrotask(() => props.onSubmit());
+      return;
     }
     props.onSubmit();
   };
+
+  props.submitRef?.(executeOrSubmit);
 
   const pickItem = (item: MentionItem) => {
     const tr = trigger();

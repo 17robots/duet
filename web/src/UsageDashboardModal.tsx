@@ -9,13 +9,11 @@ export interface UsageDashboardModalProps {
   open: boolean;
   onClose: () => void;
   providers: ProviderStatus[];
-  onSelectFallbackModel?: (model: string) => void;
   onToast?: (msg: string) => void;
 }
 
 const CONSENT_KEY = "duet.usageConsent.v1";
 const SHOW_LEFT_KEY = "duet.usageShowLeft.v1";
-const FALLBACK_MODEL_KEY = "duet.fallbackModel.v1";
 
 interface UsageConsentState {
   acknowledged: boolean;
@@ -54,14 +52,6 @@ function loadShowLeft(): boolean {
     return localStorage.getItem(SHOW_LEFT_KEY) === "1";
   } catch {
     return false;
-  }
-}
-
-function loadFallbackModel(): string {
-  try {
-    return localStorage.getItem(FALLBACK_MODEL_KEY) || "";
-  } catch {
-    return "";
   }
 }
 
@@ -137,7 +127,6 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
   const [consent, setConsent] = createSignal<UsageConsentState>(loadConsent());
   const [consentOpen, setConsentOpen] = createSignal(!loadConsent().acknowledged);
   const [showLeft, setShowLeft] = createSignal<boolean>(loadShowLeft());
-  const [fallbackModel, setFallbackModel] = createSignal<string>(loadFallbackModel());
   const [nowMs, setNowMs] = createSignal<number>(Date.now());
   const [hoveredIdx, setHoveredIdx] = createSignal<number | null>(null);
 
@@ -188,21 +177,6 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
       localStorage.setItem(SHOW_LEFT_KEY, val ? "1" : "0");
     } catch {
       // ignore
-    }
-  };
-
-  const handleFallbackChange = (val: string) => {
-    setFallbackModel(val);
-    try {
-      localStorage.setItem(FALLBACK_MODEL_KEY, val);
-    } catch {
-      // ignore
-    }
-    props.onSelectFallbackModel?.(val);
-    if (val) {
-      props.onToast?.(`Auto-fallback model set to ${val}`);
-    } else {
-      props.onToast?.("Auto-fallback model disabled");
     }
   };
 
@@ -284,32 +258,6 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
       setSavingPrice(false);
     }
   };
-
-  const fallbackOptions = createMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ value: string; label: string }> = [];
-    for (const p of props.providers) {
-      if (p.model && !seen.has(p.model)) {
-        seen.add(p.model);
-        list.push({ value: p.model, label: `${p.label} · ${p.model}` });
-      }
-    }
-    const defaults = [
-      "claude-sonnet-4-5",
-      "claude-haiku-4-5",
-      "gpt-5.2-codex",
-      "gpt-4.1-mini",
-      "gemini-2.5-pro",
-      "gemini-2.5-flash",
-    ];
-    for (const m of defaults) {
-      if (!seen.has(m)) {
-        seen.add(m);
-        list.push({ value: m, label: m });
-      }
-    }
-    return list;
-  });
 
   const visibleQuotas = createMemo(() => {
     const all = data()?.quotas ?? [];
@@ -555,29 +503,13 @@ export function UsageDashboardModal(props: UsageDashboardModalProps) {
               </div>
             </Show>
 
-            {/* Subscription Rate-Limits & Quotas + Auto-Fallback */}
+            {/* Subscription Rate-Limits & Quotas */}
             <div style="display:flex;flex-direction:column;gap:10px;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
                 <span class="menu-section-label" style="margin:0;">
                   Subscription Rate Limits &amp; Quota Pace
                 </span>
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <span style="font-size:11.5px;color:var(--text-muted);">
-                      {t("usage.autoFallback", "Auto-Fallback Model")}:
-                    </span>
-                    <select
-                      class="settings-input"
-                      style="height:26px;font-size:11.5px;padding:0 8px;min-width:170px;"
-                      value={fallbackModel()}
-                      onChange={(e) => handleFallbackChange(e.currentTarget.value)}
-                    >
-                      <option value="">Disabled (stay on provider)</option>
-                      <For each={fallbackOptions()}>
-                        {(opt) => <option value={opt.value}>{opt.label}</option>}
-                      </For>
-                    </select>
-                  </div>
                   <div class="segmented-group">
                     <button
                       type="button"

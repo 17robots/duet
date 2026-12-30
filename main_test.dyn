@@ -5202,3 +5202,212 @@ fn test_wave4c_doctor_auto_and_stall() {
     _ = detect_os_spellcheck_dict()
   }
 }
+
+fn test_db_x1_external_content_fts5_migration_and_consistency() {
+  region {
+    tmp_db := strings.format("/tmp/duet-test-fts-mig-{}.sqlite3", time.monotonic_ns())
+    defer {
+      fs.remove(tmp_db) catch {}
+      fs.remove(strings.format("{}-wal", tmp_db)) catch {}
+      fs.remove(strings.format("{}-shm", tmp_db)) catch {}
+    }
+
+    // 1. Seed a DB, then simulate a legacy v1 non-external-content run_steps_fts schema on disk.
+    {
+      eng0 := init_engine_with_db_path(
+        "duet.dcf",
+        "schemas/providers.schema.dcf",
+        "schemas/workflow.schema.dcf",
+        "web/dist",
+        tmp_db,
+      ) catch {
+        testing.expect(false, "failed to create seed DB for FTS5 migration test")
+        return
+      }
+      now := unix_ms()
+      seed_steps: [2]StepRecord = [
+        .{
+          run_id: "run-mig-1",
+          step_id: "s1",
+          title: "Analyze",
+          kind: "agent",
+          provider: "claude",
+          model: "claude-sonnet-4",
+          prompt: "legacy_prompt_zenith_token inspect",
+          output: "legacy_output_aurora_token done",
+          status: "completed",
+          seq: 1,
+        },
+        .{
+          run_id: "run-mig-1",
+          step_id: "s2",
+          title: "Verify",
+          kind: "agent",
+          provider: "claude",
+          model: "claude-sonnet-4",
+          prompt: "legacy_prompt_borealis_token check",
+          output: "legacy_output_solstice_token ok",
+          status: "completed",
+          seq: 2,
+        },
+      ]
+      insert_run(eng0, .{
+        id: "run-mig-1",
+        workspace: "main",
+        workflow_name: "quick",
+        title: "Migration Target Thread",
+        prompt: "run migration test",
+        status: "completed",
+        cwd: ".",
+        thread_kind: "main",
+        created_at: now,
+        updated_at: now,
+      }, seed_steps[..]) catch {
+        testing.expect(false, "insert_run failed in FTS5 migration seed")
+      }
+      // Downgrade run_steps_fts to legacy v1 schema (content-duplicating virtual table + user_version = 1)
+      sqlite.checkout(&eng0.db_gate)
+      mbuf: [1024]u8
+      sq_execute(eng0.db, `DROP TRIGGER IF EXISTS trg_steps_fts_ins; DROP TRIGGER IF EXISTS trg_steps_fts_upd; DROP TRIGGER IF EXISTS trg_steps_fts_del;`, mbuf[..]) catch {
+        testing.expect(false, "drop triggers failed")
+      }
+      sq_execute(eng0.db, `DROP TABLE IF EXISTS run_steps_fts;`, mbuf[..]) catch {
+        testing.expect(false, "drop run_steps_fts failed")
+      }
+      sq_execute(eng0.db, `CREATE VIRTUAL TABLE run_steps_fts USING fts5(run_id UNINDEXED, content, tokenize='unicode61');`, mbuf[..]) catch {
+        testing.expect(false, "recreate legacy run_steps_fts failed")
+      }
+      sq_execute(eng0.db, `INSERT INTO run_steps_fts(rowid, run_id, content) SELECT rowid, run_id, prompt || ' ' || output FROM run_steps;`, mbuf[..]) catch {
+        testing.expect(false, "populate legacy run_steps_fts failed")
+      }
+      sq_execute(eng0.db, `PRAGMA user_version = 1;`, mbuf[..]) catch {
+        testing.expect(false, "downgrade user_version failed")
+      }
+      sqlite.checkin(&eng0.db_gate)
+      close_engine(eng0)
+    }
+
+    // 2. Re-open with current code: must migrate legacy run_steps_fts -> external-content & preserve all steps.
+    eng := init_engine_with_db_path(
+      "duet.dcf",
+      "schemas/providers.schema.dcf",
+      "schemas/workflow.schema.dcf",
+      "web/dist",
+      tmp_db,
+    ) catch {
+      testing.expect(false, "failed to reopen migrated DB")
+      return
+    }
+    defer close_engine(eng)
+
+    // Verify user_version == 2, external-content DDL, no run_steps_fts_content table, and FTS5 integrity-check.
+    {
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      vp := sq_prepare(eng.db, "PRAGMA user_version;") catch .{}
+      testing.expect(vp.statement.handle != nil, "user_version prepare must succeed")
+      if vp.statement.handle != nil {
+        vs := vp.statement
+        ver: i64 = 0
+        if sqlite.first(&vs) catch false { ver = sqlite.integer(&vs, 0) }
+        sqlite.finalize(&vs)
+        testing.expect(ver == 2, "migrated DB must have PRAGMA user_version == 2")
+      }
+      sp := sq_prepare(eng.db, "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='run_steps_fts';") catch .{}
+      if sp.statement.handle != nil {
+        ss := sp.statement
+        ddl := ""
+        if sqlite.first(&ss) catch false { ddl = sq_text(&ss, 0) }
+        sqlite.finalize(&ss)
+        testing.expect(strings.contains(ddl, "content='run_steps'"), "run_steps_fts DDL must use content='run_steps'")
+      }
+      cp := sq_prepare(eng.db, "SELECT COUNT(*) FROM sqlite_master WHERE name='run_steps_fts_content';") catch .{}
+      if cp.statement.handle != nil {
+        cs := cp.statement
+        cnt: i64 = -1
+        if sqlite.first(&cs) catch false { cnt = sqlite.integer(&cs, 0) }
+        sqlite.finalize(&cs)
+        testing.expect(cnt == 0, "external-content FTS5 must not create run_steps_fts_content shadow table")
+      }
+      ibuf: [256]u8
+      ic_ok := true
+      sq_execute(eng.db, "INSERT INTO run_steps_fts(run_steps_fts) VALUES('integrity-check');", ibuf[..]) catch {
+        ic_ok = false
+      }
+      testing.expect(ic_ok, "FTS5 integrity-check must succeed immediately after migration")
+      ip := sq_prepare(eng.db, "PRAGMA integrity_check;") catch .{}
+      if ip.statement.handle != nil {
+        is_stmt := ip.statement
+        res := ""
+        if sqlite.first(&is_stmt) catch false { res = sq_text(&is_stmt, 0) }
+        sqlite.finalize(&is_stmt)
+        testing.expect(res == "ok", "SQLite PRAGMA integrity_check must return ok after migration")
+      }
+    }
+
+    // 3. Verify all legacy prompt & output terms remain searchable after migration.
+    h1 := search_runs_db(eng, "legacy_prompt_zenith_token", 10)
+    testing.expect(h1.len == 1 && h1[0].run.id == "run-mig-1", "migrated FTS5 must find legacy prompt token")
+    h2 := search_runs_db(eng, "legacy_output_aurora_token", 10)
+    testing.expect(h2.len == 1 && h2[0].run.id == "run-mig-1", "migrated FTS5 must find legacy output token")
+    h3 := search_runs_db(eng, "legacy_prompt_borealis_token legacy_output_solstice_token", 10)
+    testing.expect(h3.len == 1 && h3[0].run.id == "run-mig-1", "migrated FTS5 must match cross-column prompt+output query")
+
+    // 4. Verify INSERT, UPDATE, and DELETE maintain external-content FTS5 integrity.
+    now2 := unix_ms()
+    ins_steps: [1]StepRecord = [
+      .{
+        run_id: "run-mig-2",
+        step_id: "s1",
+        title: "Fresh",
+        kind: "agent",
+        provider: "claude",
+        model: "claude-sonnet-4",
+        prompt: "fresh_eclipse_prompt",
+        output: "fresh_comet_output",
+        status: "completed",
+        seq: 1,
+      },
+    ]
+    insert_run(eng, .{
+      id: "run-mig-2",
+      workspace: "main",
+      workflow_name: "quick",
+      title: "Second Thread",
+      prompt: "insert test",
+      status: "completed",
+      cwd: ".",
+      thread_kind: "main",
+      created_at: now2,
+      updated_at: now2,
+    }, ins_steps[..]) catch {}
+
+    testing.expect(search_runs_db(eng, "fresh_comet_output", 10).len == 1, "INSERT must index new step in external-content FTS5")
+    update_step_state(eng, "run-mig-2", "s1", "completed", 1, "mutated_pulsar_output", "", false, true)
+    testing.expect(search_runs_db(eng, "fresh_comet_output", 10).len == 0, "UPDATE must remove stale term from external-content FTS5")
+    testing.expect(search_runs_db(eng, "mutated_pulsar_output", 10).len == 1, "UPDATE must index new term in external-content FTS5")
+
+    _ = delete_run_db(eng, "run-mig-2")
+    testing.expect(search_runs_db(eng, "mutated_pulsar_output", 10).len == 0, "DELETE must remove deleted step terms from external-content FTS5")
+    testing.expect(search_runs_db(eng, "fresh_eclipse_prompt", 10).len == 0, "DELETE must remove deleted step prompt from external-content FTS5")
+
+    {
+      sqlite.checkout(&eng.db_gate)
+      defer sqlite.checkin(&eng.db_gate)
+      ibuf2: [256]u8
+      ic2_ok := true
+      sq_execute(eng.db, "INSERT INTO run_steps_fts(run_steps_fts) VALUES('integrity-check');", ibuf2[..]) catch {
+        ic2_ok = false
+      }
+      testing.expect(ic2_ok, "FTS5 integrity-check must succeed after INSERT, UPDATE, and DELETE")
+    }
+
+    // 5. Verify parallel run_discovery preserves deterministic catalog ordering.
+    disc := run_discovery(eng, false)
+    cat := catalog_items()
+    testing.expect(disc.tools.len == cat.len, "parallel run_discovery must return every catalog tool")
+    for item, i in cat {
+      testing.expect(disc.tools[i].id == item.id, "parallel run_discovery must preserve exact catalog order")
+    }
+  }
+}

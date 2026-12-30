@@ -518,6 +518,8 @@ export function attachGlobalShortcutsAndLifecycle(
       if (deps.settingsOpen()) {
         e.preventDefault();
         e.stopPropagation();
+        const ev = new CustomEvent("duet:request-close-settings", { cancelable: true });
+        if (!window.dispatchEvent(ev)) return;
         deps.setSettingsOpen(false);
         return;
       }
@@ -1021,7 +1023,7 @@ export function attachGlobalShortcutsAndLifecycle(
       !deps.lightboxImage() &&
       !deps.ctxMenu() &&
       !document.querySelector(
-        '[role="dialog"], [aria-modal="true"], .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop, .glass-menu',
+        '[role="dialog"], [aria-modal="true"], [data-duet-drawer], .pr-peek-drawer, .thread-info-drawer, .ship-drawer, .board-drawer, .conductor-drawer, .modal-backdrop, .ql-backdrop, .parity-modal-backdrop, .html-modal-backdrop, .glass-menu',
       )
     ) {
       // Discord-style type-to-focus: starting to type while viewing a thread

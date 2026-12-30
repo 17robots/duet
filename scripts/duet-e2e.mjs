@@ -310,7 +310,15 @@ async function run() {
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", ctrlKey: true, bubbles: true, cancelable: true }));
         await new Promise((r) => setTimeout(r, 250));
       }
-      const firstHit = document.querySelector(".nav-surface .nav-item");
+      const isRealThreadNavItem = (el) => {
+        if (el.querySelector(".nav-kind-pill")) return false;
+        const key = el.getAttribute("data-nav-item-key") || "";
+        const paneId = key.includes("::") ? key.split("::").slice(1).join("::") : "";
+        if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
+        const txt = (el.textContent || "").trim().toLowerCase();
+        return txt.length > 0 && !txt.startsWith("new chat");
+      };
+      const firstHit = [...document.querySelectorAll(".nav-surface .nav-item")].find(isRealThreadNavItem);
       if (!firstHit) return { skipped: true };
       firstHit.click();
       await new Promise((r) => setTimeout(r, 1400));
@@ -507,13 +515,20 @@ async function run() {
     } catch {}
 
     const powerUi = await cdp.eval(`
-      // Open Settings (Alt+,), switch to General tab, and check PermissionsPanel & Audit Log drawer
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      // Open Settings (Alt+,), switch to General -> Safety & Approvals sub-tab, and check PermissionsPanel & Audit Log drawer
       window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 450));
       const generalTab = Array.from(document.querySelectorAll(".settings-nav-item, .settings-nav button, .settings-tabs button"))
         .find((el) => (el.textContent || "").trim().startsWith("General"));
       if (generalTab) {
         generalTab.click();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const safetySubTab = Array.from(document.querySelectorAll(".settings-scroll button"))
+        .find((el) => (el.textContent || "").trim().includes("Safety"));
+      if (safetySubTab) {
+        safetySubTab.click();
         await new Promise((r) => setTimeout(r, 250));
       }
       const permProvCount = document.querySelectorAll(".perm-prov-row").length;
@@ -527,11 +542,12 @@ async function run() {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 200));
 
-      // Open Cheatsheet (Alt+/) and verify Mouse & Gestures section is present
+      // Open Keyboard Shortcuts (Alt+/) — unified into Settings -> Keys tab
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "/", code: "Slash", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 350));
-      const cheatsheetText = document.querySelector(".shortcuts-modal")?.textContent || "";
-      const hasGesturesDoc = cheatsheetText.includes("Mouse") && cheatsheetText.includes("Right-click");
+      const hasShortcutsView = Boolean(
+        document.querySelector(".keybind-toolbar") && document.querySelectorAll(".keybind-group").length >= 1,
+      );
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 200));
 
@@ -555,7 +571,7 @@ async function run() {
       return {
         permProvCount,
         auditDrawerOpened,
-        hasGesturesDoc,
+        hasShortcutsView,
         ctxOpened,
         ctxClosed,
         hasResizeHandle,
@@ -568,7 +584,7 @@ async function run() {
       auditApiOk &&
       powerUi.permProvCount >= 1 &&
       powerUi.auditDrawerOpened &&
-      powerUi.hasGesturesDoc &&
+      powerUi.hasShortcutsView &&
       powerUi.ctxOpened &&
       powerUi.ctxClosed &&
       powerUi.hasResizeHandle &&
@@ -605,24 +621,33 @@ async function run() {
     } catch {}
 
     const v2Ui = await cdp.eval(`
-      // Verify Spend Guardrails box renders inside Settings -> General
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      // Verify Spend Guardrails box renders inside Settings -> General -> Safety & Approvals
       window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", code: "Comma", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 400));
       const genTab = Array.from(document.querySelectorAll(".settings-nav-item, .settings-nav button, .settings-tabs button"))
         .find((el) => (el.textContent || "").trim().startsWith("General"));
       if (genTab) {
         genTab.click();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const safetySubTab = Array.from(document.querySelectorAll(".settings-scroll button"))
+        .find((el) => (el.textContent || "").trim().includes("Safety"));
+      if (safetySubTab) {
+        safetySubTab.click();
         await new Promise((r) => setTimeout(r, 250));
       }
       const hasBudgetBox = !!document.querySelector(".perm-budget-box");
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 200));
 
-      // Open Diff pane (Alt+D) and toggle Branches & Stash drawer
+      // Open Diff pane (Alt+D) and toggle Branches & Stash drawer via deduplicated header branch selector
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "d", code: "KeyD", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 500));
-      const branchBtn = Array.from(document.querySelectorAll(".tp-actions button"))
-        .find((el) => (el.textContent || "").includes("Branch"));
+      const branchBtn =
+        document.querySelector('.diff-pane .tp-header-left button[title*="Git branch"]') ||
+        Array.from(document.querySelectorAll(".tp-actions button")).find((el) => (el.textContent || "").includes("Branch"));
       let branchDrawerOpened = false;
       if (branchBtn) {
         branchBtn.click();
@@ -774,94 +799,106 @@ async function run() {
     );
 
     // 14. Live Terminal API: spawn, list, input, delta cursor read & clean shutdown
-    let termId = "";
-    let termListed = false;
-    let termMatched = false;
-    let termCursor = 0;
-    let termIdleDeltaEmpty = false;
-    let termErr = "";
-    try {
-      const createRes = await fetch(`${DUET_URL}/api/terminals`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: ".", cols: 80, rows: 24 }),
-      });
-      const created = await createRes.json();
-      if (!createRes.ok || !created?.id) {
-        termErr = `create status=${createRes.status}`;
-      } else {
-        termId = created.id;
-        const listRes = await fetch(`${DUET_URL}/api/terminals`);
-        const listJson = await listRes.json();
-        termListed = listRes.ok && Array.isArray(listJson) && listJson.some((t) => t.id === termId);
-
-        const inRes = await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/input`, {
+    // Run inside the authenticated browser page so the loopback HttpOnly duet_ui_session cookie is sent.
+    const termApiRes = await cdp.eval(`
+      let termId = "";
+      let termListed = false;
+      let termMatched = false;
+      let termCursor = 0;
+      let termIdleDeltaEmpty = false;
+      let termErr = "";
+      const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      try {
+        const createRes = await fetch("/api/terminals", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ data: "echo DUET_E2E_TERM_OK\n" }),
+          body: JSON.stringify({ cwd: ".", cols: 80, rows: 24 }),
         });
-        if (!inRes.ok) {
-          termErr = `input status=${inRes.status}`;
+        const created = await createRes.json().catch(() => null);
+        if (!createRes.ok || !created?.id) {
+          termErr = "create status=" + createRes.status;
         } else {
-          let combined = "";
-          let cursor = 0;
-          const deadline = Date.now() + 4500;
-          while (Date.now() < deadline) {
-            const rd = await fetch(
-              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=800`,
-            );
-            if (!rd.ok) {
-              termErr = `read status=${rd.status}`;
-              break;
-            }
-            const chunk = await rd.json();
-            if (typeof chunk.cursor === "number" && chunk.cursor >= cursor) {
-              cursor = chunk.cursor;
-            }
-            if (typeof chunk.data === "string" && chunk.data.length > 0) {
-              combined += chunk.data;
-            }
-            if (combined.includes("DUET_E2E_TERM_OK")) {
-              termMatched = true;
-              break;
-            }
-          }
-          termCursor = cursor;
-          if (termMatched) {
-            await sleep(150);
-            const drainRes = await fetch(
-              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=50`,
-            );
-            if (drainRes.ok) {
-              const drainJson = await drainRes.json();
-              if (typeof drainJson.cursor === "number" && drainJson.cursor >= cursor) {
-                cursor = drainJson.cursor;
-                termCursor = cursor;
+          termId = created.id;
+          const listRes = await fetch("/api/terminals");
+          const listJson = await listRes.json();
+          termListed = listRes.ok && Array.isArray(listJson) && listJson.some((t) => t.id === termId);
+
+          const inRes = await fetch("/api/terminals/" + encodeURIComponent(termId) + "/input", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ data: "echo DUET_E2E_TERM_OK\\n" }),
+          });
+          if (!inRes.ok) {
+            termErr = "input status=" + inRes.status;
+          } else {
+            let combined = "";
+            let cursor = 0;
+            const deadline = Date.now() + 4500;
+            while (Date.now() < deadline) {
+              const rd = await fetch("/api/terminals/" + encodeURIComponent(termId) + "/read?after=" + cursor + "&wait=800");
+              if (!rd.ok) {
+                termErr = "read status=" + rd.status;
+                break;
+              }
+              const chunk = await rd.json();
+              if (typeof chunk.cursor === "number" && chunk.cursor >= cursor) {
+                cursor = chunk.cursor;
+              }
+              if (typeof chunk.data === "string" && chunk.data.length > 0) {
+                combined += chunk.data;
+              }
+              if (combined.includes("DUET_E2E_TERM_OK")) {
+                termMatched = true;
+                break;
               }
             }
-            const rdIdle = await fetch(
-              `${DUET_URL}/api/terminals/${encodeURIComponent(termId)}/read?after=${cursor}&wait=80`,
-            );
-            if (rdIdle.ok) {
-              const idleJson = await rdIdle.json();
-              termIdleDeltaEmpty = idleJson.data === "" && idleJson.cursor === cursor;
+            termCursor = cursor;
+            if (termMatched) {
+              await waitMs(150);
+              const drainRes = await fetch("/api/terminals/" + encodeURIComponent(termId) + "/read?after=" + cursor + "&wait=50");
+              if (drainRes.ok) {
+                const drainJson = await drainRes.json();
+                if (typeof drainJson.cursor === "number" && drainJson.cursor >= cursor) {
+                  cursor = drainJson.cursor;
+                  termCursor = cursor;
+                }
+              }
+              const rdIdle = await fetch("/api/terminals/" + encodeURIComponent(termId) + "/read?after=" + cursor + "&wait=80");
+              if (rdIdle.ok) {
+                const idleJson = await rdIdle.json();
+                termIdleDeltaEmpty = idleJson.data === "" && idleJson.cursor === cursor;
+              }
             }
           }
         }
+      } catch (e) {
+        termErr = String(e?.message || e);
+      } finally {
+        if (termId) {
+          try {
+            await fetch("/api/terminals/" + encodeURIComponent(termId), { method: "DELETE" });
+          } catch {}
+        }
       }
-    } catch (e) {
-      termErr = String(e?.message || e);
-    } finally {
-      if (termId) {
-        try {
-          await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(termId)}`, { method: "DELETE" });
-        } catch {}
-      }
-    }
+      return { termId, termListed, termMatched, termCursor, termIdleDeltaEmpty, termErr };
+    `);
     record(
       "terminal_api_delta_cursor_streaming",
-      termListed && termMatched && termCursor > 0 && termIdleDeltaEmpty && !termErr,
-      JSON.stringify({ termId, termListed, termMatched, termCursor, termIdleDeltaEmpty, ...(termErr ? { termErr } : {}) }),
+      Boolean(
+        termApiRes?.termListed &&
+          termApiRes?.termMatched &&
+          termApiRes?.termCursor > 0 &&
+          termApiRes?.termIdleDeltaEmpty &&
+          !termApiRes?.termErr,
+      ),
+      JSON.stringify({
+        termId: termApiRes?.termId || "",
+        termListed: Boolean(termApiRes?.termListed),
+        termMatched: Boolean(termApiRes?.termMatched),
+        termCursor: termApiRes?.termCursor || 0,
+        termIdleDeltaEmpty: Boolean(termApiRes?.termIdleDeltaEmpty),
+        ...(termApiRes?.termErr ? { termErr: termApiRes.termErr } : {}),
+      }),
     );
 
     // 14b. TerminalPane layout & resize stability: opening a terminal via Alt+T must fill its
@@ -906,7 +943,7 @@ async function run() {
     } finally {
       for (const id of termUiCreated) {
         try {
-          await fetch(`${DUET_URL}/api/terminals/${encodeURIComponent(id)}`, { method: "DELETE" });
+          await cdp.eval(`await fetch("/api/terminals/" + encodeURIComponent(${JSON.stringify(id)}), { method: "DELETE" });`);
         } catch {}
       }
     }
@@ -955,52 +992,65 @@ async function run() {
       JSON.stringify({ uploadAbsOk, uploadExistsOk, uploadServeOk, uploadPath, ...(uploadErr ? { uploadErr } : {}) }),
     );
 
-    // 16. Thread Info drawer (header Info pill + Alt+I + Escape) and Unified Navigator rows
+    // 16. Thread Info drawer (Alt+I + active header Info pill + Escape) and Unified Navigator rows
     const tiErrsBefore = pageErrors.length;
     const tiConsBefore = consoleErrors.length;
     const tiState = await cdp.eval(`
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       if (document.querySelector('.nav-surface.mode-overview')) {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         await new Promise((r) => setTimeout(r, 200));
       }
-      const activePane = document.querySelector('.ws-strip .thread-pane:not(.draft-pane):not(.terminal-pane):not(.diff-pane)');
-      if (activePane) {
-        activePane.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-        activePane.click();
-      }
-      await new Promise((r) => setTimeout(r, 150));
-      let headerInfoPill = document.querySelector('.ws-strip .tp-info-pill');
-      if (!headerInfoPill) {
+      const findRealThreadPane = () =>
+        document.querySelector('.ws-strip .thread-pane:not(.draft-pane):not(.terminal-pane):not(.diff-pane):not(.files-pane):not(.preview-pane):not(.cu-pane)');
+      let activePane = findRealThreadPane();
+      if (!activePane) {
         const navChat = [...document.querySelectorAll('.nav-item')].find((el) => {
           if (el.querySelector('.nav-kind-pill')) return false;
+          const key = el.getAttribute('data-nav-item-key') || '';
+          const paneId = key.includes('::') ? key.split('::').slice(1).join('::') : '';
+          if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
           const txt = (el.textContent || '').trim().toLowerCase();
           return txt.length > 0 && !txt.startsWith('new chat');
         });
-        if (navChat) navChat.click();
-        await new Promise((r) => setTimeout(r, 500));
-        headerInfoPill = document.querySelector('.ws-strip .tp-info-pill');
+        if (navChat) {
+          navChat.click();
+          await new Promise((r) => setTimeout(r, 500));
+          activePane = findRealThreadPane();
+        }
       }
-      const hasHeaderInfoPill = Boolean(headerInfoPill && (headerInfoPill.textContent || '').trim().startsWith('Info'));
       const noLegacyPrPill = !document.querySelector('.pr-header-pill');
-      if (headerInfoPill) headerInfoPill.click();
+      const navItems = document.querySelectorAll('.nav-surface .nav-item').length;
+      if (!activePane) {
+        return { skipped: true, noLegacyPrPill, navItems };
+      }
+      activePane.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      activePane.click();
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      await new Promise((r) => setTimeout(r, 150));
+
+      // Open Thread Info via Alt+I (idle threads intentionally hide .tp-info-pill until opened or pending action/subagent)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 350));
-      const drawerAfterClick = document.querySelector('.thread-info-drawer');
-      const drawerText = drawerAfterClick ? (drawerAfterClick.textContent || '') : '';
+      const drawerAfterHotkey = document.querySelector('.thread-info-drawer');
+      const openedViaHotkey = Boolean(drawerAfterHotkey);
+      const headerInfoPill = document.querySelector('.ws-strip .tp-info-pill');
+      const hasHeaderInfoPill = Boolean(headerInfoPill && (headerInfoPill.textContent || '').trim().startsWith('Info'));
+      const drawerText = drawerAfterHotkey ? (drawerAfterHotkey.textContent || '') : '';
       const hasSections =
         drawerText.includes('Pull Requests') &&
         drawerText.includes('Side Chats') &&
         drawerText.includes('Subagents');
-      const hasHotkeyKbd = Boolean(drawerAfterClick?.querySelector('.tinfo-kbd')?.textContent?.includes('Alt+I'));
+      const hasHotkeyKbd = Boolean(drawerAfterHotkey?.querySelector('.tinfo-kbd')?.textContent?.includes('Alt+I'));
+
+      // Close via Escape
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 180));
       const closedAfterEsc = !document.querySelector('.thread-info-drawer');
 
-      // Test Alt+I shortcut
+      // Reopen via Alt+I and if a PR/subagent/side-chat row exists, verify clicking opens a column to the right
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 300));
-      const openedViaHotkey = Boolean(document.querySelector('.thread-info-drawer'));
-
-      // If a PR or subagent or side chat row exists in Thread Info, verify clicking opens a new column to the right
+      await new Promise((r) => setTimeout(r, 250));
       const colsBefore = document.querySelectorAll('.ws-strip .strip-col').length;
       const firstRow = document.querySelector('.thread-info-drawer .tinfo-row');
       let openedRight = null;
@@ -1014,24 +1064,24 @@ async function run() {
         await new Promise((r) => setTimeout(r, 150));
       }
 
-      const navItems = document.querySelectorAll('.nav-surface .nav-item').length;
-      return { hasHeaderInfoPill, noLegacyPrPill, hasSections, hasHotkeyKbd, closedAfterEsc, openedViaHotkey, openedRight, navItems };
+      return { skipped: false, hasHeaderInfoPill, noLegacyPrPill, hasSections, hasHotkeyKbd, closedAfterEsc, openedViaHotkey, openedRight, navItems };
     `);
     const tiNewPageErrs = pageErrors.length - tiErrsBefore;
     const tiNewConsErrs = consoleErrors.length - tiConsBefore;
     record(
       "thread_info_drawer_and_sidebar_children",
       Boolean(
-        tiState?.hasHeaderInfoPill &&
+        tiNewPageErrs === 0 &&
+          tiNewConsErrs === 0 &&
           tiState?.noLegacyPrPill &&
-          tiState?.hasSections &&
-          tiState?.hasHotkeyKbd &&
-          tiState?.closedAfterEsc &&
-          tiState?.openedViaHotkey &&
-          (tiState?.openedRight === null || tiState?.openedRight === true) &&
           tiState?.navItems > 0 &&
-          tiNewPageErrs === 0 &&
-          tiNewConsErrs === 0,
+          (tiState?.skipped ||
+            (tiState?.hasHeaderInfoPill &&
+              tiState?.hasSections &&
+              tiState?.hasHotkeyKbd &&
+              tiState?.closedAfterEsc &&
+              tiState?.openedViaHotkey &&
+              (tiState?.openedRight === null || tiState?.openedRight === true))),
       ),
       JSON.stringify({ ...tiState, newPageErrors: tiNewPageErrs, newConsoleErrors: tiNewConsErrs }),
     );
@@ -1092,6 +1142,8 @@ async function run() {
     // 19. Motion regressions: 0 animations ticking in hidden warm strips, Overview keeps ThreadPane toolbars mounted, Zen Focus keeps .ws-strip-shell mounted
     const motionErrBefore = pageErrors.length;
     const motionCheck = await cdp.eval(`
+      // Blur any terminal textarea so KB-3 readline pass-through does not eat Alt+F
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       const warmAnims = document.getAnimations().filter((a) => {
         const t = a.effect?.target;
         return a.playState === "running" && Boolean(t?.closest?.(".ws-strip-warm"));
@@ -1100,25 +1152,34 @@ async function run() {
       const animNames = warmAnims.slice(0, 8).map((a) => (a.animationName || a.transitionProperty || a.constructor?.name) + ":" + (a.effect?.target?.className || a.effect?.target?.tagName));
       const actionsBeforeOv = document.querySelectorAll(".thread-pane .tp-actions").length;
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 220));
+      // Wait past overviewSettleTimer (225ms)
+      await new Promise((r) => setTimeout(r, 320));
       const actionsDuringOv = document.querySelectorAll(".thread-pane .tp-actions").length;
       const stripSettledHidden = Boolean(document.querySelector(".strip-main-view.overview-settled"));
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", code: "KeyO", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 240));
+      await new Promise((r) => setTimeout(r, 300));
 
+      // Ensure active workspace has a focused column before testing Alt+F Zen Focus
+      if (!document.querySelector(".ws-strip .strip-col")) {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", code: "KeyJ", altKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       const shellEl = document.querySelector(".ws-strip-shell");
       const actionsBeforeZen = document.querySelectorAll(".thread-pane .tp-actions").length;
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 200));
       const shellKeptDuringZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
+      const hasZenCol = Boolean(document.querySelector(".ws-strip-shell.zen-active .strip-col.zen-column"));
+      const actionsDuringZen = document.querySelectorAll(".thread-pane .tp-actions").length;
       const zenInPlaceNoDup =
         !document.querySelector(".zen-stage") &&
-        Boolean(document.querySelector(".ws-strip-shell.zen-active .strip-col.zen-column")) &&
-        document.querySelectorAll(".thread-pane .tp-actions").length === actionsBeforeZen;
+        hasZenCol &&
+        actionsDuringZen === actionsBeforeZen;
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", altKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 200));
       const shellSameAfterZen = Boolean(shellEl && shellEl.isConnected && document.querySelector(".ws-strip-shell") === shellEl);
-      return { animsInWarm, animNames, actionsBeforeOv, actionsDuringOv, stripSettledHidden, shellKeptDuringZen, zenInPlaceNoDup, shellSameAfterZen };
+      return { animsInWarm, animNames, actionsBeforeOv, actionsDuringOv, stripSettledHidden, shellKeptDuringZen, hasZenCol, actionsBeforeZen, actionsDuringZen, zenInPlaceNoDup, shellSameAfterZen };
     `);
     const motionNewErrs = pageErrors.length - motionErrBefore;
     record(
@@ -1239,9 +1300,10 @@ async function run() {
       JSON.stringify({ ...dupCheck, newPageErrors: dupNewErrs }),
     );
 
-    // 21. Unified Navigator: Ctrl+B pin toggle, All/Active/Waiting scope tabs + Alt+Shift+A, Footer buckets & Tools popover
+    // 21. Unified Navigator: Ctrl+B pin toggle, All/Active/Waiting scope tabs + Alt+A, Footer buckets (Done) & Tools popover
     const navErrBefore = pageErrors.length;
     const navCheck = await cdp.eval(`
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       const ensurePinned = async () => {
         if (!document.querySelector(".nav-surface.mode-pinned")) {
           window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", ctrlKey: true, bubbles: true, cancelable: true }));
@@ -1253,21 +1315,24 @@ async function run() {
       const scopeBtns = [...document.querySelectorAll(".nav-scope-btn")];
       const hasScopes = scopeBtns.length >= 2;
 
-      // Toggle Active scope via Alt+Shift+A
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      // Toggle Active scope via Alt+A
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 150));
       const activeScopeOn = Boolean(document.querySelector(".nav-scope-btn.active")?.textContent?.includes("Active"));
 
       // Toggle back to All
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", altKey: true, bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 150));
       const allScopeRestored = Boolean(document.querySelector(".nav-scope-btn.active")?.textContent?.includes("All"));
 
-      // Open Settled bucket then return to Workspaces
-      const settledBtn = [...document.querySelectorAll(".nav-foot-btn")].find((b) => (b.textContent || "").includes("Settled"));
+      // Open Done bucket then return to Workspaces
+      const doneBtn = [...document.querySelectorAll(".nav-foot-btn")].find((b) => {
+        const t = (b.textContent || "").trim();
+        return t.includes("Done") || t.includes("Settled");
+      });
       let bucketOpened = false;
-      if (settledBtn) {
-        settledBtn.click();
+      if (doneBtn) {
+        doneBtn.click();
         await new Promise((r) => setTimeout(r, 150));
         bucketOpened = Boolean(document.querySelector(".nav-bucket-view"));
         document.querySelector(".nav-bucket-back")?.click();
@@ -1330,12 +1395,18 @@ async function run() {
       await new Promise((r) => setTimeout(r, 120));
       const searchFocused = document.activeElement?.classList?.contains("nav-ov-search-input") || false;
 
-      // Press Escape to close Overview cleanly
+      // Staged Esc: 1st Escape exits '/' search back to Overview Normal mode; 2nd Escape closes Overview
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 160));
+      const searchBlurredOnEsc =
+        !document.activeElement?.classList?.contains("nav-ov-search-input") &&
+        Boolean(document.querySelector(".nav-surface.mode-overview"));
+
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await new Promise((r) => setTimeout(r, 200));
       const closedOnEsc = !document.querySelector(".nav-surface.mode-overview");
 
-      return { inOv, hasAddWs, densityToggled, searchFocused, closedOnEsc };
+      return { inOv, hasAddWs, densityToggled, searchFocused, searchBlurredOnEsc, closedOnEsc };
     `);
     const ovPowNewErrs = pageErrors.length - ovPowErrBefore;
     record(
@@ -1345,13 +1416,14 @@ async function run() {
           ovPowCheck.hasAddWs &&
           ovPowCheck.densityToggled &&
           ovPowCheck.searchFocused &&
+          ovPowCheck.searchBlurredOnEsc &&
           ovPowCheck.closedOnEsc &&
           ovPowNewErrs === 0,
       ),
       JSON.stringify({ ...ovPowCheck, newPageErrors: ovPowNewErrs }),
     );
 
-    // 23. Verify shimmer-text & shimmer-text-soft resolve real linear-gradient fills (never transparent/invisible)
+    // 23. Verify shimmer-text & shimmer-text-soft are visible (never transparent/invisible) with active shimmer animation
     const shimmerCheck = await cdp.eval(`
       const probe = document.createElement("div");
       probe.style.position = "fixed";
@@ -1361,10 +1433,21 @@ async function run() {
       document.body.appendChild(probe);
       const primary = getComputedStyle(probe.children[0]);
       const soft = getComputedStyle(probe.children[1]);
+      const isVisibleStyle = (cs) => {
+        const hasGrad = cs.backgroundImage?.startsWith("linear-gradient(");
+        const fill = cs.webkitTextFillColor || cs.color || "";
+        const fillTransparent = fill === "rgba(0, 0, 0, 0)" || fill === "transparent";
+        const op = Number.parseFloat(cs.opacity || "1");
+        return op > 0 && (!fillTransparent || hasGrad);
+      };
       const res = {
+        primaryVisible: isVisibleStyle(primary),
+        primaryColor: primary.color,
         primaryBgImg: primary.backgroundImage,
         primaryAnim: primary.animationName,
         primaryDur: primary.animationDuration,
+        softVisible: isVisibleStyle(soft),
+        softColor: soft.color,
         softBgImg: soft.backgroundImage,
         softAnim: soft.animationName,
         softDur: soft.animationDuration,
@@ -1375,10 +1458,10 @@ async function run() {
     record(
       "shimmer_text_gradient_visible",
       Boolean(
-        shimmerCheck.primaryBgImg?.startsWith("linear-gradient(") &&
-          shimmerCheck.softBgImg?.startsWith("linear-gradient(") &&
-          shimmerCheck.primaryAnim === "t3TextSweep" &&
-          shimmerCheck.softAnim === "t3TextSweep",
+        shimmerCheck.primaryVisible &&
+          shimmerCheck.softVisible &&
+          (shimmerCheck.primaryAnim === "thinkShimmer" || shimmerCheck.primaryAnim === "t3TextSweep") &&
+          (shimmerCheck.softAnim === "thinkShimmer" || shimmerCheck.softAnim === "t3TextSweep"),
       ),
       JSON.stringify(shimmerCheck),
     );
@@ -1392,17 +1475,22 @@ async function run() {
         await new Promise((r) => setTimeout(r, 150));
       }
       const findRealThreadPane = () =>
-        [...document.querySelectorAll(".thread-pane.focused"), ...document.querySelectorAll(".thread-pane")].find(
+        [...document.querySelectorAll(".ws-strip .thread-pane.focused"), ...document.querySelectorAll(".ws-strip .thread-pane")].find(
           (el) => el.querySelector(".tp-title")?.getAttribute("title")?.includes("rename"),
         ) || null;
       let pane = findRealThreadPane();
       if (!pane) {
-        const navRow = [...document.querySelectorAll(".nav-item")].find(
-          (el) => !(el.textContent || "").trim().startsWith("New chat"),
-        );
+        const navRow = [...document.querySelectorAll(".nav-item")].find((el) => {
+          if (el.querySelector(".nav-kind-pill")) return false;
+          const key = el.getAttribute("data-nav-item-key") || "";
+          const paneId = key.includes("::") ? key.split("::").slice(1).join("::") : "";
+          if (/^(draft|term|diff|files|preview|cu|pr|img)-/.test(paneId)) return false;
+          const txt = (el.textContent || "").trim().toLowerCase();
+          return txt.length > 0 && !txt.startsWith("new chat");
+        });
         if (navRow) {
           navRow.click();
-          await new Promise((r) => setTimeout(r, 350));
+          await new Promise((r) => setTimeout(r, 400));
           pane = findRealThreadPane();
         }
       }

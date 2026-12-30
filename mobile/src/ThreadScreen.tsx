@@ -25,13 +25,19 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { type AuthImageSource, duetApi } from "./api";
+import { useBackHandler } from "./backHandlerStack";
 import {
   HORIZONTAL_SWIPE_LOCK_PROPS,
   isHorizontalSwipeLocked,
   type MarkdownTableData,
 } from "./MarkdownView";
 import type { MobileHtmlFullscreenPayload } from "./MobileHtmlRenderCard";
-import { computeRunStatusTone, isRunSettled, runStatusToneColor } from "./runFilters";
+import {
+  computeRunStatusTone,
+  formatRunStatusLabel,
+  isRunSettled,
+  runStatusToneColor,
+} from "./runFilters";
 import {
   getCachedDetailPrs,
   isMobileToolApprovalPrompt,
@@ -107,7 +113,7 @@ import {
   type ThreadActionsContextValue,
   type ThreadMode,
 } from "./MobileContexts";
-import { ChipPill, confirmStartIssueConductor, contrastOnFill, OverviewBarsIcon, pressStyle, PulseDot, ShimmerText, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
+import { ChipPill, confirmStartIssueConductor, contrastOnFill, OverviewBarsIcon, pressStyle, PulseDot, SheetHeader, SheetModal, ShimmerText, SkeletonThread, StatusDot, ThinkingBar } from "./ui";
 import {
   importSourceLabel,
   isT3SyncedRun,
@@ -355,13 +361,6 @@ export const ThreadScreen = memo(function ThreadScreen({
     }),
   ).current;
 
-  const headerTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastHeaderTapAtRef = useRef(0);
-  useEffect(() => {
-    return () => {
-      if (headerTapTimerRef.current) clearTimeout(headerTapTimerRef.current);
-    };
-  }, []);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
@@ -397,6 +396,23 @@ export const ThreadScreen = memo(function ThreadScreen({
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const [contextSheetOpen, setContextSheetOpen] = useState(false);
+
+  // LIFO Android Back unwind: Context sheet, Terminal drawer & Find bar dismiss cleanly before exiting thread
+  useBackHandler(() => {
+    setContextSheetOpen(false);
+    return true;
+  }, contextSheetOpen);
+
+  useBackHandler(() => {
+    setTermDrawerOpen(false);
+    return true;
+  }, termDrawerOpen);
+
+  useBackHandler(() => {
+    setFindOpen(false);
+    return true;
+  }, findOpen);
   const [savedSnippets, setSavedSnippets] = useState<PromptSnippet[]>([]);
   const [loadingFullHistory, setLoadingFullHistory] = useState(false);
   const [actionErr, setActionErr] = useState("");
@@ -1061,19 +1077,66 @@ export const ThreadScreen = memo(function ThreadScreen({
     return steps.map((s) => `${s.step_id}:${s.started_at || 0}:${s.finished_at || 0}`).join("|");
   }, [detail?.steps]);
 
+  const prCacheRunIdRef = useRef<string>("");
+  const stepPrCacheByIdRef = useRef<Map<string, { len: number; refs: PrReference[] }>>(new Map());
+  const eventPrCacheRef = useRef<WeakMap<EventRecord, PrReference[]>>(new WeakMap());
+  const currentRunIdForPr = run?.id ?? "";
+
+  const getStepPrRefs = useCallback((stepId: string, output: string): PrReference[] => {
+    const outLen = output.length;
+    const cache = stepPrCacheByIdRef.current;
+    const cached = cache.get(stepId);
+    if (cached && cached.len === outLen) {
+      return cached.refs;
+    }
+    if (cached && outLen > cached.len) {
+      const delta = output.slice(Math.max(0, cached.len - 80));
+      let refs: PrReference[];
+      if (
+        delta.includes("/pull/") ||
+        delta.includes("merge_requests") ||
+        delta.includes("github.com/") ||
+        delta.includes("gh pr ") ||
+        delta.includes("#")
+      ) {
+        refs =
+          output.includes("/pull/") || output.includes("merge_requests") || output.includes("gh pr ")
+            ? extractPrReferences(output)
+            : cached.refs;
+      } else {
+        refs = cached.refs;
+      }
+      cached.len = outLen;
+      cached.refs = refs;
+      return refs;
+    }
+    const refs =
+      outLen > 0 &&
+      (output.includes("/pull/") || output.includes("merge_requests") || output.includes("gh pr "))
+        ? extractPrReferences(output)
+        : [];
+    cache.set(stepId, { len: outLen, refs });
+    return refs;
+  }, []);
+
   const stepPrSig = useMemo(() => {
+    if (prCacheRunIdRef.current !== currentRunIdForPr) {
+      prCacheRunIdRef.current = currentRunIdForPr;
+      stepPrCacheByIdRef.current.clear();
+    }
     const steps = detail?.steps ?? [];
     if (steps.length === 0) return "";
     const parts: string[] = [];
     for (const s of steps) {
-      if (!s.output || (!s.output.includes("/pull/") && !s.output.includes("merge_requests"))) continue;
-      const refs = extractPrReferences(s.output);
+      const out = s.output || "";
+      if (!out) continue;
+      const refs = getStepPrRefs(s.step_id, out);
       if (refs.length > 0) {
         parts.push(`${s.step_id}:${refs.map((r) => prCacheKey(r)).join(",")}`);
       }
     }
     return parts.join("|");
-  }, [detail?.steps]);
+  }, [detail?.steps, currentRunIdForPr, getStepPrRefs]);
 
   const prevActivityByStepRef = useRef<Record<string, EventRecord[]>>({});
   const activityByStep = useMemo(() => {
@@ -1228,13 +1291,23 @@ export const ThreadScreen = memo(function ThreadScreen({
         if (!ref) ref = parsePrUrl(ev.text);
         if (ref) push(ev.step_id || "", ref);
       } else if (ev.kind === "command" || ev.kind === "tool" || ev.kind === "info") {
-        for (const r of extractPrReferences(ev.text)) push(ev.step_id || "", r);
+        let evRefs = eventPrCacheRef.current.get(ev);
+        if (evRefs === undefined) {
+          evRefs =
+            ev.text.includes("/pull/") ||
+            ev.text.includes("merge_requests") ||
+            ev.text.includes("gh pr ")
+              ? extractPrReferences(ev.text)
+              : EMPTY_PRS;
+          eventPrCacheRef.current.set(ev, evRefs);
+        }
+        for (const r of evRefs) push(ev.step_id || "", r);
       }
     }
     if (stepPrSig) {
       for (const st of steps) {
-        if (st.output && (st.output.includes("/pull/") || st.output.includes("merge_requests"))) {
-          for (const r of extractPrReferences(st.output)) push(st.step_id, r);
+        if (st.output) {
+          for (const r of getStepPrRefs(st.step_id, st.output)) push(st.step_id, r);
         }
       }
     }
@@ -1260,7 +1333,7 @@ export const ThreadScreen = memo(function ThreadScreen({
     }
     prevPrsByStepRef.current = sharedByStep;
     return { byStep: sharedByStep, all };
-  }, [detail?.events, stepStructureSig, stepPrSig]);
+  }, [detail?.events, stepStructureSig, stepPrSig, EMPTY_PRS, getStepPrRefs]);
 
   // Pre-index allRuns by parent_run_id in O(R) instead of O(R^2)
   const runsByParent = useMemo(() => {
@@ -1713,10 +1786,16 @@ export const ThreadScreen = memo(function ThreadScreen({
   const nextWaitingColRef = useRef(nextWaitingCol);
   nextWaitingColRef.current = nextWaitingCol;
 
+  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
+  const [approvingStepId, setApprovingStepId] = useState<string>("");
   const handleApprove = useCallback(
     async (stepId: string, approve: boolean, jumpNext = false) => {
       const targetRunId = runIdRef.current;
       if (!targetRunId) return;
+      const key = `${targetRunId}:${stepId}`;
+      if (inFlightApprovalsRef.current.has(key)) return;
+      inFlightApprovalsRef.current.add(key);
+      setApprovingStepId(stepId);
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       try {
         if (approve) await duetApi.approveStep(host, targetRunId, stepId);
@@ -1727,6 +1806,9 @@ export const ThreadScreen = memo(function ThreadScreen({
         }
       } catch (err) {
         setActionErr(err instanceof Error ? err.message : "Action failed");
+      } finally {
+        inFlightApprovalsRef.current.delete(key);
+        setApprovingStepId((prev) => (prev === stepId ? "" : prev));
       }
     },
     [host, onRefresh, onSelectColumn],
@@ -2060,6 +2142,7 @@ export const ThreadScreen = memo(function ThreadScreen({
           onImplementPlan={handleImplementPlan}
           onSubmitInlinePrompt={handleSubmitInlinePrompt}
           onApprove={handleApprove}
+          approving={approvingStepId === step.step_id}
           onRetry={handleRetry}
           retrying={retryingStepId === step.step_id}
           onOpenFile={onOpenFile}
@@ -2115,6 +2198,7 @@ export const ThreadScreen = memo(function ThreadScreen({
       handleImplementPlan,
       handleSubmitInlinePrompt,
       handleApprove,
+      approvingStepId,
       handleRetry,
       retryingStepId,
       onOpenFile,
@@ -2446,7 +2530,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                         numberOfLines={1}
                         ellipsizeMode="tail"
                       >
-                        {child.steps[0]?.provider || ""} · {cRun.status} ↗
+                        {child.steps[0]?.provider || ""} · {formatRunStatusLabel(cRun.status)} ↗
                       </Text>
                     </Pressable>
                     <Pressable
@@ -2707,6 +2791,40 @@ export const ThreadScreen = memo(function ThreadScreen({
     [run, allRuns],
   );
 
+  const hasParentStrip = Boolean(
+    isParentBarVisible(run, parentRunForCurrent) && run && parentRunForCurrent,
+  );
+  const hasRaceStrip = Boolean(activeRace && run);
+  const hasSubThingsStrip = Boolean(
+    run && (subagentsForRun.length > 0 || sideChatsForRun.length > 0 || allInfoPrs.length > 0),
+  );
+  const workflowSteps = useMemo(
+    () =>
+      run && run.workflow_name && run.workflow_name !== "quick" && (detail?.steps?.length ?? 0) > 1
+        ? (detail?.steps ?? [])
+        : [],
+    [run, detail?.steps],
+  );
+  const hasWorkflowStrip = workflowSteps.length > 1;
+  const hasWorktreeChip = Boolean(run?.worktree_branch);
+  const hasVerifyBadge = Boolean(run && loopMax > 0);
+  const liveSubagentCount = useMemo(
+    () => subagentsForRun.filter((s) => isRunLiveStatus(s.run.status)).length,
+    [subagentsForRun],
+  );
+  const completedWorkflowSteps = useMemo(
+    () => workflowSteps.filter((st) => st.status === "completed").length,
+    [workflowSteps],
+  );
+  const activeContextStripCount =
+    (hasParentStrip ? 1 : 0) +
+    (hasRaceStrip ? 1 : 0) +
+    (hasSubThingsStrip ? 1 : 0) +
+    (hasWorkflowStrip ? 1 : 0) +
+    (hasWorktreeChip ? 1 : 0) +
+    (hasVerifyBadge ? 1 : 0);
+  const showContextStatusBar = Boolean(run && activeContextStripCount > 0);
+
   return (
     <View
       ref={wrapRef}
@@ -2768,38 +2886,8 @@ export const ThreadScreen = memo(function ThreadScreen({
               Keyboard.dismiss();
               return;
             }
-            if (!run) {
-              void Haptics.selectionAsync();
-              onOpenTabSwitcher();
-              return;
-            }
-            const now = Date.now();
-            if (now - lastHeaderTapAtRef.current < 240) {
-              if (headerTapTimerRef.current) {
-                clearTimeout(headerTapTimerRef.current);
-                headerTapTimerRef.current = null;
-              }
-              lastHeaderTapAtRef.current = 0;
-              void Haptics.selectionAsync();
-              if (lastScrollYRef.current < 160) {
-                isNearBottomRef.current = true;
-                setShowJumpBottom(false);
-                scrollRef.current?.scrollToEnd({ animated: true });
-                actionsRef.current.showHud("↓ Latest turn", 900);
-              } else {
-                isNearBottomRef.current = false;
-                scrollRef.current?.scrollToOffset({ offset: 0, animated: true });
-                actionsRef.current.showHud("↑ Top of thread", 900);
-              }
-              return;
-            }
-            lastHeaderTapAtRef.current = now;
-            if (headerTapTimerRef.current) clearTimeout(headerTapTimerRef.current);
-            headerTapTimerRef.current = setTimeout(() => {
-              headerTapTimerRef.current = null;
-              void Haptics.selectionAsync();
-              onOpenTabSwitcher();
-            }, 210);
+            void Haptics.selectionAsync();
+            onOpenTabSwitcher();
           }}
         >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
@@ -2854,7 +2942,7 @@ export const ThreadScreen = memo(function ThreadScreen({
             ]}
             hitSlop={6}
             accessibilityRole="button"
-            accessibilityLabel="Open Spatial Overview"
+            accessibilityLabel="Switch to Home List"
             onPress={() => {
               void Haptics.selectionAsync();
               Keyboard.dismiss();
@@ -3025,115 +3113,44 @@ export const ThreadScreen = memo(function ThreadScreen({
         </Animated.View>
       )}
 
-      {/* Multi-Model Race Arena Scorecard Bar (when viewing a Race contender) */}
-      {activeRace && run && (
-        <View style={[styles.raceBar, { borderBottomColor: theme.border, backgroundColor: theme.bgCard }]}>
-          <View style={styles.raceBarTop}>
-            <Text style={[styles.raceBarTitle, { color: theme.accent }]}>Race Arena</Text>
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              {onVerifyRace && (
-                <Pressable
-                  style={[styles.raceMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
-                  disabled={activeRace.verifying}
-                  onPress={() => onVerifyRace(activeRace.gid)}
-                >
-                  <Text style={[styles.raceMiniTxt, { color: theme.textSoft }]}>
-                    {activeRace.verifying ? "Verifying…" : "↻ Verify All"}
-                  </Text>
-                </Pressable>
-              )}
-              {onAdoptRaceWinner && (
-                <Pressable
-                  style={[styles.raceMiniBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
-                  disabled={Boolean(activeRace.adoptingId)}
-                  onPress={() => onAdoptRaceWinner(activeRace.gid, run.id)}
-                >
-                  <Text style={[styles.raceMiniTxt, { color: theme.accentText, fontWeight: "700" }]}>
-                    {activeRace.adoptingId === run.id ? "Adopting…" : "Adopt This"}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-          </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 6, paddingTop: 6 }}
-            {...HORIZONTAL_SWIPE_LOCK_PROPS}
-          >
-            {activeRace.runIds.map((rid) => {
-              const entry = activeRace.entries.find((e) => e.run_id === rid);
-              const colRun = wsColumns.find((c) => c.id === rid);
-              const isCur = run.id === rid;
-              const label = entry?.model || entry?.provider || colRun?.title?.slice(0, 18) || rid.slice(0, 6);
-              return (
-                <Pressable
-                  key={rid}
-                  style={[
-                    styles.raceChip,
-                    {
-                      borderColor: isCur ? theme.accent : theme.border,
-                      backgroundColor: isCur ? theme.accentBg : theme.bgElevated,
-                    },
-                  ]}
-                  onPress={() => {
-                    if (colRun) onSelectColumn(colRun);
-                    else onOpenRunById?.(rid);
-                  }}
-                >
-                  <Text style={[styles.raceChipTxt, { color: isCur ? theme.text : theme.textSoft }]}>
-                    {label}
-                  </Text>
-                  {entry && (entry.additions > 0 || entry.deletions > 0) ? (
-                    <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.ok }}>
-                      +{entry.additions} -{entry.deletions}
-                    </Text>
-                  ) : null}
-                  {entry?.verify_ran ? (
-                    <Text style={{ fontSize: 10, fontWeight: "700", color: entry.verify_ok ? theme.ok : theme.err }}>
-                      {entry.verify_ok ? "✓" : "✗"}
-                    </Text>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-      )}
-
-      {/* Parent Context Bar (for BOTH Side Chats AND Subagents!) */}
-      {isParentBarVisible(run, parentRunForCurrent) && run && parentRunForCurrent && (
+      {/* Consolidated Single Contextual Status Bar (replaces stacked race/parent/subagent/workflow/worktree/verify strips) */}
+      {showContextStatusBar && run && (
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 12,
-            paddingVertical: 6,
             borderBottomWidth: StyleSheet.hairlineWidth,
             borderBottomColor: theme.border,
-            backgroundColor: theme.accentBg,
-            gap: 8,
+            backgroundColor: theme.bgCard,
+            minHeight: 36,
           }}
         >
-          <Pressable
-            style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              onSelectColumn(parentRunForCurrent);
-            }}
-          >
-            <Text style={{ fontSize: 12, fontWeight: "700", color: theme.accent }}>← Parent</Text>
-            <View
-              style={{
-                paddingHorizontal: 5,
-                paddingVertical: 1,
-                borderRadius: 4,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: theme.accentBorder,
-                backgroundColor: theme.bgCard,
+          {hasParentStrip && parentRunForCurrent && (
+            <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Return to parent thread"
+              style={({ pressed }) => [
+                {
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRightWidth: StyleSheet.hairlineWidth,
+                  borderRightColor: theme.border,
+                  backgroundColor: theme.accentBg,
+                },
+                pressStyle(pressed, 0.95),
+              ]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onSelectColumn(parentRunForCurrent);
               }}
             >
+              <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.accent }}>
+                ← Parent
+              </Text>
               <Text
                 style={{
                   fontSize: 9.5,
@@ -3144,235 +3161,260 @@ export const ThreadScreen = memo(function ThreadScreen({
               >
                 {run.thread_kind === "subagent" ? "SUB" : "SIDE"}
               </Text>
-            </View>
-            <Text style={{ fontSize: 12, color: theme.textSoft, flex: 1 }} numberOfLines={1}>
-              {(parentRunForCurrent.title || "").trim() || parseUserTextAndImages(parentRunForCurrent.prompt).text.slice(0, 40) || "Parent Thread"}
-            </Text>
-          </Pressable>
-        </View>
-      )}
-
-      {/* Unified Live Sub-Things Strip (Subagents, Side Chats & Linked PRs — always visible without scrolling to bottom) */}
-      {run && (subagentsForRun.length > 0 || sideChatsForRun.length > 0 || allInfoPrs.length > 0) && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          {...HORIZONTAL_SWIPE_LOCK_PROPS}
-          style={{
-            maxHeight: 40,
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: theme.border,
-            backgroundColor: theme.bgCard,
-          }}
-          contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 5, alignItems: "center", gap: 6 }}
-        >
-          {subagentsForRun
-            .slice()
-            .sort((a, b) => {
-              const aLive = isRunLiveStatus(a.run.status) ? 0 : 1;
-              const bLive = isRunLiveStatus(b.run.status) ? 0 : 1;
-              if (aLive !== bLive) return aLive - bLive;
-              return (b.run.updated_at || b.run.created_at || 0) - (a.run.updated_at || a.run.created_at || 0);
-            })
-            .slice(0, 8)
-            .map((sub) => {
-              const live = isRunLiveStatus(sub.run.status);
-              const subCol = runStatusToneColor(computeRunStatusTone(sub.run), theme);
-              return (
-                <Pressable
-                  key={`subbar-${sub.run.id}`}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    onSelectColumn(sub.run);
-                  }}
-                  style={({ pressed }) => [
-                    {
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      paddingHorizontal: 9,
-                      paddingVertical: 4,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: live ? theme.accent : theme.borderStrong,
-                      backgroundColor: live ? theme.accentBg : theme.bgElevated,
-                    },
-                    pressStyle(pressed, 0.95),
-                  ]}
-                >
-                  {live ? (
-                    <PulseDot color={subCol} size={6} active />
-                  ) : (
-                    <StatusDot color={subCol} size={6} />
-                  )}
-                  <Text
-                    style={{
-                      fontSize: 9.5,
-                      fontWeight: "700",
-                      fontFamily: MONO_FONT,
-                      color: live ? theme.accent : theme.textMuted,
-                    }}
-                  >
-                    sub
-                  </Text>
-                  <Text
-                    style={{
-                      fontSize: 11.5,
-                      color: theme.text,
-                      fontWeight: live ? "600" : "400",
-                      maxWidth: 136,
-                    }}
-                    numberOfLines={1}
-                  >
-                    {subagentDisplayName(sub.run)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          {sideChatsForRun.map((sc) => (
-            <Pressable
-              key={`sidebar-${sc.run.id}`}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onSelectColumn(sc.run);
-              }}
-              style={({ pressed }) => [
-                {
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: "rgba(192, 132, 252, 0.38)",
-                  backgroundColor: "rgba(192, 132, 252, 0.10)",
-                },
-                pressStyle(pressed, 0.95),
-              ]}
-            >
-              <StatusDot color={runStatusToneColor(computeRunStatusTone(sc.run), theme)} size={6} />
-              <Text style={{ fontSize: 10, fontWeight: "700", color: "#c084fc" }}>⑂</Text>
-              <Text style={{ fontSize: 11.5, color: theme.text, maxWidth: 136 }} numberOfLines={1}>
-                {sc.title}
-              </Text>
-            </Pressable>
-          ))}
-          {allInfoPrs.map((item) => (
-            <Pressable
-              key={`prbar-${prCacheKey(item.pr)}`}
-              onPress={() => openThreadInfoSheet(item.pr)}
-              style={({ pressed }) => [
-                {
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: theme.borderStrong,
-                  backgroundColor: theme.bgElevated,
-                },
-                pressStyle(pressed, 0.95),
-              ]}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "700", fontFamily: MONO_FONT, color: theme.ok }}>
-                #{item.pr.number}
-              </Text>
-            </Pressable>
-          ))}
-          {subagentsForRun.length > 8 && (
-            <Pressable
-              onPress={() => openThreadInfoSheet(null)}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: theme.border,
-                backgroundColor: theme.bgElevated,
-              }}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textMuted }}>
-                +{subagentsForRun.length - 8} more
-              </Text>
             </Pressable>
           )}
-          {onStartSideChat && run.thread_kind !== "side" && run.thread_kind !== "subagent" && (
-            <Pressable
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onStartSideChat(run);
-              }}
-              style={{
-                paddingHorizontal: 9,
-                paddingVertical: 4,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: theme.accentBorder,
-                backgroundColor: theme.accentBg,
-              }}
-            >
-              <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>+ Side</Text>
-            </Pressable>
-          )}
-        </ScrollView>
-      )}
 
-      {/* Multi-Step Workflow Pipeline Strip (for DAG / multi-stage workflows) */}
-      {Boolean(
-        run &&
-          run.workflow_name &&
-          run.workflow_name !== "quick" &&
-          (detail?.steps?.length ?? 0) > 1,
-      ) && (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            style={{ flex: 1, minWidth: 0 }}
+            contentContainerStyle={{ paddingHorizontal: 10, paddingVertical: 5, alignItems: "center", gap: 6 }}
             {...HORIZONTAL_SWIPE_LOCK_PROPS}
-            style={{
-              maxHeight: 36,
-              borderBottomWidth: StyleSheet.hairlineWidth,
-              borderBottomColor: theme.border,
-              backgroundColor: theme.bgCard,
-            }}
-            contentContainerStyle={{ paddingHorizontal: 10, alignItems: "center", gap: 6 }}
           >
-            {(detail?.steps ?? []).map((st, idx) => {
-              const stColor =
-                st.status === "completed"
-                  ? theme.ok
-                  : st.status === "failed"
-                    ? theme.err
-                    : st.status === "running" || st.status === "waiting_approval"
-                      ? theme.warn
-                      : theme.textMuted;
-              return (
-                <Pressable
-                  key={st.step_id}
-                  onPress={() => jumpToStepById(st.step_id)}
-                  style={{
+            {hasRaceStrip && activeRace && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 4,
                     paddingHorizontal: 8,
-                    paddingVertical: 4,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.accentBorder,
+                    backgroundColor: theme.accentBg,
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.accent }}>
+                  Race · {activeRace.runIds.length}
+                </Text>
+              </Pressable>
+            )}
+
+            {subagentsForRun.length > 0 && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: liveSubagentCount > 0 ? theme.accent : theme.borderStrong,
+                    backgroundColor: liveSubagentCount > 0 ? theme.accentBg : theme.bgElevated,
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                {liveSubagentCount > 0 ? (
+                  <PulseDot color={theme.accent} size={6} active />
+                ) : (
+                  <StatusDot color={theme.ok} size={6} />
+                )}
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color: liveSubagentCount > 0 ? theme.accent : theme.textSoft,
+                  }}
+                >
+                  {liveSubagentCount > 0
+                    ? `${liveSubagentCount}/${subagentsForRun.length} sub`
+                    : `${subagentsForRun.length} sub`}
+                </Text>
+              </Pressable>
+            )}
+
+            {sideChatsForRun.length > 0 && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: "rgba(192, 132, 252, 0.38)",
+                    backgroundColor: "rgba(192, 132, 252, 0.10)",
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: "700", color: "#c084fc" }}>
+                  ⑂ {sideChatsForRun.length} side
+                </Text>
+              </Pressable>
+            )}
+
+            {allInfoPrs.length > 0 && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  if (allInfoPrs.length === 1 && activeContextStripCount === 1) {
+                    openThreadInfoSheet(allInfoPrs[0].pr);
+                  } else {
+                    setContextSheetOpen(true);
+                  }
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.borderStrong,
+                    backgroundColor: theme.bgElevated,
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "700", fontFamily: MONO_FONT, color: theme.ok }}>
+                  #{allInfoPrs[0].pr.number}
+                  {allInfoPrs.length > 1 ? ` +${allInfoPrs.length - 1}` : ""}
+                </Text>
+              </Pressable>
+            )}
+
+            {hasWorkflowStrip && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
                     borderRadius: 999,
                     borderWidth: 1,
                     borderColor: theme.border,
                     backgroundColor: theme.bgElevated,
-                  }}
-                >
-                  <StatusDot color={stColor} size={6} />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textSoft }}>
-                    {idx + 1}. {st.title || st.step_id}
-                  </Text>
-                </Pressable>
-              );
-            })}
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <StatusDot color={theme.accent} size={5} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: theme.textSoft }}>
+                  Steps {completedWorkflowSteps}/{workflowSteps.length}
+                </Text>
+              </Pressable>
+            )}
+
+            {hasWorktreeChip && run.worktree_branch && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.border,
+                    backgroundColor: theme.bgElevated,
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: theme.textMuted }} numberOfLines={1}>
+                  ⎇ {run.worktree_branch.slice(0, 18)}
+                </Text>
+              </Pressable>
+            )}
+
+            {hasVerifyBadge && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync();
+                  setContextSheetOpen(true);
+                }}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.ok,
+                    backgroundColor: theme.okBg,
+                  },
+                  pressStyle(pressed, 0.95),
+                ]}
+              >
+                <Text style={{ fontSize: 10.5, fontWeight: "700", color: theme.ok }}>
+                  ✓ Verify ×{loopMax}
+                </Text>
+              </Pressable>
+            )}
+
+            {hasParentStrip && activeContextStripCount === 1 && parentRunForCurrent && (
+              <Text style={{ fontSize: 11.5, color: theme.textSoft }} numberOfLines={1}>
+                {(parentRunForCurrent.title || "").trim() ||
+                  parseUserTextAndImages(parentRunForCurrent.prompt).text.slice(0, 38) ||
+                  "Parent Thread"}
+              </Text>
+            )}
           </ScrollView>
-        )}
+
+          {(activeContextStripCount > 1 || hasRaceStrip || hasSubThingsStrip || hasWorkflowStrip) && (
+            <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Expand thread context details"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setContextSheetOpen(true);
+              }}
+              style={({ pressed }) => [
+                {
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderLeftWidth: StyleSheet.hairlineWidth,
+                  borderLeftColor: theme.border,
+                  backgroundColor: theme.bgCard,
+                },
+                pressStyle(pressed, 0.92),
+              ]}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                {activeContextStripCount > 1 ? `${activeContextStripCount} ▾` : "▾"}
+              </Text>
+            </Pressable>
+          )}
+        </View>
+      )}
 
       {/* In-Thread Find Bar */}
       {findOpen && run && (
@@ -3627,7 +3669,7 @@ export const ThreadScreen = memo(function ThreadScreen({
                         </Text>
                         <Text style={[styles.hubRowMeta, { color: theme.textMuted }]} numberOfLines={1}>
                           {isFallback ? `${rWs === "home" ? "Home" : `/${rWs}`} · ` : ""}
-                          {r.status}
+                          {formatRunStatusLabel(r.status)}
                           {subSummary ? ` · ${subSummary}` : ""}
                         </Text>
                       </View>
@@ -4263,6 +4305,371 @@ export const ThreadScreen = memo(function ThreadScreen({
         onClose={() => setSnoozeModalOpen(false)}
         onSnoozed={() => onRefresh()}
       />
+
+      {/* Consolidated Thread Context Sheet (expands Race Arena, Parent, Subagents/Side/PRs, Workflow, Worktree & Verify) */}
+      <SheetModal visible={contextSheetOpen && Boolean(run)} onClose={() => setContextSheetOpen(false)}>
+        <SheetHeader
+          title="Thread Context"
+          subtitle={run ? `${run.workspace === "home" ? "Home" : `/${run.workspace}`}${headerStatus.label ? ` · ${headerStatus.label}` : ""}` : undefined}
+          onClose={() => setContextSheetOpen(false)}
+        />
+        {run && (
+          <ScrollView style={{ marginTop: 10 }} contentContainerStyle={{ gap: 14, paddingBottom: 14 }}>
+            {hasParentStrip && parentRunForCurrent && (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  PARENT THREAD ({run.thread_kind === "subagent" ? "SUBAGENT" : "SIDE CHAT"})
+                </Text>
+                <Pressable
+                  style={({ pressed }) => [
+                    {
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingHorizontal: 12,
+                      paddingVertical: 10,
+                      borderRadius: 11,
+                      borderWidth: 1,
+                      borderColor: theme.accentBorder,
+                      backgroundColor: theme.accentBg,
+                    },
+                    pressStyle(pressed, 0.97),
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setContextSheetOpen(false);
+                    onSelectColumn(parentRunForCurrent);
+                  }}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: "600", color: theme.text, flex: 1 }} numberOfLines={1}>
+                    ← {(parentRunForCurrent.title || "").trim() || parseUserTextAndImages(parentRunForCurrent.prompt).text.slice(0, 48) || "Parent Thread"}
+                  </Text>
+                  <Text style={{ fontSize: 12, fontWeight: "700", color: theme.accent }}>Open</Text>
+                </Pressable>
+              </View>
+            )}
+
+            {hasRaceStrip && activeRace && (
+              <View style={{ gap: 8 }}>
+                <View style={styles.raceBarTop}>
+                  <Text style={[styles.raceBarTitle, { color: theme.accent }]}>RACE ARENA</Text>
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    {onVerifyRace && (
+                      <Pressable
+                        style={[styles.raceMiniBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                        disabled={activeRace.verifying}
+                        onPress={() => onVerifyRace(activeRace.gid)}
+                      >
+                        <Text style={[styles.raceMiniTxt, { color: theme.textSoft }]}>
+                          {activeRace.verifying ? "Verifying…" : "↻ Verify All"}
+                        </Text>
+                      </Pressable>
+                    )}
+                    {onAdoptRaceWinner && (
+                      <Pressable
+                        style={[styles.raceMiniBtn, { borderColor: theme.accent, backgroundColor: theme.accent }]}
+                        disabled={Boolean(activeRace.adoptingId)}
+                        onPress={() => {
+                          setContextSheetOpen(false);
+                          onAdoptRaceWinner(activeRace.gid, run.id);
+                        }}
+                      >
+                        <Text style={[styles.raceMiniTxt, { color: theme.accentText, fontWeight: "700" }]}>
+                          {activeRace.adoptingId === run.id ? "Adopting…" : "Adopt This"}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {activeRace.runIds.map((rid) => {
+                    const entry = activeRace.entries.find((e) => e.run_id === rid);
+                    const colRun = wsColumns.find((c) => c.id === rid);
+                    const isCur = run.id === rid;
+                    const label = entry?.model || entry?.provider || colRun?.title?.slice(0, 18) || rid.slice(0, 6);
+                    return (
+                      <Pressable
+                        key={rid}
+                        style={[
+                          styles.raceChip,
+                          {
+                            borderColor: isCur ? theme.accent : theme.border,
+                            backgroundColor: isCur ? theme.accentBg : theme.bgElevated,
+                          },
+                        ]}
+                        onPress={() => {
+                          setContextSheetOpen(false);
+                          if (colRun) onSelectColumn(colRun);
+                          else onOpenRunById?.(rid);
+                        }}
+                      >
+                        <Text style={[styles.raceChipTxt, { color: isCur ? theme.text : theme.textSoft }]}>
+                          {label}
+                        </Text>
+                        {entry && (entry.additions > 0 || entry.deletions > 0) ? (
+                          <Text style={{ fontFamily: MONO_FONT, fontSize: 10, color: theme.ok }}>
+                            +{entry.additions} -{entry.deletions}
+                          </Text>
+                        ) : null}
+                        {entry?.verify_ran ? (
+                          <Text style={{ fontSize: 10, fontWeight: "700", color: entry.verify_ok ? theme.ok : theme.err }}>
+                            {entry.verify_ok ? "✓" : "✗"}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+
+            {hasSubThingsStrip && (
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                  <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                    SUBAGENTS, SIDE CHATS &amp; PRS
+                  </Text>
+                  {onStartSideChat && run.thread_kind !== "side" && run.thread_kind !== "subagent" && (
+                    <Pressable
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setContextSheetOpen(false);
+                        onStartSideChat(run);
+                      }}
+                      style={{
+                        paddingHorizontal: 9,
+                        paddingVertical: 4,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: theme.accentBorder,
+                        backgroundColor: theme.accentBg,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.accent }}>+ Side</Text>
+                    </Pressable>
+                  )}
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {subagentsForRun
+                    .slice()
+                    .sort((a, b) => {
+                      const aLive = isRunLiveStatus(a.run.status) ? 0 : 1;
+                      const bLive = isRunLiveStatus(b.run.status) ? 0 : 1;
+                      if (aLive !== bLive) return aLive - bLive;
+                      return (b.run.updated_at || b.run.created_at || 0) - (a.run.updated_at || a.run.created_at || 0);
+                    })
+                    .slice(0, 12)
+                    .map((sub) => {
+                      const live = isRunLiveStatus(sub.run.status);
+                      const subCol = runStatusToneColor(computeRunStatusTone(sub.run), theme);
+                      return (
+                        <Pressable
+                          key={`ctx-sub-${sub.run.id}`}
+                          onPress={() => {
+                            void Haptics.selectionAsync();
+                            setContextSheetOpen(false);
+                            onSelectColumn(sub.run);
+                          }}
+                          style={({ pressed }) => [
+                            {
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 5,
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 999,
+                              borderWidth: 1,
+                              borderColor: live ? theme.accent : theme.borderStrong,
+                              backgroundColor: live ? theme.accentBg : theme.bgElevated,
+                            },
+                            pressStyle(pressed, 0.95),
+                          ]}
+                        >
+                          {live ? (
+                            <PulseDot color={subCol} size={6} active />
+                          ) : (
+                            <StatusDot color={subCol} size={6} />
+                          )}
+                          <Text style={{ fontSize: 10, fontWeight: "700", fontFamily: MONO_FONT, color: live ? theme.accent : theme.textMuted }}>
+                            sub
+                          </Text>
+                          <Text style={{ fontSize: 12, color: theme.text, fontWeight: live ? "600" : "400", maxWidth: 160 }} numberOfLines={1}>
+                            {subagentDisplayName(sub.run)}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  {sideChatsForRun.map((sc) => (
+                    <Pressable
+                      key={`ctx-side-${sc.run.id}`}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setContextSheetOpen(false);
+                        onSelectColumn(sc.run);
+                      }}
+                      style={({ pressed }) => [
+                        {
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: "rgba(192, 132, 252, 0.38)",
+                          backgroundColor: "rgba(192, 132, 252, 0.10)",
+                        },
+                        pressStyle(pressed, 0.95),
+                      ]}
+                    >
+                      <StatusDot color={runStatusToneColor(computeRunStatusTone(sc.run), theme)} size={6} />
+                      <Text style={{ fontSize: 10.5, fontWeight: "700", color: "#c084fc" }}>⑂</Text>
+                      <Text style={{ fontSize: 12, color: theme.text, maxWidth: 160 }} numberOfLines={1}>
+                        {sc.title}
+                      </Text>
+                    </Pressable>
+                  ))}
+                  {allInfoPrs.map((item) => (
+                    <Pressable
+                      key={`ctx-pr-${prCacheKey(item.pr)}`}
+                      onPress={() => {
+                        setContextSheetOpen(false);
+                        openThreadInfoSheet(item.pr);
+                      }}
+                      style={({ pressed }) => [
+                        {
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: theme.borderStrong,
+                          backgroundColor: theme.bgElevated,
+                        },
+                        pressStyle(pressed, 0.95),
+                      ]}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "700", fontFamily: MONO_FONT, color: theme.ok }}>
+                        PR #{item.pr.number}
+                      </Text>
+                    </Pressable>
+                  ))}
+                  {subagentsForRun.length > 12 && (
+                    <Pressable
+                      onPress={() => {
+                        setContextSheetOpen(false);
+                        openThreadInfoSheet(null);
+                      }}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: theme.border,
+                        backgroundColor: theme.bgElevated,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.textMuted }}>
+                        +{subagentsForRun.length - 12} more in Info
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            )}
+
+            {hasWorkflowStrip && (
+              <View style={{ gap: 8 }}>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  WORKFLOW PIPELINE ({completedWorkflowSteps}/{workflowSteps.length})
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {workflowSteps.map((st, idx) => {
+                    const stColor =
+                      st.status === "completed"
+                        ? theme.ok
+                        : st.status === "failed"
+                          ? theme.err
+                          : st.status === "running" || st.status === "waiting_approval"
+                            ? theme.warn
+                            : theme.textMuted;
+                    return (
+                      <Pressable
+                        key={st.step_id}
+                        onPress={() => {
+                          setContextSheetOpen(false);
+                          jumpToStepById(st.step_id);
+                        }}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor: theme.border,
+                          backgroundColor: theme.bgElevated,
+                        }}
+                      >
+                        <StatusDot color={stColor} size={6} />
+                        <Text style={{ fontSize: 11.5, fontWeight: "600", color: theme.textSoft }}>
+                          {idx + 1}. {st.title || st.step_id}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+
+            {(hasWorktreeChip || hasVerifyBadge) && (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 11, fontWeight: "700", color: theme.textMuted }}>
+                  ENVIRONMENT &amp; VERIFY
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  {hasWorktreeChip && run.worktree_branch && (
+                    <View
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 9,
+                        borderWidth: 1,
+                        borderColor: theme.border,
+                        backgroundColor: theme.bgElevated,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: theme.textSoft }}>
+                        ⎇ Worktree: {run.worktree_branch}
+                      </Text>
+                    </View>
+                  )}
+                  {hasVerifyBadge && (
+                    <View
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 9,
+                        borderWidth: 1,
+                        borderColor: theme.ok,
+                        backgroundColor: theme.okBg,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: "700", color: theme.ok }}>
+                        ✓ Verify Loop ×{loopMax}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+              </View>
+            )}
+          </ScrollView>
+        )}
+      </SheetModal>
     </KeyboardAvoidingView>
     </View>
   );

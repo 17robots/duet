@@ -35,7 +35,6 @@ import {
   type MobileTileKind,
 } from "./runFilters";
 import { MONO_FONT, useTheme, type ThemePalette } from "./theme";
-import { SwipeableRow } from "./SwipeableRow";
 import { shouldAutoExpandChildren } from "./mobileNavHelpers";
 import {
   classifyMobileRunState,
@@ -44,7 +43,7 @@ import {
   type RunRecord,
   type WorkspacePaneItem,
 } from "./types";
-import { contrastOnFill, pressStyle, PulseDot, StatusDot } from "./ui";
+import { contrastOnFill, deferModal, pressStyle, PulseDot, SheetActionRow, SheetModal, StatusDot } from "./ui";
 
 export type { DrawerBulkAction };
 
@@ -225,11 +224,6 @@ interface DrawerThreadRowProps {
   onToggleShowAllSubs: (runId: string, currentlyShowingAll: boolean) => void;
   onOpenTriage: (run: RunRecord) => void;
   onOpenChildThread: (run: RunRecord) => void;
-  onSettleRun: (run: RunRecord) => void;
-  onApproveRun: (run: RunRecord) => void;
-  onSnoozeRun: (runId: string) => void;
-  onSwipeStart: () => void;
-  swipeDisabled: boolean;
 }
 
 const DrawerThreadRow = React.memo(function DrawerThreadRow({
@@ -252,11 +246,6 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   onToggleShowAllSubs,
   onOpenTriage,
   onOpenChildThread,
-  onSettleRun,
-  onApproveRun,
-  onSnoozeRun,
-  onSwipeStart,
-  swipeDisabled,
 }: DrawerThreadRowProps) {
   const title = runDisplayTitle(run);
   const state = classifyMobileRunState(run);
@@ -267,33 +256,8 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
   const hasChildren = childSides.length > 0 || childSubs.length > 0;
   const visibleChildSubs = showAllSubs ? childSubs : childSubs.slice(0, 6);
 
-  const isWaitingApproval = run.status === "waiting_approval";
-
   return (
     <View style={styles.wsItemWrap}>
-      <SwipeableRow
-        borderRadius={9}
-        disabled={swipeDisabled || isLifted}
-        onSwipeStart={onSwipeStart}
-        leftAction={{
-          label: "✓ Settle",
-          color: theme.ok,
-          onTrigger: () => onSettleRun(run),
-        }}
-        rightAction={
-          isWaitingApproval
-            ? {
-                label: "✓ Approve",
-                color: theme.warn,
-                onTrigger: () => onApproveRun(run),
-              }
-            : {
-                label: "Snooze 1h",
-                color: theme.accent,
-                onTrigger: () => onSnoozeRun(run.id),
-              }
-        }
-      >
       <Pressable
         style={({ pressed }) => [
           styles.navItem,
@@ -363,7 +327,6 @@ const DrawerThreadRow = React.memo(function DrawerThreadRow({
           <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
         </Pressable>
       </Pressable>
-      </SwipeableRow>
 
       {hasChildren && childrenExpanded && (
         <View style={[styles.childTree, { borderLeftColor: theme.border }]}>
@@ -446,10 +409,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     selectWorkspace: onSelectWorkspace,
     sweepWorkspace: onSweepWorkspace,
     reopenRun: onReopenRun,
-    snoozeRun: onSnoozeRun,
     wakeRun: onWakeRun,
-    settleRun: onSettleRun,
-    approveRun: onApproveRun,
     refreshDrawer: onRefresh,
     selectWorkspacePane: onSelectWorkspacePane,
     closeWorkspacePane: onCloseWorkspacePane,
@@ -460,6 +420,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
 
   // Desktop-parity drawer state: footer bucket, persisted scope filter, persisted collapsed workspaces
   const [footerBucket, setFooterBucket] = useState<NavFooterBucket>("active");
+  const [wsMenuShelf, setWsMenuShelf] = useState<DrawerWorkspaceShelf | null>(null);
   const [navScope, setNavScope] = useState<DrawerSubFilter>("all");
   const [collapsedWs, setCollapsedWs] = useState<Record<string, boolean>>({});
   const [vaultRuns, setVaultRuns] = useState<RunRecord[]>([]);
@@ -757,7 +718,7 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [drawerAnim],
   );
 
-  const nowMs = Math.max(Date.now(), nowTick);
+  const nowMs = nowTick;
 
   const childrenByParent = useMemo(() => {
     const sides = new Map<string, RunRecord[]>();
@@ -972,6 +933,10 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 void Haptics.selectionAsync();
                 onSelectWorkspace(shelf.ws);
               }}
+              onLongPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                setWsMenuShelf(shelf);
+              }}
             >
               {isHome && (
                 <Text style={[styles.wsHomeGlyph, { color: isActiveWs ? theme.text : theme.textMuted }]}>
@@ -1034,19 +999,18 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
               </Pressable>
             )}
 
-            {shelf.hasDone && (
-              <Pressable
-                hitSlop={6}
-                style={({ pressed }) => [styles.wsActBtn, pressStyle(pressed, 0.9)]}
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onSweepWorkspace(shelf.ws);
-                }}
-                accessibilityLabel={`Settle finished threads in ${shelf.ws}`}
-              >
-                <Text style={[styles.wsSweepTxt, { color: theme.ok }]}>✓</Text>
-              </Pressable>
-            )}
+            <Pressable
+              hitSlop={6}
+              style={({ pressed }) => [styles.wsActBtn, pressStyle(pressed, 0.9)]}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setWsMenuShelf(shelf);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Workspace actions for ${isHome ? "Home" : shelf.ws}`}
+            >
+              <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
+            </Pressable>
 
             <Pressable
               hitSlop={6}
@@ -1055,7 +1019,8 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 void Haptics.selectionAsync();
                 onStartBlankChat(shelf.ws);
               }}
-              accessibilityLabel={`New chat in ${shelf.ws}`}
+              accessibilityRole="button"
+              accessibilityLabel={`New chat in ${isHome ? "Home" : shelf.ws}`}
             >
               <Text style={[styles.wsAddTxt, { color: theme.textMuted }]}>+</Text>
             </Pressable>
@@ -1069,15 +1034,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
         const badge = paneKindToBadge(pane.kind);
         return (
           <View style={styles.wsItemWrap}>
-            <SwipeableRow
-              borderRadius={9}
-              disabled={Boolean(drawerDrag)}
-              leftAction={{
-                label: "× Close",
-                color: theme.err,
-                onTrigger: () => onCloseWorkspacePane(pane),
-              }}
-            >
             <Pressable
               style={({ pressed }) => [
                 styles.navItem,
@@ -1123,7 +1079,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
                 <Text style={[styles.paneCloseTxt, { color: theme.textDim }]}>×</Text>
               </Pressable>
             </Pressable>
-            </SwipeableRow>
           </View>
         );
       }
@@ -1165,11 +1120,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           onToggleShowAllSubs={handleToggleShowAllSubs}
           onOpenTriage={onOpenTriageRun}
           onOpenChildThread={handleOpenChildThread}
-          onSettleRun={onSettleRun}
-          onApproveRun={onApproveRun}
-          onSnoozeRun={(runId) => void onSnoozeRun(runId, 60)}
-          onSwipeStart={clearDrawerPendingHold}
-          swipeDisabled={Boolean(drawerDrag)}
         />
       );
     },
@@ -1179,7 +1129,6 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
       updateNavScope,
       toggleWsCollapsed,
       onSelectWorkspace,
-      onSweepWorkspace,
       onStartBlankChat,
       activePaneId,
       onClose,
@@ -1200,11 +1149,8 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
       handleToggleShowAllSubs,
       onOpenTriageRun,
       handleOpenChildThread,
-      onSettleRun,
-      onApproveRun,
-      onSnoozeRun,
-      clearDrawerPendingHold,
-      drawerDrag,
+      homeViewMode,
+      onToggleHomeViewMode,
     ],
   );
 
@@ -1220,14 +1166,11 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           style={({ pressed }) => [styles.bucketRow, pressStyle(pressed, 0.98)]}
           onPress={() => {
             void Haptics.selectionAsync();
-            if (footerBucket === "snoozed") {
-              void onWakeRun(r.id);
-            } else if (footerBucket === "settled") {
-              void onReopenRun(r);
-            } else if (footerBucket === "vault") {
-              handleVaultRestore(r.id);
-            }
+            onClose();
+            void onOpenThread(r);
           }}
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${runDisplayTitle(r)}`}
         >
           <View style={styles.bucketHit}>
             <Text style={[styles.bucketName, { color: theme.textSoft }]} numberOfLines={1}>
@@ -1240,26 +1183,80 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           </View>
           {footerBucket === "vault" ? (
             <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={`Restore ${runDisplayTitle(r)} from Vault`}
               style={[
                 styles.vaultRestoreBtn,
                 { borderColor: theme.accent, backgroundColor: theme.accentBg },
               ]}
-              onPress={() => handleVaultRestore(r.id)}
+              onPress={(e) => {
+                e.stopPropagation?.();
+                handleVaultRestore(r.id);
+              }}
             >
               <Text style={[styles.vaultRestoreTxt, { color: theme.accent }]}>Restore</Text>
             </Pressable>
+          ) : footerBucket === "snoozed" ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`Wake ${runDisplayTitle(r)}`}
+                style={[
+                  styles.vaultRestoreBtn,
+                  { borderColor: theme.accent, backgroundColor: theme.accentBg },
+                ]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  void onWakeRun(r.id);
+                }}
+              >
+                <Text style={[styles.vaultRestoreTxt, { color: theme.accent }]}>Wake</Text>
+              </Pressable>
+              <Pressable
+                hitSlop={8}
+                style={styles.navItemMore}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  onOpenTriageRun(r);
+                }}
+              >
+                <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
+              </Pressable>
+            </View>
           ) : (
-            <Pressable
-              hitSlop={8}
-              style={styles.navItemMore}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                void Haptics.selectionAsync();
-                onOpenTriageRun(r);
-              }}
-            >
-              <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`Restore ${runDisplayTitle(r)}`}
+                style={[
+                  styles.vaultRestoreBtn,
+                  { borderColor: theme.accent, backgroundColor: theme.accentBg },
+                ]}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  void onReopenRun(r);
+                }}
+              >
+                <Text style={[styles.vaultRestoreTxt, { color: theme.accent }]}>Restore</Text>
+              </Pressable>
+              <Pressable
+                hitSlop={8}
+                style={styles.navItemMore}
+                onPress={(e) => {
+                  e.stopPropagation?.();
+                  void Haptics.selectionAsync();
+                  onOpenTriageRun(r);
+                }}
+              >
+                <Text style={[styles.navItemMoreTxt, { color: theme.textDim }]}>⋯</Text>
+              </Pressable>
+            </View>
           )}
         </Pressable>
       );
@@ -1267,6 +1264,8 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
     [
       footerBucket,
       theme,
+      onClose,
+      onOpenThread,
       onWakeRun,
       onReopenRun,
       handleVaultRestore,
@@ -1839,6 +1838,56 @@ export const NavigationDrawer = React.memo(function NavigationDrawer({
           )}
         </View>
       </Animated.View>
+
+      <SheetModal
+        visible={Boolean(wsMenuShelf)}
+        onClose={() => setWsMenuShelf(null)}
+        sheetStyle={{ gap: 10 }}
+      >
+        {wsMenuShelf && (
+          <>
+            <Text style={{ fontSize: 15, fontWeight: "700", color: theme.text }} numberOfLines={1}>
+              {wsMenuShelf.ws === "home" ? "Home" : `/${wsMenuShelf.ws}`}
+            </Text>
+            <SheetActionRow
+              label="New Chat"
+              trailing="+"
+              tone="accent"
+              highlighted
+              haptic
+              onPress={() => {
+                const ws = wsMenuShelf.ws;
+                setWsMenuShelf(null);
+                onStartBlankChat(ws);
+              }}
+            />
+            {wsMenuShelf.doneCount > 0 && (
+              <SheetActionRow
+                label={`Sweep ${wsMenuShelf.doneCount} Finished Thread${wsMenuShelf.doneCount === 1 ? "" : "s"}`}
+                trailing="✓"
+                tone="ok"
+                haptic
+                onPress={() => {
+                  const ws = wsMenuShelf.ws;
+                  setWsMenuShelf(null);
+                  deferModal(() => onSweepWorkspace(ws));
+                }}
+              />
+            )}
+            <SheetActionRow
+              label="Manage Workspace"
+              trailing="›"
+              haptic
+              onPress={() => {
+                const ws = wsMenuShelf.ws;
+                setWsMenuShelf(null);
+                onClose();
+                deferModal(() => onOpenWorkspaceManager("manage", undefined, ws));
+              }}
+            />
+          </>
+        )}
+      </SheetModal>
     </View>
   );
 });

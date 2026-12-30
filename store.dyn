@@ -24,6 +24,7 @@ const EventRingCap: usize = 2048
 const MaxThoughtBufs: usize = 32
 const ThoughtFlushMs: i64 = 350
 const ThoughtFlushBytes: usize = 4096
+const MaxSseWaiters: usize = 256
 
 nocopy struct ThoughtBufSlot {
   active: bool,
@@ -129,6 +130,13 @@ nocopy struct JsonCache {
   mem: region,
 }
 
+nocopy struct UsageDashCacheSlot {
+  cache: JsonCache,
+  cached_at: i64,
+  runs_gen: i64,
+  dash_gen: u64,
+}
+
 nocopy struct EventRingHalfBox {
   items: [EventRingHalf]EventRecord,
   buf: []u8,
@@ -154,6 +162,8 @@ nocopy struct Engine {
   in_memory_db: bool,
   lock: sync.Mutex,
   event_cond: sync.Condition,
+  sse_wake_fds: [MaxSseWaiters]isize,
+  sse_wake_count: usize,
   coord_cond: sync.Condition,
   coord_seq: u64,
   sync_version: i64,
@@ -165,11 +175,13 @@ nocopy struct Engine {
   providers_cache: JsonCache,
   providers_cache_len: atomic.AtomicU64,
   providers_cache_at: i64,
+  providers_gen: atomic.AtomicU64,
   providers_refreshing: bool,
   workflows_lock: sync.Mutex,
   workflows_cache: JsonCache,
   workflows_cache_len: atomic.AtomicU64,
   workflows_cache_at: i64,
+  workflows_gen: atomic.AtomicU64,
   settings_lock: sync.Mutex,
   settings_cache: JsonCache,
   settings_cache_len: atomic.AtomicU64,
@@ -179,6 +191,9 @@ nocopy struct Engine {
   usage_cache: JsonCache,
   usage_cache_len: atomic.AtomicU64,
   usage_cache_at: i64,
+  usage_dash_gen: atomic.AtomicU64,
+  usage_dash_lock: sync.Mutex,
+  usage_dash_slots: [3]UsageDashCacheSlot,
   hook_cfg_lock: sync.Mutex,
   hook_cfg_cond: sync.Condition,
   hook_cfg_busy: bool,
@@ -198,6 +213,8 @@ nocopy struct Engine {
   notify_workers: [MaxNotifyWorkers]NotifyWorkerSlot,
   term_lock: sync.Mutex,
   term_cond: sync.Condition,
+  term_wake_fds: [MaxSseWaiters]isize,
+  term_wake_count: usize,
   term_seq: u64,
   terminals: [MaxTerminals]TerminalSlot,
   warm_pool_enabled: bool,
@@ -242,7 +259,9 @@ const StmtImportInsertStep: usize = 23
 const StmtImportUpdateStep: usize = 24
 const StmtImportHasActiveSteer: usize = 25
 const StmtImportUpdateRun: usize = 26
-const StmtCacheCount: usize = 27
+const StmtBootstrapEtag: usize = 27
+const StmtCacheCount: usize = 28
+const CurrentDbSchemaVersion: i64 = 2
 
 struct CachedStmtSlot {
   stmt: sqlite.Statement,
@@ -416,9 +435,13 @@ fn eng_store_providers_cache(eng: *Engine, encoded: str) {
   old: JsonCache
   sync.lock(&eng.providers_lock)
   old = #take(&eng.providers_cache)
+  changed := old.json.len > 0 && old.json != next.json
   eng.providers_cache = #take(&next)
   eng.providers_cache_at = ts
   atomic.store_u64(&eng.providers_cache_len, encoded.len, atomic.Release)
+  if changed {
+    _ = atomic.fetch_add_u64(&eng.providers_gen, 1, atomic.AcqRel)
+  }
   eng.providers_refreshing = false
   sync.unlock(&eng.providers_lock)
   _ = old.json.len
@@ -940,6 +963,26 @@ fn init_engine_with_fallback(
     "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA busy_timeout=3000; PRAGMA mmap_size=0;",
     schema_buf[..],
   )
+  db_schema_ver: i64 = 0
+  {
+    v_ok := true
+    vprep := sqlite.Prepared{}
+    for {
+      vprep = sq_prepare(db, "PRAGMA user_version;") catch {
+        v_ok = false
+        break
+      }
+      break
+    }
+    if v_ok {
+      vstmt := vprep.statement
+      if sqlite.first(&vstmt) catch false {
+        db_schema_ver = sqlite.integer(&vstmt, 0)
+      }
+      sqlite.finalize(&vstmt)
+    }
+  }
+  if db_schema_ver < CurrentDbSchemaVersion {
   try sq_execute(
     db,
     `CREATE TABLE IF NOT EXISTS runs (
@@ -1252,10 +1295,51 @@ fn init_engine_with_fallback(
   sq_execute(db, `CREATE TABLE IF NOT EXISTS schedule_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, schedule_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok', signature_ok INTEGER NOT NULL DEFAULT 1, payload_preview TEXT NOT NULL DEFAULT '', rendered_prompt TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE TABLE IF NOT EXISTS workflow_questions (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, workflow_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'decision', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', choices_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', answer_choice TEXT NOT NULL DEFAULT '', answer_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, answered_at INTEGER NOT NULL DEFAULT 0);`, schema_buf[..]) catch {}
   sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(run_id UNINDEXED, title, content, tokenize='unicode61');`, schema_buf[..]) catch {}
-  sq_execute(db, `CREATE VIRTUAL TABLE IF NOT EXISTS run_steps_fts USING fts5(run_id UNINDEXED, content, tokenize='unicode61');`, schema_buf[..]) catch {}
+  // External-content FTS5 for run_steps (content='run_steps', content_rowid='rowid'):
+  // eliminates duplicate text storage in run_steps_fts_content (~40% DB size reduction + ~50% lower step write amp).
+  steps_fts_needs_create := true
+  steps_fts_is_legacy := false
+  {
+    f_ok := true
+    fprep := sqlite.Prepared{}
+    for {
+      fprep = sq_prepare(db, "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'run_steps_fts';") catch {
+        f_ok = false
+        break
+      }
+      break
+    }
+    if f_ok {
+      fstmt := fprep.statement
+      if sqlite.first(&fstmt) catch false {
+        fts_sql := sq_text(&fstmt, 0)
+        if strings.contains(fts_sql, "content='run_steps'") || strings.contains(fts_sql, `content="run_steps"`) {
+          steps_fts_needs_create = false
+        } else {
+          steps_fts_is_legacy = true
+        }
+      }
+      sqlite.finalize(&fstmt)
+    }
+  }
   // Install O(1) per-row rowid-keyed FTS5 triggers: runs -> messages_fts, run_steps -> run_steps_fts.
   // Eliminates O(K^2) full-thread group_concat FTS re-indexing on every step insert/update.
   sq_execute(db, `DROP TRIGGER IF EXISTS trg_runs_fts_ins; DROP TRIGGER IF EXISTS trg_runs_fts_upd; DROP TRIGGER IF EXISTS trg_runs_fts_del; DROP TRIGGER IF EXISTS trg_steps_fts_ins; DROP TRIGGER IF EXISTS trg_steps_fts_upd; DROP TRIGGER IF EXISTS trg_steps_fts_del;`, schema_buf[..]) catch {}
+  steps_fts_ok := true
+  if steps_fts_is_legacy {
+    sq_execute(db, `DROP TABLE IF EXISTS run_steps_fts;`, schema_buf[..]) catch {
+      steps_fts_ok = false
+    }
+  }
+  if steps_fts_ok && steps_fts_needs_create {
+    sq_execute(
+      db,
+      `CREATE VIRTUAL TABLE IF NOT EXISTS run_steps_fts USING fts5(prompt, output, content='run_steps', content_rowid='rowid', tokenize='unicode61');`,
+      schema_buf[..],
+    ) catch {
+      steps_fts_ok = false
+    }
+  }
   sq_execute(
     db,
     `CREATE TRIGGER trg_runs_fts_ins AFTER INSERT ON runs BEGIN
@@ -1283,35 +1367,38 @@ fn init_engine_with_fallback(
   sq_execute(
     db,
     `CREATE TRIGGER trg_steps_fts_ins AFTER INSERT ON run_steps BEGIN
-       DELETE FROM run_steps_fts WHERE rowid = NEW.rowid;
-       INSERT INTO run_steps_fts(rowid, run_id, content) VALUES (NEW.rowid, NEW.run_id, NEW.prompt || ' ' || NEW.output);
+       INSERT INTO run_steps_fts(rowid, prompt, output) VALUES (NEW.rowid, NEW.prompt, NEW.output);
      END;`,
     schema_buf[..],
-  ) catch {}
+  ) catch {
+    steps_fts_ok = false
+  }
   sq_execute(
     db,
     `CREATE TRIGGER trg_steps_fts_upd AFTER UPDATE OF prompt, output ON run_steps BEGIN
-       DELETE FROM run_steps_fts WHERE rowid = OLD.rowid;
-       INSERT INTO run_steps_fts(rowid, run_id, content) VALUES (NEW.rowid, NEW.run_id, NEW.prompt || ' ' || NEW.output);
+       INSERT INTO run_steps_fts(run_steps_fts, rowid, prompt, output) VALUES ('delete', OLD.rowid, OLD.prompt, OLD.output);
+       INSERT INTO run_steps_fts(rowid, prompt, output) VALUES (NEW.rowid, NEW.prompt, NEW.output);
      END;`,
     schema_buf[..],
-  ) catch {}
+  ) catch {
+    steps_fts_ok = false
+  }
   sq_execute(
     db,
     `CREATE TRIGGER trg_steps_fts_del AFTER DELETE ON run_steps BEGIN
-       DELETE FROM run_steps_fts WHERE rowid = OLD.rowid;
+       INSERT INTO run_steps_fts(run_steps_fts, rowid, prompt, output) VALUES ('delete', OLD.rowid, OLD.prompt, OLD.output);
      END;`,
     schema_buf[..],
-  ) catch {}
-  // One-time migration/backfill so messages_fts (runs) and run_steps_fts (run_steps) match rowids cleanly
+  ) catch {
+    steps_fts_ok = false
+  }
+  // One-time migration/backfill so messages_fts (runs) and external-content run_steps_fts (run_steps) match cleanly
   sq_execute(
     db,
     `DELETE FROM messages_fts
      WHERE EXISTS (
        SELECT 1 FROM messages_fts f LEFT JOIN runs r ON r.rowid = f.rowid
        WHERE r.id IS NULL OR r.id != f.run_id LIMIT 1
-     ) OR (
-       NOT EXISTS (SELECT 1 FROM run_steps_fts LIMIT 1) AND EXISTS (SELECT 1 FROM run_steps LIMIT 1)
      );`,
     schema_buf[..],
   ) catch {}
@@ -1323,23 +1410,11 @@ fn init_engine_with_fallback(
      WHERE NOT EXISTS (SELECT 1 FROM messages_fts LIMIT 1);`,
     schema_buf[..],
   ) catch {}
-  sq_execute(
-    db,
-    `DELETE FROM run_steps_fts
-     WHERE EXISTS (
-       SELECT 1 FROM run_steps_fts f LEFT JOIN run_steps s ON s.rowid = f.rowid
-       WHERE s.run_id IS NULL OR s.run_id != f.run_id LIMIT 1
-     );`,
-    schema_buf[..],
-  ) catch {}
-  sq_execute(
-    db,
-    `INSERT INTO run_steps_fts(rowid, run_id, content)
-     SELECT s.rowid, s.run_id, s.prompt || ' ' || s.output
-     FROM run_steps s
-     WHERE NOT EXISTS (SELECT 1 FROM run_steps_fts LIMIT 1);`,
-    schema_buf[..],
-  ) catch {}
+  if steps_fts_ok && steps_fts_needs_create {
+    sq_execute(db, `INSERT INTO run_steps_fts(run_steps_fts) VALUES('rebuild');`, schema_buf[..]) catch {
+      steps_fts_ok = false
+    }
+  }
   // Secondary indexes for hot read/sync queries (events by run, run list ordering, external_ref & parent lookups).
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_board_notes_run_id ON board_notes(run_id, id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);", schema_buf[..]) catch {}
@@ -1362,6 +1437,7 @@ fn init_engine_with_fallback(
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_runs_thread_group ON runs(thread_group_id);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_order ON run_steps(run_id, started_at, seq);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_seq ON run_steps(run_id, seq);", schema_buf[..]) catch {}
+  sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_run_steps_run_seq_pm ON run_steps(run_id, seq, provider, model);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_schedule_deliveries_sched ON schedule_deliveries(schedule_id, created_at DESC);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_thread_issue_links_key ON thread_issue_links(issue_key);", schema_buf[..]) catch {}
   sq_execute(db, "CREATE INDEX IF NOT EXISTS idx_workflow_questions_status ON workflow_questions(status, created_at DESC);", schema_buf[..]) catch {}
@@ -1371,6 +1447,10 @@ fn init_engine_with_fallback(
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_ins AFTER INSERT ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_upd AFTER UPDATE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
   sq_execute(db, "CREATE TRIGGER IF NOT EXISTS trg_runs_etag_del AFTER DELETE ON runs BEGIN UPDATE runs_etag_meta SET gen = gen + 1 WHERE id = 1; END;", schema_buf[..]) catch {}
+  if steps_fts_ok {
+    sq_execute(db, "PRAGMA user_version = 2;", schema_buf[..]) catch {}
+  }
+  }
   // Startup crash recovery: only run when starting the primary `duet serve` daemon (or in-memory tests),
   // NEVER when invoking CLI subcommands (`duet providers`, `duet run`, etc.) while `duet serve` is live.
   should_recover := recover_orphans && (db_path == ":memory:" || !another_duet_serve_alive(db_path))
@@ -1396,6 +1476,12 @@ fn init_engine_with_fallback(
   eng.in_memory_db = db_path == ":memory:"
   eng.lock = sync.mutex()
   eng.event_cond = sync.condition()
+  for i in 0..MaxSseWaiters {
+    eng.sse_wake_fds[i] = -1
+    eng.term_wake_fds[i] = -1
+  }
+  eng.sse_wake_count = 0
+  eng.term_wake_count = 0
   eng.coord_cond = sync.condition()
   eng.coord_seq = 0
   eng.sync_version = 0
@@ -1411,6 +1497,10 @@ fn init_engine_with_fallback(
   eng.settings_cache_at = 0
   eng.usage_lock = sync.mutex()
   eng.usage_cache_at = 0
+  eng.usage_dash_lock = sync.mutex()
+  atomic.store_u64(&eng.providers_gen, 0, atomic.Release)
+  atomic.store_u64(&eng.workflows_gen, 0, atomic.Release)
+  atomic.store_u64(&eng.usage_dash_gen, 0, atomic.Release)
   eng.hook_cfg_lock = sync.mutex()
   eng.hook_cfg_cond = sync.condition()
   eng.hook_cfg_busy = false
@@ -1467,8 +1557,9 @@ fn invalidate_providers_cache(eng: *Engine) {
   eng.providers_cache_at = 0
   eng.providers_cache.json = ""
   atomic.store_u64(&eng.providers_cache_len, 0, atomic.Release)
+  _ = atomic.fetch_add_u64(&eng.providers_gen, 1, atomic.AcqRel)
   sync.unlock(&eng.providers_lock)
-  invalidate_agy_auth_cache()
+  invalidate_agy_auth_cache_db(eng)
   wake_scheduler(eng)
 }
 
@@ -1477,6 +1568,7 @@ fn invalidate_workflows_cache(eng: *Engine) {
   eng.workflows_cache_at = 0
   eng.workflows_cache.json = ""
   atomic.store_u64(&eng.workflows_cache_len, 0, atomic.Release)
+  _ = atomic.fetch_add_u64(&eng.workflows_gen, 1, atomic.AcqRel)
   sync.unlock(&eng.workflows_lock)
 }
 
@@ -1488,10 +1580,55 @@ fn shrink_db_memory(eng: *Engine) {
   sq_execute(eng.db, "PRAGMA shrink_memory;", buf[..]) catch {}
 }
 
+fn register_wake_fd_locked(slots: []isize, count: *usize, write_fd: isize) isize {
+  if write_fd < 0 { return -1 }
+  for i in 0..slots.len {
+    if slots[i] < 0 {
+      slots[i] = write_fd
+      count.* += 1
+      return #cast(isize, i)
+    }
+  }
+  return -1
+}
+
+fn unregister_wake_fd_locked(slots: []isize, count: *usize, slot_idx: isize) {
+  if slot_idx < 0 { return }
+  idx := #cast(usize, slot_idx)
+  if idx < slots.len && slots[idx] >= 0 {
+    slots[idx] = -1
+    if count.* > 0 { count.* -= 1 }
+  }
+}
+
+fn signal_wake_fds_locked(slots: []isize, count: usize) {
+  if count == 0 { return }
+  seen: usize = 0
+  wake_byte: [1]u8 = [1]
+  for i in 0..slots.len {
+    fd := slots[i]
+    if fd >= 0 {
+      _ = process.write_pipe(fd, wake_byte[..]) catch {}
+      seen += 1
+      if seen >= count { break }
+    }
+  }
+}
+
+fn broadcast_event_locked(eng: *Engine) {
+  sync.condition_broadcast(&eng.event_cond)
+  signal_wake_fds_locked(eng.sse_wake_fds[..], eng.sse_wake_count)
+}
+
+fn broadcast_term_locked(eng: *Engine) {
+  sync.condition_broadcast(&eng.term_cond)
+  signal_wake_fds_locked(eng.term_wake_fds[..], eng.term_wake_count)
+}
+
 fn notify_events(eng: *Engine) {
   sync.lock(&eng.lock)
   eng.coord_seq += 1
-  sync.condition_broadcast(&eng.event_cond)
+  broadcast_event_locked(eng)
   sync.condition_broadcast(&eng.coord_cond)
   sync.unlock(&eng.lock)
 }
@@ -1545,7 +1682,7 @@ fn release_event_id_batch_locked(eng: *Engine) {
 fn abort_event_id_batch(eng: *Engine) {
   sync.lock(&eng.lock)
   release_event_id_batch_locked(eng)
-  sync.condition_broadcast(&eng.event_cond)
+  broadcast_event_locked(eng)
   sync.unlock(&eng.lock)
 }
 
@@ -1561,6 +1698,7 @@ fn close_engine(eng: *Engine) {
   }
   sync.unlock(&eng.worker_lock)
   sync.lock(&eng.lock)
+  broadcast_event_locked(eng)
   for *c in eng.coordinators[..] {
     if c.needs_join && c.tmem.thread != nil {
       c.needs_join = false
@@ -1619,6 +1757,9 @@ fn close_engine(eng: *Engine) {
   eng.config_box = .{}
   eng.providers_cache = .{}
   eng.workflows_cache = .{}
+  for *ds in eng.usage_dash_slots[..] {
+    ds.* = .{}
+  }
   eng.ring_halves[0] = .{}
   eng.ring_halves[1] = .{}
   shutdown_all_terminals(eng)
@@ -2296,7 +2437,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
     id := eng.last_event_id + 1
     eng.last_event_id = id
     push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
-    sync.condition_broadcast(&eng.event_cond)
+    broadcast_event_locked(eng)
     sync.unlock(&eng.lock)
     return
   }
@@ -2307,7 +2448,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
     id := eng.last_event_id + 1
     eng.last_event_id = id
     push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
-    sync.condition_broadcast(&eng.event_cond)
+    broadcast_event_locked(eng)
     sync.unlock(&eng.lock)
     buffer_thought_delta(eng, id, run_id, step_id, text, ts)
     return
@@ -2355,7 +2496,7 @@ fn emit_event(eng: *Engine, run_id: str, step_id: str, kind: str, text: str) {
   eng.last_event_id = id
   eng.coord_seq += 1
   push_event_ring_locked(eng, id, run_id, step_id, kind, text, ts)
-  sync.condition_broadcast(&eng.event_cond)
+  broadcast_event_locked(eng)
   sync.condition_broadcast(&eng.coord_cond)
   sync.unlock(&eng.lock)
 
@@ -2603,6 +2744,7 @@ fn update_step_state(
   }
   sqlite.run(&acq.stmt, status, #cast(i64, attempt), output, err_text, st, fi, run_id, step_id) catch {}
   eng_stmt_release(eng, &acq)
+  _ = atomic.fetch_add_u64(&eng.usage_dash_gen, 1, atomic.AcqRel)
   // Once a step finishes, flush any buffered thoughts and prune transient streaming chunk rows.
   if status == "completed" || status == "failed" || status == "cancelled" || status == "rejected" {
     flush_pending_thoughts_with_db(eng, run_id, 0, now)
@@ -3383,14 +3525,47 @@ fn list_runs(eng: *Engine, limit: i64) []RunRecord in region {
   return rows[..]
 }
 
-fn runs_list_etag(eng: *Engine, limit: i64) str in region {
+fn runs_list_gen(eng: *Engine) i64 {
   sqlite.checkout(&eng.db_gate)
   defer sqlite.checkin(&eng.db_gate)
-  acq := eng_stmt_acquire(eng, StmtRunsListEtag, "SELECT gen FROM runs_etag_meta WHERE id = 1") catch { return "" }
+  acq := eng_stmt_acquire(eng, StmtRunsListEtag, "SELECT gen FROM runs_etag_meta WHERE id = 1") catch { return 0 }
   defer eng_stmt_release(eng, &acq)
-  if !(sqlite.first(&acq.stmt) catch false) { return "" }
-  gen := sqlite.integer(&acq.stmt, 0)
+  if !(sqlite.first(&acq.stmt) catch false) { return 0 }
+  return sqlite.integer(&acq.stmt, 0)
+}
+
+fn runs_list_etag(eng: *Engine, limit: i64) str in region {
+  gen := runs_list_gen(eng)
+  if gen <= 0 { return "" }
   return strings.format("W/\"{}-{}\"", limit, gen)
+}
+
+struct BootstrapDbTokens {
+  runs_gen: i64,
+  sync_ver: i64,
+  queued_cnt: i64,
+  queued_max: i64,
+}
+
+fn bootstrap_db_tokens(eng: *Engine) BootstrapDbTokens {
+  sqlite.checkout(&eng.db_gate)
+  defer sqlite.checkin(&eng.db_gate)
+  acq := eng_stmt_acquire(
+    eng,
+    StmtBootstrapEtag,
+    `SELECT COALESCE((SELECT gen FROM runs_etag_meta WHERE id = 1), 0),
+            COALESCE((SELECT version FROM sync_state WHERE id = 1), 0),
+            (SELECT COUNT(*) FROM run_queued_messages),
+            COALESCE((SELECT MAX(updated_at) FROM run_queued_messages), 0)`,
+  ) catch { return .{} }
+  defer eng_stmt_release(eng, &acq)
+  if !(sqlite.first(&acq.stmt) catch false) { return .{} }
+  return .{
+    runs_gen: sqlite.integer(&acq.stmt, 0),
+    sync_ver: sqlite.integer(&acq.stmt, 1),
+    queued_cnt: sqlite.integer(&acq.stmt, 2),
+    queued_max: sqlite.integer(&acq.stmt, 3),
+  }
 }
 
 fn list_child_runs(eng: *Engine, parent_id: str) []RunRecord in region {

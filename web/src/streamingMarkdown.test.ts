@@ -128,4 +128,63 @@ describe("splitSegmentsIncremental", () => {
       expect(state.segments).toEqual(fresh.segments);
     }
   });
+
+  test("splits oversized (>4KB) tight ordered lists at top-level boundaries preserving start numbers", () => {
+    // Explicit 1..N numbering
+    const explicitItems = Array.from(
+      { length: 80 },
+      (_, i) => `${i + 1}. Explicit item ${i + 1} with enough descriptive prose to cross the 4KB split threshold cleanly (${"a".repeat(90)}).`,
+    );
+    const explicitDoc = explicitItems.join("\n");
+    let state: IncrementalSplitState | null = null;
+    for (let len = 1; len <= explicitDoc.length; len += 37) {
+      const prefix = explicitDoc.slice(0, len);
+      state = splitSegmentsIncremental(prefix, state);
+      const fresh = splitSegmentsIncremental(prefix, null);
+      expect(state.segments).toEqual(fresh.segments);
+    }
+    state = splitSegmentsIncremental(explicitDoc, state);
+    expect(state.segments.length).toBeGreaterThanOrEqual(3);
+    expect(state.frozenCount).toBeGreaterThanOrEqual(2);
+    // Second segment starts with exact next item number
+    const firstLines = state.segments[0].text.split("\n").length;
+    expect(state.segments[1].text.startsWith(`${firstLines + 1}. Explicit item ${firstLines + 1}`)).toBe(true);
+    // Every segment remains bounded near 4KB
+    for (const seg of state.segments) {
+      expect(seg.text.length).toBeLessThan(5200);
+    }
+  });
+
+  test("preserves ordered list start numbers via explicit N. prefix even when source repeats 1.", () => {
+    const implicitItems = Array.from(
+      { length: 70 },
+      (_, i) => `1. Implicit item ${i + 1}: ${"b".repeat(110)}`,
+    );
+    const implicitDoc = implicitItems.join("\n");
+    let state: IncrementalSplitState | null = null;
+    for (let len = 1; len <= implicitDoc.length; len += 53) {
+      const prefix = implicitDoc.slice(0, len);
+      state = splitSegmentsIncremental(prefix, state);
+      const fresh = splitSegmentsIncremental(prefix, null);
+      expect(state.segments).toEqual(fresh.segments);
+    }
+    state = splitSegmentsIncremental(implicitDoc, state);
+    expect(state.segments.length).toBeGreaterThanOrEqual(2);
+    const firstCount = state.segments[0].text.split("\n").length;
+    expect(state.segments[1].text.startsWith(`${firstCount + 1}. Implicit item ${firstCount + 1}:`)).toBe(true);
+  });
+
+  test("splits oversized unordered loose lists without splitting indented continuations", () => {
+    const items = Array.from(
+      { length: 65 },
+      (_, i) => `- Bullet ${i + 1}: ${"c".repeat(80)}\n  indented continuation line ${i + 1}\n`,
+    );
+    const doc = items.join("\n");
+    const state = splitSegmentsIncremental(doc, null);
+    expect(state.segments.length).toBeGreaterThanOrEqual(2);
+    // Never starts a segment on an indented continuation line
+    for (const seg of state.segments) {
+      expect(seg.text.startsWith("- Bullet ")).toBe(true);
+    }
+  });
 });

@@ -5,6 +5,7 @@ import {
   IconAlertTriangle,
   IconBranch,
   IconCheck,
+  IconChevronDown,
   IconCopy,
   IconFileCode,
   IconFolder,
@@ -27,6 +28,21 @@ import {
   isDiffWorkerPoolAvailable,
   lookupOrQueueDiffHighlight,
 } from "./diffHighlightPool";
+import {
+  buildSplitRows,
+  buildUnifiedRows,
+  getSplitRowWordSegs,
+  getUnifiedRowWordSegs,
+  type ParsedUnifiedRow,
+  type WordDiffSeg,
+} from "./diffRows";
+import {
+  buildVirtualOffsets,
+  computeScrollTopForIndex,
+  computeVirtualRange,
+  estimateDiffFileCardHeight,
+  type VirtualRange,
+} from "./virtualList";
 import type {
   ColumnWidthPreset,
   ConflictRadarResponse,
@@ -134,107 +150,6 @@ function highlightTextHtml(text: string, lang: string, hlReady: boolean): string
   return escapeHtml(text);
 }
 
-interface WordDiffSeg {
-  text: string;
-  changed: boolean;
-}
-
-function tokenizeWords(s: string): string[] {
-  return s.match(/[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]+/g) || [];
-}
-
-function mergeSegs(segs: WordDiffSeg[]): WordDiffSeg[] {
-  const out: WordDiffSeg[] = [];
-  for (const s of segs) {
-    if (!s.text) continue;
-    const last = out[out.length - 1];
-    if (last && last.changed === s.changed) {
-      last.text += s.text;
-    } else {
-      out.push({ text: s.text, changed: s.changed });
-    }
-  }
-  return out;
-}
-
-function computeWordDiff(oldBody: string, newBody: string): { oldSegs: WordDiffSeg[]; newSegs: WordDiffSeg[] } {
-  if (oldBody === newBody) {
-    return {
-      oldSegs: [{ text: oldBody, changed: false }],
-      newSegs: [{ text: newBody, changed: false }],
-    };
-  }
-  const a = tokenizeWords(oldBody);
-  const b = tokenizeWords(newBody);
-
-  let prefix = 0;
-  const minLen = Math.min(a.length, b.length);
-  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
-
-  let suffix = 0;
-  while (
-    suffix < a.length - prefix &&
-    suffix < b.length - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-
-  const aMid = a.slice(prefix, a.length - suffix);
-  const bMid = b.slice(prefix, b.length - suffix);
-
-  const prefixText = a.slice(0, prefix).join("");
-  const suffixText = suffix > 0 ? a.slice(a.length - suffix).join("") : "";
-
-  const oldSegs: WordDiffSeg[] = [];
-  const newSegs: WordDiffSeg[] = [];
-  if (prefixText) {
-    oldSegs.push({ text: prefixText, changed: false });
-    newSegs.push({ text: prefixText, changed: false });
-  }
-
-  if (aMid.length === 0 || bMid.length === 0 || aMid.length > 120 || bMid.length > 120) {
-    if (aMid.length > 0) oldSegs.push({ text: aMid.join(""), changed: true });
-    if (bMid.length > 0) newSegs.push({ text: bMid.join(""), changed: true });
-  } else {
-    // Compact LCS over remaining mid tokens
-    const m = aMid.length;
-    const n = bMid.length;
-    const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
-    for (let r = m - 1; r >= 0; r--) {
-      for (let c = n - 1; c >= 0; c--) {
-        if (aMid[r] === bMid[c]) dp[r][c] = dp[r + 1][c + 1] + 1;
-        else dp[r][c] = dp[r + 1][c] >= dp[r][c + 1] ? dp[r + 1][c] : dp[r][c + 1];
-      }
-    }
-    let ai = 0;
-    let bi = 0;
-    while (ai < m && bi < n) {
-      if (aMid[ai] === bMid[bi]) {
-        oldSegs.push({ text: aMid[ai], changed: false });
-        newSegs.push({ text: bMid[bi], changed: false });
-        ai++;
-        bi++;
-      } else if (dp[ai + 1][bi] >= dp[ai][bi + 1]) {
-        oldSegs.push({ text: aMid[ai], changed: true });
-        ai++;
-      } else {
-        newSegs.push({ text: bMid[bi], changed: true });
-        bi++;
-      }
-    }
-    while (ai < m) oldSegs.push({ text: aMid[ai++], changed: true });
-    while (bi < n) newSegs.push({ text: bMid[bi++], changed: true });
-  }
-
-  if (suffixText) {
-    oldSegs.push({ text: suffixText, changed: false });
-    newSegs.push({ text: suffixText, changed: false });
-  }
-
-  return { oldSegs: mergeSegs(oldSegs), newSegs: mergeSegs(newSegs) };
-}
-
 function renderDiffCodeHtml(
   rawLine: string,
   cls: string,
@@ -267,17 +182,6 @@ function renderDiffCodeHtml(
   return `${signHtml}${highlightTextHtml(body, lang, hlReady)}`;
 }
 
-function classifyDiffLine(line: string): string {
-  if (line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("commit ")) {
-    return "dl-meta";
-  }
-  if (line.startsWith("+++") || line.startsWith("---")) return "dl-file";
-  if (line.startsWith("@@")) return "dl-hunk";
-  if (line.startsWith("+")) return "dl-add";
-  if (line.startsWith("-")) return "dl-del";
-  return "dl-ctx";
-}
-
 function joinWorkspacePath(dir: string, rel: string): string {
   const cleanRel = (rel || "").replace(/^\/+/, "");
   if (!dir || dir === ".") return cleanRel;
@@ -289,168 +193,6 @@ interface QueuedReviewComment {
   file: string;
   lineText: string;
   note: string;
-}
-
-interface ParsedUnifiedRow {
-  idx: number;
-  text: string;
-  cls: string;
-  file: string;
-  oldNum: number;
-  newNum: number;
-  commentable: boolean;
-  wordSegs?: WordDiffSeg[];
-}
-
-function buildUnifiedRows(raw: string[]): ParsedUnifiedRow[] {
-  let currentFile = "";
-  let oldLn = 0;
-  let newLn = 0;
-  const rows: ParsedUnifiedRow[] = raw.map((text, idx) => {
-    if (text.startsWith("+++ b/")) currentFile = text.slice(6).trim();
-    else if (text.startsWith("+++ ")) currentFile = text.slice(4).trim();
-    const cls = classifyDiffLine(text);
-    let oldNum = 0;
-    let newNum = 0;
-    if (cls === "dl-hunk") {
-      const m = text.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (m) {
-        oldLn = Number(m[1]);
-        newLn = Number(m[2]);
-      }
-    } else if (cls === "dl-del") {
-      oldNum = oldLn++;
-    } else if (cls === "dl-add") {
-      newNum = newLn++;
-    } else if (cls === "dl-ctx") {
-      oldNum = oldLn++;
-      newNum = newLn++;
-    }
-    const commentable = cls === "dl-add" || cls === "dl-del" || cls === "dl-ctx";
-    return { idx, text, cls, file: currentFile, oldNum, newNum, commentable };
-  });
-
-  // Compute intra-line word diffs for paired contiguous - / + blocks
-  // Skip expensive O(m*n) LCS on huge diffs or very long minified lines so large diffs render instantly.
-  if (rows.length <= 1500) {
-    let i = 0;
-    while (i < rows.length) {
-      if (rows[i].cls === "dl-del") {
-        const delStart = i;
-        while (i < rows.length && rows[i].cls === "dl-del") i++;
-        const addStart = i;
-        while (i < rows.length && rows[i].cls === "dl-add") i++;
-        const delCount = addStart - delStart;
-        const addCount = i - addStart;
-        const pairCount = Math.min(delCount, addCount);
-        if (pairCount <= 120) {
-          for (let p = 0; p < pairCount; p++) {
-            const dRow = rows[delStart + p];
-            const aRow = rows[addStart + p];
-            if (dRow.text.length > 400 || aRow.text.length > 400) continue;
-            const { oldSegs, newSegs } = computeWordDiff(dRow.text.slice(1), aRow.text.slice(1));
-            dRow.wordSegs = oldSegs;
-            aRow.wordSegs = newSegs;
-          }
-        }
-      } else {
-        i++;
-      }
-    }
-  }
-  return rows;
-}
-
-interface SplitDiffRow {
-  idx: number;
-  kind: "meta" | "hunk" | "pair";
-  file: string;
-  metaText?: string;
-  metaCls?: string;
-  left?: { text: string; cls: string; num: number; wordSegs?: WordDiffSeg[] };
-  right?: { text: string; cls: string; num: number; wordSegs?: WordDiffSeg[] };
-}
-
-function buildSplitRows(diff: string): SplitDiffRow[] {
-  const raw = diff ? diff.replace(/\r\n/g, "\n").split("\n") : [];
-  const rows: SplitDiffRow[] = [];
-  let currentFile = "";
-  let oldLn = 0;
-  let newLn = 0;
-  let i = 0;
-  let seq = 0;
-
-  while (i < raw.length) {
-    const line = raw[i];
-    if (line.startsWith("+++ b/")) currentFile = line.slice(6).trim();
-    else if (line.startsWith("+++ ")) currentFile = line.slice(4).trim();
-    const cls = classifyDiffLine(line);
-
-    if (cls === "dl-hunk") {
-      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (m) {
-        oldLn = Number(m[1]);
-        newLn = Number(m[2]);
-      }
-      rows.push({ idx: seq++, kind: "hunk", file: currentFile, metaText: line, metaCls: cls });
-      i += 1;
-      continue;
-    }
-
-    if (cls === "dl-meta" || cls === "dl-file") {
-      rows.push({ idx: seq++, kind: "meta", file: currentFile, metaText: line, metaCls: cls });
-      i += 1;
-      continue;
-    }
-
-    if (cls === "dl-del" || cls === "dl-add") {
-      const dels: Array<{ text: string; num: number }> = [];
-      const adds: Array<{ text: string; num: number }> = [];
-      while (i < raw.length && classifyDiffLine(raw[i]) === "dl-del") {
-        dels.push({ text: raw[i], num: oldLn++ });
-        i += 1;
-      }
-      while (i < raw.length && classifyDiffLine(raw[i]) === "dl-add") {
-        adds.push({ text: raw[i], num: newLn++ });
-        i += 1;
-      }
-      const pairs = Math.max(dels.length, adds.length);
-      const allowWordDiff = raw.length <= 1500 && pairs <= 120;
-      for (let p = 0; p < pairs; p++) {
-        let oldSegs: WordDiffSeg[] | undefined;
-        let newSegs: WordDiffSeg[] | undefined;
-        if (
-          allowWordDiff &&
-          dels[p] &&
-          adds[p] &&
-          dels[p].text.length <= 400 &&
-          adds[p].text.length <= 400
-        ) {
-          const wd = computeWordDiff(dels[p].text.slice(1), adds[p].text.slice(1));
-          oldSegs = wd.oldSegs;
-          newSegs = wd.newSegs;
-        }
-        rows.push({
-          idx: seq++,
-          kind: "pair",
-          file: currentFile,
-          left: dels[p] ? { text: dels[p].text, cls: "dl-del", num: dels[p].num, wordSegs: oldSegs } : undefined,
-          right: adds[p] ? { text: adds[p].text, cls: "dl-add", num: adds[p].num, wordSegs: newSegs } : undefined,
-        });
-      }
-      continue;
-    }
-
-    rows.push({
-      idx: seq++,
-      kind: "pair",
-      file: currentFile,
-      left: { text: line, cls: "dl-ctx", num: oldLn++ },
-      right: { text: line, cls: "dl-ctx", num: newLn++ },
-    });
-    i += 1;
-  }
-  return rows;
 }
 
 function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
@@ -478,6 +220,15 @@ function extractSingleHunkPatch(rawLines: string[], hunkIdx: number): string {
   }
   return `${out.join("\n")}\n`;
 }
+
+const DIFF_ROW_PX = 20;
+const DIFF_WINDOW_THRESHOLD = 80;
+const DIFF_WINDOW_OVERSCAN = 20;
+const DIFF_WRAP_INITIAL_LIMIT = 150;
+const DIFF_WRAP_PAGE_STEP = 200;
+const DIFF_CARD_VIRTUAL_THRESHOLD = 4;
+const DIFF_CARD_OVERSCAN_PX = 360;
+const DIFF_CARD_OVERSCAN_ITEMS = 1;
 
 function UnifiedDiffView(props: {
   diff: string;
@@ -507,19 +258,33 @@ function UnifiedDiffView(props: {
   const [rangeStartIdx, setRangeStartIdx] = createSignal<number | null>(null);
   const [rangeEndIdx, setRangeEndIdx] = createSignal<number | null>(null);
   const [scrollTop, setScrollTop] = createSignal(0);
-  const [viewportH, setViewportH] = createSignal(800);
-  const DIFF_ROW_PX = 20;
-  const DIFF_WINDOW_THRESHOLD = 300;
-  const DIFF_WINDOW_OVERSCAN = 60;
+  const [viewportH, setViewportH] = createSignal(540);
   let scrollRaf = 0;
   let scrollEl: HTMLDivElement | undefined;
+  let scrollResizeObs: ResizeObserver | null = null;
 
   onCleanup(() => {
     if (scrollRaf) {
       cancelAnimationFrame(scrollRaf);
       scrollRaf = 0;
     }
+    scrollResizeObs?.disconnect();
+    scrollResizeObs = null;
   });
+
+  const attachScrollEl = (el: HTMLDivElement) => {
+    scrollEl = el;
+    if (el.clientHeight > 0) setViewportH(el.clientHeight);
+    scrollResizeObs?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      scrollResizeObs = new ResizeObserver(() => {
+        if (scrollEl && scrollEl.clientHeight > 0 && Math.abs(scrollEl.clientHeight - viewportH()) > 24) {
+          setViewportH(scrollEl.clientHeight);
+        }
+      });
+      scrollResizeObs.observe(el);
+    }
+  };
 
   const handleDiffScroll = (el: HTMLDivElement) => {
     if (scrollRaf) return;
@@ -548,12 +313,12 @@ function UnifiedDiffView(props: {
     },
   );
 
-  const [wrapRenderLimit, setWrapRenderLimit] = createSignal(400);
+  const [wrapRenderLimit, setWrapRenderLimit] = createSignal(DIFF_WRAP_INITIAL_LIMIT);
 
   createEffect(
     () => [props.diff, props.wrapLines] as const,
     () => {
-      setWrapRenderLimit(400);
+      setWrapRenderLimit(DIFF_WRAP_INITIAL_LIMIT);
     },
   );
 
@@ -742,9 +507,9 @@ function UnifiedDiffView(props: {
           <button
             type="button"
             class="mini-btn"
-            onClick={() => setWrapRenderLimit((n) => n + 400)}
+            onClick={() => setWrapRenderLimit((n) => n + DIFF_WRAP_PAGE_STEP)}
           >
-            Show 400 more lines ({truncatedCount} remaining)
+            Show {DIFF_WRAP_PAGE_STEP} more lines ({truncatedCount} remaining)
           </button>
         </div>
       </Show>
@@ -760,9 +525,7 @@ function UnifiedDiffView(props: {
         when={props.mode === "split"}
         fallback={
           <div
-            ref={(el) => {
-              scrollEl = el;
-            }}
+            ref={attachScrollEl}
             class="diff-scroll"
             style={`${props.wrapLines ? "overflow-x:hidden;" : ""}${parsedLines().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : ""}`}
             onScroll={(e) => handleDiffScroll(e.currentTarget)}
@@ -781,7 +544,7 @@ function UnifiedDiffView(props: {
                 };
                 const html = createMemo(() => {
                   if (row.cls === "dl-meta" || row.cls === "dl-file" || row.cls === "dl-hunk") return "";
-                  return renderDiffCodeHtml(row.text, row.cls, lang(), hlReady(), row.wordSegs);
+                  return renderDiffCodeHtml(row.text, row.cls, lang(), hlReady(), getUnifiedRowWordSegs(row));
                 });
                 return (
                   <>
@@ -949,9 +712,7 @@ function UnifiedDiffView(props: {
         }
       >
         <div
-          ref={(el) => {
-            scrollEl = el;
-          }}
+          ref={attachScrollEl}
           class="diff-scroll diff-split-scroll"
           style={splitRows().length > DIFF_WINDOW_THRESHOLD ? "max-height:70vh;overflow-y:auto;" : undefined}
           onScroll={(e) => handleDiffScroll(e.currentTarget)}
@@ -966,11 +727,25 @@ function UnifiedDiffView(props: {
               const lang = () => langFromFilePath(filePath());
               const commentLineText = () => row.right?.text ?? row.left?.text ?? "";
               const leftHtml = createMemo(() =>
-                row.left ? renderDiffCodeHtml(row.left.text, row.left.cls, lang(), hlReady(), row.left.wordSegs) : "",
+                row.left
+                  ? renderDiffCodeHtml(
+                      row.left.text,
+                      row.left.cls,
+                      lang(),
+                      hlReady(),
+                      getSplitRowWordSegs(row, "left"),
+                    )
+                  : "",
               );
               const rightHtml = createMemo(() =>
                 row.right
-                  ? renderDiffCodeHtml(row.right.text, row.right.cls, lang(), hlReady(), row.right.wordSegs)
+                  ? renderDiffCodeHtml(
+                      row.right.text,
+                      row.right.cls,
+                      lang(),
+                      hlReady(),
+                      getSplitRowWordSegs(row, "right"),
+                    )
                   : "",
               );
               return (
@@ -1152,6 +927,10 @@ export function DiffPane(props: DiffPaneProps) {
   const [wrapLines, setWrapLines] = createSignal(false);
   const [hideTests, setHideTests] = createSignal(false);
   const [showFileTree, setShowFileTree] = createSignal(true);
+  const [fileFilterQuery, setFileFilterQuery] = createSignal("");
+  const [syncMenuOpen, setSyncMenuOpen] = createSignal(false);
+  const [reviewMenuOpen, setReviewMenuOpen] = createSignal(false);
+  const [viewMenuOpen, setViewMenuOpen] = createSignal(false);
   const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(new Set());
   const [expandedFiles, setExpandedFiles] = createSignal<Set<string>>(new Set());
   const [fileCommentOpen, setFileCommentOpen] = createSignal<string | null>(null);
@@ -1181,6 +960,55 @@ export function DiffPane(props: DiffPaneProps) {
   const [auditRes, setAuditRes] = createSignal<DiffAuditResponse | null>(null);
   const [auditChecked, setAuditChecked] = createSignal<Record<number, boolean>>({});
   const [paneError, setPaneError] = createSignal("");
+  const [diffCardsScrollTop, setDiffCardsScrollTop] = createSignal(0);
+  const [diffCardsViewportH, setDiffCardsViewportH] = createSignal(680);
+
+  let diffCardsScrollEl: HTMLDivElement | undefined;
+  let diffCardsScrollRaf = 0;
+  let diffJumpRaf = 0;
+  let diffCardsResizeObs: ResizeObserver | null = null;
+
+  onCleanup(() => {
+    if (diffCardsScrollRaf) {
+      cancelAnimationFrame(diffCardsScrollRaf);
+      diffCardsScrollRaf = 0;
+    }
+    if (diffJumpRaf) {
+      cancelAnimationFrame(diffJumpRaf);
+      diffJumpRaf = 0;
+    }
+    diffCardsResizeObs?.disconnect();
+    diffCardsResizeObs = null;
+  });
+
+  const attachDiffCardsScrollEl = (el: HTMLDivElement) => {
+    diffCardsScrollEl = el;
+    if (el.clientHeight > 0) setDiffCardsViewportH(el.clientHeight);
+    diffCardsResizeObs?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      diffCardsResizeObs = new ResizeObserver(() => {
+        if (
+          diffCardsScrollEl &&
+          diffCardsScrollEl.clientHeight > 0 &&
+          Math.abs(diffCardsScrollEl.clientHeight - diffCardsViewportH()) > 24
+        ) {
+          setDiffCardsViewportH(diffCardsScrollEl.clientHeight);
+        }
+      });
+      diffCardsResizeObs.observe(el);
+    }
+  };
+
+  const handleDiffCardsScroll = (el: HTMLDivElement) => {
+    if (diffCardsScrollRaf) return;
+    diffCardsScrollRaf = requestAnimationFrame(() => {
+      diffCardsScrollRaf = 0;
+      setDiffCardsScrollTop(el.scrollTop);
+      if (el.clientHeight > 0 && Math.abs(el.clientHeight - diffCardsViewportH()) > 24) {
+        setDiffCardsViewportH(el.clientHeight);
+      }
+    });
+  };
 
   let syncStatusSeq = 0;
   let commitsListSeq = 0;
@@ -1514,11 +1342,48 @@ export function DiffPane(props: DiffPaneProps) {
     return git()?.diff ?? "";
   });
 
+  const closeHeaderMenus = () => {
+    setSyncMenuOpen(false);
+    setReviewMenuOpen(false);
+    setViewMenuOpen(false);
+  };
+
+  const stageAllFiles = async () => {
+    const changed = git()?.changed ?? [];
+    if (changed.length === 0 || fileActBusy()) return;
+    setFileActBusy(true);
+    setFileActMsg("");
+    try {
+      let staged = 0;
+      for (const ch of changed) {
+        const res = await api.gitFileAction(props.dir, ch.path, "stage");
+        if (res.ok) staged += 1;
+      }
+      setSyncFeedback({
+        ok: true,
+        text: `Staged ${staged} of ${changed.length} changed file${changed.length === 1 ? "" : "s"}`,
+      });
+      await loadGit();
+    } catch (err) {
+      setSyncFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : "Stage all failed",
+      });
+    } finally {
+      setFileActBusy(false);
+    }
+  };
+
   const allDiffChunks = createMemo(() => splitDiffByFile(activeDiffText()));
   const hiddenTestCount = createMemo(() => allDiffChunks().filter((c) => c.isTest).length);
-  const visibleDiffChunks = createMemo(() =>
-    hideTests() ? allDiffChunks().filter((c) => !c.isTest) : allDiffChunks(),
-  );
+  const visibleDiffChunks = createMemo(() => {
+    const q = fileFilterQuery().trim().toLowerCase();
+    return allDiffChunks().filter((c) => {
+      if (hideTests() && c.isTest) return false;
+      if (q && !c.file.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  });
   const fileTreeGroups = createMemo(() => groupChunksByDir(visibleDiffChunks()));
 
   const locBreakdown = createMemo(() => computeLocBreakdown(allDiffChunks()));
@@ -1591,6 +1456,96 @@ export function DiffPane(props: DiffPaneProps) {
 
   const isChunkCollapsed = (c: DiffFileChunk) =>
     collapsedFiles().has(c.file) || (isAutoCollapsedChunk(c) && !expandedFiles().has(c.file));
+
+  const diffCardsLayout = createMemo(() => {
+    const chunks = visibleDiffChunks();
+    const collapsed = collapsedFiles();
+    const expanded = expandedFiles();
+    const commentFile = fileCommentOpen();
+    const vh = diffCardsViewportH();
+    const wrap = wrapLines();
+    const heights = new Array<number>(chunks.length);
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      const isManuallyCollapsed = collapsed.has(c.file);
+      const autoCollapsed = isAutoCollapsedChunk(c);
+      const isCol = isManuallyCollapsed || (autoCollapsed && !expanded.has(c.file));
+      heights[i] = estimateDiffFileCardHeight(c, {
+        collapsed: isCol,
+        showAutoCollapsedNotice: autoCollapsed && !isManuallyCollapsed,
+        hasFileComment: commentFile === c.file,
+        viewportH: vh,
+        rowPx: DIFF_ROW_PX,
+        innerWindowThreshold: DIFF_WINDOW_THRESHOLD,
+        wrapLines: wrap,
+        wrapInitialLimit: DIFF_WRAP_INITIAL_LIMIT,
+      });
+    }
+    return buildVirtualOffsets(heights, 0);
+  });
+
+  const diffCardsRange = createMemo<VirtualRange>((prev) => {
+    const next = computeVirtualRange(diffCardsLayout(), {
+      scrollTop: diffCardsScrollTop(),
+      viewportH: diffCardsViewportH(),
+      overscanPx: DIFF_CARD_OVERSCAN_PX,
+      overscanItems: DIFF_CARD_OVERSCAN_ITEMS,
+      threshold: DIFF_CARD_VIRTUAL_THRESHOLD,
+    });
+    if (
+      prev &&
+      prev.startIdx === next.startIdx &&
+      prev.endIdx === next.endIdx &&
+      prev.topPad === next.topPad &&
+      prev.bottomPad === next.bottomPad &&
+      prev.virtualized === next.virtualized
+    ) {
+      return prev;
+    }
+    return next;
+  });
+
+  const windowedDiffChunks = createMemo(() => {
+    const r = diffCardsRange();
+    return r.virtualized ? visibleDiffChunks().slice(r.startIdx, r.endIdx) : visibleDiffChunks();
+  });
+
+  const jumpToDiffFile = (file: string) => {
+    const idx = visibleDiffChunks().findIndex((c) => c.file === file);
+    if (idx < 0) return;
+    if (diffCardsScrollEl) {
+      const nextTop = computeScrollTopForIndex(
+        diffCardsLayout(),
+        idx,
+        diffCardsScrollEl.scrollTop,
+        diffCardsScrollEl.clientHeight || diffCardsViewportH(),
+        "start",
+        6,
+      );
+      if (nextTop !== null) {
+        diffCardsScrollEl.scrollTop = nextTop;
+        setDiffCardsScrollTop(nextTop);
+      }
+    }
+    if (diffJumpRaf) cancelAnimationFrame(diffJumpRaf);
+    diffJumpRaf = requestAnimationFrame(() => {
+      diffJumpRaf = 0;
+      const el = document.getElementById(cardDomId(file));
+      el?.scrollIntoView({ behavior: "auto", block: "start" });
+    });
+  };
+
+  createEffect(
+    () => [props.dir, diffScope(), selectedFile(), fileFilterQuery(), hideTests(), selectedCommitSha()] as const,
+    () => {
+      if (diffCardsScrollRaf) {
+        cancelAnimationFrame(diffCardsScrollRaf);
+        diffCardsScrollRaf = 0;
+      }
+      setDiffCardsScrollTop(0);
+      if (diffCardsScrollEl) diffCardsScrollEl.scrollTop = 0;
+    },
+  );
 
   const toggleCollapseFile = (c: DiffFileChunk) => {
     const expand = isChunkCollapsed(c);
@@ -1919,51 +1874,302 @@ export function DiffPane(props: DiffPaneProps) {
   return (
     <article
       class={`thread-pane diff-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
-      onMouseDown={() => props.onFocus()}
+      onMouseDown={() => {
+        props.onFocus();
+        closeHeaderMenus();
+      }}
     >
+      {/* Row 1: Single deduplicated Branch selector + change count + Sync ▾ + Review ▾ + Ship CTA */}
       <header class="tp-header">
         <div class="tp-header-left">
-          <span class={`status-pill ${tab() === "jj" ? "st-running" : "st-ok"}`}>
-            {tab() === "jj" ? "jj" : "Git Diff"}
-          </span>
-          <span class="tp-title">
-            {tab() === "jj"
-              ? jj()?.current_change_id
-                ? `Change · ${jj()!.current_change_id}`
-                : "Jujutsu Changes"
-              : git()?.branch
-                ? `Branch · ${git()!.branch}`
-                : "Repository Diff"}
-          </span>
-          <Show when={tab() === "jj" && jj()?.op_id}>
-            <span class="tp-tag wt-tag">op {jj()!.op_id}</span>
-          </Show>
-          <Show when={tab() === "diff" && git()?.changed.length}>
-            <span class="tp-tag">{git()!.changed.length} changed</span>
-          </Show>
-        </div>
-
-        <Show when={!props.overviewMode}>
-          <div class="tp-actions">
+          <Show
+            when={tab() !== "jj"}
+            fallback={
+              <>
+                <span class="status-pill st-running">jj</span>
+                <span class="tp-title">
+                  {jj()?.current_change_id ? jj()!.current_change_id : "Jujutsu"}
+                </span>
+                <Show when={jj()?.op_id}>
+                  <span class="tp-tag wt-tag">op {jj()!.op_id}</span>
+                </Show>
+              </>
+            }
+          >
             <button
               type="button"
               class={`icon-btn ${branchesOpen() ? "active" : ""}`}
-              title="Switch/create Git branch or stash changes"
+              style="display:inline-flex;align-items:center;gap:4px;max-width:190px;"
+              title="Switch/create Git branch or manage stashes"
               onClick={(e) => {
                 e.stopPropagation();
+                closeHeaderMenus();
                 const next = !branchesOpen();
                 setBranchesOpen(next);
                 if (next) void loadBranches();
               }}
             >
-              Branch
+              <IconBranch size={11} />
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                {syncStatus()?.branch || git()?.branch || "HEAD"}
+              </span>
+              <IconChevronDown size={10} />
             </button>
+            <Show when={syncStatus()?.detached_head}>
+              <span class="conn-badge warn" title="HEAD is detached from any branch">
+                Detached
+              </span>
+            </Show>
+            <Show when={syncStatus()?.diverged}>
+              <span
+                class="conn-badge err"
+                title={`Ahead ${syncStatus()!.ahead}, behind ${syncStatus()!.behind}`}
+              >
+                ⇅ ↑{syncStatus()!.ahead} ↓{syncStatus()!.behind}
+              </span>
+            </Show>
+            <Show when={!syncStatus()?.diverged && (syncStatus()?.ahead ?? 0) > 0}>
+              <span
+                class="conn-badge ok"
+                title={`${syncStatus()!.ahead} commit(s) ahead of ${syncStatus()!.upstream}`}
+              >
+                ↑{syncStatus()!.ahead}
+              </span>
+            </Show>
+            <Show when={!syncStatus()?.diverged && (syncStatus()?.behind ?? 0) > 0}>
+              <span
+                class="conn-badge warn"
+                title={`${syncStatus()!.behind} commit(s) behind ${syncStatus()!.upstream}`}
+              >
+                ↓{syncStatus()!.behind}
+              </span>
+            </Show>
+            <Show when={(git()?.changed.length ?? 0) > 0}>
+              <span class="tp-tag">{git()!.changed.length} changed</span>
+            </Show>
+          </Show>
+        </div>
+
+        <Show when={!props.overviewMode}>
+          <div class="tp-actions">
+            {/* Sync ▾ popover: Fetch, Pull, Push, Rebase, Stash, Stage All */}
+            <Show when={tab() !== "jj"}>
+              <div class="menu-anchor" onMouseDown={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  class={`icon-btn ${syncMenuOpen() || Boolean(syncBusy()) ? "active" : ""}`}
+                  style="display:inline-flex;align-items:center;gap:3px;"
+                  title="Git sync, stash, and staging actions"
+                  aria-haspopup="menu"
+                  aria-expanded={syncMenuOpen() ? "true" : "false"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReviewMenuOpen(false);
+                    setViewMenuOpen(false);
+                    setSyncMenuOpen((v) => !v);
+                  }}
+                >
+                  <span>
+                    {syncBusy()
+                      ? `${syncBusy()[0].toUpperCase()}${syncBusy().slice(1)}…`
+                      : "Sync"}
+                  </span>
+                  <IconChevronDown size={10} />
+                </button>
+                <Show when={syncMenuOpen()}>
+                  <div
+                    class="glass-menu"
+                    role="menu"
+                    style="right:0;left:auto;top:calc(100% + 5px);width:225px;z-index:45;"
+                  >
+                    <div class="menu-section-label">Remote Sync</div>
+                    <div class="menu-list">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={Boolean(syncBusy())}
+                        title="git fetch --all --prune"
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          void executeSyncAction("fetch");
+                        }}
+                      >
+                        <span class="menu-row-label">Fetch</span>
+                        <span class="spacer" />
+                        <span class="tp-tag">prune</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={Boolean(syncBusy())}
+                        title="git pull --rebase --autostash"
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          void executeSyncAction("pull");
+                        }}
+                      >
+                        <span class="menu-row-label">Pull (rebase)</span>
+                        <span class="spacer" />
+                        <Show when={(syncStatus()?.behind ?? 0) > 0}>
+                          <span class="tp-tag">↓{syncStatus()!.behind}</span>
+                        </Show>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={Boolean(syncBusy())}
+                        title={
+                          syncStatus()?.is_default_branch
+                            ? `Push (guardrail active for default branch ${syncStatus()?.default_branch})`
+                            : "git push -u origin HEAD"
+                        }
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          triggerPushWithGuardrails();
+                        }}
+                      >
+                        <span class="menu-row-label">Push</span>
+                        <span class="spacer" />
+                        <Show when={(syncStatus()?.ahead ?? 0) > 0}>
+                          <span class="tp-tag">↑{syncStatus()!.ahead}</span>
+                        </Show>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={Boolean(syncBusy())}
+                        title={`git rebase origin/${syncStatus()?.default_branch || "main"}`}
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          void executeSyncAction("rebase", {
+                            onto: `origin/${syncStatus()?.default_branch || "main"}`,
+                          });
+                        }}
+                      >
+                        <span class="menu-row-label">
+                          Rebase onto {syncStatus()?.default_branch || "main"}
+                        </span>
+                      </button>
+                    </div>
+                    <div class="menu-sep" />
+                    <div class="menu-section-label">Working Tree</div>
+                    <div class="menu-list">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={fileActBusy() || (git()?.changed.length ?? 0) === 0}
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          void stageAllFiles();
+                        }}
+                      >
+                        <span class="menu-row-label">Stage All</span>
+                        <span class="spacer" />
+                        <Show when={(git()?.changed.length ?? 0) > 0}>
+                          <span class="tp-tag">{git()!.changed.length}</span>
+                        </Show>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        disabled={branchBusy()}
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          void runStashAction("push");
+                        }}
+                      >
+                        <span class="menu-row-label">Stash Changes</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="menu-row"
+                        onClick={() => {
+                          setSyncMenuOpen(false);
+                          setBranchesOpen(true);
+                          void loadBranches();
+                        }}
+                      >
+                        <span class="menu-row-label">Branches &amp; Stashes…</span>
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+
+            {/* Unified Review ▾ menu: combines AI Code Audit + Agent Review */}
+            <div class="menu-anchor" onMouseDown={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                class={`icon-btn ${reviewMenuOpen() || auditBusy() ? "active" : ""}`}
+                style="display:inline-flex;align-items:center;gap:3px;"
+                title="Run AI Code Audit or send diff to agent for review"
+                aria-haspopup="menu"
+                aria-expanded={reviewMenuOpen() ? "true" : "false"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSyncMenuOpen(false);
+                  setViewMenuOpen(false);
+                  setReviewMenuOpen((v) => !v);
+                }}
+              >
+                <span>{auditBusy() ? "Auditing…" : "Review"}</span>
+                <IconChevronDown size={10} />
+              </button>
+              <Show when={reviewMenuOpen()}>
+                <div
+                  class="glass-menu"
+                  role="menu"
+                  style="right:0;left:auto;top:calc(100% + 5px);width:230px;z-index:45;"
+                >
+                  <div class="menu-section-label">Code Review</div>
+                  <div class="menu-list">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="menu-row"
+                      disabled={auditBusy()}
+                      onClick={() => {
+                        setReviewMenuOpen(false);
+                        void runAiAudit();
+                      }}
+                    >
+                      <span class="menu-row-label">
+                        {auditBusy() ? "Running AI Audit…" : "AI Code Audit (BugBot)"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="menu-row"
+                      onClick={() => {
+                        setReviewMenuOpen(false);
+                        reviewInChat();
+                      }}
+                    >
+                      <span class="menu-row-label">Review in Agent Chat</span>
+                    </button>
+                  </div>
+                </div>
+              </Show>
+            </div>
+
+            {/* Primary Ship CTA */}
             <button
               type="button"
               class={`icon-btn ${shipOpen() ? "active" : ""}`}
+              style="border-color:var(--focus-border);background:var(--accent-soft);color:var(--accent);font-weight:600;"
               title="Commit changes or open a Pull Request"
               onClick={(e) => {
                 e.stopPropagation();
+                closeHeaderMenus();
                 const next = !shipOpen();
                 setShipOpen(next);
                 if (next) void loadShip();
@@ -1971,29 +2177,7 @@ export function DiffPane(props: DiffPaneProps) {
             >
               Ship ↗
             </button>
-            <button
-              type="button"
-              class={`icon-btn ${auditBusy() ? "active" : ""}`}
-              disabled={auditBusy()}
-              title="Run a cross-model AI code audit (BugBot) on this diff"
-              onClick={(e) => {
-                e.stopPropagation();
-                void runAiAudit();
-              }}
-            >
-              {auditBusy() ? "Auditing…" : "Audit"}
-            </button>
-            <button
-              type="button"
-              class="icon-btn"
-              title="Send diff to a coding agent for review"
-              onClick={(e) => {
-                e.stopPropagation();
-                reviewInChat();
-              }}
-            >
-              Review
-            </button>
+
             <button
               type="button"
               class="icon-btn"
@@ -2078,20 +2262,8 @@ export function DiffPane(props: DiffPaneProps) {
         </Show>
       </header>
 
-      {/* Sub-tabs: jj Changes | Git Diff | Pull Requests */}
+      {/* Row 2: Tab bar (Diff / Radar / Checkpoints / jj) + compact View ▾ popover */}
       <div class="diff-tabs">
-        <Show when={jj()?.is_jj}>
-          <button
-            type="button"
-            class={`diff-tab ${tab() === "jj" ? "active" : ""}`}
-            onClick={() => {
-              setTab("jj");
-              void loadJj(selectedRev(), false);
-            }}
-          >
-            jj Changes
-          </button>
-        </Show>
         <button
           type="button"
           class={`diff-tab ${tab() === "diff" ? "active" : ""}`}
@@ -2100,17 +2272,8 @@ export function DiffPane(props: DiffPaneProps) {
             if (!git()) void loadGit();
           }}
         >
-          Git Diff
+          Diff
         </button>
-        <Show when={(props.checkpoints?.length ?? 0) > 0}>
-          <button
-            type="button"
-            class={`diff-tab ${tab() === "checkpoints" ? "active" : ""}`}
-            onClick={() => setTab("checkpoints")}
-          >
-            Checkpoints ({props.checkpoints!.length})
-          </button>
-        </Show>
         <button
           type="button"
           class={`diff-tab ${tab() === "radar" ? "active" : ""}`}
@@ -2120,7 +2283,7 @@ export function DiffPane(props: DiffPaneProps) {
             void loadRadar();
           }}
         >
-          Radar / Merge
+          Radar
           <Show when={(radar()?.overlaps.length ?? 0) > 0}>
             <span class="radar-warn-pill">
               <IconAlertTriangle size={11} />
@@ -2131,30 +2294,328 @@ export function DiffPane(props: DiffPaneProps) {
             <span class="radar-ok-pill">{radar()!.worktrees.length}</span>
           </Show>
         </button>
+        <Show when={(props.checkpoints?.length ?? 0) > 0}>
+          <button
+            type="button"
+            class={`diff-tab ${tab() === "checkpoints" ? "active" : ""}`}
+            onClick={() => setTab("checkpoints")}
+          >
+            Checkpoints ({props.checkpoints!.length})
+          </button>
+        </Show>
+        <Show when={jj()?.is_jj}>
+          <button
+            type="button"
+            class={`diff-tab ${tab() === "jj" ? "active" : ""}`}
+            onClick={() => {
+              setTab("jj");
+              void loadJj(selectedRev(), false);
+            }}
+          >
+            jj
+          </button>
+        </Show>
+
         <div class="spacer" />
-        <div class="diff-mode-toggle" title="Toggle Unified / Split side-by-side diff">
-          <button
-            type="button"
-            class={`diff-mode-btn ${diffMode() === "unified" ? "active" : ""}`}
-            onClick={() => toggleDiffMode("unified")}
+
+        <Show when={tab() === "diff" && diffScope() === "commits" && commitsList().length > 0}>
+          <select
+            class="settings-path-input slim"
+            style="max-width:210px;height:22px;font-size:11px;padding:0 6px;"
+            value={selectedCommitSha()}
+            onChange={(e) => {
+              const sha = e.currentTarget.value;
+              setSelectedCommitSha(sha);
+              void loadScopedDiff("commits", sha, ignoreWs());
+            }}
           >
-            Unified
-          </button>
-          <button
-            type="button"
-            class={`diff-mode-btn ${diffMode() === "split" ? "active" : ""}`}
-            onClick={() => toggleDiffMode("split")}
-          >
-            Split
-          </button>
-        </div>
+            <For each={commitsList()}>
+              {(c) => (
+                <option value={c.sha}>
+                  {c.short} · {c.subject.slice(0, 38)} ({c.ago})
+                </option>
+              )}
+            </For>
+          </select>
+        </Show>
+
         <Show when={tab() === "jj"}>
           <span class="tp-tag">rev {selectedRev()}</span>
         </Show>
+
+        <Show when={tab() === "diff" && allDiffChunks().length > 0}>
+          <span
+            class="tp-tag"
+            title="Code vs Generated lines of code"
+            style="display:inline-flex;align-items:center;gap:4px;font-family:var(--mono);font-size:10.5px;"
+          >
+            <span style="color:#86efac;">+{locBreakdown().codeAdd}</span>
+            <span style="color:#fda4af;">-{locBreakdown().codeDel}</span>
+            <Show when={locBreakdown().genAdd > 0 || locBreakdown().genDel > 0}>
+              <span style="opacity:0.6;">
+                · gen +{locBreakdown().genAdd}/-{locBreakdown().genDel}
+              </span>
+            </Show>
+          </span>
+        </Show>
+
         <Show when={tab() === "diff" && (git()?.changed.length ?? 0) > 0}>
           <span class="tp-tag" title="Files marked reviewed">
             ✓ {reviewedCount()}/{git()!.changed.length}
           </span>
+        </Show>
+
+        {/* Compact View ▾ popover: Layout, Scope, Wrap, Whitespace, Expand/Collapse, Filter */}
+        <Show when={!props.overviewMode && (tab() === "diff" || tab() === "jj")}>
+          <div class="menu-anchor" onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              class={`mini-btn ${
+                viewMenuOpen() ||
+                diffScope() !== "uncommitted" ||
+                ignoreWs() ||
+                wrapLines() ||
+                hideTests() ||
+                Boolean(fileFilterQuery().trim()) ||
+                Boolean(selectedFile())
+                  ? "active-pill"
+                  : ""
+              }`}
+              style="display:inline-flex;align-items:center;gap:3px;height:22px;padding:0 8px;font-size:11px;"
+              title="Diff layout, scope, display options, and file filter"
+              aria-haspopup="menu"
+              aria-expanded={viewMenuOpen() ? "true" : "false"}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSyncMenuOpen(false);
+                setReviewMenuOpen(false);
+                setViewMenuOpen((v) => !v);
+              }}
+            >
+              <span>View</span>
+              <IconChevronDown size={10} />
+            </button>
+            <Show when={viewMenuOpen()}>
+              <div
+                class="glass-menu"
+                role="menu"
+                style="right:0;left:auto;top:calc(100% + 5px);width:265px;max-height:420px;overflow-y:auto;z-index:45;"
+              >
+                <div class="menu-section-label">Layout</div>
+                <div class="menu-list">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={diffMode() === "unified" ? "true" : "false"}
+                    class={`menu-row ${diffMode() === "unified" ? "active" : ""}`}
+                    onClick={() => toggleDiffMode("unified")}
+                  >
+                    <span class="menu-row-label">Unified</span>
+                    <span class="spacer" />
+                    <Show when={diffMode() === "unified"}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={diffMode() === "split" ? "true" : "false"}
+                    class={`menu-row ${diffMode() === "split" ? "active" : ""}`}
+                    onClick={() => toggleDiffMode("split")}
+                  >
+                    <span class="menu-row-label">Split (side-by-side)</span>
+                    <span class="spacer" />
+                    <Show when={diffMode() === "split"}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                </div>
+
+                <Show when={tab() === "diff"}>
+                  <div class="menu-sep" />
+                  <div class="menu-section-label">Diff Scope</div>
+                  <div class="menu-list">
+                    {(
+                      [
+                        { id: "uncommitted", label: "Uncommitted changes" },
+                        { id: "commits", label: "Recent commits" },
+                        { id: "base_vs_head", label: "Base vs Head" },
+                      ] as const
+                    ).map((sc) => (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={diffScope() === sc.id ? "true" : "false"}
+                        class={`menu-row ${diffScope() === sc.id ? "active" : ""}`}
+                        onClick={() => handleScopeChange(sc.id)}
+                      >
+                        <span class="menu-row-label">{sc.label}</span>
+                        <span class="spacer" />
+                        <Show when={diffScope() === sc.id}>
+                          <IconCheck size={12} />
+                        </Show>
+                      </button>
+                    ))}
+                  </div>
+                </Show>
+
+                <div class="menu-sep" />
+                <div class="menu-section-label">Display</div>
+                <div class="menu-list">
+                  <Show when={tab() === "diff"}>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showFileTree() ? "true" : "false"}
+                      class={`menu-row ${showFileTree() ? "active" : ""}`}
+                      onClick={() => setShowFileTree((v) => !v)}
+                    >
+                      <span class="menu-row-label">File tree sidebar</span>
+                      <span class="spacer" />
+                      <Show when={showFileTree()}>
+                        <IconCheck size={12} />
+                      </Show>
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={wrapLines() ? "true" : "false"}
+                    class={`menu-row ${wrapLines() ? "active" : ""}`}
+                    onClick={() => setWrapLines((v) => !v)}
+                  >
+                    <IconWrapText size={12} />
+                    <span class="menu-row-label">Wrap long lines</span>
+                    <span class="spacer" />
+                    <Show when={wrapLines()}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <Show when={tab() === "diff"}>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={ignoreWs() ? "true" : "false"}
+                      class={`menu-row ${ignoreWs() ? "active" : ""}`}
+                      onClick={handleToggleIgnoreWs}
+                    >
+                      <span class="menu-row-label">Hide whitespace</span>
+                      <span class="spacer" />
+                      <Show when={ignoreWs()}>
+                        <IconCheck size={12} />
+                      </Show>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={hideTests() ? "true" : "false"}
+                      class={`menu-row ${hideTests() ? "active" : ""}`}
+                      onClick={() => setHideTests((v) => !v)}
+                    >
+                      <span class="menu-row-label">Hide test files ({hiddenTestCount()})</span>
+                      <span class="spacer" />
+                      <Show when={hideTests()}>
+                        <IconCheck size={12} />
+                      </Show>
+                    </button>
+                  </Show>
+                </div>
+
+                <Show when={tab() === "diff"}>
+                  <div class="menu-sep" />
+                  <div class="menu-section-label">Files</div>
+                  <div class="menu-list">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="menu-row"
+                      onClick={() => {
+                        expandAllFiles();
+                        setViewMenuOpen(false);
+                      }}
+                    >
+                      <span class="menu-row-label">Expand all files</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="menu-row"
+                      onClick={() => {
+                        collapseAllFiles();
+                        setViewMenuOpen(false);
+                      }}
+                    >
+                      <span class="menu-row-label">Collapse all files</span>
+                    </button>
+                  </div>
+
+                  <div class="menu-sep" />
+                  <div style="padding:4px 6px 6px;">
+                    <input
+                      type="text"
+                      class="settings-path-input slim"
+                      style="width:100%;height:24px;font-size:11px;padding:0 7px;"
+                      placeholder="Filter diff files…"
+                      value={fileFilterQuery()}
+                      onInput={(e) => setFileFilterQuery(e.currentTarget.value)}
+                    />
+                  </div>
+                  <Show when={diffScope() === "uncommitted" && (git()?.changed.length ?? 0) > 0}>
+                    <div class="menu-list" style="max-height:150px;overflow-y:auto;">
+                      <Show when={selectedFile() || fileFilterQuery()}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="menu-row"
+                          onClick={() => {
+                            setFileFilterQuery("");
+                            if (selectedFile()) void selectChangedFile(selectedFile());
+                          }}
+                        >
+                          <span class="menu-row-label">Show all changed files</span>
+                        </button>
+                      </Show>
+                      <For each={git()!.changed} keyed={(c) => c.path}>
+                        {(ch) => {
+                          const isRev = () => Boolean(reviewedFiles()[ch().path]);
+                          return (
+                            <div style="display:flex;align-items:center;gap:4px;padding:0 4px;">
+                              <button
+                                type="button"
+                                class={`diff-rev-check ${isRev() ? "checked" : ""}`}
+                                title={isRev() ? "Unmark reviewed" : "Mark reviewed"}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleReviewedFile(ch().path);
+                                }}
+                              >
+                                {isRev() ? "✓" : ""}
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                class={`menu-row ${selectedFile() === ch().path ? "active" : ""}`}
+                                style="flex:1;min-width:0;"
+                                onClick={() => {
+                                  void selectChangedFile(ch().path);
+                                  setViewMenuOpen(false);
+                                }}
+                              >
+                                <span class="diff-stat-code">{ch().status || "M"}</span>
+                                <span class="menu-row-label" title={ch().path}>
+                                  {ch().path}
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  </Show>
+                </Show>
+              </div>
+            </Show>
+          </div>
         </Show>
       </div>
 
@@ -2719,101 +3180,6 @@ export function DiffPane(props: DiffPaneProps) {
           }
         >
           <div class="diff-body">
-            {/* Git Sync Bar */}
-            <Show when={!props.overviewMode && syncStatus()?.ok ? syncStatus() : null}>
-              {(st) => (
-                <div
-                  class="git-sync-bar"
-                  style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface);font-size:11.5px;"
-                >
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    style="display:inline-flex;align-items:center;gap:4px;"
-                    title="Open searchable branch picker"
-                    onClick={() => {
-                      const next = !branchesOpen();
-                      setBranchesOpen(next);
-                      if (next) void loadBranches();
-                    }}
-                  >
-                    <IconBranch size={11} />
-                    <span>{st().branch || "HEAD"}</span>
-                  </button>
-                  <Show when={st().detached_head}>
-                    <span class="conn-badge warn" title="HEAD is detached from any branch">
-                      Detached HEAD
-                    </span>
-                  </Show>
-                  <Show when={st().diverged}>
-                    <span class="conn-badge err" title={`Ahead ${st().ahead}, behind ${st().behind}`}>
-                      ⇅ Diverged (↑{st().ahead} ↓{st().behind})
-                    </span>
-                  </Show>
-                  <Show when={!st().diverged && st().ahead > 0}>
-                    <span class="conn-badge ok" title={`${st().ahead} commit(s) ahead of ${st().upstream}`}>
-                      ↑{st().ahead} ahead
-                    </span>
-                  </Show>
-                  <Show when={!st().diverged && st().behind > 0}>
-                    <span class="conn-badge warn" title={`${st().behind} commit(s) behind ${st().upstream}`}>
-                      ↓{st().behind} behind
-                    </span>
-                  </Show>
-                  <Show when={!st().upstream && !st().detached_head}>
-                    <span class="conn-badge muted" title="No upstream branch configured yet">
-                      No upstream
-                    </span>
-                  </Show>
-                  <span class="spacer" />
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    disabled={Boolean(syncBusy())}
-                    title="git fetch --all --prune"
-                    onClick={() => void executeSyncAction("fetch")}
-                  >
-                    {syncBusy() === "fetch" ? "Fetching…" : "Fetch"}
-                  </button>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    disabled={Boolean(syncBusy())}
-                    title="git pull --rebase --autostash"
-                    onClick={() => void executeSyncAction("pull")}
-                  >
-                    {syncBusy() === "pull" ? "Pulling…" : `Pull${st().behind > 0 ? ` (${st().behind})` : ""}`}
-                  </button>
-                  <button
-                    type="button"
-                    class={`mini-btn ${st().ahead > 0 ? "active-pill" : ""}`}
-                    disabled={Boolean(syncBusy())}
-                    title={
-                      st().is_default_branch
-                        ? `Push (guardrail active for default branch ${st().default_branch})`
-                        : "git push -u origin HEAD"
-                    }
-                    onClick={triggerPushWithGuardrails}
-                  >
-                    {syncBusy() === "push" ? "Pushing…" : `Push${st().ahead > 0 ? ` (${st().ahead})` : ""}`}
-                  </button>
-                  <button
-                    type="button"
-                    class="mini-btn"
-                    disabled={Boolean(syncBusy())}
-                    title={`git rebase origin/${st().default_branch || "main"}`}
-                    onClick={() =>
-                      void executeSyncAction("rebase", {
-                        onto: `origin/${st().default_branch || "main"}`,
-                      })
-                    }
-                  >
-                    {syncBusy() === "rebase" ? "Rebasing…" : `Rebase ${st().default_branch || "main"}`}
-                  </button>
-                </div>
-              )}
-            </Show>
-
             {/* Default Branch Push Guardrail */}
             <Show when={pushDefaultGuardOpen()}>
               <div
@@ -2915,198 +3281,52 @@ export function DiffPane(props: DiffPaneProps) {
               )}
             </Show>
 
-            {/* Diff Viewer Toolbar: Scope, File Tree, Expand/Collapse, Ignore WS, Wrap, Hide Tests, Code vs Gen LOC */}
-            <div
-              class="diff-viewer-toolbar"
-              style="display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--surface-elevated, var(--surface));font-size:11px;"
-            >
-              <div class="diff-mode-toggle" title="Diff scope">
-                <button
-                  type="button"
-                  class={`diff-mode-btn ${diffScope() === "uncommitted" ? "active" : ""}`}
-                  onClick={() => handleScopeChange("uncommitted")}
-                >
-                  Uncommitted
-                </button>
-                <button
-                  type="button"
-                  class={`diff-mode-btn ${diffScope() === "commits" ? "active" : ""}`}
-                  onClick={() => handleScopeChange("commits")}
-                >
-                  Commits
-                </button>
-                <button
-                  type="button"
-                  class={`diff-mode-btn ${diffScope() === "base_vs_head" ? "active" : ""}`}
-                  onClick={() => handleScopeChange("base_vs_head")}
-                >
-                  Base vs Head
-                </button>
-              </div>
-
-              <Show when={diffScope() === "commits"}>
-                <select
-                  class="settings-path-input slim"
-                  style="max-width:240px;height:24px;font-size:11px;padding:0 6px;"
-                  value={selectedCommitSha()}
-                  onChange={(e) => {
-                    const sha = e.currentTarget.value;
-                    setSelectedCommitSha(sha);
-                    void loadScopedDiff("commits", sha, ignoreWs());
-                  }}
-                >
-                  <For each={commitsList()}>
-                    {(c) => (
-                      <option value={c.sha}>
-                        {c.short} · {c.subject.slice(0, 48)} ({c.ago})
-                      </option>
-                    )}
-                  </For>
-                </select>
-              </Show>
-
-              <button
-                type="button"
-                class={`mini-btn ${showFileTree() ? "active-pill" : ""}`}
-                title="Toggle file tree sidebar"
-                onClick={() => setShowFileTree((v) => !v)}
-              >
-                {showFileTree() ? "Hide tree" : "Show tree"}
-              </button>
-              <button
-                type="button"
-                class="mini-btn"
-                title="Expand all file diffs"
-                onClick={expandAllFiles}
-              >
-                Expand all
-              </button>
-              <button
-                type="button"
-                class="mini-btn"
-                title="Collapse all file diffs"
-                onClick={collapseAllFiles}
-              >
-                Collapse all
-              </button>
-              <button
-                type="button"
-                class={`mini-btn ${ignoreWs() ? "active-pill" : ""}`}
-                title="Hide whitespace-only changes (git diff -w)"
-                onClick={handleToggleIgnoreWs}
-              >
-                Hide whitespace
-              </button>
-              <button
-                type="button"
-                class={`mini-btn ${wrapLines() ? "active-pill" : ""}`}
-                title="Toggle soft line wrapping"
-                style="display:inline-flex;align-items:center;gap:4px;"
-                onClick={() => setWrapLines((v) => !v)}
-              >
-                <IconWrapText size={11} />
-                <span>Wrap</span>
-              </button>
-              <button
-                type="button"
-                class={`mini-btn ${hideTests() ? "active-pill" : ""}`}
-                title="Hide test files from diff"
-                onClick={() => setHideTests((v) => !v)}
-              >
-                Hide tests ({hiddenTestCount()})
-              </button>
-
-              <span class="spacer" />
-
-              {/* Code vs Generated LOC breakdown badge */}
-              <Show when={allDiffChunks().length > 0}>
-                <span
-                  class="tp-tag"
-                  title="Code vs Generated lines of code"
-                  style="display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:10.5px;"
-                >
-                  <span>Code</span>
-                  <span style="color:#86efac;">+{locBreakdown().codeAdd}</span>
-                  <span style="color:#fda4af;">-{locBreakdown().codeDel}</span>
-                  <Show when={locBreakdown().genAdd > 0 || locBreakdown().genDel > 0}>
-                    <span style="opacity:0.6;">
-                      · Gen +{locBreakdown().genAdd} -{locBreakdown().genDel}
-                    </span>
+            {/* Single-file focus action bar (only shown when filtered to a specific changed file) */}
+            <Show when={diffScope() === "uncommitted" && selectedFile()}>
+              {(sf) => (
+                <div class="diff-file-act-bar">
+                  <span class="diff-file-act-name">{sf()}</span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="Show all changed files"
+                    onClick={() => void selectChangedFile(sf())}
+                  >
+                    All files
+                  </button>
+                  <span class="spacer" />
+                  <Show when={fileActMsg()}>
+                    <span class="tp-tag">{fileActMsg()}</span>
                   </Show>
-                </span>
-              </Show>
-            </div>
-
-            {/* Changed files strip for Uncommitted scope */}
-            <Show when={diffScope() === "uncommitted" && (git()?.changed.length ?? 0) > 0}>
-              <div class="diff-chip-strip">
-                <For each={git()!.changed} keyed={(c) => c.path}>
-                  {(ch) => {
-                    const isRev = () => Boolean(reviewedFiles()[ch().path]);
-                    return (
-                      <div class={`diff-file-chip-wrap ${isRev() ? "reviewed" : ""}`}>
-                        <button
-                          type="button"
-                          class={`diff-rev-check ${isRev() ? "checked" : ""}`}
-                          title={isRev() ? "Unmark file as reviewed" : "Mark file as reviewed"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleReviewedFile(ch().path);
-                          }}
-                        >
-                          {isRev() ? "✓" : ""}
-                        </button>
-                        <button
-                          type="button"
-                          class={`diff-file-chip ${selectedFile() === ch().path ? "active" : ""}`}
-                          onClick={() => void selectChangedFile(ch().path)}
-                        >
-                          <span class="diff-stat-code">{ch().status || "M"}</span>
-                          <span>{ch().path}</span>
-                        </button>
-                      </div>
-                    );
-                  }}
-                </For>
-              </div>
-              <Show when={selectedFile()}>
-                {(sf) => (
-                  <div class="diff-file-act-bar">
-                    <span class="diff-file-act-name">{sf()}</span>
-                    <span class="spacer" />
-                    <Show when={fileActMsg()}>
-                      <span class="tp-tag">{fileActMsg()}</span>
-                    </Show>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      disabled={fileActBusy()}
-                      title={`git add -- ${sf()}`}
-                      onClick={() => void runGitFileAction(sf(), "stage")}
-                    >
-                      + Stage
-                    </button>
-                    <button
-                      type="button"
-                      class="mini-btn"
-                      disabled={fileActBusy()}
-                      title={`git restore --staged -- ${sf()}`}
-                      onClick={() => void runGitFileAction(sf(), "unstage")}
-                    >
-                      − Unstage
-                    </button>
-                    <button
-                      type="button"
-                      class={`mini-btn ${confirmDiscardFile() === sf() ? "danger" : ""}`}
-                      disabled={fileActBusy()}
-                      title={`git checkout -- ${sf()} (reverts unstaged changes)`}
-                      onClick={() => void runGitFileAction(sf(), "discard")}
-                    >
-                      {confirmDiscardFile() === sf() ? "Confirm discard?" : "↺ Discard"}
-                    </button>
-                  </div>
-                )}
-              </Show>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={fileActBusy()}
+                    title={`git add -- ${sf()}`}
+                    onClick={() => void runGitFileAction(sf(), "stage")}
+                  >
+                    + Stage
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    disabled={fileActBusy()}
+                    title={`git restore --staged -- ${sf()}`}
+                    onClick={() => void runGitFileAction(sf(), "unstage")}
+                  >
+                    − Unstage
+                  </button>
+                  <button
+                    type="button"
+                    class={`mini-btn ${confirmDiscardFile() === sf() ? "danger" : ""}`}
+                    disabled={fileActBusy()}
+                    title={`git checkout -- ${sf()} (reverts unstaged changes)`}
+                    onClick={() => void runGitFileAction(sf(), "discard")}
+                  >
+                    {confirmDiscardFile() === sf() ? "Confirm discard?" : "↺ Discard"}
+                  </button>
+                </div>
+              )}
             </Show>
 
             {/* Main Diff Split: Collapsible File Tree + Per-File Collapsible Syntax-Highlighted Cards */}
@@ -3144,8 +3364,7 @@ export function DiffPane(props: DiffPaneProps) {
                                   title={f.file}
                                   onClick={() => {
                                     if (isCollapsed()) toggleCollapseFile(f);
-                                    const el = document.getElementById(cardDomId(f.file));
-                                    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                    jumpToDiffFile(f.file);
                                   }}
                                 >
                                   <span style="display:inline-flex;align-items:center;gap:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
@@ -3167,7 +3386,11 @@ export function DiffPane(props: DiffPaneProps) {
                 </Show>
 
                 {/* File Diff Cards Container */}
-                <div style="flex:1;min-width:0;overflow:auto;display:flex;flex-direction:column;">
+                <div
+                  ref={attachDiffCardsScrollEl}
+                  style="flex:1;min-width:0;overflow:auto;display:flex;flex-direction:column;"
+                  onScroll={(e) => handleDiffCardsScroll(e.currentTarget)}
+                >
                   <Show
                     when={visibleDiffChunks().length > 0}
                     fallback={
@@ -3187,7 +3410,17 @@ export function DiffPane(props: DiffPaneProps) {
                       />
                     }
                   >
-                    <For each={visibleDiffChunks()} keyed={(c) => c.file}>
+                    <Show when={diffCardsRange().topPad > 0}>
+                      <div
+                        style={{
+                          height: `${diffCardsRange().topPad}px`,
+                          "flex-shrink": "0",
+                          "pointer-events": "none",
+                        }}
+                        aria-hidden="true"
+                      />
+                    </Show>
+                    <For each={windowedDiffChunks()} keyed={(c) => c.file}>
                       {(chunk) => {
                         const isCollapsed = () => isChunkCollapsed(chunk());
                         const isRev = () => Boolean(reviewedFiles()[chunk().file]);
@@ -3321,6 +3554,16 @@ export function DiffPane(props: DiffPaneProps) {
                         );
                       }}
                     </For>
+                    <Show when={diffCardsRange().bottomPad > 0}>
+                      <div
+                        style={{
+                          height: `${diffCardsRange().bottomPad}px`,
+                          "flex-shrink": "0",
+                          "pointer-events": "none",
+                        }}
+                        aria-hidden="true"
+                      />
+                    </Show>
                   </Show>
                 </div>
               </div>

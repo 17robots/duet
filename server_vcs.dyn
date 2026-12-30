@@ -18,6 +18,13 @@ fn api_git_overview(response: *http.Response, request: *const http.Request, app:
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
+    force_buf: [8]u8
+    force := (http.query_or(request, "force", force_buf[..], "") catch "") == "1"
+    cached := git_read_cache_get("overview", dir, force)
+    if cached.len > 0 {
+      try send_json_raw(response, 200, cached)
+      return
+    }
     res := get_git_overview(dir)
     try send_json_value<GitOverviewResponse>(response, 200, res)
   }
@@ -193,6 +200,13 @@ fn api_git_diffstat(response: *http.Response, request: *const http.Request, app:
     dir := http.query_or(request, "dir", dir_buf[..], ".") catch "."
     if !is_allowed_workspace_dir(app.eng, dir) {
       try send_api_error(response, 403, "directory outside registered workspaces")
+      return
+    }
+    force_buf: [8]u8
+    force := (http.query_or(request, "force", force_buf[..], "") catch "") == "1"
+    cached := git_read_cache_get("diffstat", dir, force)
+    if cached.len > 0 {
+      try send_json_raw(response, 200, cached)
       return
     }
     res := get_git_diffstat(dir)
@@ -649,6 +663,7 @@ fn api_vcs_conflicts(response: *http.Response, request: *const http.Request, app
 }
 
 fn api_vcs_merge_worktree(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<MergeWorktreeRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid JSON body")
@@ -741,6 +756,7 @@ fn get_cached_vcs_tools(eng: *Engine, force: bool) VcsToolsStatus in region {
 }
 
 fn api_git_file_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitFileActionRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid git file action payload")
@@ -867,6 +883,7 @@ fn api_git_branches(response: *http.Response, request: *const http.Request, app:
 }
 
 fn api_git_branch_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitBranchActionRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid branch action payload")
@@ -909,6 +926,7 @@ fn api_git_branch_action(response: *http.Response, request: *const http.Request,
 }
 
 fn api_git_stash_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitStashActionRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid stash action payload")
@@ -1022,6 +1040,7 @@ fn validate_git_hunk_patch(patch: str) bool {
 }
 
 fn api_git_hunk_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitHunkActionRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid hunk action payload")
@@ -1192,12 +1211,13 @@ fn api_vcs_ship_status(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    res := get_vcs_ship_status(dir)
+    res := get_vcs_ship_status(dir, true)
     try send_json_value<VcsShipStatusResponse>(response, 200, res)
   }
 }
 
 fn api_vcs_commit(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<VcsCommitRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid JSON payload")
@@ -1229,6 +1249,9 @@ fn api_vcs_pr_create(response: *http.Response, request: *const http.Request, app
       return
     }
     res := run_vcs_pr_create(&req)
+    if res.ok {
+      invalidate_pr_cache()
+    }
     if res.ok && strings.trim(req.run_id).len > 0 && res.url.len > 0 {
       ev_obj := PrOpenedEventPayload{
         url: res.url,

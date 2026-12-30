@@ -12,6 +12,7 @@ import {
   View,
 } from "react-native";
 import { duetApi } from "./api";
+import { formatRunStatusLabel } from "./runFilters";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import { parseUserTextAndImages, resolveStepUserPrompt } from "./threadUtils";
 import type {
@@ -92,14 +93,14 @@ export function SettleSheetModal({
     setErr("");
     setCommitMsg("");
     setNote("");
-    setCleanupWt(Boolean(runWtPath));
+    // Preserve git worktree by default; deleting a worktree requires explicit opt-in + confirmation
+    setCleanupWt(false);
     setLoading(true);
     void duetApi
       .settleInfo(host, runId)
       .then((res) => {
         if (cancelled) return;
         setInfo(res);
-        setCleanupWt(Boolean(res.worktree_path));
       })
       .catch(() => {
         if (!cancelled) setInfo(null);
@@ -125,14 +126,14 @@ export function SettleSheetModal({
     }
   };
 
-  const handleSettle = async () => {
+  const executeSettle = async (deleteWorktree: boolean) => {
     if (!run || submitting) return;
     setSubmitting(true);
     setErr("");
     try {
       const res = await duetApi.settleRun(host, run.id, {
         note: note.trim(),
-        cleanup_worktree: cleanupWt,
+        cleanup_worktree: deleteWorktree,
         commit_message: commitMsg.trim(),
       });
       if (!res.ok) {
@@ -147,6 +148,31 @@ export function SettleSheetModal({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSettle = () => {
+    if (!run || submitting) return;
+    if (cleanupWt && (info?.worktree_path || run.worktree_path)) {
+      const branch = info?.branch || run.worktree_branch || "worktree";
+      const dirtyWarn =
+        info?.has_changes && !commitMsg.trim()
+          ? ` Warning: ${info.changed_count} uncommitted file${info.changed_count === 1 ? "" : "s"} will be permanently lost.`
+          : " Any uncommitted changes in this worktree will be permanently lost.";
+      Alert.alert(
+        "Delete Git Worktree?",
+        `Settling will permanently delete worktree "${branch}" (${info?.worktree_path || run.worktree_path}).${dirtyWarn}`,
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Settle & Delete",
+            style: "destructive",
+            onPress: () => void executeSettle(true),
+          },
+        ],
+      );
+      return;
+    }
+    void executeSettle(false);
   };
 
   return (
@@ -213,7 +239,7 @@ export function SettleSheetModal({
         {err ? <Text style={s.errTxt}>{err}</Text> : null}
 
         <Pressable
-          onPress={() => void handleSettle()}
+          onPress={handleSettle}
           disabled={submitting}
           style={({ pressed }) => [[s.primaryBtn, submitting && { opacity: 0.5 }], pressStyle(pressed)]}
         >
@@ -413,16 +439,25 @@ export function BlackboardMemoryModal({
   const [topic, setTopic] = useState("note");
   const [noteBody, setNoteBody] = useState("");
   const [memoryText, setMemoryText] = useState("");
+  const [savedMemoryText, setSavedMemoryText] = useState("");
   const [knowledge, setKnowledge] = useState<KnowledgeListResponse | null>(null);
   const [selectedDocIdx, setSelectedDocIdx] = useState(0);
   const [docContent, setDocContent] = useState("");
+  const [savedDocContent, setSavedDocContent] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+
+  const boardDirty = noteBody.trim().length > 0;
+  const memoryDirty = memoryText !== savedMemoryText;
+  const docDirty = docContent !== savedDocContent;
+  const isAnyDirty = boardDirty || memoryDirty || docDirty;
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setStatusMsg("");
+    setErrorMsg("");
     try {
       const [bRes, kRes] = await Promise.all([
         runId ? duetApi.runBoardList(host, runId).catch(() => []) : Promise.resolve([]),
@@ -431,15 +466,27 @@ export function BlackboardMemoryModal({
       setNotes(Array.isArray(bRes) ? bRes : []);
       if (kRes) {
         setKnowledge(kRes);
-        setMemoryText(kRes.memory?.content || "");
+        const memVal = kRes.memory?.content || "";
+        setMemoryText(memVal);
+        setSavedMemoryText(memVal);
         const firstDoc = kRes.docs?.[0];
         if (firstDoc) {
           setSelectedDocIdx(0);
-          setDocContent(firstDoc.content || "");
+          const firstContent = firstDoc.content || "";
+          setDocContent(firstContent);
+          setSavedDocContent(firstContent);
+        } else {
+          setSelectedDocIdx(0);
+          setDocContent("");
+          setSavedDocContent("");
         }
       } else {
         const mem = await duetApi.memoryGet(host, workspace || "home").catch(() => null);
-        if (mem) setMemoryText(mem.content || "");
+        if (mem) {
+          const memVal = mem.content || "";
+          setMemoryText(memVal);
+          setSavedMemoryText(memVal);
+        }
       }
     } finally {
       setLoading(false);
@@ -449,13 +496,79 @@ export function BlackboardMemoryModal({
   useEffect(() => {
     if (visible) {
       setTab(runId ? "board" : "memory");
+      setNoteBody("");
+      setStatusMsg("");
+      setErrorMsg("");
       void loadAll();
     }
   }, [visible, runId, loadAll]);
 
+  const confirmDiscard = (message: string, onDiscard: () => void) => {
+    Alert.alert("Discard Unsaved Changes?", message, [
+      { text: "Keep Editing", style: "cancel" },
+      { text: "Discard", style: "destructive", onPress: onDiscard },
+    ]);
+  };
+
+  const requestClose = () => {
+    if (!isAnyDirty) {
+      onClose();
+      return;
+    }
+    confirmDiscard("You have unsaved edits. Discard them and close?", () => {
+      setNoteBody("");
+      setMemoryText(savedMemoryText);
+      setDocContent(savedDocContent);
+      setStatusMsg("");
+      setErrorMsg("");
+      onClose();
+    });
+  };
+
+  const requestTabSwitch = (nextTab: "board" | "memory" | "docs") => {
+    if (nextTab === tab) return;
+    const currentDirty =
+      (tab === "board" && boardDirty) ||
+      (tab === "memory" && memoryDirty) ||
+      (tab === "docs" && docDirty);
+    if (!currentDirty) {
+      setTab(nextTab);
+      return;
+    }
+    confirmDiscard("You have unsaved edits on this tab. Discard them before switching?", () => {
+      if (tab === "board") setNoteBody("");
+      else if (tab === "memory") setMemoryText(savedMemoryText);
+      else if (tab === "docs") setDocContent(savedDocContent);
+      setStatusMsg("");
+      setErrorMsg("");
+      setTab(nextTab);
+    });
+  };
+
+  const requestDocSwitch = (nextIdx: number) => {
+    if (nextIdx === selectedDocIdx) return;
+    const nextDoc = knowledge?.docs?.[nextIdx];
+    if (!nextDoc) return;
+    const applySwitch = () => {
+      const nextContent = nextDoc.content || "";
+      setSelectedDocIdx(nextIdx);
+      setDocContent(nextContent);
+      setSavedDocContent(nextContent);
+      setStatusMsg("");
+      setErrorMsg("");
+    };
+    if (!docDirty) {
+      applySwitch();
+      return;
+    }
+    confirmDiscard("Switching documents will discard your unsaved edits.", applySwitch);
+  };
+
   const handlePostNote = async () => {
     if (!runId || !noteBody.trim() || saving) return;
     setSaving(true);
+    setStatusMsg("");
+    setErrorMsg("");
     try {
       const created = await duetApi.runBoardPost(host, runId, {
         author: "user",
@@ -466,7 +579,7 @@ export function BlackboardMemoryModal({
       setNoteBody("");
       setStatusMsg("Posted to blackboard");
     } catch (e) {
-      setStatusMsg(e instanceof Error ? e.message : "Post failed");
+      setErrorMsg(e instanceof Error ? e.message : "Post failed");
     } finally {
       setSaving(false);
     }
@@ -475,6 +588,8 @@ export function BlackboardMemoryModal({
   const handleSaveMemory = async () => {
     if (saving) return;
     setSaving(true);
+    setStatusMsg("");
+    setErrorMsg("");
     try {
       await duetApi.memorySave(host, {
         workspace: workspace || "home",
@@ -482,9 +597,10 @@ export function BlackboardMemoryModal({
         content: memoryText,
       });
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setSavedMemoryText(memoryText);
       setStatusMsg("Project memory saved");
     } catch (e) {
-      setStatusMsg(e instanceof Error ? e.message : "Save failed");
+      setErrorMsg(e instanceof Error ? e.message : "Save failed");
     } finally {
       setSaving(false);
     }
@@ -494,6 +610,8 @@ export function BlackboardMemoryModal({
     const doc = knowledge?.docs?.[selectedDocIdx];
     if (!doc || saving) return;
     setSaving(true);
+    setStatusMsg("");
+    setErrorMsg("");
     try {
       const res = await duetApi.knowledgeSave(host, {
         workspace: workspace || "home",
@@ -503,18 +621,37 @@ export function BlackboardMemoryModal({
       });
       if (!res.ok) throw new Error(res.error || "Save failed");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setSavedDocContent(docContent);
+      setKnowledge((prev) =>
+        prev
+          ? {
+              ...prev,
+              docs: prev.docs.map((d, idx) =>
+                idx === selectedDocIdx ? { ...d, content: docContent, exists: true } : d,
+              ),
+            }
+          : prev,
+      );
       setStatusMsg(`Saved ${doc.label}`);
-      void loadAll();
     } catch (e) {
-      setStatusMsg(e instanceof Error ? e.message : "Save failed");
+      setErrorMsg(e instanceof Error ? e.message : "Save failed");
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "90%" }}>
-      <SheetHeader title="Blackboard & Knowledge" onClose={onClose} />
+    <SheetModal
+      visible={visible}
+      onClose={onClose}
+      beforeClose={() => {
+        if (!isAnyDirty) return true;
+        requestClose();
+        return false;
+      }}
+      sheetStyle={{ maxHeight: "90%" }}
+    >
+      <SheetHeader title="Blackboard & Knowledge" onClose={requestClose} />
 
       <View style={s.tabBar}>
         {(
@@ -529,7 +666,7 @@ export function BlackboardMemoryModal({
         ).map((t) => (
           <Pressable
             key={t.id}
-            onPress={() => setTab(t.id)}
+            onPress={() => requestTabSwitch(t.id)}
             style={({ pressed }) => [[s.tabBtn, tab === t.id && s.tabBtnOn], pressStyle(pressed)]}
           >
             <Text style={[s.tabTxt, tab === t.id && s.tabTxtOn]}>{t.label}</Text>
@@ -537,7 +674,31 @@ export function BlackboardMemoryModal({
         ))}
       </View>
 
-      {statusMsg ? (
+      {errorMsg ? (
+        <View
+          style={{
+            marginHorizontal: 16,
+            marginTop: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.err,
+            backgroundColor: theme.errBg,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <Text style={{ flex: 1, fontSize: 12, fontWeight: "600", color: theme.err }}>
+            {errorMsg}
+          </Text>
+          <Pressable hitSlop={8} onPress={() => setErrorMsg("")}>
+            <Text style={{ fontSize: 13, fontWeight: "700", color: theme.err }}>✕</Text>
+          </Pressable>
+        </View>
+      ) : statusMsg ? (
         <Text style={[s.subLabel, { paddingHorizontal: 16, paddingTop: 6, color: theme.ok }]}>
           {statusMsg}
         </Text>
@@ -621,10 +782,7 @@ export function BlackboardMemoryModal({
                       key={d.id || d.path}
                       label={`${d.label}${d.exists ? "" : " (new)"}`}
                       active={selectedDocIdx === i}
-                      onPress={() => {
-                        setSelectedDocIdx(i);
-                        setDocContent(d.content || "");
-                      }}
+                      onPress={() => requestDocSwitch(i)}
                       s={s}
                     />
                   ))}
@@ -805,16 +963,16 @@ export function EditBranchModal({
   const [err, setErr] = useState("");
 
   const stepId = step?.step_id || "";
-  const stepOpId = step?.op_id || "";
   useEffect(() => {
     if (visible) {
       setPrompt(initialPrompt);
-      setRewindCode(Boolean(stepOpId));
+      // Explicit opt-in: never default destructive repository code rewind ON
+      setRewindCode(false);
       setErr("");
     }
   }, [visible, stepId, initialPrompt]);
 
-  const submit = async () => {
+  const executeSubmit = async () => {
     if (!run || !step || !prompt.trim() || busy) return;
     setBusy(true);
     setErr("");
@@ -840,6 +998,28 @@ export function EditBranchModal({
     }
   };
 
+  const handleSubmit = () => {
+    if (!run || !step || !prompt.trim() || busy) return;
+    if (rewindCode) {
+      Alert.alert(
+        "Rewind Repository Code?",
+        step.op_id
+          ? `Uncommitted repository changes will be reverted back to checkpoint ${step.op_id.slice(0, 10)} before branching and re-running. This cannot be undone.`
+          : "Uncommitted repository changes will be reverted back to this turn before branching and re-running. This cannot be undone.",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Rewind & Branch",
+            style: "destructive",
+            onPress: () => void executeSubmit(),
+          },
+        ],
+      );
+      return;
+    }
+    void executeSubmit();
+  };
+
   return (
     <SheetModal visible={visible} onClose={onClose} sheetStyle={{ maxHeight: "82%" }}>
       <SheetHeader title="Edit & Branch Turn" onClose={onClose} closeLabel="Cancel" />
@@ -858,17 +1038,17 @@ export function EditBranchModal({
         <View style={s.switchRow}>
           <View style={{ flex: 1 }}>
             <Text style={s.label}>Also rewind repository code</Text>
-            <Text style={s.subLabel}>
+            <Text style={[s.subLabel, rewindCode && { color: theme.warn }]}>
               {step?.op_id
-                ? `Rewinds working tree to checkpoint ${step.op_id.slice(0, 10)}`
-                : "Rewinds uncommitted changes back to this turn"}
+                ? `Reverts working tree to checkpoint ${step.op_id.slice(0, 10)}`
+                : "Reverts uncommitted changes back to this turn"}
             </Text>
           </View>
           <Switch value={rewindCode} onValueChange={setRewindCode} />
         </View>
         {err ? <Text style={s.errTxt}>{err}</Text> : null}
         <Pressable
-          onPress={() => void submit()}
+          onPress={handleSubmit}
           disabled={busy || !prompt.trim()}
           style={({ pressed }) => [s.primaryBtn, (busy || !prompt.trim()) && { opacity: 0.45 }, pressStyle(pressed)]}
         >
@@ -1113,7 +1293,7 @@ export function TurnOutlineModal({
                       #{idx + 1} · {preview}
                     </Text>
                     <Text style={s.subLabel}>
-                      {st.status} {st.model ? `· ${st.model}` : ""} {st.op_id ? `· cp:${st.op_id.slice(0, 7)}` : ""}
+                      {formatRunStatusLabel(st.status)} {st.model ? `· ${st.model}` : ""} {st.op_id ? `· cp:${st.op_id.slice(0, 7)}` : ""}
                     </Text>
                   </Pressable>
                   <Pressable

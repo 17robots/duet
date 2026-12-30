@@ -119,25 +119,29 @@ function normalizeSettingsTab(raw: string | undefined): SettingsTabId | null {
   return null;
 }
 
+type GeneralSubTab = "chat" | "safety" | "interface";
+
 interface SettingsSearchEntry {
   id: string;
   tab: SettingsTabId;
+  generalSub?: GeneralSubTab;
   label: string;
   sub: string;
   keywords: string;
 }
 
 const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
-  { id: "gen-interface", tab: "general", label: "Interface Mode (Focused / Full)", sub: "General", keywords: "interface mode focused full simple calm power tools progressive disclosure kanban race worktree" },
-  { id: "gen-provider", tab: "general", label: "Default Provider & Effort", sub: "General", keywords: "provider model default reasoning effort mode plan auto" },
-  { id: "gen-chat", tab: "general", label: "Chat & Composer", sub: "General", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message collapse turns wrap code fold lines" },
-  { id: "gen-confirm", tab: "general", label: "Confirmations & Guardrails", sub: "General", keywords: "confirm delete settle terminal unpin quit guard hold double press" },
-  { id: "gen-autosettle", tab: "general", label: "Auto-Settle Policies", sub: "General", keywords: "auto settle inactivity days pr merge strip ai agent credits co-authored" },
-  { id: "gen-notify", tab: "general", label: "Notifications & Chimes", sub: "General", keywords: "notifications sound chime desktop in-app alerts off both" },
-  { id: "gen-i18n", tab: "general", label: "Localization & Accessibility", sub: "General", keywords: "language locale i18n 12h 24h time format screen reader aria" },
-  { id: "gen-perms", tab: "general", label: "Permissions & Safety", sub: "General", keywords: "permissions sandbox dangerous command guard policy allowlist" },
-  { id: "gen-prompt", tab: "general", label: "Global System Instructions", sub: "General", keywords: "system prompt instructions post-edit hook compact context" },
-  { id: "gen-welcome", tab: "general", label: "Welcome Wizard & Usage Dashboard", sub: "General", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
+  { id: "gen-interface", tab: "general", generalSub: "interface", label: "Interface Mode (Focused / Full)", sub: "General · Interface", keywords: "interface mode focused full simple calm power tools progressive disclosure kanban race worktree" },
+  { id: "gen-provider", tab: "general", generalSub: "chat", label: "Default Provider & Effort", sub: "General · Chat", keywords: "provider model default reasoning effort mode plan auto" },
+  { id: "gen-chat", tab: "general", generalSub: "chat", label: "Chat & Composer", sub: "General · Chat", keywords: "send shortcut enter mod follow-up queue steer tool calls zen latex math suggest next prompt last message collapse turns wrap code fold lines spell check" },
+  { id: "gen-confirm", tab: "general", generalSub: "safety", label: "Confirmations & Guardrails", sub: "General · Safety", keywords: "confirm delete settle terminal unpin quit guard hold double press" },
+  { id: "gen-autosettle", tab: "general", generalSub: "safety", label: "Auto-Settle Policies", sub: "General · Safety", keywords: "auto settle inactivity days pr merge strip ai agent credits co-authored" },
+  { id: "gen-notify", tab: "general", generalSub: "interface", label: "Notifications & Chimes", sub: "General · Interface", keywords: "notifications sound chime desktop in-app alerts off both" },
+  { id: "gen-i18n", tab: "general", generalSub: "interface", label: "Regional & Time", sub: "General · Interface", keywords: "language locale i18n 12h 24h time format screen reader aria" },
+  { id: "gen-perms", tab: "general", generalSub: "safety", label: "Permissions & Safety", sub: "General · Safety", keywords: "permissions sandbox dangerous command guard policy allowlist" },
+  { id: "gen-prompt", tab: "general", generalSub: "safety", label: "Global System Instructions", sub: "General · Safety", keywords: "system prompt instructions post-edit hook" },
+  { id: "gen-compact", tab: "general", generalSub: "interface", label: "Context & Auto-Compaction", sub: "General · Interface", keywords: "compact context threshold stale threads cache ttl" },
+  { id: "gen-welcome", tab: "general", generalSub: "interface", label: "Welcome Wizard & Usage Dashboard", sub: "General · Interface", keywords: "onboarding replay welcome wizard usage quotas rate limits spend" },
   { id: "app-studio", tab: "appearance", label: "Visual Theme Studio & Typography", sub: "Layout & Theme", keywords: "theme studio custom css fonts typography contrast glass opacity" },
   { id: "app-mode", tab: "appearance", label: "Appearance Mode", sub: "Layout & Theme", keywords: "system dark light appearance" },
   { id: "app-font-size", tab: "appearance", label: "Reading Ergonomics & Font Sizes", sub: "Layout & Theme", keywords: "font size text thread prose code diff terminal zoom larger smaller compact comfortable scale line height serif reader mode book 640px sepia warm charcoal" },
@@ -256,10 +260,11 @@ export function SettingsModal(props: SettingsModalProps) {
   const [saveMsg, setSaveMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const [headerActionsSlot, setHeaderActionsSlot] = createSignal<HTMLDivElement | undefined>();
 
-  // Instant full-text settings search & 3-axis scope header bar
+  // Instant full-text settings search, General sub-tab, and per-workspace .duet.dcf status
   const [settingsQuery, setSettingsQuery] = createSignal("");
-  const [settingsScope, setSettingsScope] = createSignal<string>("global");
-  const [scopeRepoConfig, setScopeRepoConfig] = createSignal<RepoDuetConfig | null>(null);
+  const [generalSubTab, setGeneralSubTab] = createSignal<GeneralSubTab>("chat");
+  const [repoConfigByWs, setRepoConfigByWs] = createSignal<Record<string, RepoDuetConfig | null>>({});
+  const [repoConfigLoadingWs, setRepoConfigLoadingWs] = createSignal<string>("");
   const [detectedEditors, setDetectedEditors] = createSignal<ExternalEditorItem[]>([]);
   const [spellcheckDictHint, setSpellcheckDictHint] = createSignal<string>("");
 
@@ -495,6 +500,29 @@ export function SettingsModal(props: SettingsModalProps) {
   // Lightweight sidebar badge counts (tabs own full lists & lazy-load on visit)
   const [schedulesCount, setSchedulesCount] = createSignal(0);
   const [connectionsCount, setConnectionsCount] = createSignal(0);
+  const [workflowEditorDirty, setWorkflowEditorDirty] = createSignal(false);
+
+  const confirmLeaveDirtyWorkflow = (actionLabel: string): boolean => {
+    if (tab() === "workflows" && workflowEditorDirty()) {
+      return window.confirm(
+        `You have unsaved workflow edits. Discard them and ${actionLabel}?`,
+      );
+    }
+    return true;
+  };
+
+  const requestCloseSettings = () => {
+    if (!confirmLeaveDirtyWorkflow("close Settings")) return;
+    setWorkflowEditorDirty(false);
+    props.onClose();
+  };
+
+  const requestSwitchTab = (nextTab: SettingsTabId) => {
+    if (nextTab === tab()) return;
+    if (!confirmLeaveDirtyWorkflow("switch settings tabs")) return;
+    setWorkflowEditorDirty(false);
+    setTab(nextTab);
+  };
 
   // App Settings (General + VCS)
   const [appSettings, setAppSettings] = createSignal<AppSettings>({
@@ -667,22 +695,22 @@ export function SettingsModal(props: SettingsModalProps) {
     }
   };
 
-  // Scope repo config & external editors loader
-  let scopeMetaSeq = 0;
-  const loadScopeMetadata = async (scope: string) => {
-    const seq = ++scopeMetaSeq;
-    if (scope === "global") {
-      setScopeRepoConfig(null);
-      return;
-    }
-    const dir = props.workspaceDirs[scope] || ".";
+  // Read-only per-workspace .duet.dcf config loader & external editors loader
+  let repoConfigSeq = 0;
+  const loadWorkspaceRepoConfig = async (ws: string | null) => {
+    if (!ws || ws === "home") return;
+    const seq = ++repoConfigSeq;
+    const dir = props.workspaceDirs[ws] || ".";
+    setRepoConfigLoadingWs(ws);
     try {
       const cfg = await api.projectConfig(dir);
-      if (seq !== scopeMetaSeq) return;
-      setScopeRepoConfig(cfg);
+      if (seq !== repoConfigSeq) return;
+      setRepoConfigByWs((prev) => ({ ...prev, [ws]: cfg }));
     } catch {
-      if (seq !== scopeMetaSeq) return;
-      setScopeRepoConfig(null);
+      if (seq !== repoConfigSeq) return;
+      setRepoConfigByWs((prev) => ({ ...prev, [ws]: null }));
+    } finally {
+      if (seq === repoConfigSeq) setRepoConfigLoadingWs("");
     }
   };
 
@@ -929,8 +957,21 @@ export function SettingsModal(props: SettingsModalProps) {
         // Lightweight settings fetch only; heavy tabs lazy-load on visit
         void loadAppSettings();
         if (detectedEditors().length === 0) void loadDetectedEditors();
-        return attachModalFocusTrap(settingsDialogRef);
+        const cleanupTrap = attachModalFocusTrap(settingsDialogRef);
+        const onRequestCloseSettings = (ev: Event) => {
+          if (!confirmLeaveDirtyWorkflow("close Settings")) {
+            ev.preventDefault();
+          } else {
+            setWorkflowEditorDirty(false);
+          }
+        };
+        window.addEventListener("duet:request-close-settings", onRequestCloseSettings);
+        return () => {
+          window.removeEventListener("duet:request-close-settings", onRequestCloseSettings);
+          cleanupTrap();
+        };
       } else {
+        setWorkflowEditorDirty(false);
         setRenamingWs(null);
         setConfirmDeleteSecretKey("");
         setConfirmRemoveWs("");
@@ -939,10 +980,10 @@ export function SettingsModal(props: SettingsModalProps) {
   );
 
   createEffect(
-    () => ({ open: props.open, scope: settingsScope() }),
-    ({ open, scope }) => {
-      if (!open) return;
-      void loadScopeMetadata(scope);
+    () => ({ open: props.open, t: tab(), ws: expandedWsPreset() }),
+    ({ open, t, ws }) => {
+      if (!open || t !== "projects" || !ws || ws === "home") return;
+      void loadWorkspaceRepoConfig(ws);
     },
   );
 
@@ -1054,7 +1095,7 @@ export function SettingsModal(props: SettingsModalProps) {
       <div
         class="modal-backdrop"
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
+          if (e.target === e.currentTarget) requestCloseSettings();
         }}
       >
         <div
@@ -1108,7 +1149,10 @@ export function SettingsModal(props: SettingsModalProps) {
                           class={`settings-nav-btn ${tab() === entry.tab ? "active" : ""}`}
                           style="flex-direction:column;align-items:flex-start;gap:1px;padding:5px 8px;height:auto;"
                           onClick={() => {
-                            setTab(entry.tab);
+                            if (entry.tab === "general" && entry.generalSub) {
+                              setGeneralSubTab(entry.generalSub);
+                            }
+                            requestSwitchTab(entry.tab);
                             scrollToMatchedSettingSection(entry.label, entry.sub);
                           }}
                         >
@@ -1205,7 +1249,7 @@ export function SettingsModal(props: SettingsModalProps) {
                               class={`settings-nav-btn ${tab() === it.id ? "active" : ""}`}
                               onClick={() => {
                                 if (isPowerSettingsTab(it.id)) setPowerTabsExpanded(true);
-                                setTab(it.id);
+                                requestSwitchTab(it.id);
                               }}
                             >
                               {it.icon()}
@@ -1252,83 +1296,50 @@ export function SettingsModal(props: SettingsModalProps) {
                     class="settings-close-btn"
                     title="Close (Esc)"
                     aria-label="Close settings"
-                    onClick={() => props.onClose()}
+                    onClick={() => requestCloseSettings()}
                   >
                     ×
                   </button>
                 </div>
               </div>
 
-              {/* 3-Axis Scope Header Bar: Built-in -> Global -> Project Override */}
+              {/* Honest Scope Banner: Global Settings vs Per-Project Workspaces tab */}
               <div class="settings-scope-bar">
-                <span style="font-weight:600;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;font-size:10px;">
-                  Scope
-                </span>
-                <select
-                  class="ws-slim-select"
-                  style="font-size:11px;padding:2px 8px;height:24px;"
-                  aria-label="Settings scope"
-                  value={settingsScope()}
-                  onChange={(e) => setSettingsScope(e.currentTarget.value)}
-                >
-                  <option value="global">Global (All projects)</option>
-                  <For each={props.workspaces.filter((w) => w !== "home")}>
-                    {(ws) => <option value={ws}>Project: /{ws}</option>}
-                  </For>
-                </select>
                 <Show
-                  when={settingsScope() === "global"}
+                  when={tab() === "projects"}
                   fallback={
                     <>
                       <span
                         class="status-pill"
-                        style={
-                          scopeRepoConfig()?.found ||
-                          Boolean(
-                            parsedPresets()[settingsScope()]?.dev_cmd ||
-                              parsedPresets()[settingsScope()]?.preview_url,
-                          )
-                            ? "background:var(--accent-soft);color:var(--accent);border-color:var(--focus-border);font-size:10px;"
-                            : "background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
-                        }
+                        style="background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
                       >
-                        {scopeRepoConfig()?.found ||
-                        Boolean(
-                          parsedPresets()[settingsScope()]?.dev_cmd ||
-                            parsedPresets()[settingsScope()]?.preview_url,
-                        )
-                          ? "Project override"
-                          : "Inherits Built-in / Global"}
+                        Global Settings
                       </span>
-                      <span
-                        style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
-                        title={props.workspaceDirs[settingsScope()] || "."}
-                      >
-                        {props.workspaceDirs[settingsScope()] || "."}
-                        <Show when={scopeRepoConfig()?.found}>
-                          {" "}
-                          · {[
-                            scopeRepoConfig()?.provider && `provider=${scopeRepoConfig()!.provider}`,
-                            scopeRepoConfig()?.model && `model=${scopeRepoConfig()!.model}`,
-                            scopeRepoConfig()?.effort && `effort=${scopeRepoConfig()!.effort}`,
-                            scopeRepoConfig()?.permission_policy &&
-                              `policy=${scopeRepoConfig()!.permission_policy}`,
-                          ]
-                            .filter(Boolean)
-                            .join(", ") || ".duet config"}
-                        </Show>
+                      <span style="font-size:10.5px;color:var(--text-muted);">
+                        Applies across all workspaces unless overridden by a repository&apos;s{" "}
+                        <code>.duet.dcf</code> file (inspect per workspace in{" "}
+                        <button
+                          type="button"
+                          class="link-inline-btn"
+                          style="background:none;border:none;padding:0;color:var(--accent);font:inherit;cursor:pointer;text-decoration:underline;"
+                          onClick={() => requestSwitchTab("projects")}
+                        >
+                          Workspaces
+                        </button>
+                        ).
                       </span>
                     </>
                   }
                 >
                   <span
                     class="status-pill"
-                    style="background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
+                    style="background:var(--accent-soft);color:var(--accent);border-color:var(--focus-border);font-size:10px;"
                   >
-                    Built-in / Global
+                    Per-Project Settings
                   </span>
                   <span style="font-size:10.5px;color:var(--text-muted);">
-                    Defaults inherited by every workspace unless overridden in project <code>.duet</code>
+                    Workspace roots, presets, worktree roots, and read-only repo{" "}
+                    <code>.duet.dcf</code> override status.
                   </span>
                 </Show>
                 <span class="spacer" />
@@ -1348,481 +1359,508 @@ export function SettingsModal(props: SettingsModalProps) {
                 )}
               </Show>
 
-              {/* Tab 1: General */}
+              {/* Tab 1: General (organized into 3 focused sub-tabs) */}
               <Show when={tab() === "general"}>
                 <div class="settings-scroll">
-                  <SettingsSectionCard>
-                    <SettingsSegmentedRow
-                      title="Interface Mode"
-                      description="Focused keeps everyday chat serene and tucks Kanban, Race, Worktrees, Workflows & Schedules until needed. Command Palette & shortcuts always work."
-                      value={interfaceMode()}
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap;">
+                    <SegmentedGroup
+                      value={generalSubTab()}
                       options={[
-                        { id: "focused", label: "Focused" },
-                        { id: "full", label: "Full" },
+                        { id: "chat" as GeneralSubTab, label: "Chat & Composer" },
+                        { id: "safety" as GeneralSubTab, label: "Safety & Approvals" },
+                        { id: "interface" as GeneralSubTab, label: "Interface & Advanced" },
                       ]}
-                      onChange={(m) => props.onUpdateAppearance({ interfaceMode: m })}
+                      onChange={(id) => setGeneralSubTab(id)}
                     />
-                    <SettingsSelectRow
-                      title="Default Provider"
-                      description="Used automatically for new threads and scheduled runs."
-                      value={props.defaultProvider}
-                      options={props.providers.map((p) => ({ value: p.id, label: p.label }))}
-                      onChange={(val) => void setDefaultProviderInConfig(val)}
-                    />
-                    <SettingsSegmentedRow
-                      title="Default Interaction Mode"
-                      description="Plan runs read-only; Auto skips confirmation prompts."
-                      value={appSettings().default_mode}
-                      options={[
-                        { id: "default", label: "Default" },
-                        { id: "plan", label: "Plan" },
-                        { id: "auto", label: "Auto" },
-                      ]}
-                      onChange={(m) => void persistAppSettings({ default_mode: m })}
-                    />
-                    <SettingsSegmentedRow
-                      title="Default Reasoning Effort"
-                      description={
-                        <>Mapped to Claude <code>--effort</code> and Codex reasoning config.</>
-                      }
-                      value={appSettings().default_effort}
-                      options={[
-                        { id: "", label: "Auto" },
-                        { id: "low", label: "Low" },
-                        { id: "medium", label: "Med" },
-                        { id: "high", label: "High" },
-                      ]}
-                      onChange={(ef) => void persistAppSettings({ default_effort: ef })}
-                    />
-                    <SettingsSegmentedRow
-                      title="Notifications & Chimes"
-                      description="Choose desktop alerts, whisper-quiet completion chimes, both, or silent mode."
-                      value={effectiveNotificationMode()}
-                      options={[
-                        { id: "off", label: "Off" },
-                        { id: "notifications", label: "Notifications" },
-                        { id: "sound", label: "Sound" },
-                        { id: "both", label: "Both" },
-                      ]}
-                      onChange={(id) => applyNotificationMode(id)}
-                    />
-                    <SettingsToggleRow
-                      title="In-app Notifications"
-                      description="Show subtle in-app toast alerts for background run completions and approvals."
-                      checked={props.appearance.inAppNotifications !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          inAppNotifications: props.appearance.inAppNotifications === false,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Auto-park Side Chats after Fold"
-                      description="Automatically tuck a Side Chat into Navigator's Parked bucket once folded back."
-                      ariaLabel="Auto-minimize Side Chats after Fold"
-                      checked={appSettings().auto_minimize_sides}
-                      onChange={() =>
-                        void persistAppSettings({
-                          auto_minimize_sides: !appSettings().auto_minimize_sides,
-                        })
-                      }
-                    />
-                  </SettingsSectionCard>
+                  </div>
 
-                  <SettingsSectionCard label="Chat & Composer">
-                    <SettingsSegmentedRow
-                      title="Send Shortcut"
-                      description="Choose whether pressing Enter sends immediately or requires Mod+Enter."
-                      value={props.appearance.sendShortcut ?? "enter"}
-                      options={[
-                        { id: "enter", label: "Enter" },
-                        { id: "mod-enter", label: "⌘/Ctrl+Enter" },
-                      ]}
-                      onChange={(id) => props.onUpdateAppearance({ sendShortcut: id })}
+                  {/* Sub-tab 1: Chat & Composer */}
+                  <Show when={generalSubTab() === "chat"}>
+                    <SettingsSectionCard label="Agent Defaults">
+                      <SettingsSelectRow
+                        title="Default Provider"
+                        description="Used automatically for new threads and scheduled runs."
+                        value={props.defaultProvider}
+                        options={props.providers.map((p) => ({ value: p.id, label: p.label }))}
+                        onChange={(val) => void setDefaultProviderInConfig(val)}
+                      />
+                      <SettingsSegmentedRow
+                        title="Default Interaction Mode"
+                        description="Plan runs read-only; Auto skips confirmation prompts."
+                        value={appSettings().default_mode}
+                        options={[
+                          { id: "default", label: "Default" },
+                          { id: "plan", label: "Plan" },
+                          { id: "auto", label: "Auto" },
+                        ]}
+                        onChange={(m) => void persistAppSettings({ default_mode: m })}
+                      />
+                      <SettingsSegmentedRow
+                        title="Default Reasoning Effort"
+                        description={
+                          <>Mapped to Claude <code>--effort</code> and Codex reasoning config.</>
+                        }
+                        value={appSettings().default_effort}
+                        options={[
+                          { id: "", label: "Auto" },
+                          { id: "low", label: "Low" },
+                          { id: "medium", label: "Med" },
+                          { id: "high", label: "High" },
+                        ]}
+                        onChange={(ef) => void persistAppSettings({ default_effort: ef })}
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Chat & Composer">
+                      <SettingsSegmentedRow
+                        title="Send Shortcut"
+                        description="Choose whether pressing Enter sends immediately or requires Mod+Enter."
+                        value={props.appearance.sendShortcut ?? "enter"}
+                        options={[
+                          { id: "enter", label: "Enter" },
+                          { id: "mod-enter", label: "⌘/Ctrl+Enter" },
+                        ]}
+                        onChange={(id) => props.onUpdateAppearance({ sendShortcut: id })}
+                      />
+                      <SettingsSegmentedRow
+                        title="Follow-up Mode"
+                        description="Queue follow-ups until the active turn ends, or steer the running agent immediately."
+                        value={props.appearance.followUpMode ?? "queue"}
+                        options={[
+                          { id: "queue", label: "Queue" },
+                          { id: "steer", label: "Steer" },
+                        ]}
+                        onChange={(id) => props.onUpdateAppearance({ followUpMode: id })}
+                      />
+                      <SettingsToggleRow
+                        title="Suggest Next Prompt"
+                        description="Show a ghost follow-up prompt chip in the composer after an agent finishes a turn."
+                        checked={props.appearance.suggestNextPrompt !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            suggestNextPrompt: props.appearance.suggestNextPrompt === false,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Spell Check"
+                        description="Enable native OS/browser spell checking and quick typo fixes in the composer and prose editors (code blocks stay unchecked)."
+                        checked={props.appearance.spellcheck !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            spellcheck: props.appearance.spellcheck === false,
+                          })
+                        }
+                      />
+                      <Show when={props.appearance.spellcheck !== false && spellcheckDictHint()}>
+                        <div class="settings-prov-detail" style="margin:-4px 0 8px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2, var(--surface));font-size:11px;">
+                          OS dictionary not detected — built-in quick-fix bar is active. {spellcheckDictHint()}
+                        </div>
+                      </Show>
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Transcript & Code Display">
+                      <SettingsSegmentedRow
+                        title="Tool Calls in Chat"
+                        description="Show every tool card, collapse successful reads/checks, or use minimal Zen transcript mode."
+                        value={props.appearance.toolVisibility ?? "all"}
+                        options={[
+                          { id: "all", label: "Show all" },
+                          { id: "hide_ok", label: "Hide successful" },
+                          { id: "zen", label: "Zen" },
+                        ]}
+                        onChange={(id) => props.onUpdateAppearance({ toolVisibility: id })}
+                      />
+                      <SettingsToggleRow
+                        title="Open Threads at Last Message"
+                        description="Jump directly to the newest turn when focusing an existing conversation."
+                        checked={props.appearance.openAtLastMessage !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            openAtLastMessage: props.appearance.openAtLastMessage === false,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Render LaTeX Math"
+                        description={
+                          <>Typeset inline <code>$...$</code> and display <code>$$...$$</code> equations with KaTeX.</>
+                        }
+                        checked={props.appearance.renderMath !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            renderMath: props.appearance.renderMath === false,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Collapse Older Turns"
+                        description="Fold earlier completed turns into 1-line summaries so long threads read like an outline (click any turn to expand)."
+                        checked={Boolean(props.appearance.autoCollapseOldTurns)}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            autoCollapseOldTurns: !props.appearance.autoCollapseOldTurns,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Wrap Code Blocks by Default"
+                        description="Soft-wrap long lines inside markdown code blocks to avoid horizontal scrolling."
+                        checked={Boolean(props.appearance.codeWrapDefault)}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            codeWrapDefault: !props.appearance.codeWrapDefault,
+                          })
+                        }
+                      />
+                      <SettingsSegmentedRow
+                        title="Auto-Fold Long Code Blocks"
+                        description="Collapse code fences longer than N lines until clicked (Off shows full blocks)."
+                        value={props.appearance.codeFoldLines ?? 44}
+                        options={[
+                          { id: 0, label: "Off" },
+                          { id: 24, label: "24L" },
+                          { id: 44, label: "44L" },
+                          { id: 80, label: "80L" },
+                          { id: 120, label: "120L" },
+                        ]}
+                        onChange={(lines) => props.onUpdateAppearance({ codeFoldLines: lines })}
+                      />
+                    </SettingsSectionCard>
+                  </Show>
+
+                  {/* Sub-tab 2: Safety & Approvals */}
+                  <Show when={generalSubTab() === "safety"}>
+                    <PermissionsPanel
+                      settings={appSettings()}
+                      providers={props.providers}
+                      onUpdate={(patch) => void persistAppSettings(patch)}
                     />
-                    <SettingsSegmentedRow
-                      title="Follow-up Mode"
-                      description="Queue follow-ups until the active turn ends, or steer the running agent immediately."
-                      value={props.appearance.followUpMode ?? "steer"}
-                      options={[
-                        { id: "queue", label: "Queue" },
-                        { id: "steer", label: "Steer" },
-                      ]}
-                      onChange={(id) => props.onUpdateAppearance({ followUpMode: id })}
-                    />
-                    <SettingsSegmentedRow
-                      title="Tool Calls in Chat"
-                      description="Show every tool card, collapse successful reads/checks, or use minimal Zen transcript mode."
-                      value={props.appearance.toolVisibility ?? "all"}
-                      options={[
-                        { id: "all", label: "Show all" },
-                        { id: "hide_ok", label: "Hide successful" },
-                        { id: "zen", label: "Zen" },
-                      ]}
-                      onChange={(id) => props.onUpdateAppearance({ toolVisibility: id })}
-                    />
-                    <SettingsToggleRow
-                      title="Open Threads at Last Message"
-                      description="Jump directly to the newest turn when focusing an existing conversation."
-                      checked={props.appearance.openAtLastMessage !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          openAtLastMessage: props.appearance.openAtLastMessage === false,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Render LaTeX Math"
-                      description={
-                        <>Typeset inline <code>$...$</code> and display <code>$$...$$</code> equations with KaTeX.</>
-                      }
-                      checked={props.appearance.renderMath !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          renderMath: props.appearance.renderMath === false,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Suggest Next Prompt"
-                      description="Show a ghost follow-up prompt chip in the composer after an agent finishes a turn."
-                      checked={props.appearance.suggestNextPrompt !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          suggestNextPrompt: props.appearance.suggestNextPrompt === false,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Spell Check"
-                      description="Enable native OS/browser spell checking and quick typo fixes in the composer and prose editors (code blocks stay unchecked)."
-                      checked={props.appearance.spellcheck !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          spellcheck: props.appearance.spellcheck === false,
-                        })
-                      }
-                    />
-                    <Show when={props.appearance.spellcheck !== false && spellcheckDictHint()}>
-                      <div class="settings-prov-detail" style="margin:-4px 0 8px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2, var(--surface));font-size:11px;">
-                        OS dictionary not detected — built-in quick-fix bar is active. {spellcheckDictHint()}
+
+                    <SettingsSectionCard label="Confirmations & Guardrails">
+                      <SettingsToggleRow
+                        title="Confirm Closing Terminals"
+                        description="Warn before closing an active PTY terminal pane."
+                        checked={props.appearance.confirmCloseTerminal !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            confirmCloseTerminal: props.appearance.confirmCloseTerminal === false,
+                          })
+                        }
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Auto-Settle Policies">
+                      <SettingsSegmentedRow
+                        title="Days of Inactivity"
+                        description="Automatically settle idle threads after N days (0 disables auto-settle)."
+                        value={props.appearance.autoSettleDays ?? 0}
+                        options={[0, 3, 7, 14, 30].map((d) => ({ id: d, label: d === 0 ? "Off" : `${d}d` }))}
+                        onChange={(d) => props.onUpdateAppearance({ autoSettleDays: d })}
+                        trailing={
+                          <input
+                            type="number"
+                            class="settings-path-input tiny"
+                            min={0}
+                            max={365}
+                            aria-label="Custom auto-settle inactivity days"
+                            value={props.appearance.autoSettleDays ?? 0}
+                            onInput={(e) => {
+                              const val = Math.max(0, Math.min(365, Number(e.currentTarget.value) || 0));
+                              props.onUpdateAppearance({ autoSettleDays: val });
+                            }}
+                          />
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Keep Threads with a PR"
+                        description="Exclude threads linked to an open Pull Request from inactivity auto-settle."
+                        checked={props.appearance.autoSettleKeepPrs !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            autoSettleKeepPrs: props.appearance.autoSettleKeepPrs === false,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Auto-Settle on Merge"
+                        description="Automatically settle a thread when its linked PR or worktree is merged."
+                        checked={Boolean(props.appearance.autoSettleOnMerge)}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            autoSettleOnMerge: !props.appearance.autoSettleOnMerge,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Strip AI Agent Credits on Merge"
+                        description={
+                          <>Remove <code>Co-Authored-By</code> AI agent trailers when squashing or merging PRs.</>
+                        }
+                        checked={Boolean(props.appearance.stripAgentCreditsOnMerge)}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            stripAgentCreditsOnMerge: !props.appearance.stripAgentCreditsOnMerge,
+                          })
+                        }
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Global System Instructions" class="sys-prompt-card">
+                      <div class="settings-prov-detail" style="margin-bottom:8px;">
+                        Appended to every agent run alongside duet&apos;s lightweight host context (interaction mode,
+                        project verify command, file links) and repo <code>AGENTS.md</code> / <code>CLAUDE.md</code>{" "}
+                        rules — never replaces native CLI prompts.
                       </div>
-                    </Show>
-                    <SettingsToggleRow
-                      title="Collapse Older Turns"
-                      description="Fold earlier completed turns into 1-line summaries so long threads read like an outline (click any turn to expand)."
-                      checked={Boolean(props.appearance.autoCollapseOldTurns)}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          autoCollapseOldTurns: !props.appearance.autoCollapseOldTurns,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Wrap Code Blocks by Default"
-                      description="Soft-wrap long lines inside markdown code blocks to avoid horizontal scrolling."
-                      checked={Boolean(props.appearance.codeWrapDefault)}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          codeWrapDefault: !props.appearance.codeWrapDefault,
-                        })
-                      }
-                    />
-                    <SettingsSegmentedRow
-                      title="Auto-Fold Long Code Blocks"
-                      description="Collapse code fences longer than N lines until clicked (Off shows full blocks)."
-                      value={props.appearance.codeFoldLines ?? 44}
-                      options={[
-                        { id: 0, label: "Off" },
-                        { id: 24, label: "24L" },
-                        { id: 44, label: "44L" },
-                        { id: 80, label: "80L" },
-                        { id: 120, label: "120L" },
-                      ]}
-                      onChange={(lines) => props.onUpdateAppearance({ codeFoldLines: lines })}
-                    />
-                  </SettingsSectionCard>
-
-                  <SettingsSectionCard label="Confirmations & Guardrails">
-                    <SettingsToggleRow
-                      title="Confirm Closing Terminals"
-                      description="Warn before closing an active PTY terminal pane."
-                      checked={props.appearance.confirmCloseTerminal !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          confirmCloseTerminal: props.appearance.confirmCloseTerminal === false,
-                        })
-                      }
-                    />
-                  </SettingsSectionCard>
-
-                  <SettingsSectionCard label="Auto-Settle Policies">
-                    <SettingsSegmentedRow
-                      title="Days of Inactivity"
-                      description="Automatically settle idle threads after N days (0 disables auto-settle)."
-                      value={props.appearance.autoSettleDays ?? 0}
-                      options={[0, 3, 7, 14, 30].map((d) => ({ id: d, label: d === 0 ? "Off" : `${d}d` }))}
-                      onChange={(d) => props.onUpdateAppearance({ autoSettleDays: d })}
-                      trailing={
-                        <input
-                          type="number"
-                          class="settings-path-input tiny"
-                          min={0}
-                          max={365}
-                          aria-label="Custom auto-settle inactivity days"
-                          value={props.appearance.autoSettleDays ?? 0}
-                          onInput={(e) => {
-                            const val = Math.max(0, Math.min(365, Number(e.currentTarget.value) || 0));
-                            props.onUpdateAppearance({ autoSettleDays: val });
+                      <textarea
+                        class="sys-prompt-textarea"
+                        rows={4}
+                        spellcheck={isSpellCheckEnabled()}
+                        placeholder="e.g. Keep responses ultra-concise. Always run deck run check before committing. Prefer explicit types over implicit conversions."
+                        value={globalPromptDraft()}
+                        onInput={(e) => {
+                          setGlobalPromptDraft(e.currentTarget.value);
+                          setPromptSavedMsg("");
+                        }}
+                      />
+                      <div class="sys-prompt-foot">
+                        <div class="conn-presets">
+                          {[
+                            { label: "+ Concise", text: "Keep replies concise and direct with no fluff." },
+                            {
+                              label: "+ Verify first",
+                              text: "Run the project's check/test command before concluding any code change.",
+                            },
+                            {
+                              label: "+ Prefer deck",
+                              text: "Use deck.dcf (`deck run ...`) for repo tasks when present.",
+                            },
+                          ].map((chip) => (
+                            <button
+                              type="button"
+                              class="preset-chip"
+                              onClick={() => {
+                                const cur = globalPromptDraft().trim();
+                                setGlobalPromptDraft(cur ? `${cur}\n${chip.text}` : chip.text);
+                                setPromptSavedMsg("");
+                              }}
+                            >
+                              {chip.label}
+                            </button>
+                          ))}
+                        </div>
+                        <span class="spacer" />
+                        <Show when={promptSavedMsg()}>
+                          <span class="sys-prompt-saved">{promptSavedMsg()}</span>
+                        </Show>
+                        <button
+                          type="button"
+                          class="primary-btn"
+                          style="height:28px;padding:0 12px;font-size:11.5px;"
+                          disabled={savingPrompt() || globalPromptDraft() === (appSettings().system_prompt || "")}
+                          onClick={() => {
+                            setSavingPrompt(true);
+                            setPromptSavedMsg("");
+                            void persistAppSettings({ system_prompt: globalPromptDraft() })
+                              .then((ok) => {
+                                if (ok) setPromptSavedMsg("Saved ✓");
+                              })
+                              .finally(() => {
+                                setSavingPrompt(false);
+                              });
                           }}
-                        />
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Keep Threads with a PR"
-                      description="Exclude threads linked to an open Pull Request from inactivity auto-settle."
-                      checked={props.appearance.autoSettleKeepPrs !== false}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          autoSettleKeepPrs: props.appearance.autoSettleKeepPrs === false,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Auto-Settle on Merge"
-                      description="Automatically settle a thread when its linked PR or worktree is merged."
-                      checked={Boolean(props.appearance.autoSettleOnMerge)}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          autoSettleOnMerge: !props.appearance.autoSettleOnMerge,
-                        })
-                      }
-                    />
-                    <SettingsToggleRow
-                      title="Strip AI Agent Credits on Merge"
-                      description={
-                        <>Remove <code>Co-Authored-By</code> AI agent trailers when squashing or merging PRs.</>
-                      }
-                      checked={Boolean(props.appearance.stripAgentCreditsOnMerge)}
-                      onChange={() =>
-                        props.onUpdateAppearance({
-                          stripAgentCreditsOnMerge: !props.appearance.stripAgentCreditsOnMerge,
-                        })
-                      }
-                    />
-                  </SettingsSectionCard>
+                        >
+                          {savingPrompt() ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+                    </SettingsSectionCard>
 
-                  <SettingsSectionCard label="Regional & Time">
-                    <SettingsSegmentedRow
-                      title="Time Format"
-                      description="Clock formatting for timestamps in threads, archives, and diagnostics."
-                      value={(props.appearance.timeFormat || currentTimeFormat()) as TimeFormatPref}
-                      options={[
-                        { id: "locale" as TimeFormatPref, label: "Locale" },
-                        { id: "12h" as TimeFormatPref, label: "12h" },
-                        { id: "24h" as TimeFormatPref, label: "24h" },
-                      ]}
-                      onChange={(id) => {
-                        setTimeFormat(id);
-                        props.onUpdateAppearance({ timeFormat: id });
-                      }}
-                    />
-                  </SettingsSectionCard>
-
-                  <SettingsSectionCard label="Onboarding & Telemetry">
-                    <SettingsOptRow
-                      title="Usage & Quotas Dashboard"
-                      description="Inspect multi-provider spend, cache savings, custom model pricing, and even-pace quota windows."
-                    >
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => {
-                          if (props.onOpenUsageDashboard) {
-                            props.onClose();
-                            props.onOpenUsageDashboard();
-                          } else {
-                            setTab("prompts");
-                            loadAnalyticsAndPrompts();
-                          }
-                        }}
+                    <SettingsSectionCard label="Lifecycle Hooks" labelStyle="margin-top: 14px;">
+                      <SettingsOptRow
+                        title="Post-Edit Hook Command"
+                        description={
+                          <>Optional shell command run automatically in the project directory after an agent turn completes (e.g. <code>prettier --write .</code> or <code>deck run check</code>). Leave empty to disable.</>
+                        }
+                        style="flex-direction:column; align-items:stretch; gap:8px;"
                       >
-                        Open Usage &amp; Quotas Dashboard
-                      </button>
-                    </SettingsOptRow>
-                    <SettingsOptRow
-                      title="First-Run Welcome Wizard"
-                      description="Re-run agent CLI discovery, project onboarding, and import preferences at any time."
-                    >
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => {
-                          if (props.onOpenWelcome) {
-                            props.onClose();
-                            props.onOpenWelcome();
-                          } else {
-                            notifyUser("Welcome wizard is available from the main workspace menu.");
-                          }
-                        }}
-                      >
-                        Replay Welcome Wizard
-                      </button>
-                    </SettingsOptRow>
-                  </SettingsSectionCard>
-
-                  <PermissionsPanel
-                    settings={appSettings()}
-                    providers={props.providers}
-                    onUpdate={(patch) => void persistAppSettings(patch)}
-                  />
-
-                  <SettingsSectionCard label="Global System Instructions" class="sys-prompt-card">
-                    <div class="settings-prov-detail" style="margin-bottom:8px;">
-                      Appended to every agent run alongside duet&apos;s lightweight host context (interaction mode,
-                      project verify command, file links) and repo <code>AGENTS.md</code> / <code>CLAUDE.md</code>{" "}
-                      rules — never replaces native CLI prompts.
-                    </div>
-                    <textarea
-                      class="sys-prompt-textarea"
-                      rows={4}
-                      spellcheck={isSpellCheckEnabled()}
-                      placeholder="e.g. Keep responses ultra-concise. Always run deck run check before committing. Prefer explicit types over implicit conversions."
-                      value={globalPromptDraft()}
-                      onInput={(e) => {
-                        setGlobalPromptDraft(e.currentTarget.value);
-                        setPromptSavedMsg("");
-                      }}
-                    />
-                    <div class="sys-prompt-foot">
-                      <div class="conn-presets">
-                        {[
-                          { label: "+ Concise", text: "Keep replies concise and direct with no fluff." },
-                          {
-                            label: "+ Verify first",
-                            text: "Run the project's check/test command before concluding any code change.",
-                          },
-                          {
-                            label: "+ Prefer deck",
-                            text: "Use deck.dcf (`deck run ...`) for repo tasks when present.",
-                          },
-                        ].map((chip) => (
+                        <div style="display:flex; gap:8px; align-items:center;">
+                          <input
+                            type="text"
+                            class="field-input mono"
+                            style="flex:1;"
+                            placeholder="e.g. deck run check"
+                            value={appSettings().post_edit_hook || ""}
+                            onInput={(e) =>
+                              setAppSettings((s) => ({ ...s, post_edit_hook: e.currentTarget.value }))
+                            }
+                            onBlur={() =>
+                              void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
+                            }
+                          />
                           <button
                             type="button"
-                            class="preset-chip"
-                            onClick={() => {
-                              const cur = globalPromptDraft().trim();
-                              setGlobalPromptDraft(cur ? `${cur}\n${chip.text}` : chip.text);
-                              setPromptSavedMsg("");
-                            }}
+                            class="mini-btn"
+                            onClick={() =>
+                              void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
+                            }
                           >
-                            {chip.label}
+                            Save
                           </button>
-                        ))}
-                      </div>
-                      <span class="spacer" />
-                      <Show when={promptSavedMsg()}>
-                        <span class="sys-prompt-saved">{promptSavedMsg()}</span>
-                      </Show>
-                      <button
-                        type="button"
-                        class="primary-btn"
-                        style="height:28px;padding:0 12px;font-size:11.5px;"
-                        disabled={savingPrompt() || globalPromptDraft() === (appSettings().system_prompt || "")}
-                        onClick={() => {
-                          setSavingPrompt(true);
-                          setPromptSavedMsg("");
-                          void persistAppSettings({ system_prompt: globalPromptDraft() })
-                            .then((ok) => {
-                              if (ok) setPromptSavedMsg("Saved ✓");
-                            })
-                            .finally(() => {
-                              setSavingPrompt(false);
-                            });
-                        }}
-                      >
-                        {savingPrompt() ? "Saving…" : "Save"}
-                      </button>
-                    </div>
-                  </SettingsSectionCard>
+                        </div>
+                      </SettingsOptRow>
+                      <SettingsToggleRow
+                        title="Auto-Audit Conductor Diffs"
+                        description="Suggest a cross-model AI diff audit badge when a Conductor finishes edits."
+                        variant="pill"
+                        checked={Boolean(appSettings().auto_audit_conductor)}
+                        onChange={() =>
+                          void persistAppSettings({
+                            auto_audit_conductor: !appSettings().auto_audit_conductor,
+                          })
+                        }
+                      />
+                    </SettingsSectionCard>
+                  </Show>
 
-                  <SettingsSectionCard label="Lifecycle Hooks" labelStyle="margin-top: 14px;">
-                    <SettingsOptRow
-                      title="Post-Edit Hook Command"
-                      description={
-                        <>Optional shell command run automatically in the project directory after an agent turn completes (e.g. <code>prettier --write .</code> or <code>deck run check</code>). Leave empty to disable.</>
-                      }
-                      style="flex-direction:column; align-items:stretch; gap:8px;"
-                    >
-                      <div style="display:flex; gap:8px; align-items:center;">
-                        <input
-                          type="text"
-                          class="field-input mono"
-                          style="flex:1;"
-                          placeholder="e.g. deck run check"
-                          value={appSettings().post_edit_hook || ""}
-                          onInput={(e) =>
-                            setAppSettings((s) => ({ ...s, post_edit_hook: e.currentTarget.value }))
-                          }
-                          onBlur={() =>
-                            void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
-                          }
-                        />
+                  {/* Sub-tab 3: Interface & Advanced */}
+                  <Show when={generalSubTab() === "interface"}>
+                    <SettingsSectionCard label="Interface & Notifications">
+                      <SettingsSegmentedRow
+                        title="Interface Mode"
+                        description="Focused keeps everyday chat serene and tucks Kanban, Race, Worktrees, Workflows & Schedules until needed. Command Palette & shortcuts always work."
+                        value={interfaceMode()}
+                        options={[
+                          { id: "focused", label: "Focused" },
+                          { id: "full", label: "Full" },
+                        ]}
+                        onChange={(m) => props.onUpdateAppearance({ interfaceMode: m })}
+                      />
+                      <SettingsSegmentedRow
+                        title="Notifications & Chimes"
+                        description="Choose desktop alerts, whisper-quiet completion chimes, both, or silent mode."
+                        value={effectiveNotificationMode()}
+                        options={[
+                          { id: "off", label: "Off" },
+                          { id: "notifications", label: "Notifications" },
+                          { id: "sound", label: "Sound" },
+                          { id: "both", label: "Both" },
+                        ]}
+                        onChange={(id) => applyNotificationMode(id)}
+                      />
+                      <SettingsToggleRow
+                        title="In-app Notifications"
+                        description="Show subtle in-app toast alerts for background run completions and approvals."
+                        checked={props.appearance.inAppNotifications !== false}
+                        onChange={() =>
+                          props.onUpdateAppearance({
+                            inAppNotifications: props.appearance.inAppNotifications === false,
+                          })
+                        }
+                      />
+                      <SettingsToggleRow
+                        title="Auto-park Side Chats after Fold"
+                        description="Automatically tuck a Side Chat into Navigator's Parked bucket once folded back."
+                        ariaLabel="Auto-minimize Side Chats after Fold"
+                        checked={appSettings().auto_minimize_sides}
+                        onChange={() =>
+                          void persistAppSettings({
+                            auto_minimize_sides: !appSettings().auto_minimize_sides,
+                          })
+                        }
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Regional & Time">
+                      <SettingsSegmentedRow
+                        title="Time Format"
+                        description="Clock formatting for timestamps in threads, archives, and diagnostics."
+                        value={(props.appearance.timeFormat || currentTimeFormat()) as TimeFormatPref}
+                        options={[
+                          { id: "locale" as TimeFormatPref, label: "Locale" },
+                          { id: "12h" as TimeFormatPref, label: "12h" },
+                          { id: "24h" as TimeFormatPref, label: "24h" },
+                        ]}
+                        onChange={(id) => {
+                          setTimeFormat(id);
+                          props.onUpdateAppearance({ timeFormat: id });
+                        }}
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Context & Auto-Compaction">
+                      <SettingsToggleRow
+                        title="Auto-Compact at Context Threshold"
+                        description="Non-destructively summarize prior turns before sending once context fills (keeps full history visible)."
+                        variant="pill"
+                        checked={appSettings().auto_compact_enabled !== false}
+                        onChange={() =>
+                          void persistAppSettings({
+                            auto_compact_enabled: appSettings().auto_compact_enabled === false,
+                          })
+                        }
+                      />
+                      <SettingsSegmentedRow
+                        title="Compaction Threshold"
+                        description="Effective window trigger (200k Claude/Codex · 512k Antigravity/Gemini · 400k Claude 1M)."
+                        value={appSettings().auto_compact_pct ?? 80}
+                        options={[70, 75, 80, 85, 90].map((pct) => ({ id: pct, label: `${pct}%` }))}
+                        onChange={(pct) => void persistAppSettings({ auto_compact_pct: pct })}
+                      />
+                      <SettingsToggleRow
+                        title="Compact Stale Threads (Cache TTL)"
+                        description="T3-style idle compaction: compact threads over 100k tokens after >1 hour idle before sending."
+                        variant="pill"
+                        checked={Boolean(appSettings().auto_compact_idle)}
+                        onChange={() =>
+                          void persistAppSettings({
+                            auto_compact_idle: !appSettings().auto_compact_idle,
+                          })
+                        }
+                      />
+                    </SettingsSectionCard>
+
+                    <SettingsSectionCard label="Onboarding & Telemetry">
+                      <SettingsOptRow
+                        title="Usage & Quotas Dashboard"
+                        description="Inspect multi-provider spend, cache savings, custom model pricing, and even-pace quota windows."
+                      >
                         <button
                           type="button"
                           class="mini-btn"
-                          onClick={() =>
-                            void persistAppSettings({ post_edit_hook: appSettings().post_edit_hook || "" })
-                          }
+                          onClick={() => {
+                            if (props.onOpenUsageDashboard) {
+                              props.onClose();
+                              props.onOpenUsageDashboard();
+                            } else {
+                              setTab("prompts");
+                              loadAnalyticsAndPrompts();
+                            }
+                          }}
                         >
-                          Save
+                          Open Usage &amp; Quotas Dashboard
                         </button>
-                      </div>
-                    </SettingsOptRow>
-                    <SettingsToggleRow
-                      title="Auto-Audit Conductor Diffs"
-                      description="Suggest a cross-model AI diff audit badge when a Conductor finishes edits."
-                      variant="pill"
-                      checked={Boolean(appSettings().auto_audit_conductor)}
-                      onChange={() =>
-                        void persistAppSettings({
-                          auto_audit_conductor: !appSettings().auto_audit_conductor,
-                        })
-                      }
-                    />
-                  </SettingsSectionCard>
-
-                  <SettingsSectionCard label="Context & Auto-Compaction">
-                    <SettingsToggleRow
-                      title="Auto-Compact at Context Threshold"
-                      description="Non-destructively summarize prior turns before sending once context fills (keeps full history visible)."
-                      variant="pill"
-                      checked={appSettings().auto_compact_enabled !== false}
-                      onChange={() =>
-                        void persistAppSettings({
-                          auto_compact_enabled: appSettings().auto_compact_enabled === false,
-                        })
-                      }
-                    />
-                    <SettingsSegmentedRow
-                      title="Compaction Threshold"
-                      description="Effective window trigger (200k Claude/Codex · 512k Antigravity/Gemini · 400k Claude 1M)."
-                      value={appSettings().auto_compact_pct ?? 80}
-                      options={[70, 75, 80, 85, 90].map((pct) => ({ id: pct, label: `${pct}%` }))}
-                      onChange={(pct) => void persistAppSettings({ auto_compact_pct: pct })}
-                    />
-                    <SettingsToggleRow
-                      title="Compact Stale Threads (Cache TTL)"
-                      description="T3-style idle compaction: compact threads over 100k tokens after >1 hour idle before sending."
-                      variant="pill"
-                      checked={Boolean(appSettings().auto_compact_idle)}
-                      onChange={() =>
-                        void persistAppSettings({
-                          auto_compact_idle: !appSettings().auto_compact_idle,
-                        })
-                      }
-                    />
-                  </SettingsSectionCard>
+                      </SettingsOptRow>
+                      <SettingsOptRow
+                        title="First-Run Welcome Wizard"
+                        description="Re-run agent CLI discovery, project onboarding, and import preferences at any time."
+                      >
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => {
+                            if (props.onOpenWelcome) {
+                              props.onClose();
+                              props.onOpenWelcome();
+                            } else {
+                              notifyUser("Welcome wizard is available from the main workspace menu.");
+                            }
+                          }}
+                        >
+                          Replay Welcome Wizard
+                        </button>
+                      </SettingsOptRow>
+                    </SettingsSectionCard>
+                  </Show>
                 </div>
               </Show>
 
@@ -2779,6 +2817,72 @@ export function SettingsModal(props: SettingsModalProps) {
                                       ))}
                                     </div>
                                   </div>
+                                  <div
+                                    class="ws-meta-picker-row ws-preset-span-2"
+                                    style="padding-top:6px;border-top:1px solid var(--border);align-items:center;flex-wrap:wrap;gap:6px;"
+                                  >
+                                    <span class="ws-meta-picker-label">Repo Config</span>
+                                    {(() => {
+                                      const cfg = () => repoConfigByWs()[ws()];
+                                      const loading = () => repoConfigLoadingWs() === ws();
+                                      const summary = () => {
+                                        const c = cfg();
+                                        if (!c?.found) return "";
+                                        return [
+                                          c.provider && `provider=${c.provider}`,
+                                          c.model && `model=${c.model}`,
+                                          c.effort && `effort=${c.effort}`,
+                                          c.permission_policy && `policy=${c.permission_policy}`,
+                                          c.verify_cmd && `verify=${c.verify_cmd}`,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(", ");
+                                      };
+                                      return (
+                                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;min-width:0;flex:1;">
+                                          <Show
+                                            when={!loading()}
+                                            fallback={
+                                              <span style="color:var(--text-muted);">
+                                                Checking repository <code>.duet.dcf</code>…
+                                              </span>
+                                            }
+                                          >
+                                            <Show
+                                              when={cfg()?.found}
+                                              fallback={
+                                                <>
+                                                  <span
+                                                    class="status-pill"
+                                                    style="background:var(--surface-3);color:var(--text-soft);border-color:var(--border);font-size:10px;"
+                                                  >
+                                                    Inherits Global
+                                                  </span>
+                                                  <span style="color:var(--text-muted);">
+                                                    No <code>.duet.dcf</code> found in{" "}
+                                                    <code>{props.workspaceDirs[ws()] || "."}</code>
+                                                  </span>
+                                                </>
+                                              }
+                                            >
+                                              <span
+                                                class="status-pill"
+                                                style="background:var(--accent-soft);color:var(--accent);border-color:var(--focus-border);font-size:10px;"
+                                              >
+                                                Project override (read-only)
+                                              </span>
+                                              <span
+                                                style="font-family:var(--mono);font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+                                                title={cfg()?.path || ".duet.dcf"}
+                                              >
+                                                {summary() || cfg()?.path || ".duet.dcf"}
+                                              </span>
+                                            </Show>
+                                          </Show>
+                                        </div>
+                                      );
+                                    })()}
+                                  </div>
                                 </div>
                               </Show>
                             </div>
@@ -3295,8 +3399,10 @@ export function SettingsModal(props: SettingsModalProps) {
                       <WorkflowEditor
                         providers={props.providers}
                         defaultProvider={props.defaultProvider}
+                        onDirtyChange={setWorkflowEditorDirty}
                         onWorkflowsChanged={() => props.onWorkflowsChanged?.()}
                         onRunWorkflow={(wfName) => {
+                          setWorkflowEditorDirty(false);
                           props.onClose();
                           props.onRunWorkflow?.(wfName);
                         }}

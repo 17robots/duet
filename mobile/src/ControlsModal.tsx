@@ -61,8 +61,11 @@ interface ControlsModalProps {
   onSetHomeViewMode?: (mode: "strip" | "board") => void;
   showTopTabStrip?: boolean;
   onToggleTopTabStrip?: (next: boolean) => void;
+  stageHoldEnabled?: boolean;
+  onToggleStageHold?: (next: boolean) => void;
   onOpenConnect?: () => void;
   onClose: () => void;
+  requestCloseRef?: React.MutableRefObject<(() => void) | null>;
   onBroadcastDone: (count: number) => void;
   onRunTriggered: (runId: string) => void;
   onImported?: () => void;
@@ -233,8 +236,11 @@ export function ControlsModal({
   onSetHomeViewMode,
   showTopTabStrip = false,
   onToggleTopTabStrip,
+  stageHoldEnabled = false,
+  onToggleStageHold,
   onOpenConnect,
   onClose,
+  requestCloseRef,
   onBroadcastDone,
   onRunTriggered,
   onImported,
@@ -268,6 +274,7 @@ export function ControlsModal({
   const [threadBudgetDraft, setThreadBudgetDraft] = useState("");
   const [baseRefDraft, setBaseRefDraft] = useState("");
   const [statusMsg, setStatusMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
   const [auditData, setAuditData] = useState<PermissionAuditResponse>({
     entries: [],
     allowlists: [],
@@ -291,12 +298,89 @@ export function ControlsModal({
   }, []);
 
   const flashStatus = useCallback((msg: string) => {
+    setErrorMsg("");
     setStatusMsg(msg);
     if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
     statusTimerRef.current = setTimeout(() => {
       if (mountedRef.current) setStatusMsg("");
     }, 2400);
   }, []);
+
+  const showError = useCallback((msg: string) => {
+    if (statusTimerRef.current) {
+      clearTimeout(statusTimerRef.current);
+      statusTimerRef.current = null;
+    }
+    setStatusMsg("");
+    setErrorMsg(msg);
+  }, []);
+
+  const hostFieldsDirty = Boolean(
+    settings &&
+      (baseRefDraft !== String(settings.vcs_base_ref || "") ||
+        dailyBudgetDraft !== String(settings.daily_budget_usd || "") ||
+        threadBudgetDraft !== String(settings.thread_budget_usd || "") ||
+        sysPromptDraft !== String(settings.system_prompt || "")),
+  );
+
+  const resetHostDrafts = useCallback(() => {
+    const cur = settingsRef.current;
+    if (!cur) return;
+    setSysPromptDraft(String(cur.system_prompt || ""));
+    setPostHookDraft(String(cur.post_edit_hook || ""));
+    setDailyBudgetDraft(String(cur.daily_budget_usd || ""));
+    setThreadBudgetDraft(String(cur.thread_budget_usd || ""));
+    setBaseRefDraft(String(cur.vcs_base_ref || ""));
+  }, []);
+
+  const confirmDiscardIfDirty = useCallback(
+    (onProceed: () => void) => {
+      if (!hostFieldsDirty) {
+        onProceed();
+        return;
+      }
+      Alert.alert(
+        "Discard Unsaved Host Settings?",
+        "You have unsaved changes to VCS base ref, budgets, or the global system prompt. Discard them?",
+        [
+          { text: "Keep Editing", style: "cancel" },
+          {
+            text: "Discard",
+            style: "destructive",
+            onPress: () => {
+              resetHostDrafts();
+              onProceed();
+            },
+          },
+        ],
+      );
+    },
+    [hostFieldsDirty, resetHostDrafts],
+  );
+
+  const handleBackToControls = useCallback(() => {
+    void Haptics.selectionAsync();
+    confirmDiscardIfDirty(() => setActiveTab("controls"));
+  }, [confirmDiscardIfDirty]);
+
+  const handleRequestCloseModal = useCallback(() => {
+    void Haptics.selectionAsync();
+    confirmDiscardIfDirty(onClose);
+  }, [confirmDiscardIfDirty, onClose]);
+
+  useEffect(() => {
+    if (!requestCloseRef) return;
+    requestCloseRef.current = () => {
+      if (activeTab !== "controls") {
+        confirmDiscardIfDirty(() => setActiveTab("controls"));
+      } else {
+        confirmDiscardIfDirty(onClose);
+      }
+    };
+    return () => {
+      requestCloseRef.current = null;
+    };
+  }, [requestCloseRef, activeTab, confirmDiscardIfDirty, onClose]);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -345,22 +429,21 @@ export function ControlsModal({
       try {
         const saved = await duetApi.saveSettings(host, next);
         if (!mountedRef.current) return;
-        if (saved) {
-          settingsRef.current = saved;
-          setSettings(saved);
-          if ("daily_budget_usd" in patch) setDailyBudgetDraft(String(saved.daily_budget_usd || ""));
-          if ("thread_budget_usd" in patch) setThreadBudgetDraft(String(saved.thread_budget_usd || ""));
-          if ("vcs_base_ref" in patch) setBaseRefDraft(String(saved.vcs_base_ref || ""));
-          if ("post_edit_hook" in patch) setPostHookDraft(String(saved.post_edit_hook || ""));
-          if ("system_prompt" in patch) setSysPromptDraft(String(saved.system_prompt || ""));
-        }
+        const resolved = saved || next;
+        settingsRef.current = resolved;
+        setSettings(resolved);
+        if ("daily_budget_usd" in patch) setDailyBudgetDraft(String(resolved.daily_budget_usd || ""));
+        if ("thread_budget_usd" in patch) setThreadBudgetDraft(String(resolved.thread_budget_usd || ""));
+        if ("vcs_base_ref" in patch) setBaseRefDraft(String(resolved.vcs_base_ref || ""));
+        if ("post_edit_hook" in patch) setPostHookDraft(String(resolved.post_edit_hook || ""));
+        if ("system_prompt" in patch) setSysPromptDraft(String(resolved.system_prompt || ""));
         void Haptics.selectionAsync();
         flashStatus("Saved");
       } catch (e: unknown) {
         if (!mountedRef.current) return;
         settingsRef.current = prev;
         setSettings(prev);
-        flashStatus(e instanceof Error ? e.message : "Failed to save settings");
+        showError(e instanceof Error ? e.message : "Failed to save settings");
       } finally {
         pendingPatchesRef.current = Math.max(0, pendingPatchesRef.current - 1);
         if (mountedRef.current && pendingPatchesRef.current === 0) {
@@ -443,7 +526,7 @@ export function ControlsModal({
       if (newId) onRunTriggered(newId);
       onClose();
     } catch (e: unknown) {
-      flashStatus(e instanceof Error ? e.message : "Failed to run schedule");
+      showError(e instanceof Error ? e.message : "Failed to run schedule");
     } finally {
       setRunningSchedId("");
     }
@@ -455,10 +538,11 @@ export function ControlsModal({
       (broadcastAllOpen || (r.workspace || "home") === (workspace || "home")),
   );
 
-  const sendBroadcast = async () => {
+  const executeBroadcast = async () => {
     const text = broadcastPrompt.trim();
     if (!text || wsTargets.length === 0 || broadcasting) return;
     setBroadcasting(true);
+    setErrorMsg("");
     try {
       let okCount = 0;
       let lastErr = "";
@@ -473,7 +557,7 @@ export function ControlsModal({
       if (!mountedRef.current) return;
       if (okCount === 0) {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-        flashStatus(lastErr || "Broadcast failed — could not reach active threads");
+        showError(lastErr || "Broadcast failed — could not reach active threads");
         return;
       }
       setBroadcastPrompt("");
@@ -483,6 +567,38 @@ export function ControlsModal({
     } finally {
       if (mountedRef.current) setBroadcasting(false);
     }
+  };
+
+  const confirmAndSendBroadcast = () => {
+    const text = broadcastPrompt.trim();
+    if (!text || wsTargets.length === 0 || broadcasting) return;
+    const scopeLabel = broadcastAllOpen
+      ? "All workspaces"
+      : workspace === "home"
+        ? "Home workspace"
+        : `/${workspace}`;
+    const previewNames = wsTargets.slice(0, 5).map((r) => {
+      const label =
+        (r.title || "").trim() ||
+        (r.prompt || "").replace(/\s+/g, " ").trim().slice(0, 44) ||
+        r.id.slice(0, 8);
+      const wsPrefix = broadcastAllOpen ? `[/${r.workspace || "home"}] ` : "";
+      return `• ${wsPrefix}${label}`;
+    });
+    const extraCount = wsTargets.length - previewNames.length;
+    if (extraCount > 0) previewNames.push(`• …and ${extraCount} more`);
+    const notePreview = text.length > 100 ? `${text.slice(0, 100)}…` : text;
+    Alert.alert(
+      `Broadcast to ${wsTargets.length} Thread${wsTargets.length === 1 ? "" : "s"}?`,
+      `Scope: ${scopeLabel}\n\n${previewNames.join("\n")}\n\nInstruction: "${notePreview}"`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: `Send to ${wsTargets.length}`,
+          onPress: () => void executeBroadcast(),
+        },
+      ],
+    );
   };
 
   const cleanHostUrl = (host.activeUrl || "").replace(/^https?:\/\//i, "").replace(/\/$/, "");
@@ -509,10 +625,7 @@ export function ControlsModal({
             accessibilityRole="button"
             accessibilityLabel="Back to Settings"
             style={({ pressed }) => [styles.backBtn, pressStyle(pressed, 0.92)]}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              setActiveTab("controls");
-            }}
+            onPress={handleBackToControls}
           >
             <Text style={[styles.backChevron, { color: theme.accent }]}>‹</Text>
             <Text style={[styles.backTxt, { color: theme.accent }]}>Settings</Text>
@@ -531,10 +644,7 @@ export function ControlsModal({
                 { backgroundColor: theme.bgElevated, borderColor: theme.border },
                 pressStyle(pressed, 0.92),
               ]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onClose();
-              }}
+              onPress={handleRequestCloseModal}
             >
               <Text style={[styles.donePillTxt, { color: theme.textSoft }]}>Done</Text>
             </Pressable>
@@ -544,13 +654,30 @@ export function ControlsModal({
         <SheetHeader
           title="Settings"
           subtitle={`${host.name} · ${workspace === "home" ? "Home" : `/${workspace}`}`}
-          onClose={onClose}
+          onClose={handleRequestCloseModal}
           rightExtra={saving ? <ActivityIndicator size="small" color={theme.accent} /> : undefined}
           style={{ paddingVertical: 12 }}
         />
       )}
 
-      {statusMsg ? (
+      {errorMsg ? (
+        <View
+          style={[
+            styles.errBanner,
+            { backgroundColor: theme.errBg, borderBottomColor: theme.err },
+          ]}
+        >
+          <Text style={[styles.errBannerTxt, { color: theme.err }]}>{errorMsg}</Text>
+          <Pressable
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss error"
+            onPress={() => setErrorMsg("")}
+          >
+            <Text style={[styles.errBannerDismiss, { color: theme.err }]}>✕</Text>
+          </Pressable>
+        </View>
+      ) : statusMsg ? (
         <View
           style={[
             styles.banner,
@@ -817,7 +944,7 @@ export function ControlsModal({
                     pressStyle(pressed, 0.96),
                   ]}
                   disabled={!broadcastPrompt.trim() || wsTargets.length === 0 || broadcasting}
-                  onPress={() => void sendBroadcast()}
+                  onPress={confirmAndSendBroadcast}
                 >
                   <Text
                     style={[
@@ -950,7 +1077,7 @@ export function ControlsModal({
                               void loadAll();
                             })
                             .catch((e: unknown) => {
-                              flashStatus(
+                              showError(
                                 e instanceof Error ? e.message : "Failed to revoke allowlist",
                               );
                             });
@@ -1187,6 +1314,29 @@ export function ControlsModal({
                   onValueChange={(v) => {
                     void Haptics.selectionAsync();
                     onToggleTopTabStrip(v);
+                  }}
+                  trackColor={{ false: theme.bgElevated, true: theme.accent }}
+                  thumbColor={theme.bgCard}
+                />
+              </View>
+            )}
+
+            {/* Stage-Hold Workspace Switcher toggle (off by default) */}
+            {onToggleStageHold && (
+              <View style={[styles.switchRow, { borderTopColor: theme.border }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.rowTitle, { color: theme.text }]}>
+                    Hold-to-Switch Workspaces
+                  </Text>
+                  <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                    Hold 0.55s anywhere on screen to open workspace deck
+                  </Text>
+                </View>
+                <Switch
+                  value={stageHoldEnabled}
+                  onValueChange={(v) => {
+                    void Haptics.selectionAsync();
+                    onToggleStageHold(v);
                   }}
                   trackColor={{ false: theme.bgElevated, true: theme.accent }}
                   thumbColor={theme.bgCard}
@@ -1443,6 +1593,17 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   bannerTxt: { fontSize: 12, fontWeight: "600", textAlign: "center" },
+  errBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  errBannerTxt: { flex: 1, fontSize: 12, fontWeight: "600" },
+  errBannerDismiss: { fontSize: 13, fontWeight: "700", paddingHorizontal: 4 },
   inlineLoad: { paddingVertical: 40, alignItems: "center", justifyContent: "center" },
   body: { padding: 14, gap: 10, paddingBottom: 36 },
   secHeaderRow: {

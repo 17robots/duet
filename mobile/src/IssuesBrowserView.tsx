@@ -226,7 +226,21 @@ export function IssuesBrowserView({
           {labels.map((l) => (
             <Pressable
               key={l}
-              onPress={() => void mutateIssue("remove_label", "", l)}
+              disabled={busy}
+              onPress={() => {
+                Alert.alert(
+                  "Remove Label?",
+                  `Remove label "${l}" from ${refKey}?`,
+                  [
+                    { text: "Cancel", style: "cancel" },
+                    {
+                      text: "Remove",
+                      style: "destructive",
+                      onPress: () => void mutateIssue("remove_label", "", l),
+                    },
+                  ],
+                );
+              }}
               style={[styles.labelChip, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
             >
               <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>{l} ×</Text>
@@ -284,7 +298,24 @@ export function IssuesBrowserView({
           <Pressable
             style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgCard }]}
             disabled={busy}
-            onPress={() => void mutateIssue(state === "CLOSED" ? "reopen" : "close")}
+            onPress={() => {
+              if (state === "CLOSED") {
+                void mutateIssue("reopen");
+                return;
+              }
+              Alert.alert(
+                "Close Issue?",
+                `Close ${refKey} ("${(iss?.title || selected.title || "").slice(0, 100)}")? You can reopen it later if needed.`,
+                [
+                  { text: "Cancel", style: "cancel" },
+                  {
+                    text: "Close Issue",
+                    style: "destructive",
+                    onPress: () => void mutateIssue("close"),
+                  },
+                ],
+              );
+            }}
           >
             <Text style={[styles.smallTxt, { color: state === "CLOSED" ? theme.ok : theme.err }]}>
               {state === "CLOSED" ? "Reopen" : "Close Issue"}
@@ -330,16 +361,42 @@ export function IssuesBrowserView({
               )}
             </View>
 
-            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 10, gap: 8 }]}>
-              <TextInput
-                style={[styles.textArea, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                placeholder="Add a comment…"
-                placeholderTextColor={theme.textDim}
-                multiline
-                value={commentBody}
-                onChangeText={setCommentBody}
-              />
-              <View style={styles.inlineRow}>
+            <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 10, gap: 10 }]}>
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  style={[styles.textArea, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                  placeholder="Add a comment…"
+                  placeholderTextColor={theme.textDim}
+                  multiline
+                  value={commentBody}
+                  onChangeText={setCommentBody}
+                />
+                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                  <Pressable
+                    style={[
+                      styles.actBtn,
+                      {
+                        backgroundColor: theme.accent,
+                        opacity: !commentBody.trim() || busy ? 0.5 : 1,
+                      },
+                    ]}
+                    disabled={!commentBody.trim() || busy}
+                    onPress={() => void mutateIssue("comment", commentBody.trim())}
+                  >
+                    <Text style={[styles.actTxt, { color: theme.accentText }]}>Comment</Text>
+                  </Pressable>
+                </View>
+              </View>
+              <View
+                style={[
+                  styles.inlineRow,
+                  {
+                    paddingTop: 10,
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: theme.border,
+                  },
+                ]}
+              >
                 <TextInput
                   style={[styles.inlineInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
                   placeholder="Add label…"
@@ -349,18 +406,18 @@ export function IssuesBrowserView({
                   autoCapitalize="none"
                 />
                 <Pressable
-                  style={[styles.smallBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                  style={[
+                    styles.smallBtn,
+                    {
+                      borderColor: theme.border,
+                      backgroundColor: theme.bgElevated,
+                      opacity: !labelInput.trim() || busy ? 0.5 : 1,
+                    },
+                  ]}
                   disabled={!labelInput.trim() || busy}
                   onPress={() => void mutateIssue("add_label", "", labelInput.trim())}
                 >
                   <Text style={[styles.smallTxt, { color: theme.text }]}>+ Label</Text>
-                </Pressable>
-                <Pressable
-                  style={[styles.actBtn, { backgroundColor: theme.accent }]}
-                  disabled={!commentBody.trim() || busy}
-                  onPress={() => void mutateIssue("comment", commentBody.trim())}
-                >
-                  <Text style={[styles.actTxt, { color: theme.accentText }]}>Comment</Text>
                 </Pressable>
               </View>
             </View>

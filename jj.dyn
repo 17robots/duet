@@ -876,7 +876,7 @@ fn find_provider_any(eng: *Engine, id: str) ProviderConfig!io.IoErr in region {
 
 fn detect_all_providers_uncached(eng: *Engine) []ProviderStatus in region {
   cfg := eng_config_clone(eng)
-  base := detect_providers(&cfg)
+  base := detect_providers_with_engine(&cfg, eng)
   conns := list_connections(eng)
   extra_cnt: usize = 0
   for c in conns {
@@ -996,7 +996,32 @@ fn count_non_empty_lines(raw: str) usize {
   return cnt
 }
 
-fn get_vcs_ship_status(cwd: str) VcsShipStatusResponse in region {
+fn apply_gh_pr_view_json(res: *VcsShipStatusResponse, raw: str) in region {
+  if raw.len == 0 || raw == "{}" { return }
+  parsed := json.unmarshal<GhPrViewJson>(raw) catch { return }
+  if parsed.number <= 0 { return }
+  res.pr_number = strings.format_i64(parsed.number)
+  res.pr_title = parsed.title
+  res.pr_url = parsed.url
+  res.pr_state = parsed.state
+  if parsed.statusCheckRollup.len > 0 {
+    chk_out := #alloc_many(VcsShipCheck, parsed.statusCheckRollup.len)
+    for item, i in parsed.statusCheckRollup {
+      cname := item.name
+      if cname.len == 0 { cname = item.context }
+      cst := item.status
+      if cst.len == 0 { cst = item.state }
+      chk_out[i] = .{
+        name: cname,
+        status: cst,
+        conclusion: item.conclusion,
+      }
+    }
+    res.checks = chk_out
+  }
+}
+
+fn get_vcs_ship_status(cwd: str, include_pr: bool) VcsShipStatusResponse in region {
   dir := cwd
   if dir.len == 0 { dir = "." }
   empty_checks: []VcsShipCheck
@@ -1013,54 +1038,57 @@ fn get_vcs_ship_status(cwd: str) VcsShipStatusResponse in region {
     st_out := run_jj_capture(dir, st_args[..])
     res.changed_count = count_non_empty_lines(st_out)
     res.has_changes = res.changed_count > 0
-    stat_args: [2]str = ["diff", "--stat"]
-    res.diff_stat = strings.trim(run_jj_capture(dir, stat_args[..]))
+    if res.has_changes {
+      stat_args: [2]str = ["diff", "--stat"]
+      res.diff_stat = strings.trim(run_jj_capture(dir, stat_args[..]))
+    }
   } else {
-    g_chk: [2]str = ["rev-parse", "--is-inside-work-tree"]
-    if strings.trim(run_git_capture(dir, g_chk[..])) == "true" {
+    st_args: [3]str = ["status", "--porcelain=v2", "--branch"]
+    st_cap := gpi_run_git(dir, st_args[..], 256 * KiB, 8)
+    if st_cap.exit.code == 0 {
       res.is_repo = true
       res.vcs_kind = "git"
-      br_args: [3]str = ["rev-parse", "--abbrev-ref", "HEAD"]
-      res.branch = first_line_trimmed(run_git_capture(dir, br_args[..]))
-      st_args: [2]str = ["status", "--porcelain"]
-      st_out := run_git_capture(dir, st_args[..])
-      res.changed_count = count_non_empty_lines(st_out)
-      res.has_changes = res.changed_count > 0
-      stat_args: [2]str = ["diff", "--stat"]
-      res.diff_stat = strings.trim(run_git_capture(dir, stat_args[..]))
+      changed_cnt: usize = 0
+      lines := strings.lines(st_cap.output)
+      for strings.next_line(&lines) {
+        line := lines.item
+        if strings.starts_with(line, "# branch.head ") {
+          bh := strings.trim(line[14..])
+          if bh == "(detached)" { bh = "HEAD" }
+          res.branch = bh
+        } else if line.len > 0 && line[0] != '#' {
+          if strings.trim(line).len > 0 { changed_cnt += 1 }
+        }
+      }
+      res.changed_count = changed_cnt
+      res.has_changes = changed_cnt > 0
+      if res.has_changes {
+        stat_args: [2]str = ["diff", "--stat"]
+        res.diff_stat = strings.trim(run_git_capture(dir, stat_args[..]))
+      }
     }
   }
 
-  if !res.is_repo { return res }
+  if !res.is_repo || !include_pr { return res }
 
-  // Best-effort live PR + CI check status via `gh pr view`
+  // Best-effort live PR + CI check status via `gh pr view` (10s TTL in PrCache)
+  ship_key := pr_cache_ship_key(dir, res.branch)
+  cached := pr_cache_get_now(ship_key, false)
+  if cached.len > 0 {
+    apply_gh_pr_view_json(&res, cached)
+    return res
+  }
+
   gh_bin := process.find_executable("gh") catch ""
   if gh_bin.len > 0 {
     argv: [5]str = [gh_bin, "pr", "view", "--json", "number,title,url,state,statusCheckRollup"]
     cap := run_lab_cmd(gh_bin, argv[..], dir) catch { return res }
-    if cap.exit.code == 0 && strings.trim(cap.output).len > 0 {
-      parsed := json.unmarshal<GhPrViewJson>(cap.output) catch { return res }
-      if parsed.number > 0 {
-        res.pr_number = strings.format_i64(parsed.number)
-        res.pr_title = parsed.title
-        res.pr_url = parsed.url
-        res.pr_state = parsed.state
-        if parsed.statusCheckRollup.len > 0 {
-          chk_out := #alloc_many(VcsShipCheck, parsed.statusCheckRollup.len)
-          for item, i in parsed.statusCheckRollup {
-            cname := item.name
-            if cname.len == 0 { cname = item.context }
-            cst := item.status
-            if cst.len == 0 { cst = item.state }
-            chk_out[i] = .{
-              name: cname,
-              status: cst,
-              conclusion: item.conclusion,
-            }
-          }
-          res.checks = chk_out
-        }
-      }
+    trimmed := strings.trim(cap.output)
+    if cap.exit.code == 0 && trimmed.len > 0 {
+      pr_cache_put(ship_key, trimmed)
+      apply_gh_pr_view_json(&res, trimmed)
+    } else {
+      pr_cache_put(ship_key, "{}")
     }
   }
   return res

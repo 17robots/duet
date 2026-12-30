@@ -829,21 +829,21 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     waveRaf = requestAnimationFrame(loopFallback);
   };
 
-  const deliverTranscript = (raw: string, forceSubmit = false) => {
+  const deliverTranscript = (raw: string) => {
     const processed = postProcessTranscript(raw, {
       cleanFillers: cleanFillers(),
       applyScratchThat: true,
       dictionary: dictEntries(),
     });
     if (!processed) return;
-    if ((forceSubmit || autoSend()) && props.onAutoSend) {
+    if (autoSend() && props.onAutoSend) {
       props.onAutoSend(processed);
     } else {
       props.onTranscript(processed);
     }
   };
 
-  const flushAndStop = (shouldCancel = false, forceSubmit = false) => {
+  const flushAndStop = (shouldCancel = false) => {
     captureGen += 1;
     cancelled = shouldCancel;
     const accumulated = [bufferedFinal(), interimText()].filter(Boolean).join(" ").trim();
@@ -871,7 +871,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
     emitStatus(false, "", transcribing());
 
     if (!shouldCancel && accumulated) {
-      deliverTranscript(accumulated, forceSubmit);
+      deliverTranscript(accumulated);
     }
   };
 
@@ -953,7 +953,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             .then((res) => {
               if (disposed) return;
               if (res.ok && res.text.trim()) {
-                deliverTranscript(res.text.trim(), false);
+                deliverTranscript(res.text.trim());
               } else if (res.error) {
                 props.onError?.(res.error);
               }
@@ -1025,7 +1025,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
           if (autoSend() && finalChunk.trim()) {
             if (silenceTimer) window.clearTimeout(silenceTimer);
             silenceTimer = window.setTimeout(() => {
-              if (recording()) flushAndStop(false, true);
+              if (recording() && autoSend()) flushAndStop(false);
             }, 1400);
           }
         };
@@ -1053,7 +1053,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             setBufferedFinal("");
             emitStatus(false, "", false);
             if (!cancelled && pending) {
-              deliverTranscript(pending, false);
+              deliverTranscript(pending);
             }
           }
         };
@@ -1091,7 +1091,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
   };
 
   const toggleVoice = () => {
-    if (recording()) flushAndStop(false, false);
+    if (recording()) flushAndStop(false);
     else startVoice();
   };
 
@@ -1180,7 +1180,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
         if (recording() && e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
           e.stopPropagation();
-          flushAndStop(false, true);
+          flushAndStop(false);
         }
       };
       window.addEventListener("keydown", onKey, true);
@@ -1247,7 +1247,7 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
                   }
                   const heldMs = Date.now() - holdStartedAt;
                   if (heldMs >= 380 && recording()) {
-                    flushAndStop(false, true);
+                    flushAndStop(false);
                   }
                   queueMicrotask(() => {
                     suppressNextClick = false;
@@ -1346,8 +1346,12 @@ export function VoiceInputButton(props: VoiceInputButtonProps) {
             type="button"
             class="codex-voice-act send"
             disabled={transcribing()}
-            title="Finish & insert/send (Enter)"
-            onClick={() => flushAndStop(false, Boolean(props.onAutoSend && autoSend()))}
+            title={
+              autoSend() && props.onAutoSend
+                ? "Finish & auto-send (Enter)"
+                : "Finish & insert into composer (Enter)"
+            }
+            onClick={() => flushAndStop(false)}
           >
             {attachAudioMode() ? "Attach" : "Done"}
           </button>

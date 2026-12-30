@@ -80,6 +80,51 @@ export function runStatusToneColor(
   }
 }
 
+/**
+ * Human-readable status label for run/step statuses so raw snake_case enum values
+ * (like `waiting_approval` or `rate_limited`) never appear directly in the mobile UI.
+ */
+export function formatRunStatusLabel(status?: string | null): string {
+  const s = (status || "").trim().toLowerCase();
+  if (!s) return "Idle";
+  switch (s) {
+    case "waiting_approval":
+      return "Waiting approval";
+    case "waiting_input":
+    case "needs_input":
+      return "Needs input";
+    case "rate_limited":
+      return "Rate limited";
+    case "in_progress":
+    case "running":
+      return "Running";
+    case "starting":
+      return "Starting";
+    case "pending":
+    case "queued":
+      return "Queued";
+    case "completed":
+    case "done":
+      return "Completed";
+    case "failed":
+    case "error":
+      return "Failed";
+    case "cancelled":
+    case "canceled":
+      return "Stopped";
+    case "rejected":
+      return "Rejected";
+    case "paused":
+      return "Paused";
+    case "idle":
+      return "Idle";
+    default: {
+      const words = s.replace(/[_-]+/g, " ").trim();
+      return words ? words.charAt(0).toUpperCase() + words.slice(1) : "Idle";
+    }
+  }
+}
+
 function isRunInDrawerBucket(
   r: RunRecord,
   threadBucket: DrawerBucket,
@@ -436,6 +481,7 @@ export interface DrawerWorkspaceShelf {
   hasUrgent: boolean;
   hasWorking: boolean;
   hasDone: boolean;
+  doneCount: number;
 }
 
 export interface DrawerWorkspaceModel {
@@ -531,6 +577,7 @@ export function buildDrawerWorkspaceShelves(opts: {
     let hasUrgent = false;
     let hasWorking = false;
     let hasDone = false;
+    let doneCount = 0;
     for (const r of wsRuns) {
       const st = classifyMobileRunState(r);
       if (st === "input" || st === "woke" || st === "failed" || st === "limited") {
@@ -539,6 +586,7 @@ export function buildDrawerWorkspaceShelves(opts: {
         hasWorking = true;
       } else if (st === "done") {
         hasDone = true;
+        doneCount += 1;
       }
     }
 
@@ -551,6 +599,7 @@ export function buildDrawerWorkspaceShelves(opts: {
       hasUrgent,
       hasWorking,
       hasDone,
+      doneCount,
     });
   }
 

@@ -97,6 +97,7 @@ export function DraftPane(props: DraftPaneProps) {
   const [verifyEditorOpen, setVerifyEditorOpen] = createSignal(false);
   const [creatingDcf, setCreatingDcf] = createSignal(false);
   const [showMoreModes, setShowMoreModes] = createSignal(false);
+  let submitComposer: (() => void) | null = null;
   const interfaceMode = () => normalizeInterfaceMode(app.appearance().interfaceMode);
   const showRaceControls = () =>
     shouldShowDraftRaceControls({
@@ -973,7 +974,8 @@ export function DraftPane(props: DraftPaneProps) {
           class="tp-composer"
           onSubmit={(e) => {
             e.preventDefault();
-            launch();
+            if (submitComposer) submitComposer();
+            else launch();
           }}
         >
           <MentionComposer
@@ -1001,6 +1003,9 @@ export function DraftPane(props: DraftPaneProps) {
               app.executeSlashCommand(cmd, arg, props.draft.sideOf?.parentRunId, props.ws)
             }
             onSubmit={launch}
+            submitRef={(fn) => {
+              submitComposer = fn;
+            }}
           />
           <div class="tp-composer-foot">
             <Show when={isBoardNewDraft()}>

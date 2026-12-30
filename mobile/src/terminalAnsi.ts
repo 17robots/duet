@@ -218,9 +218,10 @@ function charsToLine(id: number, cells: StyledChar[]): AnsiTermLine {
   return { id, plain, spans };
 }
 
-function lineToCells(line: AnsiTermLine): StyledChar[] {
+function spansToCells(spans: readonly AnsiSpan[]): StyledChar[] {
   const cells: StyledChar[] = [];
-  for (const sp of line.spans) {
+  for (let s = 0; s < spans.length; s++) {
+    const sp = spans[s];
     const style: Omit<AnsiSpan, "text"> = {
       fg: sp.fg,
       bg: sp.bg,
@@ -230,8 +231,9 @@ function lineToCells(line: AnsiTermLine): StyledChar[] {
       underline: sp.underline,
       strike: sp.strike,
     };
-    for (let i = 0; i < sp.text.length; i++) {
-      cells.push({ ch: sp.text[i], style });
+    const text = sp.text;
+    for (let i = 0; i < text.length; i++) {
+      cells.push({ ch: text[i], style });
     }
   }
   return cells;
@@ -263,9 +265,48 @@ export function applyAnsiChunkLines(
   const lines = prevLines.length > 0 ? prevLines.slice(0, -1) : [];
   const last = prevLines.length > 0 ? prevLines[prevLines.length - 1] : null;
   let curId = last ? last.id : allocId();
-  let curCells: StyledChar[] = last ? lineToCells(last) : [];
-  let cursorCol = Math.min(parser.cursorCol, curCells.length);
+  let curPlain = last ? last.plain : "";
+  let curSpans: AnsiSpan[] = last ? last.spans.map((s) => ({ ...s })) : [];
+  let curCells: StyledChar[] | null = null;
+  let cursorCol = Math.min(parser.cursorCol, curPlain.length);
   let style = parser.style;
+  let resolvedStyle = resolveSpanStyle(style, palette);
+
+  const activeCells = (): StyledChar[] | null => curCells;
+
+  const ensureCells = (): StyledChar[] => {
+    if (curCells === null) {
+      curCells = spansToCells(curSpans);
+      if (cursorCol > curCells.length) cursorCol = curCells.length;
+    }
+    return curCells;
+  };
+
+  const commitCurLine = (): AnsiTermLine => {
+    if (curCells !== null) {
+      return charsToLine(curId, curCells);
+    }
+    return { id: curId, plain: curPlain, spans: curSpans };
+  };
+
+  const resetCurLine = (nextId: number) => {
+    curId = nextId;
+    curCells = null;
+    curPlain = "";
+    curSpans = [];
+    cursorCol = 0;
+  };
+
+  const appendRun = (run: string) => {
+    curPlain += run;
+    const prev = curSpans.length > 0 ? curSpans[curSpans.length - 1] : null;
+    if (prev && sameSpanStyle(prev, resolvedStyle)) {
+      prev.text += run;
+    } else {
+      curSpans.push({ text: run, ...resolvedStyle });
+    }
+    cursorCol += run.length;
+  };
 
   let i = 0;
   while (i < n) {
@@ -279,10 +320,8 @@ export function applyAnsiChunkLines(
     if (code === 0x0d) {
       // CRLF -> newline; bare CR -> return cursor to col 0 for in-place overwrite (progress bars!)
       if (i + 1 < n && raw.charCodeAt(i + 1) === 0x0a) {
-        lines.push(charsToLine(curId, curCells));
-        curId = allocId();
-        curCells = [];
-        cursorCol = 0;
+        lines.push(commitCurLine());
+        resetCurLine(allocId());
         i += 2;
       } else {
         cursorCol = 0;
@@ -292,30 +331,48 @@ export function applyAnsiChunkLines(
     }
 
     if (code === 0x0a) {
-      lines.push(charsToLine(curId, curCells));
-      curId = allocId();
-      curCells = [];
-      cursorCol = 0;
+      lines.push(commitCurLine());
+      resetCurLine(allocId());
       i += 1;
       continue;
     }
 
     if (code === 0x08 || code === 0x7f) {
       if (cursorCol > 0) {
+        const cells = ensureCells();
         cursorCol -= 1;
-        curCells.splice(cursorCol, 1);
+        cells.splice(cursorCol, 1);
       }
       i += 1;
       continue;
     }
 
     if (code !== 0x1b) {
-      const ch = raw[i];
-      const cell: StyledChar = { ch, style: resolveSpanStyle(style, palette) };
-      if (cursorCol < curCells.length) {
-        curCells[cursorCol] = cell;
+      // Append-mode fast path: contiguous printable runs sliced directly into plain + spans
+      if (curCells === null && cursorCol === curPlain.length) {
+        if (code >= 0x20 && code !== 0x7f) {
+          let j = i + 1;
+          while (j < n) {
+            const c = raw.charCodeAt(j);
+            if (c < 0x20 || c === 0x7f) break;
+            j += 1;
+          }
+          appendRun(raw.slice(i, j));
+          i = j;
+        } else {
+          appendRun(raw[i]);
+          i += 1;
+        }
+        continue;
+      }
+
+      // Cell-mode fallback for mid-line overwrite (\r, \b, CSI G, etc.)
+      const cells = ensureCells();
+      const cell: StyledChar = { ch: raw[i], style: resolvedStyle };
+      if (cursorCol < cells.length) {
+        cells[cursorCol] = cell;
       } else {
-        curCells.push(cell);
+        cells.push(cell);
       }
       cursorCol += 1;
       i += 1;
@@ -352,25 +409,43 @@ export function applyAnsiChunkLines(
       const params = raw.slice(i + 2, j - 1);
       if (finalByte === "m") {
         style = applySgrParams(style, params, palette);
+        resolvedStyle = resolveSpanStyle(style, palette);
       } else if (finalByte === "K") {
         // Erase in line
         const mode = params === "" ? 0 : Number.parseInt(params, 10);
         if (mode === 0) {
-          curCells.length = cursorCol;
+          const cells = activeCells();
+          if (cells === null) {
+            if (cursorCol === 0) {
+              curPlain = "";
+              curSpans = [];
+            } else if (cursorCol < curPlain.length) {
+              const mat = ensureCells();
+              mat.length = cursorCol;
+            }
+          } else {
+            cells.length = cursorCol;
+          }
         } else if (mode === 2) {
-          curCells = [];
+          curCells = null;
+          curPlain = "";
+          curSpans = [];
           cursorCol = 0;
         }
       } else if (finalByte === "J") {
         const mode = params === "" ? 0 : Number.parseInt(params, 10);
         if (mode === 2 || mode === 3) {
           lines.length = 0;
-          curCells = [];
+          curCells = null;
+          curPlain = "";
+          curSpans = [];
           cursorCol = 0;
         }
       } else if (finalByte === "G") {
         const col = Math.max(1, Number.parseInt(params || "1", 10)) - 1;
-        cursorCol = Math.min(col, curCells.length);
+        const cells = activeCells();
+        const curLen = cells !== null ? cells.length : curPlain.length;
+        cursorCol = Math.min(col, curLen);
       }
       i = j;
       continue;
@@ -424,7 +499,7 @@ export function applyAnsiChunkLines(
 
   parser.style = style;
   parser.cursorCol = cursorCol;
-  lines.push(charsToLine(curId, curCells));
+  lines.push(commitCurLine());
   if (lines.length > maxLines) {
     return lines.slice(-maxLines);
   }

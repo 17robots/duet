@@ -5,6 +5,7 @@ import {
   computeNextStripAutoHidden,
   extractDraftCodeBlocks,
   formatInlinePillText,
+  formatVoiceDuration,
   isMobileToolApprovalPrompt,
   isOffsetInsideFence,
   normalizeMobileActivityTimeline,
@@ -15,6 +16,7 @@ import {
   resolveStepUserPrompt,
   splitSearchHighlights,
   summarizeMobileApproval,
+  summarizePendingApprovalDetail,
   toggleRunStepBookmark,
   validateHtmlPreviewUrl,
   validateWorkspaceFilePath,
@@ -379,5 +381,40 @@ describe("mobile threadUtils", () => {
         lastToggleAt: 1000,
       }),
     ).toEqual({ hidden: false, toggled: true });
+  });
+
+  test("formatVoiceDuration formats seconds as MM:SS", () => {
+    expect(formatVoiceDuration(0)).toBe("00:00");
+    expect(formatVoiceDuration(7)).toBe("00:07");
+    expect(formatVoiceDuration(65)).toBe("01:05");
+    expect(formatVoiceDuration(180)).toBe("03:00");
+  });
+
+  test("summarizePendingApprovalDetail extracts tool/command preview from approvals or events", () => {
+    expect(
+      summarizePendingApprovalDetail(
+        { title: "Step 1" },
+        [],
+        [{ status: "pending", title: "⚠ Approve Bash", description: "$ rm -rf dist\nextra line" }],
+      ),
+    ).toBe("Approve Bash: $ rm -rf dist");
+
+    expect(
+      summarizePendingApprovalDetail(
+        { title: "Step 2" },
+        [
+          { kind: "thought", text: "Thinking..." },
+          { kind: "command", text: "$ git push --force origin main\nwarning" },
+        ],
+        [],
+      ),
+    ).toBe("$ git push --force origin main");
+
+    expect(summarizePendingApprovalDetail({ title: "Run migrations" }, [], [])).toBe(
+      "Run migrations",
+    );
+    expect(summarizePendingApprovalDetail({}, [], [])).toBe(
+      "Pending tool or command confirmation",
+    );
   });
 });

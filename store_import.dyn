@@ -377,7 +377,7 @@ fn insert_imported_run_db(
         }
         release_event_id_batch_locked(eng)
         reserved_batch = false
-        sync.condition_broadcast(&eng.event_cond)
+        broadcast_event_locked(eng)
         sync.unlock(&eng.lock)
       }
     }
@@ -837,7 +837,7 @@ fn replace_imported_steps_db(
       }
       release_event_id_batch_locked(eng)
       reserved_batch = false
-      sync.condition_broadcast(&eng.event_cond)
+      broadcast_event_locked(eng)
       sync.unlock(&eng.lock)
     }
   }

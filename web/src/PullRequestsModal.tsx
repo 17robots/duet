@@ -88,10 +88,12 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
   const [dragMode, setDragMode] = createSignal<"" | "select" | "deselect">("");
   const [bulkBusy, setBulkBusy] = createSignal<"" | "close" | "ready">("");
   const [confirmBulkClose, setConfirmBulkClose] = createSignal(false);
+  const [errorsExpanded, setErrorsExpanded] = createSignal(false);
 
   let searchInputRef: HTMLInputElement | undefined;
   let dialogRef: HTMLDivElement | undefined;
   let listScrollRef: HTMLDivElement | undefined;
+  let savedViewsBtnRef: HTMLButtonElement | undefined;
   let loadSeq = 0;
 
   const extractPrLabels = (pr: PrSummary): string[] =>
@@ -297,6 +299,7 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
       setConfirmBulkClose(false);
       setSelectedKeys(new Set<string>());
       setViewsDropdownOpen(false);
+      setErrorsExpanded(false);
       setActiveIdx(0);
       void loadAllPrs(false);
       void loadSavedViews();
@@ -330,6 +333,11 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
         if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
+          if (viewsDropdownOpen()) {
+            setViewsDropdownOpen(false);
+            requestAnimationFrame(() => savedViewsBtnRef?.focus());
+            return;
+          }
           props.onClose();
           return;
         }
@@ -581,6 +589,15 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
     await loadAllPrs(true, { silent: true });
   };
 
+  const toggleRowSelection = (rowKey: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
   const handleRowSelectPointerDown = (rowKey: string, e: PointerEvent) => {
     e.stopPropagation();
     const already = selectedKeys().has(rowKey);
@@ -643,9 +660,12 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               {/* Saved Views Dropdown */}
               <div style="position:relative;">
                 <button
+                  ref={(el) => (savedViewsBtnRef = el)}
                   type="button"
                   class={`mini-btn ${viewsDropdownOpen() ? "active-pill" : ""}`}
                   style="display:inline-flex;align-items:center;gap:4px;"
+                  aria-expanded={viewsDropdownOpen() ? "true" : "false"}
+                  aria-haspopup="true"
                   onClick={() => setViewsDropdownOpen((v) => !v)}
                 >
                   <IconBookmark size={11} />
@@ -869,9 +889,37 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
               </div>
             )}
           </Show>
-          <Show when={errors().length > 0 && rows().length === 0}>
-            <div style="padding:12px 14px;font-size:12px;color:var(--text-dim);">
-              {errors().join(" · ")}
+          <Show when={errors().length > 0}>
+            <div
+              role="alert"
+              style="padding:7px 14px;background:rgba(251,191,36,0.1);border-bottom:1px solid rgba(251,191,36,0.3);font-size:11.5px;color:var(--text-soft);display:flex;flex-direction:column;gap:5px;"
+            >
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="color:var(--warn);font-weight:600;">
+                  ⚠ {errors().length} workspace{errors().length === 1 ? "" : "s"} failed to load PRs
+                </span>
+                <Show when={rows().length > 0}>
+                  <span style="color:var(--text-muted);font-size:11px;">
+                    Showing results from other workspaces
+                  </span>
+                </Show>
+                <span class="spacer" />
+                <button
+                  type="button"
+                  class="mini-btn"
+                  aria-expanded={errorsExpanded() || rows().length === 0 ? "true" : "false"}
+                  onClick={() => setErrorsExpanded((v) => !v)}
+                >
+                  {errorsExpanded() || rows().length === 0 ? "Hide details ▾" : "Show details ▸"}
+                </button>
+              </div>
+              <Show when={errorsExpanded() || rows().length === 0}>
+                <div style="display:flex;flex-direction:column;gap:2px;font-family:var(--mono);font-size:10.5px;color:var(--text-dim);padding-top:2px;">
+                  <For each={errors()}>
+                    {(errLine) => <div>• {errLine}</div>}
+                  </For>
+                </div>
+              </Show>
             </div>
           </Show>
 
@@ -938,17 +986,27 @@ export function PullRequestsModal(props: PullRequestsModalProps) {
                           }
                         }}
                       >
-                        {/* Drag-select checkbox handle */}
+                        {/* Drag-select & keyboard-accessible bulk checkbox handle */}
                         <div
-                          title="Click or drag across rows to bulk-select"
+                          title="Click, drag across rows, or press Space to bulk-select"
                           style="display:flex;align-items:center;justify-content:center;width:22px;height:28px;flex-shrink:0;cursor:ns-resize;"
                           onPointerDown={(e) => handleRowSelectPointerDown(item().rowKey, e)}
                           onClick={(e) => e.stopPropagation()}
                         >
                           <input
                             type="checkbox"
+                            aria-label={`Select PR #${item().pr.number}`}
                             checked={selected()}
-                            onChange={() => {}}
+                            onChange={() => toggleRowSelection(item().rowKey)}
+                            onKeyDown={(e) => {
+                              if (e.key === " " || e.key === "Enter") {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  toggleRowSelection(item().rowKey);
+                                }
+                              }
+                            }}
                             style="pointer-events:none;"
                           />
                         </div>

@@ -10,7 +10,7 @@ import {
   type PromptQuestion,
 } from "@duet/core/prompts";
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   AppState,
@@ -21,6 +21,12 @@ import {
   View,
 } from "react-native";
 import { isInsecureSecretTransport } from "./hosts";
+import {
+  getSecretQuestionIds,
+  SECRET_BACKGROUND_GRACE_MS,
+  stripSecretAnswerKeys,
+  validatePromptAnswers,
+} from "./promptUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import type { RunPromptRecord } from "./types";
 import { pressStyle } from "./ui";
@@ -48,7 +54,7 @@ function buildInitialAnswers(questions: PromptQuestion[]): Record<string, unknow
     if (q.defaultValue !== undefined) {
       init[q.id] = q.defaultValue;
     } else if (q.type === "number") {
-      init[q.id] = q.min ?? 0;
+      init[q.id] = q.min !== undefined ? q.min : q.max !== undefined && q.max < 0 ? q.max : 0;
     } else if (q.type === "multi") {
       init[q.id] = [];
     }
@@ -97,15 +103,32 @@ export const MobilePromptCard = memo(function MobilePromptCard({
   const [revealSecret, setRevealSecret] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [submitErr, setSubmitErr] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localDone, setLocalDone] = useState<"pending" | "answered" | "dismissed">("pending");
   const [localAnswers, setLocalAnswers] = useState<Record<string, unknown> | null>(null);
 
-  const hasSecretField = useMemo(
-    () =>
-      Boolean(isSecretProp || prompt?.is_secret || spec?.is_secret) ||
-      questions.some((q) => q.type === "secret"),
-    [isSecretProp, prompt?.is_secret, spec?.is_secret, questions],
+  const promptMarkedSecret = Boolean(isSecretProp || prompt?.is_secret || spec?.is_secret);
+  const secretQuestionIds = useMemo(
+    () => getSecretQuestionIds(questions, promptMarkedSecret),
+    [questions, promptMarkedSecret],
   );
+  const secretQuestionIdsRef = useRef(secretQuestionIds);
+  secretQuestionIdsRef.current = secretQuestionIds;
+
+  const hasSecretField = useMemo(
+    () => promptMarkedSecret || secretQuestionIds.size > 0,
+    [promptMarkedSecret, secretQuestionIds],
+  );
+
+  const clearFieldError = (qid: string) => {
+    setFieldErrors((prev) => {
+      if (!prev[qid]) return prev;
+      const next = { ...prev };
+      delete next[qid];
+      return next;
+    });
+    if (submitErr) setSubmitErr("");
+  };
 
   // Reset local form state whenever the prompt identity or spec changes
   const resetKey = `${prompt?.id ?? ""}|${rawSpecJson}`;
@@ -116,6 +139,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
     setConfirmNote({});
     setRevealSecret({});
     setSubmitErr("");
+    setFieldErrors({});
     setLocalDone("pending");
     setLocalAnswers(null);
   }, [resetKey]);
@@ -137,19 +161,51 @@ export const MobilePromptCard = memo(function MobilePromptCard({
 
   const insecureSecretHost = hasSecretField && Boolean(hostUrl) && isInsecureSecretTransport(hostUrl);
 
-  // Clear secret prompt input state on background or unmount
+  // Clear ONLY secret-typed answer keys after a 60s background grace period (or unmount)
+  // so users can switch to password managers like 1Password without losing answers.
   useEffect(() => {
     if (!hasSecretField) return;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let backgroundedAt: number | null = null;
+
+    const clearSecretOnly = () => {
+      setAnswers((prev) => stripSecretAnswerKeys(prev, secretQuestionIdsRef.current));
+      setRevealSecret({});
+    };
+
     const sub = AppState.addEventListener("change", (st) => {
-      if (st !== "active") {
-        setAnswers({});
-        setRevealSecret({});
+      if (st === "active") {
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (
+          backgroundedAt !== null &&
+          Date.now() - backgroundedAt >= SECRET_BACKGROUND_GRACE_MS
+        ) {
+          clearSecretOnly();
+        }
+        backgroundedAt = null;
+        return;
+      }
+      if (backgroundedAt === null) {
+        backgroundedAt = Date.now();
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          clearSecretOnly();
+        }, SECRET_BACKGROUND_GRACE_MS);
       }
     });
     return () => {
       sub.remove();
-      setAnswers({});
-      setRevealSecret({});
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      backgroundedAt = null;
+      clearSecretOnly();
     };
   }, [hasSecretField]);
 
@@ -181,12 +237,17 @@ export const MobilePromptCard = memo(function MobilePromptCard({
         out[q.id] = list;
       } else if (q.type === "confirm") {
         const note = (confirmNote[q.id] || "").trim();
-        out[q.id] = raw === true;
+        if (typeof raw === "boolean") {
+          out[q.id] = raw;
+        }
         if (note) out[`${q.id}_note`] = note;
       } else if (q.type === "number") {
-        if (raw !== undefined && raw !== "") {
-          const parsedNum = Number(raw);
-          out[q.id] = Number.isFinite(parsedNum) ? parsedNum : raw;
+        const str = raw === undefined || raw === null ? "" : String(raw).trim();
+        if (str !== "") {
+          const parsedNum = Number(str);
+          if (Number.isFinite(parsedNum)) {
+            out[q.id] = parsedNum;
+          }
         }
       } else if (raw !== undefined) {
         out[q.id] = raw;
@@ -356,6 +417,21 @@ export const MobilePromptCard = memo(function MobilePromptCard({
 
   const handlePressSubmit = () => {
     if (!onSubmit || busy) return;
+    const validationErrors = validatePromptAnswers(questions, answers, otherActive, otherText);
+    const errKeys = Object.keys(validationErrors);
+    if (errKeys.length > 0) {
+      setFieldErrors(validationErrors);
+      setSubmitErr(
+        errKeys.length === 1
+          ? validationErrors[errKeys[0]]
+          : "Please fix the highlighted fields above before submitting.",
+      );
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      return;
+    }
+    setFieldErrors({});
+    setSubmitErr("");
+
     const runSubmit = () => {
       const finalAns = buildFinalAnswers();
       const formatted = formatAnswersMarkdown(questions, finalAns, hasSecretField);
@@ -466,9 +542,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
         const qid = q.id;
         const opts = q.options ?? [];
         const qtype = q.type;
-        const isSecretQ = qtype === "secret" || hasSecretField;
+        const isSecretQ = secretQuestionIds.has(qid);
         const cur = answers[qid];
         const isOtherOn = Boolean(otherActive[qid]);
+        const fieldErr = fieldErrors[qid] || "";
 
         return (
           <View
@@ -488,7 +565,12 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                 </Text>
               ) : null}
             </View>
-            <Text style={[styles.promptQ, { color: theme.text }]}>{q.question}</Text>
+            <Text style={[styles.promptQ, { color: theme.text }]}>
+              {q.question}
+              {q.required || qtype === "confirm" ? (
+                <Text style={{ color: theme.err }}> *</Text>
+              ) : null}
+            </Text>
             {q.description ? (
               <Text style={[styles.promptQDesc, { color: theme.textMuted }]}>
                 {q.description}
@@ -516,6 +598,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                       ]}
                       onPress={() => {
                         void Haptics.selectionAsync();
+                        clearFieldError(qid);
                         if (qtype === "multi") {
                           const arr = Array.isArray(cur) ? [...(cur as string[])] : [];
                           const i = arr.indexOf(opt.value);
@@ -589,6 +672,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                       style={styles.optRow}
                       onPress={() => {
                         void Haptics.selectionAsync();
+                        clearFieldError(qid);
                         setOtherActive((p) => ({
                           ...p,
                           [qid]: qtype === "multi" ? !p[qid] : true,
@@ -632,7 +716,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                         }
                         placeholderTextColor={theme.textDim}
                         value={otherText[qid] || ""}
-                        onChangeText={(txt) => setOtherText((p) => ({ ...p, [qid]: txt }))}
+                        onChangeText={(txt) => {
+                          clearFieldError(qid);
+                          setOtherText((p) => ({ ...p, [qid]: txt }));
+                        }}
                       />
                     ) : null}
                   </View>
@@ -648,12 +735,14 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                       {
                         flex: 1,
                         alignItems: "center",
-                        borderColor: cur === true ? theme.ok : theme.border,
+                        borderColor:
+                          cur === true ? theme.ok : fieldErr ? theme.err : theme.border,
                         backgroundColor: cur === true ? theme.okBg : theme.bgInput,
                       },
                     ]}
                     onPress={() => {
                       void Haptics.selectionAsync();
+                      clearFieldError(qid);
                       setAnswers((p) => ({ ...p, [qid]: true }));
                     }}
                   >
@@ -668,12 +757,14 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                       {
                         flex: 1,
                         alignItems: "center",
-                        borderColor: cur === false ? theme.err : theme.border,
+                        borderColor:
+                          cur === false ? theme.err : fieldErr ? theme.err : theme.border,
                         backgroundColor: cur === false ? theme.errBg : theme.bgInput,
                       },
                     ]}
                     onPress={() => {
                       void Haptics.selectionAsync();
+                      clearFieldError(qid);
                       setAnswers((p) => ({ ...p, [qid]: false }));
                     }}
                   >
@@ -707,7 +798,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                       styles.promptInput,
                       {
                         flex: 1,
-                        borderColor: theme.borderStrong,
+                        borderColor: fieldErr ? theme.err : theme.borderStrong,
                         backgroundColor: theme.bgInput,
                         color: theme.text,
                       },
@@ -722,7 +813,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                     placeholder={q.placeholder || "Paste secret, API key, or password…"}
                     placeholderTextColor={theme.textDim}
                     value={String(cur ?? "")}
-                    onChangeText={(txt) => setAnswers((p) => ({ ...p, [qid]: txt }))}
+                    onChangeText={(txt) => {
+                      clearFieldError(qid);
+                      setAnswers((p) => ({ ...p, [qid]: txt }));
+                    }}
                   />
                   {canSubmit ? (
                     <Pressable
@@ -749,7 +843,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                 style={[
                   styles.promptTextarea,
                   {
-                    borderColor: theme.borderStrong,
+                    borderColor: fieldErr ? theme.err : theme.borderStrong,
                     backgroundColor: theme.bgInput,
                     color: theme.text,
                   },
@@ -761,7 +855,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                 placeholder={q.placeholder || "Write your detailed response…"}
                 placeholderTextColor={theme.textDim}
                 value={String(cur ?? "")}
-                onChangeText={(txt) => setAnswers((p) => ({ ...p, [qid]: txt }))}
+                onChangeText={(txt) => {
+                  clearFieldError(qid);
+                  setAnswers((p) => ({ ...p, [qid]: txt }));
+                }}
               />
             ) : (
               <View style={{ gap: 4 }}>
@@ -769,7 +866,7 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                   style={[
                     styles.promptInput,
                     {
-                      borderColor: theme.borderStrong,
+                      borderColor: fieldErr ? theme.err : theme.borderStrong,
                       backgroundColor: theme.bgInput,
                       color: theme.text,
                     },
@@ -785,7 +882,10 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                   placeholder={q.placeholder || "Type answer…"}
                   placeholderTextColor={theme.textDim}
                   value={String(cur ?? "")}
-                  onChangeText={(txt) => setAnswers((p) => ({ ...p, [qid]: txt }))}
+                  onChangeText={(txt) => {
+                    clearFieldError(qid);
+                    setAnswers((p) => ({ ...p, [qid]: txt }));
+                  }}
                 />
                 {qtype === "number" && (q.min !== undefined || q.max !== undefined) ? (
                   <Text style={{ fontSize: 11, color: theme.textMuted }}>
@@ -798,6 +898,14 @@ export const MobilePromptCard = memo(function MobilePromptCard({
                 ) : null}
               </View>
             )}
+            {fieldErr ? (
+              <Text
+                accessibilityLiveRegion="polite"
+                style={{ fontSize: 11.5, color: theme.err, fontWeight: "600", marginTop: 2 }}
+              >
+                {fieldErr}
+              </Text>
+            ) : null}
           </View>
         );
       })}

@@ -12,9 +12,10 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useBackHandler } from "./backHandlerStack";
 import { useMobileActions } from "./MobileContexts";
 import { MONO_FONT, useTheme } from "./theme";
-import { ChipPill, pressStyle, PulseDot, StatusDot } from "./ui";
+import { ChipPill, pressStyle, PulseDot, SheetActionRow, SheetHeader, SheetModal, StatusDot } from "./ui";
 import {
   classifyMobileRunState,
   importSourceLabel,
@@ -74,7 +75,34 @@ interface DragState {
 
 const GHOST_W = 216;
 const GHOST_H = 74;
-const CARD_STEP_W = 220; // 210 card width + 10 marginRight
+const CARD_STEP_W = 224; // 214 card width + 10 marginRight
+
+const OVERVIEW_STATE_PILLS: ReadonlyArray<{ id: "all" | "active" | "waiting" | "done"; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "active", label: "Active" },
+  { id: "waiting", label: "Waiting" },
+  { id: "done", label: "Done" },
+];
+
+const TILE_KIND_OPTIONS: ReadonlyArray<{
+  id: "all" | MobileTileKind;
+  label: string;
+  shortLabel: string;
+}> = [
+  { id: "all", label: "All types", shortLabel: "All" },
+  { id: "chat", label: "Chat threads", shortLabel: "Chat" },
+  { id: "side", label: "Side chats", shortLabel: "Side" },
+  { id: "term", label: "Terminals", shortLabel: "Terminal" },
+  { id: "files", label: "File browser", shortLabel: "Files" },
+  { id: "diff", label: "Diff & Git", shortLabel: "Diff" },
+  { id: "web", label: "Live preview", shortLabel: "Preview" },
+  { id: "scr", label: "Desktop screen", shortLabel: "Screen" },
+  { id: "dev", label: "Devices", shortLabel: "Devices" },
+];
+
+function tileKindShortLabel(k: MobileTileKind): string {
+  return TILE_KIND_OPTIONS.find((opt) => opt.id === k)?.shortLabel ?? k;
+}
 
 type OverviewCardItem =
   | { kind: "run"; id: string; run: RunRecord }
@@ -150,7 +178,7 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
       if (item.kind === "pane") {
         const pane = item.pane;
         const focused = activePaneId === pane.id;
-        const badge = paneKindToBadge(pane.kind);
+        const badge = tileKindShortLabel(paneKindToBadge(pane.kind));
         return (
           <Pressable
             style={({ pressed }) => [
@@ -176,13 +204,17 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
               </Text>
               {onClosePane && (
                 <Pressable
-                  hitSlop={8}
-                  onPress={() => {
+                  hitSlop={6}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Close ${pane.title}`}
+                  style={styles.cardCloseBtn}
+                  onPress={(e) => {
+                    e.stopPropagation?.();
                     void Haptics.selectionAsync();
                     onClosePane(pane);
                   }}
                 >
-                  <Text style={{ color: theme.textDim, fontSize: 15, paddingHorizontal: 4 }}>×</Text>
+                  <Text style={{ color: theme.textDim, fontSize: 16 }}>×</Text>
                 </Pressable>
               )}
             </View>
@@ -314,27 +346,39 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
             {onSnoozeRun && (
               <Pressable
                 hitSlop={6}
-                style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                accessibilityRole="button"
+                accessibilityLabel={`Snooze ${title}`}
+                style={({ pressed }) => [
+                  styles.cardActionBtn,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                  pressStyle(pressed, 0.92),
+                ]}
                 onPress={(e) => {
                   e.stopPropagation?.();
                   void Haptics.selectionAsync();
                   onSnoozeRun(run);
                 }}
               >
-                <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>zzZ</Text>
+                <Text style={[styles.cardActionTxt, { color: theme.textMuted }]}>zzZ</Text>
               </Pressable>
             )}
             {onSettleRun && (
               <Pressable
                 hitSlop={6}
-                style={[styles.miniTag, { backgroundColor: theme.bgElevated }]}
+                accessibilityRole="button"
+                accessibilityLabel={`Settle ${title}`}
+                style={({ pressed }) => [
+                  styles.cardActionBtn,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                  pressStyle(pressed, 0.92),
+                ]}
                 onPress={(e) => {
                   e.stopPropagation?.();
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                   onSettleRun(run);
                 }}
               >
-                <Text style={[styles.miniTagTxt, { color: theme.ok }]}>✓</Text>
+                <Text style={[styles.cardActionTxt, { color: theme.ok }]}>✓</Text>
               </Pressable>
             )}
           </View>
@@ -431,8 +475,14 @@ export const OverviewScreen = memo(
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState<MobileStateFilter>("all");
   const [kindFilter, setKindFilter] = useState<"all" | MobileTileKind>("all");
+  const [kindSheetOpen, setKindSheetOpen] = useState(false);
   const [localCompactMode, setLocalCompactMode] = useState(true);
   const compactMode = compactModeProp ?? localCompactMode;
+
+  useBackHandler(() => {
+    setKindSheetOpen(false);
+    return true;
+  }, isVisible && kindSheetOpen);
   const setCompactMode = useCallback(
     (next: boolean) => {
       setLocalCompactMode(next);
@@ -895,10 +945,10 @@ export const OverviewScreen = memo(
       }}
       {...rootPan.panHandlers}
     >
-      {/* Slim Overview Header + Instant Search & Filter Bar */}
+      {/* Slim Home List Header + Instant Search & Filter Bar */}
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: theme.text }]}>Overview</Text>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={[styles.title, { color: theme.text }]}>Home</Text>
           <Text
             style={[
               styles.sub,
@@ -913,44 +963,34 @@ export const OverviewScreen = memo(
               : `${workspaces.length} workspaces · ${activeRuns.length} threads`}
           </Text>
         </View>
-        <View style={[styles.densityToggle, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
-          <Pressable
-            style={[styles.densityBtn, compactMode && { backgroundColor: theme.bgElevated }]}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              setCompactMode(true);
-            }}
-          >
-            <Text style={[styles.densityTxt, { color: compactMode ? theme.text : theme.textMuted }]}>Compact</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.densityBtn, !compactMode && { backgroundColor: theme.bgElevated }]}
-            onPress={() => {
-              void Haptics.selectionAsync();
-              setCompactMode(false);
-            }}
-          >
-            <Text style={[styles.densityTxt, { color: !compactMode ? theme.text : theme.textMuted }]}>Cards</Text>
-          </Pressable>
-          {onOpenHomeBoard && (
+        {onOpenHomeBoard && (
+          <View style={[styles.densityToggle, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
             <Pressable
               style={({ pressed }) => [styles.densityBtn, pressStyle(pressed, 0.94)]}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel="Switch Home to Board view"
               onPress={() => {
                 void Haptics.selectionAsync();
                 onOpenHomeBoard();
               }}
-              accessibilityLabel="Switch to Home Kanban Board"
             >
-              <Text style={[styles.densityTxt, { color: theme.accent }]}>Board</Text>
+              <Text style={[styles.densityTxt, { color: theme.textMuted }]}>Board</Text>
             </Pressable>
-          )}
-        </View>
+            <View style={[styles.densityBtn, { backgroundColor: theme.bgElevated }]}>
+              <Text style={[styles.densityTxt, { color: theme.text }]}>List</Text>
+            </View>
+          </View>
+        )}
         <Pressable
           style={({ pressed }) => [
             styles.doneBtn,
             { borderColor: theme.borderStrong, backgroundColor: theme.bgCard },
             pressStyle(pressed, 0.94),
           ]}
+          hitSlop={6}
+          accessibilityRole="button"
+          accessibilityLabel="Close Home List"
           onPress={() => {
             void Haptics.selectionAsync();
             onClose();
@@ -960,7 +1000,7 @@ export const OverviewScreen = memo(
         </Pressable>
       </View>
 
-      {/* Instant Search + Status/Kind Filter Chips */}
+      {/* Instant Search + 4 Clear State Pills + Type Filter Dropdown */}
       <View style={[styles.filterBar, { borderBottomColor: theme.border }]}>
         <View style={[styles.searchRow, { backgroundColor: theme.bgCard, borderColor: theme.borderStrong }]}>
           <TextInput
@@ -979,39 +1019,42 @@ export const OverviewScreen = memo(
           )}
         </View>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChipsRow}>
-          {(["all", "active", "waiting", "input", "working", "done", "failed", "limited"] as const).map((st) => {
-            const on = stateFilter === st;
-            const cnt = stateCounts[st];
-            if (st !== "all" && st !== "active" && st !== "waiting" && cnt === 0 && !on) return null;
+          {OVERVIEW_STATE_PILLS.map((st) => {
+            const on = stateFilter === st.id;
+            const cnt = stateCounts[st.id];
             return (
               <ChipPill
-                key={st}
-                label={st === "all" ? `All ${cnt}` : cnt > 0 ? `${st} ${cnt}` : st}
+                key={st.id}
+                label={cnt > 0 || st.id === "all" ? `${st.label} ${cnt}` : st.label}
                 active={on}
                 size="sm"
                 haptic
                 style={!on ? { backgroundColor: theme.bgCard } : undefined}
-                onPress={() => setStateFilter(on && st !== "all" ? "all" : st)}
+                onPress={() => setStateFilter(on && st.id !== "all" ? "all" : st.id)}
               />
             );
           })}
-          {(["chat", "side", "term", "files", "diff", "web", "scr", "dev"] as const).map((k) => {
-            const on = kindFilter === k;
-            const cnt = kindCounts[k];
-            if (cnt === 0 && !on) return null;
-            return (
-              <ChipPill
-                key={k}
-                label={`${k} ${cnt}`}
-                active={on}
-                size="sm"
-                haptic
-                style={!on ? { backgroundColor: theme.bgCard } : undefined}
-                textStyle={{ fontFamily: MONO_FONT, color: on ? theme.accent : theme.textSoft }}
-                onPress={() => setKindFilter(on ? "all" : k)}
-              />
-            );
-          })}
+          <ChipPill
+            label={
+              kindFilter === "all"
+                ? "Type: All ▾"
+                : `Type: ${tileKindShortLabel(kindFilter)} ▾`
+            }
+            active={kindFilter !== "all"}
+            size="sm"
+            haptic
+            style={kindFilter === "all" ? { backgroundColor: theme.bgCard } : undefined}
+            onPress={() => setKindSheetOpen(true)}
+          />
+          <ChipPill
+            label={compactMode ? "Layout: Compact" : "Layout: Cards"}
+            active={false}
+            tone="neutral"
+            size="sm"
+            haptic
+            style={{ backgroundColor: theme.bgCard }}
+            onPress={() => setCompactMode(!compactMode)}
+          />
         </ScrollView>
       </View>
 
@@ -1143,6 +1186,9 @@ export const OverviewScreen = memo(
                     ).map((q) => (
                       <Pressable
                         key={q.tool}
+                        hitSlop={4}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Open ${q.tool} in ${isHome ? "Home" : ws}`}
                         style={({ pressed }) => [
                           styles.wsToolChip,
                           { borderColor: theme.border, backgroundColor: theme.bgCard },
@@ -1165,9 +1211,12 @@ export const OverviewScreen = memo(
                     ))}
                     {onSweepWorkspace && finishedCount > 0 && (
                       <Pressable
+                        hitSlop={4}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Sweep ${finishedCount} finished thread${finishedCount === 1 ? "" : "s"} in ${ws}`}
                         style={({ pressed }) => [
                           styles.wsToolChip,
-                          { borderColor: theme.ok, backgroundColor: theme.bgCard },
+                          { borderColor: theme.ok, backgroundColor: theme.bgCard, marginRight: 2 },
                           pressStyle(pressed, 0.94),
                         ]}
                         onPress={() => {
@@ -1175,10 +1224,13 @@ export const OverviewScreen = memo(
                           onSweepWorkspace(ws);
                         }}
                       >
-                        <Text style={[styles.wsToolTxt, { color: theme.ok }]}>✓ {finishedCount}</Text>
+                        <Text style={[styles.wsToolTxt, { color: theme.ok }]}>Sweep {finishedCount}</Text>
                       </Pressable>
                     )}
                     <Pressable
+                      hitSlop={4}
+                      accessibilityRole="button"
+                      accessibilityLabel={`New thread in ${isHome ? "Home" : ws}`}
                       style={({ pressed }) => [
                         styles.wsToolChip,
                         { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
@@ -1239,7 +1291,7 @@ export const OverviewScreen = memo(
                         }}
                       >
                         <Text style={[styles.tileKind, { color: kind === "side" ? theme.accent : theme.textDim, borderColor: theme.border }]}>
-                          {kind}
+                          {tileKindShortLabel(kind)}
                         </Text>
                         <Text style={[styles.tileTitle, { color: theme.text }]} numberOfLines={1}>
                           {title}
@@ -1281,7 +1333,7 @@ export const OverviewScreen = memo(
                   })}
                   {wsPanes.map((pane) => {
                     const focused = activePaneId === pane.id;
-                    const badge = paneKindToBadge(pane.kind);
+                    const badge = tileKindShortLabel(paneKindToBadge(pane.kind));
                     return (
                       <Pressable
                         key={pane.id}
@@ -1306,13 +1358,17 @@ export const OverviewScreen = memo(
                         </Text>
                         {onClosePane && (
                           <Pressable
-                            hitSlop={8}
-                            onPress={() => {
+                            hitSlop={6}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Close ${pane.title}`}
+                            style={styles.compactCloseBtn}
+                            onPress={(e) => {
+                              e.stopPropagation?.();
                               void Haptics.selectionAsync();
                               onClosePane(pane);
                             }}
                           >
-                            <Text style={{ color: theme.textDim, fontSize: 13, marginLeft: 2 }}>×</Text>
+                            <Text style={{ color: theme.textDim, fontSize: 15 }}>×</Text>
                           </Pressable>
                         )}
                       </Pressable>
@@ -1401,6 +1457,35 @@ export const OverviewScreen = memo(
           </View>
         </Animated.View>
       )}
+      {/* Type / Kind Filter Sheet */}
+      <SheetModal visible={kindSheetOpen} onClose={() => setKindSheetOpen(false)}>
+        <SheetHeader
+          title="Filter by Type"
+          subtitle="Show threads or open workspace tools"
+          onClose={() => setKindSheetOpen(false)}
+        />
+        <ScrollView style={{ marginTop: 10 }} contentContainerStyle={{ gap: 8, paddingBottom: 8 }}>
+          {TILE_KIND_OPTIONS.map((opt) => {
+            const count = opt.id === "all" ? stateCounts.all : kindCounts[opt.id];
+            const selected = kindFilter === opt.id;
+            if (opt.id !== "all" && count === 0 && !selected) return null;
+            return (
+              <SheetActionRow
+                key={opt.id}
+                label={opt.label}
+                highlighted={selected}
+                tone={selected ? "accent" : "default"}
+                trailing={selected ? `${count} · ✓` : String(count)}
+                haptic
+                onPress={() => {
+                  setKindFilter(opt.id);
+                  setKindSheetOpen(false);
+                }}
+              />
+            );
+          })}
+        </ScrollView>
+      </SheetModal>
     </View>
   );
   },
@@ -1426,6 +1511,7 @@ export const OverviewScreen = memo(
       prev.onSweepWorkspace === next.onSweepWorkspace &&
       prev.onNewInWorkspace === next.onNewInWorkspace &&
       prev.onOpenToolForWorkspace === next.onOpenToolForWorkspace &&
+      prev.onOpenHomeBoard === next.onOpenHomeBoard &&
       prev.onClose === next.onClose &&
       prev.onPinchOutProgress === next.onPinchOutProgress &&
       prev.onPinchOutEnd === next.onPinchOutEnd
@@ -1484,12 +1570,21 @@ const styles = StyleSheet.create({
   compactTile: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    height: 32,
-    paddingHorizontal: 9,
+    gap: 6,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
     borderRadius: 8,
     borderWidth: 1,
     maxWidth: "100%",
+  },
+  compactCloseBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    marginRight: -8,
+    marginVertical: -4,
+    alignItems: "center",
+    justifyContent: "center",
   },
   tileKind: {
     fontFamily: MONO_FONT,
@@ -1544,18 +1639,22 @@ const styles = StyleSheet.create({
   livePillTxt: { fontSize: 10, fontWeight: "700" },
   dropPill: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 },
   dropPillTxt: { fontSize: 10, fontWeight: "700" },
-  wsQuickTools: { flexDirection: "row", gap: 6 },
+  wsQuickTools: { flexDirection: "row", alignItems: "center", gap: 6 },
   wsToolChip: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 7,
+    minWidth: 36,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
     borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
-  wsToolTxt: { fontSize: 11, fontWeight: "500" },
+  wsToolTxt: { fontSize: 11.5, fontWeight: "600" },
   stripRow: { paddingHorizontal: 14 },
   miniCard: {
-    width: 210,
-    height: 126,
+    width: 214,
+    height: 146,
     marginRight: 10,
     borderRadius: 14,
     borderWidth: 1,
@@ -1568,19 +1667,40 @@ const styles = StyleSheet.create({
   },
   miniCardTop: { flexDirection: "row", alignItems: "center", gap: 6 },
   miniTitle: { fontSize: 12.5, fontWeight: "600", flex: 1 },
+  cardCloseBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    marginRight: -8,
+    marginVertical: -8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   dragGripBtn: {
-    paddingHorizontal: 4,
-    paddingVertical: 2,
-    marginRight: -4,
+    minWidth: 36,
+    minHeight: 36,
+    marginRight: -8,
+    marginVertical: -8,
+    alignItems: "center",
+    justifyContent: "center",
   },
   dragGripTxt: { fontSize: 13, fontWeight: "700", letterSpacing: -1 },
   miniSnippet: { fontSize: 11.5, lineHeight: 16, marginTop: 4, flex: 1 },
-  miniCardFoot: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 4 },
-  miniTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, maxWidth: 120 },
+  miniCardFoot: { flexDirection: "row", alignItems: "center", flexWrap: "nowrap", gap: 6, marginTop: 6 },
+  miniTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, maxWidth: 100 },
   miniTagTxt: { fontSize: 10, fontWeight: "600", fontFamily: MONO_FONT },
+  cardActionBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    paddingHorizontal: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cardActionTxt: { fontSize: 12, fontWeight: "700" },
   addSlot: {
     width: 84,
-    height: 126,
+    height: 146,
     borderRadius: 14,
     borderWidth: 1,
     borderStyle: "dashed",

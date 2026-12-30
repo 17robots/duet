@@ -31,52 +31,59 @@ nocopy struct ServerApp {
   conn_slots: [MaxHttpConnWorkers]ConnSlot,
 }
 
-fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
+fn send_json_raw_headers(
+  response: *http.Response,
+  status: u16,
+  encoded: str,
+  extra_hdrs: []const http.Header,
+) !io.IoErr {
+  hdrs: [16]http.Header
+  hdrs[0] = .{ name: "X-Content-Type-Options", value: "nosniff" }
+  hdrs[1] = .{ name: "Referrer-Policy", value: "no-referrer" }
+  hdrs[2] = .{ name: "X-Frame-Options", value: "DENY" }
+  cnt: usize = 3
+  for h in extra_hdrs {
+    if cnt >= hdrs.len { break }
+    hdrs[cnt] = h
+    cnt += 1
+  }
+  opts := http.ResponseOptions{
+    status: status,
+    content_type: "application/json; charset=utf-8",
+    headers: hdrs[..cnt],
+  }
+  if encoded.len >= http.CompressMinimum && response.reserve_body == conn_reserve_body && response.output.data != nil {
+    st := cors_state_from_raw(response.output.data)
+    try respond_gzip_pooled(response, st, encoded, opts)
+    return
+  }
+  try http.respond(response, encoded, opts)
+}
+
+fn send_json_value_headers<T>(
+  response: *http.Response,
+  status: u16,
+  value: T,
+  extra_hdrs: []const http.Header,
+) !io.IoErr {
   region {
-    sec_hdrs: [3]http.Header = [
-      .{ name: "X-Content-Type-Options", value: "nosniff" },
-      .{ name: "Referrer-Policy", value: "no-referrer" },
-      .{ name: "X-Frame-Options", value: "DENY" },
-    ]
     encoded := json.marshal<T>(value) catch {
-      try http.respond(
-        response,
-        `{"error":"json encoding failed"}`,
-        .{
-          status: 500,
-          content_type: "application/json; charset=utf-8",
-          headers: sec_hdrs[..],
-        },
-      )
+      empty_hdrs: []const http.Header
+      try send_json_raw_headers(response, 500, `{"error":"json encoding failed"}`, empty_hdrs)
       return
     }
-    try http.respond(
-      response,
-      encoded,
-      .{
-        status: status,
-        content_type: "application/json; charset=utf-8",
-        headers: sec_hdrs[..],
-      },
-    )
+    try send_json_raw_headers(response, status, encoded, extra_hdrs)
   }
 }
 
+fn send_json_value<T>(response: *http.Response, status: u16, value: T) !io.IoErr {
+  empty_hdrs: []const http.Header
+  try send_json_value_headers<T>(response, status, value, empty_hdrs)
+}
+
 fn send_json_raw(response: *http.Response, status: u16, encoded: str) !io.IoErr {
-  sec_hdrs: [3]http.Header = [
-    .{ name: "X-Content-Type-Options", value: "nosniff" },
-    .{ name: "Referrer-Policy", value: "no-referrer" },
-    .{ name: "X-Frame-Options", value: "DENY" },
-  ]
-  try http.respond(
-    response,
-    encoded,
-    .{
-      status: status,
-      content_type: "application/json; charset=utf-8",
-      headers: sec_hdrs[..],
-    },
-  )
+  empty_hdrs: []const http.Header
+  try send_json_raw_headers(response, status, encoded, empty_hdrs)
 }
 
 fn send_api_error(response: *http.Response, status: u16, msg: str) !io.IoErr {
@@ -143,8 +150,49 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
     head_event_id := visible_event_head_locked(app.eng)
     srv_boot_id := app.eng.boot_id
     sync.unlock(&app.eng.lock)
-    // Snapshot runs_etag BEFORE list_runs so a concurrent mutation never pairs a stale list with a newer ETag.
-    runs_etag_snap := runs_list_etag(app.eng, 1000)
+    sync.lock(&app.eng.config_lock)
+    cfg_seq := app.eng.config_write_seq
+    sync.unlock(&app.eng.config_lock)
+    prov_gen := atomic.load_u64(&app.eng.providers_gen, atomic.Acquire)
+    wf_gen := atomic.load_u64(&app.eng.workflows_gen, atomic.Acquire)
+
+    // Snapshot DB tokens BEFORE reading runs/sync_state/queued_messages so a concurrent mutation
+    // never pairs a stale payload with a newer ETag.
+    tok := bootstrap_db_tokens(app.eng)
+    runs_etag_snap := ""
+    if tok.runs_gen > 0 {
+      runs_etag_snap = strings.format("W/\"1000-{}\"", tok.runs_gen)
+    }
+    boot_etag := strings.format(
+      "W/\"b-{}-{}-{}-{}-{}-{}-{}-{}-{}\"",
+      srv_boot_id,
+      tok.runs_gen,
+      tok.sync_ver,
+      tok.queued_cnt,
+      tok.queued_max,
+      head_event_id,
+      cfg_seq,
+      prov_gen,
+      wf_gen,
+    )
+    inm := http.request_header(request, "If-None-Match") catch ""
+    if etag_matches_if_none_match(inm, boot_etag) {
+      hdrs_304: [3]http.Header = [
+        .{ name: "Access-Control-Expose-Headers", value: "ETag" },
+        .{ name: "Cache-Control", value: "no-cache" },
+        .{ name: "ETag", value: boot_etag },
+      ]
+      try http.respond(
+        response,
+        "",
+        .{
+          status: 304,
+          headers: hdrs_304[..],
+        },
+      )
+      return
+    }
+
     runs_snap := list_runs(app.eng, 1000)
     payload := BootstrapResponse{
       default_provider: eng_default_provider(app.eng),
@@ -158,7 +206,12 @@ fn api_bootstrap(response: *http.Response, request: *const http.Request, app: *S
       last_event_id: head_event_id,
       boot_id: srv_boot_id,
     }
-    try send_json_value<BootstrapResponse>(response, 200, payload)
+    hdrs_200: [3]http.Header = [
+      .{ name: "Access-Control-Expose-Headers", value: "ETag" },
+      .{ name: "Cache-Control", value: "no-cache" },
+      .{ name: "ETag", value: boot_etag },
+    ]
+    try send_json_value_headers<BootstrapResponse>(response, 200, payload, hdrs_200[..])
   }
 }
 
@@ -166,7 +219,7 @@ fn api_providers(response: *http.Response, request: *const http.Request, app: *S
   region {
     raw := get_providers_cached_json(app.eng)
     if raw.len > 0 {
-      try http.json(response, 200, raw)
+      try send_json_raw(response, 200, raw)
       return
     }
     providers := detect_all_providers(app.eng)
@@ -1580,7 +1633,7 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
     etag := runs_list_etag(app.eng, lim)
     if etag.len > 0 {
       inm := http.request_header(request, "If-None-Match") catch ""
-      if strings.trim(inm) == etag {
+      if etag_matches_if_none_match(inm, etag) {
         hdrs_304: [3]http.Header = [
           .{ name: "Access-Control-Expose-Headers", value: "ETag" },
           .{ name: "Cache-Control", value: "no-cache" },
@@ -1609,18 +1662,10 @@ fn api_runs_list(response: *http.Response, request: *const http.Request, app: *S
         .{ name: "Cache-Control", value: "no-cache" },
         .{ name: "ETag", value: etag },
       ]
-      try http.respond(
-        response,
-        encoded,
-        .{
-          status: 200,
-          content_type: "application/json; charset=utf-8",
-          headers: hdrs_200[..],
-        },
-      )
+      try send_json_raw_headers(response, 200, encoded, hdrs_200[..])
       return
     }
-    try send_json_value<[]RunRecord>(response, 200, runs)
+    try send_json_raw(response, 200, encoded)
   }
 }
 
@@ -3434,7 +3479,7 @@ fn api_discovery_get(response: *http.Response, request: *const http.Request, app
       if ts > 0 && now - ts < 300000 {
         cached := get_setting_raw(app.eng, "discovery_cache_json", "")
         if cached.len > 2 {
-          try http.json(response, 200, cached)
+          try send_json_raw(response, 200, cached)
           return
         }
       }
@@ -3446,7 +3491,7 @@ fn api_discovery_get(response: *http.Response, request: *const http.Request, app
     }
     set_setting_raw(app.eng, "discovery_cache_json", encoded)
     set_setting_raw(app.eng, "discovery_cache_ts", strings.format_i64(now))
-    try http.json(response, 200, encoded)
+    try send_json_raw(response, 200, encoded)
   }
 }
 
@@ -3459,7 +3504,7 @@ fn api_discovery_check_updates(response: *http.Response, request: *const http.Re
     }
     set_setting_raw(app.eng, "discovery_cache_json", encoded)
     set_setting_raw(app.eng, "discovery_cache_ts", strings.format_i64(unix_ms()))
-    try http.json(response, 200, encoded)
+    try send_json_raw(response, 200, encoded)
   }
 }
 
@@ -3535,7 +3580,7 @@ fn api_run_settle_info(response: *http.Response, request: *const http.Request, a
     }
     dir := run.worktree_path
     if dir.len == 0 { dir = run.cwd }
-    ship := get_vcs_ship_status(dir)
+    ship := get_vcs_ship_status(dir, false)
     branch := run.worktree_branch
     if branch.len == 0 { branch = ship.branch }
     vk := run.vcs_kind
@@ -3554,6 +3599,7 @@ fn api_run_settle_info(response: *http.Response, request: *const http.Request, a
 }
 
 fn api_run_settle(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     run_id := try http.param(request, "id")
     run := get_run(app.eng, run_id) catch {
@@ -3886,8 +3932,102 @@ fn api_step_retry(response: *http.Response, request: *const http.Request, app: *
   }
 }
 
-// Live Server-Sent Events stream: wakes immediately on Engine.event_cond and
-// streams every new EventRecord as JSON.
+const SsePollRdHup: i16 = 0x2000
+const SsePollNval: i16 = 0x0020
+
+enum SseWaitResult {
+  Woken,
+  TimedOut,
+  Disconnected,
+}
+
+nocopy struct SseWakeHandle {
+  pipe: process.Pipe,
+  slot: isize,
+  active: bool,
+}
+
+fn open_sse_wake(lock: *sync.Mutex, slots: []isize, count: *usize, client_fd: isize) SseWakeHandle {
+  if client_fd < 0 {
+    return .{ pipe: .{ input: -1, output: -1 }, slot: -1, active: false }
+  }
+  wp := process.open_pipe(.{ nonblocking_input: true, nonblocking_output: true }) catch {
+    return .{ pipe: .{ input: -1, output: -1 }, slot: -1, active: false }
+  }
+  sync.lock(lock)
+  slot_idx := register_wake_fd_locked(slots, count, wp.output)
+  sync.unlock(lock)
+  if slot_idx < 0 {
+    close_pipe_input(&wp)
+    close_pipe_output(&wp)
+    return .{ pipe: .{ input: -1, output: -1 }, slot: -1, active: false }
+  }
+  return .{ pipe: #take(&wp), slot: slot_idx, active: true }
+}
+
+fn close_sse_wake(lock: *sync.Mutex, slots: []isize, count: *usize, h: *SseWakeHandle) {
+  if !h.active { return }
+  sync.lock(lock)
+  unregister_wake_fd_locked(slots, count, h.slot)
+  sync.unlock(lock)
+  close_pipe_input(&h.pipe)
+  close_pipe_output(&h.pipe)
+  h.active = false
+  h.slot = -1
+}
+
+fn drain_wake_pipe(read_fd: isize) {
+  buf: [64]u8
+  for {
+    n := process.read_pipe(read_fd, buf[..]) catch { break }
+    if n == 0 { break }
+  }
+}
+
+fn sse_poll_wait(wake_read_fd: isize, client_fd: isize, wait_dur: i64, use_rdhup: bool) SseWaitResult {
+  client_events: i16 = SsePollRdHup
+  if !use_rdhup {
+    client_events = socket.PollReadable
+  }
+  fds: [2]socket.PollDescriptor = [
+    .{ descriptor: #cast(socket.Descriptor, wake_read_fd), events: socket.PollReadable, returned: 0 },
+    .{ descriptor: #cast(socket.Descriptor, client_fd), events: client_events, returned: 0 },
+  ]
+  ready := socket.poll(fds[..], wait_dur) catch { return .Disconnected }
+  if ready == 0 { return .TimedOut }
+  dead_mask: i16 = SsePollRdHup | socket.PollHangup | socket.PollError | SsePollNval
+  if (fds[1].returned & dead_mask) != 0 {
+    return .Disconnected
+  }
+  if !use_rdhup && (fds[1].returned & socket.PollReadable) != 0 {
+    socket.receive_timeout(client_fd, 1 * time.Millisecond) catch {}
+    peek_buf: [1]u8
+    got := socket.receive(client_fd, peek_buf[..], 0) catch err {
+      socket.receive_timeout(client_fd, 0) catch {}
+      if socket.would_block(err) {
+        if (fds[0].returned & socket.PollReadable) != 0 {
+          drain_wake_pipe(wake_read_fd)
+        }
+        return .Woken
+      }
+      return .Disconnected
+    }
+    socket.receive_timeout(client_fd, 0) catch {}
+    if got == 0 {
+      return .Disconnected
+    }
+  }
+  if (fds[0].returned & (socket.PollHangup | socket.PollError | SsePollNval)) != 0 {
+    return .Disconnected
+  }
+  if (fds[0].returned & socket.PollReadable) != 0 {
+    drain_wake_pipe(wake_read_fd)
+  }
+  return .Woken
+}
+
+// Live Server-Sent Events stream: wakes immediately on Engine event wake pipes and
+// client POLLRDHUP/POLLHUP/POLLERR, streaming every new EventRecord as JSON.
 fn api_terminals_create(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     req := json.unmarshal_bytes<CreateTerminalRequest>(request.body) catch (.{})
@@ -4028,12 +4168,20 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
     is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
     once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
 
-    if !once_mode && request.context != nil {
+    client_fd: isize = -1
+    if request.context != nil {
       ctx := request_conn_ctx(request)
-      if ctx.fd >= 0 {
-        socket.receive_timeout(ctx.fd, 0) catch {}
+      client_fd = ctx.fd
+      if !once_mode && client_fd >= 0 {
+        socket.receive_timeout(client_fd, 0) catch {}
       }
     }
+
+    is_linux := fs.exists("/proc/version")
+    wake := open_sse_wake(&app.eng.term_lock, app.eng.term_wake_fds[..], &app.eng.term_wake_count, client_fd)
+    defer close_sse_wake(&app.eng.term_lock, app.eng.term_wake_fds[..], &app.eng.term_wake_count, &wake)
+    has_wake := wake.active
+    wake_read_fd := wake.pipe.input
 
     headers: [2]http.Header = [
       .{ name: "Cache-Control", value: "no-cache" },
@@ -4147,6 +4295,13 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
 
         // Re-check under term_lock before waiting so no output/exit broadcast is ever missed.
         sync.lock(&app.eng.term_lock)
+        if app.eng.shutting_down {
+          sync.unlock(&app.eng.term_lock)
+          return
+        }
+        if has_wake {
+          drain_wake_pipe(wake_read_fd)
+        }
         ready_now := false
         for s_idx in 0..sub_count {
           if subs[s_idx].done { continue }
@@ -4168,16 +4323,26 @@ fn api_terminals_stream_mux(response: *http.Response, request: *const http.Reque
         }
         wait_dur := 15 * time.Second
         if once_mode { wait_dur = 8 * time.Second }
-        wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
-        sync.unlock(&app.eng.term_lock)
+        wait_out := SseWaitResult.TimedOut
+        if has_wake {
+          sync.unlock(&app.eng.term_lock)
+          wait_out = sse_poll_wait(wake_read_fd, client_fd, wait_dur, is_linux)
+        } else {
+          wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
+          sync.unlock(&app.eng.term_lock)
+          if wait_res != .TimedOut { wait_out = .Woken }
+        }
+        if wait_out == .Disconnected {
+          return
+        }
         if once_mode {
           waited_once = true
-          if wait_res == .TimedOut {
+          if wait_out == .TimedOut {
             io.write(writer, ": ping\n\n") catch {}
             http.body_finish(&body) catch {}
             return
           }
-        } else if wait_res == .TimedOut {
+        } else if wait_out == .TimedOut {
           io.write(writer, ": ping\n\n") catch { return }
         }
       }
@@ -4206,12 +4371,20 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
     once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
 
-    if !once_mode && request.context != nil {
+    client_fd: isize = -1
+    if request.context != nil {
       ctx := request_conn_ctx(request)
-      if ctx.fd >= 0 {
-        socket.receive_timeout(ctx.fd, 0) catch {}
+      client_fd = ctx.fd
+      if !once_mode && client_fd >= 0 {
+        socket.receive_timeout(client_fd, 0) catch {}
       }
     }
+
+    is_linux := fs.exists("/proc/version")
+    wake := open_sse_wake(&app.eng.term_lock, app.eng.term_wake_fds[..], &app.eng.term_wake_count, client_fd)
+    defer close_sse_wake(&app.eng.term_lock, app.eng.term_wake_fds[..], &app.eng.term_wake_count, &wake)
+    has_wake := wake.active
+    wake_read_fd := wake.pipe.input
 
     headers: [2]http.Header = [
       .{ name: "Cache-Control", value: "no-cache" },
@@ -4243,6 +4416,13 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
     for {
       region tick(label: "http.term_tick", limit: 128 * KiB) {
         sync.lock(&app.eng.term_lock)
+        if app.eng.shutting_down {
+          sync.unlock(&app.eng.term_lock)
+          return
+        }
+        if has_wake {
+          drain_wake_pipe(wake_read_fd)
+        }
         idx := find_terminal_slot_locked(app.eng, id)
         if idx < 0 {
           sync.unlock(&app.eng.term_lock)
@@ -4292,16 +4472,26 @@ fn api_terminals_stream(response: *http.Response, request: *const http.Request, 
         }
         wait_dur := 15 * time.Second
         if once_mode { wait_dur = 8 * time.Second }
-        wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
-        sync.unlock(&app.eng.term_lock)
+        wait_out := SseWaitResult.TimedOut
+        if has_wake {
+          sync.unlock(&app.eng.term_lock)
+          wait_out = sse_poll_wait(wake_read_fd, client_fd, wait_dur, is_linux)
+        } else {
+          wait_res := sync.condition_wait_timeout(&app.eng.term_cond, &app.eng.term_lock, wait_dur) catch .TimedOut
+          sync.unlock(&app.eng.term_lock)
+          if wait_res != .TimedOut { wait_out = .Woken }
+        }
+        if wait_out == .Disconnected {
+          return
+        }
         if once_mode {
           waited_once = true
-          if wait_res == .TimedOut {
+          if wait_out == .TimedOut {
             io.write(writer, ": ping\n\n") catch {}
             http.body_finish(&body) catch {}
             return
           }
-        } else if wait_res == .TimedOut {
+        } else if wait_out == .TimedOut {
           io.write(writer, ": ping\n\n") catch { return }
         }
       }
@@ -4336,12 +4526,20 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
     is_relay_proxied := (http.request_header(request, "X-Duet-Proxied") catch "").len > 0
     once_mode := once_text == "1" || once_text == "true" || is_relay_proxied
 
-    if !once_mode && request.context != nil {
+    client_fd: isize = -1
+    if request.context != nil {
       ctx := request_conn_ctx(request)
-      if ctx.fd >= 0 {
-        socket.receive_timeout(ctx.fd, 0) catch {}
+      client_fd = ctx.fd
+      if !once_mode && client_fd >= 0 {
+        socket.receive_timeout(client_fd, 0) catch {}
       }
     }
+
+    is_linux := fs.exists("/proc/version")
+    wake := open_sse_wake(&app.eng.lock, app.eng.sse_wake_fds[..], &app.eng.sse_wake_count, client_fd)
+    defer close_sse_wake(&app.eng.lock, app.eng.sse_wake_fds[..], &app.eng.sse_wake_count, &wake)
+    has_wake := wake.active
+    wake_read_fd := wake.pipe.input
 
     headers: [2]http.Header = [
       .{ name: "Cache-Control", value: "no-cache" },
@@ -4457,20 +4655,37 @@ fn api_stream(response: *http.Response, request: *const http.Request, app: *Serv
         }
 
         sync.lock(&app.eng.lock)
+        if app.eng.shutting_down {
+          sync.unlock(&app.eng.lock)
+          return
+        }
+        if has_wake {
+          drain_wake_pipe(wake_read_fd)
+        }
         vis_last := visible_event_head_locked(app.eng)
         if vis_last <= cursor {
           wait_dur := 10 * time.Second
           if once_mode { wait_dur = 12 * time.Second }
-          wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, wait_dur) catch .TimedOut
-          sync.unlock(&app.eng.lock)
+          wait_out := SseWaitResult.TimedOut
+          if has_wake {
+            sync.unlock(&app.eng.lock)
+            wait_out = sse_poll_wait(wake_read_fd, client_fd, wait_dur, is_linux)
+          } else {
+            wait_res := sync.condition_wait_timeout(&app.eng.event_cond, &app.eng.lock, wait_dur) catch .TimedOut
+            sync.unlock(&app.eng.lock)
+            if wait_res != .TimedOut { wait_out = .Woken }
+          }
+          if wait_out == .Disconnected {
+            return
+          }
           if once_mode {
             waited_once = true
-            if wait_res == .TimedOut {
+            if wait_out == .TimedOut {
               io.write(writer, "event: ping\ndata: {}\n\n") catch {}
               http.body_finish(&body) catch {}
               return
             }
-          } else if wait_res == .TimedOut {
+          } else if wait_out == .TimedOut {
             // Named SSE ping event lets both desktop EventSource and mobile XHR detect live sockets.
             io.write(writer, "event: ping\ndata: {}\n\n") catch { return }
           }

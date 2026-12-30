@@ -57,10 +57,10 @@ const LiveElapsedLabel = memo(function LiveElapsedLabel({
   );
 });
 
-const VIS_MODES: ReadonlyArray<{ id: ActivityVisibilityMode; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "hide_ok", label: "Hide OK" },
-  { id: "zen", label: "Zen" },
+const VIS_MODES: ReadonlyArray<{ id: ActivityVisibilityMode; label: string; hint: string }> = [
+  { id: "all", label: "Show all", hint: "Shows all tool peeks across threads" },
+  { id: "hide_ok", label: "Hide OK", hint: "Hides successful tool peeks across threads" },
+  { id: "zen", label: "Zen", hint: "Hides inline tool peeks across all threads" },
 ];
 
 export interface ActivityDrawerProps {
@@ -420,7 +420,7 @@ export const ActivityDrawer = memo(function ActivityDrawer({
         </Pressable>
       )}
 
-      {/* Expanded interactive trace with filters, visibility mode, and expandable tool groups */}
+      {/* Expanded interactive trace with local turn filters + separate global feed visibility row */}
       {expanded && (
         <View style={[styles.expandedBox, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
           <ScrollView
@@ -445,6 +445,8 @@ export const ActivityDrawer = memo(function ActivityDrawer({
                 return (
                   <Pressable
                     key={f.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
                     onPress={() => {
                       void Haptics.selectionAsync();
                       setFilter(f.id);
@@ -468,38 +470,55 @@ export const ActivityDrawer = memo(function ActivityDrawer({
                   </Pressable>
                 );
               })}
-
-            <View style={[styles.visDivider, { backgroundColor: theme.border }]} />
-
-            {VIS_MODES.map((m) => {
-              const active = toolVisibility === m.id;
-              return (
-                <Pressable
-                  key={m.id}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setToolVisibility(m.id);
-                  }}
-                  style={[
-                    styles.filterPill,
-                    {
-                      borderColor: active ? theme.borderStrong : theme.border,
-                      backgroundColor: active ? theme.bgElevated : "transparent",
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.filterPillTxt,
-                      { color: active ? theme.text : theme.textDim },
-                    ]}
-                  >
-                    {m.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
           </ScrollView>
+
+          <View
+            style={[
+              styles.globalVisWrap,
+              { borderBottomColor: theme.border, backgroundColor: theme.bgElevated },
+            ]}
+          >
+            <View style={styles.globalVisRow}>
+              <Text style={[styles.globalVisLabel, { color: theme.textMuted }]}>Global feed:</Text>
+              <View style={styles.globalVisPills}>
+                {VIS_MODES.map((m) => {
+                  const active = toolVisibility === m.id;
+                  return (
+                    <Pressable
+                      key={m.id}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      accessibilityHint={m.hint}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setToolVisibility(m.id);
+                      }}
+                      style={[
+                        styles.filterPill,
+                        {
+                          borderColor: active ? theme.borderStrong : theme.border,
+                          backgroundColor: active ? theme.bgCard : "transparent",
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.filterPillTxt,
+                          { color: active ? theme.text : theme.textDim },
+                        ]}
+                      >
+                        {m.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+            <Text style={[styles.globalVisHint, { color: theme.textDim }]}>
+              {VIS_MODES.find((m) => m.id === toolVisibility)?.hint ??
+                "Applies across all threads"}
+            </Text>
+          </View>
 
           <View style={styles.expandedList}>
             {displayItems.length === 0 ? (
@@ -648,7 +667,32 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
   },
   filterPillTxt: { fontSize: 10.5, fontWeight: "600" },
-  visDivider: { width: 1, height: 14, marginHorizontal: 2 },
+  globalVisWrap: {
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    gap: 3,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  globalVisRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  globalVisLabel: {
+    fontSize: 10.5,
+    fontWeight: "600",
+    marginRight: 2,
+  },
+  globalVisPills: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  globalVisHint: {
+    fontSize: 10,
+  },
   expandedList: {
     paddingHorizontal: 9,
     paddingVertical: 7,
