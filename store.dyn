@@ -150,6 +150,7 @@ nocopy struct Engine {
   web_dir: str,
   db: sqlite.Database,
   db_gate: sqlite.Gate,
+  in_memory_db: bool,
   lock: sync.Mutex,
   event_cond: sync.Condition,
   coord_cond: sync.Condition,
@@ -1381,6 +1382,7 @@ fn init_engine_with_fallback(
   eng.web_dir = web_dir
   eng.db = db
   eng.db_gate = sqlite.gate()
+  eng.in_memory_db = db_path == ":memory:"
   eng.lock = sync.mutex()
   eng.event_cond = sync.condition()
   eng.coord_cond = sync.condition()
@@ -4533,7 +4535,16 @@ fn load_app_settings_impl(eng: *Engine, resolve_op: bool) AppSettings in region 
   }
   sqlite.checkin(&eng.db_gate)
 
-  if resolve_op {
+  if eng.in_memory_db {
+    out.telegram_bot_token = fb_tg
+    out.discord_webhook_url = fb_dw
+    out.github_token = fb_gh
+    out.linear_api_key = fb_lin
+    out.gitlab_token = fb_gl
+    out.jira_token = fb_jira
+    out.discord_bot_token = fb_dbot
+    out.webhook_trigger_secret = fb_wh
+  } else if resolve_op {
     out.telegram_bot_token = secret_resolve("telegram_bot_token", fb_tg)
     out.discord_webhook_url = secret_resolve("discord_webhook_url", fb_dw)
     out.github_token = secret_resolve("github_token", fb_gh)
@@ -4575,14 +4586,24 @@ fn bool_str(b: bool) str {
 }
 
 fn save_app_settings(eng: *Engine, s: *const AppSettings) {
-  tg_tok_ok := secret_write("telegram_bot_token", s.telegram_bot_token, "")
-  dc_wh_ok := secret_write("discord_webhook_url", s.discord_webhook_url, "")
-  gh_tok_ok := secret_write("github_token", s.github_token, "")
-  lin_key_ok := secret_write("linear_api_key", s.linear_api_key, "")
-  gl_tok_ok := secret_write("gitlab_token", s.gitlab_token, "")
-  jira_tok_ok := secret_write("jira_token", s.jira_token, "")
-  dc_bot_ok := secret_write("discord_bot_token", s.discord_bot_token, "")
-  wh_sec_ok := secret_write("webhook_trigger_secret", s.webhook_trigger_secret, "")
+  tg_tok_ok := false
+  dc_wh_ok := false
+  gh_tok_ok := false
+  lin_key_ok := false
+  gl_tok_ok := false
+  jira_tok_ok := false
+  dc_bot_ok := false
+  wh_sec_ok := false
+  if !eng.in_memory_db {
+    tg_tok_ok = secret_write("telegram_bot_token", s.telegram_bot_token, "")
+    dc_wh_ok = secret_write("discord_webhook_url", s.discord_webhook_url, "")
+    gh_tok_ok = secret_write("github_token", s.github_token, "")
+    lin_key_ok = secret_write("linear_api_key", s.linear_api_key, "")
+    gl_tok_ok = secret_write("gitlab_token", s.gitlab_token, "")
+    jira_tok_ok = secret_write("jira_token", s.jira_token, "")
+    dc_bot_ok = secret_write("discord_bot_token", s.discord_bot_token, "")
+    wh_sec_ok = secret_write("webhook_trigger_secret", s.webhook_trigger_secret, "")
+  }
 
   wh_label := strings.trim(s.webhook_trigger_label)
   if wh_label.len == 0 { wh_label = "duet" }
@@ -4629,36 +4650,52 @@ fn save_app_settings(eng: *Engine, s: *const AppSettings) {
   sqlite.run(&stmt, "system_prompt", s.system_prompt, now) catch {}
   sqlite.run(&stmt, "post_edit_hook", s.post_edit_hook, now) catch {}
   sqlite.run(&stmt, "auto_audit_conductor", bool_str(s.auto_audit_conductor), now) catch {}
-  if tg_tok_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "telegram_bot_token", s.telegram_bot_token, now) catch {}
+  } else if tg_tok_ok {
     sqlite.run(&stmt, "telegram_bot_token", "", now) catch {}
   }
   sqlite.run(&stmt, "telegram_chat_id", s.telegram_chat_id, now) catch {}
-  if dc_wh_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "discord_webhook_url", s.discord_webhook_url, now) catch {}
+  } else if dc_wh_ok {
     sqlite.run(&stmt, "discord_webhook_url", "", now) catch {}
   }
-  if gh_tok_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "github_token", s.github_token, now) catch {}
+  } else if gh_tok_ok {
     sqlite.run(&stmt, "github_token", "", now) catch {}
   }
   sqlite.run(&stmt, "github_repos", s.github_repos, now) catch {}
-  if lin_key_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "linear_api_key", s.linear_api_key, now) catch {}
+  } else if lin_key_ok {
     sqlite.run(&stmt, "linear_api_key", "", now) catch {}
   }
   sqlite.run(&stmt, "linear_team_key", s.linear_team_key, now) catch {}
   sqlite.run(&stmt, "gitlab_url", s.gitlab_url, now) catch {}
-  if gl_tok_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "gitlab_token", s.gitlab_token, now) catch {}
+  } else if gl_tok_ok {
     sqlite.run(&stmt, "gitlab_token", "", now) catch {}
   }
   sqlite.run(&stmt, "jira_url", s.jira_url, now) catch {}
   sqlite.run(&stmt, "jira_email", s.jira_email, now) catch {}
-  if jira_tok_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "jira_token", s.jira_token, now) catch {}
+  } else if jira_tok_ok {
     sqlite.run(&stmt, "jira_token", "", now) catch {}
   }
   sqlite.run(&stmt, "hidden_providers", s.hidden_providers, now) catch {}
-  if dc_bot_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "discord_bot_token", s.discord_bot_token, now) catch {}
+  } else if dc_bot_ok {
     sqlite.run(&stmt, "discord_bot_token", "", now) catch {}
   }
   sqlite.run(&stmt, "discord_channel_id", s.discord_channel_id, now) catch {}
-  if wh_sec_ok {
+  if eng.in_memory_db {
+    sqlite.run(&stmt, "webhook_trigger_secret", s.webhook_trigger_secret, now) catch {}
+  } else if wh_sec_ok {
     sqlite.run(&stmt, "webhook_trigger_secret", "", now) catch {}
   }
   sqlite.run(&stmt, "webhook_trigger_label", wh_label, now) catch {}
