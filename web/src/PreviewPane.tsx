@@ -1241,10 +1241,10 @@ export function PreviewPane(props: PreviewPaneProps) {
             onClick={cycleScheme}
           >
             {schemeOverride() === "auto"
-              ? "◐ Auto"
+              ? "Auto"
               : schemeOverride() === "light"
-                ? "☀ Light"
-                : "☾ Dark"}
+                ? "Light"
+                : "Dark"}
           </button>
 
           <Show when={recordedUrl()}>

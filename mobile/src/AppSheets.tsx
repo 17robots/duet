@@ -492,7 +492,7 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
             <View style={{ gap: 8 }}>
               <SheetActionRow
                 label="Regenerate Title"
-                trailing="✨"
+                trailing="AI"
                 onPress={() => {
                   const id = run.id;
                   handleClose();

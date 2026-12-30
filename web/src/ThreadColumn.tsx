@@ -9,7 +9,9 @@ export { formatStallDuration, parseStallWarningState, type StallWarningState };
 import { api } from "./api";
 import { IconAlertTriangle, IconBell, IconBellOff, IconBranch, IconCheck, IconClock, IconCopy, IconEdit, IconFolder, IconGitPr, IconHome, IconLink, IconPaperclip, IconSearch, IconSparkles, IconStar, ProviderIcon } from "./icons";
 import { type KeybindMap, formatChord, matchChord } from "./keybinds";
+import { PaneErrorBoundary } from "./PaneErrorBoundary";
 import { RichText } from "./markdown";
+import { isSpellCheckEnabled } from "./spellcheck";
 import {
   InlinePrCard,
   type PrReference,
@@ -54,7 +56,13 @@ import { SubagentCard } from "./SubagentCard";
 import { TaskProgressCard, type TaskStepItem, selectActiveTasks } from "./TaskProgressCard";
 import { loadAppearance, saveAndApplyAppearance } from "./themes";
 import {
+  type StepHeadingItem,
+  type ThreadHighlightEntry,
+  addThreadHighlight,
+  extractStepHeadings,
+  loadThreadHighlights,
   loadThreadScrollState,
+  removeThreadHighlight,
   resolveUnreadDividerStepId,
   saveThreadScrollState,
   summarizeTurnForOutline,
@@ -90,6 +98,24 @@ import {
 const EMPTY_ARR: never[] = [];
 
 const COMPOSER_STASH_KEY = "duet.composerStash.v1";
+
+// Shared CSS Custom Highlight registry for persistent reader highlights across open thread columns
+const userHighlightOwners = new Map<symbol, Range[]>();
+function syncUserHighlightsCss() {
+  if (typeof CSS === "undefined" || !("highlights" in CSS) || typeof Highlight === "undefined") {
+    return;
+  }
+  const registry = (CSS as unknown as { highlights: Map<string, unknown> }).highlights;
+  const allRanges: Range[] = [];
+  for (const ranges of userHighlightOwners.values()) {
+    for (const r of ranges) allRanges.push(r);
+  }
+  if (allRanges.length === 0) {
+    registry.delete("duet-user-highlight");
+  } else {
+    registry.set("duet-user-highlight", new Highlight(...allRanges));
+  }
+}
 
 // Short-lived module caches to eliminate redundant HTTP storms during rapid workspace/thread switching
 const DIFFSTAT_TTL_MS = 8000;
@@ -270,6 +296,8 @@ export interface ThreadPaneProps {
   onOpenDiff?: (dir: string) => void;
   onOpenPrColumn?: (pr: PrReference, dir: string) => void;
   onRunInTerminal?: (cmd: string) => void;
+  livePorts?: Array<{ port: number; label: string; url: string }>;
+  onOpenPreviewUrl?: (url: string) => void;
   autoTileWorkers?: boolean;
   onToggleAutoTileWorkers?: () => void;
   onPromoteWorker?: (workerRunId: string, targetWorkspace?: string) => void;
@@ -573,9 +601,31 @@ export function ThreadPane(props: ThreadPaneProps) {
   let findInputRef: HTMLInputElement | undefined;
   let activeFindMarks: Range[] = [];
   const findOwnerToken = Symbol("duet-find-owner");
+  const highlightOwnerToken = Symbol("duet-user-highlight-owner");
 
-  const [selectionPop, setSelectionPop] = createSignal<{ text: string; x: number; y: number } | null>(null);
+  const [selectionPop, setSelectionPop] = createSignal<{
+    text: string;
+    stepId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [threadHighlights, setThreadHighlights] = createSignal<ThreadHighlightEntry[]>(
+    loadThreadHighlights(props.detail.run.id),
+  );
+  const [outlineTab, setOutlineTab] = createSignal<"all" | "bookmarks" | "highlights">("all");
   const [replyingTo, setReplyingTo] = createSignal<{ stepId: string; excerpt: string } | null>(null);
+  const [minimapHover, setMinimapHover] = createSignal<{
+    stepId: string;
+    idx: number;
+    title: string;
+    yPct: number;
+    bookmarked: boolean;
+    hlCount: number;
+    status: string;
+  } | null>(null);
+  const [minimapScrubbing, setMinimapScrubbing] = createSignal(false);
+  const [selCommentMode, setSelCommentMode] = createSignal(false);
+  const [selCommentDraft, setSelCommentDraft] = createSignal("");
 
   // Never let unsent tags/images, optimistic bubbles, approval notes, reply context,
   // scroll window, or composer settings leak across threads when run.id changes (BUG-6: single canonical reset).
@@ -714,6 +764,101 @@ export function ThreadPane(props: ThreadPaneProps) {
       streamRef.querySelector(`[data-turn-id="${escapedId}"]`) as HTMLElement | null,
     );
   };
+
+  const scrollToHeading = (stepId: string, headingOrdinal: number) => {
+    if (!streamRef || !stepId) return;
+    // Expand turn if it was collapsed
+    setTurnCollapseOverrides((prev) => (prev[stepId] === false ? prev : { ...prev, [stepId]: false }));
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(stepId)
+        : stepId.replace(/["\\]/g, "\\$&");
+    const focusHeadingEl = () => {
+      if (!streamRef) return;
+      const turnEl = streamRef.querySelector(`[data-turn-id="${escapedId}"]`) as HTMLElement | null;
+      if (!turnEl) return;
+      const headings = turnEl.querySelectorAll(".md-body h2, .md-body h3");
+      const target = (headings[headingOrdinal] as HTMLElement | undefined) ?? turnEl;
+      if (target.dataset.folded === "true") {
+        target.click();
+      }
+      unstickForUser(350);
+      const cRect = streamRef.getBoundingClientRect();
+      const eRect = target.getBoundingClientRect();
+      const targetTop = Math.max(0, eRect.top - cRect.top + streamRef.scrollTop - 16);
+      springScrollTo(streamRef, "top", targetTop, { omega: 36 });
+      target.classList.add("toc-jump-flash");
+      window.setTimeout(() => target.classList.remove("toc-jump-flash"), 900);
+    };
+    const all = steps();
+    const idx = all.findIndex((s) => s.step_id === stepId);
+    if (idx >= 0 && all.length - idx > visibleTurnLimit()) {
+      setVisibleTurnLimit(all.length);
+      requestAnimationFrame(() => requestAnimationFrame(focusHeadingEl));
+      return;
+    }
+    requestAnimationFrame(focusHeadingEl);
+  };
+
+  const stepHeadingsById = createMemo(() => {
+    const map = new Map<string, StepHeadingItem[]>();
+    for (const s of steps()) {
+      if (!s.output || s.output.indexOf("##") === -1) continue;
+      const hs = extractStepHeadings(s.output);
+      if (hs.length > 0) map.set(s.step_id, hs);
+    }
+    return map;
+  });
+
+  const totalOutlineHeadings = createMemo(() => {
+    let n = 0;
+    for (const hs of stepHeadingsById().values()) n += hs.length;
+    return n;
+  });
+
+  const hasOutlineContent = createMemo(
+    () => steps().length >= 2 || totalOutlineHeadings() >= 2 || threadHighlights().length > 0,
+  );
+
+  // Reload saved reader highlights when switching threads
+  createEffect(
+    () => props.detail.run.id,
+    (rid) => {
+      setThreadHighlights(loadThreadHighlights(rid));
+      setOutlineTab("all");
+    },
+  );
+
+  onCleanup(() => {
+    userHighlightOwners.delete(highlightOwnerToken);
+    syncUserHighlightsCss();
+  });
+
+  // Accept structured context chips / review batches dispatched from Terminal or Diff panes
+  createEffect(
+    () => props.focused,
+    (isFocused) => {
+      if (!isFocused) return;
+      const onAttachTag = (ev: Event) => {
+        const tag = (ev as CustomEvent<ContextTag>).detail;
+        if (!tag || !tag.key) return;
+        setComposerTags((prev) => (prev.some((t) => t.key === tag.key) ? prev : [...prev, tag]));
+        focusComposerTextarea();
+      };
+      const onInsertReview = (ev: Event) => {
+        const txt = (ev as CustomEvent<{ text?: string }>).detail?.text;
+        if (!txt) return;
+        setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${txt}` : txt));
+        focusComposerTextarea();
+      };
+      window.addEventListener("duet:attach-context-tag", onAttachTag);
+      window.addEventListener("duet:insert-composer-text", onInsertReview);
+      onCleanup(() => {
+        window.removeEventListener("duet:attach-context-tag", onAttachTag);
+        window.removeEventListener("duet:insert-composer-text", onInsertReview);
+      });
+    },
+  );
 
   const clearFindMarks = () => {
     if (
@@ -1408,6 +1553,72 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (list.length <= lim) return list;
     return list.slice(list.length - lim);
   });
+
+  // Paint persistent reader highlights using CSS Custom Highlight API (zero Solid DOM mutation)
+  createEffect(
+    () => [threadHighlights(), displayedSteps(), props.overviewMode] as const,
+    ([hlList, _visible, overview]) => {
+      if (overview || !streamRef || hlList.length === 0) {
+        userHighlightOwners.delete(highlightOwnerToken);
+        syncUserHighlightsCss();
+        return;
+      }
+      const raf = requestAnimationFrame(() => {
+        if (!streamRef) return;
+        const ranges: Range[] = [];
+        for (const hl of hlList) {
+          const escapedId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(hl.stepId)
+              : hl.stepId.replace(/["\\]/g, "\\$&");
+          const scope =
+            (streamRef.querySelector(`[data-turn-id="${escapedId}"]`) as HTMLElement | null) ??
+            streamRef;
+          const needle = hl.text.toLowerCase();
+          if (needle.length < 3) continue;
+          const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+          let node: Node | null;
+          let matched = false;
+          while ((node = walker.nextNode())) {
+            const val = node.nodeValue;
+            if (!val || val.length < 3) continue;
+            const pos = val.toLowerCase().indexOf(needle);
+            if (pos >= 0) {
+              const r = document.createRange();
+              r.setStart(node, pos);
+              r.setEnd(node, Math.min(val.length, pos + hl.text.length));
+              ranges.push(r);
+              matched = true;
+              break;
+            }
+          }
+          // Cross-node fallback: match first 28 chars of normalized highlight if it spanned inline formatting
+          if (!matched && needle.length > 18) {
+            const prefix = needle.slice(0, 28);
+            const w2 = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+            let n2: Node | null;
+            while ((n2 = w2.nextNode())) {
+              const val = n2.nodeValue;
+              if (!val) continue;
+              const pos = val.toLowerCase().indexOf(prefix);
+              if (pos >= 0) {
+                const r = document.createRange();
+                r.setStart(n2, pos);
+                r.setEnd(n2, Math.min(val.length, pos + prefix.length));
+                ranges.push(r);
+                break;
+              }
+            }
+          }
+        }
+        userHighlightOwners.set(highlightOwnerToken, ranges);
+        syncUserHighlightsCss();
+      });
+      onCleanup(() => {
+        cancelAnimationFrame(raf);
+      });
+    },
+  );
 
   const totalStepCount = () => Math.max(steps().length, props.detail.total_steps ?? steps().length);
   const serverEarlierCount = () =>
@@ -2975,9 +3186,11 @@ export function ThreadPane(props: ThreadPaneProps) {
       setSelectionPop(null);
       return;
     }
-    const x = Math.max(12, Math.min(window.innerWidth - 280, rect.left + rect.width / 2 - 120));
+    const x = Math.max(12, Math.min(window.innerWidth - 330, rect.left + rect.width / 2 - 145));
     const y = Math.max(12, rect.top - 42);
-    setSelectionPop({ text: text.slice(0, 2400), x, y });
+    const turnNode = el.closest("[data-turn-id]") as HTMLElement | null;
+    const stepId = turnNode?.getAttribute("data-turn-id") || steps()[steps().length - 1]?.step_id || "";
+    setSelectionPop({ text: text.slice(0, 2400), stepId, x, y });
   };
 
   // Sync composer stash across columns/tabs
@@ -3156,8 +3369,34 @@ export function ThreadPane(props: ThreadPaneProps) {
         if (outlineOpen()) setOutlineOpen(false);
         if (moreMenuOpen()) setMoreMenuOpen(false);
         if (settleOpen()) setSettleOpen(false);
-        if (selectionPop()) setSelectionPop(null);
+        if (selectionPop()) {
+          setSelectionPop(null);
+          setSelCommentMode(false);
+          setSelCommentDraft("");
+        }
         props.onFocus();
+      }}
+      onKeyDown={(e) => {
+        // Type-anywhere focus redirect: typing a printable character in a focused thread pane jumps into the composer
+        if (
+          !props.focused ||
+          e.defaultPrevented ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.altKey ||
+          e.key.length !== 1
+        ) {
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.isContentEditable ||
+            target.closest("input, textarea, select, [role='dialog'], .glass-menu, .tp-find-bar, .selection-popover"))
+        ) {
+          return;
+        }
+        focusComposerTextarea();
       }}
     >
       {/* Sleek single-line T3-style header: status dot + title + minimal hover-revealed actions */}
@@ -3444,6 +3683,24 @@ export function ThreadPane(props: ThreadPaneProps) {
               <span>{run().worktree_branch}</span>
             </span>
           </Show>
+          <Show when={(props.livePorts?.length ?? 0) > 0 && props.onOpenPreviewUrl}>
+            <For each={(props.livePorts ?? []).slice(0, 2)} keyed={(p) => p.port}>
+              {(p) => (
+                <button
+                  type="button"
+                  class="tp-tag tp-port-pill"
+                  title={`Open live dev server ${p().url}${p().label ? ` (${p().label})` : ""} in Preview`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onOpenPreviewUrl?.(p().url);
+                  }}
+                >
+                  <span class="tp-port-dot" aria-hidden="true" />
+                  <span>:{p().port}</span>
+                </button>
+              )}
+            </For>
+          </Show>
           <Show
             when={
               (props.threadBudgetMicros ?? 0) > 0 &&
@@ -3522,24 +3779,44 @@ export function ThreadPane(props: ThreadPaneProps) {
                 Keep
               </button>
             </Show>
-            <Show when={outlineOpen() && steps().length >= 2}>
+            <Show when={outlineOpen() && hasOutlineContent()}>
               <div class="menu-anchor">
                 <div
                   class="glass-menu turns-outline-popover"
                   onMouseDown={(e) => e.stopPropagation()}
                 >
                   <div class="ws-menu-head">
-                    <span class="menu-section-label">Jump to Turn</span>
+                    <span class="menu-section-label">
+                      {totalOutlineHeadings() > 0 ? "Contents & Turns" : "Jump to Turn"}
+                    </span>
                     <div style="display:flex;align-items:center;gap:4px;">
                       <Show when={bookmarkedTurns().length > 0}>
                         <button
                           type="button"
-                          class={`mini-btn ${outlineBookmarkedOnly() ? "active" : ""}`}
+                          class={`mini-btn ${outlineTab() === "bookmarks" || outlineBookmarkedOnly() ? "active" : ""}`}
                           title="Filter to bookmarked turns only"
-                          onClick={() => setOutlineBookmarkedOnly((v) => !v)}
+                          onClick={() => {
+                            const next = outlineTab() === "bookmarks" ? "all" : "bookmarks";
+                            setOutlineTab(next);
+                            setOutlineBookmarkedOnly(next === "bookmarks");
+                          }}
                         >
                           <IconStar size={10} filled />
                           <span>{bookmarkedTurns().length}</span>
+                        </button>
+                      </Show>
+                      <Show when={threadHighlights().length > 0}>
+                        <button
+                          type="button"
+                          class={`mini-btn ${outlineTab() === "highlights" ? "active" : ""}`}
+                          title="View saved passage highlights"
+                          onClick={() => {
+                            const next = outlineTab() === "highlights" ? "all" : "highlights";
+                            setOutlineTab(next);
+                            setOutlineBookmarkedOnly(false);
+                          }}
+                        >
+                          <span>✎ {threadHighlights().length}</span>
                         </button>
                       </Show>
                       <button
@@ -3556,41 +3833,100 @@ export function ThreadPane(props: ThreadPaneProps) {
                     </div>
                   </div>
                   <div class="menu-list">
-                    <For
-                      each={
-                        outlineBookmarkedOnly()
-                          ? steps().filter((s) => isTurnBookmarked(s.step_id))
-                          : steps()
+                    <Show
+                      when={outlineTab() !== "highlights"}
+                      fallback={
+                        <For each={threadHighlights()} keyed={(h) => h.id}>
+                          {(hl) => (
+                            <div class="outline-hl-row">
+                              <button
+                                type="button"
+                                class="menu-row outline-hl-jump"
+                                onClick={() => {
+                                  setOutlineOpen(false);
+                                  scrollToTurn(hl().stepId);
+                                }}
+                              >
+                                <span class="outline-hl-dot" aria-hidden="true" />
+                                <span class="menu-row-label">“{hl().text.slice(0, 72)}”</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="outline-hl-del"
+                                title="Remove highlight"
+                                aria-label="Remove highlight"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const next = removeThreadHighlight(run().id, hl().id);
+                                  setThreadHighlights(next);
+                                  if (next.length === 0) setOutlineTab("all");
+                                }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
+                        </For>
                       }
-                      keyed={(s) => s.step_id}
                     >
-                      {(st, idx) => {
-                        const label = () => {
-                          const raw = idx() === 0 ? run().prompt : st().prompt;
-                          const clean = cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`);
-                          return clean.slice(0, 48) || `Turn ${idx() + 1}`;
-                        };
-                        return (
-                          <button
-                            type="button"
-                            class="menu-row"
-                            onClick={() => {
-                              setOutlineOpen(false);
-                              scrollToTurn(st().step_id);
-                            }}
-                          >
-                            <Show when={isTurnBookmarked(st().step_id)}>
-                              <span class="outline-star" title="Bookmarked">
-                                <IconStar size={10} filled />
-                              </span>
-                            </Show>
-                            <span class={statusDotClass(st().status)} />
-                            <span class="turn-outline-idx">#{idx() + 1}</span>
-                            <span class="menu-row-label">{label()}</span>
-                          </button>
-                        );
-                      }}
-                    </For>
+                      <For
+                        each={
+                          outlineTab() === "bookmarks" || outlineBookmarkedOnly()
+                            ? steps().filter((s) => isTurnBookmarked(s.step_id))
+                            : steps()
+                        }
+                        keyed={(s) => s.step_id}
+                      >
+                        {(st, idx) => {
+                          const label = () => {
+                            const raw = idx() === 0 ? run().prompt : st().prompt;
+                            const clean = cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`);
+                            return clean.slice(0, 48) || `Turn ${idx() + 1}`;
+                          };
+                          const headings = () => stepHeadingsById().get(st().step_id) ?? [];
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                class="menu-row"
+                                onClick={() => {
+                                  setOutlineOpen(false);
+                                  scrollToTurn(st().step_id);
+                                }}
+                              >
+                                <Show when={isTurnBookmarked(st().step_id)}>
+                                  <span class="outline-star" title="Bookmarked">
+                                    <IconStar size={10} filled />
+                                  </span>
+                                </Show>
+                                <span class={statusDotClass(st().status)} />
+                                <span class="turn-outline-idx">#{idx() + 1}</span>
+                                <span class="menu-row-label">{label()}</span>
+                              </button>
+                              <Show when={headings().length > 0 && outlineTab() === "all"}>
+                                <For each={headings()} keyed={(h) => h.ordinal}>
+                                  {(hd) => (
+                                    <button
+                                      type="button"
+                                      class={`menu-row outline-heading-row level-${hd().level}`}
+                                      onClick={() => {
+                                        setOutlineOpen(false);
+                                        scrollToHeading(st().step_id, hd().ordinal);
+                                      }}
+                                    >
+                                      <span class="outline-heading-bullet" aria-hidden="true">
+                                        {hd().level === 2 ? "§" : "·"}
+                                      </span>
+                                      <span class="menu-row-label">{hd().text}</span>
+                                    </button>
+                                  )}
+                                </For>
+                              </Show>
+                            </>
+                          );
+                        }}
+                      </For>
+                    </Show>
                   </div>
                 </div>
               </div>
@@ -3622,6 +3958,28 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }}
               >
                 ■ Stop
+              </button>
+            </Show>
+
+            <Show when={hasOutlineContent() && (readerMode() || totalOutlineHeadings() >= 2 || threadHighlights().length > 0)}>
+              <button
+                type="button"
+                class={`icon-btn outline-toc-btn ${outlineOpen() ? "active" : ""}`}
+                title="Table of contents, turns & highlights"
+                aria-label="Open table of contents"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOutlineOpen((v) => !v);
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
               </button>
             </Show>
 
@@ -3887,7 +4245,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       <kbd>{formatChord(props.keybinds?.toggleThreadInfo || "Alt+I")}</kbd>
                     </button>
                   </Show>
-                  <Show when={steps().length >= 2}>
+                  <Show when={hasOutlineContent()}>
                     <button
                       type="button"
                       class="menu-row"
@@ -3897,7 +4255,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                       }}
                     >
                       <span class="menu-glyph">↕</span>
-                      <span class="menu-row-label">Jump to turn ({steps().length})</span>
+                      <span class="menu-row-label">
+                        {totalOutlineHeadings() > 0
+                          ? `Contents & turns (${steps().length}t · ${totalOutlineHeadings()}§)`
+                          : `Jump to turn (${steps().length})`}
+                      </span>
                     </button>
                   </Show>
                   <Show when={threadUsage().totalTok > 0}>
@@ -5053,6 +5415,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                         return extractProposedPlan(out);
                       });
                       const renderRichBlock = (getTxt: () => string) => (
+                        <PaneErrorBoundary label="Message" compact>
                         <RichText
                           text={getTxt()}
                           mono={step().kind === "shell"}
@@ -5092,6 +5455,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                             ).catch(() => {});
                           }}
                         />
+                        </PaneErrorBoundary>
                       );
                       return (
                     <div class="turn-output-wrap">
@@ -5214,8 +5578,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                             >
                               <span>
                                 {speakingTurnId() === step().step_id && ttsState().active
-                                  ? "■ Stop"
-                                  : "🔊 Listen"}
+                                  ? "Stop"
+                                  : "Listen"}
                               </span>
                             </button>
                           </Show>
@@ -5721,6 +6085,90 @@ export function ThreadPane(props: ThreadPaneProps) {
           {/* Historical unpinned subagents live cleanly in Thread Info (Alt+I) */}
         </div>
         </div>
+
+        {/* Scrubbable Right-Edge Timeline Minimap (visible for multi-turn threads) */}
+        <Show when={steps().length >= 2}>
+          <div
+            class={`timeline-minimap ${minimapScrubbing() ? "is-scrubbing" : ""}`}
+            role="navigation"
+            aria-label="Thread turn minimap"
+            onMouseLeave={() => {
+              if (!minimapScrubbing()) setMinimapHover(null);
+            }}
+            onPointerUp={() => setMinimapScrubbing(false)}
+            onPointerCancel={() => setMinimapScrubbing(false)}
+          >
+            <For each={steps()} keyed={(s) => s.step_id}>
+              {(st, idx) => {
+                const isBm = () => isTurnBookmarked(st().step_id);
+                const hlCount = () =>
+                  threadHighlights().filter((h) => h.stepId === st().step_id).length;
+                const turnLabel = () => {
+                  const raw = idx() === 0 ? run().prompt : st().prompt;
+                  return cleanPromptText(raw || "", st().title || `Turn ${idx() + 1}`).slice(0, 72);
+                };
+                const yPct = () => {
+                  const total = Math.max(1, steps().length - 1);
+                  return Math.round((idx() / total) * 100);
+                };
+                const activateHover = () =>
+                  setMinimapHover({
+                    stepId: st().step_id,
+                    idx: idx() + 1,
+                    title: turnLabel(),
+                    yPct: yPct(),
+                    bookmarked: isBm(),
+                    hlCount: hlCount(),
+                    status: st().status,
+                  });
+                return (
+                  <button
+                    type="button"
+                    class={`timeline-minimap-tick ${isBm() ? "is-bm" : ""} ${hlCount() > 0 ? "is-hl" : ""} ${st().status === "running" ? "is-live" : ""} ${st().status === "failed" ? "is-err" : ""}`}
+                    aria-label={`Jump to turn ${idx() + 1}: ${turnLabel()}`}
+                    onMouseEnter={() => {
+                      activateHover();
+                      if (minimapScrubbing()) scrollToTurn(st().step_id);
+                    }}
+                    onFocus={activateHover}
+                    onBlur={() => setMinimapHover(null)}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setMinimapScrubbing(true);
+                      activateHover();
+                      scrollToTurn(st().step_id);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      scrollToTurn(st().step_id);
+                    }}
+                  >
+                    <span class="timeline-minimap-bar" />
+                  </button>
+                );
+              }}
+            </For>
+            <Show when={minimapHover()}>
+              {(hv) => (
+                <div
+                  class="timeline-minimap-pop"
+                  style={{ top: `clamp(8px, ${hv().yPct}%, calc(100% - 76px))` }}
+                >
+                  <div class="timeline-minimap-pop-head">
+                    <span>Turn #{hv().idx} of {steps().length}</span>
+                    <Show when={hv().bookmarked}>
+                      <span class="mm-badge bm">★</span>
+                    </Show>
+                    <Show when={hv().hlCount > 0}>
+                      <span class="mm-badge hl">{hv().hlCount} hl</span>
+                    </Show>
+                  </div>
+                  <div class="timeline-minimap-pop-title">{hv().title}</div>
+                </div>
+              )}
+            </Show>
+          </div>
+        </Show>
 
         {/* Jump-to-bottom pill anchored cleanly inside stream shell (always above Tasks & Composer) */}
         <Show when={!stickBottom()}>
@@ -6685,16 +7133,86 @@ export function ThreadPane(props: ThreadPaneProps) {
             </button>
             <button
               type="button"
+              title="Highlight and save this passage in this thread"
+              onClick={() => {
+                const { text, stepId } = pop();
+                const next = addThreadHighlight(run().id, stepId, text);
+                setThreadHighlights(next);
+                setSelectionPop(null);
+                setSelCommentMode(false);
+                window.getSelection()?.removeAllRanges();
+                props.onNotify?.("Passage highlighted");
+              }}
+            >
+              Highlight
+            </button>
+            <button
+              type="button"
+              title="Highlight passage and attach an inline review comment to composer"
+              onClick={() => {
+                setSelCommentMode((v) => !v);
+                setSelCommentDraft("");
+              }}
+            >
+              Comment
+            </button>
+            <button
+              type="button"
               title="Read selected text aloud"
               onClick={() => {
                 const excerpt = pop().text;
                 setSelectionPop(null);
+                setSelCommentMode(false);
                 window.getSelection()?.removeAllRanges();
                 speakTextRich(excerpt);
               }}
             >
-              Read from here
+              Read
             </button>
+            <Show when={selCommentMode()}>
+              <form
+                class="selection-comment-form"
+                onMouseDown={(e) => e.stopPropagation()}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const note = selCommentDraft().trim();
+                  if (!note) return;
+                  const { text, stepId } = pop();
+                  const next = addThreadHighlight(run().id, stepId, text);
+                  setThreadHighlights(next);
+                  const cleanQuote = text.replace(/\s+/g, " ").trim().slice(0, 220);
+                  const formatted = `> "${cleanQuote}"\n\nReview comment: ${note}\n\n`;
+                  setComposerText((prev) =>
+                    prev.trim() ? `${prev.trimEnd()}\n\n${formatted}` : formatted,
+                  );
+                  setSelectionPop(null);
+                  setSelCommentMode(false);
+                  setSelCommentDraft("");
+                  window.getSelection()?.removeAllRanges();
+                  focusComposerTextarea();
+                }}
+              >
+                <input
+                  type="text"
+                  class="selection-comment-input"
+                  spellcheck={isSpellCheckEnabled()}
+                  placeholder="Add note on this passage… (Enter)"
+                  value={selCommentDraft()}
+                  onInput={(e) => setSelCommentDraft(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Escape") {
+                      setSelCommentMode(false);
+                      setSelCommentDraft("");
+                    }
+                  }}
+                  ref={(el) => queueMicrotask(() => el.focus())}
+                />
+                <button type="submit" class="selection-comment-add">
+                  Add
+                </button>
+              </form>
+            </Show>
           </div>
         )}
       </Show>

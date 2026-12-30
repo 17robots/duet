@@ -170,7 +170,16 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
 
   return {
     // Health, Bootstrap, Providers, Workflows
-    health: () => get<{ ok: boolean; service: string; boot_id?: number }>("/api/health"),
+    health: () =>
+      get<{
+        ok: boolean;
+        service: string;
+        boot_id?: number;
+        host_id?: string;
+        keep_awake_active?: boolean;
+        spellcheck_dict_available?: boolean;
+        spellcheck_hint?: string;
+      }>("/api/health"),
     bootstrap: () => get<BootstrapResponse>("/api/bootstrap"),
     providers: () => get<ProviderStatus[]>("/api/providers"),
     providerUpsert: (payload: {
@@ -460,7 +469,7 @@ export function createCoreApi(request: CoreTransport, opts?: CoreApiOptions) {
       post<{ ok: boolean; run_id: string }>("/api/thread-groups", {
         id: payload.id || "",
         name: payload.name,
-        icon: payload.icon || "📁",
+        icon: payload.icon || "",
         color: payload.color || "#6366f1",
         tint: payload.tint ?? false,
       }),

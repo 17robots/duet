@@ -173,7 +173,7 @@ export function CommandPaletteModal({
                 style={s.row}
               >
                 <Text style={s.rowTitle} numberOfLines={1}>
-                  {run.thread_kind === "side" ? "↳ " : run.pinned ? "📌 " : ""}
+                  {run.thread_kind === "side" ? "↳ " : run.pinned ? "Pin · " : ""}
                   {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                 </Text>
                 <Text style={s.rowSub} numberOfLines={1}>
@@ -244,7 +244,7 @@ export function CommandPaletteModal({
               >
                 <View style={{ flex: 1 }}>
                   <Text style={s.rowTitle} numberOfLines={1}>
-                    {run.pinned ? "📌 " : ""}
+                    {run.pinned ? "Pin · " : ""}
                     {(run.title || "").trim() || cleanSnippet(run.prompt).slice(0, 50) || "Untitled"}
                   </Text>
                   <Text style={s.rowSub} numberOfLines={1}>

@@ -676,7 +676,7 @@ export const ThreadOverflowSheets = memo(
                   {ttsSupported && onSpeakTurn && (
                     <SheetActionRow
                       variant="list"
-                      label={turnActionsTarget.speaking ? "Stop Reading ■" : "Read Aloud 🔊"}
+                      label={turnActionsTarget.speaking ? "Stop Reading" : "Read Aloud"}
                       onPress={() =>
                         runTurnAction(() =>
                           onSpeakTurn(turnActionsTarget.step.step_id, turnActionsTarget.text),

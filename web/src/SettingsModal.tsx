@@ -20,6 +20,7 @@ import {
 import { SettingsSchedulesTab } from "./SettingsSchedulesTab";
 const WorkflowEditor = lazy(() => import("./WorkflowEditor"), { export: "WorkflowEditor" });
 import { playDoneChime } from "./sound";
+import { isSpellCheckEnabled } from "./spellcheck";
 import {
   type PromptSnippet,
   deletePromptSnippet,
@@ -55,6 +56,7 @@ import {
   type AppearancePrefs,
   THEMES,
   THREAD_FONT_PRESETS,
+  type ThemeId,
   type ThreadLineHeightMode,
   isLightThemeId,
 } from "./themes";
@@ -259,6 +261,20 @@ export function SettingsModal(props: SettingsModalProps) {
   const [settingsScope, setSettingsScope] = createSignal<string>("global");
   const [scopeRepoConfig, setScopeRepoConfig] = createSignal<RepoDuetConfig | null>(null);
   const [detectedEditors, setDetectedEditors] = createSignal<ExternalEditorItem[]>([]);
+  const [spellcheckDictHint, setSpellcheckDictHint] = createSignal<string>("");
+
+  createEffect(
+    () => props.open,
+    (isOpen) => {
+      if (!isOpen) return;
+      void api
+        .health()
+        .then((h) => {
+          setSpellcheckDictHint(h.spellcheck_dict_available === false ? h.spellcheck_hint || "" : "");
+        })
+        .catch(() => {});
+    },
+  );
 
   const matchingSearchEntries = createMemo(() => {
     const q = settingsQuery().trim().toLowerCase();
@@ -1478,6 +1494,21 @@ export function SettingsModal(props: SettingsModalProps) {
                       }
                     />
                     <SettingsToggleRow
+                      title="Spell Check"
+                      description="Enable native OS/browser spell checking and quick typo fixes in the composer and prose editors (code blocks stay unchecked)."
+                      checked={props.appearance.spellcheck !== false}
+                      onChange={() =>
+                        props.onUpdateAppearance({
+                          spellcheck: props.appearance.spellcheck === false,
+                        })
+                      }
+                    />
+                    <Show when={props.appearance.spellcheck !== false && spellcheckDictHint()}>
+                      <div class="settings-prov-detail" style="margin:-4px 0 8px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2, var(--surface));font-size:11px;">
+                        OS dictionary not detected — built-in quick-fix bar is active. {spellcheckDictHint()}
+                      </div>
+                    </Show>
+                    <SettingsToggleRow
                       title="Collapse Older Turns"
                       description="Fold earlier completed turns into 1-line summaries so long threads read like an outline (click any turn to expand)."
                       checked={Boolean(props.appearance.autoCollapseOldTurns)}
@@ -1655,6 +1686,7 @@ export function SettingsModal(props: SettingsModalProps) {
                     <textarea
                       class="sys-prompt-textarea"
                       rows={4}
+                      spellcheck={isSpellCheckEnabled()}
                       placeholder="e.g. Keep responses ultra-concise. Always run deck run check before committing. Prefer explicit types over implicit conversions."
                       value={globalPromptDraft()}
                       onInput={(e) => {
@@ -1837,14 +1869,84 @@ export function SettingsModal(props: SettingsModalProps) {
                                 appearanceMode: "light",
                                 theme: isLightThemeId(props.appearance.theme)
                                   ? props.appearance.theme
-                                  : "paper",
+                                  : props.appearance.preferredLightTheme || "paper",
                               }
                             : id === "dark" && isLightThemeId(props.appearance.theme)
-                              ? { appearanceMode: "dark", theme: "codex" }
+                              ? {
+                                  appearanceMode: "dark",
+                                  theme: props.appearance.preferredDarkTheme || "codex",
+                                }
                               : { appearanceMode: id },
                         )
                       }
                     />
+                    <Show when={props.appearance.appearanceMode === "system"}>
+                      <SettingsOptRow
+                        title="System Day / Night Pair"
+                        description="Themes used automatically when your OS switches between light and dark mode."
+                      >
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+                          <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--text-muted);">
+                            <span>Day</span>
+                            <select
+                              class="settings-select"
+                              aria-label="Preferred light theme"
+                              value={
+                                props.appearance.preferredLightTheme ||
+                                (isLightThemeId(props.appearance.theme)
+                                  ? props.appearance.theme
+                                  : "paper")
+                              }
+                              onChange={(e) =>
+                                props.onUpdateAppearance({
+                                  preferredLightTheme: e.currentTarget.value as ThemeId,
+                                })
+                              }
+                            >
+                              <For each={THEMES.filter((t) => t.mode === "light")} keyed={(t) => t.id}>
+                                {(t) => <option value={t().id}>{t().name}</option>}
+                              </For>
+                            </select>
+                          </label>
+                          <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--text-muted);">
+                            <span>Night</span>
+                            <select
+                              class="settings-select"
+                              aria-label="Preferred dark theme"
+                              value={
+                                props.appearance.preferredDarkTheme ||
+                                (!isLightThemeId(props.appearance.theme)
+                                  ? props.appearance.theme
+                                  : "codex")
+                              }
+                              onChange={(e) =>
+                                props.onUpdateAppearance({
+                                  preferredDarkTheme: e.currentTarget.value as ThemeId,
+                                })
+                              }
+                            >
+                              <For each={THEMES.filter((t) => t.mode === "dark")} keyed={(t) => t.id}>
+                                {(t) => <option value={t().id}>{t().name}</option>}
+                              </For>
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            title="Pair Warm Sepia (day) with Warm Charcoal (night)"
+                            onClick={() =>
+                              props.onUpdateAppearance({
+                                appearanceMode: "system",
+                                preferredLightTheme: "sepia",
+                                preferredDarkTheme: "warm-charcoal",
+                              })
+                            }
+                          >
+                            Warm Pair
+                          </button>
+                        </div>
+                      </SettingsOptRow>
+                    </Show>
                     <SettingsToggleRow
                       title="Reader Mode"
                       description={
@@ -1995,10 +2097,19 @@ export function SettingsModal(props: SettingsModalProps) {
                             type="button"
                             class={`theme-card ${active() ? "active" : ""}`}
                             onClick={() =>
-                              props.onUpdateAppearance({
-                                theme: th().id,
-                                appearanceMode: th().mode,
-                              })
+                              props.onUpdateAppearance(
+                                th().mode === "light"
+                                  ? {
+                                      theme: th().id,
+                                      appearanceMode: "light",
+                                      preferredLightTheme: th().id,
+                                    }
+                                  : {
+                                      theme: th().id,
+                                      appearanceMode: "dark",
+                                      preferredDarkTheme: th().id,
+                                    },
+                              )
                             }
                           >
                             <div
@@ -2644,7 +2755,7 @@ export function SettingsModal(props: SettingsModalProps) {
                                         class="ws-slim-input ws-meta-emoji-input"
                                         type="text"
                                         maxlength={4}
-                                        placeholder="✨"
+                                        placeholder="•"
                                         value={meta()?.icon ?? ""}
                                         onChange={(e) =>
                                           updateProjectMeta(ws(), { icon: e.currentTarget.value.trim() })
@@ -2829,6 +2940,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       <textarea
                         class="settings-path-input prompt-lib-ta"
                         rows={3}
+                        spellcheck={isSpellCheckEnabled()}
                         placeholder="Prompt template body…"
                         value={snipBody()}
                         onInput={(e) => setSnipBody(e.currentTarget.value)}
@@ -2974,6 +3086,7 @@ export function SettingsModal(props: SettingsModalProps) {
                       <textarea
                         class="settings-path-input knowledge-editor"
                         rows={7}
+                        spellcheck={isSpellCheckEnabled()}
                         disabled={knowledgeLoading()}
                         placeholder={
                           knowledgeTab() === "memory"

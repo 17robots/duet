@@ -814,7 +814,7 @@ export const TurnRow = memo(function TurnRow({
                           { color: open ? theme.accent : theme.textSoft },
                         ]}
                       >
-                        📋 {chip.label} {open ? "▾" : "▸"}
+                        {chip.label} {open ? "▾" : "▸"}
                       </Text>
                     </Pressable>
                   );
@@ -836,7 +836,7 @@ export const TurnRow = memo(function TurnRow({
                       }}
                     >
                       <Text style={[styles.userCtxChipTxt, { color: theme.textSoft }]} numberOfLines={1}>
-                        📎 {chip.name}
+                        {chip.name}
                         {chip.size ? ` (${chip.size})` : ""}
                       </Text>
                     </Pressable>
@@ -1154,7 +1154,7 @@ export const TurnRow = memo(function TurnRow({
                     { color: speakingAssistant ? theme.accent : theme.textMuted },
                   ]}
                 >
-                  {speakingAssistant ? "■ Stop" : "🔊"}
+                  {speakingAssistant ? "Stop" : "Listen"}
                 </Text>
               </Pressable>
             )}

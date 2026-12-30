@@ -1342,7 +1342,7 @@ export function ControlsModal({
           >
             <SettingsNavRow
               first
-              glyph="⚡"
+              glyph="→"
               label="Workflows & Schedules"
               sub="Run routines & manage triggers"
               badge={activeScheduleCount > 0 ? `${activeScheduleCount} active` : undefined}
@@ -1361,13 +1361,13 @@ export function ControlsModal({
               onPress={() => setActiveTab("connections")}
             />
             <SettingsNavRow
-              glyph="⚿"
+              glyph="K"
               label="Secrets Vault"
               sub="Encrypted API keys & environment secrets"
               onPress={() => setActiveTab("vault")}
             />
             <SettingsNavRow
-              glyph="⚙"
+              glyph="·"
               label="Budgets, VCS & Broadcast"
               sub="Spend caps, git/jj, global prompt & audit log"
               badge={activeAllowlistCount > 0 ? `${activeAllowlistCount}` : undefined}

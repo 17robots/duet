@@ -10,8 +10,54 @@
     <title>duet</title>
     <style>
       html, body, #app { margin: 0; padding: 0; height: 100%; overflow: hidden; }
-      html { background: #0c0c0d; }
-      body, #app { background: inherit; }
+      html { background: #0c0c0d; color: #f2f2f3; }
+      body, #app { background: inherit; color: inherit; }
+      #duet-boot-shell {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: inherit;
+        color: inherit;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+        user-select: none;
+        pointer-events: none;
+      }
+      #duet-boot-mark {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 16px;
+        letter-spacing: -0.04em;
+        background: color-mix(in srgb, currentColor 7%, transparent);
+        border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+        opacity: 0.72;
+        animation: duet-boot-breathe 2.2s ease-in-out infinite;
+      }
+      #duet-boot-status {
+        font-size: 12px;
+        opacity: 0;
+        letter-spacing: 0.01em;
+        animation: duet-boot-delay 400ms ease forwards 1.4s;
+      }
+      @keyframes duet-boot-breathe {
+        0%, 100% { opacity: 0.52; transform: scale(0.985); }
+        50% { opacity: 0.85; transform: scale(1); }
+      }
+      @keyframes duet-boot-delay {
+        from { opacity: 0; }
+        to { opacity: 0.55; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #duet-boot-mark { animation: none; opacity: 0.75; }
+      }
     </style>
     <script>
       !(function () {
@@ -31,20 +77,22 @@
           var prefs = raw ? JSON.parse(raw) : {};
           var theme = prefs && bgByTheme[prefs.theme] ? prefs.theme : "codex";
           var isLightId = function (t) { return t === "paper" || t === "sepia"; };
+          var prefLight = prefs && bgByTheme[prefs.preferredLightTheme] && isLightId(prefs.preferredLightTheme)
+            ? prefs.preferredLightTheme
+            : "paper";
+          var prefDark = prefs && bgByTheme[prefs.preferredDarkTheme] && !isLightId(prefs.preferredDarkTheme)
+            ? prefs.preferredDarkTheme
+            : "codex";
           var mode = prefs && prefs.appearanceMode;
           if (mode === "light") {
-            if (!isLightId(theme)) theme = "paper";
+            if (!isLightId(theme)) theme = prefLight;
           } else if (mode === "dark") {
-            if (isLightId(theme)) theme = "codex";
+            if (isLightId(theme)) theme = prefDark;
           } else if (mode === "system") {
             var sysLight =
               typeof window.matchMedia === "function" &&
               window.matchMedia("(prefers-color-scheme: light)").matches;
-            if (sysLight) {
-              if (!isLightId(theme)) theme = "paper";
-            } else if (isLightId(theme)) {
-              theme = "codex";
-            }
+            theme = sysLight ? (isLightId(theme) ? theme : prefLight) : (!isLightId(theme) ? theme : prefDark);
           }
           var bg = bgByTheme[theme];
           var isLight = isLightId(theme);
@@ -64,6 +112,7 @@
           if (prefs && prefs.columnGaps) r.setAttribute("data-gaps", prefs.columnGaps);
           if (prefs && prefs.readingWidth) r.setAttribute("data-reading-width", prefs.readingWidth);
           r.style.backgroundColor = bg;
+          r.style.color = isLight ? "#1a1816" : "#eceae6";
           r.style.colorScheme = isLight ? "light" : "dark";
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute("content", bg);
@@ -111,7 +160,12 @@
     </script>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div id="duet-boot-shell" aria-label="Loading Duet">
+        <div id="duet-boot-mark" aria-hidden="true">d</div>
+        <div id="duet-boot-status" role="status">Starting Duet…</div>
+      </div>
+    </div>
     <script type="module" src="/src/index.tsx"></script>
   </body>
 </html>

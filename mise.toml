@@ -1,8 +1,8 @@
 # Pin the core toolchain for duet (Dyn, DCF, Deck, Bun).
 [tools]
 bun = "1.4.5"
-"github:17robots/dcf" = "0.18.15"
-"github:17robots/deck" = "0.3.23"
+"github:17robots/dcf" = "0.18.16"
+"github:17robots/deck" = "0.3.24"
 
 [tools."github:17robots/dyn"]
 version = "0.1.0-preview.100"

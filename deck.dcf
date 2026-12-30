@@ -83,7 +83,10 @@ recipes {
 
   "build-web" {
     doc = "Build Solid 2.0 frontend bundle into web/dist"
-    sh = "cd web && {{bun}} run build"
+    sh = """
+      cd web && {{bun}} run build
+      cd .. && node scripts/check-eager-chunks.mjs web/dist
+    """
   }
 
   "build-bin" {

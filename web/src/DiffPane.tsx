@@ -22,6 +22,11 @@ import {
   windowDiffRows,
 } from "./PrShared";
 import { safeHttpUrl } from "./urlSafety";
+import {
+  diffHighlightWorkerVersion,
+  isDiffWorkerPoolAvailable,
+  lookupOrQueueDiffHighlight,
+} from "./diffHighlightPool";
 import type {
   ColumnWidthPreset,
   ConflictRadarResponse,
@@ -113,10 +118,18 @@ function escapeHtml(raw: string): string {
 
 function highlightTextHtml(text: string, lang: string, hlReady: boolean): string {
   if (!text) return "";
-  if (hlReady && cachedHl && lang && text.length <= 2000) {
-    void cachedHl.highlighterGrammarVersion();
-    const out = cachedHl.highlightLine(text, lang);
-    if (out) return out;
+  if (lang && text.length <= 2000) {
+    // Prefer off-main-thread Web Worker syntax-highlighting pool for jank-free scrolling on large diffs
+    if (isDiffWorkerPoolAvailable()) {
+      void diffHighlightWorkerVersion();
+      const workerHtml = lookupOrQueueDiffHighlight(text, lang);
+      return workerHtml !== null ? workerHtml : escapeHtml(text);
+    }
+    if (hlReady && cachedHl) {
+      void cachedHl.highlighterGrammarVersion();
+      const out = cachedHl.highlightLine(text, lang);
+      if (out) return out;
+    }
   }
   return escapeHtml(text);
 }
@@ -2254,7 +2267,7 @@ export function DiffPane(props: DiffPaneProps) {
                       void runBranchAction("switch", localName);
                     }}
                   >
-                    ☁ {rb()}
+                    {rb()}
                   </button>
                 )}
               </For>

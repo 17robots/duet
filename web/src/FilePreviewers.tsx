@@ -472,7 +472,7 @@ function MediaPreview(props: { dir: string; path: string; kind: "video" | "audio
               when={props.kind === "video"}
               fallback={
                 <div style="display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px 28px;border:1px solid var(--border);border-radius:10px;background:var(--surface-elevated);max-width:520px;width:100%;">
-                  <div style="font-size:28px;opacity:0.85;">♫</div>
+                  <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:var(--text-muted);padding:4px 10px;border:1px solid var(--border);border-radius:999px;">Audio</div>
                   <div style="font-size:13px;font-weight:500;text-align:center;word-break:break-all;">
                     {baseName(props.path)}
                   </div>
@@ -1052,7 +1052,7 @@ function ArchivePreview(props: { dir: string; path: string }) {
                   }}
                   style={`display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:6px 12px;border:0;border-bottom:1px solid var(--border);background:transparent;cursor:${item.is_dir ? "default" : "pointer"};font-size:12.5px;`}
                 >
-                  <span style="opacity:0.7;">{item.is_dir ? "📁" : "📄"}</span>
+                  <span style="opacity:0.7;font-family:var(--mono);font-size:10px;text-transform:uppercase;min-width:26px;">{item.is_dir ? "dir" : "file"}</span>
                   <span style="font-family:var(--mono);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                     {item.name}
                   </span>
@@ -1612,7 +1612,7 @@ function EpubPreview(props: { dir: string; path: string }) {
           disabled={!currentChapter()}
           onClick={toggleReadAloud}
         >
-          {speaking() ? "⏹ Stop reading" : "🔊 Read aloud"}
+          {speaking() ? "Stop reading" : "Read aloud"}
         </button>
       </div>
       <div style="flex:1;min-height:0;overflow:auto;padding:22px 26px;">

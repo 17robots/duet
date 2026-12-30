@@ -1644,6 +1644,26 @@ function TerminalSurfaceCore(props: TerminalSurfaceCoreProps) {
 
     if (props.onSendToAgent) {
       items.push({
+        label: "Attach selection as context chip",
+        hint: "⌘↗",
+        onSelect: () => {
+          const sel = h.getSelection().trim() || h.extractExcerpt().trim();
+          if (!sel) return;
+          const lines = sel.split(/\r?\n/).length;
+          window.dispatchEvent(
+            new CustomEvent("duet:attach-context-tag", {
+              detail: {
+                kind: "paste",
+                key: `term-ctx:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                label: `Terminal · ${lines} line${lines === 1 ? "" : "s"}`,
+                lines,
+                content: sel.slice(0, 12000),
+              },
+            }),
+          );
+        },
+      });
+      items.push({
         label: "Send excerpt to chat",
         hint: "↗",
         onSelect: () => captureForAgent(termId),

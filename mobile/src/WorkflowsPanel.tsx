@@ -300,7 +300,7 @@ export function WorkflowsPanel({
                       {steps.map((st, idx) => (
                         <View key={st.id || idx} style={s.stagePill}>
                           <Text style={s.stageTxt}>
-                            {idx + 1}. {st.title || st.id} ({st.kind}){st.approval ? " 🔒" : ""}
+                            {idx + 1}. {st.title || st.id} ({st.kind}){st.approval ? " [approval]" : ""}
                           </Text>
                         </View>
                       ))}

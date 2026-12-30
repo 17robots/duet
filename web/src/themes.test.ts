@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { applyAppearance, isLightThemeId, loadAppearance, type AppearancePrefs } from "./themes";
 import {
+  addThreadHighlight,
+  extractStepHeadings,
+  loadThreadHighlights,
   loadThreadScrollState,
+  removeThreadHighlight,
   resolveUnreadDividerStepId,
   saveThreadScrollState,
   summarizeTurnForOutline,
@@ -261,5 +265,79 @@ describe("Appearance & Thread Typography Settings", () => {
     );
     expect(summary.promptLine).toBe("Refactor auth.ts with spec");
     expect(summary.outputLine).toBe("Updated auth.ts and added tests. [code]");
+  });
+
+  test("Day/Night theme pair resolves preferredLightTheme and preferredDarkTheme in system mode", () => {
+    const dom = makeMockDom();
+    Object.defineProperty(globalThis, "document", { value: dom.doc, configurable: true, writable: true });
+    const ls = makeMockStorage();
+    Object.defineProperty(globalThis, "localStorage", { value: ls, configurable: true, writable: true });
+
+    let prefersLight = true;
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        matchMedia: () => ({
+          matches: prefersLight,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }),
+        dispatchEvent: () => true,
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    ls.setItem(
+      "duet.appearance.v1",
+      JSON.stringify({
+        theme: "codex",
+        appearanceMode: "system",
+        preferredLightTheme: "sepia",
+        preferredDarkTheme: "warm-charcoal",
+      }),
+    );
+
+    const loaded = loadAppearance();
+    expect(loaded.preferredLightTheme).toBe("sepia");
+    expect(loaded.preferredDarkTheme).toBe("warm-charcoal");
+
+    applyAppearance(loaded);
+    expect(dom.attrs.get("data-theme")).toBe("sepia");
+    expect(dom.attrs.get("data-theme-mode")).toBe("light");
+
+    prefersLight = false;
+    applyAppearance(loaded);
+    expect(dom.attrs.get("data-theme")).toBe("warm-charcoal");
+    expect(dom.attrs.get("data-theme-mode")).toBe("dark");
+  });
+
+  test("extractStepHeadings and persistent thread highlights work cleanly", () => {
+    const ls = makeMockStorage();
+    Object.defineProperty(globalThis, "localStorage", { value: ls, configurable: true, writable: true });
+
+    const md = [
+      "# Top Title",
+      "## **Overview** & `Plan`",
+      "```md",
+      "## Not a heading inside code fence",
+      "```",
+      "### Deep [Details](https://example.com)",
+    ].join("\n");
+    const headings = extractStepHeadings(md);
+    expect(headings).toEqual([
+      { level: 2, text: "Overview & Plan", ordinal: 0 },
+      { level: 3, text: "Deep Details", ordinal: 1 },
+    ]);
+
+    const afterAdd = addThreadHighlight("run-hl", "s1", "  Key architectural insight  ");
+    expect(afterAdd).toHaveLength(1);
+    expect(afterAdd[0].text).toBe("Key architectural insight");
+    // Deduplicates identical highlight in same step
+    expect(addThreadHighlight("run-hl", "s1", "Key architectural insight")).toHaveLength(1);
+    expect(loadThreadHighlights("run-hl")).toHaveLength(1);
+
+    const afterDel = removeThreadHighlight("run-hl", afterAdd[0].id);
+    expect(afterDel).toHaveLength(0);
+    expect(loadThreadHighlights("run-hl")).toHaveLength(0);
   });
 });

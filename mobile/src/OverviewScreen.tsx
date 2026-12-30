@@ -321,7 +321,7 @@ const OverviewCardStrip = memo(function OverviewCardStrip({
                   onSnoozeRun(run);
                 }}
               >
-                <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>⏱</Text>
+                <Text style={[styles.miniTagTxt, { color: theme.textMuted }]}>zzZ</Text>
               </Pressable>
             )}
             {onSettleRun && (

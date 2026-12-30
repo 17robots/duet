@@ -136,6 +136,8 @@ struct GtkWebKitApi {
   webkit_web_inspector_close: fn(rawptr),
   webkit_web_context_get_default: fn() rawptr,
   webkit_web_context_set_cache_model: fn(rawptr, c.int),
+  webkit_web_context_set_spell_checking_enabled: fn(rawptr, c.int),
+  webkit_web_context_set_spell_checking_languages: fn(rawptr, *const cstr),
   webkit_web_context_get_cookie_manager: fn(rawptr) rawptr,
   webkit_cookie_manager_set_persistent_storage: fn(rawptr, cstr, c.int),
   webkit_download_set_destination: fn(rawptr, cstr),
@@ -293,6 +295,8 @@ fn load_gtk_webkit_api() bool {
   g_api.webkit_web_inspector_close = #cast(fn(rawptr), load_sym(lib_wk, "webkit_web_inspector_close"))
   g_api.webkit_web_context_get_default = #cast(fn() rawptr, load_sym(lib_wk, "webkit_web_context_get_default"))
   g_api.webkit_web_context_set_cache_model = #cast(fn(rawptr, c.int), load_sym(lib_wk, "webkit_web_context_set_cache_model"))
+  g_api.webkit_web_context_set_spell_checking_enabled = #cast(fn(rawptr, c.int), load_sym(lib_wk, "webkit_web_context_set_spell_checking_enabled"))
+  g_api.webkit_web_context_set_spell_checking_languages = #cast(fn(rawptr, *const cstr), load_sym(lib_wk, "webkit_web_context_set_spell_checking_languages"))
   g_api.webkit_web_context_get_cookie_manager = #cast(fn(rawptr) rawptr, load_sym(lib_wk, "webkit_web_context_get_cookie_manager"))
   g_api.webkit_cookie_manager_set_persistent_storage = #cast(fn(rawptr, cstr, c.int), load_sym(lib_wk, "webkit_cookie_manager_set_persistent_storage"))
   g_api.webkit_download_set_destination = #cast(fn(rawptr, cstr), load_sym(lib_wk, "webkit_download_set_destination"))
@@ -789,7 +793,11 @@ fn open_external_uri(api: *const GtkWebKitApi, window: rawptr, uri_c: cstr) {
 fn is_popout_uri(s: *const LinuxSession, uri: str) bool {
   if !s.cfg.allow_popups { return false }
   if !is_allowed_webview_uri(uri, s.allowed_origin) { return false }
-  if starts_with_icase(uri, "about:blank") || starts_with_icase(uri, "blob:") { return false }
+  if starts_with_icase(uri, "about:blank") ||
+    starts_with_icase(uri, "about:srcdoc") ||
+    starts_with_icase(uri, "blob:") {
+    return false
+  }
   return true
 }
 
@@ -1237,6 +1245,33 @@ fn platform_run_webview(cfg: *const WebviewConfig) i32 {
             api.webkit_web_context_set_cache_model(ctx, 1)
           } else {
             api.webkit_web_context_set_cache_model(ctx, 0)
+          }
+        }
+        if api.webkit_web_context_set_spell_checking_enabled != nil {
+          api.webkit_web_context_set_spell_checking_enabled(ctx, 1)
+        }
+        if api.webkit_web_context_set_spell_checking_languages != nil {
+          raw_locale := strings.trim(process.environment_or("LC_ALL", ""))
+          if raw_locale.len == 0 {
+            raw_locale = strings.trim(process.environment_or("LANG", ""))
+          }
+          // Strip encoding (.UTF-8) and modifier (@euro) suffixes for Enchant/Hunspell
+          spell_lang := raw_locale
+          dot_idx := strings.find_byte(spell_lang, '.') catch spell_lang.len
+          spell_lang = spell_lang[..dot_idx]
+          at_idx := strings.find_byte(spell_lang, '@') catch spell_lang.len
+          spell_lang = spell_lang[..at_idx]
+          if spell_lang.len == 0 || spell_lang == "C" || spell_lang == "POSIX" {
+            spell_lang = "en_US"
+          }
+          lang_c := c.cstr_from_str(spell_lang) catch nil
+          en_c := c.cstr_from_str("en_US") catch nil
+          if lang_c != nil {
+            langs: [3]cstr = [lang_c, nil, nil]
+            if spell_lang != "en_US" && en_c != nil {
+              langs[1] = en_c
+            }
+            api.webkit_web_context_set_spell_checking_languages(ctx, &langs[0])
           }
         }
         if cfg.persist_cookies && state_dir.len > 0 &&

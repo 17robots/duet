@@ -218,6 +218,10 @@ fn test_url_origin_and_launcher_helpers() {
   testing.expect(extract_origin("http://user@127.0.0.1:27042/") == "", "extract_origin rejects userinfo")
 
   testing.expect(is_allowed_webview_uri("about:blank", orig), "about:blank allowed")
+  testing.expect(is_allowed_webview_uri("about:srcdoc", orig), "about:srcdoc allowed")
+  testing.expect(is_allowed_webview_uri("about:srcdoc#top", orig), "about:srcdoc fragment allowed")
+  testing.expect(!is_allowed_webview_uri("about:srcdoc2", orig), "about:srcdoc prefix smuggling blocked")
+  testing.expect(!is_allowed_webview_uri("about:srcdoc/evil", orig), "about:srcdoc path suffix blocked")
   testing.expect(is_allowed_webview_uri("http://127.0.0.1:27042/v/main", orig), "same origin allowed")
   testing.expect(is_allowed_webview_uri("http://localhost:27042/v/main", orig), "localhost on same port allowed")
   testing.expect(is_allowed_webview_uri("blob:http://127.0.0.1:27042/abc", orig), "same-origin blob allowed")

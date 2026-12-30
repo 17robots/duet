@@ -1,4 +1,4 @@
-import { For, Loading, Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
+import { For, Loading, Show, createEffect, createMemo, createSignal, lazy, onCleanup } from "solid-js";
 import { Portal } from "@solidjs/web";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
@@ -835,11 +835,11 @@ function rewriteLocalImageSrc(rawSrc: string, baseDir?: string): string | null {
 }
 
 const CALLOUT_META: Record<string, { label: string; icon: string }> = {
-  NOTE: { label: "Note", icon: "ℹ" },
+  NOTE: { label: "Note", icon: "i" },
   TIP: { label: "Tip", icon: "✦" },
   IMPORTANT: { label: "Important", icon: "!" },
-  WARNING: { label: "Warning", icon: "⚠" },
-  CAUTION: { label: "Caution", icon: "⛔" },
+  WARNING: { label: "Warning", icon: "!" },
+  CAUTION: { label: "Caution", icon: "!" },
 };
 
 function countLines(text: string): number {
@@ -1385,23 +1385,40 @@ function renderProseHtml(
 }
 
 let mermaidLoader: Promise<typeof import("mermaid").default> | null = null;
-let mermaidInitMode: "dark" | "light" | null = null;
+let mermaidInitSig: string | null = null;
 let mermaidSeq = 0;
 const MAX_MERMAID_SVG_CACHE = 64;
 const mermaidSvgCache = new Map<string, string>();
 
-const [docThemeMode, setDocThemeMode] = createSignal<"dark" | "light">(
-  typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "paper"
-    ? "light"
-    : "dark",
-);
+function readDocThemeState(): { mode: "dark" | "light"; sig: string } {
+  if (typeof document === "undefined") return { mode: "dark", sig: "dark:default" };
+  const root = document.documentElement;
+  const themeId = root.getAttribute("data-theme") || "default";
+  const schemeAttr = root.getAttribute("data-color-scheme");
+  const mode: "dark" | "light" =
+    schemeAttr === "light" || themeId === "paper" || themeId === "sepia" ? "light" : "dark";
+  const cs = typeof getComputedStyle === "function" ? getComputedStyle(root) : null;
+  const bg = cs?.getPropertyValue("--bg").trim() || "";
+  const accent = cs?.getPropertyValue("--accent").trim() || "";
+  const surface = cs?.getPropertyValue("--surface").trim() || "";
+  return { mode, sig: `${mode}:${themeId}:${bg}:${surface}:${accent}` };
+}
+
+const initialThemeState = readDocThemeState();
+const [docThemeMode, setDocThemeMode] = createSignal<"dark" | "light">(initialThemeState.mode);
+const [docThemeSig, setDocThemeSig] = createSignal<string>(initialThemeState.sig);
 
 if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-  const themeObs = new MutationObserver(() => {
-    const next = document.documentElement.getAttribute("data-theme") === "paper" ? "light" : "dark";
-    if (docThemeMode() !== next) setDocThemeMode(next);
+  const syncTheme = () => {
+    const next = readDocThemeState();
+    if (docThemeMode() !== next.mode) setDocThemeMode(next.mode);
+    if (docThemeSig() !== next.sig) setDocThemeSig(next.sig);
+  };
+  const themeObs = new MutationObserver(syncTheme);
+  themeObs.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme", "data-color-scheme", "style"],
   });
-  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 }
 
 /** Rejects dangerous scripting/click-href directives before passing Mermaid code to the renderer. */
@@ -1418,13 +1435,28 @@ function isUnsafeMermaid(code: string): string | null {
   return null;
 }
 
-function configureMermaidTheme(m: typeof import("mermaid").default, mode: "dark" | "light") {
-  if (mermaidInitMode === mode) return;
-  mermaidInitMode = mode;
+function readCssColor(varName: string, fallback: string): string {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function") return fallback;
+  const val = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+  return val && (val.startsWith("#") || val.startsWith("rgb") || val.startsWith("hsl")) ? val : fallback;
+}
+
+function configureMermaidTheme(m: typeof import("mermaid").default, mode: "dark" | "light", sig: string) {
+  if (mermaidInitSig === sig) return;
+  mermaidInitSig = sig;
   const isLight = mode === "light";
+  const bg = readCssColor("--code-bg", readCssColor("--bg", isLight ? "#f8f9fb" : "#0c0e13"));
+  const surface = readCssColor("--surface", isLight ? "#ffffff" : "#161c28");
+  const surface2 = readCssColor("--surface-2", readCssColor("--surface-elevated", isLight ? "#eef2f6" : "#1a2232"));
+  const surface3 = readCssColor("--surface-elevated", isLight ? "#f1f5f9" : "#141822");
+  const text = readCssColor("--text", isLight ? "#111318" : "#eceef2");
+  const textSoft = readCssColor("--text-soft", isLight ? "#334155" : "#cbd5e1");
+  const border = readCssColor("--border-strong", isLight ? "#94a3b8" : "#4f6b8a");
+  const borderSoft = readCssColor("--border", isLight ? "#cbd5e1" : "#334155");
+  const accent = readCssColor("--accent", isLight ? "#0284c7" : "#7dd3fc");
   m.initialize({
     startOnLoad: false,
-    theme: isLight ? "default" : "dark",
+    theme: "base",
     securityLevel: "strict",
     secure: [
       "secure",
@@ -1437,55 +1469,32 @@ function configureMermaidTheme(m: typeof import("mermaid").default, mode: "dark"
       "altFontFamily",
     ],
     fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-    themeVariables: isLight
-      ? {
-          darkMode: false,
-          background: "#f8f9fb",
-          primaryColor: "#e8eef7",
-          primaryTextColor: "#111318",
-          primaryBorderColor: "#64748b",
-          secondaryColor: "#eef2f6",
-          secondaryTextColor: "#1e293b",
-          tertiaryColor: "#f1f5f9",
-          lineColor: "#0284c7",
-          textColor: "#111318",
-          mainBkg: "#ffffff",
-          nodeBorder: "#94a3b8",
-          clusterBkg: "#f1f5f9",
-          clusterBorder: "#cbd5e1",
-          edgeLabelBackground: "#f8fafc",
-          actorBkg: "#ffffff",
-          actorBorder: "#0284c7",
-          actorTextColor: "#111318",
-          signalColor: "#475569",
-          signalTextColor: "#111318",
-        }
-      : {
-          darkMode: true,
-          background: "#0c0e13",
-          primaryColor: "#1a2232",
-          primaryTextColor: "#eceef2",
-          primaryBorderColor: "#4f6b8a",
-          secondaryColor: "#181d2b",
-          secondaryTextColor: "#dbe7f5",
-          tertiaryColor: "#141822",
-          lineColor: "#7dd3fc",
-          textColor: "#eceef2",
-          mainBkg: "#161c28",
-          nodeBorder: "#4e6b8a",
-          clusterBkg: "#111520",
-          clusterBorder: "#334155",
-          edgeLabelBackground: "#111318",
-          actorBkg: "#161c28",
-          actorBorder: "#7dd3fc",
-          actorTextColor: "#eceef2",
-          signalColor: "#94a3b8",
-          signalTextColor: "#eceef2",
-        },
+    themeVariables: {
+      darkMode: !isLight,
+      background: bg,
+      primaryColor: surface2,
+      primaryTextColor: text,
+      primaryBorderColor: border,
+      secondaryColor: surface3,
+      secondaryTextColor: textSoft,
+      tertiaryColor: surface,
+      lineColor: accent,
+      textColor: text,
+      mainBkg: surface,
+      nodeBorder: border,
+      clusterBkg: surface3,
+      clusterBorder: borderSoft,
+      edgeLabelBackground: bg,
+      actorBkg: surface,
+      actorBorder: accent,
+      actorTextColor: text,
+      signalColor: textSoft,
+      signalTextColor: text,
+    },
   });
 }
 
-function getMermaid(mode: "dark" | "light") {
+function getMermaid(mode: "dark" | "light", sig: string) {
   if (!mermaidLoader) {
     mermaidLoader = import("mermaid")
       .then((mod) => mod.default)
@@ -1495,9 +1504,19 @@ function getMermaid(mode: "dark" | "light") {
       });
   }
   return mermaidLoader.then((m) => {
-    configureMermaidTheme(m, mode);
+    configureMermaidTheme(m, mode, sig);
     return m;
   });
+}
+
+function downloadSvgFile(svgHtml: string, filename = "diagram.svg") {
+  const blob = new Blob([svgHtml], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
 function downloadSvgAsPng(svgHtml: string, filename = "diagram.png") {
@@ -1527,7 +1546,7 @@ function downloadSvgAsPng(svgHtml: string, filename = "diagram.png") {
     canvas.height = Math.round(h * scale);
     const ctx = canvas.getContext("2d");
     if (ctx) {
-      ctx.fillStyle = docThemeMode() === "light" ? "#f8f9fb" : "#0c0e13";
+      ctx.fillStyle = readCssColor("--code-bg", readCssColor("--bg", docThemeMode() === "light" ? "#f8f9fb" : "#0c0e13"));
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.scale(scale, scale);
       ctx.drawImage(img, 0, 0, w, h);
@@ -1619,6 +1638,14 @@ function MermaidFullscreenModal(props: { svg: string; title?: string; onClose: (
             <button
               type="button"
               class="mini-btn"
+              onClick={() => downloadSvgFile(props.svg)}
+              title="Download SVG file"
+            >
+              SVG ↓
+            </button>
+            <button
+              type="button"
+              class="mini-btn"
               onClick={() => downloadSvgAsPng(props.svg)}
               title="Download high-res PNG"
             >
@@ -1697,8 +1724,8 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
   const [fullscreen, setFullscreen] = createSignal(false);
 
   createEffect(
-    () => [props.closed ? props.code.trim() : "", docThemeMode()] as const,
-    ([code, mode]) => {
+    () => [props.closed ? props.code.trim() : "", docThemeMode(), docThemeSig()] as const,
+    ([code, mode, sig]) => {
       if (!code) return;
       const unsafeMsg = isUnsafeMermaid(code);
       if (unsafeMsg) {
@@ -1706,7 +1733,7 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
         setError(unsafeMsg);
         return;
       }
-      const cacheKey = `${mode}::${code}`;
+      const cacheKey = `${sig}::${code}`;
       const cachedSvg = mermaidSvgCache.get(cacheKey);
       if (cachedSvg !== undefined) {
         mermaidSvgCache.delete(cacheKey);
@@ -1717,7 +1744,7 @@ function MermaidDiagram(props: { code: string; closed: boolean }) {
       }
       let cancelled = false;
       const renderId = `duet-mmd-${++mermaidSeq}`;
-      void getMermaid(mode)
+      void getMermaid(mode, sig)
         .then((m) => m.render(renderId, code))
         .then((res) => {
           document.getElementById(`d${renderId}`)?.remove();
@@ -2960,6 +2987,21 @@ export function RichText(props: {
     <div
       class="md-prose"
       style="position:relative;"
+      ref={(el) => {
+        const onImgError = (ev: Event) => {
+          const t = ev.target;
+          if (!(t instanceof HTMLImageElement) || t.dataset.duetFallbackApplied === "1") return;
+          t.dataset.duetFallbackApplied = "1";
+          t.classList.add("md-img-broken");
+          const wrap = document.createElement("span");
+          wrap.className = "md-img-fallback";
+          const label = (t.alt || t.getAttribute("data-auth-src") || t.getAttribute("src") || "Image").trim();
+          wrap.textContent = `Image unavailable: ${label.slice(0, 96)}`;
+          t.replaceWith(wrap);
+        };
+        el.addEventListener("error", onImgError, true);
+        onCleanup(() => el.removeEventListener("error", onImgError, true));
+      }}
     >
       <Show when={allowToggle()}>
         <div

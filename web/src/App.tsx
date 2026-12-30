@@ -1,4 +1,5 @@
 import { For, Loading, Show, createEffect, createMemo, createSignal, flush, lazy, onCleanup } from "solid-js";
+import { PaneErrorBoundary } from "./PaneErrorBoundary";
 import { api, setApiTarget } from "./api";
 import {
   IconBranch,
@@ -213,6 +214,8 @@ function AppMain() {
   const [connected, setConnected] = createSignal(false);
   const [initialBootDone, setInitialBootDone] = createSignal(false);
   const [serverUpdated, setServerUpdated] = createSignal(false);
+  const [keepAwakeActive, setKeepAwakeActive] = createSignal(false);
+  const [livePorts, setLivePorts] = createSignal<Array<{ port: number; label: string; url: string }>>([]);
   const [offlineSteerQueue, setOfflineSteerQueue] = createSignal<
     Array<{
       machineId: string;
@@ -2375,6 +2378,39 @@ function AppMain() {
         a.settled === b.settled &&
         a.firstRunning?.id === b.firstRunning?.id &&
         a.firstApproval?.id === b.firstApproval?.id,
+    },
+  );
+
+  createEffect(
+    () => [connected(), globalStatusCounts().running > 0] as const,
+    ([isConn]) => {
+      if (!isConn) {
+        setKeepAwakeActive(false);
+        setLivePorts([]);
+        return;
+      }
+      let cancelled = false;
+      const pollRuntime = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        void api
+          .health()
+          .then((h) => {
+            if (!cancelled) setKeepAwakeActive(Boolean(h.keep_awake_active));
+          })
+          .catch(() => {});
+        void api
+          .portsScan()
+          .then((res) => {
+            if (!cancelled) setLivePorts(Array.isArray(res.ports) ? res.ports : []);
+          })
+          .catch(() => {});
+      };
+      pollRuntime();
+      const timer = window.setInterval(pollRuntime, 20000);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
     },
   );
 
@@ -9784,6 +9820,10 @@ function AppMain() {
                     class={`strip-pane-slot ${hiddenByTab() ? "tab-hidden" : ""} ${isFocusedPane() ? "pane-focused" : ""}`}
                     onMouseDown={() => focusPane(col().id, paneIdx(), ws(), false, false)}
                   >
+                    <PaneErrorBoundary
+                      label={paneSummary(rid()).label}
+                      onClose={() => closePane(col().id, rid(), ws())}
+                    >
                     <Show
                       when={!isPr()}
                       fallback={
@@ -10582,6 +10622,11 @@ function AppMain() {
                       }
                       void spawnTerminalColumn(ws(), dir, "", cmd);
                     }}
+                    livePorts={livePorts()}
+                    onOpenPreviewUrl={(url) => {
+                      setZenFocusMode(false);
+                      spawnPreviewColumn(ws(), url);
+                    }}
                     isCompareCandidate={Boolean(findCompareGroupForRun(rid()))}
                     onKeepCompareWinner={() => keepCompareWinner(rid(), ws())}
                     onPreviewImage={(url, name, images, initialIndex) =>
@@ -10987,6 +11032,7 @@ function AppMain() {
             </Show>
             </Show>
             </Show>
+                    </PaneErrorBoundary>
                   </div>
                 );
               }}
@@ -11410,6 +11456,21 @@ function AppMain() {
                 : undefined
           }
           onOpenMachineMenu={() => setConnectModalOpen(true)}
+          keepAwakeActive={keepAwakeActive()}
+          livePorts={livePorts()}
+          onOpenPreviewUrl={(url) => {
+            setZenFocusMode(false);
+            spawnPreviewColumn(activeWorkspace(), url);
+          }}
+          onDropFolder={(pathOrName, isAbsolutePath) => {
+            if (isAbsolutePath) {
+              const base = pathOrName.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "project";
+              createAndSwitchWorkspace(base, pathOrName);
+              showToast(`Opened workspace /${base}`);
+            } else {
+              openProjectCreator("open", { initialQuery: pathOrName });
+            }
+          }}
           onHoverEnter={openVtabsHoverPeek}
           onHoverLeave={scheduleCloseVtabsHoverPeek}
           onTogglePin={() => toggleVtabsPinned()}

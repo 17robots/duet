@@ -1597,7 +1597,7 @@ export const ThreadComposer = memo(
                 style={{ fontSize: 11.5, fontWeight: "700", color: theme.accent, flex: 1 }}
                 numberOfLines={1}
               >
-                🔊 Reading {Math.min(tts.chunkIndex + 1, Math.max(1, tts.chunkCount))}/
+                Reading {Math.min(tts.chunkIndex + 1, Math.max(1, tts.chunkCount))}/
                 {Math.max(1, tts.chunkCount)}
               </Text>
               <Pressable
@@ -1682,7 +1682,7 @@ export const ThreadComposer = memo(
                 }}
               >
                 <Text style={{ fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
-                  ✨ {suggestedPrompt}
+                  {suggestedPrompt}
                 </Text>
               </Pressable>
               <Pressable hitSlop={8} onPress={() => setSuggestedPrompt("")}>
@@ -1714,7 +1714,7 @@ export const ThreadComposer = memo(
                   }}
                 >
                   <Text style={{ flex: 1, fontSize: 12, color: theme.textSoft }} numberOfLines={1}>
-                    {qm.attachments?.length ? `📎${qm.attachments.length} ` : ""}
+                    {qm.attachments?.length ? `[${qm.attachments.length}] ` : ""}
                     {qm.text || "(Image attachment)"}
                   </Text>
                   {queuedMsgs.length > 1 && (
@@ -1777,7 +1777,7 @@ export const ThreadComposer = memo(
               {contextTokens.map((tok) => {
                 const prefix =
                   tok.kind === "file"
-                    ? "📄 "
+                    ? "@ "
                     : tok.kind === "diff"
                       ? "± "
                       : tok.kind === "terminal"
@@ -2226,7 +2226,7 @@ export const ThreadComposer = memo(
                         ]}
                         numberOfLines={1}
                       >
-                        {followUpMode === "steer" ? "⚡ Steer" : "⏳ Queue"}
+                        {followUpMode === "steer" ? "Steer" : "Queue"}
                       </Text>
                     </Pressable>
                   )}

@@ -213,7 +213,7 @@ export function DeviceScreen({
             style={[s.chip, selectedId === d.id && s.chipOn]}
           >
             <Text style={[s.chipTxt, selectedId === d.id && s.chipTxtOn]}>
-              📱 {d.name || d.id}
+              {d.name || d.id}
             </Text>
           </Pressable>
         ))}
@@ -294,10 +294,10 @@ export function DeviceScreen({
                 <Text style={s.secBtnTxt}>● Home</Text>
               </Pressable>
               <Pressable onPress={() => void act("dark")} style={s.secBtn}>
-                <Text style={s.secBtnTxt}>☾ Dark</Text>
+                <Text style={s.secBtnTxt}>Dark</Text>
               </Pressable>
               <Pressable onPress={() => void act("light")} style={s.secBtn}>
-                <Text style={s.secBtnTxt}>☀ Light</Text>
+                <Text style={s.secBtnTxt}>Light</Text>
               </Pressable>
             </View>
 

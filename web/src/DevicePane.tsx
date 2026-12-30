@@ -547,7 +547,7 @@ export function DevicePane(props: DevicePaneProps) {
                 void runDeviceAction({ action: "light" }, "Light mode");
               }}
             >
-              ☀ Light
+              Light
             </button>
             <button
               type="button"
@@ -559,7 +559,7 @@ export function DevicePane(props: DevicePaneProps) {
                 void runDeviceAction({ action: "dark" }, "Dark mode");
               }}
             >
-              ☾ Dark
+              Dark
             </button>
           </div>
 
