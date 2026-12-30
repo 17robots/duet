@@ -2,6 +2,7 @@ import * as Haptics from "expo-haptics";
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Animated,
   Easing,
   FlatList,
@@ -39,6 +40,7 @@ import {
   resolveStepUserPrompt,
   splitSearchHighlights,
   summarizeMobileApproval,
+  summarizePendingApprovalDetail,
   type MobileTurnDiffFile,
   type ParsedAttachment,
   type ParsedUserChip,
@@ -504,6 +506,7 @@ export interface TurnRowProps {
   onImplementPlan: (planContent: string) => void;
   onSubmitInlinePrompt?: (formattedText: string) => void | Promise<void>;
   onApprove: (stepId: string, approve: boolean, jumpNext?: boolean) => void | Promise<void>;
+  approving?: boolean;
   onRetry: (stepId: string) => void | Promise<void>;
   retrying?: boolean;
   onOpenFile: (path: string, line?: number) => void;
@@ -555,6 +558,7 @@ export const TurnRow = memo(function TurnRow({
   onImplementPlan,
   onSubmitInlinePrompt,
   onApprove,
+  approving = false,
   onRetry,
   retrying = false,
   onOpenFile,
@@ -577,6 +581,32 @@ export const TurnRow = memo(function TurnRow({
   const { theme, readingScale } = useTheme();
   const [userExpanded, setUserExpanded] = useState(false);
   const [expandedPasteIdx, setExpandedPasteIdx] = useState<number | null>(null);
+  const [approvalBusyAction, setApprovalBusyAction] = useState<
+    "" | "approve" | "approve_next" | "reject"
+  >("");
+  const approvalActionLockRef = useRef(false);
+
+  const isApprovalBusy = approving || approvalBusyAction !== "";
+  const pendingApprovalSummary = useMemo(
+    () =>
+      step.status === "waiting_approval"
+        ? summarizePendingApprovalDetail(step, acts, approvals)
+        : "",
+    [step, acts, approvals],
+  );
+
+  const runApprovalAction = useCallback(
+    (action: "approve" | "approve_next" | "reject", fn: () => void | Promise<void>) => {
+      if (approvalActionLockRef.current || approving) return;
+      approvalActionLockRef.current = true;
+      setApprovalBusyAction(action);
+      void Promise.resolve(fn()).finally(() => {
+        approvalActionLockRef.current = false;
+        setApprovalBusyAction("");
+      });
+    },
+    [approving],
+  );
 
   const isCompact = step.kind === "compact" || step.step_id.startsWith("compact_");
   const rawPrompt = resolveStepUserPrompt(step, fallbackPrompt, isFirstStepOfRun, workflowName);
@@ -662,6 +692,7 @@ export const TurnRow = memo(function TurnRow({
           <View style={[styles.compactBody, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
             <MarkdownView
               text={step.output}
+              stepId={`${runId}:${step.step_id}`}
               host={host}
               highlightQuery={highlightQuery}
               onOpenFile={onOpenFile}
@@ -995,33 +1026,92 @@ export const TurnRow = memo(function TurnRow({
       {/* Approval Bar */}
       {step.status === "waiting_approval" && (
         <View style={[styles.approvalBox, { borderColor: theme.warn, backgroundColor: theme.warnBg }]}>
-          <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
+          <View style={styles.approvalHeader}>
+            <Text style={[styles.approvalTitle, { color: theme.warn }]}>Approval required</Text>
+            {pendingApprovalSummary ? (
+              <View
+                style={[
+                  styles.approvalDetailPill,
+                  { borderColor: theme.border, backgroundColor: theme.bgCard },
+                ]}
+              >
+                <Text
+                  style={[styles.approvalDetailTxt, { color: theme.text }]}
+                  numberOfLines={2}
+                  ellipsizeMode="tail"
+                >
+                  {pendingApprovalSummary}
+                </Text>
+              </View>
+            ) : null}
+          </View>
           <View style={styles.approvalBtns}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Approve"
-              style={[styles.approveBtn, { backgroundColor: theme.ok }]}
-              onPress={() => onApprove(step.step_id, true)}
+              disabled={isApprovalBusy}
+              style={[
+                styles.approveBtn,
+                { backgroundColor: theme.ok, opacity: isApprovalBusy ? 0.55 : 1 },
+              ]}
+              onPress={() =>
+                runApprovalAction("approve", () => onApprove(step.step_id, true))
+              }
             >
-              <Text style={[styles.approveTxt, { color: contrastOnFill(theme.ok) }]}>Approve</Text>
+              <Text style={[styles.approveTxt, { color: contrastOnFill(theme.ok) }]}>
+                {approvalBusyAction === "approve" || (approving && !approvalBusyAction)
+                  ? "Approving…"
+                  : "Approve"}
+              </Text>
             </Pressable>
             {hasNextWaiting && (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Approve and jump to next waiting thread"
-                style={[styles.approveBtn, { backgroundColor: theme.accent }]}
-                onPress={() => onApprove(step.step_id, true, true)}
+                disabled={isApprovalBusy}
+                style={[
+                  styles.approveBtn,
+                  { backgroundColor: theme.accent, opacity: isApprovalBusy ? 0.55 : 1 },
+                ]}
+                onPress={() =>
+                  runApprovalAction("approve_next", () => onApprove(step.step_id, true, true))
+                }
               >
                 <Text style={[styles.approveTxt, { color: contrastOnFill(theme.accent) }]}>
-                  Approve &amp; Next
+                  {approvalBusyAction === "approve_next" ? "Approving…" : "Approve & Next"}
                 </Text>
               </Pressable>
             )}
             <Pressable
-              style={[styles.rejectBtn, { borderColor: theme.err }]}
-              onPress={() => onApprove(step.step_id, false)}
+              accessibilityRole="button"
+              accessibilityLabel="Reject approval"
+              disabled={isApprovalBusy}
+              style={[
+                styles.rejectBtn,
+                { borderColor: theme.err, opacity: isApprovalBusy ? 0.55 : 1 },
+              ]}
+              onPress={() => {
+                if (isApprovalBusy) return;
+                Alert.alert(
+                  "Reject approval?",
+                  pendingApprovalSummary
+                    ? `Reject "${pendingApprovalSummary}"? The agent will stop or need new instructions.`
+                    : "Reject this pending action? The agent will stop or need new instructions.",
+                  [
+                    { text: "Cancel", style: "cancel" },
+                    {
+                      text: "Reject",
+                      style: "destructive",
+                      onPress: () =>
+                        runApprovalAction("reject", () => onApprove(step.step_id, false)),
+                    },
+                  ],
+                );
+              }}
             >
-              <Text style={[styles.rejectTxt, { color: theme.err }]}>Reject</Text>
+              <Text style={[styles.rejectTxt, { color: theme.err }]}>
+                {approvalBusyAction === "reject" ? "Rejecting…" : "Reject"}
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -1069,6 +1159,7 @@ export const TurnRow = memo(function TurnRow({
               {extractedPlan.before ? (
                 <MarkdownView
                   text={extractedPlan.before}
+                  stepId={`${runId}:${step.step_id}:before`}
                   host={host}
                   selectable
                   highlightQuery={highlightQuery}
@@ -1093,6 +1184,7 @@ export const TurnRow = memo(function TurnRow({
               {extractedPlan.after ? (
                 <MarkdownView
                   text={extractedPlan.after}
+                  stepId={`${runId}:${step.step_id}:after`}
                   host={host}
                   selectable
                   highlightQuery={highlightQuery}
@@ -1110,6 +1202,7 @@ export const TurnRow = memo(function TurnRow({
           ) : (
             <MarkdownView
               text={step.output}
+              stepId={`${runId}:${step.step_id}`}
               host={host}
               selectable
               streaming={stepRunning}
@@ -1563,8 +1656,20 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 10,
   },
+  approvalHeader: { gap: 6 },
   approvalTitle: { fontSize: 13, fontWeight: "600" },
-  approvalBtns: { flexDirection: "row", gap: 8 },
+  approvalDetailPill: {
+    borderRadius: 7,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+  },
+  approvalDetailTxt: {
+    fontSize: 11.5,
+    fontFamily: MONO_FONT,
+    lineHeight: 16,
+  },
+  approvalBtns: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   approveBtn: {
     paddingHorizontal: 14,
     paddingVertical: 7,

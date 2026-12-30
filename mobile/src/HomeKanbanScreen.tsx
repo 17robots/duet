@@ -14,6 +14,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import {
   FlatList,
   Keyboard,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -26,6 +27,7 @@ import {
   type NativeSyntheticEvent,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useBackHandler } from "./backHandlerStack";
 import { useMobileActions } from "./MobileContexts";
 import {
   computeNextDockAutoHidden,
@@ -35,7 +37,7 @@ import {
 import { runStatusToneColor } from "./runFilters";
 import { MONO_FONT, type ThemePalette, useTheme } from "./theme";
 import type { RunDetailResponse, RunRecord } from "./types";
-import { ChipPill, contrastOnFill, OverviewBarsIcon, pressStyle, PulseDot, StatusDot } from "./ui";
+import { ChipPill, contrastOnFill, pressStyle, PulseDot, StatusDot } from "./ui";
 
 const MOBILE_COLUMN_ORDER: readonly KanbanColumnId[] = [
   "needs_you",
@@ -44,6 +46,8 @@ const MOBILE_COLUMN_ORDER: readonly KanbanColumnId[] = [
   "ready",
   "done",
 ];
+
+const kanbanCardKeyExtractor = (item: KanbanCard) => item.id;
 
 const COLUMN_META_MAP = Object.fromEntries(
   KANBAN_COLUMNS.map((c) => [c.id, c]),
@@ -507,9 +511,18 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
   const boardDockToggleAtRef = useRef(0);
 
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [wsFilter, setWsFilter] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  const searchExpanded = searchOpen || query.length > 0;
+
+  useBackHandler(() => {
+    setSearchOpen(false);
+    setQuery("");
+    Keyboard.dismiss();
+    return true;
+  }, searchExpanded);
 
   const visibleColumns = useMemo<KanbanColumnId[]>(
     () =>
@@ -519,7 +532,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
     [showDone],
   );
 
-  const nowMs = Math.max(Date.now(), nowTick);
+  const nowMs = nowTick;
 
   const snapshot = useMemo(
     () =>
@@ -541,6 +554,9 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
       ? initialColumn
       : pickDefaultKanbanColumn(snapshot, visibleColumns),
   );
+  const [visitedCols, setVisitedCols] = useState<Partial<Record<KanbanColumnId, true>>>(() => ({
+    [activeCol]: true,
+  }));
   const hasHydratedColRef = useRef(Boolean(initialColumn) || snapshot.visibleCount > 0);
   const hasUserSwitchedColRef = useRef(Boolean(initialColumn));
   const initialScrollDoneRef = useRef(false);
@@ -550,6 +566,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
   const commitActiveCol = useCallback(
     (col: KanbanColumnId) => {
       setActiveCol(col);
+      setVisitedCols((prev) => (prev[col] ? prev : { ...prev, [col]: true }));
       onActiveColumnChange?.(col);
     },
     [onActiveColumnChange],
@@ -701,6 +718,38 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
     [approvingId, onApproveRun],
   );
 
+  const renderKanbanItem = useCallback(
+    ({ item }: { item: KanbanCard }) => (
+      <KanbanCardRow
+        card={item}
+        nowMs={nowMs}
+        approving={approvingId === item.id}
+        onPressCard={handlePressCard}
+        onLongPressCard={handleLongPressCard}
+        onPressSubItem={handlePressSubItem}
+        onApprove={handleApprove}
+        onSettle={onSettleRun}
+        onSnooze={onSnoozeRun}
+        onWake={onWakeRun}
+        onReopen={onReopenRun}
+        onSuppressStageHold={onSuppressStageHold}
+      />
+    ),
+    [
+      nowMs,
+      approvingId,
+      handlePressCard,
+      handleLongPressCard,
+      handlePressSubItem,
+      handleApprove,
+      onSettleRun,
+      onSnoozeRun,
+      onWakeRun,
+      onReopenRun,
+      onSuppressStageHold,
+    ],
+  );
+
   const workspaceChips = useMemo(() => {
     const merged = new Set<string>(snapshot.allWorkspaces);
     for (const w of workspaces) {
@@ -769,10 +818,10 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
             openTabSwitcher();
           }}
           accessibilityRole="button"
-          accessibilityLabel="Open tab and workspace switcher"
+          accessibilityLabel="Open Tabs switcher"
         >
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
-            Home · Board ▾
+            Home ▾
           </Text>
           <Text
             style={[
@@ -796,56 +845,92 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
           <Pressable
             style={({ pressed }) => [
               styles.hdrIconBtn,
-              { borderColor: theme.border, backgroundColor: theme.bgCard },
+              {
+                borderColor: searchExpanded ? theme.accent : theme.border,
+                backgroundColor: searchExpanded ? theme.accentBg : theme.bgCard,
+              },
               pressStyle(pressed, 0.92),
             ]}
             hitSlop={6}
             accessibilityRole="button"
-            accessibilityLabel="Open Spatial Overview"
+            accessibilityLabel={searchExpanded ? "Close search" : "Search Home"}
+            accessibilityState={{ expanded: searchExpanded }}
             onPress={() => {
               void Haptics.selectionAsync();
-              Keyboard.dismiss();
-              openOverview();
+              if (searchExpanded) {
+                setSearchOpen(false);
+                setQuery("");
+                Keyboard.dismiss();
+              } else {
+                setSearchOpen(true);
+              }
             }}
           >
-            <OverviewBarsIcon color={theme.textSoft} height={10} />
+            <Text style={[styles.hdrSearchGlyph, { color: searchExpanded ? theme.accent : theme.textSoft }]}>
+              ⌕
+            </Text>
           </Pressable>
+          <View style={[styles.viewSeg, { borderColor: theme.border, backgroundColor: theme.bgCard }]}>
+            <View style={[styles.viewSegBtn, { backgroundColor: theme.bgElevated }]}>
+              <Text style={[styles.viewSegTxt, { color: theme.text }]}>Board</Text>
+            </View>
+            <Pressable
+              style={({ pressed }) => [styles.viewSegBtn, pressStyle(pressed, 0.94)]}
+              hitSlop={4}
+              accessibilityRole="button"
+              accessibilityLabel="Switch Home to List view"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                Keyboard.dismiss();
+                openOverview();
+              }}
+            >
+              <Text style={[styles.viewSegTxt, { color: theme.textMuted }]}>List</Text>
+            </Pressable>
+          </View>
         </View>
       </View>
 
-      {/* Search + Workspace Filter Strip */}
+      {/* Expandable Search + Slim Workspace Filter Strip */}
       <View
         style={[styles.filterBar, { borderBottomColor: theme.border }]}
         onTouchStart={() => onSuppressStageHold?.()}
       >
-        <View
-          style={[
-            styles.searchBox,
-            { backgroundColor: theme.bgCard, borderColor: theme.borderStrong },
-          ]}
-        >
-          <Text style={[styles.searchIcon, { color: theme.textDim }]}>⌕</Text>
-          <TextInput
-            style={[styles.searchInput, { color: theme.text }]}
-            value={query}
-            onChangeText={setQuery}
-            placeholder="Search or filter (in:ws, is:waiting, by:claude)…"
-            placeholderTextColor={theme.textDim}
-            autoCapitalize="none"
-            autoCorrect={false}
-            returnKeyType="search"
-          />
-          {query.length > 0 && (
+        {searchExpanded && (
+          <View
+            style={[
+              styles.searchBox,
+              { backgroundColor: theme.bgCard, borderColor: theme.borderStrong },
+            ]}
+          >
+            <Text style={[styles.searchIcon, { color: theme.textDim }]}>⌕</Text>
+            <TextInput
+              style={[styles.searchInput, { color: theme.text }]}
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Search or filter (in:ws, is:waiting, by:claude)…"
+              placeholderTextColor={theme.textDim}
+              autoFocus={searchOpen}
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="search"
+            />
             <Pressable
               hitSlop={8}
               accessibilityRole="button"
-              accessibilityLabel="Clear search query"
-              onPress={() => setQuery("")}
+              accessibilityLabel={query.length > 0 ? "Clear search query" : "Close search"}
+              onPress={() => {
+                if (query.length > 0) setQuery("");
+                else {
+                  setSearchOpen(false);
+                  Keyboard.dismiss();
+                }
+              }}
             >
               <Text style={[styles.clearTxt, { color: theme.textMuted }]}>×</Text>
             </Pressable>
-          )}
-        </View>
+          </View>
+        )}
 
         <ScrollView
           horizontal
@@ -1020,11 +1105,17 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
         {visibleColumns.map((colId) => {
           const meta = COLUMN_META_MAP[colId];
           const cards = snapshot.byColumn[colId];
+          const mounted = Boolean(visitedCols[colId] || colId === activeCol);
           return (
             <View key={colId} style={{ width: winWidth, flex: 1 }}>
+              {mounted ? (
               <FlatList
                 data={cards}
-                keyExtractor={(item) => item.id}
+                keyExtractor={kanbanCardKeyExtractor}
+                windowSize={5}
+                initialNumToRender={8}
+                maxToRenderPerBatch={8}
+                removeClippedSubviews={Platform.OS === "android"}
                 scrollEnabled={!scrollLocked}
                 onScroll={handleColumnListScroll}
                 onScrollBeginDrag={() => {
@@ -1050,22 +1141,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
                     tintColor={theme.accent}
                   />
                 }
-                renderItem={({ item }) => (
-                  <KanbanCardRow
-                    card={item}
-                    nowMs={nowMs}
-                    approving={approvingId === item.id}
-                    onPressCard={handlePressCard}
-                    onLongPressCard={handleLongPressCard}
-                    onPressSubItem={handlePressSubItem}
-                    onApprove={handleApprove}
-                    onSettle={onSettleRun}
-                    onSnooze={onSnoozeRun}
-                    onWake={onWakeRun}
-                    onReopen={onReopenRun}
-                    onSuppressStageHold={onSuppressStageHold}
-                  />
-                )}
+                renderItem={renderKanbanItem}
                 ListEmptyComponent={(() => {
                   const otherCols = listNonEmptyOtherColumns({
                     byColumn: snapshot.byColumn,
@@ -1143,6 +1219,7 @@ export const HomeKanbanScreen = memo(function HomeKanbanScreen({
                   );
                 })()}
               />
+              ) : null}
             </View>
           );
         })}
@@ -1159,7 +1236,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
@@ -1199,12 +1276,33 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   hdrIconBtn: {
-    width: 30,
-    height: 30,
+    width: 32,
+    height: 32,
     borderRadius: 9,
     borderWidth: StyleSheet.hairlineWidth,
     alignItems: "center",
     justifyContent: "center",
+  },
+  hdrSearchGlyph: {
+    fontSize: 16,
+    fontWeight: "600",
+    lineHeight: 18,
+  },
+  viewSeg: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 9,
+    borderWidth: 1,
+    padding: 2,
+  },
+  viewSegBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  viewSegTxt: {
+    fontSize: 11.5,
+    fontWeight: "600",
   },
   hdrIconTxt: {
     fontSize: 18,
@@ -1213,9 +1311,9 @@ const styles = StyleSheet.create({
   },
   filterBar: {
     paddingHorizontal: 12,
-    paddingTop: 8,
-    paddingBottom: 8,
-    gap: 8,
+    paddingTop: 5,
+    paddingBottom: 5,
+    gap: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   searchBox: {
@@ -1245,18 +1343,18 @@ const styles = StyleSheet.create({
   },
   colTabBar: {
     borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 8,
+    paddingVertical: 5,
   },
   colTabRow: {
     paddingHorizontal: 12,
-    gap: 7,
+    gap: 6,
   },
   colTab: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4.5,
     borderRadius: 999,
     borderWidth: 1,
   },

@@ -22,6 +22,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { duetApi, subscribeTerminalStream, type TerminalStreamHandle } from "./api";
+import { useBackHandler } from "./backHandlerStack";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import {
   DARK_ANSI_PALETTE,
@@ -81,6 +82,7 @@ export function TerminalScreen({
   const [sshOpen, setSshOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [activeMatchPos, setActiveMatchPos] = useState(0);
   const [copiedBanner, setCopiedBanner] = useState("");
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
@@ -108,6 +110,7 @@ export function TerminalScreen({
   const [cmdInput, setCmdInput] = useState("");
   const [starting, setStarting] = useState(false);
   const [exited, setExited] = useState(false);
+  const [exitCode, setExitCode] = useState<number | null>(null);
   const [streamState, setStreamState] = useState<
     "idle" | "connecting" | "connected" | "polling" | "reconnecting"
   >("idle");
@@ -305,19 +308,25 @@ export function TerminalScreen({
           flushPendingChunks();
           if (!mountedRef.current) return;
           setExited(true);
+          setExitCode(code);
           setStreamState("idle");
           setAllTerms((prev) => prev.map((t) => (t.id === info.id ? { ...t, exited: true } : t)));
-          if (isDrawer && onCloseDrawerRef.current) {
-            void duetApi.closeTerminal(host, info.id).catch(() => {});
-            onTerminalClosedRef.current?.(info.id);
-            onCloseDrawerRef.current();
-            return;
-          }
           const exitMsg = `[exited ${code}]`;
           setOutputLines((prev) =>
             [
               ...prev,
-              { id: allocLineId(), plain: exitMsg, spans: [{ text: exitMsg, dim: true }] },
+              {
+                id: allocLineId(),
+                plain: exitMsg,
+                spans: [
+                  {
+                    text: exitMsg,
+                    fg: code !== 0 ? theme.err : undefined,
+                    dim: code === 0,
+                    bold: code !== 0,
+                  },
+                ],
+              },
             ].slice(-MAX_TERMINAL_LINES),
           );
           scheduleScrollBottom(false);
@@ -334,7 +343,7 @@ export function TerminalScreen({
         },
       });
     },
-    [host, allocLineId, flushPendingChunks, scheduleScrollBottom],
+    [host, allocLineId, flushPendingChunks, scheduleScrollBottom, theme.err],
   );
 
   const attachTerminal = useCallback(
@@ -342,6 +351,7 @@ export function TerminalScreen({
       setTerm(info);
       setTermWs(wsName);
       setExited(Boolean(info.exited));
+      setExitCode(null);
       setErrMsg("");
       openStreamForTerminal(info, true);
     },
@@ -383,6 +393,7 @@ export function TerminalScreen({
       const seq = ++startSeqRef.current;
       setStarting(true);
       setExited(false);
+      setExitCode(null);
       setErrMsg("");
       parserRef.current = createAnsiParserState();
       pinnedToBottomRef.current = true;
@@ -437,6 +448,7 @@ export function TerminalScreen({
     setShowJumpBottom(false);
     setOutputLines([]);
     setExited(false);
+    setExitCode(null);
     setErrMsg("");
     setStreamState("idle");
     lastCursorRef.current = { termId: "", cursor: 0 };
@@ -592,6 +604,7 @@ export function TerminalScreen({
       setTermWs("");
       setOutputLines([]);
       setExited(false);
+      setExitCode(null);
       setStreamState("idle");
       setErrMsg("");
       onTerminalClosedRef.current?.(id);
@@ -615,6 +628,50 @@ export function TerminalScreen({
     );
   };
 
+  const executeRestartTerminal = useCallback(() => {
+    setActionsOpen(false);
+    const oldId = termRef.current?.id;
+    const targetCwd = initialCwdRef.current || termRef.current?.cwd;
+    if (oldId) {
+      setAllTerms((prev) => prev.filter((t) => t.id !== oldId));
+      void duetApi.deleteTerminal(host, oldId).catch(() => {});
+    }
+    void startTerminal(selectedWsRef.current, "", targetCwd);
+  }, [host, startTerminal]);
+
+  const confirmRestartTerminal = useCallback(() => {
+    setActionsOpen(false);
+    const cur = termRef.current;
+    if (!cur || exitedRef.current) {
+      executeRestartTerminal();
+      return;
+    }
+    Alert.alert(
+      "Restart Terminal Session?",
+      `This will terminate the running shell in ${cur.cwd} on ${host.name} and start a fresh one.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Restart Shell", style: "destructive", onPress: executeRestartTerminal },
+      ],
+    );
+  }, [executeRestartTerminal, host.name]);
+
+  const handleCloseDrawer = useCallback(() => {
+    void Haptics.selectionAsync();
+    const cur = termRef.current;
+    if (cur && exitedRef.current) {
+      void duetApi.closeTerminal(host, cur.id).catch(() => {});
+      onTerminalClosedRef.current?.(cur.id);
+    }
+    onCloseDrawerRef.current?.();
+  }, [host]);
+
+  useBackHandler(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    return true;
+  }, findOpen);
+
   const handleScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
     const distFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
@@ -631,21 +688,91 @@ export function TerminalScreen({
     listRef.current?.scrollToEnd({ animated: true });
   }, []);
 
-  const searchMatchCount = useMemo(() => {
-    if (!findOpen) return 0;
+  const displayLines: AnsiTermLine[] = useMemo(
+    () =>
+      term && outputLines.length === 0
+        ? [
+            {
+              id: 0,
+              plain: `$ ${shortCwdTail(term.cwd)}`,
+              spans: [{ text: `$ ${shortCwdTail(term.cwd)}`, dim: true }],
+            },
+          ]
+        : outputLines,
+    [term, outputLines],
+  );
+
+  const searchMatchIndices = useMemo(() => {
+    if (!findOpen) return [] as number[];
     const q = findQuery.trim().toLowerCase();
-    if (!q) return 0;
-    let cnt = 0;
-    for (const l of outputLines) {
-      if (l.plain.toLowerCase().includes(q)) cnt += 1;
+    if (!q) return [] as number[];
+    const hits: number[] = [];
+    for (let i = 0; i < displayLines.length; i += 1) {
+      if (displayLines[i].plain.toLowerCase().includes(q)) hits.push(i);
     }
-    return cnt;
-  }, [findOpen, findQuery, outputLines]);
+    return hits;
+  }, [findOpen, findQuery, displayLines]);
+
+  const scrollToMatchLine = useCallback((lineIndex: number) => {
+    if (lineIndex < 0) return;
+    pinnedToBottomRef.current = false;
+    setShowJumpBottom(true);
+    try {
+      listRef.current?.scrollToIndex({ index: lineIndex, animated: true, viewPosition: 0.5 });
+    } catch {
+      // handled by onScrollToIndexFailed
+    }
+  }, []);
+
+  const lastScrolledQueryRef = useRef("");
+  useEffect(() => {
+    if (!findOpen) {
+      lastScrolledQueryRef.current = "";
+      setActiveMatchPos(0);
+      return;
+    }
+    const q = findQuery.trim().toLowerCase();
+    if (!q) {
+      lastScrolledQueryRef.current = "";
+      setActiveMatchPos(0);
+      return;
+    }
+    if (q !== lastScrolledQueryRef.current) {
+      lastScrolledQueryRef.current = q;
+      setActiveMatchPos(0);
+      if (searchMatchIndices.length > 0) {
+        scrollToMatchLine(searchMatchIndices[0]);
+      }
+    } else if (searchMatchIndices.length > 0) {
+      setActiveMatchPos((prev) => Math.min(prev, searchMatchIndices.length - 1));
+    }
+  }, [findOpen, findQuery, searchMatchIndices, scrollToMatchLine]);
+
+  const jumpFindMatch = useCallback(
+    (delta: -1 | 1) => {
+      const total = searchMatchIndices.length;
+      if (total === 0) return;
+      void Haptics.selectionAsync();
+      setActiveMatchPos((prev) => {
+        const clamped = prev >= total ? 0 : prev;
+        const next = (clamped + delta + total) % total;
+        scrollToMatchLine(searchMatchIndices[next]);
+        return next;
+      });
+    },
+    [searchMatchIndices, scrollToMatchLine],
+  );
+
+  const clampedMatchPos =
+    searchMatchIndices.length > 0 ? Math.min(activeMatchPos, searchMatchIndices.length - 1) : 0;
+  const activeMatchLineIndex =
+    searchMatchIndices.length > 0 ? searchMatchIndices[clampedMatchPos] : -1;
 
   const renderTermLine = useCallback(
-    ({ item }: { item: AnsiTermLine }) => {
+    ({ item, index }: { item: AnsiTermLine; index: number }) => {
       const q = findOpen ? findQuery.trim().toLowerCase() : "";
       const hit = Boolean(q && item.plain.toLowerCase().includes(q));
+      const isActiveHit = hit && activeMatchLineIndex === index;
       return (
         <Pressable
           onLongPress={() => {
@@ -661,6 +788,12 @@ export function TerminalScreen({
               styles.termText,
               { color: theme.text },
               hit && { backgroundColor: theme.warnBg },
+              isActiveHit && {
+                backgroundColor: theme.accentBg,
+                borderLeftWidth: 2,
+                borderLeftColor: theme.accent,
+                paddingLeft: 4,
+              },
             ]}
           >
             {item.spans.length === 0
@@ -691,7 +824,16 @@ export function TerminalScreen({
         </Pressable>
       );
     },
-    [theme.text, theme.warnBg, findOpen, findQuery, flashCopied],
+    [
+      theme.text,
+      theme.warnBg,
+      theme.accentBg,
+      theme.accent,
+      findOpen,
+      findQuery,
+      activeMatchLineIndex,
+      flashCopied,
+    ],
   );
 
   const statusDotColor = exited
@@ -699,16 +841,6 @@ export function TerminalScreen({
     : streamState === "connected" || streamState === "polling"
       ? theme.ok
       : theme.warn;
-  const displayLines: AnsiTermLine[] =
-    term && outputLines.length === 0
-      ? [
-          {
-            id: 0,
-            plain: `$ ${shortCwdTail(term.cwd)}`,
-            spans: [{ text: `$ ${shortCwdTail(term.cwd)}`, dim: true }],
-          },
-        ]
-      : outputLines;
 
   const visibleTabs = useMemo(() => {
     const aliveOrActive = allTerms.filter((t) => !t.exited || t.id === term?.id);
@@ -880,10 +1012,7 @@ export function TerminalScreen({
 
             {isDrawer && onCloseDrawer && (
               <Pressable
-                onPress={() => {
-                  void Haptics.selectionAsync();
-                  onCloseDrawer();
-                }}
+                onPress={handleCloseDrawer}
                 hitSlop={6}
                 style={styles.iconPill}
               >
@@ -942,16 +1071,7 @@ export function TerminalScreen({
               </Pressable>
 
               <Pressable
-                onPress={() => {
-                  setActionsOpen(false);
-                  const oldId = term?.id;
-                  const targetCwd = initialCwd || term?.cwd;
-                  if (oldId) {
-                    setAllTerms((prev) => prev.filter((t) => t.id !== oldId));
-                    void duetApi.deleteTerminal(host, oldId).catch(() => {});
-                  }
-                  void startTerminal(selectedWs, "", targetCwd);
-                }}
+                onPress={confirmRestartTerminal}
                 style={[styles.trayChip, { borderColor: theme.border, backgroundColor: theme.bg }]}
               >
                 <Text style={[styles.trayChipTxt, { color: theme.textSoft }]}>Restart</Text>
@@ -1058,14 +1178,54 @@ export function TerminalScreen({
               ]}
               value={findQuery}
               onChangeText={setFindQuery}
+              onSubmitEditing={() => jumpFindMatch(1)}
+              returnKeyType="search"
               placeholder="Find in terminal…"
               placeholderTextColor={theme.textDim}
               autoCapitalize="none"
               autoCorrect={false}
             />
             {findQuery.trim().length > 0 && (
-              <Text style={[styles.findCnt, { color: theme.textMuted }]}>{searchMatchCount}</Text>
+              <Text style={[styles.findCnt, { color: theme.textMuted }]}>
+                {searchMatchIndices.length > 0
+                  ? `${clampedMatchPos + 1}/${searchMatchIndices.length}`
+                  : "0/0"}
+              </Text>
             )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Previous match"
+              disabled={searchMatchIndices.length === 0}
+              onPress={() => jumpFindMatch(-1)}
+              hitSlop={4}
+              style={[
+                styles.findNavBtn,
+                {
+                  borderColor: theme.border,
+                  backgroundColor: theme.bgElevated,
+                  opacity: searchMatchIndices.length === 0 ? 0.4 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.findNavTxt, { color: theme.text }]}>↑</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Next match"
+              disabled={searchMatchIndices.length === 0}
+              onPress={() => jumpFindMatch(1)}
+              hitSlop={4}
+              style={[
+                styles.findNavBtn,
+                {
+                  borderColor: theme.border,
+                  backgroundColor: theme.bgElevated,
+                  opacity: searchMatchIndices.length === 0 ? 0.4 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.findNavTxt, { color: theme.text }]}>↓</Text>
+            </Pressable>
             <Pressable
               onPress={() => {
                 setFindOpen(false);
@@ -1092,11 +1252,26 @@ export function TerminalScreen({
             <FlatList
               ref={listRef}
               data={displayLines}
+              extraData={`${findOpen}:${findQuery}:${activeMatchLineIndex}`}
               keyExtractor={(item) => String(item.id)}
               renderItem={renderTermLine}
               style={styles.termView}
               contentContainerStyle={styles.termContent}
               onScroll={handleScroll}
+              onScrollToIndexFailed={(info) => {
+                listRef.current?.scrollToOffset({
+                  offset: Math.max(0, info.averageItemLength * info.index - 80),
+                  animated: false,
+                });
+                setTimeout(() => {
+                  if (!mountedRef.current || displayLines.length === 0) return;
+                  listRef.current?.scrollToIndex({
+                    index: Math.min(info.index, displayLines.length - 1),
+                    animated: true,
+                    viewPosition: 0.5,
+                  });
+                }, 60);
+              }}
               scrollEventThrottle={32}
               keyboardShouldPersistTaps="handled"
               keyboardDismissMode="interactive"
@@ -1152,6 +1327,54 @@ export function TerminalScreen({
             </View>
           ) : null}
         </View>
+
+        {term && exited && (
+          <View
+            style={[
+              styles.exitedBar,
+              { borderTopColor: theme.border, backgroundColor: theme.bgCard },
+            ]}
+          >
+            <View style={styles.exitedInfo}>
+              <View
+                style={[
+                  styles.tabDot,
+                  { backgroundColor: exitCode === 0 ? theme.warn : theme.err },
+                ]}
+              />
+              <Text
+                style={[
+                  styles.exitedTxt,
+                  { color: exitCode === 0 ? theme.textSoft : theme.err },
+                ]}
+                numberOfLines={1}
+              >
+                {exitCode !== null ? `Process exited (code ${exitCode})` : "Shell session exited"}
+              </Text>
+            </View>
+            <View style={styles.exitedActions}>
+              <Pressable
+                style={[styles.exitedRestartBtn, { backgroundColor: theme.accent }]}
+                onPress={executeRestartTerminal}
+              >
+                <Text style={[styles.exitedRestartTxt, { color: theme.accentText }]}>
+                  Restart Shell
+                </Text>
+              </Pressable>
+              {isDrawer && onCloseDrawer && (
+                <Pressable
+                  style={[
+                    styles.exitedCloseBtn,
+                    { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                  ]}
+                  onPress={handleCloseDrawer}
+                >
+                  <Text style={[styles.exitedCloseTxt, { color: theme.textSoft }]}>Close</Text>
+                </Pressable>
+              )}
+            </View>
+          </View>
+        )}
 
         {term && !exited && (
           <View style={[styles.inputArea, { borderTopColor: theme.border, backgroundColor: theme.bgCard }]}>
@@ -1318,6 +1541,31 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   findCnt: { fontSize: 11, fontFamily: MONO_FONT },
+  findNavBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  findNavTxt: { fontSize: 13, fontWeight: "700" },
+  exitedBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  exitedInfo: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },
+  exitedTxt: { flex: 1, fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600" },
+  exitedActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  exitedRestartBtn: { paddingHorizontal: 11, paddingVertical: 6, borderRadius: 7 },
+  exitedRestartTxt: { fontSize: 12, fontWeight: "700" },
+  exitedCloseBtn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, borderWidth: 1 },
+  exitedCloseTxt: { fontSize: 12, fontWeight: "600" },
   errBanner: {
     paddingHorizontal: 12,
     paddingVertical: 6,

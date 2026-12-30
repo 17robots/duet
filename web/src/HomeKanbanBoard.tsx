@@ -41,6 +41,13 @@ import type { OverviewWorkspaceCandidate } from "./overviewNav";
 import { HOME_WS, type DraftState } from "./stripState";
 import { formatAgo } from "./triageModel";
 import type { RunDetailResponse, RunRecord, StripColumn } from "./types";
+import {
+  buildVirtualOffsets,
+  computeScrollTopForIndex,
+  computeVirtualRange,
+  estimateKanbanCardHeight,
+  type VirtualRange,
+} from "./virtualList";
 
 export interface BoardPeekTarget {
   kind: "run" | "draft";
@@ -114,6 +121,214 @@ interface BoardDragState {
   hoverWs: string | null;
 }
 
+const HOME_BOARD_COMPACT_KEY = "duet.homeBoard.compact";
+const KANBAN_VIRTUAL_THRESHOLD = 20;
+const KANBAN_OVERSCAN_ITEMS = 4;
+const KANBAN_COL_GAP = 8;
+const SWIM_CELL_PAGE_SIZE = 10;
+
+function KanbanColumnList(props: {
+  colId: KanbanColumnId;
+  emptyText: string;
+  cards: KanbanCard[];
+  compact: boolean;
+  expandedSubsByCard: Record<string, boolean>;
+  selectedCardId: string | null;
+  hideScrollIntoView: boolean;
+  filterKey: string;
+  doneTotal: number;
+  onLoadMoreDone: () => void;
+  onNewDraft: () => void;
+  renderCard: (card: Accessor<KanbanCard>) => JSX.Element;
+}) {
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [viewportH, setViewportH] = createSignal(720);
+  let listEl: HTMLDivElement | undefined;
+  let scrollRaf = 0;
+  let selectSnapRaf = 0;
+  let resizeObs: ResizeObserver | null = null;
+
+  const stopScrollRaf = () => {
+    if (scrollRaf) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = 0;
+    }
+    if (selectSnapRaf) {
+      cancelAnimationFrame(selectSnapRaf);
+      selectSnapRaf = 0;
+    }
+  };
+
+  onCleanup(() => {
+    stopScrollRaf();
+    resizeObs?.disconnect();
+    resizeObs = null;
+  });
+
+  const handleScroll = (el: HTMLDivElement) => {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      setScrollTop(el.scrollTop);
+      if (el.clientHeight > 0 && Math.abs(el.clientHeight - viewportH()) > 24) {
+        setViewportH(el.clientHeight);
+      }
+    });
+  };
+
+  const attachListEl = (el: HTMLDivElement) => {
+    listEl = el;
+    if (el.clientHeight > 0) setViewportH(el.clientHeight);
+    resizeObs?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObs = new ResizeObserver(() => {
+        if (listEl && listEl.clientHeight > 0 && Math.abs(listEl.clientHeight - viewportH()) > 8) {
+          setViewportH(listEl.clientHeight);
+        }
+      });
+      resizeObs.observe(el);
+    }
+  };
+
+  const layout = createMemo(() => {
+    const list = props.cards;
+    const compact = props.compact;
+    const expanded = props.expandedSubsByCard;
+    const heights = new Array<number>(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      heights[i] = estimateKanbanCardHeight(c, compact, Boolean(expanded[c.id]));
+    }
+    return buildVirtualOffsets(heights, KANBAN_COL_GAP);
+  });
+
+  const range = createMemo<VirtualRange>((prev) => {
+    const next = computeVirtualRange(layout(), {
+      scrollTop: scrollTop(),
+      viewportH: viewportH(),
+      overscanItems: KANBAN_OVERSCAN_ITEMS,
+      threshold: KANBAN_VIRTUAL_THRESHOLD,
+    });
+    if (
+      prev &&
+      prev.startIdx === next.startIdx &&
+      prev.endIdx === next.endIdx &&
+      prev.topPad === next.topPad &&
+      prev.bottomPad === next.bottomPad &&
+      prev.virtualized === next.virtualized
+    ) {
+      return prev;
+    }
+    return next;
+  });
+
+  const visibleCards = createMemo(() => {
+    const r = range();
+    return r.virtualized ? props.cards.slice(r.startIdx, r.endIdx) : props.cards;
+  });
+
+  // Reset column scroll when search or workspace filter changes
+  createEffect(
+    () => props.filterKey,
+    () => {
+      stopScrollRaf();
+      setScrollTop(0);
+      if (listEl) listEl.scrollTop = 0;
+    },
+  );
+
+  // Ensure keyboard-selected card scrolls into view even when outside the mounted virtual slice
+  createEffect(
+    () => props.selectedCardId,
+    (id) => {
+      if (!id || !listEl || props.hideScrollIntoView) return;
+      const idx = props.cards.findIndex((c) => c.id === id);
+      if (idx < 0) return;
+      const existing = listEl.querySelector(
+        `[data-kb-card-id="${CSS.escape(id)}"]`,
+      ) as HTMLElement | null;
+      if (existing) {
+        existing.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return;
+      }
+      const nextTop = computeScrollTopForIndex(
+        layout(),
+        idx,
+        listEl.scrollTop,
+        listEl.clientHeight || viewportH(),
+        "nearest",
+        8,
+      );
+      if (nextTop !== null) {
+        listEl.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+      if (selectSnapRaf) cancelAnimationFrame(selectSnapRaf);
+      selectSnapRaf = requestAnimationFrame(() => {
+        selectSnapRaf = 0;
+        if (!listEl) return;
+        const mounted = listEl.querySelector(
+          `[data-kb-card-id="${CSS.escape(id)}"]`,
+        ) as HTMLElement | null;
+        mounted?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
+    },
+  );
+
+  return (
+    <div
+      ref={attachListEl}
+      class="kb-col-list"
+      onScroll={(e) => handleScroll(e.currentTarget)}
+    >
+      <Show when={range().topPad > 0}>
+        <div
+          class="kb-virt-spacer"
+          style={{ height: `${range().topPad}px` }}
+          aria-hidden="true"
+        />
+      </Show>
+      <For
+        each={visibleCards()}
+        keyed={(c) => c.id}
+        fallback={
+          <div class="kb-col-empty">
+            <span>{props.emptyText}</span>
+            <Show when={props.colId === "queued"}>
+              <button
+                type="button"
+                class="kb-empty-new-btn"
+                onClick={() => props.onNewDraft()}
+              >
+                <IconPlus size={11} />
+                <span>Queue a thread</span>
+              </button>
+            </Show>
+          </div>
+        }
+      >
+        {(card) => props.renderCard(card)}
+      </For>
+      <Show when={range().bottomPad > 0}>
+        <div
+          class="kb-virt-spacer"
+          style={{ height: `${range().bottomPad}px` }}
+          aria-hidden="true"
+        />
+      </Show>
+      <Show when={props.colId === "done" && props.doneTotal > props.cards.length}>
+        <button
+          type="button"
+          class="kb-load-more-btn"
+          onClick={() => props.onLoadMoreDone()}
+        >
+          Show more ({props.doneTotal - props.cards.length} older)
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 function readBoolPref(key: string, fallback: boolean): boolean {
   try {
     const raw = localStorage.getItem(key);
@@ -177,7 +392,7 @@ function describeDropAction(
   if (card.column === "done" && hoverCol !== "done") {
     return hoverCol === "queued" ? "Restore & snooze" : "Restore thread";
   }
-  if (hoverCol === "done") return "Archive to Done";
+  if (hoverCol === "done") return "Mark Done";
   if (hoverCol === "queued") return card.isSnoozed ? "" : "Snooze thread";
   if (card.isSnoozed && (hoverCol === "working" || hoverCol === "needs_you" || hoverCol === "ready")) {
     return "Wake thread";
@@ -214,6 +429,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   const [showDone, setShowDone] = createSignal(readBoolPref(HOME_BOARD_SHOW_DONE_KEY, true));
   const [groupByWs, setGroupByWs] = createSignal(readBoolPref(HOME_BOARD_GROUP_WS_KEY, false));
+  const [compactCards, setCompactCards] = createSignal(readBoolPref(HOME_BOARD_COMPACT_KEY, false));
   const [doneLimit, setDoneLimit] = createSignal(25);
   const [peekWidthPx, setPeekWidthPx] = createSignal<number | null>(null);
   const [peekSplitWidthPx, setPeekSplitWidthPx] = createSignal<number | null>(null);
@@ -232,7 +448,10 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
   const [wsMenuCardId, setWsMenuCardId] = createSignal<string | null>(null);
   const [peekWsMenuOpen, setPeekWsMenuOpen] = createSignal(false);
   const [newWsMenuOpen, setNewWsMenuOpen] = createSignal(false);
+  const [filterMenuOpen, setFilterMenuOpen] = createSignal(false);
+  const [viewMenuOpen, setViewMenuOpen] = createSignal(false);
   const [expandedSubsByCard, setExpandedSubsByCard] = createSignal<Record<string, boolean>>({});
+  const [swimCellLimits, setSwimCellLimits] = createSignal<Record<string, number>>({});
   const [dragState, setDragState] = createSignal<BoardDragState | null>(null);
   const [arrivedIds, setArrivedIds] = createSignal<Set<string>>(new Set());
 
@@ -308,11 +527,46 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     } catch {}
   };
 
+  const toggleCompactCards = () => {
+    const next = !compactCards();
+    setCompactCards(next);
+    try {
+      localStorage.setItem(HOME_BOARD_COMPACT_KEY, String(next));
+    } catch {}
+  };
+
   const visibleColumns = createMemo<KanbanColumnId[]>(() =>
     showDone() || searchTokens().some((t) => t.key === "is" && t.value === "done")
       ? ["queued", "working", "needs_you", "ready", "done"]
       : ["queued", "working", "needs_you", "ready"],
   );
+
+  // Decouple board snapshots & relative labels from 1Hz props.nowMs ticks:
+  // only step when the minute bucket rolls over or an active snooze deadline crosses nowMs.
+  const snoozedWakeTimes = createMemo(() => {
+    const wakes: number[] = [];
+    for (const r of props.runs) {
+      const until = Number(r.snoozed_until || 0);
+      if (until > 0) wakes.push(until);
+    }
+    return wakes;
+  });
+
+  const boardClockMs = createMemo<number>((prev) => {
+    const now = props.nowMs;
+    if (prev === undefined) return now;
+    if (Math.floor(now / 60_000) !== Math.floor(prev / 60_000)) {
+      return now;
+    }
+    const wakes = snoozedWakeTimes();
+    for (let i = 0; i < wakes.length; i++) {
+      const until = wakes[i];
+      if (until > prev && until <= now) {
+        return now;
+      }
+    }
+    return prev;
+  });
 
   const snapshot = createMemo(() =>
     buildKanbanBoard({
@@ -332,7 +586,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       searchTokens: searchTokens(),
       showDone: showDone(),
       doneLimit: doneLimit(),
-      nowMs: props.nowMs,
+      nowMs: boardClockMs(),
     }),
   );
 
@@ -458,6 +712,32 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     setSearchSugIdx(0);
   };
 
+  const hasFilterToken = (key: "is" | "in" | "by", value: string) => {
+    const lower = value.toLowerCase();
+    return searchTokens().some((t) => t.key === key && t.value.toLowerCase() === lower);
+  };
+
+  const toggleFilterToken = (key: "is" | "in" | "by", value: string) => {
+    const lower = value.toLowerCase();
+    setSearchTokens((prev) => {
+      if (prev.some((t) => t.key === key && t.value.toLowerCase() === lower)) {
+        return prev.filter((t) => !(t.key === key && t.value.toLowerCase() === lower));
+      }
+      return [...prev, { key, value: lower, raw: `${key}:${lower}` }];
+    });
+  };
+
+  const activeFilterCount = createMemo(
+    () => searchTokens().length + (props.workspaceFilter !== null ? 1 : 0),
+  );
+
+  const boardFilterKey = createMemo(
+    () =>
+      `${props.workspaceFilter ?? ""}|${searchQuery()}|${searchTokens()
+        .map((t) => t.raw)
+        .join(",")}`,
+  );
+
   const openFirstMatchingCard = () => {
     const prefCols: KanbanColumnId[] = ["needs_you", "working", "queued", "ready", "done"];
     for (const c of prefCols) {
@@ -499,11 +779,12 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
     }
   };
 
-  // Auto-scroll selected card smoothly into view on keyboard navigation
+  // Auto-scroll selected card smoothly into view in Swimlanes mode (flat columns handle
+  // virtualized scroll-into-view inside KanbanColumnList)
   createEffect(
     () => props.selectedCardId,
     (id) => {
-      if (!id || !rootRef) return;
+      if (!id || !rootRef || !groupByWs()) return;
       // On narrow/mobile viewports where the peek drawer covers the board fullscreen,
       // avoid calling scrollIntoView on hidden board cards underneath the active composer.
       if (props.peekTarget && typeof window !== "undefined" && window.innerWidth <= 900) return;
@@ -688,10 +969,16 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   const handleRootPointerDown = (e: PointerEvent) => {
     const target = e.target as HTMLElement | null;
-    if (!target?.closest(".kb-ws-popover, .kb-ws-pill-btn, .kb-peek-ws-wrap, .kb-new-wrap")) {
+    if (
+      !target?.closest(
+        ".kb-ws-popover, .kb-ws-pill-btn, .kb-peek-ws-wrap, .kb-new-wrap, .kb-topbar-menu-wrap",
+      )
+    ) {
       setWsMenuCardId(null);
       setPeekWsMenuOpen(false);
       setNewWsMenuOpen(false);
+      setFilterMenuOpen(false);
+      setViewMenuOpen(false);
     }
     if (!target?.closest(".kb-search-wrap")) {
       setSearchFocused(false);
@@ -703,7 +990,14 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   // Close open board workspace popovers on Escape before global Escape closes the peek drawer
   createEffect(
-    () => Boolean(newWsMenuOpen() || peekWsMenuOpen() || wsMenuCardId()),
+    () =>
+      Boolean(
+        newWsMenuOpen() ||
+          peekWsMenuOpen() ||
+          wsMenuCardId() ||
+          filterMenuOpen() ||
+          viewMenuOpen(),
+      ),
     (hasOpenMenu) => {
       if (!hasOpenMenu) return;
       const onEsc = (e: KeyboardEvent) => {
@@ -713,6 +1007,8 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
           setNewWsMenuOpen(false);
           setPeekWsMenuOpen(false);
           setWsMenuCardId(null);
+          setFilterMenuOpen(false);
+          setViewMenuOpen(false);
         }
       };
       window.addEventListener("keydown", onEsc, true);
@@ -994,7 +1290,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
       isPeeked() && (!props.peekCompanion || props.peekFocusSlot === "parent");
     const isDraggingThis = () => dragState()?.active && dragState()?.card.id === card().id;
     const isArrived = () => arrivedIds().has(card().id);
-    const pill = () => statusPillLabel(card(), props.nowMs);
+    const pill = () => statusPillLabel(card(), boardClockMs());
     const wsAccent = () => workspaceAccentIndex(card().workspace);
     const wsLabel = () => (card().workspace === HOME_WS ? "Home" : card().workspace);
     const isApproval = () => (card().status || "").toLowerCase() === "waiting_approval";
@@ -1040,7 +1336,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             </span>
           </Show>
           <Show when={card().updatedAt > 0 && !card().isSnoozed}>
-            <span class="kb-card-age">{formatAgo(card().updatedAt, props.nowMs)}</span>
+            <span class="kb-card-age">{formatAgo(card().updatedAt, boardClockMs())}</span>
           </Show>
         </div>
 
@@ -1279,7 +1575,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
             <button
               type="button"
               class="kb-act-btn subtle"
-              title="Mark Done / archive (Alt+W)"
+              title="Mark Done (Alt+W)"
               onClick={(e) => {
                 e.stopPropagation();
                 props.onArchiveRun(card().id);
@@ -1311,7 +1607,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
 
   return (
     <div
-      class={`kb-root ${props.peekTarget ? "has-peek" : ""} ${
+      class={`kb-root ${compactCards() ? "kb-compact" : ""} ${props.peekTarget ? "has-peek" : ""} ${
         props.peekCompanion ? "has-split" : ""
       }`}
       tabindex={-1}
@@ -1407,7 +1703,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               <button
                 type="button"
                 class="kb-ws-chip kb-ws-add-chip"
-                title="Add workspace (open folder, create project, or clone repo)"
+                title="Add workspace (open folder, create workspace, or clone repo)"
                 aria-label="Add workspace"
                 onClick={() =>
                   props.onAddWorkspace((newWs) => {
@@ -1417,17 +1713,6 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               >
                 <IconPlus size={11} />
               </button>
-              <Show when={props.onOpenWorkspaceSettings}>
-                <button
-                  type="button"
-                  class="kb-ws-chip kb-ws-manage-chip"
-                  title="Manage workspaces (rename, folders, presets, icons)"
-                  aria-label="Manage workspaces"
-                  onClick={() => props.onOpenWorkspaceSettings?.(props.workspaceFilter ?? undefined)}
-                >
-                  <span>Manage</span>
-                </button>
-              </Show>
             </div>
           </div>
 
@@ -1458,7 +1743,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                   }}
                   type="text"
                   class="kb-search-input"
-                  placeholder={searchTokens().length > 0 ? "Add filter…" : "Search (/ · in: is: by:)"}
+                  placeholder={searchTokens().length > 0 ? "Add filter…" : "Filter threads…"}
                   value={searchQuery()}
                   onFocus={() => {
                     setSearchFocused(true);
@@ -1550,28 +1835,221 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
               </Show>
             </div>
 
-            <button
-              type="button"
-              class={`kb-tool-btn ${groupByWs() ? "active" : ""}`}
-              title="Group cards into horizontal swimlanes by workspace (:lanes)"
-              onClick={toggleGroupByWs}
-            >
-              <IconFolder size={12} />
-              <span>Lanes</span>
-            </button>
+            {/* Filter popover */}
+            <div class="kb-topbar-menu-wrap">
+              <button
+                type="button"
+                class={`kb-tool-btn ${filterMenuOpen() || activeFilterCount() > 0 ? "active" : ""}`}
+                title="Filter threads by status, workspace, or provider"
+                aria-haspopup="menu"
+                aria-expanded={filterMenuOpen() ? "true" : "false"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setViewMenuOpen(false);
+                  setNewWsMenuOpen(false);
+                  setWsMenuCardId(null);
+                  setPeekWsMenuOpen(false);
+                  setFilterMenuOpen((v) => !v);
+                }}
+              >
+                <span>Filter</span>
+                <Show when={activeFilterCount() > 0}>
+                  <span class="kb-ws-cnt">{activeFilterCount()}</span>
+                </Show>
+                <IconChevronDown size={11} />
+              </button>
+              <Show when={filterMenuOpen()}>
+                <div
+                  class="kb-ws-popover kb-filter-popover"
+                  role="menu"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div class="kb-ws-pop-head">Status</div>
+                  {(
+                    [
+                      { value: "waiting", label: "Needs You" },
+                      { value: "working", label: "Running" },
+                      { value: "unread", label: "Unread" },
+                      { value: "draft", label: "Drafts" },
+                      { value: "snoozed", label: "Snoozed" },
+                      { value: "failed", label: "Failed" },
+                      { value: "done", label: "Done" },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={hasFilterToken("is", st.value) ? "true" : "false"}
+                      class={`kb-ws-pop-item ${hasFilterToken("is", st.value) ? "active" : ""}`}
+                      onClick={() => toggleFilterToken("is", st.value)}
+                    >
+                      <span class="kb-pop-label">{st.label}</span>
+                      <Show when={hasFilterToken("is", st.value)}>
+                        <IconCheck size={12} />
+                      </Show>
+                    </button>
+                  ))}
 
-            <button
-              type="button"
-              class={`kb-tool-btn ${showDone() ? "active" : ""}`}
-              title="Show or hide the Done column (:done)"
-              onClick={toggleShowDone}
-            >
-              <IconCheck size={12} />
-              <span>Done</span>
-              <Show when={snapshot().doneTotal > 0}>
-                <span class="kb-ws-cnt">{snapshot().doneTotal}</span>
+                  <div class="kb-ws-pop-divider" />
+                  <div class="kb-ws-pop-head">Workspace</div>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={props.workspaceFilter === null ? "true" : "false"}
+                    class={`kb-ws-pop-item ${props.workspaceFilter === null ? "active" : ""}`}
+                    onClick={() => props.onWorkspaceFilterChange(null)}
+                  >
+                    <span class="kb-pop-label">All workspaces</span>
+                    <Show when={props.workspaceFilter === null}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <For each={workspaceListForMenu()} keyed={(w) => w}>
+                    {(w) => (
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={props.workspaceFilter === w() ? "true" : "false"}
+                        class={`kb-ws-pop-item ${props.workspaceFilter === w() ? "active" : ""}`}
+                        onClick={() =>
+                          props.onWorkspaceFilterChange(props.workspaceFilter === w() ? null : w())
+                        }
+                      >
+                        <span class={`kb-ws-dot ws-accent-${workspaceAccentIndex(w())}`} />
+                        <span class="kb-pop-label">{w() === HOME_WS ? "Home" : `/${w()}`}</span>
+                        <Show when={props.workspaceFilter === w()}>
+                          <IconCheck size={12} />
+                        </Show>
+                      </button>
+                    )}
+                  </For>
+
+                  <Show when={availableProviders().length > 0}>
+                    <div class="kb-ws-pop-divider" />
+                    <div class="kb-ws-pop-head">Provider</div>
+                    <For each={availableProviders()} keyed={(p) => p}>
+                      {(prov) => (
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={hasFilterToken("by", prov()) ? "true" : "false"}
+                          class={`kb-ws-pop-item ${hasFilterToken("by", prov()) ? "active" : ""}`}
+                          onClick={() => toggleFilterToken("by", prov())}
+                        >
+                          <span class="kb-pop-label">{prov()}</span>
+                          <Show when={hasFilterToken("by", prov())}>
+                            <IconCheck size={12} />
+                          </Show>
+                        </button>
+                      )}
+                    </For>
+                  </Show>
+
+                  <Show when={activeFilterCount() > 0 || searchQuery()}>
+                    <div class="kb-ws-pop-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="kb-ws-pop-item"
+                      onClick={() => {
+                        clearAllSearch();
+                        props.onWorkspaceFilterChange(null);
+                        setFilterMenuOpen(false);
+                      }}
+                    >
+                      <span class="kb-pop-label">Clear all filters</span>
+                    </button>
+                  </Show>
+                </div>
               </Show>
-            </button>
+            </div>
+
+            {/* View options popover */}
+            <div class="kb-topbar-menu-wrap">
+              <button
+                type="button"
+                class={`kb-tool-btn ${viewMenuOpen() || groupByWs() || compactCards() ? "active" : ""}`}
+                title="Board display options"
+                aria-haspopup="menu"
+                aria-expanded={viewMenuOpen() ? "true" : "false"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setFilterMenuOpen(false);
+                  setNewWsMenuOpen(false);
+                  setWsMenuCardId(null);
+                  setPeekWsMenuOpen(false);
+                  setViewMenuOpen((v) => !v);
+                }}
+              >
+                <span>View</span>
+                <IconChevronDown size={11} />
+              </button>
+              <Show when={viewMenuOpen()}>
+                <div
+                  class="kb-ws-popover kb-view-popover"
+                  role="menu"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div class="kb-ws-pop-head">Display</div>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={groupByWs() ? "true" : "false"}
+                    class={`kb-ws-pop-item ${groupByWs() ? "active" : ""}`}
+                    onClick={toggleGroupByWs}
+                  >
+                    <IconFolder size={12} />
+                    <span class="kb-pop-label">Group by workspace</span>
+                    <Show when={groupByWs()}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={showDone() ? "true" : "false"}
+                    class={`kb-ws-pop-item ${showDone() ? "active" : ""}`}
+                    onClick={toggleShowDone}
+                  >
+                    <IconCheck size={12} />
+                    <span class="kb-pop-label">Show Done column</span>
+                    <Show when={snapshot().doneTotal > 0}>
+                      <span class="kb-ws-cnt">{snapshot().doneTotal}</span>
+                    </Show>
+                    <Show when={showDone()}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={compactCards() ? "true" : "false"}
+                    class={`kb-ws-pop-item ${compactCards() ? "active" : ""}`}
+                    onClick={toggleCompactCards}
+                  >
+                    <IconGrid size={12} />
+                    <span class="kb-pop-label">Compact cards</span>
+                    <Show when={compactCards()}>
+                      <IconCheck size={12} />
+                    </Show>
+                  </button>
+                  <Show when={props.onOpenWorkspaceSettings}>
+                    <div class="kb-ws-pop-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="kb-ws-pop-item"
+                      onClick={() => {
+                        setViewMenuOpen(false);
+                        props.onOpenWorkspaceSettings?.(props.workspaceFilter ?? undefined);
+                      }}
+                    >
+                      <span class="kb-pop-label">Manage workspaces…</span>
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+            </div>
 
             <div class="kb-new-wrap">
               <div class="kb-new-group has-menu">
@@ -1728,6 +2206,19 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                             const cards = createMemo(() =>
                               snapshot().byColumn[col().id].filter((c) => c.workspace === ws()),
                             );
+                            const cellKey = () => `${ws()}:${col().id}`;
+                            const cellLimit = createMemo(() => {
+                              const base = swimCellLimits()[cellKey()] ?? SWIM_CELL_PAGE_SIZE;
+                              const selId = props.selectedCardId;
+                              if (selId) {
+                                const selIdx = cards().findIndex((c) => c.id === selId);
+                                if (selIdx >= base) return selIdx + 5;
+                              }
+                              return base;
+                            });
+                            const visibleCellCards = createMemo(() =>
+                              cards().length > cellLimit() ? cards().slice(0, cellLimit()) : cards(),
+                            );
                             const isHover = () =>
                               dragState()?.active &&
                               dragState()?.hoverCol === col().id &&
@@ -1738,9 +2229,24 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                                 data-kanban-col={col().id}
                                 data-kanban-ws={ws()}
                               >
-                                <For each={cards()} keyed={(c) => c.id}>
+                                <For each={visibleCellCards()} keyed={(c) => c.id}>
                                   {(card) => renderCard(card)}
                                 </For>
+                                <Show when={cards().length > visibleCellCards().length}>
+                                  <button
+                                    type="button"
+                                    class="kb-load-more-btn"
+                                    onClick={() => {
+                                      const k = cellKey();
+                                      setSwimCellLimits((prev) => ({
+                                        ...prev,
+                                        [k]: (prev[k] ?? SWIM_CELL_PAGE_SIZE) + SWIM_CELL_PAGE_SIZE,
+                                      }));
+                                    }}
+                                  >
+                                    Show more ({cards().length - visibleCellCards().length} more)
+                                  </button>
+                                </Show>
                               </div>
                             );
                           }}
@@ -1813,39 +2319,24 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                       <div class="kb-drop-banner">{dropHint()}</div>
                     </Show>
 
-                    <div class="kb-col-list">
-                      <For
-                        each={cards()}
-                        keyed={(c) => c.id}
-                        fallback={
-                          <div class="kb-col-empty">
-                            <span>{col().emptyText}</span>
-                            <Show when={col().id === "queued"}>
-                              <button
-                                type="button"
-                                class="kb-empty-new-btn"
-                                onClick={() => props.onNewDraft(props.workspaceFilter ?? undefined)}
-                              >
-                                <IconPlus size={11} />
-                                <span>Queue a thread</span>
-                              </button>
-                            </Show>
-                          </div>
-                        }
-                      >
-                        {(card) => renderCard(card)}
-                      </For>
-
-                      <Show when={col().id === "done" && snapshot().doneTotal > cards().length}>
-                        <button
-                          type="button"
-                          class="kb-load-more-btn"
-                          onClick={() => setDoneLimit((n) => n + 25)}
-                        >
-                          Show more ({snapshot().doneTotal - cards().length} older)
-                        </button>
-                      </Show>
-                    </div>
+                    <KanbanColumnList
+                      colId={col().id}
+                      emptyText={col().emptyText}
+                      cards={cards()}
+                      compact={compactCards()}
+                      expandedSubsByCard={expandedSubsByCard()}
+                      selectedCardId={props.selectedCardId}
+                      hideScrollIntoView={Boolean(
+                        props.peekTarget &&
+                          typeof window !== "undefined" &&
+                          window.innerWidth <= 900,
+                      )}
+                      filterKey={boardFilterKey()}
+                      doneTotal={snapshot().doneTotal}
+                      onLoadMoreDone={() => setDoneLimit((n) => n + 25)}
+                      onNewDraft={() => props.onNewDraft(props.workspaceFilter ?? undefined)}
+                      renderCard={renderCard}
+                    />
                   </section>
                 );
               }}
@@ -2154,7 +2645,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                         <button
                           type="button"
                           class="kb-peek-btn"
-                          title="Archive to Done (Alt+W)"
+                          title="Mark Done (Alt+W)"
                           onClick={() => {
                             props.onArchiveRun(target().id);
                           }}

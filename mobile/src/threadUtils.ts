@@ -558,3 +558,67 @@ export function computeNextStripAutoHidden(s: StripAutoHideSample): {
   }
   return { hidden: s.prevHidden, toggled: false };
 }
+
+/** Format a voice recording duration in seconds as MM:SS. */
+export function formatVoiceDuration(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+/**
+ * Extract a concise 1-line summary of the pending tool/command waiting for approval on a turn.
+ */
+export function summarizePendingApprovalDetail(
+  step: { title?: string; provider?: string },
+  acts: ReadonlyArray<{ kind?: string; text?: string }>,
+  approvals: ReadonlyArray<{ status?: string; title?: string; description?: string }>,
+): string {
+  const collapse = (raw: string, maxLen = 120): string => {
+    const cleaned = raw.replace(/\s+/g, " ").trim();
+    if (!cleaned) return "";
+    return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  };
+
+  // 1. Prefer a pending (or latest) approval prompt attached to this step
+  const pendingApproval =
+    [...approvals].reverse().find((p) => !p.status || p.status === "pending") ??
+    approvals[approvals.length - 1];
+  if (pendingApproval) {
+    const title = collapse((pendingApproval.title || "").replace(/^⚠\s*/, ""), 60);
+    const firstDescLine = (pendingApproval.description || "")
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean);
+    const desc = collapse(firstDescLine || "", 100);
+    if (title && desc && title.toLowerCase() !== desc.toLowerCase()) {
+      return collapse(`${title}: ${desc}`, 120);
+    }
+    if (desc) return desc;
+    if (title) return title;
+  }
+
+  // 2. Fallback to the latest command / tool / approval event on this step
+  for (let i = acts.length - 1; i >= 0; i--) {
+    const ev = acts[i];
+    if (!ev) continue;
+    const k = (ev.kind || "").toLowerCase();
+    if (k === "command" || k === "tool" || k === "approval" || k === "waiting_approval") {
+      const firstLine = (ev.text || "")
+        .split("\n")
+        .map((l) => l.trim())
+        .find(Boolean);
+      const summary = collapse(firstLine || "", 120);
+      if (summary) return summary;
+    }
+  }
+
+  // 3. Fallback to step title if informative
+  const stepTitle = collapse(step.title || "", 100);
+  if (stepTitle && !/^(step|turn|assistant)$/i.test(stepTitle)) {
+    return stepTitle;
+  }
+
+  return "Pending tool or command confirmation";
+}

@@ -107,7 +107,8 @@ import {
   cleanPromptText,
 } from "./MentionMenu";
 import { buildTurnLink, copyTextToClipboard } from "./UserMessageBubble";
-import { MODEL_OPTIONS } from "./ModelPicker";
+import { MODEL_OPTIONS, ModelPicker } from "./ModelPicker";
+import { normalizeInterfaceMode, shouldShowHomeBoardToggle } from "./progressiveDisclosure";
 import type { TurnCheckpointItem } from "./DiffPane";
 import type { ImportCategory, ImportInitialSource } from "./ImportModal";
 import type { SharedBrowserUpdate } from "./PreviewPane";
@@ -122,7 +123,13 @@ import {
   saveAndApplyAppearance,
 } from "./themes";
 import { type SideChatSummaryItem, ThreadPane, clearThreadColumnCaches, statusMeta } from "./ThreadColumn";
-import { AppContext, type AppContextValue, type ProjectCreatorOptions } from "./AppContext";
+import {
+  AppContext,
+  type AppContextValue,
+  type ErrorNotice,
+  type ErrorNoticeOptions,
+  type ProjectCreatorOptions,
+} from "./AppContext";
 import { DraftPane } from "./DraftPane";
 import { AppModalsDock } from "./AppModalsDock";
 import { attachGlobalShortcutsAndLifecycle } from "./useGlobalShortcuts";
@@ -132,6 +139,8 @@ import {
   createEventStreamSessionState,
   resetEventStreamSessionState,
 } from "./useEventStream";
+
+const HOME_QUICK_PROMPT_KEY = "duet.home.quickPrompt.v1";
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -167,7 +176,20 @@ function preloadTerminalPaneAndXterm() {
     terminalRuntimePreloadStarted = false;
   });
 }
-if (typeof window !== "undefined") {
+function savedLayoutHasTerminalPane(): boolean {
+  const saved = loadSavedLayout();
+  if (!saved || !saved.columnsByWs) return false;
+  for (const cols of Object.values(saved.columnsByWs)) {
+    if (!Array.isArray(cols)) continue;
+    for (const col of cols) {
+      if (Array.isArray(col?.runIds) && col.runIds.some((id) => typeof id === "string" && id.startsWith("term-"))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+if (typeof window !== "undefined" && savedLayoutHasTerminalPane()) {
   const schedulePreload = () => preloadTerminalPaneAndXterm();
   const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
     .requestIdleCallback;
@@ -485,7 +507,22 @@ function AppMain() {
   const [raceScorecards, setRaceScorecards] = createSignal<Record<string, RaceEntryResult[]>>({});
   const [raceScoreLoading, setRaceScoreLoading] = createSignal(false);
   const [raceAdoptingId, setRaceAdoptingId] = createSignal("");
-  const [homeQuickPrompt, setHomeQuickPrompt] = createSignal("");
+  const [homeQuickPrompt, setHomeQuickPrompt] = createSignal(
+    safeStorageGet(HOME_QUICK_PROMPT_KEY) || "",
+  );
+  const [homeQuickProvider, setHomeQuickProvider] = createSignal("");
+  const [homeQuickModel, setHomeQuickModel] = createSignal("");
+  createEffect(
+    () => homeQuickPrompt(),
+    (val) => {
+      try {
+        if (val) localStorage.setItem(HOME_QUICK_PROMPT_KEY, val);
+        else localStorage.removeItem(HOME_QUICK_PROMPT_KEY);
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+  );
   const [homeIssues, setHomeIssues] = createSignal<IssueSummary[]>([]);
   const [homeIssuesLoading, setHomeIssuesLoading] = createSignal(false);
   const [homeIssuesLoaded, setHomeIssuesLoaded] = createSignal(false);
@@ -1448,6 +1485,13 @@ function AppMain() {
     actionLabel?: string;
     onClick?: () => void;
   } | null>(null);
+  const [errorNotices, setErrorNotices] = createSignal<ErrorNotice[]>([]);
+  const showHomeBoardToggle = createMemo(() =>
+    shouldShowHomeBoardToggle({
+      mode: normalizeInterfaceMode(appearance().interfaceMode),
+      homeViewMode: homeViewMode(),
+    }),
+  );
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   // Unified Navigator pin/peek state (defaults to pinned on desktop >= 900px, forced transient drawer below 768px)
@@ -1815,7 +1859,40 @@ function AppMain() {
       toastTimer = null;
     }, opts?.onUndo || opts?.onClick ? 5500 : 4200);
   };
-  const showError = (msg: string) => showToast(msg);
+  let errorNoticeSeq = 0;
+  const dismissError = (id: string) => {
+    setErrorNotices((prev) => prev.filter((item) => item.id !== id));
+  };
+  const clearErrors = () => {
+    setErrorNotices([]);
+  };
+  const showError = (msg: string, opts?: ErrorNoticeOptions) => {
+    const clean = (msg || "").trim() || "Something went wrong";
+    setErrorNotices((prev) => {
+      const existingIdx = prev.findIndex((item) => item.message === clean);
+      if (existingIdx >= 0) {
+        const existing = prev[existingIdx];
+        const updated: ErrorNotice = {
+          ...existing,
+          count: existing.count + 1,
+          createdAt: Date.now(),
+          retryLabel: opts?.retryLabel ?? existing.retryLabel,
+          onRetry: opts?.onRetry ?? existing.onRetry,
+        };
+        const rest = prev.filter((_, idx) => idx !== existingIdx);
+        return [...rest, updated];
+      }
+      const next: ErrorNotice = {
+        id: `err-${Date.now()}-${++errorNoticeSeq}`,
+        message: clean,
+        count: 1,
+        createdAt: Date.now(),
+        retryLabel: opts?.retryLabel,
+        onRetry: opts?.onRetry,
+      };
+      return [...prev.slice(-4), next];
+    });
+  };
 
   const focusRunById = (runId: string) => {
     const clean = runId.trim();
@@ -3454,7 +3531,7 @@ function AppMain() {
 
     const note =
       activeRunIds.length > 0
-        ? `Removed /${ws} (${activeRunIds.length} thread${activeRunIds.length === 1 ? "" : "s"} moved to Settled)`
+        ? `Removed /${ws} (${activeRunIds.length} thread${activeRunIds.length === 1 ? "" : "s"} moved to Done)`
         : `Removed workspace /${ws}`;
     showToast(note, {
       undoLabel: "Undo",
@@ -5443,7 +5520,7 @@ function AppMain() {
       showToast(
         res.applied
           ? `Adopted winner (${res.detail || "applied to workspace"}) · cleaned ${res.cleaned_losers} contender${res.cleaned_losers === 1 ? "" : "s"}`
-          : `Kept winner · settled ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"}`,
+          : `Kept winner · marked ${losers.length} comparison ${losers.length === 1 ? "thread" : "threads"} Done`,
       );
       void refreshRunsAndUsage();
     } catch (e) {
@@ -5818,12 +5895,14 @@ function AppMain() {
     try {
       const pref = wsDefaultModelPref(HOME_WS);
       const chosenMode = forceConductor ? "conductor" : homeMode();
+      const chosenProvider = homeQuickProvider() || pref.provider;
+      const chosenModel = homeQuickProvider() ? homeQuickModel() : pref.model;
       const res = await api.createRun({
         workspace: HOME_WS,
         workflow: "quick",
         prompt: text,
-        provider: pref.provider,
-        model: pref.model,
+        provider: chosenProvider,
+        model: chosenModel,
         cwd: ".",
         thread_kind: "main",
         effort: pref.effort,
@@ -7950,7 +8029,7 @@ function AppMain() {
       (runObj?.title || "").trim() ||
       cleanPromptText(runObj?.prompt || "", "Thread")
     ).slice(0, 36);
-    showToast(`Settled "${label}"`, {
+    showToast(`Marked "${label}" Done`, {
       undoLabel: "Undo",
       onUndo: () => {
         void api.unarchiveRun(runId).then(async () => {
@@ -7968,11 +8047,11 @@ function AppMain() {
       await refreshRunsAndUsage();
       showToast(
         res.settled_count > 0
-          ? `Settled ${res.settled_count} finished ${res.settled_count === 1 ? "thread" : "threads"}`
-          : `No finished unpinned threads to settle`,
+          ? `Marked ${res.settled_count} finished ${res.settled_count === 1 ? "thread" : "threads"} Done`
+          : `No finished unpinned threads to mark Done`,
       );
     } catch (err) {
-      showError(err instanceof Error ? err.message : "Bulk settle failed");
+      showError(err instanceof Error ? err.message : "Mark Done failed");
     }
   };
 
@@ -8014,7 +8093,7 @@ function AppMain() {
         });
         await refreshRunsAndUsage();
         showToast(
-          `Auto-settled ${res.count} linked thread${res.count === 1 ? "" : "s"} after merging${info.label ? ` ${info.label}` : ""}`,
+          `Auto-marked ${res.count} linked thread${res.count === 1 ? "" : "s"} Done after merging${info.label ? ` ${info.label}` : ""}`,
         );
       }
     } catch {
@@ -8170,7 +8249,7 @@ function AppMain() {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showError(`Exported ${res.filename}`);
+      showToast(`Exported ${res.filename}`);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Export failed");
     }
@@ -8186,7 +8265,7 @@ function AppMain() {
       if (res.mode === "ssh" && res.ssh_target) {
         void spawnTerminalColumn(ws, workspaceDirOf(ws), res.ssh_target, res.ssh_cmd || "");
       }
-      showError(res.detail || "Thread handed off to remote host.");
+      showToast(res.detail || "Thread handed off to remote host.");
       await ensureRunDetail(runId);
     } catch (err) {
       showError(err instanceof Error ? err.message : "Remote handoff failed");
@@ -9652,13 +9731,13 @@ function AppMain() {
           showToast("Inbox clear — no other active threads.");
         }
       } else {
-        showToast("Focus a thread to settle it.");
+        showToast("Focus a thread to mark it Done.");
       }
       return;
     }
     const rec = runsById().get(id);
     if (!rec) {
-      showToast("Focus a thread to settle it.");
+      showToast("Focus a thread to mark it Done.");
       return;
     }
     const ws = (rec.workspace || HOME_WS).trim() || HOME_WS;
@@ -10908,10 +10987,19 @@ function AppMain() {
                         .catch((err) => showError(err.message))
                     }
                     onRewind={(opId) =>
-                      void api
+                      api
                         .rewindRun(rid(), opId ?? "")
-                        .then(() => ensureRunDetail(rid()))
-                        .catch((err) => showError(err.message))
+                        .then(async () => {
+                          await ensureRunDetail(rid(), true);
+                          showToast(
+                            opId
+                              ? `Rewound worktree to checkpoint ${opId.slice(0, 8)}`
+                              : "Rewound working tree back to HEAD",
+                          );
+                        })
+                        .catch((err) =>
+                          showError(err instanceof Error ? err.message : "Rewind failed"),
+                        )
                     }
                     onResumeRun={(prov, mod) =>
                       void api
@@ -11198,7 +11286,7 @@ function AppMain() {
       if (!settled) {
         items.push(
           {
-            label: "Settle thread",
+            label: "Mark Done",
             hint: formatChord(keybinds().settleFocused),
             sep: true,
             onSelect: () => {
@@ -11208,7 +11296,7 @@ function AppMain() {
                 note: "",
                 cleanupWorktree: Boolean(r.worktree_path),
                 commitMessage: "",
-              }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+              }).catch((err) => showError(err instanceof Error ? err.message : "Mark Done failed"));
             },
           },
           {
@@ -11347,6 +11435,7 @@ function AppMain() {
       }
     },
     ctxMenu, setCtxMenu, pointerDrag, toastState, setToastState,
+    errorNotices, dismissError, clearErrors,
     workspaceDirOf, rememberWsModelPref, executeSlashCommand,
     jumpToRun, focusRunById, jumpToNextFlowThread, goHome, homeFeedScope, toggleHomeFeedScope, homeViewMode, toggleHomeViewMode, goToWorkspace,
     switchWorkspacePalette: (ws) => {
@@ -11578,7 +11667,7 @@ function AppMain() {
               note: "",
               cleanupWorktree: Boolean(r?.worktree_path),
               commitMessage: "",
-            }).catch((err) => showError(err instanceof Error ? err.message : "Settle failed"));
+            }).catch((err) => showError(err instanceof Error ? err.message : "Mark Done failed"));
           }}
           onSnoozeRun={(r) => {
             const st = liveStatusById()[r.id] || r.status;
@@ -12121,6 +12210,7 @@ function AppMain() {
                                 prewarmTerminalForDir(workspaceDirOf(activeWorkspace()), "strip");
                               }}
                               onMouseDown={() => preloadTerminalPaneAndXterm()}
+                              onFocus={() => preloadTerminalPaneAndXterm()}
                               onClick={() => void spawnTerminalColumn(stripWs())}
                             >
                               <IconTerminal size={13} /> Terminal
@@ -12160,17 +12250,20 @@ function AppMain() {
                             </h2>
                           </div>
                           <div class="seg-group slim">
-                            <button
-                              type="button"
-                              class="seg-btn"
-                              title="Switch Home to live Kanban Board view"
-                              onClick={() => setHomeViewModeValue("board", false)}
-                            >
-                              Board
-                            </button>
+                            <Show when={showHomeBoardToggle()}>
+                              <button
+                                type="button"
+                                class="seg-btn"
+                                title="Switch Home to live Kanban Board view"
+                                onClick={() => setHomeViewModeValue("board", false)}
+                              >
+                                Board
+                              </button>
+                            </Show>
                             <button
                               type="button"
                               class={`seg-btn ${homeMode() === "conductor" ? "active" : ""}`}
+                              title="Coordinate work across projects and delegate sub-tasks"
                               onClick={() => {
                                 setHomeMode("conductor");
                                 try {
@@ -12183,6 +12276,7 @@ function AppMain() {
                             <button
                               type="button"
                               class={`seg-btn ${homeMode() === "default" ? "active" : ""}`}
+                              title="Start a direct single-thread chat"
                               onClick={() => {
                                 setHomeMode("default");
                                 try {
@@ -12212,32 +12306,50 @@ function AppMain() {
                           </div>
                         </Show>
 
-                        <form
-                          class="home-lp-form"
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void launchHomeQuickChat();
-                          }}
-                        >
-                          <input
-                            class="home-lp-input"
-                            type="text"
-                            placeholder={
-                              homeMode() === "conductor"
-                                ? "Ask Conductor across your projects…"
-                                : "Ask anything…"
-                            }
-                            value={homeQuickPrompt()}
-                            onInput={(e) => setHomeQuickPrompt(e.currentTarget.value)}
-                          />
-                          <button
-                            type="submit"
-                            class="send-btn primary home-lp-send"
-                            disabled={!homeQuickPrompt().trim() || homeQuickSending()}
+                        <div class="home-lp-prompt-block">
+                          <form
+                            class="home-lp-form"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void launchHomeQuickChat();
+                            }}
                           >
-                            {homeQuickSending() ? "…" : homeMode() === "conductor" ? "Dispatch ↵" : "Start ↵"}
-                          </button>
-                        </form>
+                            <input
+                              class="home-lp-input"
+                              type="text"
+                              placeholder={
+                                homeMode() === "conductor"
+                                  ? "Ask Conductor across your projects…"
+                                  : "Ask anything…"
+                              }
+                              value={homeQuickPrompt()}
+                              onInput={(e) => setHomeQuickPrompt(e.currentTarget.value)}
+                            />
+                            <button
+                              type="submit"
+                              class="send-btn primary home-lp-send"
+                              disabled={!homeQuickPrompt().trim() || homeQuickSending()}
+                            >
+                              {homeQuickSending() ? "…" : homeMode() === "conductor" ? "Dispatch ↵" : "Start ↵"}
+                            </button>
+                          </form>
+                          <div class="home-lp-prompt-meta">
+                            <ModelPicker
+                              providers={pickerProviders()}
+                              provider={homeQuickProvider() || wsDefaultModelPref(HOME_WS).provider || defaultProvider()}
+                              model={homeQuickProvider() ? homeQuickModel() : wsDefaultModelPref(HOME_WS).model}
+                              onChange={(prov, mod) => {
+                                setHomeQuickProvider(prov);
+                                setHomeQuickModel(mod);
+                              }}
+                            />
+                            <span class="home-lp-mode-hint">
+                              {homeMode() === "conductor"
+                                ? "Conductor delegates across projects · Chat starts a direct thread"
+                                : "Chat starts a direct thread · Conductor delegates across projects"}
+                            </span>
+                          </div>
+                        </div>
 
                         <Show when={attentionRuns().length > 0}>
                           <div class="home-lp-section">
@@ -12288,7 +12400,7 @@ function AppMain() {
 
                         <div class="home-lp-section">
                           <div class="home-lp-sec-head">
-                            <span>Projects</span>
+                            <span>Workspaces</span>
                             <div style="display:flex;align-items:center;gap:10px;">
                               <Show when={homeIssues().length > 0}>
                                 <button
@@ -12304,7 +12416,7 @@ function AppMain() {
                                 class="home-lp-link"
                                 onClick={() => openProjectCreator("create")}
                               >
-                                + New project
+                                + New workspace
                               </button>
                             </div>
                           </div>
@@ -12520,17 +12632,19 @@ function AppMain() {
             </div>
             </div>
 
-            {/* Whisper-quiet Floating Pill Minimap — hidden when single-column (except Home where Strip/Board toggle lives) */}
+            {/* Whisper-quiet Floating Pill Minimap — hidden when single-column (except Home when Board toggle or threads are active) */}
             <Show
               when={
                 !overviewMode() &&
                 !zenFocusMode() &&
                 !isHomeBoardActive() &&
-                (activeColumns().length > 1 || isHomeWorkspace(activeWorkspace()))
+                (activeColumns().length > 1 ||
+                  (isHomeWorkspace(activeWorkspace()) &&
+                    (showHomeBoardToggle() || activeColumns().length > 0)))
               }
             >
               <div class={`floating-minimap ${ctrlPeek() ? "is-peeking" : ""}`}>
-                <Show when={isHomeWorkspace(activeWorkspace())}>
+                <Show when={isHomeWorkspace(activeWorkspace()) && showHomeBoardToggle()}>
                   <div class="mini-home-scope" role="group" aria-label="Home layout mode">
                     <button
                       type="button"
@@ -12549,6 +12663,8 @@ function AppMain() {
                       Board
                     </button>
                   </div>
+                </Show>
+                <Show when={isHomeWorkspace(activeWorkspace())}>
                   <div class="mini-home-scope" role="group" aria-label="Home strip threads">
                     <button
                       type="button"

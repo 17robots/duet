@@ -57,6 +57,14 @@ fn request_relay_app(request: *const http.Request) *RelayServerApp {
   return #cast(*RelayServerApp, request.context)
 }
 
+fn cors_state_from_raw(p: rawptr) *CorsWriterState {
+  return #cast(*CorsWriterState, p)
+}
+
+fn cors_bind_body_buf(st: *CorsWriterState, buf: []u8) {
+  st.body_buf = #cast([]u8, buf)
+}
+
 fn spawn_borrowed<T>(entry: fn(*T), ctx: *T) *posix.Thread!io.IoErr in region {
   return try posix.spawn_raw(#cast(fn(rawptr), entry), #cast(rawptr, ctx), .{})
 }

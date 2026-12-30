@@ -349,7 +349,17 @@ export function FilesPane(props: FilesPaneProps) {
   let editorGutterRef: HTMLElement | undefined;
   let editorBackdropRef: HTMLPreElement | undefined;
 
-  const isDirty = createMemo(() => editing() && editDraft() !== (fileData()?.content ?? ""));
+  const isDirty = createMemo(() => {
+    const fd = fileData();
+    if (!fd || fd.binary) return false;
+    return editDraft() !== (fd.content ?? "");
+  });
+
+  const activeContent = createMemo(() => {
+    const fd = fileData();
+    if (!fd || fd.binary) return "";
+    return isDirty() ? editDraft() : fd.content;
+  });
 
   const requestClosePane = () => {
     if (
@@ -419,16 +429,17 @@ export function FilesPane(props: FilesPaneProps) {
 
   const highlightedLines = createMemo(() => {
     const fd = fileData();
-    if (!fd || fd.binary || !fd.content) return [];
+    const content = activeContent();
+    if (!fd || fd.binary || !content) return [];
     const ext = extOf(fd.path);
-    const rawLines = fd.content.split("\n");
+    const rawLines = content.split("\n");
     const canHighlight =
       hlReady() &&
       filesHlMod &&
-      fd.content.length <= 50_000 &&
+      content.length <= 50_000 &&
       rawLines.length <= 2_000;
     if (canHighlight) void filesHlMod!.highlighterGrammarVersion();
-    const html = canHighlight ? filesHlMod!.highlightCode(fd.content, ext) : "";
+    const html = canHighlight ? filesHlMod!.highlightCode(content, ext) : "";
     if (!html) {
       return rawLines.map((line, i) => ({ ln: i + 1, raw: line, html: "" }));
     }
@@ -582,6 +593,23 @@ export function FilesPane(props: FilesPaneProps) {
 
   const openFile = async (path: string, line = 0, knownSize?: number) => {
     const currentPath = selectedPath();
+    if (currentPath === path && isDirty()) {
+      if (line > 0) {
+        setHighlightLine(line);
+        if (!editing()) {
+          const approxTop = Math.max(
+            0,
+            (line - 1) * CODE_ROW_PX - Math.floor((codeScrollRef?.clientHeight || codeViewportH()) / 2),
+          );
+          setCodeScrollTop(approxTop);
+          requestAnimationFrame(() => {
+            if (codeScrollRef) codeScrollRef.scrollTop = approxTop;
+            codeScrollRef?.querySelector(`[data-ln="${line}"]`)?.scrollIntoView({ behavior: "auto", block: "center" });
+          });
+        }
+      }
+      return;
+    }
     if (currentPath && isDirty()) {
       if (isSensitiveFilePath(currentPath)) {
         if (
@@ -744,6 +772,13 @@ export function FilesPane(props: FilesPaneProps) {
   const startEditMode = () => {
     const fd = fileData();
     if (!fd || fd.binary) return;
+    // Preserve any existing in-memory unsaved draft (critical for sensitive files like .env
+    // which are never written to localStorage, and for unflushed edits after toggling View).
+    if (editDraft() !== fd.content) {
+      setEditing(true);
+      requestAnimationFrame(() => editorAreaRef?.focus());
+      return;
+    }
     const saved = readDraft(props.dir, fd.path);
     if (saved !== null && saved !== fd.content) {
       setEditDraft(saved);
@@ -776,7 +811,7 @@ export function FilesPane(props: FilesPaneProps) {
   const selectLineRange = (startLn: number, endLn: number) => {
     const fd = fileData();
     if (!fd || fd.binary) return;
-    const lines = fd.content.split("\n");
+    const lines = activeContent().split("\n");
     const lo = Math.max(1, Math.min(startLn, endLn));
     const hi = Math.min(lines.length, Math.max(startLn, endLn));
     const text = lines.slice(lo - 1, hi).join("\n").slice(0, 4500);
@@ -840,7 +875,7 @@ export function FilesPane(props: FilesPaneProps) {
     if (!fd || !lang || running()) return;
     setRunning(true);
     try {
-      const res = await api.labRun(lang, fd.content, "run");
+      const res = await api.labRun(lang, activeContent(), "run");
       setRunResult(res);
     } catch (err) {
       setRunResult({
@@ -870,7 +905,7 @@ export function FilesPane(props: FilesPaneProps) {
       return;
     }
     const ext = extOf(fd.path);
-    const snippet = fd.content.slice(0, 6000);
+    const snippet = activeContent().slice(0, 6000);
     props.onSpawnChatWithPrompt(`Inspect \`${fd.path}\`:\n\n\`\`\`${ext}\n${snippet}\n\`\`\``);
   };
 
@@ -1132,7 +1167,7 @@ export function FilesPane(props: FilesPaneProps) {
           e.preventDefault();
           setRailMode("search");
           requestAnimationFrame(() => searchInputRef?.focus());
-        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editing()) {
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && (editing() || isDirty())) {
           e.preventDefault();
           void saveEdit();
         } else if (e.key === "Escape") {
@@ -1211,7 +1246,7 @@ export function FilesPane(props: FilesPaneProps) {
               >
                 Wrap
               </button>
-              <Show when={editing()}>
+              <Show when={editing() || isDirty()}>
                 <button
                   type="button"
                   class="icon-btn run"
@@ -1232,7 +1267,10 @@ export function FilesPane(props: FilesPaneProps) {
                 onClick={(e) => {
                   e.stopPropagation();
                   if (!editing()) startEditMode();
-                  else setEditing(false);
+                  else {
+                    flushPendingDrafts();
+                    setEditing(false);
+                  }
                 }}
               >
                 {editing() ? "View" : "Edit"}
@@ -1255,10 +1293,10 @@ export function FilesPane(props: FilesPaneProps) {
               <button
                 type="button"
                 class="icon-btn"
-                title="Copy file contents"
+                title={isDirty() ? "Copy unsaved draft contents" : "Copy file contents"}
                 onClick={(e) => {
                   e.stopPropagation();
-                  void navigator.clipboard?.writeText(fileData()!.content).then(() => {
+                  void navigator.clipboard?.writeText(activeContent()).then(() => {
                     setCopied(true);
                     setTimeout(() => setCopied(false), 1200);
                   });
@@ -1647,18 +1685,20 @@ export function FilesPane(props: FilesPaneProps) {
                 )}
               </For>
               <span class="spacer" />
-              <Show when={restoredDraft()}>
+              <Show when={restoredDraft() || (!editing() && isDirty())}>
                 <span style="padding:1px 6px;border-radius:4px;background:var(--warn-soft);color:var(--warn);font-size:10.5px;">
-                  Restored draft
+                  {!editing() && isDirty() ? "Unsaved edits" : "Restored draft"}
                 </span>
-                <button
-                  type="button"
-                  class="mini-btn"
-                  style="height:20px;padding:0 6px;font-size:10.5px;"
-                  onClick={startEditMode}
-                >
-                  Resume edit
-                </button>
+                <Show when={!editing()}>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    style="height:20px;padding:0 6px;font-size:10.5px;"
+                    onClick={startEditMode}
+                  >
+                    Resume edit
+                  </button>
+                </Show>
                 <button
                   type="button"
                   class="mini-btn"
@@ -1729,7 +1769,7 @@ export function FilesPane(props: FilesPaneProps) {
                     <RichFilePreview
                       dir={props.dir}
                       path={selectedPath()}
-                      content={fileData() && !fileData()!.binary ? fileData()!.content : undefined}
+                      content={fileData() && !fileData()!.binary ? activeContent() : undefined}
                       size={fileData()?.size ?? selectedEntrySize()}
                       onOpenInPreview={props.onOpenInPreview}
                       onOpenFile={(p, ln) => {

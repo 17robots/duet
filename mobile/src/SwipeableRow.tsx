@@ -97,7 +97,7 @@ export const SwipeableRow = memo(function SwipeableRow({
         if (disabledRef.current) return false;
         const absX = Math.abs(gs.dx);
         const absY = Math.abs(gs.dy);
-        if (absX < 12 || absX <= absY * 1.4) return false;
+        if (absX < 18 || absX <= absY * 1.6) return false;
         if (gs.dx < 0 && !leftRef.current) return false;
         if (gs.dx > 0 && !rightRef.current) return false;
         return true;
@@ -160,6 +160,9 @@ export const SwipeableRow = memo(function SwipeableRow({
   const activeCfg = activeSide === "left" ? leftAction : activeSide === "right" ? rightAction : null;
   const fgColor = activeCfg ? activeCfg.textColor ?? contrastOnFill(activeCfg.color) : "#fff";
 
+  const hasAnyAction = Boolean(leftAction || rightAction);
+  const panProps = !disabled && hasAnyAction ? pan.panHandlers : {};
+
   return (
     <View style={[styles.wrap, { borderRadius }, containerStyle]}>
       {activeCfg && (
@@ -180,7 +183,7 @@ export const SwipeableRow = memo(function SwipeableRow({
           </Text>
         </View>
       )}
-      <Animated.View style={{ transform: [{ translateX }] }} {...pan.panHandlers}>
+      <Animated.View style={{ transform: [{ translateX }] }} {...panProps}>
         {children}
       </Animated.View>
     </View>

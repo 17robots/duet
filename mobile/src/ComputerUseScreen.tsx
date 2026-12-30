@@ -20,6 +20,7 @@ import {
 import * as Clipboard from "expo-clipboard";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
+import { useBackHandler } from "./backHandlerStack";
 import { HORIZONTAL_SWIPE_LOCK_PROPS } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type {
@@ -67,6 +68,25 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
   const actionBusyRef = useRef(false);
   const [stageBox, setStageBox] = useState({ w: 1, h: 1 });
   const captureRef = useRef<(winId?: number, silent?: boolean) => Promise<void>>(async () => {});
+  const isWindowTarget = targetWinId > 0;
+
+  useBackHandler(() => {
+    if (zoomOpen) {
+      setZoomOpen(false);
+      return true;
+    }
+    if (winPickerOpen) {
+      setWinPickerOpen(false);
+      return true;
+    }
+    return false;
+  }, zoomOpen || winPickerOpen);
+
+  useEffect(() => {
+    if (isWindowTarget && tapMode !== "zoom") {
+      setTapMode("zoom");
+    }
+  }, [isWindowTarget, tapMode]);
 
   const runComputerAction = useCallback(
     async (payload: Parameters<typeof duetApi.computerAction>[1]) => {
@@ -109,6 +129,21 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
     },
     [host],
   );
+
+  const confirmSendAltF4 = useCallback(() => {
+    Alert.alert(
+      "Close Active Window (Alt+F4)?",
+      "This sends Alt+F4 to the host desktop and will close the currently focused window.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Send Alt+F4",
+          style: "destructive",
+          onPress: () => void runComputerAction({ action: "key", key: "alt+F4" }),
+        },
+      ],
+    );
+  }, [runComputerAction]);
 
   const setSafety = useCallback(
     async (mode: string, halted: boolean) => {
@@ -282,142 +317,163 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
         </View>
       </View>
 
-      {/* Safety Mode, HALT & Interactive Tap Bar */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={{ flexGrow: 0, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}
-        contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}
-        {...HORIZONTAL_SWIPE_LOCK_PROPS}
+      {/* Safety Mode, Tap Mode & Visually Isolated HALT Bar */}
+      <View
+        style={[
+          styles.controlBarWrap,
+          { borderBottomColor: theme.border, backgroundColor: theme.bgCard },
+        ]}
       >
-        {(["observe", "confirm", "auto"] as const).map((m) => {
-          const active = (status?.safety_mode || "observe") === m;
-          const localOnly = m === "auto";
-          return (
-            <Pressable
-              key={m}
-              hitSlop={6}
-              accessibilityRole="button"
-              accessibilityLabel={`Safety mode: ${localOnly ? `${m}, local host only` : m}`}
-              accessibilityState={{ selected: active }}
-              onPress={() => {
-                if (localOnly && !active) {
-                  Alert.alert(
-                    "Local Host Only",
-                    "Auto safety mode can only be enabled directly on the host desktop for security.",
-                  );
-                  return;
-                }
-                void setSafety(m, Boolean(status?.halted));
-              }}
-              style={[
-                styles.ctrlBtn,
-                {
-                  minHeight: 34,
-                  minWidth: 56,
-                  opacity: localOnly && !active ? 0.5 : 1,
-                  borderColor: active ? theme.accent : theme.border,
-                  backgroundColor: active ? theme.accentBg : theme.bgElevated,
-                },
-              ]}
-            >
-              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: active ? theme.accent : theme.textMuted }]}>
-                {localOnly ? `${m} (local)` : m}
-              </Text>
-            </Pressable>
-          );
-        })}
-        <Pressable
-          hitSlop={8}
-          accessibilityRole="button"
-          accessibilityLabel={status?.halted ? "Emergency halt active, resume on host" : "Trigger Emergency HALT"}
-          onPress={() => {
-            if (status?.halted) {
-              Alert.alert(
-                "Local Host Required",
-                "For safety, resuming from Emergency HALT must be confirmed directly on the host desktop.",
-              );
-              return;
-            }
-            Alert.alert(
-              "Trigger Emergency HALT?",
-              "This stops all remote desktop control immediately. Resuming requires local access on the host machine.",
-              [
-                { text: "Cancel", style: "cancel" },
-                {
-                  text: "HALT Now",
-                  style: "destructive",
-                  onPress: () => void setSafety(status?.safety_mode || "observe", true),
-                },
-              ],
-            );
-          }}
-          style={[
-            styles.ctrlBtn,
-            {
-              minHeight: 36,
-              minWidth: 74,
-              paddingHorizontal: 13,
-              marginHorizontal: 2,
-              borderColor: status?.halted ? theme.warn : theme.err,
-              backgroundColor: status?.halted ? theme.warnBg : theme.errBg,
-            },
-          ]}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={{ flex: 1, minWidth: 0 }}
+          contentContainerStyle={{ paddingLeft: 12, paddingRight: 10, paddingVertical: 6, gap: 6, alignItems: "center" }}
+          {...HORIZONTAL_SWIPE_LOCK_PROPS}
         >
-          <Text style={[styles.ctrlTxt, { fontSize: 12, color: status?.halted ? theme.warn : theme.err, fontWeight: "700" }]}>
-            {status?.halted ? "HALTED (resume on host)" : "■ HALT"}
-          </Text>
-        </Pressable>
-        {(
-          [
-            { id: "zoom", label: "Zoom" },
-            { id: "click", label: "Click" },
-            { id: "double_click", label: "2×Click" },
-            { id: "right_click", label: "R-Click" },
-          ] as const
-        ).map((tm) => (
+          {(["observe", "confirm", "auto"] as const).map((m) => {
+            const active = (status?.safety_mode || "observe") === m;
+            const localOnly = m === "auto";
+            return (
+              <Pressable
+                key={m}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel={`Safety mode: ${localOnly ? `${m}, local host only` : m}`}
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  if (localOnly && !active) {
+                    Alert.alert(
+                      "Local Host Only",
+                      "Auto safety mode can only be enabled directly on the host desktop for security.",
+                    );
+                    return;
+                  }
+                  void setSafety(m, Boolean(status?.halted));
+                }}
+                style={[
+                  styles.ctrlBtn,
+                  {
+                    minHeight: 34,
+                    minWidth: 56,
+                    opacity: localOnly && !active ? 0.5 : 1,
+                    borderColor: active ? theme.accent : theme.border,
+                    backgroundColor: active ? theme.accentBg : theme.bgElevated,
+                  },
+                ]}
+              >
+                <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: active ? theme.accent : theme.textMuted }]}>
+                  {localOnly ? `${m} (local)` : m}
+                </Text>
+              </Pressable>
+            );
+          })}
+          <View style={[styles.barDivider, { backgroundColor: theme.border }]} />
+          {(
+            [
+              { id: "zoom", label: "Zoom" },
+              { id: "click", label: "Click" },
+              { id: "double_click", label: "2×Click" },
+              { id: "right_click", label: "R-Click" },
+            ] as const
+          ).map((tm) => {
+            const disabled = isWindowTarget && tm.id !== "zoom";
+            const selected = tapMode === tm.id && !disabled;
+            return (
+              <Pressable
+                key={tm.id}
+                hitSlop={6}
+                disabled={disabled}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  disabled
+                    ? `Tap mode: ${tm.label} (switch to Full Screen to enable)`
+                    : `Tap mode: ${tm.label}`
+                }
+                accessibilityState={{ selected, disabled }}
+                onPress={() => setTapMode(tm.id)}
+                style={[
+                  styles.ctrlBtn,
+                  {
+                    minHeight: 34,
+                    minWidth: 58,
+                    opacity: disabled ? 0.38 : 1,
+                    borderColor: selected ? theme.accent : theme.border,
+                    backgroundColor: selected ? theme.accentBg : theme.bgElevated,
+                  },
+                ]}
+              >
+                <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: selected ? theme.accent : theme.textSoft }]}>
+                  {tm.label}
+                </Text>
+              </Pressable>
+            );
+          })}
           <Pressable
-            key={tm.id}
             hitSlop={6}
             accessibilityRole="button"
-            accessibilityLabel={`Tap mode: ${tm.label}`}
-            accessibilityState={{ selected: tapMode === tm.id }}
-            onPress={() => setTapMode(tm.id)}
+            accessibilityLabel={controlsOpen ? "Hide keyboard controls" : "Show keyboard controls"}
+            accessibilityState={{ expanded: controlsOpen }}
+            onPress={() => setControlsOpen((v) => !v)}
             style={[
               styles.ctrlBtn,
               {
                 minHeight: 34,
-                minWidth: 58,
-                borderColor: tapMode === tm.id ? theme.accent : theme.border,
-                backgroundColor: tapMode === tm.id ? theme.accentBg : theme.bgElevated,
+                borderColor: controlsOpen ? theme.accent : theme.border,
+                backgroundColor: controlsOpen ? theme.accentBg : theme.bgElevated,
               },
             ]}
           >
-            <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: tapMode === tm.id ? theme.accent : theme.textSoft }]}>
-              {tm.label}
+            <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: controlsOpen ? theme.accent : theme.textSoft }]}>
+              Controls {controlsOpen ? "▾" : "▸"}
             </Text>
           </Pressable>
-        ))}
-        <Pressable
-          hitSlop={6}
-          accessibilityRole="button"
-          accessibilityLabel={controlsOpen ? "Hide keyboard controls" : "Show keyboard controls"}
-          accessibilityState={{ expanded: controlsOpen }}
-          onPress={() => setControlsOpen((v) => !v)}
-          style={[
-            styles.ctrlBtn,
-            {
-              minHeight: 34,
-              borderColor: controlsOpen ? theme.accent : theme.border,
-              backgroundColor: controlsOpen ? theme.accentBg : theme.bgElevated,
-            },
-          ]}
-        >
-          <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: controlsOpen ? theme.accent : theme.textSoft }]}>
-            Controls {controlsOpen ? "▾" : "▸"}
-          </Text>
-        </Pressable>
-      </ScrollView>
+        </ScrollView>
+
+        {/* Visually isolated HALT emergency zone — never adjacent to auto/Zoom */}
+        <View style={[styles.haltZone, { borderLeftColor: theme.borderStrong, backgroundColor: theme.bgCard }]}>
+          <Pressable
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={status?.halted ? "Emergency halt active, resume on host" : "Trigger Emergency HALT"}
+            onPress={() => {
+              if (status?.halted) {
+                Alert.alert(
+                  "Local Host Required",
+                  "For safety, resuming from Emergency HALT must be confirmed directly on the host desktop.",
+                );
+                return;
+              }
+              Alert.alert(
+                "Trigger Emergency HALT?",
+                "This stops all remote desktop control immediately. Resuming requires local access on the host machine.",
+                [
+                  { text: "Cancel", style: "cancel" },
+                  {
+                    text: "HALT Now",
+                    style: "destructive",
+                    onPress: () => void setSafety(status?.safety_mode || "observe", true),
+                  },
+                ],
+              );
+            }}
+            style={[
+              styles.ctrlBtn,
+              {
+                minHeight: 36,
+                minWidth: 74,
+                paddingHorizontal: 12,
+                borderColor: status?.halted ? theme.warn : theme.err,
+                backgroundColor: status?.halted ? theme.warnBg : theme.errBg,
+              },
+            ]}
+          >
+            <Text style={[styles.ctrlTxt, { fontSize: 12, color: status?.halted ? theme.warn : theme.err, fontWeight: "700" }]}>
+              {status?.halted ? "HALTED" : "■ HALT"}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
 
       {controlsOpen && (
         <View style={{ paddingHorizontal: 12, paddingVertical: 8, gap: 6, borderBottomWidth: 1, borderBottomColor: theme.border, backgroundColor: theme.bgCard }}>
@@ -440,8 +496,8 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
               <Text style={[styles.ctrlTxt, { color: theme.accentText }]}>Type</Text>
             </Pressable>
           </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }} {...HORIZONTAL_SWIPE_LOCK_PROPS}>
-            {["Return", "Escape", "Tab", "BackSpace", "ctrl+c", "ctrl+v", "alt+F4"].map((k) => (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, alignItems: "center" }} {...HORIZONTAL_SWIPE_LOCK_PROPS}>
+            {["Return", "Escape", "Tab", "BackSpace", "ctrl+c", "ctrl+v"].map((k) => (
               <Pressable
                 key={k}
                 hitSlop={6}
@@ -496,6 +552,18 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
               style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.border, backgroundColor: theme.bgElevated }]}
             >
               <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.textSoft }]}>Send Clip</Text>
+            </Pressable>
+            <View style={[styles.barDivider, { backgroundColor: theme.borderStrong, marginHorizontal: 4 }]} />
+            <Pressable
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Close active window with Alt+F4 (confirmation required)"
+              onPress={confirmSendAltF4}
+              style={[styles.ctrlBtn, { minHeight: 34, borderColor: theme.err, backgroundColor: theme.errBg }]}
+            >
+              <Text style={[styles.ctrlTxt, { fontSize: 11.5, color: theme.err, fontWeight: "700" }]}>
+                Close Window (Alt+F4)
+              </Text>
             </Pressable>
           </ScrollView>
           {targetWinId > 0 && (
@@ -556,17 +624,45 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
           <Text style={[styles.errTxt, { color: theme.err }]}>{errMsg}</Text>
         ) : null}
 
+        {isWindowTarget ? (
+          <View
+            style={[
+              styles.windowClickBanner,
+              { backgroundColor: theme.bgCard, borderColor: theme.borderStrong },
+            ]}
+          >
+            <Text style={[styles.windowClickHint, { color: theme.textMuted }]} numberOfLines={2}>
+              Window preview is view-only — coordinate clicks require Full Screen.
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Switch to Full Screen to click"
+              onPress={() => {
+                void Haptics.selectionAsync();
+                setTargetWinId(0);
+                setTapMode("click");
+                setErrMsg("");
+                void capture(0, false);
+              }}
+              style={[
+                styles.ctrlBtn,
+                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+              ]}
+            >
+              <Text style={[styles.ctrlTxt, { color: theme.accent, fontWeight: "700" }]}>
+                Switch to Full Screen to click
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {previewSource ? (
           <Pressable
             style={styles.imgWrap}
             onLayout={(e) => setStageBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })}
             onPress={(e) => {
-              if (tapMode === "zoom") {
+              if (isWindowTarget || tapMode === "zoom") {
                 setZoomOpen(true);
-                return;
-              }
-              if (targetWinId > 0) {
-                setErrMsg("Switch target to Full Screen to click exact desktop coordinates.");
                 return;
               }
               const boxW = Math.max(1, stageBox.w);
@@ -596,9 +692,11 @@ export function ComputerUseScreen({ host, onDrivePrompt }: ComputerUseScreenProp
               <Text style={styles.zoomHintTxt}>
                 {actionBusy
                   ? "Sending…"
-                  : tapMode === "zoom"
-                    ? "Tap to zoom"
-                    : `Tap anywhere to ${tapMode.replace("_", " ")}`}
+                  : isWindowTarget
+                    ? "Tap to zoom (window view)"
+                    : tapMode === "zoom"
+                      ? "Tap to zoom"
+                      : `Tap anywhere to ${tapMode.replace("_", " ")}`}
               </Text>
             </View>
           </Pressable>
@@ -719,6 +817,40 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   ctrlTxt: { fontSize: 12, fontWeight: "500" },
+  controlBarWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  barDivider: {
+    width: 1,
+    height: 20,
+    marginHorizontal: 2,
+  },
+  haltZone: {
+    paddingLeft: 12,
+    paddingRight: 12,
+    paddingVertical: 5,
+    borderLeftWidth: 1,
+    justifyContent: "center",
+  },
+  windowClickBanner: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: 8,
+  },
+  windowClickHint: {
+    flex: 1,
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
   winMenu: {
     borderBottomWidth: 1,
     paddingHorizontal: 14,

@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { IconCheck, IconChevronDown } from "./icons";
 import { WIDTH_LABELS } from "./paneWidths";
 import {
   api,
@@ -213,6 +214,7 @@ export function PreviewPane(props: PreviewPaneProps) {
   const [zoomPct, setZoomPct] = createSignal<number>(100);
   const [schemeOverride, setSchemeOverride] = createSignal<ColorSchemeOverride>("auto");
   const [mode, setMode] = createSignal<"iframe" | "agent">("iframe");
+  const [portsMenuOpen, setPortsMenuOpen] = createSignal(false);
   const [agentBusy, setAgentBusy] = createSignal(false);
   const [agentShotUrl, setAgentShotUrl] = createSignal("");
   const [agentShotDisplayUrl, setAgentShotDisplayUrl] = createSignal("");
@@ -956,7 +958,10 @@ export function PreviewPane(props: PreviewPaneProps) {
   return (
     <article
       class={`thread-pane preview-pane ${props.focused ? "focused" : ""} ${props.zenFocused ? "zen-pane" : ""}`}
-      onMouseDown={() => props.onFocus()}
+      onMouseDown={() => {
+        props.onFocus();
+        if (portsMenuOpen()) setPortsMenuOpen(false);
+      }}
       onKeyDown={(e) => {
         if (!annotateOpen()) return;
         const target = e.target as HTMLElement | null;
@@ -1130,6 +1135,7 @@ export function PreviewPane(props: PreviewPaneProps) {
         class="preview-bar"
         onSubmit={(e) => {
           e.preventDefault();
+          setPortsMenuOpen(false);
           navigate(inputUrl());
         }}
       >
@@ -1143,19 +1149,138 @@ export function PreviewPane(props: PreviewPaneProps) {
         <button type="submit" class="mini-btn">
           Open
         </button>
-        <button
-          type="button"
-          class="mini-btn"
-          disabled={scanningPorts()}
-          title="Rescan listening localhost ports"
-          onClick={() => void scanPorts()}
-        >
-          {scanningPorts() ? "…" : "↻ Ports"}
-        </button>
+        <Show when={!props.overviewMode}>
+          <div class="menu-anchor" onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              class={`mini-btn ${portsMenuOpen() ? "active-pill" : ""}`}
+              style="display:inline-flex;align-items:center;gap:4px;"
+              title="Local dev servers and recent URLs"
+              aria-haspopup="menu"
+              aria-expanded={portsMenuOpen() ? "true" : "false"}
+              onClick={() => {
+                const next = !portsMenuOpen();
+                setPortsMenuOpen(next);
+                if (next && safeScannedPorts().length === 0 && !scanningPorts()) {
+                  void scanPorts();
+                }
+              }}
+            >
+              <span>
+                Servers
+                {safeScannedPorts().length > 0 ? ` (${safeScannedPorts().length})` : ""}
+              </span>
+              <IconChevronDown size={11} />
+            </button>
+            <Show when={portsMenuOpen()}>
+              <div
+                class="glass-menu"
+                role="menu"
+                style="right:0;left:auto;top:calc(100% + 5px);width:280px;max-height:320px;overflow-y:auto;z-index:45;"
+              >
+                <div
+                  class="menu-section-label"
+                  style="display:flex;align-items:center;justify-content:space-between;gap:8px;"
+                >
+                  <span>Local servers</span>
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    style="height:20px;padding:0 6px;font-size:10.5px;"
+                    disabled={scanningPorts()}
+                    onClick={() => void scanPorts()}
+                  >
+                    {scanningPorts() ? "Scanning…" : "↻ Rescan"}
+                  </button>
+                </div>
+                <div class="menu-list">
+                  <Show
+                    when={safeScannedPorts().length > 0}
+                    fallback={
+                      <For each={safeQuickUrls()}>
+                        {(q) => (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class={`menu-row ${activeUrl() === q.url ? "active" : ""}`}
+                            onClick={() => {
+                              setPortsMenuOpen(false);
+                              navigate(q.url);
+                            }}
+                          >
+                            <span class="menu-row-label">localhost{q.label}</span>
+                            <span class="spacer" />
+                            <Show when={activeUrl() === q.url}>
+                              <IconCheck size={12} />
+                            </Show>
+                          </button>
+                        )}
+                      </For>
+                    }
+                  >
+                    <For each={safeScannedPorts()}>
+                      {(p) => (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class={`menu-row ${activeUrl() === p.url ? "active" : ""}`}
+                          title={`${p.url}\nPID ${p.pid} · ${p.command}\n${p.cwd}`}
+                          onClick={() => {
+                            setPortsMenuOpen(false);
+                            navigate(p.url);
+                          }}
+                        >
+                          <span class="t-dot ok" />
+                          <span class="menu-row-label">
+                            :{p.port}
+                            <Show when={p.label && p.label !== `:${p.port}`}>
+                              <span style="opacity:0.75;margin-left:5px;">{p.label}</span>
+                            </Show>
+                          </span>
+                          <span class="spacer" />
+                          <Show when={activeUrl() === p.url}>
+                            <IconCheck size={12} />
+                          </Show>
+                        </button>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+
+                <Show when={recentUrls().length > 0}>
+                  <div class="menu-sep" />
+                  <div class="menu-section-label">Recently used</div>
+                  <div class="menu-list">
+                    <For each={recentUrls().slice(0, 6)}>
+                      {(u) => (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class={`menu-row ${activeUrl() === u ? "active" : ""}`}
+                          title={u}
+                          onClick={() => {
+                            setPortsMenuOpen(false);
+                            navigate(u);
+                          }}
+                        >
+                          <span class="menu-row-label">{shortHost(u)}</span>
+                          <span class="spacer" />
+                          <Show when={activeUrl() === u}>
+                            <IconCheck size={12} />
+                          </Show>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+          </div>
+        </Show>
       </form>
 
-      {/* Viewport & Device Presets + Zoom + Light/Dark bar */}
-      <Show when={!props.overviewMode}>
+      {/* Viewport & Device Presets + Zoom + Light/Dark bar (Iframe mode only) */}
+      <Show when={!props.overviewMode && mode() === "iframe"}>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 10px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11.5px;">
           <select
             class="files-filter"
@@ -1246,7 +1371,12 @@ export function PreviewPane(props: PreviewPaneProps) {
                 ? "Light"
                 : "Dark"}
           </button>
+        </div>
+      </Show>
 
+      {/* Recording output / notice strip (only shown when a recording or notice exists) */}
+      <Show when={!props.overviewMode && (recordedUrl() || recNotice())}>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--border);background:var(--surface-2);font-size:11.5px;">
           <Show when={recordedUrl()}>
             {(url) => (
               <>
@@ -1272,60 +1402,6 @@ export function PreviewPane(props: PreviewPaneProps) {
           </Show>
           <Show when={recNotice()}>
             <span style="color:var(--warn);font-size:11px;">{recNotice()}</span>
-          </Show>
-        </div>
-
-        {/* PortScanner Local servers + Recently used URLs strip */}
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 10px;border-bottom:1px solid var(--border);background:var(--surface);font-size:11px;">
-          <span style="color:var(--text-dim);font-weight:500;">Local servers:</span>
-          <Show
-            when={safeScannedPorts().length > 0}
-            fallback={
-              <For each={safeQuickUrls()}>
-                {(q) => (
-                  <button
-                    type="button"
-                    class={`preview-port-chip ${activeUrl() === q.url ? "active" : ""}`}
-                    onClick={() => navigate(q.url)}
-                  >
-                    {q.label}
-                  </button>
-                )}
-              </For>
-            }
-          >
-            <For each={safeScannedPorts()}>
-              {(p) => (
-                <button
-                  type="button"
-                  class={`preview-port-chip ${activeUrl() === p.url ? "active" : ""}`}
-                  title={`${p.url}\nPID ${p.pid} · ${p.command}\n${p.cwd}`}
-                  onClick={() => navigate(p.url)}
-                >
-                  <span class="t-dot ok" style="display:inline-block;margin-right:4px;" />
-                  :{p.port}
-                  <Show when={p.label && p.label !== `:${p.port}`}>
-                    <span style="opacity:0.75;margin-left:4px;">{p.label}</span>
-                  </Show>
-                </button>
-              )}
-            </For>
-          </Show>
-
-          <Show when={recentUrls().length > 0}>
-            <span style="color:var(--text-dim);margin-left:6px;font-weight:500;">Recently used:</span>
-            <For each={recentUrls().slice(0, 4)}>
-              {(u) => (
-                <button
-                  type="button"
-                  class={`preview-port-chip ${activeUrl() === u ? "active" : ""}`}
-                  title={u}
-                  onClick={() => navigate(u)}
-                >
-                  {shortHost(u)}
-                </button>
-              )}
-            </For>
           </Show>
         </div>
       </Show>

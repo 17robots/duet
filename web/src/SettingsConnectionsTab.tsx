@@ -94,8 +94,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   // Connections & CLI discovery
   const [connections, setConnections] = createSignal<ConnectionRecord[]>([]);
   const [connFilter, setConnFilter] = createSignal<
-    "all" | "issues" | "bridges" | "detected" | ConnectionKind
-  >("all");
+    "provider" | "mcp" | "issues" | "bridges" | "webhook" | "advanced"
+  >("provider");
   const [editingIntegId, setEditingIntegId] = createSignal("");
   const [integNote, setIntegNote] = createSignal<Record<string, { ok: boolean; text: string }>>({});
   const [addingConn, setAddingConn] = createSignal(false);
@@ -109,8 +109,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   })());
 
   const isSectionCollapsed = (key: string) => {
-    // When filtered to a dedicated category pill, always keep its section open
-    if (connFilter() !== "all") return false;
+    // On focused tabs keep primary sections open; on Advanced allow collapsing groups
+    if (connFilter() !== "advanced") return false;
     return Boolean(collapsedSections()[key]);
   };
 
@@ -406,7 +406,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       if (res.ok) {
         setEditingProvId(null);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Updated ${epLabel().trim() || id} in duet.dcf.` });
+        setSaveMsg({ ok: true, text: `Updated ${epLabel().trim() || id} provider.` });
       } else {
         setSaveMsg({ ok: false, text: res.error || "Failed updating provider" });
       }
@@ -428,7 +428,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       if (res.ok) {
         if (editingProvId() === id) setEditingProvId(null);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Removed ${label} from duet.dcf.` });
+        setSaveMsg({ ok: true, text: `Removed ${label} provider.` });
       } else {
         setSaveMsg({ ok: false, text: res.error || "Failed removing provider" });
       }
@@ -525,7 +525,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         resetConnForm();
         setAddingConn(false);
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: "Provider added to duet.dcf." });
+        setSaveMsg({ ok: true, text: "Provider added." });
         return;
       }
 
@@ -580,8 +580,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
 
   const filteredConnections = createMemo(() => {
     const f = connFilter();
-    if (f === "detected" || f === "issues" || f === "bridges") return [];
-    if (f === "all") return connections();
+    if (f === "issues" || f === "bridges") return [];
+    if (f === "advanced") return connections().filter((c) => c.kind === "remote");
     return connections().filter((c) => c.kind === f);
   });
 
@@ -633,7 +633,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       });
       if (res.ok) {
         props.onConfigReloaded(res.default_provider, res.providers);
-        setSaveMsg({ ok: true, text: `Added ${dt.name} to duet.dcf providers.` });
+        setSaveMsg({ ok: true, text: `Added ${dt.name} as a provider.` });
       } else {
         setSaveMsg({ ok: false, text: res.error || `Failed to add ${dt.name}` });
       }
@@ -657,17 +657,19 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         (s.discord_bot_token?.trim() && s.discord_channel_id?.trim()),
     );
     const whOn = Boolean(s.webhook_trigger_secret?.trim() || s.webhook_trigger_label?.trim());
+    const remoteCount = all.filter((c) => c.kind === "remote").length;
+    const detectedCount =
+      detectedAgents().length + detectedLanguages().length + detectedSystemClis().length;
     return {
       provider:
         builtinProviders().length +
-        all.filter((c) => c.kind === "provider").length +
-        providerInstances().length,
+        all.filter((c) => c.kind === "provider").length,
       mcp: all.filter((c) => c.kind === "mcp").length,
-      remote: all.filter((c) => c.kind === "remote").length,
+      remote: remoteCount,
       webhook: all.filter((c) => c.kind === "webhook").length,
       issues: (ghOn ? 1 : 0) + (linOn ? 1 : 0) + (glOn ? 1 : 0) + (jrOn ? 1 : 0),
       bridges: (tgOn ? 1 : 0) + (dcOn ? 1 : 0) + (whOn ? 1 : 0),
-      detected: detectedAgents().length + detectedLanguages().length + detectedSystemClis().length,
+      advanced: providerInstances().length + remoteCount + detectedCount,
     };
   });
 
@@ -792,6 +794,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
   const openAddForm = (kind: ConnectionKind) => {
     resetConnForm();
     setCKind(kind);
+    setConnFilter(kind === "remote" ? "advanced" : kind);
     setAddMenuOpen(false);
     setAddingConn(true);
   };
@@ -1111,20 +1114,18 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         <SegmentedGroup
           value={connFilter()}
           options={[
-            { id: "all" as const, label: "All", count: 0 },
             { id: "provider" as const, label: "Providers", count: connCounts().provider },
             { id: "mcp" as const, label: "MCP", count: connCounts().mcp },
-            { id: "remote" as const, label: "Remote", count: connCounts().remote },
-            { id: "webhook" as const, label: "Webhooks", count: connCounts().webhook },
             { id: "issues" as const, label: "Issues", count: connCounts().issues },
             { id: "bridges" as const, label: "Bridges", count: connCounts().bridges },
-            { id: "detected" as const, label: "CLIs", count: connCounts().detected },
+            { id: "webhook" as const, label: "Webhooks", count: connCounts().webhook },
+            { id: "advanced" as const, label: "Advanced", count: connCounts().advanced },
           ]}
           onChange={(id) => setConnFilter(id)}
         />
         <span class="spacer" />
         <div class="conn-net-flags">
-          <Show when={connFilter() === "all" || connFilter() === "mcp"}>
+          <Show when={connFilter() === "mcp"}>
             <button
               type="button"
               class={`ws-add-pill ${trackrConnected() ? "active" : ""}`}
@@ -1428,8 +1429,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
           </div>
 
           <div class="conn-add-foot">
-            <span class="conn-sec-note">
-              Keys stay in env vars — never written plaintext to <code>duet.dcf</code>.
+            <span class="conn-sec-note" title="Credentials are referenced by environment variable name in duet.dcf">
+              API keys stay in environment variables — never stored in plaintext.
             </span>
             <div style="display:flex; gap:6px; align-items:center;">
               <button
@@ -1450,7 +1451,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       {/* Configured Connections (Slim Single-Row Hairline List) */}
       <Show when={filteredConnections().length > 0}>
         <ConnGroup
-          title="Configured"
+          title={connFilter() === "advanced" ? "Remote SSH & Peer Hosts" : "Configured"}
           meta={filteredConnections().length}
           collapsed={isSectionCollapsed("configured")}
           onToggle={() => toggleConnSection("configured")}
@@ -1583,7 +1584,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         when={
           !addingConn() &&
           (connFilter() === "mcp" ||
-            connFilter() === "remote" ||
+            connFilter() === "advanced" ||
             connFilter() === "webhook") &&
           filteredConnections().length === 0
         }
@@ -1592,7 +1593,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
           <span>
             {connFilter() === "mcp"
               ? "No MCP tool servers configured yet."
-              : connFilter() === "remote"
+              : connFilter() === "advanced"
                 ? "No remote SSH hosts or Tailscale duet peers linked yet."
                 : "No outgoing webhooks configured yet."}
           </span>
@@ -1611,12 +1612,14 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
             <button
               type="button"
               class="mini-btn"
-              onClick={() => openAddForm(connFilter() as ConnectionKind)}
+              onClick={() =>
+                openAddForm(connFilter() === "advanced" ? "remote" : (connFilter() as ConnectionKind))
+              }
             >
               + Add{" "}
               {connFilter() === "mcp"
                 ? "MCP Server"
-                : connFilter() === "remote"
+                : connFilter() === "advanced"
                   ? "Remote Host"
                   : "Webhook"}
             </button>
@@ -1624,11 +1627,11 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         </div>
       </Show>
 
-      {/* Providers (duet.dcf) — Editable, Reauth-ready, Slim Hairline List */}
-      <Show when={(connFilter() === "all" || connFilter() === "provider") && builtinProviders().length > 0}>
+      {/* AI Providers — Editable, Reauth-ready, Slim Hairline List */}
+      <Show when={connFilter() === "provider" && builtinProviders().length > 0}>
         <ConnGroup
-          title="Providers"
-          meta={`duet.dcf · ${builtinProviders().filter((p) => !hiddenProviderSet().has(p.id)).length}/${builtinProviders().length} in picker`}
+          title="AI Providers"
+          meta={`${builtinProviders().filter((p) => !hiddenProviderSet().has(p.id)).length}/${builtinProviders().length} shown in model picker`}
           collapsed={isSectionCollapsed("providers")}
           onToggle={() => toggleConnSection("providers")}
         >
@@ -1814,8 +1817,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           </label>
                         </div>
                         <div class="prov-edit-foot">
-                          <span class="conn-sec-note">
-                            ID: <code>{p().id}</code> · saved &amp; validated in <code>duet.dcf</code>
+                          <span class="conn-sec-note" title="Saved & validated in duet.dcf">
+                            Provider ID: <code>{p().id}</code> · saved to local provider config
                           </span>
                           <div style="display:flex; gap:6px; align-items:center;">
                             <button
@@ -1841,24 +1844,37 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
               }}
             </For>
         </ConnGroup>
+        <div class="conn-empty-row" style="margin-top:8px;">
+          <span>
+            Need separate work and personal accounts, remote SSH hosts, or detected CLI details?
+          </span>
+          <button
+            type="button"
+            class="mini-btn"
+            onClick={() => setConnFilter("advanced")}
+          >
+            Open Advanced ({connCounts().advanced})
+          </button>
+        </div>
       </Show>
 
-      {/* Multi-Instance Providers (Isolated shadow_home / CODEX_HOME profiles) */}
-      <Show when={connFilter() === "all" || connFilter() === "provider"}>
+      {/* Isolated Account Profiles (tucked under Advanced) */}
+      <Show when={connFilter() === "advanced"}>
         <div class="conn-group">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
             <button
               type="button"
               class={`conn-group-head conn-group-toggle ${isSectionCollapsed("providerInstances") ? "collapsed" : ""}`}
               style="flex:1;"
+              title="Run separate accounts side-by-side using isolated config directories (shadow_home / CODEX_HOME / CLAUDE_CONFIG_DIR)"
               onClick={() => toggleConnSection("providerInstances")}
             >
               <span class="conn-group-title">
                 <IconChevronDown size={11} class="conn-group-chev" />
-                <span>Multi-Instance Providers</span>
+                <span>Isolated Account Profiles</span>
               </span>
               <span class="conn-group-meta">
-                {providerInstances().length} isolated profile{providerInstances().length === 1 ? "" : "s"}
+                {providerInstances().length} account profile{providerInstances().length === 1 ? "" : "s"}
               </span>
             </button>
             <button
@@ -1876,7 +1892,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
             >
               <Show when={!addingInstance()} fallback={<span>Cancel</span>}>
                 <IconPlus size={11} />
-                <span>Add Instance</span>
+                <span>Add Profile</span>
               </Show>
             </button>
           </div>
@@ -1892,7 +1908,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
               >
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
                   <strong style="font-size:12px;">
-                    {editingInstId() ? "Edit Provider Instance" : "New Multi-Instance Provider"}
+                    {editingInstId() ? "Edit Account Profile" : "New Isolated Account Profile"}
                   </strong>
                   <div class="conn-presets">
                     <button
@@ -1957,7 +1973,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                     <input
                       class="settings-path-input slim mono"
                       type="text"
-                      placeholder="Isolated shadow_home / CODEX_HOME (e.g. ~/.codex-work)"
+                      placeholder="Separate profile folder (e.g. ~/.codex-work)"
+                      title="Isolated config directory override (shadow_home / CODEX_HOME / CLAUDE_CONFIG_DIR)"
                       value={instShadowHome()}
                       onInput={(e) => setInstShadowHome(e.currentTarget.value)}
                     />
@@ -2000,8 +2017,11 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                   </div>
                 </div>
                 <div class="conn-add-foot">
-                  <span class="conn-sec-note">
-                    Runs the driver CLI with an isolated config directory (<code>CODEX_HOME</code> / <code>CLAUDE_CONFIG_DIR</code>) for multi-account auth.
+                  <span
+                    class="conn-sec-note"
+                    title="Sets provider config directory env vars such as CODEX_HOME or CLAUDE_CONFIG_DIR (shadow_home)"
+                  >
+                    Uses a separate profile folder so multiple accounts stay signed in independently.
                   </span>
                   <div style="display:flex;gap:6px;">
                     <button
@@ -2030,7 +2050,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
               fallback={
                 <div class="conn-empty-row">
                   <span>
-                    No multi-instance provider profiles yet. Add one (e.g. Codex Work) to run separate accounts side-by-side.
+                    No isolated account profiles yet. Add one (e.g. Codex Work) to run separate accounts side-by-side.
                   </span>
                 </div>
               }
@@ -2070,7 +2090,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           class="conn-meta mono"
                           title={[inst().shadow_home, inst().cli_args].filter(Boolean).join(" · ")}
                         >
-                          {inst().shadow_home || "default home"}
+                          {inst().shadow_home || "Default profile folder"}
                           {inst().cli_args ? ` · ${inst().cli_args}` : ""}
                         </span>
                         <div class="conn-actions">
@@ -2104,7 +2124,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       </Show>
 
       {/* Found in your agents — 1-click MCP Server Adoption */}
-      <Show when={(connFilter() === "all" || connFilter() === "mcp") && discoveredMcps().length > 0}>
+      <Show when={connFilter() === "mcp" && discoveredMcps().length > 0}>
         <ConnGroup
           title="Found in your agents"
           meta={`${discoveredMcps().length} discovered MCP${discoveredMcps().length === 1 ? "" : "s"}`}
@@ -2161,8 +2181,8 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
         </ConnGroup>
       </Show>
 
-      {/* Auto-Discovered Agents & System CLIs — Ultra-Slim Grouped Rows */}
-      <Show when={(connFilter() === "all" || connFilter() === "detected") && discoveredTools().length > 0}>
+      {/* Auto-Discovered Agents & System CLIs — Ultra-Slim Grouped Rows (under Advanced) */}
+      <Show when={connFilter() === "advanced" && discoveredTools().length > 0}>
         <ConnGroup
           title="Detected Agents"
           meta={`${detectedAgents().length} ready`}
@@ -2219,7 +2239,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
                           type="button"
                           class="conn-act-btn accent"
                           disabled={saving()}
-                          title={`Add ${dt().name} to duet.dcf as a runnable provider`}
+                          title={`Add ${dt().name} as a runnable provider (saved to duet.dcf)`}
                           onClick={() => void addDetectedAgentAsProvider(dt())}
                         >
                           + Add Provider
@@ -2327,7 +2347,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       </Show>
 
       {/* Issue Trackers — Slim Hairline List (matching Providers) */}
-      <Show when={connFilter() === "all" || connFilter() === "issues"}>
+      <Show when={connFilter() === "issues"}>
         <ConnGroup
           title="Issue Trackers"
           meta={`Home Inbox · ${connCounts().issues}/4 connected`}
@@ -2542,7 +2562,7 @@ export function SettingsConnectionsTab(props: SettingsConnectionsTabProps) {
       </Show>
 
       {/* Messaging Bridges — Slim Hairline List (matching Providers) */}
-      <Show when={connFilter() === "all" || connFilter() === "bridges"}>
+      <Show when={connFilter() === "bridges"}>
         <ConnGroup
           title="Messaging Bridges"
           meta={`Home Conductor · ${connCounts().bridges}/3 connected`}

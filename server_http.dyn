@@ -1,6 +1,8 @@
 // Static file/compression/ETag/CSP server, Host/Origin/CORS/session policy,
 // and HTTP/1.1 chunked connection loop & worker pool.
 
+use "core/compress/deflate"
+use "core/compress/gzip"
 use "core/io"
 use "core/math"
 use "core/parse"
@@ -28,6 +30,124 @@ nocopy struct CorsWriterState {
   origin: str,
   injected: bool,
   hdr_match_state: u8,
+  req: *const http.Request,
+  body_buf: []u8,
+}
+
+const GzipEncoderPoolCap: usize = 4
+const GzipOutBufCap: usize = 1024 * KiB
+
+nocopy struct GzipEncoderBox {
+  ready: bool,
+  enc: *deflate.Encoder,
+  out_buf: []u8,
+  mem: region,
+}
+
+nocopy struct GzipEncoderPool {
+  slots: [GzipEncoderPoolCap]GzipEncoderBox,
+  count: usize,
+}
+
+g_gzip_pool: sync.Locked<GzipEncoderPool>
+
+fn gzip_pool_return(box: *GzipEncoderBox) {
+  p := sync.acquire(&g_gzip_pool)
+  if p.count < GzipEncoderPoolCap {
+    p.slots[p.count] = #take(box)
+    p.count += 1
+  }
+  sync.release(&g_gzip_pool)
+}
+
+fn cors_clear_body_buf(st: *CorsWriterState) {
+  empty_b: []u8
+  cors_bind_body_buf(st, empty_b)
+}
+
+fn respond_gzip_pooled(
+  response: *http.Response,
+  st: *CorsWriterState,
+  encoded: str,
+  opts: http.ResponseOptions,
+) !io.IoErr {
+  if st.req == nil {
+    try http.respond(response, encoded, opts)
+    return
+  }
+  if !http.accepts_encoding(st.req, "gzip") {
+    try http.respond_compressed(response, st.req, #cast([]const u8, encoded), opts, 1, nil)
+    return
+  }
+  bound := gzip.compress_bound(encoded.len)
+  if bound <= GzipOutBufCap {
+    box: GzipEncoderBox
+    {
+      p := sync.acquire(&g_gzip_pool)
+      if p.count > 0 {
+        p.count -= 1
+        box = #take(&p.slots[p.count])
+      }
+      sync.release(&g_gzip_pool)
+    }
+    if !box.ready {
+      in box.mem {
+        box.enc = #alloc(deflate.Encoder)
+        box.out_buf = #alloc_many(u8, GzipOutBufCap)
+      }
+      box.ready = true
+    }
+    defer gzip_pool_return(&box)
+    in box.mem {
+      cors_bind_body_buf(st, box.out_buf[..bound])
+      defer cors_clear_body_buf(st)
+      try http.respond_compressed(response, st.req, #cast([]const u8, encoded), opts, 1, box.enc)
+    }
+    return
+  }
+  // Fallback for very large bodies (>1 MiB): compress in a local scratch region.
+  region gz_large {
+    compressed := gzip.compress(#cast([]const u8, encoded), 1)
+    hdrs: [20]http.Header
+    cnt: usize = 0
+    for h in opts.headers {
+      if cnt < 18 {
+        hdrs[cnt] = h
+        cnt += 1
+      }
+    }
+    hdrs[cnt] = .{ name: "Vary", value: "Accept-Encoding" }
+    cnt += 1
+    varied := opts
+    if compressed.len < encoded.len {
+      hdrs[cnt] = .{ name: "Content-Encoding", value: "gzip" }
+      cnt += 1
+      varied.headers = hdrs[..cnt]
+      try http.respond(response, compressed, varied)
+    } else {
+      varied.headers = hdrs[..cnt]
+      try http.respond(response, encoded, varied)
+    }
+  }
+}
+
+fn conn_reserve_body(data: rawptr, capacity: usize) []u8 {
+  st := cors_state_from_raw(data)
+  if capacity == 0 || capacity > st.body_buf.len {
+    empty: []u8
+    return empty
+  }
+  return st.body_buf[..capacity]
+}
+
+fn conn_commit_body(data: rawptr, head: []const u8, body_len: usize) usize!io.IoErr {
+  st := cors_state_from_raw(data)
+  w := io.writer(st, cors_writer_write)
+  try io.write(w, head)
+  if body_len > 0 {
+    try io.write(w, st.body_buf[..body_len])
+  }
+  return head.len + body_len
 }
 
 nocopy struct ConnContext {
@@ -807,20 +927,29 @@ fn handle_http_request(response: *http.Response, request: *const http.Request) !
   }
 
   orig_output := response.output
+  orig_reserve := response.reserve_body
+  orig_commit := response.commit_body
   cors_origin := ""
   if cors_allowed { cors_origin = origin }
+  empty_body_buf: []u8
   ctx.cors_state = .{
     inner: orig_output,
     origin: cors_origin,
     injected: false,
     hdr_match_state: 0,
+    req: request,
+    body_buf: empty_body_buf,
   }
-  if cors_allowed {
-    response.output = io.writer(&ctx.cors_state, cors_writer_write)
-  }
+  response.output = io.writer(&ctx.cors_state, cors_writer_write)
+  response.reserve_body = conn_reserve_body
+  response.commit_body = conn_commit_body
   defer {
     flush_cors_state(&ctx.cors_state, orig_output)
+    ctx.cors_state.req = nil
+    ctx.cors_state.body_buf = empty_body_buf
     response.output = orig_output
+    response.reserve_body = orig_reserve
+    response.commit_body = orig_commit
   }
 
   try http.dispatch(&app.router, response, request)

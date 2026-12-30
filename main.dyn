@@ -322,7 +322,7 @@ fn sub_has_help_flag(sub: str, args: []str) bool {
 
 fn cmd_providers(eng: *Engine) i32 in region {
   cfg := eng_config_clone(eng)
-  items := detect_providers(&cfg)
+  items := detect_providers_with_engine(&cfg, eng)
   resolved_def := resolve_available_default_provider(&cfg)
   if cfg.default_provider == "auto" && resolved_def.len > 0 {
     console.println("Configured providers (default: auto -> {}):", resolved_def)

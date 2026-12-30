@@ -293,7 +293,8 @@ fn gpi_derive_repo_slug(url: str) str in region {
 }
 
 fn gpi_run_git(dir: str, extra: []const str, output_limit: usize, timeout_secs: i64) CmdCaptured in region {
-  git_bin := process.find_executable("git") catch {
+  git_bin := cached_git_executable()
+  if git_bin.len == 0 {
     return .{ output: "", errors: "git not found", exit: .{ code: 127, finished: true } }
   }
   argv: [16]str
@@ -334,6 +335,37 @@ fn gpi_run_gh(dir: str, extra: []const str, output_limit: usize, timeout_secs: i
   return run_lab_cmd_timeout(gh_bin, argv[..argc], cwd, output_limit, timeout_secs) catch .{ output: "", errors: "gh command failed", exit: .{ code: 1, finished: true } }
 }
 
+fn parse_upstream_track_counts(track: str, ahead_out: *i64, behind_out: *i64) bool {
+  t := strings.trim(track)
+  if t.len == 0 || t == "[gone]" { return true }
+  found_any := false
+  a_pos := strings.find(t, "ahead ") catch t.len
+  if a_pos + 6 < t.len {
+    a_start := a_pos + 6
+    a_end := a_start
+    for a_end < t.len && t[a_end] >= '0' && t[a_end] <= '9' {
+      a_end += 1
+    }
+    if a_end > a_start {
+      ahead_out.* = parse_i64_decimal(t[a_start..a_end])
+      found_any = true
+    }
+  }
+  b_pos := strings.find(t, "behind ") catch t.len
+  if b_pos + 7 < t.len {
+    b_start := b_pos + 7
+    b_end := b_start
+    for b_end < t.len && t[b_end] >= '0' && t[b_end] <= '9' {
+      b_end += 1
+    }
+    if b_end > b_start {
+      behind_out.* = parse_i64_decimal(t[b_start..b_end])
+      found_any = true
+    }
+  }
+  return found_any
+}
+
 fn api_git_sync_status(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
   region {
     dir := qparam(request, "dir", ".")
@@ -341,33 +373,112 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       try send_api_error(response, 403, "directory outside registered workspaces")
       return
     }
-    if (process.find_executable("git") catch "").len == 0 {
-      try http.json(response, 200, `{"ok":false}`)
+    force := qparam(request, "force", "") == "1"
+    cached := git_read_cache_get("sync", dir, force)
+    if cached.len > 0 {
+      try send_json_raw(response, 200, cached)
+      return
+    }
+    if cached_git_executable().len == 0 {
+      try send_json_raw(response, 200, `{"ok":false}`)
       return
     }
 
-    a_head: [3]str = ["symbolic-ref", "--short", "HEAD"]
-    c_head := gpi_run_git(dir, a_head[..], 64 * KiB, 8)
-    detached := c_head.exit.code != 0
-    branch := strings.trim(c_head.output)
-    if detached {
-      a_rev: [3]str = ["rev-parse", "--short", "HEAD"]
-      c_rev := gpi_run_git(dir, a_rev[..], 64 * KiB, 8)
-      branch = strings.trim(c_rev.output)
+    // Call 1: git-dir + show-toplevel in a single rev-parse invocation.
+    a_meta: [3]str = ["rev-parse", "--git-dir", "--show-toplevel"]
+    c_meta := gpi_run_git(dir, a_meta[..], 64 * KiB, 8)
+    git_dir := ""
+    tpl_root := ""
+    if c_meta.exit.code == 0 {
+      mlines := strings.lines(c_meta.output)
+      if strings.next_line(&mlines) { git_dir = strings.trim(mlines.item) }
+      if strings.next_line(&mlines) { tpl_root = strings.trim(mlines.item) }
     }
 
-    a_up: [4]str = ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]
-    c_up := gpi_run_git(dir, a_up[..], 64 * KiB, 8)
+    // Call 2: single for-each-ref covering current branch, upstream, ahead/behind, origin/HEAD, local & remote branches.
+    a_refs: [4]str = [
+      "for-each-ref",
+      "--format=%(refname)\t%(refname:short)\t%(HEAD)\t%(upstream:short)\t%(upstream:track)\t%(symref:short)",
+      "refs/heads",
+      "refs/remotes",
+    ]
+    c_refs := gpi_run_git(dir, a_refs[..], 256 * KiB, 8)
+
+    branch := ""
+    detached := true
     upstream := ""
-    if c_up.exit.code == 0 {
-      upstream = strings.trim(c_up.output)
-    } else {
-      upstream = ""
-    }
-
     ahead: i64 = 0
     behind: i64 = 0
-    if upstream.len > 0 {
+    need_rev_list_fallback := false
+    default_branch := "main"
+    local_branches: [80]str
+    lb_cnt: usize = 0
+    remote_branches: [80]str
+    rb_cnt: usize = 0
+
+    if c_refs.exit.code == 0 {
+      rlines := strings.lines(c_refs.output)
+      for strings.next_line(&rlines) {
+        ln := rlines.item
+        if ln.len == 0 { continue }
+        parts := strings.split(ln, "\t")
+        if parts.len < 6 { continue }
+        refname := parts[0]
+        short_name := parts[1]
+        head_mark := parts[2]
+        up_short := parts[3]
+        up_track := parts[4]
+        sym_short := parts[5]
+
+        if strings.starts_with(refname, "refs/heads/") {
+          if short_name.len > 0 && lb_cnt < 80 {
+            local_branches[lb_cnt] = short_name
+            lb_cnt += 1
+          }
+          if head_mark == "*" {
+            detached = false
+            branch = short_name
+            if up_short.len > 0 && strings.trim(up_track) != "[gone]" {
+              upstream = up_short
+              if !parse_upstream_track_counts(up_track, &ahead, &behind) {
+                need_rev_list_fallback = true
+              }
+            }
+          }
+        } else if strings.starts_with(refname, "refs/remotes/") {
+          if refname == "refs/remotes/origin/HEAD" && sym_short.len > 0 {
+            sl: isize = -1
+            for i in 0..sym_short.len {
+              if sym_short[i] == '/' { sl = #cast(isize, i) }
+            }
+            if sl >= 0 {
+              default_branch = sym_short[#cast(usize, sl) + 1..]
+            } else {
+              default_branch = sym_short
+            }
+          } else if !strings.ends_with(refname, "/HEAD") && short_name.len > 0 && rb_cnt < 80 {
+            remote_branches[rb_cnt] = short_name
+            rb_cnt += 1
+          }
+        }
+      }
+    }
+
+    if detached {
+      // Detached HEAD or unborn initial branch: resolve via symbolic-ref / rev-parse fallback.
+      a_head: [3]str = ["symbolic-ref", "--short", "HEAD"]
+      c_head := gpi_run_git(dir, a_head[..], 64 * KiB, 8)
+      if c_head.exit.code == 0 {
+        detached = false
+        branch = strings.trim(c_head.output)
+      } else {
+        a_rev: [3]str = ["rev-parse", "--short", "HEAD"]
+        c_rev := gpi_run_git(dir, a_rev[..], 64 * KiB, 8)
+        branch = strings.trim(c_rev.output)
+      }
+    }
+
+    if need_rev_list_fallback && upstream.len > 0 {
       a_ab: [4]str = ["rev-list", "--left-right", "--count", strings.format("HEAD...{}", upstream)]
       c_ab := gpi_run_git(dir, a_ab[..], 64 * KiB, 8)
       if c_ab.exit.code == 0 {
@@ -382,32 +493,6 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       }
     }
 
-    a_def: [3]str = ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
-    c_def := gpi_run_git(dir, a_def[..], 64 * KiB, 8)
-    default_branch := "main"
-    if c_def.exit.code == 0 {
-      def_ref := strings.trim(c_def.output)
-      if def_ref.len > 0 {
-        sl: isize = -1
-        for i in 0..def_ref.len {
-          if def_ref[i] == '/' { sl = #cast(isize, i) }
-        }
-        if sl >= 0 {
-          default_branch = def_ref[#cast(usize, sl) + 1..]
-        } else {
-          default_branch = def_ref
-        }
-      }
-    }
-
-    a_gd: [2]str = ["rev-parse", "--git-dir"]
-    c_gd := gpi_run_git(dir, a_gd[..], 64 * KiB, 8)
-    git_dir := ""
-    if c_gd.exit.code == 0 {
-      git_dir = strings.trim(c_gd.output)
-    } else {
-      git_dir = ""
-    }
     has_pre_push_hook := false
     if git_dir.len > 0 {
       hook_path := ""
@@ -422,19 +507,6 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
       }
     }
 
-    a_rb: [3]str = ["branch", "-r", "--format=%(refname:short)"]
-    c_rb := gpi_run_git(dir, a_rb[..], 128 * KiB, 8)
-    a_lb: [2]str = ["branch", "--format=%(refname:short)"]
-    c_lb := gpi_run_git(dir, a_lb[..], 128 * KiB, 8)
-
-    a_top: [2]str = ["rev-parse", "--show-toplevel"]
-    c_top := gpi_run_git(dir, a_top[..], 64 * KiB, 8)
-    tpl_root := ""
-    if c_top.exit.code == 0 {
-      tpl_root = strings.trim(c_top.output)
-    } else {
-      tpl_root = ""
-    }
     pr_template := ""
     if tpl_root.len > 0 {
       tpl_cands: [3]str = [
@@ -467,41 +539,15 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
 
     json.key(&w, "local_branches")
     json.array_begin(&w)
-    lb_cnt: usize = 0
-    lb_pos: usize = 0
-    for lb_pos < c_lb.output.len && lb_cnt < 80 {
-      nl := lb_pos
-      for nl < c_lb.output.len && c_lb.output[nl] != '\n' { nl += 1 }
-      ln := strings.trim(c_lb.output[lb_pos..nl])
-      if nl < c_lb.output.len {
-        lb_pos = nl + 1
-      } else {
-        lb_pos = c_lb.output.len
-      }
-      if ln.len > 0 {
-        json.text(&w, ln)
-        lb_cnt += 1
-      }
+    for i in 0..lb_cnt {
+      json.text(&w, local_branches[i])
     }
     json.array_end(&w)
 
     json.key(&w, "remote_branches")
     json.array_begin(&w)
-    rb_cnt: usize = 0
-    rb_pos: usize = 0
-    for rb_pos < c_rb.output.len && rb_cnt < 80 {
-      nl := rb_pos
-      for nl < c_rb.output.len && c_rb.output[nl] != '\n' { nl += 1 }
-      ln := strings.trim(c_rb.output[rb_pos..nl])
-      if nl < c_rb.output.len {
-        rb_pos = nl + 1
-      } else {
-        rb_pos = c_rb.output.len
-      }
-      if ln.len > 0 && !strings.ends_with(ln, "/HEAD") {
-        json.text(&w, ln)
-        rb_cnt += 1
-      }
+    for i in 0..rb_cnt {
+      json.text(&w, remote_branches[i])
     }
     json.array_end(&w)
 
@@ -509,11 +555,13 @@ fn api_git_sync_status(response: *http.Response, request: *const http.Request, a
     json.field(&w, "pr_template", pr_template)
     json.object_end(&w)
     body := json.finish(&w) catch `{"ok":false}`
-    try http.json(response, 200, body)
+    git_read_cache_put("sync", dir, body)
+    try send_json_raw(response, 200, body)
   }
 }
 
 fn api_git_sync_action(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitSyncActionRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid JSON payload")
@@ -856,6 +904,7 @@ fn api_git_commit_diff(response: *http.Response, request: *const http.Request, a
 }
 
 fn api_git_checkout_pr(response: *http.Response, request: *const http.Request, app: *ServerApp) !io.IoErr {
+  defer invalidate_git_read_cache()
   region {
     req := json.unmarshal_bytes<GitCheckoutPrRequest>(request.body) catch err {
       try send_json_parse_error(response, err, "invalid JSON")

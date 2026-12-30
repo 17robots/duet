@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
-import { api } from "./api";
+import { api, getApiTarget } from "./api";
 import { formatTimePref } from "./i18n";
-import { IconPlay, IconRefresh } from "./icons";
+import { IconPlay, IconPlus, IconRefresh } from "./icons";
 import { SegmentedGroup, SettingsConfirmButton } from "./SettingsPrimitives";
 import type { ProviderStatus, ScheduleRecord, WorkflowFileInfo } from "./types";
 
@@ -170,6 +170,32 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
   const [deliveriesMap, setDeliveriesMap] = createSignal<Record<string, ScheduleDeliveryItem[]>>({});
   const [deliveriesLoading, setDeliveriesLoading] = createSignal(false);
   const [confirmDeleteSchId, setConfirmDeleteSchId] = createSignal("");
+  const [formOpen, setFormOpen] = createSignal(false);
+  const [copiedWebhookKey, setCopiedWebhookKey] = createSignal("");
+  const [runNowError, setRunNowError] = createSignal("");
+
+  const webhookEndpointUrl = (): string => {
+    const remote = getApiTarget()?.url?.replace(/\/+$/, "");
+    const base =
+      remote || (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:4321");
+    return `${base}/api/webhooks/trigger`;
+  };
+
+  const copyWebhookEndpoint = (copyKey: string) => {
+    const url = webhookEndpointUrl();
+    void navigator.clipboard
+      ?.writeText(url)
+      .then(() => {
+        setCopiedWebhookKey(copyKey);
+        props.onNotify("Copied webhook endpoint URL.");
+        window.setTimeout(() => {
+          if (copiedWebhookKey() === copyKey) setCopiedWebhookKey("");
+        }, 2000);
+      })
+      .catch(() => {
+        props.onNotify("Could not copy URL to clipboard.", false);
+      });
+  };
 
   const mergeScheduleWithMeta = (item: RichScheduleRecord): RichScheduleRecord => {
     const cached = schExtendedCache()[item.id];
@@ -219,8 +245,9 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
     },
   );
 
-  const resetScheduleForm = () => {
+  const resetScheduleForm = (closeForm = false) => {
     setEditingSchId(null);
+    if (closeForm) setFormOpen(false);
     setSchName("");
     setSchWorkspace(props.workspaces[0] || "main");
     setSchProvider("");
@@ -244,6 +271,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
 
   const startEditSchedule = (raw: RichScheduleRecord) => {
     const s = mergeScheduleWithMeta(raw);
+    setFormOpen(true);
     setEditingSchId(s.id);
     setSchName(s.name || "");
     setSchWorkspace(s.workspace || props.workspaces[0] || "main");
@@ -282,6 +310,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
   const applyScheduleTemplate = (tplId: string) => {
     const tpl = SCHEDULE_STARTER_TEMPLATES.find((x) => x.id === tplId);
     if (!tpl) return;
+    setFormOpen(true);
     setEditingSchId(null);
     setSchName(tpl.name);
     setSchType(tpl.schedule_type);
@@ -371,7 +400,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
         }
         props.onNotify(`Created schedule "${fullPayload.name}".`);
       }
-      resetScheduleForm();
+      resetScheduleForm(true);
       await loadSchedules();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : "Failed saving schedule", false);
@@ -402,383 +431,59 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
 
   return (
     <div class="settings-scroll">
-      {/* Starter Templates */}
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-        <span style="font-size:11px;color:var(--text-muted);font-weight:500;">
-          Starter templates:
-        </span>
-        <For each={SCHEDULE_STARTER_TEMPLATES}>
-          {(tpl) => (
-            <button
-              type="button"
-              class="preset-chip"
-              onClick={() => applyScheduleTemplate(tpl.id)}
-            >
-              + {tpl.label}
-            </button>
-          )}
-        </For>
+      {/* Top Action Bar: Saved Schedules count + New Schedule toggle */}
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <strong style="font-size:12.5px;">Saved Schedules</strong>
+          <span class="tp-tag">{schedules().length}</span>
+        </div>
+        <button
+          type="button"
+          class={formOpen() ? "mini-btn" : "primary-btn"}
+          style={formOpen() ? undefined : "height:26px;padding:0 10px;font-size:11.5px;display:inline-flex;align-items:center;gap:5px;"}
+          onClick={() => {
+            if (formOpen()) {
+              resetScheduleForm(true);
+            } else {
+              resetScheduleForm(false);
+              setFormOpen(true);
+            }
+          }}
+        >
+          <Show when={!formOpen()} fallback={<span>Close Form</span>}>
+            <IconPlus size={11} />
+            <span>New Schedule</span>
+          </Show>
+        </button>
       </div>
 
-      {/* Create / Edit Schedule Form */}
-      <form
-        class="settings-section-card"
-        style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submitScheduleForm();
-        }}
-      >
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <strong style="font-size:12.5px;">
-            {editingSchId() ? "Edit Schedule" : "New Scheduled Run"}
-          </strong>
-          <Show when={editingSchId()}>
-            <button
-              type="button"
-              class="mini-btn"
-              onClick={() => resetScheduleForm()}
-            >
-              Cancel Edit
-            </button>
-          </Show>
+      {/* Inline error banner for Run now / schedule execution failures */}
+      <Show when={runNowError()}>
+        <div
+          class="turn-error"
+          role="alert"
+          style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;"
+        >
+          <span>{runNowError()}</span>
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="Dismiss schedule error"
+            onClick={() => setRunNowError("")}
+          >
+            ×
+          </button>
         </div>
+      </Show>
 
-        <div class="conn-form-row3">
-          <label class="ws-preset-field">
-            <span>Name</span>
-            <input
-              class="ws-slim-input"
-              type="text"
-              placeholder="e.g. Daily PR Triage"
-              value={schName()}
-              onInput={(e) => setSchName(e.currentTarget.value)}
-            />
-          </label>
-          <label class="ws-preset-field">
-            <span>Workspace</span>
-            <select
-              class="settings-select slim"
-              value={schWorkspace()}
-              onChange={(e) => setSchWorkspace(e.currentTarget.value)}
-            >
-              <For each={props.workspaces}>
-                {(ws) => (
-                  <option value={ws}>{ws === "home" ? "Home" : `/${ws}`}</option>
-                )}
-              </For>
-            </select>
-          </label>
-          <label class="ws-preset-field">
-            <span>Workflow</span>
-            <select
-              class="settings-select slim"
-              value={schWorkflow()}
-              onChange={(e) => setSchWorkflow(e.currentTarget.value)}
-            >
-              <option value="quick">quick (Single turn)</option>
-              <For
-                each={workflowsList().filter(
-                  (w) => w.valid && w.workflow?.name && w.workflow.name !== "quick",
-                )}
-              >
-                {(wf) => (
-                  <option value={wf.workflow.name}>{wf.workflow.name}</option>
-                )}
-              </For>
-            </select>
-          </label>
-        </div>
-
-        <div class="conn-form-row2">
-          <label class="ws-preset-field">
-            <span>Provider</span>
-            <select
-              class="settings-select slim"
-              value={schProvider()}
-              onChange={(e) => setSchProvider(e.currentTarget.value)}
-            >
-              <option value="">Default ({props.defaultProvider})</option>
-              <For each={props.providers}>
-                {(p) => <option value={p.id}>{p.label}</option>}
-              </For>
-            </select>
-          </label>
-          <label class="ws-preset-field">
-            <span>Model (optional override)</span>
-            <input
-              class="ws-slim-input mono"
-              type="text"
-              placeholder="Provider default model"
-              value={schModel()}
-              onInput={(e) => setSchModel(e.currentTarget.value)}
-            />
-          </label>
-        </div>
-
-        {/* Schedule Trigger Type */}
-        <div style="display:flex;flex-direction:column;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span style="font-size:11.5px;font-weight:500;color:var(--text-soft);">
-              Schedule Type
-            </span>
-            <SegmentedGroup
-              value={schType()}
-              options={[
-                { id: "interval" as ScheduleTypeMode, label: "Every interval" },
-                { id: "time" as ScheduleTypeMode, label: "At a time" },
-                { id: "once" as ScheduleTypeMode, label: "Once" },
-                { id: "webhook" as ScheduleTypeMode, label: "On webhook" },
-              ]}
-              onChange={(id) => setSchType(id)}
-            />
-          </div>
-
-          <Show when={schType() === "interval"}>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span style="font-size:11.5px;color:var(--text-muted);">Run every</span>
-              <input
-                class="settings-path-input tiny"
-                type="number"
-                min={1}
-                value={schMins()}
-                onInput={(e) => setSchMins(Math.max(1, Number(e.currentTarget.value) || 60))}
-              />
-              <span class="tp-tag">minutes</span>
-            </div>
-          </Show>
-
-          <Show when={schType() === "time"}>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:4px;">
-                <For each={SCHEDULE_WEEKDAYS}>
-                  {(day) => {
-                    const active = () =>
-                      schWeekdays()
-                        .split(",")
-                        .map((x) => x.trim())
-                        .includes(day.code);
-                    return (
-                      <button
-                        type="button"
-                        class={`seg-btn ${active() ? "active" : ""}`}
-                        style="border:1px solid var(--border);border-radius:6px;padding:2px 7px;font-size:11px;"
-                        onClick={() => toggleScheduleWeekday(day.code)}
-                      >
-                        {day.label}
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-              <div style="display:flex;align-items:center;gap:6px;">
-                <span style="font-size:11px;color:var(--text-muted);">At</span>
-                <input
-                  type="time"
-                  class="ws-slim-input mono"
-                  style="width:110px;"
-                  value={schRunAt() || "09:00"}
-                  onInput={(e) => setSchRunAt(e.currentTarget.value)}
-                />
-              </div>
-            </div>
-          </Show>
-
-          <Show when={schType() === "once"}>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span style="font-size:11.5px;color:var(--text-muted);">Run once at</span>
-              <input
-                type="datetime-local"
-                class="ws-slim-input mono"
-                style="max-width:220px;"
-                value={schRunAt()}
-                onInput={(e) => setSchRunAt(e.currentTarget.value)}
-              />
-            </div>
-          </Show>
-
-          <Show when={schType() === "webhook"}>
-            <div class="conn-form-row3">
-              <label class="ws-preset-field">
-                <span>HMAC Secret</span>
-                <input
-                  class="ws-slim-input mono"
-                  type="password"
-                  placeholder={
-                    schHasWebhookSecret() && !schClearWebhookSecret()
-                      ? "Leave blank to keep existing secret"
-                      : "Optional HMAC-SHA256 secret"
-                  }
-                  value={schWebhookSecret()}
-                  onInput={(e) => {
-                    const v = e.currentTarget.value;
-                    setSchWebhookSecret(v);
-                    if (v.trim()) setSchClearWebhookSecret(false);
-                  }}
-                />
-              </label>
-              <label class="ws-preset-field">
-                <span>JSON Filter</span>
-                <input
-                  class="ws-slim-input mono"
-                  type="text"
-                  placeholder="e.g. conclusion==failure"
-                  value={schWebhookFilter()}
-                  onInput={(e) => setSchWebhookFilter(e.currentTarget.value)}
-                />
-              </label>
-              <label class="ws-preset-field">
-                <span>Coalesce (secs)</span>
-                <input
-                  class="ws-slim-input mono"
-                  type="number"
-                  min={0}
-                  value={schCoalesceSecs()}
-                  onInput={(e) =>
-                    setSchCoalesceSecs(Math.max(0, Number(e.currentTarget.value) || 0))
-                  }
-                />
-              </label>
-            </div>
-            <Show
-              when={schWebhookSecret().trim()}
-              fallback={
-                <Show when={schHasWebhookSecret()}>
-                  <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <Show
-                      when={schClearWebhookSecret()}
-                      fallback={
-                        <>
-                          <span>HMAC secret configured (leave blank to keep existing secret)</span>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            onClick={() => setSchClearWebhookSecret(true)}
-                          >
-                            Clear secret
-                          </button>
-                        </>
-                      }
-                    >
-                      <span>Existing HMAC secret will be cleared on save</span>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => setSchClearWebhookSecret(false)}
-                      >
-                        Keep existing
-                      </button>
-                    </Show>
-                  </div>
-                </Show>
-              }
-            >
-              <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
-                <span>New HMAC secret entered:</span>
-                <span class="mono">•••••••••••• (masked)</span>
-              </div>
-            </Show>
-          </Show>
-        </div>
-
-        {/* Gate Script, Thread Destination & Workspace Mode */}
-        <div class="conn-form-row2">
-          <label class="ws-preset-field">
-            <span>Pre-run Gate Script (optional)</span>
-            <input
-              class="ws-slim-input mono"
-              type="text"
-              placeholder="e.g. git status --porcelain | grep -q ."
-              value={schGateScript()}
-              onInput={(e) => setSchGateScript(e.currentTarget.value)}
-            />
-          </label>
-          <div style="display:flex;flex-direction:column;gap:4px;">
-            <span style="font-size:11px;color:var(--text-muted);">Workspace Mode</span>
-            <SegmentedGroup
-              value={schWorkspaceMode()}
-              options={[
-                { id: "checkout" as ScheduleWorkspaceMode, label: "Checkout" },
-                { id: "worktree" as ScheduleWorkspaceMode, label: "New worktree" },
-              ]}
-              onChange={(id) => setSchWorkspaceMode(id)}
-            />
-          </div>
-        </div>
-
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span style="font-size:11px;color:var(--text-muted);">Thread Destination</span>
-            <SegmentedGroup
-              value={schThreadMode()}
-              options={[
-                { id: "new" as ScheduleThreadMode, label: "New thread" },
-                { id: "continue" as ScheduleThreadMode, label: "Continue thread" },
-                { id: "fresh" as ScheduleThreadMode, label: "Fresh session" },
-              ]}
-              onChange={(id) => setSchThreadMode(id)}
-            />
-          </div>
-          <Show when={schThreadMode() === "continue"}>
-            <input
-              class="ws-slim-input mono"
-              style="width:200px;"
-              type="text"
-              placeholder="Target run ID (optional)"
-              value={schTargetRunId()}
-              onInput={(e) => setSchTargetRunId(e.currentTarget.value)}
-            />
-          </Show>
-        </div>
-
-        <label class="ws-preset-field">
-          <span>Prompt</span>
-          <textarea
-            class="ws-slim-input"
-            rows={3}
-            placeholder="Prompt to execute automatically when triggered…"
-            value={schPrompt()}
-            onInput={(e) => setSchPrompt(e.currentTarget.value)}
-          />
-        </label>
-
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span class="conn-sec-note">
-            Dir: <code>{props.workspaceDirs[schWorkspace()] || "."}</code>
-          </span>
-          <div style="display:flex;gap:6px;">
-            <Show when={editingSchId()}>
-              <button
-                type="button"
-                class="mini-btn"
-                onClick={() => resetScheduleForm()}
-              >
-                Cancel
-              </button>
-            </Show>
-            <button
-              type="submit"
-              class="primary-btn"
-              disabled={schSaving() || !schPrompt().trim()}
-            >
-              {schSaving()
-                ? "Saving…"
-                : editingSchId()
-                  ? "Save Changes"
-                  : "Add Schedule"}
-            </button>
-          </div>
-        </div>
-      </form>
-
-      {/* Configured Schedules List */}
-      <div class="settings-prov-grid">
+      {/* Configured Schedules List (pinned above the fold) */}
+      <div class="settings-prov-grid" style="margin-bottom:12px;">
         <For
           each={schedules()}
           keyed={(s) => s.id}
           fallback={
             <div class="files-empty">
-              No scheduled runs yet. Pick a starter template or create one above.
+              No scheduled runs yet. Click <strong>+ New Schedule</strong> or pick a starter template below.
             </div>
           }
         >
@@ -829,6 +534,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                     title="Trigger this scheduled prompt immediately"
                     onClick={() => {
                       const s = sch();
+                      setRunNowError("");
                       const rawDir = (s.cwd || "").trim();
                       const dir =
                         rawDir && rawDir !== "."
@@ -849,7 +555,14 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                           props.onNotify(`Triggered "${s.name}" now.`);
                           void loadSchedules();
                         })
-                        .catch(() => {});
+                        .catch((err) => {
+                          const msg =
+                            err instanceof Error
+                              ? `Failed running "${s.name}": ${err.message}`
+                              : `Failed running "${s.name}".`;
+                          setRunNowError(msg);
+                          props.onNotify(msg, false);
+                        });
                     }}
                   >
                     <IconPlay size={10} /> Run now
@@ -902,7 +615,7 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                           delete nextCache[delId];
                           setSchExtendedCache(nextCache);
                           saveScheduleMetaCache(nextCache);
-                          if (editingSchId() === delId) resetScheduleForm();
+                          if (editingSchId() === delId) resetScheduleForm(true);
                           void loadSchedules();
                         })
                         .catch((err) =>
@@ -916,6 +629,26 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
                   />
                 </div>
                 <div class="settings-prov-detail">{sch().prompt}</div>
+
+                {/* Copyable Webhook Receiver URL on webhook schedules */}
+                <Show when={sch().schedule_type === "webhook"}>
+                  <div style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);font-size:11px;">
+                    <span style="color:var(--text-muted);font-weight:500;">POST</span>
+                    <code
+                      style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono);font-size:10.5px;"
+                      title={webhookEndpointUrl()}
+                    >
+                      {webhookEndpointUrl()}
+                    </code>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      onClick={() => copyWebhookEndpoint(`card:${sch().id}`)}
+                    >
+                      {copiedWebhookKey() === `card:${sch().id}` ? "Copied ✓" : "Copy URL"}
+                    </button>
+                  </div>
+                </Show>
 
                 {/* Webhook Deliveries Inspector */}
                 <Show when={deliveriesOpen()}>
@@ -984,6 +717,403 @@ export function SettingsSchedulesTab(props: SettingsSchedulesTabProps) {
           }}
         </For>
       </div>
+
+      {/* Starter Templates (clicking any expands the form pre-filled) */}
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <span style="font-size:11px;color:var(--text-muted);font-weight:500;">
+          Starter templates:
+        </span>
+        <For each={SCHEDULE_STARTER_TEMPLATES}>
+          {(tpl) => (
+            <button
+              type="button"
+              class="preset-chip"
+              onClick={() => applyScheduleTemplate(tpl.id)}
+            >
+              + {tpl.label}
+            </button>
+          )}
+        </For>
+      </div>
+
+      {/* Collapsible Create / Edit Schedule Form */}
+      <Show when={formOpen()}>
+        <form
+          class="settings-section-card"
+          style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitScheduleForm();
+          }}
+        >
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:12.5px;">
+              {editingSchId() ? "Edit Schedule" : "New Scheduled Run"}
+            </strong>
+            <button
+              type="button"
+              class="mini-btn"
+              onClick={() => resetScheduleForm(true)}
+            >
+              {editingSchId() ? "Cancel Edit" : "Cancel"}
+            </button>
+          </div>
+
+          <div class="conn-form-row3">
+            <label class="ws-preset-field">
+              <span>Name</span>
+              <input
+                class="ws-slim-input"
+                type="text"
+                placeholder="e.g. Daily PR Triage"
+                value={schName()}
+                onInput={(e) => setSchName(e.currentTarget.value)}
+              />
+            </label>
+            <label class="ws-preset-field">
+              <span>Workspace</span>
+              <select
+                class="settings-select slim"
+                value={schWorkspace()}
+                onChange={(e) => setSchWorkspace(e.currentTarget.value)}
+              >
+                <For each={props.workspaces}>
+                  {(ws) => (
+                    <option value={ws}>{ws === "home" ? "Home" : `/${ws}`}</option>
+                  )}
+                </For>
+              </select>
+            </label>
+            <label class="ws-preset-field">
+              <span>Workflow</span>
+              <select
+                class="settings-select slim"
+                value={schWorkflow()}
+                onChange={(e) => setSchWorkflow(e.currentTarget.value)}
+              >
+                <option value="quick">quick (Single turn)</option>
+                <For
+                  each={workflowsList().filter(
+                    (w) => w.valid && w.workflow?.name && w.workflow.name !== "quick",
+                  )}
+                >
+                  {(wf) => (
+                    <option value={wf.workflow.name}>{wf.workflow.name}</option>
+                  )}
+                </For>
+              </select>
+            </label>
+          </div>
+
+          <div class="conn-form-row2">
+            <label class="ws-preset-field">
+              <span>Provider</span>
+              <select
+                class="settings-select slim"
+                value={schProvider()}
+                onChange={(e) => setSchProvider(e.currentTarget.value)}
+              >
+                <option value="">Default ({props.defaultProvider})</option>
+                <For each={props.providers}>
+                  {(p) => <option value={p.id}>{p.label}</option>}
+                </For>
+              </select>
+            </label>
+            <label class="ws-preset-field">
+              <span>Model (optional override)</span>
+              <input
+                class="ws-slim-input mono"
+                type="text"
+                placeholder="Provider default model"
+                value={schModel()}
+                onInput={(e) => setSchModel(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+
+          {/* Schedule Trigger Type */}
+          <div style="display:flex;flex-direction:column;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:11.5px;font-weight:500;color:var(--text-soft);">
+                Schedule Type
+              </span>
+              <SegmentedGroup
+                value={schType()}
+                options={[
+                  { id: "interval" as ScheduleTypeMode, label: "Every interval" },
+                  { id: "time" as ScheduleTypeMode, label: "At a time" },
+                  { id: "once" as ScheduleTypeMode, label: "Once" },
+                  { id: "webhook" as ScheduleTypeMode, label: "On webhook" },
+                ]}
+                onChange={(id) => setSchType(id)}
+              />
+            </div>
+
+            <Show when={schType() === "interval"}>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="font-size:11.5px;color:var(--text-muted);">Run every</span>
+                <input
+                  class="settings-path-input tiny"
+                  type="number"
+                  min={1}
+                  value={schMins()}
+                  onInput={(e) => setSchMins(Math.max(1, Number(e.currentTarget.value) || 60))}
+                />
+                <span class="tp-tag">minutes</span>
+              </div>
+            </Show>
+
+            <Show when={schType() === "time"}>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <For each={SCHEDULE_WEEKDAYS}>
+                    {(day) => {
+                      const active = () =>
+                        schWeekdays()
+                          .split(",")
+                          .map((x) => x.trim())
+                          .includes(day.code);
+                      return (
+                        <button
+                          type="button"
+                          class={`seg-btn ${active() ? "active" : ""}`}
+                          style="border:1px solid var(--border);border-radius:6px;padding:2px 7px;font-size:11px;"
+                          onClick={() => toggleScheduleWeekday(day.code)}
+                        >
+                          {day.label}
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span style="font-size:11px;color:var(--text-muted);">At</span>
+                  <input
+                    type="time"
+                    class="ws-slim-input mono"
+                    style="width:110px;"
+                    value={schRunAt() || "09:00"}
+                    onInput={(e) => setSchRunAt(e.currentTarget.value)}
+                  />
+                </div>
+              </div>
+            </Show>
+
+            <Show when={schType() === "once"}>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span style="font-size:11.5px;color:var(--text-muted);">Run once at</span>
+                <input
+                  type="datetime-local"
+                  class="ws-slim-input mono"
+                  style="max-width:220px;"
+                  value={schRunAt()}
+                  onInput={(e) => setSchRunAt(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
+            <Show when={schType() === "webhook"}>
+              {/* Copyable Webhook Receiver Endpoint URL */}
+              <div style="display:flex;flex-direction:column;gap:4px;padding:7px 9px;border-radius:6px;border:1px solid var(--border);background:var(--surface);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span style="font-size:11px;font-weight:500;color:var(--text-soft);">
+                    Webhook Receiver Endpoint
+                  </span>
+                  <span style="font-size:10px;color:var(--text-muted);">
+                    POST JSON · Header: <code>X-Duet-Secret</code>
+                  </span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <input
+                    class="ws-slim-input mono"
+                    type="text"
+                    readonly
+                    aria-label="Webhook receiver endpoint URL"
+                    style="flex:1;font-size:11px;"
+                    value={webhookEndpointUrl()}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    onClick={() => copyWebhookEndpoint("form")}
+                  >
+                    {copiedWebhookKey() === "form" ? "Copied ✓" : "Copy URL"}
+                  </button>
+                </div>
+              </div>
+
+              <div class="conn-form-row3">
+                <label class="ws-preset-field">
+                  <span>HMAC Secret</span>
+                  <input
+                    class="ws-slim-input mono"
+                    type="password"
+                    placeholder={
+                      schHasWebhookSecret() && !schClearWebhookSecret()
+                        ? "Leave blank to keep existing secret"
+                        : "Optional HMAC-SHA256 secret"
+                    }
+                    value={schWebhookSecret()}
+                    onInput={(e) => {
+                      const v = e.currentTarget.value;
+                      setSchWebhookSecret(v);
+                      if (v.trim()) setSchClearWebhookSecret(false);
+                    }}
+                  />
+                </label>
+                <label class="ws-preset-field">
+                  <span>JSON Filter</span>
+                  <input
+                    class="ws-slim-input mono"
+                    type="text"
+                    placeholder="e.g. conclusion==failure"
+                    value={schWebhookFilter()}
+                    onInput={(e) => setSchWebhookFilter(e.currentTarget.value)}
+                  />
+                </label>
+                <label class="ws-preset-field">
+                  <span>Coalesce (secs)</span>
+                  <input
+                    class="ws-slim-input mono"
+                    type="number"
+                    min={0}
+                    value={schCoalesceSecs()}
+                    onInput={(e) =>
+                      setSchCoalesceSecs(Math.max(0, Number(e.currentTarget.value) || 0))
+                    }
+                  />
+                </label>
+              </div>
+              <Show
+                when={schWebhookSecret().trim()}
+                fallback={
+                  <Show when={schHasWebhookSecret()}>
+                    <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <Show
+                        when={schClearWebhookSecret()}
+                        fallback={
+                          <>
+                            <span>HMAC secret configured (leave blank to keep existing secret)</span>
+                            <button
+                              type="button"
+                              class="mini-btn"
+                              onClick={() => setSchClearWebhookSecret(true)}
+                            >
+                              Clear secret
+                            </button>
+                          </>
+                        }
+                      >
+                        <span>Existing HMAC secret will be cleared on save</span>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          onClick={() => setSchClearWebhookSecret(false)}
+                        >
+                          Keep existing
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+                }
+              >
+                <div style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;">
+                  <span>New HMAC secret entered:</span>
+                  <span class="mono">•••••••••••• (masked)</span>
+                </div>
+              </Show>
+            </Show>
+          </div>
+
+          {/* Gate Script, Thread Destination & Workspace Mode */}
+          <div class="conn-form-row2">
+            <label class="ws-preset-field">
+              <span>Pre-run Gate Script (optional)</span>
+              <input
+                class="ws-slim-input mono"
+                type="text"
+                placeholder="e.g. git status --porcelain | grep -q ."
+                value={schGateScript()}
+                onInput={(e) => setSchGateScript(e.currentTarget.value)}
+              />
+            </label>
+            <div style="display:flex;flex-direction:column;gap:4px;">
+              <span style="font-size:11px;color:var(--text-muted);">Workspace Mode</span>
+              <SegmentedGroup
+                value={schWorkspaceMode()}
+                options={[
+                  { id: "checkout" as ScheduleWorkspaceMode, label: "Checkout" },
+                  { id: "worktree" as ScheduleWorkspaceMode, label: "New worktree" },
+                ]}
+                onChange={(id) => setSchWorkspaceMode(id)}
+              />
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:11px;color:var(--text-muted);">Thread Destination</span>
+              <SegmentedGroup
+                value={schThreadMode()}
+                options={[
+                  { id: "new" as ScheduleThreadMode, label: "New thread" },
+                  { id: "continue" as ScheduleThreadMode, label: "Continue thread" },
+                  { id: "fresh" as ScheduleThreadMode, label: "Fresh session" },
+                ]}
+                onChange={(id) => setSchThreadMode(id)}
+              />
+            </div>
+            <Show when={schThreadMode() === "continue"}>
+              <input
+                class="ws-slim-input mono"
+                style="width:200px;"
+                type="text"
+                placeholder="Target run ID (optional)"
+                value={schTargetRunId()}
+                onInput={(e) => setSchTargetRunId(e.currentTarget.value)}
+              />
+            </Show>
+          </div>
+
+          <label class="ws-preset-field">
+            <span>Prompt</span>
+            <textarea
+              class="ws-slim-input"
+              rows={3}
+              placeholder="Prompt to execute automatically when triggered…"
+              value={schPrompt()}
+              onInput={(e) => setSchPrompt(e.currentTarget.value)}
+            />
+          </label>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span class="conn-sec-note">
+              Dir: <code>{props.workspaceDirs[schWorkspace()] || "."}</code>
+            </span>
+            <div style="display:flex;gap:6px;">
+              <button
+                type="button"
+                class="mini-btn"
+                onClick={() => resetScheduleForm(true)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                class="primary-btn"
+                disabled={schSaving() || !schPrompt().trim()}
+              >
+                {schSaving()
+                  ? "Saving…"
+                  : editingSchId()
+                    ? "Save Changes"
+                    : "Add Schedule"}
+              </button>
+            </div>
+          </div>
+        </form>
+      </Show>
     </div>
   );
 }

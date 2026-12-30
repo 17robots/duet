@@ -311,30 +311,21 @@ export type DockSurface = "thread" | "blank" | "tool" | "board";
 
 export interface DockSlotModes {
   /**
-   * Slot 2 fallback when waitingCount === 0 (amber Next → always takes priority when > 0):
-   * - "row": on Home Board -> 1-tap switches Home to Row/Strip view
-   * - "board": on Home Hub -> 1-tap switches Home to Board view
-   * - "home": anywhere else -> 1-tap jumps to Home, long-press flips Board ↔ Row
+   * Slot 2 is permanently Home across every surface (with a waiting-count badge when waitingCount > 0).
    */
-  leftMidKind: "home" | "row" | "board";
+  leftMidKind: "home";
   centerKind: "new";
   rightMidKind: "tools";
 }
 
 /**
  * Consistent 5-slot thumb dock across every surface:
- * [ Tabs ] · [ Home / Row / Board (or ! Next →) ] · [ + New ] · [ Tools ] · [ ⌕ Jump ]
+ * [ Tabs ] · [ Home (+ badge) ] · [ + New ] · [ Tools ] · [ ⌕ Jump ]
  */
-export function computeDockSlotModes(opts: {
+export function computeDockSlotModes(_opts: {
   surface: DockSurface;
   activeWorkspace?: string;
 }): DockSlotModes {
-  if (opts.surface === "board") {
-    return { leftMidKind: "row", centerKind: "new", rightMidKind: "tools" };
-  }
-  if (opts.surface === "blank" && (opts.activeWorkspace || "home") === "home") {
-    return { leftMidKind: "board", centerKind: "new", rightMidKind: "tools" };
-  }
   return { leftMidKind: "home", centerKind: "new", rightMidKind: "tools" };
 }
 

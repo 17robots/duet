@@ -53,6 +53,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const [localDone, setLocalDone] = createSignal<"pending" | "answered" | "dismissed">("pending");
   const [localAnswers, setLocalAnswers] = createSignal<Record<string, unknown> | null>(null);
   const [answeredExpanded, setAnsweredExpanded] = createSignal(false);
+  let otherInputRef: HTMLInputElement | undefined;
 
   // Reset local form state and initialize defaults whenever specJson changes
   createEffect(
@@ -167,6 +168,11 @@ export function PromptInputCard(props: PromptInputCardProps) {
     return typeof v === "string" && v.trim().length > 0;
   };
 
+  const missingRequiredIdx = createMemo(() =>
+    questions().findIndex((q) => Boolean(q.required) && !isAnswered(q)),
+  );
+  const allRequiredAnswered = createMemo(() => missingRequiredIdx() === -1);
+
   const buildFinalAnswers = (): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
     for (const q of questions()) {
@@ -192,6 +198,15 @@ export function PromptInputCard(props: PromptInputCardProps) {
 
   const handleSubmit = async () => {
     if (submitting()) return;
+    const missingIdx = missingRequiredIdx();
+    if (missingIdx >= 0) {
+      const missingQ = questions()[missingIdx];
+      if (stepIdx() !== missingIdx) setStepIdx(missingIdx);
+      setSubmitError(
+        `Please answer the required question${missingQ?.header ? `: ${missingQ.header}` : "."}`,
+      );
+      return;
+    }
     const secret = isSecretCard();
     const finalAns = buildFinalAnswers();
     const formatted = formatAnswersMarkdown(questions(), finalAns, secret);
@@ -237,6 +252,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
   const selectSingle = (q: PromptQuestion, value: string) => {
     setOtherActive((p) => ({ ...p, [q.id]: false }));
     setAnswers((p) => ({ ...p, [q.id]: value }));
+    setSubmitError("");
   };
 
   const toggleMulti = (q: PromptQuestion, value: string) => {
@@ -247,6 +263,19 @@ export function PromptInputCard(props: PromptInputCardProps) {
       else cur.push(value);
       return { ...p, [q.id]: cur };
     });
+    setSubmitError("");
+  };
+
+  const activateOther = (q: PromptQuestion) => {
+    setSubmitError("");
+    if (q.type === "single") {
+      setOtherActive((p) => ({ ...p, [q.id]: true }));
+      requestAnimationFrame(() => otherInputRef?.focus());
+    } else {
+      const next = !otherActive()[q.id];
+      setOtherActive((p) => ({ ...p, [q.id]: next }));
+      if (next) requestAnimationFrame(() => otherInputRef?.focus());
+    }
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
@@ -257,11 +286,19 @@ export function PromptInputCard(props: PromptInputCardProps) {
     const q = currentQ();
     if (!q) return;
 
-    if (!typing && (q.type === "single" || q.type === "multi") && q.options) {
+    if (
+      !typing &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      (q.type === "single" || q.type === "multi") &&
+      /^[1-9]$/.test(e.key)
+    ) {
       const num = Number(e.key);
-      if (num >= 1 && num <= q.options.length) {
+      const opts = q.options ?? [];
+      if (num >= 1 && num <= opts.length) {
         e.preventDefault();
-        const opt = q.options[num - 1];
+        const opt = opts[num - 1];
         if (q.type === "single") {
           if (isOneClickDecision()) {
             void submitQuickDecision(q, opt.value);
@@ -273,14 +310,29 @@ export function PromptInputCard(props: PromptInputCardProps) {
         }
         return;
       }
+      if (q.allowOther && !isOneClickDecision() && num === opts.length + 1) {
+        e.preventDefault();
+        activateOther(q);
+        return;
+      }
     }
-    if (e.key === "Enter" && !e.shiftKey && (!typing || tag === "INPUT")) {
-      if (q.type === "textarea" && !e.metaKey && !e.ctrlKey) return;
+    const isModEnter = e.key === "Enter" && (e.ctrlKey || e.metaKey);
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      (!typing || tag === "INPUT" || (tag === "TEXTAREA" && isModEnter))
+    ) {
+      if (q.type === "textarea" && !isModEnter) return;
+      e.preventDefault();
       if (stepIdx() < questions().length - 1) {
-        e.preventDefault();
+        if (q.required && !isAnswered(q)) {
+          setSubmitError(
+            `Please answer the required question${q.header ? `: ${q.header}` : "."}`,
+          );
+          return;
+        }
         setStepIdx((i) => Math.min(questions().length - 1, i + 1));
-      } else if (isAnswered(q) || !q.required) {
-        e.preventDefault();
+      } else {
         void handleSubmit();
       }
     }
@@ -455,7 +507,17 @@ export function PromptInputCard(props: PromptInputCardProps) {
             <Show when={currentQ()}>
               {(q) => (
                 <div class="prompt-q-body">
-                  <div class="prompt-q-text">{q().question}</div>
+                  <div class="prompt-q-text">
+                    {q().question}
+                    <Show when={q().required}>
+                      <span
+                        style="margin-left:6px;font-size:10px;font-weight:600;color:var(--warn);text-transform:uppercase;letter-spacing:0.04em;"
+                        title="Required field"
+                      >
+                        Required
+                      </span>
+                    </Show>
+                  </div>
                   <Show when={q().description}>
                     <div class="prompt-q-sub">{q().description}</div>
                   </Show>
@@ -499,9 +561,7 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           <button
                             type="button"
                             class="prompt-opt-other-head"
-                            onClick={() =>
-                              setOtherActive((p) => ({ ...p, [q().id]: true }))
-                            }
+                            onClick={() => activateOther(q())}
                           >
                             <span class="prompt-opt-key">{(q().options?.length ?? 0) + 1}</span>
                             <span class={`prompt-radio-dot ${otherActive()[q().id] ? "on" : ""}`} />
@@ -509,13 +569,15 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           </button>
                           <Show when={otherActive()[q().id]}>
                             <input
+                              ref={(el) => (otherInputRef = el)}
                               type="text"
                               class="prompt-text-input"
                               placeholder="Type your custom answer…"
                               value={otherText()[q().id] || ""}
-                              onInput={(e) =>
-                                setOtherText((p) => ({ ...p, [q().id]: e.currentTarget.value }))
-                              }
+                              onInput={(e) => {
+                                setOtherText((p) => ({ ...p, [q().id]: e.currentTarget.value }));
+                                setSubmitError("");
+                              }}
                             />
                           </Show>
                         </div>
@@ -585,10 +647,9 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           <button
                             type="button"
                             class="prompt-opt-other-head"
-                            onClick={() =>
-                              setOtherActive((p) => ({ ...p, [q().id]: !p[q().id] }))
-                            }
+                            onClick={() => activateOther(q())}
                           >
+                            <span class="prompt-opt-key">{(q().options?.length ?? 0) + 1}</span>
                             <span class={`prompt-check-box ${otherActive()[q().id] ? "on" : ""}`}>
                               {otherActive()[q().id] ? "✓" : ""}
                             </span>
@@ -596,13 +657,15 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           </button>
                           <Show when={otherActive()[q().id]}>
                             <input
+                              ref={(el) => (otherInputRef = el)}
                               type="text"
                               class="prompt-text-input"
                               placeholder="Type custom item…"
                               value={otherText()[q().id] || ""}
-                              onInput={(e) =>
-                                setOtherText((p) => ({ ...p, [q().id]: e.currentTarget.value }))
-                              }
+                              onInput={(e) => {
+                                setOtherText((p) => ({ ...p, [q().id]: e.currentTarget.value }));
+                                setSubmitError("");
+                              }}
                             />
                           </Show>
                         </div>
@@ -617,14 +680,20 @@ export function PromptInputCard(props: PromptInputCardProps) {
                         <button
                           type="button"
                           class={`prompt-confirm-btn yes ${answers()[q().id] === true ? "selected" : ""}`}
-                          onClick={() => setAnswers((p) => ({ ...p, [q().id]: true }))}
+                          onClick={() => {
+                            setAnswers((p) => ({ ...p, [q().id]: true }));
+                            setSubmitError("");
+                          }}
                         >
                           ✓ {q().yesLabel || "Yes, proceed"}
                         </button>
                         <button
                           type="button"
                           class={`prompt-confirm-btn no ${answers()[q().id] === false ? "selected" : ""}`}
-                          onClick={() => setAnswers((p) => ({ ...p, [q().id]: false }))}
+                          onClick={() => {
+                            setAnswers((p) => ({ ...p, [q().id]: false }));
+                            setSubmitError("");
+                          }}
                         >
                           ✕ {q().noLabel || "No, cancel"}
                         </button>
@@ -648,9 +717,10 @@ export function PromptInputCard(props: PromptInputCardProps) {
                       class="prompt-text-input"
                       placeholder={q().placeholder || "Type your answer…"}
                       value={String(answers()[q().id] ?? "")}
-                      onInput={(e) =>
-                        setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }))
-                      }
+                      onInput={(e) => {
+                        setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }));
+                        setSubmitError("");
+                      }}
                     />
                   </Show>
 
@@ -662,9 +732,10 @@ export function PromptInputCard(props: PromptInputCardProps) {
                       spellcheck={isSpellCheckEnabled()}
                       placeholder={q().placeholder || "Write your detailed response… (Ctrl+Enter to submit)"}
                       value={String(answers()[q().id] ?? "")}
-                      onInput={(e) =>
-                        setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }))
-                      }
+                      onInput={(e) => {
+                        setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }));
+                        setSubmitError("");
+                      }}
                     />
                   </Show>
 
@@ -678,9 +749,10 @@ export function PromptInputCard(props: PromptInputCardProps) {
                           autocomplete="off"
                           placeholder={q().placeholder || "Paste secret, API key, or password…"}
                           value={String(answers()[q().id] ?? "")}
-                          onInput={(e) =>
-                            setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }))
-                          }
+                          onInput={(e) => {
+                            setAnswers((p) => ({ ...p, [q().id]: e.currentTarget.value }));
+                            setSubmitError("");
+                          }}
                         />
                         <button
                           type="button"
@@ -788,7 +860,8 @@ export function PromptInputCard(props: PromptInputCardProps) {
                     <button
                       type="button"
                       class="primary-btn prompt-submit-btn"
-                      disabled={submitting()}
+                      disabled={submitting() || !allRequiredAnswered()}
+                      title={!allRequiredAnswered() ? "Please complete all required fields to submit" : undefined}
                       onClick={() => void handleSubmit()}
                     >
                       {submitting()

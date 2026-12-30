@@ -1,4 +1,4 @@
-import { Loading, Show, lazy } from "solid-js";
+import { For, Loading, Show, createSignal, lazy } from "solid-js";
 import { api } from "./api";
 import { useAppContext } from "./AppContext";
 import { ContextMenu } from "./ContextMenu";
@@ -6,9 +6,10 @@ import { ReconnectBanner } from "./ReconnectBanner";
 import type { SettingsTabId } from "./SettingsModal";
 import { isVirtualPaneId } from "./stripState";
 import { ALL_WIDTH_PRESETS } from "./themes";
+import { copyTextToClipboard } from "./UserMessageBubble";
 import { ReadAloudBar } from "./VoiceInput";
 
-export type { PointerDragGhost, QuickSnoozeTarget, ToastState } from "./AppContext";
+export type { ErrorNotice, ErrorNoticeOptions, PointerDragGhost, QuickSnoozeTarget, ToastState } from "./AppContext";
 
 // Lazy-loaded heavy modals to keep initial JS parse/eval minimal
 const CommandPalette = lazy(() => import("./CommandPalette"), { export: "CommandPalette" });
@@ -28,6 +29,7 @@ const BroadcastModal = lazy(() => import("./BroadcastModal"), { export: "Broadca
 
 export function AppModalsDock() {
   const app = useAppContext();
+  const [copiedErrorId, setCopiedErrorId] = createSignal("");
 
   const focusedPid = () => {
     const c = app.focusedCol();
@@ -532,53 +534,142 @@ export function AppModalsDock() {
         )}
       </Show>
 
-      {/* Glass Toast with Optional Undo / Click-to-Navigate Action */}
-      <Show when={app.toastState()}>
-        {(t) => (
-          <div
-            class={`toast glass-toast ${t().onClick ? "clickable" : ""}`}
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            onClick={(e) => {
-              if ((e.target as Element | null)?.closest("button")) return;
-              const fn = t().onClick;
-              if (!fn) return;
-              app.setToastState(null);
-              fn();
-            }}
-          >
-            <span>{t().text}</span>
-            <Show when={t().onClick}>
-              <button
-                type="button"
-                class="toast-undo-btn"
+      {/* Persistent Error Banner Queue (separate from neutral auto-dismiss toasts) + Glass Toast */}
+      <Show when={app.errorNotices().length > 0 || Boolean(app.toastState())}>
+        <div class="toast-stack">
+          <Show when={app.errorNotices().length > 0}>
+            <div class="error-banner-stack" aria-label="Error notifications">
+              <Show when={app.errorNotices().length > 1}>
+                <div class="error-banner-stack-bar">
+                  <span class="error-banner-stack-count">
+                    {app.errorNotices().length} errors
+                  </span>
+                  <button
+                    type="button"
+                    class="error-banner-clear"
+                    onClick={() => app.clearErrors()}
+                  >
+                    Dismiss all
+                  </button>
+                </div>
+              </Show>
+              <For each={app.errorNotices()} keyed={(item) => item.id}>
+                {(err) => (
+                  <div
+                    class="error-banner"
+                    role="alert"
+                    aria-live="assertive"
+                    aria-atomic="true"
+                  >
+                    <span class="error-banner-icon" aria-hidden="true">⚠</span>
+                    <div class="error-banner-body">
+                      <span class="error-banner-text">{err().message}</span>
+                      <Show when={err().count > 1}>
+                        <span
+                          class="error-banner-count"
+                          title={`Repeated ${err().count} times`}
+                        >
+                          ×{err().count}
+                        </span>
+                      </Show>
+                    </div>
+                    <div class="error-banner-actions">
+                      <Show when={err().onRetry}>
+                        <button
+                          type="button"
+                          class="error-banner-btn retry"
+                          onClick={() => {
+                            const fn = err().onRetry;
+                            app.dismissError(err().id);
+                            fn?.();
+                          }}
+                        >
+                          {err().retryLabel || "Retry"}
+                        </button>
+                      </Show>
+                      <button
+                        type="button"
+                        class="error-banner-btn"
+                        title="Copy error message"
+                        onClick={() => {
+                          const curId = err().id;
+                          void copyTextToClipboard(err().message).then((ok) => {
+                            if (ok) {
+                              setCopiedErrorId(curId);
+                              window.setTimeout(() => {
+                                if (copiedErrorId() === curId) setCopiedErrorId("");
+                              }, 1600);
+                            }
+                          });
+                        }}
+                      >
+                        {copiedErrorId() === err().id ? "Copied" : "Copy"}
+                      </button>
+                      <button
+                        type="button"
+                        class="error-banner-close"
+                        title="Dismiss error"
+                        aria-label="Dismiss error"
+                        onClick={() => app.dismissError(err().id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          {/* Glass Toast with Optional Undo / Click-to-Navigate Action */}
+          <Show when={app.toastState()}>
+            {(t) => (
+              <div
+                class={`toast glass-toast ${t().onClick ? "clickable" : ""}`}
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
                 onClick={(e) => {
-                  e.stopPropagation();
+                  if ((e.target as Element | null)?.closest("button")) return;
                   const fn = t().onClick;
+                  if (!fn) return;
                   app.setToastState(null);
-                  fn?.();
+                  fn();
                 }}
               >
-                {t().actionLabel || "Open"}
-              </button>
-            </Show>
-            <Show when={t().onUndo}>
-              <button
-                type="button"
-                class="toast-undo-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const fn = t().onUndo;
-                  app.setToastState(null);
-                  fn?.();
-                }}
-              >
-                {t().undoLabel || "Undo"}
-              </button>
-            </Show>
-          </div>
-        )}
+                <span>{t().text}</span>
+                <Show when={t().onClick}>
+                  <button
+                    type="button"
+                    class="toast-undo-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const fn = t().onClick;
+                      app.setToastState(null);
+                      fn?.();
+                    }}
+                  >
+                    {t().actionLabel || "Open"}
+                  </button>
+                </Show>
+                <Show when={t().onUndo}>
+                  <button
+                    type="button"
+                    class="toast-undo-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const fn = t().onUndo;
+                      app.setToastState(null);
+                      fn?.();
+                    }}
+                  >
+                    {t().undoLabel || "Undo"}
+                  </button>
+                </Show>
+              </div>
+            )}
+          </Show>
+        </div>
       </Show>
     </>
   );

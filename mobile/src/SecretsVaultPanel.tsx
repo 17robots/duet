@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Alert, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { duetApi } from "./api";
 import { isInsecureSecretTransport } from "./hosts";
+import { SECRET_BACKGROUND_GRACE_MS } from "./promptUtils";
 import { MONO_FONT, useTheme } from "./theme";
 import type { PairedHost, SecretListResponse } from "./types";
 
@@ -34,15 +35,44 @@ export function SecretsVaultPanel({ host }: { host: PairedHost }) {
     void load();
   }, [load]);
 
-  // Clear unsaved secret value from memory when backgrounded or unmounted
+  // Clear unsaved secret value after a 60s background grace period (or unmount)
+  // so switching to 1Password / password managers does not wipe the field.
   useEffect(() => {
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let backgroundedAt: number | null = null;
+
     const sub = AppState.addEventListener("change", (state) => {
-      if (state !== "active") {
-        setValInput("");
+      if (state === "active") {
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (
+          backgroundedAt !== null &&
+          Date.now() - backgroundedAt >= SECRET_BACKGROUND_GRACE_MS
+        ) {
+          setValInput("");
+        }
+        backgroundedAt = null;
+        return;
+      }
+      if (backgroundedAt === null) {
+        backgroundedAt = Date.now();
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          setValInput("");
+        }, SECRET_BACKGROUND_GRACE_MS);
       }
     });
     return () => {
       sub.remove();
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      backgroundedAt = null;
       setValInput("");
     };
   }, []);

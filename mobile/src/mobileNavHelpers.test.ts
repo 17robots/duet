@@ -253,7 +253,7 @@ describe("mobileNavHelpers", () => {
     });
   });
 
-  test("computeDockSlotModes returns consistent Home / Row / Board + Tools slots across surfaces", () => {
+  test("computeDockSlotModes keeps Slot 2 permanently Home across every surface", () => {
     expect(computeDockSlotModes({ surface: "thread", activeWorkspace: "duet" })).toEqual({
       leftMidKind: "home",
       centerKind: "new",
@@ -265,7 +265,7 @@ describe("mobileNavHelpers", () => {
       rightMidKind: "tools",
     });
     expect(computeDockSlotModes({ surface: "blank", activeWorkspace: "home" })).toEqual({
-      leftMidKind: "board",
+      leftMidKind: "home",
       centerKind: "new",
       rightMidKind: "tools",
     });
@@ -280,7 +280,7 @@ describe("mobileNavHelpers", () => {
       rightMidKind: "tools",
     });
     expect(computeDockSlotModes({ surface: "board", activeWorkspace: "home" })).toEqual({
-      leftMidKind: "row",
+      leftMidKind: "home",
       centerKind: "new",
       rightMidKind: "tools",
     });

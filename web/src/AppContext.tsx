@@ -42,6 +42,20 @@ export interface ToastState {
   onClick?: () => void;
 }
 
+export interface ErrorNoticeOptions {
+  retryLabel?: string;
+  onRetry?: () => void;
+}
+
+export interface ErrorNotice {
+  id: string;
+  message: string;
+  count: number;
+  createdAt: number;
+  retryLabel?: string;
+  onRetry?: () => void;
+}
+
 import type { PointerDragSpec } from "./pointerDrag";
 export type { PointerDragSpec };
 
@@ -153,6 +167,9 @@ export interface AppContextValue {
   pointerDrag: Accessor<PointerDragGhost | null>;
   toastState: Accessor<ToastState | null>;
   setToastState: Setter<ToastState | null>;
+  errorNotices: Accessor<ErrorNotice[]>;
+  dismissError: (id: string) => void;
+  clearErrors: () => void;
 
   // Shared actions
   workspaceDirOf: (ws: string) => string;
@@ -240,7 +257,7 @@ export interface AppContextValue {
     msg: string,
     opts?: { undoLabel?: string; onUndo?: () => void; actionLabel?: string; onClick?: () => void },
   ) => void;
-  showError: (msg: string) => void;
+  showError: (msg: string, opts?: ErrorNoticeOptions) => void;
 }
 
 export const AppContext = createContext<AppContextValue>();

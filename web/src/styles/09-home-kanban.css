@@ -486,6 +486,38 @@
   min-width: 176px;
 }
 
+.kb-topbar-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.kb-filter-popover,
+.kb-view-popover {
+  left: auto;
+  right: 0;
+  min-width: 210px;
+  max-height: 340px;
+}
+
+.kb-pop-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-root.kb-compact .kb-card {
+  padding: 7px 9px;
+  gap: 4px;
+}
+
+.kb-root.kb-compact .kb-card-preview,
+.kb-root.kb-compact .kb-card-sub-list {
+  display: none;
+}
+
 /* Columns stage */
 .kb-columns-scroll {
   display: flex;
@@ -621,6 +653,11 @@
   flex: 1;
   overflow-y: auto;
   min-height: 0;
+}
+
+.kb-virt-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
 }
 
 .kb-col-empty {

@@ -98,7 +98,15 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   const [projLoading, setProjLoading] = createSignal(false);
   const [projError, setProjError] = createSignal("");
   let dialogRef: HTMLDivElement | undefined;
-  const [addedProjPath, setAddedProjPath] = createSignal("");
+  const [addedProjPaths, setAddedProjPaths] = createSignal<Set<string>>(new Set());
+  const markAddedProjPath = (path: string) => {
+    setAddedProjPaths((prev) => {
+      if (prev.has(path)) return prev;
+      const next = new Set(prev);
+      next.add(path);
+      return next;
+    });
+  };
   const [cloneUrl, setCloneUrl] = createSignal("");
   const [cloneDest, setCloneDest] = createSignal("");
   const [cloneName, setCloneName] = createSignal("");
@@ -113,7 +121,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
     props.prefs?.sendShortcut ?? loadAppearance().sendShortcut ?? "enter",
   );
   const [followUpMode, setFollowUpMode] = createSignal<"queue" | "steer">(
-    props.prefs?.followUpMode ?? loadAppearance().followUpMode ?? "steer",
+    props.prefs?.followUpMode ?? loadAppearance().followUpMode ?? "queue",
   );
   const [interfaceMode, setInterfaceMode] = createSignal<InterfaceMode>(
     normalizeInterfaceMode(props.prefs?.interfaceMode ?? loadAppearance().interfaceMode),
@@ -160,9 +168,10 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
   };
 
   const handleSelectProject = (proj: DiscoveredProject) => {
+    if (addedProjPaths().has(proj.path)) return;
     props.onAddProject(proj.name, proj.path);
-    setAddedProjPath(proj.path);
-    props.onToast?.(`Added project ${proj.name}`);
+    markAddedProjPath(proj.path);
+    props.onToast?.(`Added workspace ${proj.name}`);
   };
 
   const handleClone = async () => {
@@ -179,7 +188,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
           res.path.split(/[\\/]/).filter(Boolean).pop() ||
           "project";
         props.onAddProject(wsName, res.path);
-        setAddedProjPath(res.path);
+        markAddedProjPath(res.path);
         setCloneMsg({ ok: true, text: `Cloned into ${res.path}` });
         props.onToast?.(`Cloned & added ${wsName}`);
       } else {
@@ -413,14 +422,14 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
       setCloneUrl("");
       setCloneDest("");
       setCloneName("");
-      setAddedProjPath("");
+      setAddedProjPaths(new Set<string>());
       setCloneMsg(null);
       void loadDiscovery(false);
       void loadProjects("");
       const cur = props.prefs ?? loadAppearance();
       setAppearanceMode(cur.appearanceMode ?? "system");
       setSendShortcut(cur.sendShortcut ?? "enter");
-      setFollowUpMode(cur.followUpMode ?? "steer");
+      setFollowUpMode(cur.followUpMode ?? "queue");
 
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
@@ -501,7 +510,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
             {(
               [
                 { n: 1 as const, label: t("welcome.step1", "1. Agent CLIs") },
-                { n: 2 as const, label: t("welcome.step2", "2. First Project") },
+                { n: 2 as const, label: t("welcome.step2", "2. First Workspace") },
                 { n: 3 as const, label: t("welcome.step3", "3. Import & Preferences") },
               ]
             ).map((s) => (
@@ -714,7 +723,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                         Add a Local Repository
                       </strong>
                       <div style="font-size:11.5px;color:var(--text-muted);">
-                        Discovered Git &amp; Jujutsu projects {defaultParent() ? `under ${defaultParent()}` : "on your machine"}.
+                        Discovered Git &amp; Jujutsu workspaces {defaultParent() ? `under ${defaultParent()}` : "on your machine"}.
                       </div>
                     </div>
                     <input
@@ -743,7 +752,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                     >
                       <For each={filteredProjects().slice(0, 30)}>
                         {(proj) => {
-                          const isAdded = () => addedProjPath() === proj.path;
+                          const isAdded = () => addedProjPaths().has(proj.path);
                           return (
                             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:7px;background:var(--surface);">
                               <div style="display:flex;align-items:center;gap:8px;min-width:0;">
@@ -765,6 +774,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                               <button
                                 type="button"
                                 class="mini-btn"
+                                disabled={isAdded()}
                                 style={
                                   isAdded()
                                     ? "background:rgba(52,211,153,0.16);color:var(--ok);border-color:rgba(52,211,153,0.4);"
@@ -772,7 +782,7 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                                 }
                                 onClick={() => handleSelectProject(proj)}
                               >
-                                {isAdded() ? "Added ✓" : "Add Project"}
+                                {isAdded() ? "Added ✓" : "Add Workspace"}
                               </button>
                             </div>
                           );
@@ -814,13 +824,6 @@ export function WelcomeWizard(props: WelcomeWizardProps) {
                       {cloneMsg()?.text || ""}
                     </span>
                     <div style="display:flex;gap:8px;">
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        onClick={() => setStep(3)}
-                      >
-                        Start without a project
-                      </button>
                       <button
                         type="button"
                         class="mini-btn"

@@ -56,6 +56,7 @@ import { useMobileActions, useThreadActions, type ThreadMode, type ToolId } from
 import { MONO_FONT, useTheme } from "./theme";
 import {
   extractDraftCodeBlocks,
+  formatVoiceDuration,
   isOffsetInsideFence,
   type DraftCodeBlock,
   type ParsedAttachment,
@@ -132,6 +133,50 @@ const DYNAMIC_MENTIONS = [
   { key: "at:diff", label: "@diff", desc: "Include current Git working diff", kind: "mention" as const, insert: "@diff " },
   { key: "at:terminal", label: "@terminal", desc: "Include recent live terminal output", kind: "mention" as const, insert: "@terminal " },
   { key: "at:pr", label: "@pr", desc: "Include open PR summary", kind: "mention" as const, insert: "@pr " },
+];
+
+const INTERACTION_MODE_OPTIONS: ReadonlyArray<{
+  id: ThreadMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "conductor",
+    label: "Conductor",
+    desc: "Coordinates multi-step work and can delegate tasks to subagents.",
+  },
+  {
+    id: "default",
+    label: "Default",
+    desc: "Standard coding agent with approval prompts for risky actions.",
+  },
+  {
+    id: "plan",
+    label: "Plan",
+    desc: "Read-only research and architecture planning before editing files.",
+  },
+  {
+    id: "auto",
+    label: "Auto",
+    desc: "Autonomous execution with minimal interruptions.",
+  },
+];
+
+const FOLLOW_UP_MODE_OPTIONS: ReadonlyArray<{
+  id: FollowUpMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: "queue",
+    label: "Queue",
+    desc: "Waits for the current turn to finish before sending your follow-up.",
+  },
+  {
+    id: "steer",
+    label: "Steer",
+    desc: "Interrupts the running turn immediately with your new guidance.",
+  },
 ];
 
 export { extractDraftCodeBlocks, isOffsetInsideFence, type DraftCodeBlock };
@@ -262,6 +307,12 @@ export const ThreadComposer = memo(
     const [recording, setRecording] = useState(false);
     const [recordingSec, setRecordingSec] = useState(0);
     const [transcribing, setTranscribing] = useState(false);
+    const [pendingVoiceNote, setPendingVoiceNote] = useState<{
+      uri: string;
+      durationSec: number;
+      draftKey: string;
+    } | null>(null);
+    const [slashErr, setSlashErr] = useState("");
     const [attachments, setAttachments] = useState<ParsedAttachment[]>([]);
     const [useWorktree, setUseWorktree] = useState(false);
     const [followUpMode, setFollowUpMode] = useState<FollowUpMode>(DEFAULT_FOLLOW_UP_MODE);
@@ -299,8 +350,14 @@ export const ThreadComposer = memo(
     const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const recordingRef = useRef(false);
+    const recordingSecRef = useRef(0);
     const startingRecRef = useRef(false);
     const lastRecUriRef = useRef<string | null>(null);
+    const pendingVoiceNoteRef = useRef<{
+      uri: string;
+      durationSec: number;
+      draftKey: string;
+    } | null>(null);
     const handleToggleVoiceRef = useRef<() => Promise<void>>(async () => {});
     const queueDispatchInFlightRef = useRef(false);
     const queuePausedRunRef = useRef<string>("");
@@ -358,6 +415,7 @@ export const ThreadComposer = memo(
       composerSelRef.current = next.length;
       setComposerSelPos(next.length);
       setReply(next);
+      setSlashErr("");
     }, []);
 
     useImperativeHandle(
@@ -492,6 +550,7 @@ export const ThreadComposer = memo(
         composerSelRef.current = swapped.reply.length;
         setComposerSelPos(swapped.reply.length);
         setReply(swapped.reply);
+        setSlashErr("");
         attachmentsRef.current = swapped.attachments;
         setAttachments(swapped.attachments);
         scheduleComposerPersist();
@@ -531,7 +590,7 @@ export const ThreadComposer = memo(
       };
     }, [host, runId, runStatus, hasSteps, lastStepId, lastStepFinishedAt, lastStepHasOutput]);
 
-    // Stop active voice recording automatically & flush persisted drafts when app enters background
+    // Stop active voice recording cleanly WITHOUT deleting audio & flush persisted drafts when app enters background
     useEffect(() => {
       const sub = AppState.addEventListener("change", (nextState) => {
         if (nextState === "background" || nextState === "inactive") {
@@ -542,7 +601,10 @@ export const ThreadComposer = memo(
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;
           }
+          const capturedSec = recordingSecRef.current;
+          const capturedDraftKey = lastDraftKeyRef.current;
           recordingRef.current = false;
+          recordingSecRef.current = 0;
           setRecording(false);
           setRecordingSec(0);
           void audioRecorder
@@ -552,9 +614,19 @@ export const ThreadComposer = memo(
               const uri = audioRecorder.uri || lastRecUriRef.current;
               lastRecUriRef.current = null;
               if (uri) {
-                try {
-                  new File(uri).delete();
-                } catch {}
+                const prevPending = pendingVoiceNoteRef.current;
+                if (prevPending && prevPending.uri !== uri) {
+                  try {
+                    new File(prevPending.uri).delete();
+                  } catch {}
+                }
+                const saved = {
+                  uri,
+                  durationSec: capturedSec,
+                  draftKey: capturedDraftKey,
+                };
+                pendingVoiceNoteRef.current = saved;
+                setPendingVoiceNote(saved);
               }
             });
           void setAudioModeAsync({
@@ -585,8 +657,13 @@ export const ThreadComposer = memo(
             new File(uri).delete();
           } catch {}
         };
+        if (pendingVoiceNoteRef.current) {
+          cleanupTempFile(pendingVoiceNoteRef.current.uri);
+          pendingVoiceNoteRef.current = null;
+        }
         if (recordingRef.current) {
           recordingRef.current = false;
+          recordingSecRef.current = 0;
           void audioRecorder
             .stop()
             .catch(() => {})
@@ -784,19 +861,32 @@ export const ThreadComposer = memo(
         });
     }, [isBusy, runStatus, queuedMsgs, sending, runId, onClaimRunQueue, setQueuedMsgs, dispatchSteer]);
 
-    // Built-in slash command execution
+    // Built-in slash command execution: returns "executed" (clear draft), "error" (keep draft), or "passthrough" (send to agent)
     const tryExecuteSlashCommand = useCallback(
-      async (raw: string): Promise<boolean> => {
+      async (raw: string): Promise<"executed" | "error" | "passthrough"> => {
         const trimmed = raw.trim();
-        if (!trimmed.startsWith("/")) return false;
+        if (!trimmed.startsWith("/")) return "passthrough";
         const parts = trimmed.split(/\s+/);
         const cmd = parts[0].toLowerCase();
         const arg = trimmed.slice(cmd.length).trim();
 
+        const failSlash = (msg: string): "error" => {
+          setSlashErr(msg);
+          onSetActionErr(msg);
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+          return "error";
+        };
+
+        if (cmd === "/") {
+          return failSlash("Enter a command like /files, /diff, /verify, or /settings.");
+        }
+
         const toolTarget = SLASH_TOOL_MAP[cmd];
         if (toolTarget) {
+          setSlashErr("");
+          onSetActionErr("");
           onOpenTool(toolTarget);
-          return true;
+          return "executed";
         }
         const directCmds: Record<string, () => void> = {
           "/clear": () => updateReply(""),
@@ -808,8 +898,10 @@ export const ThreadComposer = memo(
           "/memory": onOpenBoard,
         };
         if (directCmds[cmd]) {
+          setSlashErr("");
+          onSetActionErr("");
           directCmds[cmd]();
-          return true;
+          return "executed";
         }
         if (runId) {
           const runCmds: Record<string, () => void> = {
@@ -822,32 +914,53 @@ export const ThreadComposer = memo(
             "/subagent": onOpenDelegate,
           };
           if (runCmds[cmd]) {
+            setSlashErr("");
+            onSetActionErr("");
             runCmds[cmd]();
-            return true;
+            return "executed";
           }
           if (cmd === "/compact") {
-            void duetApi
-              .compactRun(host, runId, arg)
-              .then(() => onRefresh())
-              .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Compact failed"));
-            return true;
+            try {
+              await duetApi.compactRun(host, runId, arg);
+              setSlashErr("");
+              onSetActionErr("");
+              onRefresh();
+              return "executed";
+            } catch (e) {
+              return failSlash(
+                e instanceof Error ? e.message : "Compact failed — your draft was preserved.",
+              );
+            }
           }
           if (cmd === "/loop") {
-            const n = Number(parts[1] || "3");
-            const maxIters = Number.isFinite(n) && n >= 0 ? Math.min(10, Math.round(n)) : 3;
+            let maxIters = 3;
+            if (parts[1] !== undefined) {
+              const parsed = Number(parts[1]);
+              if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
+                return failSlash(
+                  `Invalid /loop count "${parts[1]}". Use a whole number from 0 to 10 (e.g. /loop 3).`,
+                );
+              }
+              maxIters = parsed;
+            }
             const loopCmd = parts.slice(2).join(" ");
-            onSetLoopMax(maxIters);
-            void duetApi
-              .setRunLoop(host, runId, maxIters, loopCmd)
-              .then(() => onRefresh())
-              .catch((e) => onSetActionErr(e instanceof Error ? e.message : "Loop update failed"));
-            return true;
+            try {
+              await duetApi.setRunLoop(host, runId, maxIters, loopCmd);
+              onSetLoopMax(maxIters);
+              setSlashErr("");
+              onSetActionErr("");
+              onRefresh();
+              return "executed";
+            } catch (e) {
+              return failSlash(
+                e instanceof Error ? e.message : "Loop update failed — your draft was preserved.",
+              );
+            }
           }
         } else if (ACTIVE_RUN_ONLY_CMDS.has(cmd)) {
-          onSetActionErr(`${cmd} requires an active thread — send a message first.`);
-          return true;
+          return failSlash(`${cmd} requires an active thread — send a message first.`);
         }
-        return false;
+        return "passthrough";
       },
       [
         host,
@@ -938,8 +1051,16 @@ export const ThreadComposer = memo(
             updateReply(item.insert);
             return;
           }
-          updateReply("");
-          void tryExecuteSlashCommand(item.insert);
+          void tryExecuteSlashCommand(item.insert).then((res) => {
+            if (res === "executed") {
+              updateReply("");
+            } else if (res === "error") {
+              prevReplyRef.current = item.insert;
+              composerSelRef.current = item.insert.length;
+              setComposerSelPos(item.insert.length);
+              setReply(item.insert);
+            }
+          });
           return;
         }
         if (item.kind === "snippet" || item.kind === "skill") {
@@ -963,9 +1084,13 @@ export const ThreadComposer = memo(
       if ((!text && draftAttachments.length === 0) || sending || isOptimisticRun || sendingGuardRef.current) return;
 
       if (draftAttachments.length === 0 && text.startsWith("/")) {
-        const handled = await tryExecuteSlashCommand(text);
-        if (handled) {
+        const slashRes = await tryExecuteSlashCommand(text);
+        if (slashRes === "executed") {
           updateReply("");
+          return;
+        }
+        if (slashRes === "error") {
+          // Keep draft text intact so the user can inspect and fix the command.
           return;
         }
       }
@@ -1242,6 +1367,7 @@ export const ThreadComposer = memo(
         recTimerRef.current = null;
       }
       recordingRef.current = false;
+      recordingSecRef.current = 0;
       void Haptics.selectionAsync();
       let recordedUri: string | null = null;
       try {
@@ -1265,13 +1391,85 @@ export const ThreadComposer = memo(
       }
     };
 
+    const transcribeAudioUri = async (
+      uri: string,
+      targetDraftKey: string,
+    ): Promise<{ ok: boolean; oversized?: boolean }> => {
+      const MAX_VOICE_BYTES = 12 * 1024 * 1024;
+      const recFile = new File(uri);
+      if (typeof recFile.size === "number" && recFile.size > MAX_VOICE_BYTES) {
+        onSetActionErr("Voice recording exceeds 12 MB limit.");
+        return { ok: false, oversized: true };
+      }
+      const b64 = await recFile.base64();
+      if (Math.floor(b64.length * 0.75) > MAX_VOICE_BYTES) {
+        onSetActionErr("Voice recording exceeds 12 MB limit.");
+        return { ok: false, oversized: true };
+      }
+      const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
+      const transcript = (res.text || "").trim();
+      if (res.ok && transcript) {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        if (lastDraftKeyRef.current === targetDraftKey) {
+          const prev = prevReplyRef.current;
+          const next = prev ? `${prev} ${transcript}` : transcript;
+          updateReply(next);
+        } else {
+          const prevDraft = draftsByRunRef.current[targetDraftKey] || "";
+          draftsByRunRef.current[targetDraftKey] = prevDraft
+            ? `${prevDraft} ${transcript}`
+            : transcript;
+          scheduleComposerPersist();
+        }
+        return { ok: true };
+      }
+      onSetActionErr(res.error || "Voice transcription returned no speech");
+      return { ok: false };
+    };
+
+    const handleTranscribePendingVoice = async () => {
+      const pending = pendingVoiceNoteRef.current;
+      if (!pending || transcribing) return;
+      setTranscribing(true);
+      onSetActionErr("");
+      try {
+        const result = await transcribeAudioUri(pending.uri, pending.draftKey);
+        if (result.ok || result.oversized) {
+          pendingVoiceNoteRef.current = null;
+          setPendingVoiceNote(null);
+          try {
+            new File(pending.uri).delete();
+          } catch {}
+        }
+      } catch (err) {
+        onSetActionErr(err instanceof Error ? err.message : "Voice transcription failed");
+      } finally {
+        setTranscribing(false);
+      }
+    };
+
+    const handleDiscardPendingVoice = () => {
+      if (transcribing) return;
+      void Haptics.selectionAsync();
+      const pending = pendingVoiceNoteRef.current;
+      pendingVoiceNoteRef.current = null;
+      setPendingVoiceNote(null);
+      if (pending?.uri) {
+        try {
+          new File(pending.uri).delete();
+        } catch {}
+      }
+    };
+
     const handleToggleVoice = async () => {
       if (startingRecRef.current) return;
       startingRecRef.current = true;
       onSetActionErr("");
       try {
         if (recordingRef.current) {
+          const capturedSec = recordingSecRef.current;
           recordingRef.current = false;
+          recordingSecRef.current = 0;
           if (recTimerRef.current) {
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;
@@ -1279,45 +1477,38 @@ export const ThreadComposer = memo(
           const targetDraftKey = lastDraftKeyRef.current;
           setTranscribing(true);
           let recordedUri: string | null = null;
+          let preserveForRetry = false;
           try {
-            const MAX_VOICE_BYTES = 12 * 1024 * 1024;
             await audioRecorder.stop();
             recordedUri = audioRecorder.uri || lastRecUriRef.current;
             if (!recordedUri) return;
-            const recFile = new File(recordedUri);
-            if (typeof recFile.size === "number" && recFile.size > MAX_VOICE_BYTES) {
-              onSetActionErr("Voice recording exceeds 12 MB limit.");
-              return;
-            }
-            const b64 = await recFile.base64();
-            if (Math.floor(b64.length * 0.75) > MAX_VOICE_BYTES) {
-              onSetActionErr("Voice recording exceeds 12 MB limit.");
-              return;
-            }
-            const res = await duetApi.transcribeVoice(host, "audio/m4a", b64);
-            const transcript = (res.text || "").trim();
-            if (res.ok && transcript) {
-              void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-              if (lastDraftKeyRef.current === targetDraftKey) {
-                const prev = prevReplyRef.current;
-                const next = prev ? `${prev} ${transcript}` : transcript;
-                updateReply(next);
-              } else {
-                const prevDraft = draftsByRunRef.current[targetDraftKey] || "";
-                draftsByRunRef.current[targetDraftKey] = prevDraft
-                  ? `${prevDraft} ${transcript}`
-                  : transcript;
-                scheduleComposerPersist();
-              }
-            } else if (!res.ok) {
-              onSetActionErr(res.error || "Voice transcription failed");
+            const result = await transcribeAudioUri(recordedUri, targetDraftKey);
+            if (!result.ok && !result.oversized) {
+              preserveForRetry = true;
+              const saved = {
+                uri: recordedUri,
+                durationSec: capturedSec,
+                draftKey: targetDraftKey,
+              };
+              pendingVoiceNoteRef.current = saved;
+              setPendingVoiceNote(saved);
             }
           } catch (err) {
             onSetActionErr(err instanceof Error ? err.message : "Voice transcription failed");
+            if (recordedUri) {
+              preserveForRetry = true;
+              const saved = {
+                uri: recordedUri,
+                durationSec: capturedSec,
+                draftKey: targetDraftKey,
+              };
+              pendingVoiceNoteRef.current = saved;
+              setPendingVoiceNote(saved);
+            }
           } finally {
             const uriToDelete = recordedUri || audioRecorder.uri || lastRecUriRef.current;
             lastRecUriRef.current = null;
-            if (uriToDelete) {
+            if (uriToDelete && !preserveForRetry) {
               try {
                 new File(uriToDelete).delete();
               } catch {}
@@ -1339,6 +1530,13 @@ export const ThreadComposer = memo(
             onSetActionErr("Microphone permission required for voice input.");
             return;
           }
+          if (pendingVoiceNoteRef.current) {
+            try {
+              new File(pendingVoiceNoteRef.current.uri).delete();
+            } catch {}
+            pendingVoiceNoteRef.current = null;
+            setPendingVoiceNote(null);
+          }
           await setAudioModeAsync({
             allowsRecording: true,
             playsInSilentMode: true,
@@ -1348,6 +1546,7 @@ export const ThreadComposer = memo(
           lastRecUriRef.current = audioRecorder.uri ?? null;
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
           recordingRef.current = true;
+          recordingSecRef.current = 0;
           setRecording(true);
           setRecordingSec(0);
           if (recTimerRef.current) {
@@ -1358,6 +1557,7 @@ export const ThreadComposer = memo(
           let elapsedSec = 0;
           recTimerRef.current = setInterval(() => {
             elapsedSec += 1;
+            recordingSecRef.current = elapsedSec;
             setRecordingSec(elapsedSec);
             if (elapsedSec >= MAX_VOICE_SEC && recordingRef.current) {
               if (recTimerRef.current) {
@@ -1369,6 +1569,7 @@ export const ThreadComposer = memo(
           }, 1000);
         } catch (err) {
           recordingRef.current = false;
+          recordingSecRef.current = 0;
           if (recTimerRef.current) {
             clearInterval(recTimerRef.current);
             recTimerRef.current = null;
@@ -1836,6 +2037,77 @@ export const ThreadComposer = memo(
             </ScrollView>
           )}
 
+          {!recording && pendingVoiceNote && (
+            <View
+              style={[
+                styles.voiceBar,
+                { borderColor: theme.warn, backgroundColor: theme.warnBg },
+              ]}
+            >
+              <Text
+                style={[styles.voiceTxt, { color: theme.text }]}
+                numberOfLines={1}
+                ellipsizeMode="tail"
+              >
+                Unsent voice note ({formatVoiceDuration(pendingVoiceNote.durationSec)})
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Discard unsent voice note"
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.voiceCancelBtn,
+                  {
+                    borderColor: theme.borderStrong,
+                    backgroundColor: theme.bgCard,
+                    opacity: transcribing ? 0.5 : 1,
+                  },
+                  pressStyle(pressed, 0.94),
+                ]}
+                disabled={transcribing}
+                onPress={handleDiscardPendingVoice}
+              >
+                <Text style={[styles.voiceDoneTxt, { color: theme.textSoft }]}>Discard</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Transcribe unsent voice note"
+                hitSlop={6}
+                style={({ pressed }) => [
+                  styles.voiceDoneBtn,
+                  { backgroundColor: theme.accent, opacity: transcribing ? 0.5 : 1 },
+                  pressStyle(pressed, 0.94),
+                ]}
+                disabled={transcribing}
+                onPress={() => void handleTranscribePendingVoice()}
+              >
+                <Text style={[styles.voiceDoneTxt, { color: theme.accentText }]}>
+                  {transcribing ? "…" : "Transcribe"}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+
+          {Boolean(slashErr) && (
+            <View
+              accessibilityLiveRegion="polite"
+              style={[
+                styles.slashErrBar,
+                { borderColor: theme.err, backgroundColor: theme.errBg },
+              ]}
+            >
+              <Text style={[styles.slashErrTxt, { color: theme.err }]}>{slashErr}</Text>
+              <Pressable
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss command error"
+                onPress={() => setSlashErr("")}
+              >
+                <Text style={[styles.slashErrDismiss, { color: theme.err }]}>×</Text>
+              </Pressable>
+            </View>
+          )}
+
           {recording ? (
             <View
               style={[styles.voiceBar, { borderColor: theme.err, backgroundColor: theme.errBg }]}
@@ -2190,7 +2462,7 @@ export const ThreadComposer = memo(
                           ? selectedWorkflow
                           : `${selectedModel.trim() || selectedProvider || defaultProvider || "model"}${
                               selectedEffort ? ` · ${selectedEffort}` : ""
-                            }${!hasRun && useWorktree && draftWorkspace !== "home" ? " · wt" : ""}${
+                            }${!hasRun && useWorktree && draftWorkspace !== "home" ? " · worktree" : ""}${
                               !hasRun && selectedMode === "conductor" ? " · conductor" : ""
                             }`}{" "}
                       ▾
@@ -2198,6 +2470,17 @@ export const ThreadComposer = memo(
                   </Pressable>
                   {isBusy && hasRun && (
                     <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        followUpMode === "steer"
+                          ? "Follow-up mode: Steer"
+                          : "Follow-up mode: Queue"
+                      }
+                      accessibilityHint={
+                        followUpMode === "steer"
+                          ? "Interrupts the running turn immediately. Tap to switch to Queue."
+                          : "Waits for the running turn to finish. Tap to switch to Steer."
+                      }
                       style={[
                         styles.provChip,
                         styles.followUpChip,
@@ -2231,6 +2514,11 @@ export const ThreadComposer = memo(
                     </Pressable>
                   )}
                   <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      loopMax > 0 ? `Verify loop enabled (${loopMax} rounds)` : "Verify loop off"
+                    }
+                    accessibilityHint="Automatically re-runs project verification and fixes failures."
                     style={[
                       styles.provChip,
                       {
@@ -2426,6 +2714,13 @@ export const ThreadComposer = memo(
                     />
                   )}
                 </View>
+                <Text style={[styles.modeHintTxt, { color: theme.textMuted }]}>
+                  {raceMode
+                    ? "Run 2–3 providers in parallel on the same prompt and compare results."
+                    : selectedWorkflow === "quick"
+                      ? "Direct single-agent chat in this workspace."
+                      : `Multi-step workflow "${selectedWorkflow}" defined in this repository.`}
+                </Text>
               </>
             )}
 
@@ -2457,19 +2752,24 @@ export const ThreadComposer = memo(
             </View>
 
             {!hasRun && raceMode && (
-              <View style={styles.chipRow}>
-                {draftWorkspace !== "home" && (
+              <View style={{ gap: 6 }}>
+                <View style={styles.chipRow}>
+                  {draftWorkspace !== "home" && (
+                    <ChipPill
+                      label="Isolated worktrees"
+                      active={raceWorktree}
+                      onPress={() => setRaceWorktree((v) => !v)}
+                    />
+                  )}
                   <ChipPill
-                    label="Isolated worktrees"
-                    active={raceWorktree}
-                    onPress={() => setRaceWorktree((v) => !v)}
+                    label="↻ Auto-verify"
+                    active={raceAutoVerify}
+                    onPress={() => setRaceAutoVerify((v) => !v)}
                   />
-                )}
-                <ChipPill
-                  label="↻ Auto-verify"
-                  active={raceAutoVerify}
-                  onPress={() => setRaceAutoVerify((v) => !v)}
-                />
+                </View>
+                <Text style={[styles.modeHintTxt, { color: theme.textMuted }]}>
+                  Isolated worktrees give each contender a clean Git branch; Auto-verify checks build/tests automatically.
+                </Text>
               </View>
             )}
 
@@ -2526,16 +2826,133 @@ export const ThreadComposer = memo(
             )}
 
             <SectionLabel>INTERACTION MODE</SectionLabel>
-            <View style={styles.chipRow}>
-              {(["conductor", "default", "plan", "auto"] as const).map((m) => (
-                <ChipPill
-                  key={m}
-                  label={m === "conductor" ? "Conductor" : m}
-                  active={selectedMode === m}
-                  haptic
-                  onPress={() => onChangeMode(m)}
-                />
-              ))}
+            <View style={{ gap: 6 }}>
+              {INTERACTION_MODE_OPTIONS.map((opt) => {
+                const active = selectedMode === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      onChangeMode(opt.id);
+                    }}
+                    style={[
+                      styles.modeOptionRow,
+                      {
+                        borderColor: active ? theme.accent : theme.border,
+                        backgroundColor: active ? theme.accentBg : theme.bgCard,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text
+                        style={[
+                          styles.modeOptionTitle,
+                          { color: active ? theme.accent : theme.text },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                      <Text style={[styles.modeOptionDesc, { color: theme.textMuted }]}>
+                        {opt.desc}
+                      </Text>
+                    </View>
+                    {active && (
+                      <Text style={{ fontSize: 13, fontWeight: "700", color: theme.accent }}>✓</Text>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <SectionLabel>FOLLOW-UP DELIVERY (WHILE RUNNING)</SectionLabel>
+            <View style={{ gap: 6 }}>
+              {FOLLOW_UP_MODE_OPTIONS.map((opt) => {
+                const active = followUpMode === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      userToggledFollowUpRef.current = true;
+                      followUpModeRef.current = opt.id;
+                      setFollowUpMode(opt.id);
+                      void saveFollowUpMode(opt.id);
+                      scheduleComposerPersist();
+                    }}
+                    style={[
+                      styles.modeOptionRow,
+                      {
+                        borderColor:
+                          active && opt.id === "steer"
+                            ? theme.warn
+                            : active
+                              ? theme.accent
+                              : theme.border,
+                        backgroundColor:
+                          active && opt.id === "steer"
+                            ? theme.warnBg
+                            : active
+                              ? theme.accentBg
+                              : theme.bgCard,
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text
+                        style={[
+                          styles.modeOptionTitle,
+                          {
+                            color:
+                              active && opt.id === "steer"
+                                ? theme.warn
+                                : active
+                                  ? theme.accent
+                                  : theme.text,
+                          },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                      <Text style={[styles.modeOptionDesc, { color: theme.textMuted }]}>
+                        {opt.desc}
+                      </Text>
+                    </View>
+                    {active && (
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "700",
+                          color: opt.id === "steer" ? theme.warn : theme.accent,
+                        }}
+                      >
+                        ✓
+                      </Text>
+                    )}
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <SectionLabel>VERIFY LOOP</SectionLabel>
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={{ fontSize: 13, fontWeight: "600", color: theme.text }}>
+                  {loopMax > 0 ? `↻ Loop enabled (${loopMax} rounds)` : "↻ Verify Loop"}
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                  Automatically re-runs project checks and fixes failures until green.
+                </Text>
+              </View>
+              <Switch
+                value={loopMax > 0}
+                disabled={loopBusy}
+                onValueChange={() => onToggleVerifyLoop()}
+              />
             </View>
             <Pressable
               style={({ pressed }) => [
@@ -2681,7 +3098,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   modelChip: {
-    maxWidth: 118,
+    maxWidth: 152,
   },
   followUpChip: {
     flexShrink: 0,
@@ -2739,6 +3156,47 @@ const styles = StyleSheet.create({
   },
   voiceDoneBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   voiceDoneTxt: { fontSize: 12, fontWeight: "600" },
+  slashErrBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  slashErrTxt: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 16,
+  },
+  slashErrDismiss: {
+    fontSize: 16,
+    fontWeight: "700",
+    paddingHorizontal: 2,
+  },
+  modeHintTxt: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  modeOptionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  modeOptionTitle: {
+    fontSize: 12.5,
+    fontWeight: "700",
+  },
+  modeOptionDesc: {
+    fontSize: 11.5,
+    lineHeight: 15.5,
+  },
   promptTitle: { fontSize: 14, fontWeight: "600" },
   chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   modelInput: {

@@ -15,6 +15,7 @@ import {
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useBackHandler } from "./backHandlerStack";
 import {
   claimPairingOnUrls,
   isEncryptedTransport,
@@ -58,8 +59,9 @@ export function ConnectScreen({
   const [scanHint, setScanHint] = useState("");
   const lastInvalidScanAtRef = useRef(0);
   const scanHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isColdStart = hosts.length === 0;
   const [pendingPair, setPendingPair] = useState<QrPairPayload | null>(pendingDeepLink ?? null);
-  const [manualOpen, setManualOpen] = useState(hosts.length === 0);
+  const [manualOpen, setManualOpen] = useState(false);
   const [manualUrl, setManualUrl] = useState("");
   const [manualCode, setManualCode] = useState("");
   const [deviceName, setDeviceName] = useState(Platform.OS === "ios" ? "iPhone" : "Android");
@@ -102,6 +104,19 @@ export function ConnectScreen({
     setScannedLock(false);
     onClearPendingDeepLink?.();
   };
+
+  useBackHandler(() => {
+    if (pendingPair) {
+      dismissPendingPair();
+      return true;
+    }
+    if (scanning) {
+      setScanHint("");
+      setScanning(false);
+      return true;
+    }
+    return false;
+  }, scanning || Boolean(pendingPair));
 
   const executeQrPair = async (parsed: QrPairPayload) => {
     setPendingPair(null);
@@ -264,7 +279,9 @@ export function ConnectScreen({
       keyboardVerticalOffset={Platform.OS === "ios" ? insets.top : 0}
     >
       <View style={[styles.topHead, { borderBottomColor: theme.border }]}>
-        <Text style={[styles.topTitle, { color: theme.text }]}>Machines &amp; Theme</Text>
+        <Text style={[styles.topTitle, { color: theme.text }]}>
+          {isColdStart ? "Pair Desktop" : "Machines & Theme"}
+        </Text>
         {onClose ? (
           <Pressable
             onPress={onClose}
@@ -345,27 +362,54 @@ export function ConnectScreen({
 
         {/* Pair New Machine */}
         <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>PAIR COMPUTER</Text>
-          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 12, gap: 10 }]}>
+          {!isColdStart && (
+            <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>PAIR DESKTOP</Text>
+          )}
+          <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: isColdStart ? 16 : 12, gap: 12 }]}>
+            <View style={{ gap: 6 }}>
+              {isColdStart && (
+                <Text style={[styles.qrHeroTitle, { color: theme.text }]}>
+                  Scan Desktop QR
+                </Text>
+              )}
+              <View style={[styles.qrStepsBox, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}>
+                <Text style={[styles.qrStepTxt, { color: theme.textSoft }]}>
+                  1. Open Duet on desktop → Mobile QR
+                </Text>
+                <Text style={[styles.qrStepTxt, { color: theme.textSoft }]}>
+                  2. Scan code below
+                </Text>
+              </View>
+            </View>
+
             <Pressable
-              style={[styles.primaryBtn, { backgroundColor: theme.accent, opacity: pairing ? 0.7 : 1 }]}
+              style={[
+                styles.primaryBtn,
+                isColdStart && styles.primaryBtnHero,
+                { backgroundColor: theme.accent, opacity: pairing ? 0.7 : 1 },
+              ]}
               onPress={() => void openScanner()}
               disabled={pairing}
               accessibilityRole="button"
-              accessibilityLabel="Scan Desktop QR Code"
+              accessibilityLabel="Scan Desktop QR"
             >
               {pairing && !manualOpen ? (
                 <ActivityIndicator size="small" color={theme.accentText} />
               ) : (
                 <Text style={[styles.primaryTxt, { color: theme.accentText }]}>
-                  Scan Desktop QR Code
+                  Scan Desktop QR
                 </Text>
               )}
             </Pressable>
 
-            <Pressable onPress={() => setManualOpen((v) => !v)}>
+            <Pressable
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: manualOpen }}
+              onPress={() => setManualOpen((v) => !v)}
+            >
               <Text style={[styles.linkRow, { color: theme.textMuted }]}>
-                {manualOpen ? "Hide manual pairing ▴" : "Enter Tailscale / LAN URL manually ▾"}
+                {manualOpen ? "Hide manual address ▴" : "Enter address manually ▾"}
               </Text>
             </Pressable>
 
@@ -428,40 +472,42 @@ export function ConnectScreen({
           </View>
         </View>
 
-        {/* Theme Picker */}
-        <View style={styles.section}>
-          <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>APPEARANCE</Text>
-          <View style={styles.themeGrid}>
-            {MOBILE_THEME_LIST.map((t) => {
-              const selected = t.id === themeId;
-              return (
-                <Pressable
-                  key={t.id}
-                  style={[
-                    styles.themeTile,
-                    {
-                      backgroundColor: t.bgCard,
-                      borderColor: selected ? theme.accent : theme.border,
-                    },
-                  ]}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setThemeId(t.id);
-                  }}
-                >
-                  <View style={styles.swatchRow}>
-                    <View style={[styles.swatch, { backgroundColor: t.bg }]} />
-                    <View style={[styles.swatch, { backgroundColor: t.accent }]} />
-                    <View style={[styles.swatch, { backgroundColor: t.ok }]} />
-                  </View>
-                  <Text style={[styles.themeName, { color: t.text }]} numberOfLines={1}>
-                    {t.name}
-                  </Text>
-                </Pressable>
-              );
-            })}
+        {/* Theme Picker (shown once paired to keep cold-start onboarding focused on QR pairing) */}
+        {!isColdStart && (
+          <View style={styles.section}>
+            <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>APPEARANCE</Text>
+            <View style={styles.themeGrid}>
+              {MOBILE_THEME_LIST.map((t) => {
+                const selected = t.id === themeId;
+                return (
+                  <Pressable
+                    key={t.id}
+                    style={[
+                      styles.themeTile,
+                      {
+                        backgroundColor: t.bgCard,
+                        borderColor: selected ? theme.accent : theme.border,
+                      },
+                    ]}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setThemeId(t.id);
+                    }}
+                  >
+                    <View style={styles.swatchRow}>
+                      <View style={[styles.swatch, { backgroundColor: t.bg }]} />
+                      <View style={[styles.swatch, { backgroundColor: t.accent }]} />
+                      <View style={[styles.swatch, { backgroundColor: t.ok }]} />
+                    </View>
+                    <Text style={[styles.themeName, { color: t.text }]} numberOfLines={1}>
+                      {t.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
-        </View>
+        )}
       </ScrollView>
 
       {/* Explicit Confirmation Modal for Scanned QR / Deep Link Pairing */}
@@ -578,6 +624,26 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: "center",
     justifyContent: "center",
+  },
+  primaryBtnHero: {
+    height: 46,
+    borderRadius: 12,
+  },
+  qrHeroTitle: {
+    fontSize: 17,
+    fontWeight: "700",
+  },
+  qrStepsBox: {
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 4,
+  },
+  qrStepTxt: {
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: "500",
   },
   primaryTxt: { fontSize: 14, fontWeight: "600" },
   linkRow: { fontSize: 12.5, textAlign: "center", paddingVertical: 2 },

@@ -40,13 +40,12 @@ import { computeTableColumnWidths, formatTableAsCsv, formatTableAsMarkdown } fro
 import { MONO_FONT, useTheme } from "./theme";
 import type { TurnActionTarget } from "./ThreadTurnList";
 import type { RunRecord } from "./types";
-import { animateLayoutEase, ChipPill, deferModal, pressStyle, SheetActionRow, SheetModal } from "./ui";
+import { animateLayoutEase, ChipPill, deferModal, pressStyle, SectionLabel, SheetActionRow, SheetModal } from "./ui";
 import { ZoomableImage } from "./ZoomableImage";
 
 const SNOOZE_CHIPS = [
   { lbl: "30m", mins: 30 },
   { lbl: "2h", mins: 120 },
-  { lbl: "Tomorrow", mins: 60 * 16 },
 ] as const;
 
 export interface ThreadOverflowSheetsHandle {
@@ -898,57 +897,17 @@ export const ThreadOverflowSheets = memo(
                   </Pressable>
                 </View>
 
-                {/* Core Everyday Actions */}
+                {/* Core Everyday Actions (<= 8 primary actions total incl. 4 quick tiles + Delete) */}
                 <SheetActionRow
                   variant="list"
                   label="Find in Thread"
                   onPress={() => runAction(openFind)}
                 />
-                {workspaces.length > 1 && (
-                  <View
-                    style={{
-                      borderBottomWidth: StyleSheet.hairlineWidth,
-                      borderBottomColor: theme.border,
-                    }}
-                  >
-                    <SheetActionRow
-                      variant="list"
-                      last
-                      haptic
-                      label={`Move to Workspace ${moveWsExpanded ? "▾" : "›"}`}
-                      onPress={() => {
-                        animateLayoutEase(160);
-                        setMoveWsExpanded((v) => !v);
-                      }}
-                    />
-                    {moveWsExpanded && (
-                      <View style={styles.moveWsWrap}>
-                        {workspaces.map((ws) => {
-                          const current = (run.workspace || "home") === ws;
-                          return (
-                            <ChipPill
-                              key={`move-ws-${ws}`}
-                              label={`${ws === "home" ? "Home" : `/${ws}`}${current ? " ✓" : ""}`}
-                              active={current}
-                              disabled={current}
-                              tone={current ? "accent" : "neutral"}
-                              style={
-                                !current
-                                  ? {
-                                      backgroundColor: theme.bgElevated,
-                                      borderColor: theme.borderStrong,
-                                    }
-                                  : undefined
-                              }
-                              textStyle={!current ? { color: theme.text } : undefined}
-                              onPress={() => runAction(() => void moveRunToWorkspace(run, ws))}
-                            />
-                          );
-                        })}
-                      </View>
-                    )}
-                  </View>
-                )}
+                <SheetActionRow
+                  variant="list"
+                  label={`Turns & Bookmarks (${stepCount})`}
+                  onPress={() => runAction(openOutlineModal, true)}
+                />
                 <View style={[styles.snoozeRow, { borderBottomColor: theme.border }]}>
                   <Text style={[styles.snoozeRowTxt, { color: theme.text }]}>
                     {snoozedActive ? "Snoozed" : "Snooze"}
@@ -960,24 +919,27 @@ export const ThreadOverflowSheets = memo(
                       onPress={() => runAction(() => void wakeRun(run.id))}
                     />
                   ) : (
-                    SNOOZE_CHIPS.map((s) => (
+                    <>
+                      {SNOOZE_CHIPS.map((s) => (
+                        <ChipPill
+                          key={s.lbl}
+                          label={s.lbl}
+                          active
+                          tone="neutral"
+                          onPress={() => runAction(() => void snoozeRun(run.id, s.mins))}
+                        />
+                      ))}
                       <ChipPill
-                        key={s.lbl}
-                        label={s.lbl}
+                        label="Options…"
                         active
-                        tone="neutral"
-                        onPress={() => runAction(() => void snoozeRun(run.id, s.mins))}
+                        tone="accent"
+                        onPress={() => runAction(openSnoozeModal, true)}
                       />
-                    ))
+                    </>
                   )}
                 </View>
-                <SheetActionRow
-                  variant="list"
-                  label={isUnread ? "Mark Read" : "Mark Unread"}
-                  onPress={() => runAction(() => toggleUnread(run.id))}
-                />
 
-                {/* Collapsible Power-User & Infrequent Actions */}
+                {/* Collapsible Grouped Advanced Actions */}
                 <Pressable
                   style={({ pressed }) => [
                     styles.moreToggleRow,
@@ -991,12 +953,13 @@ export const ThreadOverflowSheets = memo(
                   }}
                 >
                   <Text style={[styles.moreToggleTxt, { color: theme.textMuted }]}>
-                    More actions {moreExpanded ? "▾" : "▸"}
+                    Advanced {moreExpanded ? "▾" : "▸"}
                   </Text>
                 </Pressable>
 
                 {moreExpanded && (
                   <View style={{ backgroundColor: theme.bg }}>
+                    <SectionLabel style={styles.advSecLabel}>Session &amp; Tools</SectionLabel>
                     <SheetActionRow
                       variant="list"
                       label="Refresh Thread"
@@ -1004,8 +967,18 @@ export const ThreadOverflowSheets = memo(
                     />
                     <SheetActionRow
                       variant="list"
-                      label={`Turns & Bookmarks (${stepCount})`}
-                      onPress={() => runAction(openOutlineModal, true)}
+                      label="Context, Tokens & Compact…"
+                      onPress={() => runAction(openContextModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Blackboard & Memory"
+                      onPress={() => runAction(openBoardModal, true)}
+                    />
+                    <SheetActionRow
+                      variant="list"
+                      label="Run Project Verify ✓"
+                      onPress={() => runAction(runVerify)}
                     />
                     <SheetActionRow
                       variant="list"
@@ -1017,25 +990,57 @@ export const ThreadOverflowSheets = memo(
                       label="Fork Thread"
                       onPress={() => runAction(forkThread)}
                     />
+
+                    <SectionLabel style={styles.advSecLabel}>Organize &amp; Share</SectionLabel>
+                    {workspaces.length > 1 && (
+                      <View
+                        style={{
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: theme.border,
+                        }}
+                      >
+                        <SheetActionRow
+                          variant="list"
+                          last
+                          haptic
+                          label={`Move to Workspace ${moveWsExpanded ? "▾" : "›"}`}
+                          onPress={() => {
+                            animateLayoutEase(160);
+                            setMoveWsExpanded((v) => !v);
+                          }}
+                        />
+                        {moveWsExpanded && (
+                          <View style={styles.moveWsWrap}>
+                            {workspaces.map((ws) => {
+                              const current = (run.workspace || "home") === ws;
+                              return (
+                                <ChipPill
+                                  key={`move-ws-${ws}`}
+                                  label={`${ws === "home" ? "Home" : `/${ws}`}${current ? " ✓" : ""}`}
+                                  active={current}
+                                  disabled={current}
+                                  tone={current ? "accent" : "neutral"}
+                                  style={
+                                    !current
+                                      ? {
+                                          backgroundColor: theme.bgElevated,
+                                          borderColor: theme.borderStrong,
+                                        }
+                                      : undefined
+                                  }
+                                  textStyle={!current ? { color: theme.text } : undefined}
+                                  onPress={() => runAction(() => void moveRunToWorkspace(run, ws))}
+                                />
+                              );
+                            })}
+                          </View>
+                        )}
+                      </View>
+                    )}
                     <SheetActionRow
                       variant="list"
-                      label="Context, Tokens & Compact…"
-                      onPress={() => runAction(openContextModal, true)}
-                    />
-                    <SheetActionRow
-                      variant="list"
-                      label="Run Project Verify ✓"
-                      onPress={() => runAction(runVerify)}
-                    />
-                    <SheetActionRow
-                      variant="list"
-                      label="Blackboard & Memory"
-                      onPress={() => runAction(openBoardModal, true)}
-                    />
-                    <SheetActionRow
-                      variant="list"
-                      label="Snooze & Auto-Resume Options…"
-                      onPress={() => runAction(openSnoozeModal, true)}
+                      label={isUnread ? "Mark Read" : "Mark Unread"}
+                      onPress={() => runAction(() => toggleUnread(run.id))}
                     />
                     <SheetActionRow
                       variant="list"
@@ -1057,6 +1062,8 @@ export const ThreadOverflowSheets = memo(
                       label="Hand Off to Remote…"
                       onPress={() => runAction(openHandoffModal, true)}
                     />
+
+                    <SectionLabel style={styles.advSecLabel}>Archive &amp; Rewind</SectionLabel>
                     <SheetActionRow
                       variant="list"
                       tone="warn"
@@ -1188,6 +1195,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   moveWsWrap: { flexDirection: "row", flexWrap: "wrap", gap: 7, paddingHorizontal: 16, paddingBottom: 14 },
+  advSecLabel: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 },
   quickGrid: {
     flexDirection: "row",
     gap: 8,

@@ -912,50 +912,176 @@ fn is_blocked_inherited_env_entry(entry: str) bool {
 
 // Reads the current process environment (Linux /proc/self/environ with fallback
 // to common environment variables) so spawned CLIs inherit PATH, HOME, auth, etc.
-// while stripping sensitive unrelated host secrets.
+// while stripping sensitive unrelated host secrets. Cached once per process.
+nocopy struct InheritEnvCache {
+  initialized: bool,
+  count: usize,
+  payload: JsonCache,
+}
+
+g_inherit_env_cache: sync.Locked<InheritEnvCache>
+
+nocopy struct GitBinCache {
+  valid: bool,
+  path_buf: [2048]u8,
+  path_len: usize,
+  bin_buf: [512]u8,
+  bin_len: usize,
+}
+
+g_git_bin_cache: sync.Locked<GitBinCache>
+
+fn cached_git_executable() str in region {
+  path_env := process.environment_or("PATH", "")
+  if path_env.len > 2048 {
+    return process.find_executable("git") catch ""
+  }
+  out_buf: [512]u8
+  hit_len: usize = 0
+  found_cached := false
+  gc := sync.acquire(&g_git_bin_cache)
+  if gc.valid && gc.path_len == path_env.len && strings.from_bytes(gc.path_buf[..gc.path_len]) == path_env {
+    found_cached = true
+    hit_len = gc.bin_len
+    if hit_len > 0 && hit_len <= out_buf.len {
+      _ = slice.copy<u8>(out_buf[..hit_len], gc.bin_buf[..hit_len])
+    }
+  }
+  sync.release(&g_git_bin_cache)
+  if found_cached {
+    if hit_len == 0 { return "" }
+    return mem.clone(strings.from_bytes(out_buf[..hit_len]))
+  }
+  resolved := process.find_executable("git") catch ""
+  gc2 := sync.acquire(&g_git_bin_cache)
+  gc2.valid = true
+  gc2.path_len = copy_fixed(gc2.path_buf[..], path_env)
+  gc2.bin_len = copy_fixed(gc2.bin_buf[..], resolved)
+  sync.release(&g_git_bin_cache)
+  return resolved
+}
+
+fn inherit_environment_slice_from_owned(copy_buf: []u8, count: usize) []str in region {
+  if copy_buf.len == 0 || count == 0 {
+    empty: []str
+    return empty
+  }
+  env := #alloc_many(str, count)
+  idx: usize = 0
+  s: usize = 0
+  for i in 0..copy_buf.len {
+    if copy_buf[i] == 0 {
+      if i > s && idx < count {
+        env[idx] = strings.from_bytes(copy_buf[s..i])
+        idx += 1
+      }
+      s = i + 1
+    }
+  }
+  return env[..idx]
+}
+
+struct InheritEnvReadRes {
+  buf: []u8,
+  count: usize,
+  ok: bool,
+}
+
+fn inherit_environment_read_cached() InheritEnvReadRes in region {
+  cap: usize = 8192
+  for _ in 0..4 {
+    buf := #alloc_many(u8, cap)
+    n: usize = 0
+    need: usize = 0
+    cnt: usize = 0
+    inited := false
+    ec := sync.acquire(&g_inherit_env_cache)
+    if ec.initialized {
+      inited = true
+      cnt = ec.count
+      if ec.payload.json.len > 0 && cnt > 0 {
+        if ec.payload.json.len <= buf.len {
+          n = slice.copy<u8>(buf[..ec.payload.json.len], ec.payload.json)
+        } else {
+          need = ec.payload.json.len
+        }
+      }
+    }
+    sync.release(&g_inherit_env_cache)
+    if !inited {
+      return .{ ok: false }
+    }
+    if need == 0 {
+      return .{ buf: buf[..n], count: cnt, ok: true }
+    }
+    cap = need
+  }
+  return .{ ok: false }
+}
+
 fn inherit_environment() []str in region {
+  // Fast path: copy from process-wide filtered cache with zero allocation inside the lock.
+  cached := inherit_environment_read_cached()
+  if cached.ok {
+    return inherit_environment_slice_from_owned(cached.buf, cached.count)
+  }
+
+  // Slow path (once per process): read /proc/self/environ, filter blocked entries, cache NUL-delimited bytes.
+  b := strings.make_builder(4096)
+  count: usize = 0
   empty_bytes: []u8
   raw := fs.read_all("/proc/self/environ", 256 * KiB) catch empty_bytes
   if raw.len > 0 {
-    count: usize = 0
     start: usize = 0
     for i in 0..raw.len {
       if raw[i] == 0 {
         entry := strings.from_bytes(raw[start..i])
         if entry.len > 0 && !is_blocked_inherited_env_entry(entry) {
+          strings.push(&b, entry)
+          strings.push_byte(&b, 0)
           count += 1
         }
         start = i + 1
       }
     }
-    if count > 0 {
-      env := #alloc_many(str, count)
-      idx: usize = 0
-      s: usize = 0
-      for i in 0..raw.len {
-        if raw[i] == 0 {
-          entry := strings.from_bytes(raw[s..i])
-          if entry.len > 0 && !is_blocked_inherited_env_entry(entry) && idx < count {
-            env[idx] = entry
-            idx += 1
-          }
-          s = i + 1
-        }
+  }
+  if count == 0 {
+    keys: [8]str = ["PATH", "HOME", "USER", "SHELL", "TERM", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+    for k in keys {
+      val := process.environment_or(k, "")
+      if val.len > 0 {
+        strings.push(&b, k)
+        strings.push_byte(&b, '=')
+        strings.push(&b, val)
+        strings.push_byte(&b, 0)
+        count += 1
       }
-      return env[..idx]
     }
   }
-  keys: [8]str = ["PATH", "HOME", "USER", "SHELL", "TERM", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
-  out := #alloc_many(str, keys.len)
-  n: usize = 0
-  for k in keys {
-    val := process.environment_or(k, "")
-    if val.len > 0 {
-      out[n] = strings.format("{}={}", k, val)
-      n += 1
+  env_blob := strings.text(&b)
+  next: JsonCache
+  if env_blob.len > 0 {
+    in next.mem {
+      next.json = mem.clone(env_blob)
     }
   }
-  return out[..n]
+  old: JsonCache
+  ec2 := sync.acquire(&g_inherit_env_cache)
+  if !ec2.initialized {
+    ec2.payload = #take(&next)
+    ec2.count = count
+    ec2.initialized = true
+  } else {
+    old = #take(&next)
+  }
+  sync.release(&g_inherit_env_cache)
+  _ = old.json.len
+
+  copy_buf := #alloc_many(u8, env_blob.len)
+  if env_blob.len > 0 {
+    _ = slice.copy<u8>(copy_buf, #cast([]const u8, env_blob))
+  }
+  return inherit_environment_slice_from_owned(copy_buf, count)
 }
 
 enum StreamParser {

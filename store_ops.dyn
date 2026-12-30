@@ -97,7 +97,42 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
     for {
       fprep = sq_prepare(
         eng.db,
-        `SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
+        `WITH msg_ids AS (
+           SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1 ORDER BY rowid DESC LIMIT 200
+         ),
+         step_ids AS (
+           SELECT rowid FROM run_steps_fts WHERE run_steps_fts MATCH ?1 ORDER BY rowid DESC LIMIT 400
+         ),
+         step_hits AS (
+           SELECT s.run_id, MIN(s.rowid) AS first_step_rowid
+           FROM step_ids si
+           JOIN run_steps s ON s.rowid = si.rowid
+           GROUP BY s.run_id
+         ),
+         matched_runs AS (
+           SELECT r.id, 0 AS matched_step_rowid
+           FROM msg_ids mi
+           JOIN runs r ON r.rowid = mi.rowid
+           WHERE r.thread_kind != 'subagent'
+           UNION ALL
+           SELECT r.id, sh.first_step_rowid AS matched_step_rowid
+           FROM step_hits sh
+           JOIN runs r ON r.id = sh.run_id
+           WHERE r.thread_kind != 'subagent'
+         ),
+         dedup_runs AS (
+           SELECT id, MAX(matched_step_rowid) AS matched_step_rowid
+           FROM matched_runs
+           GROUP BY id
+         ),
+         top_runs AS (
+           SELECT r.rowid AS r_rowid, d.matched_step_rowid
+           FROM dedup_runs d
+           JOIN runs r ON r.id = d.id
+           ORDER BY r.pinned DESC, r.updated_at DESC
+           LIMIT ?2
+         )
+         SELECT r.id, r.workspace, r.workflow_name, r.title, r.prompt, r.status, r.cwd, r.session_id, r.archived,
                 r.pinned, r.settled_at, r.settle_note,
                 r.parent_run_id, r.thread_kind, r.role, r.worktree_path, r.worktree_branch, r.vcs_kind, r.effort, r.interaction_mode,
                 r.resume_at, r.rate_limit_msg, r.input_tokens, r.output_tokens, r.cost_micros,
@@ -106,16 +141,10 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
                 COALESCE(r.snoozed_until, 0), COALESCE(r.woke_from_snooze, 0), COALESCE(r.thread_group_id, ''),
                 COALESCE(r.vault_archived_at, 0), COALESCE(r.auto_settle_disabled, 0),
                 COALESCE(r.cache_read_tokens, 0), COALESCE(r.cache_write_tokens, 0), COALESCE(r.reasoning_tokens, 0),
-                COALESCE((SELECT s.output FROM run_steps s WHERE s.run_id = r.id AND (s.output LIKE ?2 OR s.prompt LIKE ?2) LIMIT 1), '') AS matched_step
-         FROM runs r
-         WHERE r.thread_kind != 'subagent'
-           AND r.id IN (
-             SELECT run_id FROM messages_fts WHERE messages_fts MATCH ?1
-             UNION
-             SELECT run_id FROM run_steps_fts WHERE run_steps_fts MATCH ?1
-           )
-         ORDER BY r.pinned DESC, r.updated_at DESC
-         LIMIT ?3`,
+                COALESCE((SELECT s.output FROM run_steps s WHERE s.rowid = t.matched_step_rowid), '') AS matched_step
+         FROM top_runs t
+         JOIN runs r ON r.rowid = t.r_rowid
+         ORDER BY r.pinned DESC, r.updated_at DESC`,
       ) catch {
         fts_ok = false
         break
@@ -125,7 +154,7 @@ fn search_runs_db(eng: *Engine, raw_query: str, limit: usize) []RunSearchHit in 
     if fts_ok {
       fstmt := fprep.statement
       fq_ok := true
-      sqlite.query(&fstmt, fts_q, pattern, #cast(i64, max_hits)) catch { fq_ok = false }
+      sqlite.query(&fstmt, fts_q, #cast(i64, max_hits)) catch { fq_ok = false }
       if fq_ok {
         fts_used = true
         for (sqlite.next(&fstmt) catch false) && hit_cnt < max_hits {

@@ -399,12 +399,15 @@ export const SkeletonThread = memo(function SkeletonThread() {
 export function SheetModal({
   visible,
   onClose,
+  beforeClose,
   children,
   sheetStyle,
   keepKeyboard = false,
 }: {
   visible: boolean;
   onClose: () => void;
+  /** Optional guard called before dismiss/back; return false to block close (e.g. show unsaved-edits Alert). */
+  beforeClose?: () => boolean;
   children: React.ReactNode;
   sheetStyle?: StyleProp<ViewStyle>;
   keepKeyboard?: boolean;
@@ -419,6 +422,8 @@ export function SheetModal({
   const dragY = useRef(new Animated.Value(0)).current;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const beforeCloseRef = useRef(beforeClose);
+  beforeCloseRef.current = beforeClose;
 
   useEffect(() => {
     if (visible) {
@@ -468,6 +473,16 @@ export function SheetModal({
   }, [visible]);
 
   const dismiss = () => {
+    if (beforeCloseRef.current && !beforeCloseRef.current()) {
+      Animated.spring(dragY, {
+        toValue: 0,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 340,
+        mass: 0.65,
+      }).start();
+      return;
+    }
     Animated.timing(dragY, {
       toValue: 320,
       duration: 155,
@@ -525,7 +540,15 @@ export function SheetModal({
       : Math.max(customPadBottom ?? 24, insets.bottom + (customPadBottom ?? 12));
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={() => {
+        if (beforeCloseRef.current && !beforeCloseRef.current()) return;
+        onCloseRef.current();
+      }}
+    >
       <View ref={overlayRef} style={styles.sheetOverlay}>
         <KeyboardAvoidingView
           style={[

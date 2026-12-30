@@ -12,7 +12,6 @@ import {
   View,
 } from "react-native";
 import {
-  computeDockSlotModes,
   resolveDockGesture,
   type DockSurface,
 } from "./mobileNavHelpers";
@@ -71,8 +70,8 @@ interface DockSwipePeekState {
  * - Auto-collapses smoothly to a thin grabber strip while scrolling down to read
  * - Smoothly collapses to 0 height when the keyboard or terminal drawer opens
  * - Consistent 5-slot thumb layout everywhere:
- *   - Slot 1: Tabs (tap Switcher, double-tap Alt-Tab ping-pong, long-press Overview)
- *   - Slot 2: Amber `Next →` when waiting (long-press Home), else `Home` (long-press flip Board ↔ Row) or `Row` / `Board` when on Home
+ *   - Slot 1: Tabs (instant single-tap Switcher, long-press Overview)
+ *   - Slot 2: Permanently `Home` (with amber waiting-count badge when waitingCount > 0; long-press flips Board ↔ Row)
  *   - Slot 3: `+ New` (long-press New/Side/Tool menu)
  *   - Slot 4: `Tools` (Terminal drawer + pane, Diff, Files, Preview, Screen, Devices, Thread Info; long-press Quick Terminal)
  *   - Slot 5: `Jump` (Command Palette; long-press Navigation Drawer)
@@ -81,13 +80,13 @@ export const MobileBottomDock = memo(function MobileBottomDock({
   visible,
   hideOnKeyboard = false,
   scrollCollapsed = false,
-  surface,
+  surface: _surface,
   bottomInset,
   activeWorkspace,
   tabBadgeText,
   hasSiblingActivity = false,
   waitingCount,
-  hasRun,
+  hasRun: _hasRun,
   liveSubCount = 0,
   canGlide = false,
   prevTabLabel = null,
@@ -97,10 +96,10 @@ export const MobileBottomDock = memo(function MobileBottomDock({
   onDockDragCancel,
   onRevealDock,
   onOpenTabSwitcher,
-  canPingPong = false,
-  onPingPongLast,
+  canPingPong: _canPingPong = false,
+  onPingPongLast: _onPingPongLast,
   onOpenOverview,
-  onJumpNextWaiting,
+  onJumpNextWaiting: _onJumpNextWaiting,
   onGoHome,
   onToggleHomeViewMode,
   onQuickTerminal,
@@ -201,13 +200,6 @@ export const MobileBottomDock = memo(function MobileBottomDock({
   onOpenTabSwitcherRef.current = onOpenTabSwitcher;
   const onRevealDockRef = useRef(onRevealDock);
   onRevealDockRef.current = onRevealDock;
-  const tabsTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTabsTapAtRef = useRef(0);
-  useEffect(() => {
-    return () => {
-      if (tabsTapTimerRef.current) clearTimeout(tabsTapTimerRef.current);
-    };
-  }, []);
   const hDetentRef = useRef(false);
   const upDetentRef = useRef(false);
   const swipePeekRef = useRef<DockSwipePeekState | null>(null);
@@ -313,12 +305,6 @@ export const MobileBottomDock = memo(function MobileBottomDock({
       },
     }),
   ).current;
-
-  const resolvedSurface: DockSurface = surface ?? (hasRun ? "thread" : "blank");
-  const slotModes = computeDockSlotModes({
-    surface: resolvedSurface,
-    activeWorkspace,
-  });
 
   const wsShort = activeWorkspace === "home" ? "Home" : activeWorkspace;
 
@@ -433,42 +419,16 @@ export const MobileBottomDock = memo(function MobileBottomDock({
             },
           ]}
         >
-          {/* 1. Tabs / Workspace Switcher (Double-tap: Alt-Tab ping-pong to last thread/pane) */}
+          {/* 1. Tabs / Workspace Switcher (instant 0ms single-tap) */}
           <Pressable
             style={({ pressed }) => [styles.dockBtn, pressStyle(pressed, 0.92)]}
             accessibilityRole="button"
             accessibilityLabel={`Open tabs and workspaces (${tabBadgeText})`}
             onPress={() => {
-              if (!onPingPongLast || !canPingPong) {
-                void Haptics.selectionAsync();
-                onOpenTabSwitcher();
-                return;
-              }
-              const now = Date.now();
-              if (now - lastTabsTapAtRef.current < 240) {
-                if (tabsTapTimerRef.current) {
-                  clearTimeout(tabsTapTimerRef.current);
-                  tabsTapTimerRef.current = null;
-                }
-                lastTabsTapAtRef.current = 0;
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                onPingPongLast();
-                return;
-              }
-              lastTabsTapAtRef.current = now;
-              if (tabsTapTimerRef.current) clearTimeout(tabsTapTimerRef.current);
-              tabsTapTimerRef.current = setTimeout(() => {
-                tabsTapTimerRef.current = null;
-                void Haptics.selectionAsync();
-                onOpenTabSwitcher();
-              }, 210);
+              void Haptics.selectionAsync();
+              onOpenTabSwitcher();
             }}
             onLongPress={() => {
-              if (tabsTapTimerRef.current) {
-                clearTimeout(tabsTapTimerRef.current);
-                tabsTapTimerRef.current = null;
-              }
-              lastTabsTapAtRef.current = 0;
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               onOpenOverview();
             }}
@@ -488,95 +448,43 @@ export const MobileBottomDock = memo(function MobileBottomDock({
             </Text>
           </Pressable>
 
-          {/* 2. Next Waiting (amber ONLY when urgent) OR Home / Board ↔ Row */}
-          {waitingCount > 0 ? (
-            <Pressable
-              style={({ pressed }) => [
-                styles.dockBtn,
-                styles.signalPill,
-                { borderColor: theme.warn, backgroundColor: theme.warnBg },
-                pressStyle(pressed, 0.92),
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={`Jump to next waiting thread (${waitingCount} waiting). Long press for Home.`}
-              onPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                onJumpNextWaiting();
-              }}
-              onLongPress={() => {
-                void Haptics.selectionAsync();
-                onGoHome();
-              }}
-            >
-              <View style={styles.dockTopRow}>
-                <PulseDot color={theme.warn} size={5.5} active />
-                <Text style={[styles.dockMonoCount, { color: theme.warn }]}>{waitingCount}</Text>
-              </View>
-              <Text
-                style={[styles.dockLabel, { color: theme.warn, fontWeight: "700" }]}
-                numberOfLines={1}
-              >
-                Next →
-              </Text>
-            </Pressable>
-          ) : slotModes.leftMidKind === "row" ? (
-            <Pressable
-              style={({ pressed }) => [styles.dockBtn, pressStyle(pressed, 0.92)]}
-              accessibilityRole="button"
-              accessibilityLabel="Switch Home to Row view (long press for Overview)"
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onToggleHomeViewMode();
-              }}
-              onLongPress={() => {
-                void Haptics.selectionAsync();
-                onOpenOverview();
-              }}
-            >
-              <Text style={[styles.dockGlyph, { color: theme.textSoft }]}>▤</Text>
-              <Text style={[styles.dockLabel, { color: theme.textMuted }]} numberOfLines={1}>
-                Row
-              </Text>
-            </Pressable>
-          ) : slotModes.leftMidKind === "board" ? (
-            <Pressable
-              style={({ pressed }) => [styles.dockBtn, pressStyle(pressed, 0.92)]}
-              accessibilityRole="button"
-              accessibilityLabel="Switch Home to Board view (long press for Overview)"
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onToggleHomeViewMode();
-              }}
-              onLongPress={() => {
-                void Haptics.selectionAsync();
-                onOpenOverview();
-              }}
-            >
-              <Text style={[styles.dockGlyph, { color: theme.textSoft }]}>⊞</Text>
-              <Text style={[styles.dockLabel, { color: theme.textMuted }]} numberOfLines={1}>
-                Board
-              </Text>
-            </Pressable>
-          ) : (
-            <Pressable
-              style={({ pressed }) => [styles.dockBtn, pressStyle(pressed, 0.92)]}
-              accessibilityRole="button"
-              accessibilityLabel="Go to Home (long press to switch Board and Row)"
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onGoHome();
-              }}
-              onLongPress={() => {
-                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                onToggleHomeViewMode();
-              }}
-            >
+          {/* 2. Permanently Home (with amber waiting-count badge when waitingCount > 0) */}
+          <Pressable
+            style={({ pressed }) => [styles.dockBtn, pressStyle(pressed, 0.92)]}
+            accessibilityRole="button"
+            accessibilityLabel={
+              waitingCount > 0
+                ? `Go to Home (${waitingCount} waiting). Long press to switch Board and List.`
+                : "Go to Home (long press to switch Board and List)"
+            }
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onGoHome();
+            }}
+            onLongPress={() => {
+              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              onToggleHomeViewMode();
+            }}
+          >
+            <View style={styles.dockTopRow}>
               <Text style={[styles.dockGlyph, { color: theme.textSoft }]}>⌂</Text>
-              <Text style={[styles.dockLabel, { color: theme.textMuted }]} numberOfLines={1}>
-                Home
-              </Text>
-            </Pressable>
-          )}
+              {waitingCount > 0 && (
+                <View
+                  style={[
+                    styles.waitingBadge,
+                    { backgroundColor: theme.warnBg, borderColor: theme.warn },
+                  ]}
+                >
+                  <Text style={[styles.waitingBadgeTxt, { color: theme.warn }]} numberOfLines={1}>
+                    {waitingCount > 99 ? "99+" : waitingCount}
+                  </Text>
+                </View>
+              )}
+            </View>
+            <Text style={[styles.dockLabel, { color: theme.textMuted }]} numberOfLines={1}>
+              Home
+            </Text>
+          </Pressable>
 
           {/* 3. Center Slot: Calm tonal + New (long press for Side Chat / Tools menu) */}
           <Pressable
@@ -742,6 +650,21 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "600",
     letterSpacing: 0.1,
+  },
+  waitingBadge: {
+    minWidth: 16,
+    height: 15,
+    paddingHorizontal: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  waitingBadgeTxt: {
+    fontSize: 9.5,
+    fontWeight: "800",
+    fontFamily: MONO_FONT,
+    lineHeight: 11,
   },
   centerPill: {
     flex: 1.05,

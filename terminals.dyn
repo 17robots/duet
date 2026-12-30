@@ -127,7 +127,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       sync.lock(&eng.term_lock)
       eng.terminals[idx].in_use -= 1
       if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
-        sync.condition_broadcast(&eng.term_cond)
+        broadcast_term_locked(eng)
       }
       sync.unlock(&eng.term_lock)
       break
@@ -136,7 +136,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       sync.lock(&eng.term_lock)
       eng.terminals[idx].in_use -= 1
       if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
-        sync.condition_broadcast(&eng.term_cond)
+        broadcast_term_locked(eng)
       }
       sync.unlock(&eng.term_lock)
       continue
@@ -145,7 +145,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       sync.lock(&eng.term_lock)
       eng.terminals[idx].in_use -= 1
       if eng.terminals[idx].closing && eng.terminals[idx].in_use == 0 {
-        sync.condition_broadcast(&eng.term_cond)
+        broadcast_term_locked(eng)
       }
       sync.unlock(&eng.term_lock)
       if err == .WouldBlock { continue }
@@ -155,7 +155,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     s := &eng.terminals[idx]
     s.in_use -= 1
     if s.closing && s.in_use == 0 {
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
     }
     if n == 0 {
       sync.unlock(&eng.term_lock)
@@ -163,7 +163,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
     }
     if s.active && !s.closing {
       append_terminal_bytes_locked(s, strings.from_bytes(buf[..n]))
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
     }
     sync.unlock(&eng.term_lock)
   }
@@ -201,7 +201,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       slot_fin.reaped = true
     }
     slot_fin.reaping = false
-    sync.condition_broadcast(&eng.term_cond)
+    broadcast_term_locked(eng)
     if slot_fin.active && !slot_fin.closing && slot_fin.has_term && slot_fin.term.process == wait_pid {
       slot_fin.closing = true
       slot_fin.exited = true
@@ -215,7 +215,7 @@ fn terminal_reader_entry(args: *TermReaderArgs) {
       if exit.finished { close_term.running = false }
       slot_fin.closing = false
       should_close = true
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
     }
     sync.unlock(&eng.term_lock)
     if should_close {
@@ -358,7 +358,7 @@ fn warm_terminal_worker_entry(args: *WarmTermArgs) {
   defer {
     sync.lock(&eng.term_lock)
     eng.warm_spawning = false
-    sync.condition_broadcast(&eng.term_cond)
+    broadcast_term_locked(eng)
     sync.unlock(&eng.term_lock)
   }
   if eng == nil { return }
@@ -436,7 +436,7 @@ fn schedule_warm_terminal_replenish(eng: *Engine, cwd: str, cols: u16, rows: u16
     if !eng.warm_pool_enabled {
       eng.warm_starting = false
       eng.warm_spawning = false
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       sync.unlock(&eng.term_lock)
       return
     }
@@ -455,7 +455,7 @@ fn schedule_warm_terminal_replenish(eng: *Engine, cwd: str, cols: u16, rows: u16
       eng.warm_starting = false
       eng.warm_spawning = false
       eng.warm_needs_join = false
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       sync.unlock(&eng.term_lock)
       return
     }
@@ -463,7 +463,7 @@ fn schedule_warm_terminal_replenish(eng: *Engine, cwd: str, cols: u16, rows: u16
   sync.lock(&eng.term_lock)
   eng.warm_needs_join = true
   eng.warm_starting = false
-  sync.condition_broadcast(&eng.term_cond)
+  broadcast_term_locked(eng)
   sync.unlock(&eng.term_lock)
 }
 
@@ -590,7 +590,7 @@ fn spawn_warm_terminal_slot(eng: *Engine, cwd: str, req_cols: u16, req_rows: u16
       empty_ring: []u8
       sync.lock(&eng.term_lock)
       slot.closing = true
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       for slot.in_use > 0 {
         _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch {}
       }
@@ -602,7 +602,7 @@ fn spawn_warm_terminal_slot(eng: *Engine, cwd: str, req_cols: u16, req_rows: u16
       slot.has_term = false
       slot.needs_join = false
       slot.ring = empty_ring
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       sync.unlock(&eng.term_lock)
       fail err
     }
@@ -610,7 +610,7 @@ fn spawn_warm_terminal_slot(eng: *Engine, cwd: str, req_cols: u16, req_rows: u16
   sync.lock(&eng.term_lock)
   slot.needs_join = true
   slot.starting = false
-  sync.condition_broadcast(&eng.term_cond)
+  broadcast_term_locked(eng)
   sync.unlock(&eng.term_lock)
   return true
 }
@@ -655,7 +655,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
         slot.warm_cols = req_cols
         slot.warm_rows = req_rows
         claimed = true
-        sync.condition_broadcast(&eng.term_cond)
+        broadcast_term_locked(eng)
         break
       }
     }
@@ -894,7 +894,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       empty_ring: []u8
       sync.lock(&eng.term_lock)
       slot.closing = true
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       for slot.in_use > 0 {
         _ = sync.condition_wait_timeout(&eng.term_cond, &eng.term_lock, 200 * time.Millisecond) catch {}
       }
@@ -905,7 +905,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
       slot.has_term = false
       slot.needs_join = false
       slot.ring = empty_ring
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
       sync.unlock(&eng.term_lock)
       fail err
     }
@@ -913,7 +913,7 @@ fn spawn_terminal_session(eng: *Engine, req: CreateTerminalRequest) TerminalInfo
   sync.lock(&eng.term_lock)
   slot.needs_join = true
   slot.starting = false
-  sync.condition_broadcast(&eng.term_cond)
+  broadcast_term_locked(eng)
   sync.unlock(&eng.term_lock)
 
   if req.ssh_target.len == 0 {
@@ -947,7 +947,7 @@ fn write_terminal_input(eng: *Engine, id: str, data: str) !io.IoErr {
     sync.lock(&eng.term_lock)
     slot.in_use -= 1
     if slot.closing && slot.in_use == 0 {
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
     }
     sync.unlock(&eng.term_lock)
   }
@@ -988,7 +988,7 @@ fn resize_terminal_session(eng: *Engine, id: str, cols: u16, rows: u16) !io.IoEr
     sync.lock(&eng.term_lock)
     slot.in_use -= 1
     if slot.closing && slot.in_use == 0 {
-      sync.condition_broadcast(&eng.term_cond)
+      broadcast_term_locked(eng)
     }
     sync.unlock(&eng.term_lock)
   }
@@ -1129,7 +1129,7 @@ fn close_terminal_slot_matching(eng: *Engine, idx: usize, expected_id: str) bool
   if slot.exited_at == 0 { slot.exited_at = unix_ms() }
   has_term := slot.has_term && !slot.reaped && !slot.reaping
   term_ptr := &slot.term
-  sync.condition_broadcast(&eng.term_cond)
+  broadcast_term_locked(eng)
   if has_term {
     // Terminate the child process group immediately so reader_entry wakes up without orphaning shells.
     sync.unlock(&eng.term_lock)
@@ -1150,7 +1150,7 @@ fn close_terminal_slot_matching(eng: *Engine, idx: usize, expected_id: str) bool
   slot.ring = empty_ring
   slot.active = false
   slot.closing = false
-  sync.condition_broadcast(&eng.term_cond)
+  broadcast_term_locked(eng)
   sync.unlock(&eng.term_lock)
 
   if has_term {

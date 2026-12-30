@@ -1,14 +1,13 @@
 import * as Haptics from "expo-haptics";
 import React, { memo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { duetApi } from "./api";
-import type { ControlsTab } from "./ControlsModal";
 import { useMobileActions, type ToolId } from "./MobileContexts";
 import { cleanSnippet, isRunSettled } from "./runFilters";
 import { RenameThreadModal } from "./ThreadExtrasModals";
 import { MONO_FONT, useTheme } from "./theme";
 import type { RunRecord } from "./types";
-import { animateLayoutEase, ChipPill, deferModal, pressStyle, PulseDot, SheetActionRow, SheetModal } from "./ui";
+import { animateLayoutEase, ChipPill, deferModal, pressStyle, PulseDot, SectionLabel, SheetActionRow, SheetModal } from "./ui";
 
 export type { ToolId };
 
@@ -42,14 +41,6 @@ export const INFO_INSPECT_TOOLS: ReadonlyArray<{
   sub: string;
   badge: string;
 }> = TOOL_ITEMS.filter((t) => t.id === "files" || t.id === "diff");
-
-const DRAWER_CONTROLS_SHORTCUTS: ReadonlyArray<{ tab: ControlsTab; label: string }> = [
-  { tab: "workflows", label: "Workflows & Schedules" },
-  { tab: "usage", label: "Usage & Quotas" },
-  { tab: "connections", label: "Import, CLIs & MCP" },
-  { tab: "diagnostics", label: "Diagnostics & Storage" },
-  { tab: "vault", label: "Secrets Vault" },
-];
 
 const SNOOZE_PRESETS = [
   { label: "Snooze 30m", mins: 30 },
@@ -87,7 +78,7 @@ export const WorkspaceToolsSheet = memo(function WorkspaceToolsSheet({
     selectTool,
     startBlankChat,
     startSideChat,
-    openControls,
+    openSettings,
     openConnect,
   } = useMobileActions();
   const isNewMode = mode === "new";
@@ -130,22 +121,55 @@ export const WorkspaceToolsSheet = memo(function WorkspaceToolsSheet({
             )}
           </>
         )}
-        {!isNewMode && activeRun && (onToggleInlineTerminal || onOpenThreadInfo) && (
-          <View style={{ gap: 8 }}>
-            {onToggleInlineTerminal && (
-              <SheetActionRow
-                label="Quick Terminal Drawer"
-                trailing=">_"
-                tone="accent"
-                highlighted
-                haptic
+
+        {/* Section 1: Workspace Tools */}
+        <View style={styles.sectionBlock}>
+          <SectionLabel>Workspace Tools</SectionLabel>
+          {!isNewMode && activeRun && onToggleInlineTerminal && (
+            <SheetActionRow
+              label="Quick Terminal Drawer"
+              trailing=">_"
+              tone="accent"
+              highlighted
+              haptic
+              onPress={() => {
+                onClose();
+                onToggleInlineTerminal();
+              }}
+            />
+          )}
+          <View style={styles.toolsGrid}>
+            {gridItems.map((t) => (
+              <Pressable
+                key={t.id}
+                style={({ pressed }) => [
+                  styles.toolTile,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.border },
+                  pressStyle(pressed, 0.96),
+                ]}
                 onPress={() => {
+                  void Haptics.selectionAsync();
                   onClose();
-                  onToggleInlineTerminal();
+                  selectTool(t.id);
                 }}
-              />
-            )}
-            {onOpenThreadInfo && (
+              >
+                <View style={[styles.toolBadge, { backgroundColor: theme.accentBg }]}>
+                  <Text style={[styles.toolBadgeTxt, { color: theme.accent }]}>{t.badge}</Text>
+                </View>
+                <Text style={[styles.toolTileTitle, { color: theme.text }]}>{t.title}</Text>
+                <Text style={[styles.toolTileSub, { color: theme.textMuted }]} numberOfLines={2}>
+                  {t.sub}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+
+        {/* Section 2: Navigation & Views + Consolidated Settings */}
+        {!isNewMode && (
+          <View style={styles.sectionBlock}>
+            <SectionLabel>Navigation &amp; Views</SectionLabel>
+            {activeRun && onOpenThreadInfo && (
               <SheetActionRow
                 label={
                   liveSubCount > 0
@@ -163,56 +187,26 @@ export const WorkspaceToolsSheet = memo(function WorkspaceToolsSheet({
                 }}
               />
             )}
-          </View>
-        )}
-        <View style={styles.toolsGrid}>
-          {gridItems.map((t) => (
-            <Pressable
-              key={t.id}
-              style={({ pressed }) => [
-                styles.toolTile,
-                { backgroundColor: theme.bgElevated, borderColor: theme.border },
-                pressStyle(pressed, 0.96),
-              ]}
-              onPress={() => {
-                void Haptics.selectionAsync();
-                onClose();
-                selectTool(t.id);
-              }}
-            >
-              <View style={[styles.toolBadge, { backgroundColor: theme.accentBg }]}>
-                <Text style={[styles.toolBadgeTxt, { color: theme.accent }]}>{t.badge}</Text>
-              </View>
-              <Text style={[styles.toolTileTitle, { color: theme.text }]}>{t.title}</Text>
-              <Text style={[styles.toolTileSub, { color: theme.textMuted }]} numberOfLines={2}>
-                {t.sub}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-        {!isNewMode && (
-          <>
-            {DRAWER_CONTROLS_SHORTCUTS.map((item) => (
-              <SheetActionRow
-                key={item.tab}
-                label={item.label}
-                haptic
-                onPress={() => {
-                  onClose();
-                  deferModal(() => openControls(item.tab));
-                }}
-              />
-            ))}
             <SheetActionRow
               label="Machines, QR Pairing & Themes"
               leading={<PulseDot color={connected ? theme.ok : theme.warn} size={8} active={!connected} />}
+              trailing="›"
               haptic
               onPress={() => {
                 onClose();
                 deferModal(openConnect);
               }}
             />
-          </>
+            <SheetActionRow
+              label="Settings"
+              trailing="›"
+              haptic
+              onPress={() => {
+                onClose();
+                deferModal(openSettings);
+              }}
+            />
+          </View>
         )}
       </ScrollView>
     </SheetModal>
@@ -237,6 +231,7 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
     host,
     closeDrawer,
     approveRun,
+    settleRun,
     wakeRun,
     snoozeRun,
     startSideChat,
@@ -274,11 +269,11 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
             {(run.title || "").trim() || cleanSnippet(run.prompt) || "Thread actions"}
           </Text>
 
-          {/* Primary Approve CTA when awaiting approval */}
+          {/* Primary Review & Approve CTA when awaiting approval */}
           {isWaitingApproval && (
             <SheetActionRow
-              label="Approve Waiting Step"
-              trailing="✓"
+              label="Review Waiting Step"
+              trailing="→"
               tone="warn"
               highlighted
               haptic
@@ -308,13 +303,8 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
                     .then(() => syncAfterMutation())
                     .catch((e) => showHud(e instanceof Error ? e.message : "Reopen failed", 2000));
                 } else {
-                  void duetApi
-                    .settleRun(host, r.id, { note: "", cleanup_worktree: Boolean(r.worktree_path) })
-                    .then(() => {
-                      showHud("Thread settled", 1600);
-                      return syncAfterMutation();
-                    })
-                    .catch((e) => showHud(e instanceof Error ? e.message : "Settle failed", 2000));
+                  // Always quick-settle preserving git worktree with 4s Undo toast
+                  settleRun(r);
                 }
               }}
             >
@@ -522,6 +512,43 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
                   void vaultArchiveRun(id);
                 }}
               />
+              {!settled && Boolean(run.worktree_path) && (
+                <SheetActionRow
+                  label="Settle & Delete Worktree…"
+                  tone="err"
+                  onPress={() => {
+                    const r = run;
+                    handleClose();
+                    deferModal(() => {
+                      const branchInfo = r.worktree_branch
+                        ? `Branch "${r.worktree_branch}" and its isolated worktree`
+                        : "This thread's isolated git worktree";
+                      Alert.alert(
+                        "Settle & Delete Worktree?",
+                        `${branchInfo} (${r.worktree_path}) will be permanently deleted, including any uncommitted changes.`,
+                        [
+                          { text: "Cancel", style: "cancel" },
+                          {
+                            text: "Delete Worktree",
+                            style: "destructive",
+                            onPress: () => {
+                              void duetApi
+                                .settleRun(host, r.id, { note: "", cleanup_worktree: true })
+                                .then(() => {
+                                  showHud("Settled & worktree removed", 2000);
+                                  return syncAfterMutation();
+                                })
+                                .catch((e) =>
+                                  showHud(e instanceof Error ? e.message : "Settle failed", 2000),
+                                );
+                            },
+                          },
+                        ],
+                      );
+                    });
+                  }}
+                />
+              )}
             </View>
           )}
         </ScrollView>
@@ -544,6 +571,7 @@ export const ThreadTriageSheet = memo(function ThreadTriageSheet({
 const styles = StyleSheet.create({
   sheetTitle: { fontSize: 16, fontWeight: "700" },
   sheetSub: { fontSize: 12, fontFamily: MONO_FONT },
+  sectionBlock: { gap: 8, marginTop: 2 },
   toolsGrid: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
   toolTile: { width: "48%", flexGrow: 1, borderRadius: 14, borderWidth: 1, padding: 12, gap: 5 },
   toolBadge: { alignSelf: "flex-start", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 },

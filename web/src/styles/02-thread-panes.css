@@ -5019,9 +5019,7 @@ button.msg-att-chip:hover,
 .timeline-minimap:focus-within,
 .timeline-minimap.is-scrubbing {
   opacity: 1;
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
 }
 .timeline-minimap-tick {
   border: 0;
@@ -5068,9 +5066,7 @@ button.msg-att-chip:hover,
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--border-strong);
-  background: var(--glass-bg, var(--surface-elevated));
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--surface-elevated);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
   pointer-events: none;
   display: flex;

@@ -1,5 +1,14 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { IconCheck, IconChevronDown, IconEye, IconPlus, IconSparkles, IconStar, ProviderIcon } from "./icons";
+import {
+  IconAlertTriangle,
+  IconCheck,
+  IconChevronDown,
+  IconEye,
+  IconPlus,
+  IconSparkles,
+  IconStar,
+  ProviderIcon,
+} from "./icons";
 import type { ProviderStatus, WorkflowFileInfo } from "./types";
 
 export interface ModelChoice {
@@ -10,12 +19,9 @@ export interface ModelChoice {
   isCustom?: boolean;
 }
 
-export type ServiceTier = "standard" | "fast" | "ultrafast";
-
 const FAVORITES_KEY = "duet.modelFavorites.v1";
 const CUSTOM_MODELS_KEY = "duet.customModels.v1";
 const HIDDEN_MODELS_KEY = "duet.hiddenModels.v1";
-const SERVICE_TIER_KEY = "duet.serviceTier.v1";
 
 export interface SavedCustomModel {
   provider: string;
@@ -81,22 +87,6 @@ if (typeof window !== "undefined") {
   });
 }
 
-export function getSavedServiceTier(): ServiceTier {
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(SERVICE_TIER_KEY) : null;
-    if (raw === "fast" || raw === "ultrafast" || raw === "standard") return raw;
-  } catch {}
-  return "standard";
-}
-
-export function setSavedServiceTier(tier: ServiceTier): void {
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(SERVICE_TIER_KEY, tier);
-    }
-  } catch {}
-}
-
 export const MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   claude: [
     { id: "sonnet", label: "Claude Sonnet", hint: "Balanced", isNew: true },
@@ -142,12 +132,6 @@ export const MODEL_OPTIONS: Record<string, ModelChoice[]> = {
   mock: [{ id: "", label: "Mock Simulator", hint: "Zero-cost" }],
 };
 
-const SERVICE_TIERS: Array<{ id: ServiceTier; label: string; hint: string }> = [
-  { id: "standard", label: "Standard", hint: "Default throughput" },
-  { id: "fast", label: "Fast", hint: "Low latency" },
-  { id: "ultrafast", label: "Ultrafast", hint: "Max speed" },
-];
-
 function provStatusTag(p: ProviderStatus): string {
   if (p.available) return "";
   if (p.kind === "openai-http") return "Offline";
@@ -159,8 +143,6 @@ export interface ModelPickerProps {
   provider: string;
   model: string;
   onChange: (provider: string, model: string) => void;
-  serviceTier?: ServiceTier;
-  onServiceTierChange?: (tier: ServiceTier) => void;
 }
 
 export function ModelPicker(props: ModelPickerProps) {
@@ -178,18 +160,11 @@ export function ModelPicker(props: ModelPickerProps) {
   const [customProv, setCustomProv] = createSignal("");
   const [customId, setCustomId] = createSignal("");
   const [customName, setCustomName] = createSignal("");
-  const [localTier, setLocalTier] = createSignal<ServiceTier>(getSavedServiceTier());
+  const [activeIdx, setActiveIdx] = createSignal(0);
 
   let rootRef: HTMLDivElement | undefined;
   let searchRef: HTMLInputElement | undefined;
-
-  const currentTier = () => props.serviceTier ?? localTier();
-
-  const updateTier = (tier: ServiceTier) => {
-    setLocalTier(tier);
-    setSavedServiceTier(tier);
-    props.onServiceTierChange?.(tier);
-  };
+  let scrollRef: HTMLDivElement | undefined;
 
   const activeProv = createMemo(
     () => props.providers.find((p) => p.id === props.provider) ?? null,
@@ -308,6 +283,61 @@ export function ModelPicker(props: ModelPickerProps) {
     return groups;
   });
 
+  type FlatModelEntry =
+    | { kind: "model"; prov: ProviderStatus; model: ModelChoice }
+    | { kind: "custom"; slug: string };
+
+  const flatEntries = createMemo<FlatModelEntry[]>(() => {
+    const out: FlatModelEntry[] = [];
+    for (const group of groupedProviders()) {
+      for (const m of group.models) {
+        out.push({ kind: "model", prov: group.prov, model: m });
+      }
+    }
+    const trimmed = query().trim();
+    if (trimmed.length > 0) {
+      out.push({ kind: "custom", slug: trimmed });
+    }
+    return out;
+  });
+
+  const flatIndexMap = createMemo(() => {
+    const map = new Map<string, number>();
+    const entries = flatEntries();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.kind === "model") {
+        map.set(modelCompositeKey(entry.prov.id, entry.model.id), i);
+      }
+    }
+    return map;
+  });
+
+  const scrollActiveIntoView = (idx: number) => {
+    requestAnimationFrame(() => {
+      scrollRef
+        ?.querySelector<HTMLElement>(`[data-mp-idx="${idx}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  };
+
+  const selectFlatEntry = (entry: FlatModelEntry) => {
+    if (entry.kind === "model") {
+      props.onChange(entry.prov.id, entry.model.id);
+    } else {
+      props.onChange(props.provider, entry.slug);
+    }
+    setOpen(false);
+  };
+
+  createEffect(
+    () => [query(), tab(), showHidden()] as const,
+    () => {
+      if (!open()) return;
+      setActiveIdx(0);
+    },
+  );
+
   createEffect(
     () => open(),
     (isOpen) => {
@@ -317,8 +347,12 @@ export function ModelPicker(props: ModelPickerProps) {
         return;
       }
       setCustomProv(props.provider || props.providers[0]?.id || "");
-      setLocalTier(getSavedServiceTier());
-      requestAnimationFrame(() => searchRef?.focus());
+      const selectedIdx = flatIndexMap().get(modelCompositeKey(props.provider, props.model)) ?? 0;
+      setActiveIdx(selectedIdx);
+      requestAnimationFrame(() => {
+        searchRef?.focus();
+        scrollActiveIntoView(selectedIdx);
+      });
       const onDocClick = (e: MouseEvent) => {
         if (rootRef && !rootRef.contains(e.target as Node)) {
           setOpen(false);
@@ -346,7 +380,7 @@ export function ModelPicker(props: ModelPickerProps) {
         type="button"
         class={`composer-pill ${open() ? "open" : ""}`}
         onClick={() => setOpen((v) => !v)}
-        title={`Switch model or provider (Tier: ${currentTier()})`}
+        title="Switch model or provider"
       >
         <ProviderIcon
           provider={props.provider}
@@ -356,14 +390,6 @@ export function ModelPicker(props: ModelPickerProps) {
           size={13}
         />
         <span class="mp-trigger-label">{displayLabel()}</span>
-        <Show when={currentTier() !== "standard"}>
-          <span
-            style="font-size:9.5px;padding:0 4px;border-radius:4px;background:var(--accent-soft);color:var(--accent);font-weight:600;text-transform:uppercase;letter-spacing:0.03em;"
-            title={`Service Tier: ${currentTier()}`}
-          >
-            {currentTier() === "ultrafast" ? "Ultra" : "Fast"}
-          </span>
-        </Show>
         <IconChevronDown size={11} class="pill-caret" />
       </button>
 
@@ -374,16 +400,46 @@ export function ModelPicker(props: ModelPickerProps) {
               ref={searchRef}
               class="mp-search-input"
               type="text"
+              role="combobox"
+              aria-expanded="true"
+              aria-autocomplete="list"
               placeholder="Search models or type custom slug…"
               value={query()}
               onInput={(e) => setQuery(e.currentTarget.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                const list = flatEntries();
+                if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  const first = groupedProviders()[0];
-                  if (first && first.models[0]) {
-                    props.onChange(first.prov.id, first.models[0].id);
-                    setOpen(false);
+                  if (list.length > 0) {
+                    const next = (activeIdx() + 1) % list.length;
+                    setActiveIdx(next);
+                    scrollActiveIntoView(next);
+                  }
+                } else if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const next = (activeIdx() - 1 + list.length) % list.length;
+                    setActiveIdx(next);
+                    scrollActiveIntoView(next);
+                  }
+                } else if (e.key === "Home") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    setActiveIdx(0);
+                    scrollActiveIntoView(0);
+                  }
+                } else if (e.key === "End") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const last = list.length - 1;
+                    setActiveIdx(last);
+                    scrollActiveIntoView(last);
+                  }
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (list.length > 0) {
+                    const idx = Math.max(0, Math.min(activeIdx(), list.length - 1));
+                    selectFlatEntry(list[idx]);
                   } else if (query().trim()) {
                     props.onChange(props.provider, query().trim());
                     setOpen(false);
@@ -486,7 +542,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </div>
           </Show>
 
-          <div class="mp-groups-scroll">
+          <div ref={(el) => (scrollRef = el)} class="mp-groups-scroll" role="listbox">
             <Show
               when={groupedProviders().length > 0}
               fallback={
@@ -525,13 +581,21 @@ export function ModelPicker(props: ModelPickerProps) {
                             props.provider === group.prov.id && props.model === m.id;
                           const fav = () => isFavorite(group.prov.id, m.id);
                           const hidden = () => isHidden(group.prov.id, m.id);
+                          const rowIdx = () =>
+                            flatIndexMap().get(modelCompositeKey(group.prov.id, m.id)) ?? -1;
+                          const isKbActive = () => rowIdx() >= 0 && activeIdx() === rowIdx();
                           return (
                             <div
-                              class={`menu-row mp-item ${isSel() ? "active" : ""}`}
-                              role="button"
+                              class={`menu-row mp-item ${isSel() || isKbActive() ? "active" : ""}`}
+                              role="option"
                               tabindex={0}
-                              aria-pressed={isSel() ? "true" : "false"}
-                              style={`display:flex;align-items:center;gap:6px;cursor:pointer;${hidden() ? "opacity:0.5;" : ""}`}
+                              aria-selected={isKbActive() ? "true" : "false"}
+                              data-mp-idx={rowIdx()}
+                              style={`display:flex;align-items:center;gap:6px;cursor:pointer;${hidden() ? "opacity:0.5;" : ""}${isKbActive() ? "outline:1px solid var(--focus-border);background:rgba(255,255,255,0.085);color:var(--text);" : ""}`}
+                              onMouseEnter={() => {
+                                const idx = rowIdx();
+                                if (idx >= 0) setActiveIdx(idx);
+                              }}
                               onClick={() => {
                                 props.onChange(group.prov.id, m.id);
                                 setOpen(false);
@@ -615,7 +679,16 @@ export function ModelPicker(props: ModelPickerProps) {
               <div class="menu-divider" />
               <button
                 type="button"
+                role="option"
+                data-mp-idx={flatEntries().length - 1}
+                aria-selected={activeIdx() === flatEntries().length - 1 ? "true" : "false"}
                 class="menu-subtle-action"
+                style={
+                  activeIdx() === flatEntries().length - 1
+                    ? "outline:1px solid var(--focus-border);background:rgba(255,255,255,0.085);color:var(--text);"
+                    : undefined
+                }
+                onMouseEnter={() => setActiveIdx(flatEntries().length - 1)}
                 onClick={() => {
                   props.onChange(props.provider, query().trim());
                   setOpen(false);
@@ -624,32 +697,6 @@ export function ModelPicker(props: ModelPickerProps) {
                 Use custom model “{query().trim()}” on {activeProv()?.label ?? props.provider}
               </button>
             </Show>
-          </div>
-
-          <div
-            style="border-top:1px solid var(--border);padding:7px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--surface-2);"
-          >
-            <span style="font-size:11px;color:var(--text-muted);font-weight:500;">Service Tier</span>
-            <div style="display:inline-flex;align-items:center;gap:3px;background:var(--surface);padding:2px;border-radius:7px;border:1px solid var(--border);">
-              <For each={SERVICE_TIERS}>
-                {(tier) => (
-                  <button
-                    type="button"
-                    title={tier.hint}
-                    onClick={() => updateTier(tier.id)}
-                    style={`border:none;border-radius:5px;padding:2px 7px;font-size:10.5px;cursor:pointer;font-weight:${
-                      currentTier() === tier.id ? "600" : "400"
-                    };background:${
-                      currentTier() === tier.id ? "var(--accent-soft)" : "transparent"
-                    };color:${
-                      currentTier() === tier.id ? "var(--accent)" : "var(--text-muted)"
-                    };`}
-                  >
-                    {tier.label}
-                  </button>
-                )}
-              </For>
-            </div>
           </div>
         </div>
       </Show>
@@ -770,10 +817,10 @@ export function ModePicker(props: ModePickerProps) {
 }
 
 const INTERACTION_MODES = [
-  { id: "default", label: "Quick", hint: "Single-agent direct coding" },
-  { id: "conductor", label: "Conductor", hint: "Delegates parallel workers" },
-  { id: "plan", label: "Plan", hint: "Read-only architecture & plan" },
-  { id: "auto", label: "Auto", hint: "Full auto edits & commands" },
+  { id: "default", label: "Quick", hint: "Single-agent direct coding", danger: false },
+  { id: "conductor", label: "Conductor", hint: "Delegates parallel workers", danger: false },
+  { id: "plan", label: "Plan", hint: "Read-only architecture & plan", danger: false },
+  { id: "auto", label: "Full Auto", hint: "Unrestricted edits & commands", danger: true },
 ];
 
 const EFFORT_LEVELS = [
@@ -826,28 +873,16 @@ export interface EffortModePickerProps {
   mode: string;
   effort: string;
   onChange: (mode: string, effort: string) => void;
-  serviceTier?: ServiceTier;
-  onServiceTierChange?: (tier: ServiceTier) => void;
 }
 
 export function EffortModePicker(props: EffortModePickerProps) {
   const [open, setOpen] = createSignal(false);
-  const [localTier, setLocalTier] = createSignal<ServiceTier>(getSavedServiceTier());
   let rootRef: HTMLDivElement | undefined;
-
-  const currentTier = () => props.serviceTier ?? localTier();
-
-  const updateTier = (tier: ServiceTier) => {
-    setLocalTier(tier);
-    setSavedServiceTier(tier);
-    props.onServiceTierChange?.(tier);
-  };
 
   createEffect(
     () => open(),
     (isOpen) => {
       if (!isOpen) return;
-      setLocalTier(getSavedServiceTier());
       const onDocClick = (e: MouseEvent) => {
         if (rootRef && !rootRef.contains(e.target as Node)) setOpen(false);
       };
@@ -867,25 +902,56 @@ export function EffortModePicker(props: EffortModePickerProps) {
     },
   );
 
+  const isFullAuto = () => props.mode === "auto";
+
+  const modeLabel = () => {
+    const id = props.mode || "default";
+    const found = INTERACTION_MODES.find((m) => m.id === id);
+    return found ? found.label : id;
+  };
+
+  const effortLabel = () => {
+    const id = (props.effort || "").toLowerCase();
+    if (!id) return "";
+    const found = EFFORT_LEVELS.find((e) => e.id === id);
+    return found ? found.label : props.effort;
+  };
+
   const label = () => {
-    const m = props.mode && props.mode !== "default" ? props.mode : "";
-    const ef = props.effort ? props.effort : "";
-    if (m && ef) return `${m} · ${ef}`;
-    if (m) return m;
-    if (ef) return ef;
-    return "Auto";
+    const m = modeLabel();
+    const ef = effortLabel();
+    if (ef) return `${m} · ${ef}`;
+    return m;
   };
 
   return (
     <div ref={rootRef} class="mp-anchor">
       <button
         type="button"
-        class={`composer-pill quiet ${open() ? "open" : ""} ${props.mode !== "default" || props.effort ? "tinted" : ""}`}
+        class={`composer-pill quiet ${open() ? "open" : ""} ${!isFullAuto() && (props.mode !== "default" || props.effort) ? "tinted" : ""}`}
+        style={
+          isFullAuto()
+            ? "border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.14);color:var(--warn);"
+            : undefined
+        }
         onClick={() => setOpen((v) => !v)}
-        title="Interaction mode (Default / Conductor / Plan / Auto), reasoning effort & service tier"
+        title={
+          isFullAuto()
+            ? "Full Auto mode active — unrestricted edits & shell commands without approval prompts"
+            : `Interaction mode: ${modeLabel()} · Reasoning effort: ${effortLabel() || "Auto"}`
+        }
       >
-        <EffortSignalBars effort={props.effort} />
+        <Show when={isFullAuto()} fallback={<EffortSignalBars effort={props.effort} />}>
+          <IconAlertTriangle size={12} />
+        </Show>
         <span>{label()}</span>
+        <Show when={isFullAuto()}>
+          <span
+            style="font-size:9px;padding:0 4px;border-radius:4px;background:rgba(245,158,11,0.22);color:var(--warn);font-weight:700;letter-spacing:0.03em;text-transform:uppercase;"
+          >
+            Unrestricted
+          </span>
+        </Show>
         <IconChevronDown size={11} class="pill-caret" />
       </button>
 
@@ -900,8 +966,12 @@ export function EffortModePicker(props: EffortModePickerProps) {
                   <button
                     type="button"
                     class={`menu-row ${isSel() ? "active" : ""}`}
+                    style={m.danger ? "color:var(--warn);" : undefined}
                     onClick={() => props.onChange(m.id, props.effort)}
                   >
+                    <Show when={m.danger}>
+                      <IconAlertTriangle size={12} />
+                    </Show>
                     <span class="menu-row-label">{m.label}</span>
                     <span class="spacer" />
                     <span class="menu-row-meta">{m.hint}</span>
@@ -942,23 +1012,6 @@ export function EffortModePicker(props: EffortModePickerProps) {
                   </button>
                 );
               }}
-            </For>
-          </div>
-          <div class="menu-divider" />
-          <div class="menu-section-label">Service Tier</div>
-          <div style="display:flex;gap:4px;padding:4px 8px 6px;">
-            <For each={SERVICE_TIERS}>
-              {(tier) => (
-                <button
-                  type="button"
-                  title={tier.hint}
-                  class={`mini-btn ${currentTier() === tier.id ? "active" : ""}`}
-                  style="flex:1;justify-content:center;font-size:11px;"
-                  onClick={() => updateTier(tier.id)}
-                >
-                  {tier.label}
-                </button>
-              )}
             </For>
           </div>
         </div>

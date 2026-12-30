@@ -178,6 +178,38 @@ function tokenizeYamlLine(line: string): SyntaxToken[] {
   return [{ kind: "plain", text: line }];
 }
 
+const CF_DIGIT = 1;
+const CF_IDENT_START = 2;
+const CF_IDENT_CONT = 4;
+const CF_NUM_CONT = 8;
+const CF_PUNCT = 16;
+const CF_SHELL_START = 32;
+const CF_SHELL_CONT = 64;
+
+const CHAR_FLAGS = new Uint8Array(128);
+(() => {
+  for (let c = 48; c <= 57; c++) {
+    CHAR_FLAGS[c] |= CF_DIGIT | CF_IDENT_CONT | CF_NUM_CONT | CF_SHELL_START | CF_SHELL_CONT;
+  }
+  for (let c = 65; c <= 90; c++) {
+    CHAR_FLAGS[c] |= CF_IDENT_START | CF_IDENT_CONT | CF_SHELL_START | CF_SHELL_CONT;
+  }
+  for (let c = 97; c <= 122; c++) {
+    CHAR_FLAGS[c] |= CF_IDENT_START | CF_IDENT_CONT | CF_SHELL_START | CF_SHELL_CONT;
+  }
+  // Hex / radix / numeric separators: a-f, A-F, x, X, o, O, b, B, ., _
+  for (const ch of "abcdefABCDEFxXoObB._") {
+    CHAR_FLAGS[ch.charCodeAt(0)] |= CF_NUM_CONT;
+  }
+  CHAR_FLAGS[95] |= CF_IDENT_START | CF_IDENT_CONT | CF_SHELL_START | CF_SHELL_CONT; // _
+  CHAR_FLAGS[36] |= CF_IDENT_START | CF_IDENT_CONT; // $
+  CHAR_FLAGS[123] |= CF_SHELL_START; // {
+  CHAR_FLAGS[63] |= CF_SHELL_START | CF_SHELL_CONT; // ?
+  for (const ch of "{}()[].,:;?!=<>+-*/%&|^~") {
+    CHAR_FLAGS[ch.charCodeAt(0)] |= CF_PUNCT;
+  }
+})();
+
 function tokenizeGenericLine(
   line: string,
   lang: string,
@@ -188,7 +220,9 @@ function tokenizeGenericLine(
   const supportsSlashComment = lang !== "py" && lang !== "sh" && lang !== "yaml" && lang !== "toml";
   const supportsHashComment = lang === "py" || lang === "sh" || lang === "yaml" || lang === "toml";
   const supportsDashComment = lang === "sql" || lang === "lua";
+  const supportsBacktick = lang === "ts" || lang === "js" || lang === "go" || lang === "dyn" || lang === "sh";
   const isSql = lang === "sql";
+  const isSh = lang === "sh";
 
   let i = 0;
   let blockComment = inBlockComment;
@@ -207,43 +241,60 @@ function tokenizeGenericLine(
       continue;
     }
 
-    const ch = line[i];
-    const next = i + 1 < n ? line[i + 1] : "";
+    const c = line.charCodeAt(i);
 
-    // Line comments
-    if (supportsSlashComment && ch === "/" && next === "/") {
-      pushToken(out, "comment", line.slice(i));
-      break;
-    }
-    if (supportsSlashComment && ch === "/" && next === "*") {
-      const end = line.indexOf("*/", i + 2);
-      if (end < 0) {
-        pushToken(out, "comment", line.slice(i));
-        blockComment = true;
-        break;
-      }
-      pushToken(out, "comment", line.slice(i, end + 2));
-      i = end + 2;
-      continue;
-    }
-    if (supportsHashComment && ch === "#") {
-      pushToken(out, "comment", line.slice(i));
-      break;
-    }
-    if (supportsDashComment && ch === "-" && next === "-") {
-      pushToken(out, "comment", line.slice(i));
-      break;
-    }
-
-    // Strings
-    if (ch === '"' || ch === "'" || (ch === "`" && (lang === "ts" || lang === "js" || lang === "go" || lang === "dyn" || lang === "sh"))) {
+    // Fast whitespace skip
+    if (c === 32 || c === 9) {
       let j = i + 1;
       while (j < n) {
-        if (line[j] === "\\" && j + 1 < n) {
+        const wc = line.charCodeAt(j);
+        if (wc !== 32 && wc !== 9) break;
+        j++;
+      }
+      pushToken(out, "plain", line.slice(i, j));
+      i = j;
+      continue;
+    }
+
+    const nextC = i + 1 < n ? line.charCodeAt(i + 1) : 0;
+
+    // Line & block comments
+    if (supportsSlashComment && c === 47) {
+      if (nextC === 47) {
+        pushToken(out, "comment", line.slice(i));
+        break;
+      }
+      if (nextC === 42) {
+        const end = line.indexOf("*/", i + 2);
+        if (end < 0) {
+          pushToken(out, "comment", line.slice(i));
+          blockComment = true;
+          break;
+        }
+        pushToken(out, "comment", line.slice(i, end + 2));
+        i = end + 2;
+        continue;
+      }
+    }
+    if (supportsHashComment && c === 35) {
+      pushToken(out, "comment", line.slice(i));
+      break;
+    }
+    if (supportsDashComment && c === 45 && nextC === 45) {
+      pushToken(out, "comment", line.slice(i));
+      break;
+    }
+
+    // Strings: " (34), ' (39), ` (96)
+    if (c === 34 || c === 39 || (c === 96 && supportsBacktick)) {
+      let j = i + 1;
+      while (j < n) {
+        const sc = line.charCodeAt(j);
+        if (sc === 92 && j + 1 < n) {
           j += 2;
           continue;
         }
-        if (line[j] === ch) {
+        if (sc === c) {
           j += 1;
           break;
         }
@@ -254,39 +305,56 @@ function tokenizeGenericLine(
       continue;
     }
 
-    // Shell flags & variables
-    if (lang === "sh" && ch === "$" && i + 1 < n && /[A-Za-z_{0-9?]/.test(next)) {
+    // Shell flags & variables ($ = 36, { = 123)
+    if (isSh && c === 36 && nextC < 128 && (CHAR_FLAGS[nextC] & CF_SHELL_START) !== 0) {
       let j = i + 1;
-      if (line[j] === "{") {
+      if (nextC === 123) {
         const close = line.indexOf("}", j + 1);
         j = close >= 0 ? close + 1 : n;
       } else {
-        while (j < n && /[A-Za-z0-9_?]/.test(line[j])) j++;
+        while (j < n) {
+          const vc = line.charCodeAt(j);
+          if (vc >= 128 || (CHAR_FLAGS[vc] & CF_SHELL_CONT) === 0) break;
+          j++;
+        }
       }
       pushToken(out, "type", line.slice(i, j));
       i = j;
       continue;
     }
 
+    const flags = c < 128 ? CHAR_FLAGS[c] : 0;
+
     // Numbers
-    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
-      let j = i + 1;
-      while (j < n && /[0-9a-fA-FxXoObB._]/.test(line[j])) j++;
-      pushToken(out, "number", line.slice(i, j));
-      i = j;
-      continue;
+    if ((flags & CF_DIGIT) !== 0) {
+      const prevC = i > 0 ? line.charCodeAt(i - 1) : 0;
+      if (i === 0 || prevC >= 128 || (CHAR_FLAGS[prevC] & CF_IDENT_CONT) === 0) {
+        let j = i + 1;
+        while (j < n) {
+          const nc = line.charCodeAt(j);
+          if (nc >= 128 || (CHAR_FLAGS[nc] & CF_NUM_CONT) === 0) break;
+          j++;
+        }
+        pushToken(out, "number", line.slice(i, j));
+        i = j;
+        continue;
+      }
     }
 
     // Identifiers, keywords, types, functions
-    if (/[A-Za-z_$]/.test(ch)) {
+    if ((flags & CF_IDENT_START) !== 0) {
       let j = i + 1;
-      while (j < n && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      while (j < n) {
+        const ic = line.charCodeAt(j);
+        if (ic >= 128 || (CHAR_FLAGS[ic] & CF_IDENT_CONT) === 0) break;
+        j++;
+      }
       const word = line.slice(i, j);
       if (keywords && (keywords.has(word) || (isSql && keywords.has(word.toUpperCase())))) {
         pushToken(out, "keyword", word);
-      } else if (j < n && line[j] === "(") {
+      } else if (j < n && line.charCodeAt(j) === 40) {
         pushToken(out, "func", word);
-      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) {
+      } else if (c >= 65 && c <= 90 && word.length > 1 && word.indexOf("$") === -1) {
         pushToken(out, "type", word);
       } else {
         pushToken(out, "plain", word);
@@ -296,13 +364,13 @@ function tokenizeGenericLine(
     }
 
     // Punctuation
-    if (/[{}()[\].,:;?!=<>+\-*/%&|^~]/.test(ch)) {
-      pushToken(out, "punct", ch);
+    if ((flags & CF_PUNCT) !== 0) {
+      pushToken(out, "punct", line[i]);
       i += 1;
       continue;
     }
 
-    pushToken(out, "plain", ch);
+    pushToken(out, "plain", line[i]);
     i += 1;
   }
 
@@ -316,31 +384,19 @@ function tokenizeGenericLine(
 export function tokenizeCode(code: string, rawLang?: string): SyntaxToken[][] {
   const src = code || "";
   const lang = normalizeSyntaxLang(rawLang);
-  const lines = src.split("\n");
   if (!src || src.length > MAX_HIGHLIGHT_CHARS || !lang || lang === "text" || lang === "txt" || lang === "plain") {
-    return lines.map((ln) => [{ kind: "plain", text: ln }]);
+    return src.split("\n").map((ln) => [{ kind: "plain", text: ln }]);
   }
 
-  const cacheKey = `${lang}:${src.length}:${src.slice(0, 64)}:${src.slice(-32)}`;
+  const cacheKey = `${lang}\0${src}`;
   const hit = tokenCache.get(cacheKey);
-  if (hit && hit.length === lines.length) {
-    // Verify exact match only on quick checksum
-    let exact = true;
-    for (let i = 0; i < lines.length; i++) {
-      let joined = "";
-      for (const tok of hit[i]) joined += tok.text;
-      if (joined !== lines[i]) {
-        exact = false;
-        break;
-      }
-    }
-    if (exact) {
-      tokenCache.delete(cacheKey);
-      tokenCache.set(cacheKey, hit);
-      return hit;
-    }
+  if (hit) {
+    tokenCache.delete(cacheKey);
+    tokenCache.set(cacheKey, hit);
+    return hit;
   }
 
+  const lines = src.split("\n");
   const result: SyntaxToken[][] = [];
   if (lang === "diff") {
     for (const ln of lines) result.push(tokenizeDiffLine(ln));

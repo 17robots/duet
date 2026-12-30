@@ -92,6 +92,8 @@ export function PrReviewView({
   const [inlinePath, setInlinePath] = useState("");
   const [inlineLine, setInlineLine] = useState("");
   const [inlineBody, setInlineBody] = useState("");
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [customInlinePath, setCustomInlinePath] = useState(false);
   const [reactOpenId, setReactOpenId] = useState<string | null>(null);
 
   const loadReqIdRef = useRef(0);
@@ -181,6 +183,8 @@ export function PrReviewView({
     setInlinePath("");
     setInlineLine("");
     setInlineBody("");
+    setFilePickerOpen(false);
+    setCustomInlinePath(false);
     setReactOpenId(null);
   }, [host.id, dir, prNumber]);
 
@@ -534,6 +538,41 @@ export function PrReviewView({
     setEditingMeta(true);
   };
 
+  const confirmApproveReview = () => {
+    if (isBusy) return;
+    const reqCtx = contextKeyRef.current;
+    Alert.alert(
+      "Approve Pull Request?",
+      `Submit an approval review for PR #${prNumber} ("${title}") on GitHub?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Approve",
+          onPress: () => {
+            if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
+            void submitReview("APPROVE");
+          },
+        },
+      ],
+    );
+  };
+
+  const confirmRemovePrItem = (heading: string, detail: string, onConfirm: () => void) => {
+    if (isBusy) return;
+    const reqCtx = contextKeyRef.current;
+    Alert.alert(heading, detail, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Remove",
+        style: "destructive",
+        onPress: () => {
+          if (!mountedRef.current || contextKeyRef.current !== reqCtx) return;
+          onConfirm();
+        },
+      },
+    ]);
+  };
+
   const confirmClosePr = () => {
     if (isBusy) return;
     const reqCtx = contextKeyRef.current;
@@ -588,6 +627,17 @@ export function PrReviewView({
   const assignees = useMemo(
     () => extractHandles((pr as { assignees?: unknown } | undefined)?.assignees),
     [pr],
+  );
+  const prFilePaths = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (pr?.files ?? [])
+            .map((f) => (typeof f === "string" ? f : f?.path || ""))
+            .filter(Boolean),
+        ),
+      ),
+    [pr?.files],
   );
   const stack = data?.stack ?? [];
   const threads = data?.review_threads ?? [];
@@ -983,7 +1033,7 @@ export function PrReviewView({
               <Pressable
                 style={[styles.actBtn, styles.btnInlineRow, { backgroundColor: theme.ok, opacity: isBusy && busyAction !== "approve" ? 0.55 : 1 }]}
                 disabled={isBusy}
-                onPress={() => void submitReview("APPROVE")}
+                onPress={confirmApproveReview}
               >
                 {busyAction === "approve" ? (
                   <>
@@ -1103,10 +1153,21 @@ export function PrReviewView({
                             <Pressable
                               key={r.k}
                               disabled={isBusy}
-                              onPress={() => void handleReact(c.id, r.k)}
+                              onPress={() => {
+                                const existing = (c.reactions as Record<string, number> | undefined)?.[r.k] ?? 0;
+                                if (existing > 0) {
+                                  confirmRemovePrItem(
+                                    "Update Reaction?",
+                                    `Toggle "${r.e}" reaction on @${c.author}'s comment?`,
+                                    () => void handleReact(c.id, r.k),
+                                  );
+                                } else {
+                                  void handleReact(c.id, r.k);
+                                }
+                              }}
                               style={[styles.tinyBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
                             >
-                              <Text style={{ fontSize: 12 }}>{r.e}</Text>
+                              <Text style={{ fontSize: 12, color: theme.textSoft }}>{r.e}</Text>
                             </Pressable>
                           ))}
                         </View>
@@ -1155,14 +1216,60 @@ export function PrReviewView({
           <Text style={[styles.secLabel, { color: theme.textMuted }]}>NEW INLINE COMMENT</Text>
           <View style={[styles.card, { backgroundColor: theme.bgCard, borderColor: theme.border, padding: 10, gap: 7 }]}>
             <View style={styles.inlineRow}>
-              <TextInput
-                style={[styles.inlineInput, { flex: 2, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
-                placeholder="src/file.ts"
-                placeholderTextColor={theme.textDim}
-                value={inlinePath}
-                onChangeText={setInlinePath}
-                autoCapitalize="none"
-              />
+              {prFilePaths.length > 0 && !customInlinePath ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Select PR file"
+                  style={[
+                    styles.inlineInput,
+                    styles.filePickerBtn,
+                    {
+                      flex: 2,
+                      backgroundColor: theme.bgInput,
+                      borderColor: filePickerOpen ? theme.accent : theme.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    void Haptics.selectionAsync();
+                    setFilePickerOpen((v) => !v);
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.mono,
+                      { flex: 1, color: inlinePath ? theme.text : theme.textDim },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {inlinePath || "Select changed file…"}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: theme.textMuted }}>
+                    {filePickerOpen ? "▴" : "▾"}
+                  </Text>
+                </Pressable>
+              ) : (
+                <>
+                  <TextInput
+                    style={[styles.inlineInput, { flex: 2, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
+                    placeholder="src/file.ts"
+                    placeholderTextColor={theme.textDim}
+                    value={inlinePath}
+                    onChangeText={setInlinePath}
+                    autoCapitalize="none"
+                  />
+                  {prFilePaths.length > 0 && (
+                    <Pressable
+                      style={[styles.tinyBtn, { borderColor: theme.border, backgroundColor: theme.bgElevated }]}
+                      onPress={() => {
+                        setCustomInlinePath(false);
+                        setFilePickerOpen(true);
+                      }}
+                    >
+                      <Text style={[styles.tinyTxt, { color: theme.textSoft }]}>Files</Text>
+                    </Pressable>
+                  )}
+                </>
+              )}
               <TextInput
                 style={[styles.inlineInput, { flex: 1, backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
                 placeholder="Line #"
@@ -1172,6 +1279,58 @@ export function PrReviewView({
                 onChangeText={setInlineLine}
               />
             </View>
+            {filePickerOpen && prFilePaths.length > 0 && !customInlinePath && (
+              <ScrollView
+                nestedScrollEnabled
+                style={[styles.filePickerList, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
+              >
+                {prFilePaths.map((fp, idx) => {
+                  const selected = inlinePath === fp;
+                  return (
+                    <Pressable
+                      key={`pick:${fp}`}
+                      style={[
+                        styles.filePickerRow,
+                        idx > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                        selected && { backgroundColor: theme.accentBg },
+                      ]}
+                      onPress={() => {
+                        void Haptics.selectionAsync();
+                        setInlinePath(fp);
+                        setFilePickerOpen(false);
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.mono,
+                          { color: selected ? theme.accent : theme.textSoft, flex: 1 },
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {fp}
+                      </Text>
+                      {selected ? (
+                        <Text style={[styles.tinyTxt, { color: theme.accent }]}>✓</Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  style={[
+                    styles.filePickerRow,
+                    { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.border },
+                  ]}
+                  onPress={() => {
+                    setCustomInlinePath(true);
+                    setFilePickerOpen(false);
+                  }}
+                >
+                  <Text style={[styles.tinyTxt, { color: theme.textMuted }]}>
+                    Enter custom file path…
+                  </Text>
+                </Pressable>
+              </ScrollView>
+            )}
             <View style={styles.inlineRow}>
               <TextInput
                 style={[styles.inlineInput, { backgroundColor: theme.bgInput, borderColor: theme.border, color: theme.text }]}
@@ -1209,7 +1368,13 @@ export function PrReviewView({
                     key={lbl}
                     disabled={isBusy}
                     style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.bgElevated, borderColor: theme.border }]}
-                    onPress={() => void handleMutate("remove_label", lbl)}
+                    onPress={() =>
+                      confirmRemovePrItem(
+                        "Remove Label?",
+                        `Remove label "${lbl}" from PR #${prNumber}?`,
+                        () => void handleMutate("remove_label", lbl),
+                      )
+                    }
                   >
                     {busyAction === `remove_label:${lbl}` ? (
                       <>
@@ -1254,7 +1419,13 @@ export function PrReviewView({
                     key={`rev:${rev}`}
                     disabled={isBusy}
                     style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.accentBg, borderColor: theme.accentBorder }]}
-                    onPress={() => void handleMutate("remove_reviewer", rev)}
+                    onPress={() =>
+                      confirmRemovePrItem(
+                        "Remove Reviewer?",
+                        `Remove review request for @${rev} from PR #${prNumber}?`,
+                        () => void handleMutate("remove_reviewer", rev),
+                      )
+                    }
                   >
                     {busyAction === `remove_reviewer:${rev}` ? (
                       <>
@@ -1299,7 +1470,13 @@ export function PrReviewView({
                     key={`asg:${asg}`}
                     disabled={isBusy}
                     style={[styles.labelChip, styles.btnInlineRow, { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }]}
-                    onPress={() => void handleMutate("remove_assignee", asg)}
+                    onPress={() =>
+                      confirmRemovePrItem(
+                        "Remove Assignee?",
+                        `Unassign @${asg} from PR #${prNumber}?`,
+                        () => void handleMutate("remove_assignee", asg),
+                      )
+                    }
                   >
                     {busyAction === `remove_assignee:${asg}` ? (
                       <>
@@ -1477,38 +1654,55 @@ export function PrReviewView({
                         backgroundColor: mergeMethod === m ? theme.accentBg : "transparent",
                       },
                     ]}
-                    onPress={() => setMergeMethod(m)}
+                    onPress={() => {
+                      setMergeMethod(m);
+                      setConfirmMerge(false);
+                    }}
                   >
                     <Text style={[styles.tinyTxt, { color: mergeMethod === m ? theme.accent : theme.textMuted }]}>
                       {m}
                     </Text>
                   </Pressable>
                 ))}
-                <Pressable
-                  style={[
-                    styles.actBtn,
-                    styles.btnInlineRow,
-                    { backgroundColor: confirmMerge ? theme.warn : theme.ok, marginLeft: "auto", opacity: isBusy && busyAction !== "merge_clean" ? 0.55 : 1 },
-                  ]}
-                  disabled={isBusy}
-                  onPress={() => {
-                    if (!confirmMerge) setConfirmMerge(true);
-                    else void handleMutate("merge_clean", "", mergeMethod);
-                  }}
-                >
-                  {busyAction === "merge_clean" ? (
-                    <>
-                      <ActivityIndicator size="small" color={contrastOnFill(confirmMerge ? theme.warn : theme.ok)} style={styles.miniSpinner} />
-                      <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
-                        Merging…
-                      </Text>
-                    </>
-                  ) : (
-                    <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
-                      {confirmMerge ? `Confirm ${mergeMethod}` : "Merge PR"}
-                    </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginLeft: "auto" }}>
+                  {confirmMerge && (
+                    <Pressable
+                      style={[
+                        styles.smallBtn,
+                        { borderColor: theme.borderStrong, backgroundColor: theme.bgElevated },
+                      ]}
+                      disabled={isBusy}
+                      onPress={() => setConfirmMerge(false)}
+                    >
+                      <Text style={[styles.smallTxt, { color: theme.textSoft }]}>Cancel</Text>
+                    </Pressable>
                   )}
-                </Pressable>
+                  <Pressable
+                    style={[
+                      styles.actBtn,
+                      styles.btnInlineRow,
+                      { backgroundColor: confirmMerge ? theme.warn : theme.ok, opacity: isBusy && busyAction !== "merge_clean" ? 0.55 : 1 },
+                    ]}
+                    disabled={isBusy}
+                    onPress={() => {
+                      if (!confirmMerge) setConfirmMerge(true);
+                      else void handleMutate("merge_clean", "", mergeMethod);
+                    }}
+                  >
+                    {busyAction === "merge_clean" ? (
+                      <>
+                        <ActivityIndicator size="small" color={contrastOnFill(confirmMerge ? theme.warn : theme.ok)} style={styles.miniSpinner} />
+                        <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
+                          Merging…
+                        </Text>
+                      </>
+                    ) : (
+                      <Text style={[styles.actTxt, { color: contrastOnFill(confirmMerge ? theme.warn : theme.ok) }]}>
+                        {confirmMerge ? `Confirm ${mergeMethod}` : "Merge PR"}
+                      </Text>
+                    )}
+                  </Pressable>
+                </View>
               </View>
             )}
           </View>
@@ -1548,6 +1742,27 @@ const styles = StyleSheet.create({
   commentAuthor: { fontSize: 12, fontWeight: "700" },
   commentBody: { fontSize: 12.2, lineHeight: 17 },
   inlineRow: { flexDirection: "row", alignItems: "center", gap: 7 },
+  filePickerBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    paddingVertical: 7,
+  },
+  filePickerList: {
+    maxHeight: 168,
+    borderRadius: 8,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  filePickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
   inlineInput: { flex: 1, height: 34, borderRadius: 8, borderWidth: 1, paddingHorizontal: 9, fontSize: 12 },
   labelChip: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 999, borderWidth: 1 },
   okTxt: { fontSize: 12, fontWeight: "600" },

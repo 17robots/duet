@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createSignal } from "solid-js";
 import { api } from "./api";
 import { IconGitPr } from "./icons";
+import { attachModalFocusTrap } from "./modalFocus";
 import { InlinePrCard, openInExternalBrowser, parsePrUrl, prCacheKey, type PrReference } from "./PrCard";
 import type { BoardNoteRecord, VcsShipStatusResponse } from "./types";
 
@@ -51,9 +52,32 @@ export function ThreadBoardDrawer(props: {
   notes: BoardNoteRecord[];
   onNotesChange: (notes: BoardNoteRecord[]) => void;
   onClose: () => void;
+  onNotify?: (msg: string) => void;
 }) {
   const [boardDraft, setBoardDraft] = createSignal("");
   const [boardFilesDraft, setBoardFilesDraft] = createSignal("");
+  const [boardBusy, setBoardBusy] = createSignal(false);
+  const [boardErr, setBoardErr] = createSignal("");
+  let drawerRef: HTMLDivElement | undefined;
+
+  createEffect(
+    () => true,
+    () => {
+      const cleanupTrap = attachModalFocusTrap(drawerRef);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
+    },
+  );
 
   const loadBoardOnly = async (rid: string) => {
     try {
@@ -85,7 +109,9 @@ export function ThreadBoardDrawer(props: {
   const submitBoardNote = async () => {
     const text = boardDraft().trim();
     const files = boardFilesDraft().trim();
-    if (!text && !files) return;
+    if ((!text && !files) || boardBusy()) return;
+    setBoardBusy(true);
+    setBoardErr("");
     try {
       const created = await api.runBoardPost(props.runId, {
         author: "user",
@@ -98,22 +124,55 @@ export function ThreadBoardDrawer(props: {
       props.onNotesChange(next);
       setBoardDraft("");
       setBoardFilesDraft("");
-    } catch {}
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to post blackboard note.";
+      setBoardErr(msg);
+      props.onNotify?.(msg);
+    } finally {
+      setBoardBusy(false);
+    }
   };
 
   return (
-    <div class="conductor-drawer">
+    <div
+      ref={(el) => (drawerRef = el)}
+      class="conductor-drawer board-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Blackboard"
+      data-duet-drawer="true"
+      onMouseDown={(e) => e.stopPropagation()}
+    >
       <div class="conductor-drawer-head">
         <span class="tp-tag">Blackboard ({props.notes.length})</span>
         <button
           type="button"
           class="icon-btn"
           aria-label="Close blackboard drawer"
+          title="Close Blackboard (Esc)"
           onClick={() => props.onClose()}
         >
           ×
         </button>
       </div>
+
+      <Show when={boardErr()}>
+        <div
+          class="turn-error"
+          role="alert"
+          style="margin:6px 10px 0;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;"
+        >
+          <span>{boardErr()}</span>
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="Dismiss blackboard error"
+            onClick={() => setBoardErr("")}
+          >
+            ×
+          </button>
+        </div>
+      </Show>
 
       <div class="conductor-board-list">
         <Show
@@ -164,9 +223,9 @@ export function ThreadBoardDrawer(props: {
         <button
           type="submit"
           class="primary-btn"
-          disabled={!boardDraft().trim() && !boardFilesDraft().trim()}
+          disabled={boardBusy() || (!boardDraft().trim() && !boardFilesDraft().trim())}
         >
-          Post
+          {boardBusy() ? "Posting…" : "Post"}
         </button>
       </form>
     </div>
@@ -194,6 +253,26 @@ export function ThreadShipDrawer(props: {
   const [shipPrDraft, setShipPrDraft] = createSignal(false);
   const [shipBusy, setShipBusy] = createSignal(false);
   const [shipMsg, setShipMsg] = createSignal<{ ok: boolean; text: string; url?: string } | null>(null);
+  let drawerRef: HTMLDivElement | undefined;
+
+  createEffect(
+    () => true,
+    () => {
+      const cleanupTrap = attachModalFocusTrap(drawerRef);
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
+    },
+  );
 
   const refreshShipStatus = async () => {
     setShipMsg(null);
@@ -287,7 +366,15 @@ export function ThreadShipDrawer(props: {
   };
 
   return (
-    <div class="ship-drawer pr-create-panel" onMouseDown={(e) => e.stopPropagation()}>
+    <div
+      ref={(el) => (drawerRef = el)}
+      class="ship-drawer pr-create-panel"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Open Pull Request"
+      data-duet-drawer="true"
+      onMouseDown={(e) => e.stopPropagation()}
+    >
       <div class="ship-drawer-head">
         <div class="ship-head-left">
           <span class="pr-inline-icon compact st-open" aria-hidden="true">

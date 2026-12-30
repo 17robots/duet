@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { api, fetchAuthorizedBlobUrl, needsAuthorizedFetch, resolveAssetUrl } from "./api";
-import { IconCheck, IconChevronDown, IconRefresh, IconSparkles } from "./icons";
+import { IconAlertTriangle, IconCheck, IconChevronDown, IconRefresh, IconSparkles } from "./icons";
 import type {
   ColumnWidthPreset,
   ComputerScreenshotResponse,
@@ -85,6 +85,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
   const [showGrid, setShowGrid] = createSignal(false);
   const [hoverCoord, setHoverCoord] = createSignal<{ x: number; y: number } | null>(null);
   const [pendingClick, setPendingClick] = createSignal<{ x: number; y: number } | null>(null);
+  const [confirmAutoOpen, setConfirmAutoOpen] = createSignal(false);
   const [actionBusy, setActionBusy] = createSignal(false);
   const [actionMsg, setActionMsg] = createSignal("");
   const [errorMsg, setErrorMsg] = createSignal("");
@@ -222,6 +223,7 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
       if (halted) {
         setLiveWatch(false);
         setPendingClick(null);
+        setConfirmAutoOpen(false);
         props.onNotify?.("Computer Use stopped");
       }
     } catch (err) {
@@ -229,10 +231,16 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
     }
   };
 
-  const cycleSafetyMode = () => {
-    const order = ["observe", "confirm", "auto"] as const;
-    const idx = order.indexOf(safetyMode() as (typeof order)[number]);
-    const next = order[(idx + 1) % order.length];
+  const selectSafetyMode = (next: "observe" | "confirm" | "auto") => {
+    if (next === safetyMode()) {
+      setConfirmAutoOpen(false);
+      return;
+    }
+    if (next === "auto") {
+      setConfirmAutoOpen(true);
+      return;
+    }
+    setConfirmAutoOpen(false);
     void setSafety(next, Boolean(status()?.halted));
   };
 
@@ -376,21 +384,43 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
         </div>
 
         <div class="cu-head-right">
-          <button
-            type="button"
-            class={`cu-pill mode-${safetyMode()}`}
-            title="Click to cycle safety mode: Observe → Confirm → Auto"
-            onClick={(e) => {
-              e.stopPropagation();
-              cycleSafetyMode();
-            }}
-          >
-            {safetyMode() === "observe"
-              ? "Observe"
-              : safetyMode() === "confirm"
-                ? "Confirm"
-                : "Auto"}
-          </button>
+          <div class="cu-mode-seg" role="radiogroup" aria-label="Computer Use safety mode">
+            {(
+              [
+                {
+                  id: "observe",
+                  label: "Observe",
+                  title: "Read-only: click to inspect coordinates without controlling desktop",
+                },
+                {
+                  id: "confirm",
+                  label: "Confirm",
+                  title: "Ask before executing each click on the desktop",
+                },
+                {
+                  id: "auto",
+                  label: "Auto",
+                  title: "Clicks execute immediately on the live OS desktop (requires confirmation to enable)",
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={safetyMode() === opt.id ? "true" : "false"}
+                class={`cu-mode-seg-btn mode-${opt.id} ${safetyMode() === opt.id ? "active" : ""} ${
+                  opt.id === "auto" && confirmAutoOpen() ? "pending" : ""
+                }`}
+                title={opt.title}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectSafetyMode(opt.id);
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
@@ -471,6 +501,40 @@ export function ComputerUsePane(props: ComputerUsePaneProps) {
           </Show>
         </div>
       </header>
+
+      <Show when={confirmAutoOpen()}>
+        <div
+          class="cu-auto-confirm-bar"
+          role="alertdialog"
+          aria-label="Confirm Auto mode"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <IconAlertTriangle size={13} />
+          <span class="cu-auto-confirm-text">
+            <strong>Enable Auto mode?</strong> Clicks on the screenshot will immediately execute on
+            your live OS desktop without confirmation.
+          </span>
+          <div class="cu-auto-confirm-actions">
+            <button
+              type="button"
+              class="cu-pill"
+              onClick={() => setConfirmAutoOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="cu-pill mode-auto-confirm"
+              onClick={() => {
+                setConfirmAutoOpen(false);
+                void setSafety("auto", Boolean(status()?.halted));
+              }}
+            >
+              Enable Auto
+            </button>
+          </div>
+        </div>
+      </Show>
 
       {/* Main Clean Viewport */}
       <div class="cu-viewport-wrap">

@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { IconBranch, IconGitPr, IconSparkles } from "./icons";
 import { cleanPromptText } from "./MentionMenu";
+import { attachModalFocusTrap } from "./modalFocus";
 import {
   type PrReference,
   fetchPrInspectCached,
@@ -108,11 +109,13 @@ function subagentLivePreview(sub: SubagentSummary): string {
 
 export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
   const [showAllFinishedSubs, setShowAllFinishedSubs] = createSignal(false);
+  let drawerRef: HTMLElement | undefined;
 
-  // Escape closes the Thread Info drawer
+  // Escape closes the Thread Info drawer & trap keyboard focus while open
   createEffect(
     () => true,
     () => {
+      const cleanupTrap = attachModalFocusTrap(drawerRef);
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -121,7 +124,10 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
         }
       };
       window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        cleanupTrap();
+      };
     },
   );
 
@@ -170,8 +176,12 @@ export function ThreadInfoDrawer(props: ThreadInfoDrawerProps) {
 
   return (
     <aside
+      ref={(el) => (drawerRef = el)}
       class="thread-info-drawer"
+      role="dialog"
+      aria-modal="true"
       aria-label="Thread Info"
+      data-duet-drawer="true"
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div class="tinfo-head">

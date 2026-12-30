@@ -18,19 +18,25 @@ export function createSseFrameParser(): {
   return {
     push(chunk: string): SseFrame[] {
       if (!chunk) return [];
-      buffer = (buffer + chunk).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
+      const hadTrailingCr = buffer.endsWith("\r");
+      const combined = buffer + chunk;
+      buffer =
+        hadTrailingCr || chunk.includes("\r")
+          ? combined.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n")
+          : combined;
       const frames: SseFrame[] = [];
-      let sep = buffer.indexOf("\n\n");
+      let offset = 0;
+      let sep = buffer.indexOf("\n\n", offset);
       while (sep >= 0) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        sep = buffer.indexOf("\n\n");
+        const block = buffer.slice(offset, sep);
+        offset = sep + 2;
+        sep = buffer.indexOf("\n\n", offset);
 
         let event = "message";
         let id = "";
         const dataLines: string[] = [];
         for (const rawLine of block.split("\n")) {
-          const line = rawLine.replace(/\r$/, "");
+          const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
           if (!line || line.startsWith(":")) continue;
           if (line.startsWith("event:")) event = line.slice(6).trim();
           else if (line.startsWith("id:")) id = line.slice(3).trim();
@@ -39,6 +45,9 @@ export function createSseFrameParser(): {
         if (event !== "message" || id || dataLines.length > 0) {
           frames.push({ event, id, data: dataLines.join("\n") });
         }
+      }
+      if (offset > 0) {
+        buffer = buffer.slice(offset);
       }
       return frames;
     },

@@ -401,23 +401,6 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
     return `${Math.floor(hrs / 24)}d ago`;
   };
 
-  // Track vertical positions of sidebar rows to suppress misclicks when background updates shift rows
-  createEffect(
-    () => [props.runs, props.workspaces, navScope(), collapsedWs().size] as const,
-    () => {
-      queueMicrotask(() => {
-        if (!sidebarScrollRef || !sidebarScrollRef.isConnected) return;
-        const tops = new Map<string, number>();
-        const scrollTop = sidebarScrollRef.scrollTop;
-        sidebarScrollRef.querySelectorAll<HTMLElement>("[data-nav-item-key]").forEach((row) => {
-          const k = row.getAttribute("data-nav-item-key");
-          if (k) tops.set(k, row.getBoundingClientRect().top + scrollTop);
-        });
-        shiftGuard.recordPositions(tops);
-      });
-    },
-  );
-
   const [ovSettled, setOvSettled] = createSignal(false);
 
   const isOverlayPeek = createMemo(
@@ -437,6 +420,26 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
       (props.overview && !ovSettled() && hasVisibleSidebar()),
   );
   const showOverviewLayer = createMemo(() => props.overview || Boolean(props.overviewClosing));
+
+  // Track vertical positions of sidebar rows to suppress misclicks when background updates shift rows
+  // (skipped while sidebar is hidden/closed or overview is open to avoid offscreen DOM layout reads).
+  createEffect(
+    () => [hasVisibleSidebar(), props.overview, props.runs, props.workspaces, navScope(), collapsedWs().size] as const,
+    ([sidebarVisible, isOverview]) => {
+      if (!sidebarVisible || isOverview) return;
+      queueMicrotask(() => {
+        if (!hasVisibleSidebar() || props.overview) return;
+        if (!sidebarScrollRef || !sidebarScrollRef.isConnected) return;
+        const tops = new Map<string, number>();
+        const scrollTop = sidebarScrollRef.scrollTop;
+        sidebarScrollRef.querySelectorAll<HTMLElement>("[data-nav-item-key]").forEach((row) => {
+          const k = row.getAttribute("data-nav-item-key");
+          if (k) tops.set(k, row.getBoundingClientRect().top + scrollTop);
+        });
+        shiftGuard.recordPositions(tops);
+      });
+    },
+  );
 
   // Dismiss Tools popover on outside pointerdown, Escape, or when Navigator hides
   createEffect(
@@ -2319,7 +2322,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                             <button
                               type="button"
                               class="nav-mini-btn settle"
-                              title={`Settle finished threads in ${isHome() ? "Home" : `/${row().ws}`}`}
+                              title={`Mark finished threads Done in ${isHome() ? "Home" : `/${row().ws}`}`}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 props.onSweepWorkspace(row().ws);
@@ -2444,7 +2447,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-tile-act"
-                                            title="Mark done"
+                                            title="Mark Done"
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSettleRun(r().id);
@@ -3017,8 +3020,8 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                           <button
                             type="button"
                             class="nav-ws-add nav-ws-sweep"
-                            title={`Settle finished threads in ${isHome() ? "Home" : `/${ws()}`}`}
-                            aria-label={`Settle finished threads in ${ws()}`}
+                            title={`Mark finished threads Done in ${isHome() ? "Home" : `/${ws()}`}`}
+                            aria-label={`Mark finished threads Done in ${ws()}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               props.onSweepWorkspace(ws());
@@ -3130,7 +3133,7 @@ export function WorkspaceNavigator(props: WorkspaceNavigatorProps) {
                                           <button
                                             type="button"
                                             class="nav-item-act"
-                                            title="Mark done"
+                                            title="Mark Done"
                                             onClick={(e) => {
                                               e.stopPropagation();
                                               props.onSettleRun(r().id);

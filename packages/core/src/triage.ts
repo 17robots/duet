@@ -77,8 +77,31 @@ export function computeRunStatusTone(
 const SNIPPET_WRAPPER_RE =
   /<(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)\b[^>]*>[\s\S]*?<\/(?:duet_context|side_chat|file|git_diff|terminal_tail|open_prs|skill|command|pasted_snippet|project_rules|user_instructions|SYSTEM_MESSAGE|ADDITIONAL_METADATA)>/gi;
 
+export const CLEAN_SNIPPET_CACHE_MAX = 2048;
+const cleanSnippetCache = new Map<string, string>();
+
+/** Clear the cleanSnippet memoization cache (primarily for tests). */
+export function clearCleanSnippetCache(): void {
+  cleanSnippetCache.clear();
+}
+
+/** Current entry count in the cleanSnippet memoization cache (primarily for tests). */
+export function cleanSnippetCacheSize(): number {
+  return cleanSnippetCache.size;
+}
+
 export function cleanSnippet(raw: string): string {
-  let cleaned = (raw || "")
+  if (!raw) return "";
+  const cached = cleanSnippetCache.get(raw);
+  if (cached !== undefined) {
+    // Promote hits to MRU once cache exceeds half capacity so hot prompts stay resident without mutating on small caches
+    if (cleanSnippetCache.size > CLEAN_SNIPPET_CACHE_MAX >> 1) {
+      cleanSnippetCache.delete(raw);
+      cleanSnippetCache.set(raw, cached);
+    }
+    return cached;
+  }
+  let cleaned = raw
     .replace(SNIPPET_WRAPPER_RE, " ")
     .replace(/<\/?USER_REQUEST>/gi, " ")
     .replace(/\[Attached image "([^"]+)" saved at:\s*([^\]]+)\]/g, "")
@@ -89,10 +112,18 @@ export function cleanSnippet(raw: string): string {
   if (/^\s*<(?:duet_context|side_chat)\b/i.test(cleaned)) {
     cleaned = "";
   }
-  return cleaned
+  const result = cleaned
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  if (cleanSnippetCache.size >= CLEAN_SNIPPET_CACHE_MAX) {
+    const oldestKey = cleanSnippetCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cleanSnippetCache.delete(oldestKey);
+    }
+  }
+  cleanSnippetCache.set(raw, result);
+  return result;
 }
 
 export function formatAgo(ts: number, now = Date.now()): string {

@@ -1,6 +1,6 @@
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -18,6 +18,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { authImageSource, duetApi } from "./api";
+import { useBackHandler } from "./backHandlerStack";
 import { HORIZONTAL_SWIPE_LOCK_PROPS, lockHorizontalSwipe, MarkdownView } from "./MarkdownView";
 import { MONO_FONT, useTheme } from "./theme";
 import type { FileReadResponse, FileSearchHit, FileTreeEntry, PairedHost } from "./types";
@@ -34,19 +35,28 @@ interface FilesScreenProps {
   onQuoteToChat?: (snippet: string) => void;
 }
 
+export interface FilesScreenHandle {
+  /** Confirm discarding unsaved edits (if dirty) before closing the Files tool pane. */
+  confirmClose: (onConfirm: () => void) => void;
+  hasUnsavedEdits: () => boolean;
+}
+
 const CODE_LINE_HEIGHT = 20;
 
-export function FilesScreen({
-  host,
-  workspaces,
-  workspaceDirs,
-  initialWorkspace,
-  initialDir,
-  initialPath,
-  initialLine,
-  embedded = false,
-  onQuoteToChat,
-}: FilesScreenProps) {
+export const FilesScreen = forwardRef<FilesScreenHandle, FilesScreenProps>(function FilesScreen(
+  {
+    host,
+    workspaces,
+    workspaceDirs,
+    initialWorkspace,
+    initialDir,
+    initialPath,
+    initialLine,
+    embedded = false,
+    onQuoteToChat,
+  }: FilesScreenProps,
+  ref,
+) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
@@ -422,36 +432,59 @@ export function FilesScreen({
     [theme.border, theme.text, theme.textDim, openFile],
   );
 
-  // Code Viewer Mode when a file is open
-  if (selectedPath) {
-    const isImage = /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(selectedPath);
-    const isMarkdown = /\.(md|markdown|mdx)$/i.test(selectedPath);
-    const hasUnsavedEdits = editing && editDraft !== (fileData?.content || "");
-    const confirmDiscardEdits = (onDiscard: () => void) => {
+  const hasUnsavedEdits = Boolean(selectedPath && editing && editDraft !== (fileData?.content || ""));
+
+  const confirmDiscardEdits = useCallback(
+    (onDiscard: () => void) => {
       if (!hasUnsavedEdits) {
         onDiscard();
         return;
       }
       Alert.alert(
         "Discard Unsaved Changes?",
-        `You have unsaved edits in ${selectedPath}. Leave without saving?`,
+        `You have unsaved edits in ${selectedPath || "this file"}. Leave without saving?`,
         [
           { text: "Keep Editing", style: "cancel" },
           { text: "Discard", style: "destructive", onPress: onDiscard },
         ],
       );
-    };
-    const closeFileViewer = () => {
-      void Haptics.selectionAsync();
-      fileSeqRef.current += 1;
-      selectedPathRef.current = null;
-      setSelectedPath(null);
-      setFileData(null);
-      setLoadingFile(false);
-      setInspecting(false);
-      setEditing(false);
-      setInspectData(null);
-    };
+    },
+    [hasUnsavedEdits, selectedPath],
+  );
+
+  const closeFileViewer = useCallback(() => {
+    void Haptics.selectionAsync();
+    fileSeqRef.current += 1;
+    selectedPathRef.current = null;
+    setSelectedPath(null);
+    setFileData(null);
+    setLoadingFile(false);
+    setInspecting(false);
+    setEditing(false);
+    setInspectData(null);
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      confirmClose: (onConfirm: () => void) => {
+        confirmDiscardEdits(onConfirm);
+      },
+      hasUnsavedEdits: () => hasUnsavedEdits,
+    }),
+    [confirmDiscardEdits, hasUnsavedEdits],
+  );
+
+  // Android Back while viewing/editing a file: prompt to discard unsaved edits or return to file list
+  useBackHandler(() => {
+    confirmDiscardEdits(closeFileViewer);
+    return true;
+  }, Boolean(selectedPath));
+
+  // Code Viewer Mode when a file is open
+  if (selectedPath) {
+    const isImage = /\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(selectedPath);
+    const isMarkdown = /\.(md|markdown|mdx)$/i.test(selectedPath);
     const rawImgSrc = isImage
       ? authImageSource(
           host,
@@ -914,7 +947,7 @@ export function FilesScreen({
       )}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { flex: 1 },

@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   buildChildIndex,
@@ -11,6 +11,7 @@ import {
 import {
   computeNextWaitingRun,
   computeRunStatusTone,
+  formatRunStatusLabel,
   paneKindToBadge,
   runStatusToneColor,
 } from "./runFilters";
@@ -35,6 +36,7 @@ export interface MobileTabSwitcherSheetProps {
   onSelectPane: (pane: WorkspacePaneItem) => void;
   onClosePane: (pane: WorkspacePaneItem) => void;
   onSettleRun: (run: RunRecord) => void;
+  onUndoSettleRun?: (run: RunRecord) => void;
   onApproveRun?: (run: RunRecord) => void;
   onSnoozeRun?: (run: RunRecord) => void;
   onOpenTriageRun: (run: RunRecord) => void;
@@ -43,6 +45,8 @@ export interface MobileTabSwitcherSheetProps {
   onOpenTool: (ws: string, tool: "terminal" | "files" | "diff") => void;
   onOpenWorkspaceManager: () => void;
   onOpenOverview: () => void;
+  canPingPong?: boolean;
+  onPingPongLast?: () => void;
 }
 
 /**
@@ -66,6 +70,7 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
   onSelectPane,
   onClosePane,
   onSettleRun,
+  onUndoSettleRun,
   onApproveRun,
   onSnoozeRun,
   onOpenTriageRun,
@@ -74,17 +79,45 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
   onOpenTool,
   onOpenWorkspaceManager,
   onOpenOverview,
+  canPingPong = false,
+  onPingPongLast,
 }: MobileTabSwitcherSheetProps) {
   const { theme } = useTheme();
   const [selectedWs, setSelectedWs] = useState(activeWorkspace || "home");
+  const [undoSettleTarget, setUndoSettleTarget] = useState<RunRecord | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (visible) {
       setSelectedWs(activeWorkspace || "home");
+    } else {
+      if (undoTimerRef.current) {
+        clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+      }
+      setUndoSettleTarget(null);
     }
   }, [visible, activeWorkspace]);
 
-  const nowMs = Math.max(Date.now(), nowTick);
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    };
+  }, []);
+
+  const triggerSettleWithUndo = (run: RunRecord) => {
+    onSettleRun(run);
+    if (onUndoSettleRun) {
+      setUndoSettleTarget(run);
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = setTimeout(() => {
+        undoTimerRef.current = null;
+        setUndoSettleTarget(null);
+      }, 4000);
+    }
+  };
+
+  const nowMs = nowTick;
 
   const summaries = useMemo(
     () =>
@@ -142,30 +175,83 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
       <View style={[styles.head, { borderBottomColor: theme.border }]}>
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={[styles.headTitle, { color: theme.text }]} numberOfLines={1}>
-            Tabs &amp; Workspaces
+            Tabs
           </Text>
           <Text style={[styles.headSub, { color: theme.textMuted }]} numberOfLines={1}>
             {targetWsLabel} · {activeSummary?.totalTabs ?? 0}{" "}
             {(activeSummary?.totalTabs ?? 0) === 1 ? "tab" : "tabs"}
           </Text>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open spatial overview grid"
-          style={({ pressed }) => [
-            styles.headBtn,
-            { borderColor: theme.border, backgroundColor: theme.bgElevated },
-            pressStyle(pressed, 0.94),
-          ]}
-          onPress={() => {
-            void Haptics.selectionAsync();
-            onClose();
-            onOpenOverview();
-          }}
-        >
-          <Text style={[styles.headBtnTxt, { color: theme.textSoft }]}>⊞ Grid</Text>
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {canPingPong && onPingPongLast && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Switch to last visited tab"
+              style={({ pressed }) => [
+                styles.headBtn,
+                { borderColor: theme.accentBorder, backgroundColor: theme.accentBg },
+                pressStyle(pressed, 0.94),
+              ]}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                onClose();
+                onPingPongLast();
+              }}
+            >
+              <Text style={[styles.headBtnTxt, { color: theme.accent }]}>⇄ Last Tab</Text>
+            </Pressable>
+          )}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Switch to Home List view"
+            style={({ pressed }) => [
+              styles.headBtn,
+              { borderColor: theme.border, backgroundColor: theme.bgElevated },
+              pressStyle(pressed, 0.94),
+            ]}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onClose();
+              onOpenOverview();
+            }}
+          >
+            <Text style={[styles.headBtnTxt, { color: theme.textSoft }]}>Home List</Text>
+          </Pressable>
+        </View>
       </View>
+
+      {/* Inline 4-second Undo Banner when settling a thread from the switcher */}
+      {undoSettleTarget && onUndoSettleRun && (
+        <View
+          style={[
+            styles.waitingBanner,
+            { borderColor: theme.ok, backgroundColor: theme.okBg },
+          ]}
+        >
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={[styles.waitingTitle, { color: theme.text }]} numberOfLines={1}>
+              Settled “{compactThreadTitle(undoSettleTarget, 26)}” (worktree kept)
+            </Text>
+          </View>
+          <Pressable
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Undo settle"
+            onPress={() => {
+              const target = undoSettleTarget;
+              if (undoTimerRef.current) {
+                clearTimeout(undoTimerRef.current);
+                undoTimerRef.current = null;
+              }
+              setUndoSettleTarget(null);
+              void Haptics.selectionAsync();
+              onUndoSettleRun(target);
+            }}
+          >
+            <Text style={[styles.waitingGo, { color: theme.ok }]}>Undo</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* Needs You Fast-Jump Banner (cross-workspace) */}
       {waitingInfo.waiting.length > 0 && waitingInfo.next && (
@@ -320,14 +406,17 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
                   leftAction={{
                     label: "✓ Settle",
                     color: theme.ok,
-                    onTrigger: () => onSettleRun(run),
+                    onTrigger: () => triggerSettleWithUndo(run),
                   }}
                   rightAction={
                     isWaitingApproval && onApproveRun
                       ? {
-                          label: "✓ Approve",
+                          label: "Review →",
                           color: theme.warn,
-                          onTrigger: () => onApproveRun(run),
+                          onTrigger: () => {
+                            onClose();
+                            onApproveRun(run);
+                          },
                         }
                       : onSnoozeRun
                         ? {
@@ -380,7 +469,7 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
                         {compactThreadTitle(run, 48)}
                       </Text>
                       <Text style={[styles.tabMeta, { color: theme.textMuted }]} numberOfLines={1}>
-                        {run.status}
+                        {formatRunStatusLabel(run.status)}
                         {run.worktree_branch ? ` · ⎇ ${run.worktree_branch}` : ""}
                         {childInfo && childInfo.total > 0
                           ? ` · ${childSubs.length > 0 ? `${childSubs.length} sub` : ""}${
@@ -393,7 +482,7 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
                       <View style={[styles.unreadDot, { backgroundColor: theme.accent }]} />
                     )}
                     <Pressable
-                      hitSlop={8}
+                      hitSlop={6}
                       accessibilityRole="button"
                       style={[
                         styles.rowActBtn,
@@ -403,10 +492,10 @@ export const MobileTabSwitcherSheet = memo(function MobileTabSwitcherSheet({
                       onPress={(e) => {
                         e.stopPropagation?.();
                         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                        onSettleRun(run);
+                        triggerSettleWithUndo(run);
                       }}
                     >
-                      <Text style={{ fontSize: 12, fontWeight: "700", color: theme.ok }}>✓</Text>
+                      <Text style={{ fontSize: 14, fontWeight: "700", color: theme.ok }}>✓</Text>
                     </Pressable>
                   </Pressable>
 
@@ -775,9 +864,9 @@ const styles = StyleSheet.create({
     borderRadius: 3.5,
   },
   rowActBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
+    width: 36,
+    height: 36,
+    borderRadius: 10,
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",

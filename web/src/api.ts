@@ -281,10 +281,11 @@ export function openEventStream(
           } catch {}
           throw new Error("SSE buffer limit exceeded (4 MiB)");
         }
-        let nlIdx = buf.indexOf("\n");
+        let offset = 0;
+        let nlIdx = buf.indexOf("\n", offset);
         while (nlIdx !== -1) {
-          let line = buf.slice(0, nlIdx);
-          buf = buf.slice(nlIdx + 1);
+          let line = buf.slice(offset, nlIdx);
+          offset = nlIdx + 1;
           if (line.endsWith("\r")) line = line.slice(0, -1);
           if (line === "") {
             dispatch();
@@ -297,7 +298,10 @@ export function openEventStream(
             else if (field === "data") curData.push(val);
             else if (field === "id" && !val.includes("\0")) curId = val;
           }
-          nlIdx = buf.indexOf("\n");
+          nlIdx = buf.indexOf("\n", offset);
+        }
+        if (offset > 0) {
+          buf = buf.slice(offset);
         }
       }
       if (!closed) {
