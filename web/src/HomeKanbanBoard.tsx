@@ -663,7 +663,7 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
         setPeekPhase("closed");
         setDisplayedTarget(null);
         setDisplayedCompanion(null);
-      }, 220);
+      }, 120);
     },
   );
 
@@ -2157,7 +2157,6 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                           title="Archive to Done (Alt+W)"
                           onClick={() => {
                             props.onArchiveRun(target().id);
-                            props.onClosePeek();
                           }}
                         >
                           <IconCheck size={11} />
@@ -2222,37 +2221,42 @@ export function HomeKanbanBoard(props: HomeKanbanBoardProps) {
                 </div>
 
                 <Show when={displayedCompanion()}>
-                  {(comp) => (
-                    <div
-                      class={`kb-peek-pane kb-peek-pane-companion ${
-                        props.peekFocusSlot === "companion" ? "is-focused-pane" : ""
-                      }`}
-                      onMouseDown={() => {
-                        if (props.peekFocusSlot !== "companion") props.onFocusPeekSlot("companion");
-                      }}
-                    >
-                      <div class="kb-comp-bar">
-                        <span class="kb-comp-bar-label">
-                          {subItemGlyph(comp().kind)}{" "}
-                          {subItems().find((s) => s.id === comp().id)?.label || comp().kind}
-                        </span>
-                        <div class="kb-comp-bar-actions">
-                          <span class="kb-comp-bar-hint">Alt+H/L</span>
-                          <button
-                            type="button"
-                            class="kb-peek-btn icon"
-                            title="Close companion split (Esc)"
-                            onClick={() => props.onCloseCompanion(false)}
-                          >
-                            <IconClose size={12} />
-                          </button>
+                  {(comp) => {
+                    const isTermComp = () => comp().kind === "term";
+                    return (
+                      <div
+                        class={`kb-peek-pane kb-peek-pane-companion ${
+                          isTermComp() ? "is-term-companion" : ""
+                        } ${props.peekFocusSlot === "companion" ? "is-focused-pane" : ""}`}
+                        onMouseDown={() => {
+                          if (props.peekFocusSlot !== "companion") props.onFocusPeekSlot("companion");
+                        }}
+                      >
+                        <Show when={!isTermComp()}>
+                          <div class="kb-comp-bar">
+                            <span class="kb-comp-bar-label">
+                              {subItemGlyph(comp().kind)}{" "}
+                              {subItems().find((s) => s.id === comp().id)?.label || comp().kind}
+                            </span>
+                            <div class="kb-comp-bar-actions">
+                              <span class="kb-comp-bar-hint">Alt+H/L</span>
+                              <button
+                                type="button"
+                                class="kb-peek-btn icon"
+                                title="Close companion split (Esc)"
+                                onClick={() => props.onCloseCompanion(false)}
+                              >
+                                <IconClose size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        </Show>
+                        <div class="kb-comp-body">
+                          {props.renderCompanionPeek(comp())}
                         </div>
                       </div>
-                      <div class="kb-comp-body">
-                        {props.renderCompanionPeek(comp())}
-                      </div>
-                    </div>
-                  )}
+                    );
+                  }}
                 </Show>
               </div>
             </aside>

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { proseRawNeedsDomPass, stabilizeStreamingMarkdown } from "./streamingMarkdown";
+import {
+  proseRawNeedsDomPass,
+  splitSegmentsIncremental,
+  stabilizeStreamingMarkdown,
+  type IncrementalSplitState,
+} from "./streamingMarkdown";
 
 describe("stabilizeStreamingMarkdown", () => {
   test("closes unclosed bold and strikethrough spans on trailing line", () => {
@@ -52,8 +57,75 @@ describe("proseRawNeedsDomPass", () => {
 
   test("still triggers DOM pass for links, code, tables, and tokens", () => {
     expect(proseRawNeedsDomPass("<p>Check <code>foo</code></p>")).toBe(true);
+    expect(proseRawNeedsDomPass("<p>Check <code>foo</code></p>", false, false, true)).toBe(false);
+    expect(proseRawNeedsDomPass("<p>Check <code>App.tsx:42</code></p>", false, false, true)).toBe(true);
+    expect(proseRawNeedsDomPass("<p>Check <code>App.tsx:42</code></p>", false, false, false)).toBe(false);
     expect(proseRawNeedsDomPass('<p><a href="https://example.com">link</a></p>')).toBe(true);
     expect(proseRawNeedsDomPass("<p>plain</p>", true, false)).toBe(true);
     expect(proseRawNeedsDomPass("<p>plain</p>", false, true)).toBe(true);
+  });
+});
+
+describe("splitSegmentsIncremental", () => {
+  test("matches full splitSegments character-by-character across paragraphs, lists, fences, and math", () => {
+    const sample = [
+      "Intro paragraph with **bold** and `inline`.",
+      "",
+      "Second paragraph.",
+      "",
+      "- Loose item one",
+      "",
+      "- Loose item two",
+      "  indented continuation",
+      "",
+      "```ts",
+      "const x = 1;",
+      "console.log(x);",
+      "```",
+      "",
+      "After code fence.",
+      "",
+      "$$",
+      "a^2 + b^2 = c^2",
+      "",
+      "E = mc^2",
+      "$$",
+      "",
+      "Final trailing paragraph!",
+    ].join("\n");
+
+    let state: IncrementalSplitState | null = null;
+    for (let len = 1; len <= sample.length; len++) {
+      const prefix = sample.slice(0, len);
+      state = splitSegmentsIncremental(prefix, state);
+      const fresh = splitSegmentsIncremental(prefix, null);
+      expect(state.segments).toEqual(fresh.segments);
+    }
+    expect(state!.frozenCount).toBeGreaterThanOrEqual(4);
+  });
+
+  test("preserves exact object references for frozen prefix segments across streaming appends", () => {
+    const chunk1 = "First paragraph.\n\nSecond paragraph line 1\nSecond paragraph line 2";
+    const s1 = splitSegmentsIncremental(chunk1, null);
+    expect(s1.segments.length).toBe(2);
+    expect(s1.frozenCount).toBe(1);
+
+    const chunk2 = `${chunk1} more streamed tokens`;
+    const s2 = splitSegmentsIncremental(chunk2, s1);
+    expect(s2.segments.length).toBe(2);
+    // Settled first paragraph retains identical object identity
+    expect(s2.segments[0]).toBe(s1.segments[0]);
+    expect(s2.segments[1].text).toContain("more streamed tokens");
+  });
+
+  test("handles CRLF endings without breaking split boundaries", () => {
+    const sample = "Para 1\r\n\r\n```js\r\nlet a = 1;\r\n```\r\n\r\nPara 2";
+    let state: IncrementalSplitState | null = null;
+    for (let len = 1; len <= sample.length; len++) {
+      const prefix = sample.slice(0, len);
+      state = splitSegmentsIncremental(prefix, state);
+      const fresh = splitSegmentsIncremental(prefix, null);
+      expect(state.segments).toEqual(fresh.segments);
+    }
   });
 });

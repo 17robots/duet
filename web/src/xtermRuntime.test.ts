@@ -3,15 +3,19 @@ import {
   activeWebglRendererCount,
   attachWebglRenderer,
   clearInitialPtySize,
+  clearTerminalDisposing,
   clearWebglRendererAtlas,
   detachWebglRenderer,
   disposeAllDetachedTerminals,
   disposeDetachedTerminal,
   getCachedCellMetrics,
   hasWebglRenderer,
+  isTerminalDisposing,
+  markTerminalDisposing,
   peekInitialPtySize,
   recordInitialPtySize,
   resetWebglRendererStateForTest,
+  scheduleTerminalDispose,
   setCachedCellMetrics,
   stashDetachedTerminal,
   takeDetachedTerminal,
@@ -81,6 +85,67 @@ describe("xtermRuntime", () => {
     disposeAllDetachedTerminals();
     expect(disposed).toContain("lru-2");
     expect(disposed).toContain("lru-6");
+  });
+
+  test("defers heavy terminal disposal after paint when requestAnimationFrame is available", () => {
+    disposeAllDetachedTerminals();
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const rafQueue: Array<() => void> = [];
+    const timerQueue: Array<() => void> = [];
+    (globalThis as Record<string, unknown>).window = {
+      requestAnimationFrame: (cb: () => void) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      },
+      setTimeout: (cb: () => void) => {
+        timerQueue.push(cb);
+        return timerQueue.length;
+      },
+    };
+
+    try {
+      const disposed: string[] = [];
+
+      // Case 1: marking a live terminal disposing before unmount prevents LRU stash and defers dispose
+      markTerminalDisposing("term-live-close");
+      expect(isTerminalDisposing("term-live-close")).toBe(true);
+      stashDetachedTerminal(
+        "term-live-close",
+        makeFakeDetached("512", () => disposed.push("term-live-close")),
+      );
+      expect(isTerminalDisposing("term-live-close")).toBe(false);
+      expect(takeDetachedTerminal("term-live-close")).toBeNull();
+      expect(disposed).toEqual([]);
+
+      // Case 2: marking an already-stashed terminal disposing removes it immediately and defers dispose
+      stashDetachedTerminal(
+        "term-stashed-close",
+        makeFakeDetached("768", () => disposed.push("term-stashed-close")),
+      );
+      markTerminalDisposing("term-stashed-close");
+      expect(takeDetachedTerminal("term-stashed-close")).toBeNull();
+      expect(disposed).toEqual([]);
+
+      // Case 3: direct scheduleTerminalDispose waits for rAF + timer flush
+      scheduleTerminalDispose(() => disposed.push("direct-dispose"));
+      expect(disposed).toEqual([]);
+
+      // Flush rAFs -> queues post-paint timers (still not disposed before paint commits)
+      while (rafQueue.length > 0) rafQueue.shift()!();
+      expect(disposed).toEqual([]);
+
+      // Flush post-paint timers -> all heavy teardowns execute cleanly
+      while (timerQueue.length > 0) timerQueue.shift()!();
+      expect(disposed).toEqual(["term-live-close", "term-stashed-close", "direct-dispose"]);
+
+      // clearTerminalDisposing clears pending flag
+      markTerminalDisposing("term-cancel");
+      clearTerminalDisposing("term-cancel");
+      expect(isTerminalDisposing("term-cancel")).toBe(false);
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+      disposeAllDetachedTerminals();
+    }
   });
 
   test("caps active WebGL renderers via LRU and falls back cleanly on context loss or error", () => {

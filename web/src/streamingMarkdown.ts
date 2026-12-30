@@ -8,6 +8,216 @@
  *    `<li>` / `<code>` DOM nodes alive (no WebKitGTK paint flashes or selection loss).
  */
 
+export type MarkdownSegment =
+  | { kind: "markdown"; text: string }
+  | { kind: "code"; lang: string; text: string; closed: boolean };
+
+export interface IncrementalSplitState {
+  rawSource: string;
+  segments: MarkdownSegment[];
+  frozenCount: number;
+  frozenOffset: number;
+}
+
+interface PositionedSegment {
+  seg: MarkdownSegment;
+  startOffset: number;
+}
+
+function splitMarkdownSegmentsWithOffsets(source: string): PositionedSegment[] {
+  const out: PositionedSegment[] = [];
+  if (!source) return out;
+
+  const lines: string[] = [];
+  const lineStarts: number[] = [];
+  let pos = 0;
+  const len = source.length;
+  while (pos <= len) {
+    const nl = source.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    const lineEnd = end > pos && source.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    lines.push(source.slice(pos, lineEnd));
+    lineStarts.push(pos);
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  let proseLines: string[] = [];
+  let proseStarts: number[] = [];
+  let i = 0;
+
+  const flushProse = () => {
+    if (proseLines.length === 0) return;
+    let chunk: string[] = [];
+    let chunkStart = -1;
+    let inMathBlock = false;
+    const emitChunk = () => {
+      const joined = chunk.join("\n").trim();
+      if (joined.length > 0) {
+        out.push({
+          seg: { kind: "markdown", text: joined },
+          startOffset: chunkStart >= 0 ? chunkStart : 0,
+        });
+      }
+      chunk = [];
+      chunkStart = -1;
+    };
+    for (let j = 0; j < proseLines.length; j++) {
+      const line = proseLines[j];
+      const trimmed = line.trim();
+      if (trimmed.startsWith("$$")) {
+        const endsWithDouble = trimmed.length > 2 && trimmed.endsWith("$$");
+        if (!endsWithDouble) {
+          inMathBlock = !inMathBlock;
+        }
+      }
+      if (!inMathBlock && trimmed.length === 0) {
+        let k = j + 1;
+        while (k < proseLines.length && proseLines[k].trim().length === 0) k++;
+        const nextLine = k < proseLines.length ? proseLines[k] : "";
+        const continuesList = /^(\s*(?:[-*+]|\d+\.)\s|\s{2,})/.test(nextLine);
+        if (!continuesList && chunk.length > 0) {
+          emitChunk();
+          j = k - 1;
+          continue;
+        }
+      }
+      if (chunk.length === 0) {
+        if (trimmed.length === 0 && !inMathBlock) {
+          continue;
+        }
+        chunkStart = proseStarts[j];
+      }
+      chunk.push(line);
+    }
+    emitChunk();
+    proseLines = [];
+    proseStarts = [];
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const openMatch =
+      (line.includes("```") || line.includes("~~~"))
+        ? line.match(/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)\s*$/)
+        : null;
+    if (openMatch) {
+      flushProse();
+      const startOffset = lineStarts[i];
+      const fenceChar = openMatch[2][0];
+      const fenceLen = openMatch[2].length;
+      const lang = (openMatch[3] || "").toLowerCase();
+      const codeLines: string[] = [];
+      let closed = false;
+      i += 1;
+      while (i < lines.length) {
+        const curLine = lines[i];
+        const closeMatch =
+          curLine.includes(fenceChar) ? curLine.match(/^\s*(`{3,}|~{3,})\s*$/) : null;
+        if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        codeLines.push(curLine);
+        i += 1;
+      }
+      out.push({
+        seg: { kind: "code", lang, text: codeLines.join("\n"), closed },
+        startOffset,
+      });
+      continue;
+    }
+    proseLines.push(line);
+    proseStarts.push(lineStarts[i]);
+    i += 1;
+  }
+  flushProse();
+  return out;
+}
+
+/**
+ * Splits markdown into prose and fenced code segments. When `prev` is provided and
+ * `source` is a pure append onto `prev.rawSource`, only the trailing mutable suffix
+ * after `prev.frozenOffset` is re-scanned (O(tail) instead of O(N) per 60Hz frame),
+ * while preserving exact segment object references for all settled prefix segments.
+ */
+export function splitSegmentsIncremental(
+  source: string,
+  prev?: IncrementalSplitState | null,
+): IncrementalSplitState {
+  if (prev && prev.rawSource === source) {
+    return prev;
+  }
+
+  let baseFrozenSegments: MarkdownSegment[] = [];
+  let baseOffset = 0;
+
+  if (
+    prev &&
+    prev.frozenCount > 0 &&
+    prev.frozenOffset > 0 &&
+    source.length > prev.rawSource.length &&
+    !prev.rawSource.endsWith("\r") &&
+    source.startsWith(prev.rawSource)
+  ) {
+    baseFrozenSegments = prev.segments.slice(0, prev.frozenCount);
+    baseOffset = prev.frozenOffset;
+  }
+
+  const tailSource = baseOffset > 0 ? source.slice(baseOffset) : source;
+  const tailPositioned = splitMarkdownSegmentsWithOffsets(tailSource);
+
+  const segments: MarkdownSegment[] =
+    baseFrozenSegments.length > 0
+      ? [...baseFrozenSegments, ...tailPositioned.map((p) => p.seg)]
+      : tailPositioned.map((p) => p.seg);
+
+  // Structurally share unchanged tail segments against `prev.segments` too
+  if (prev && prev.segments.length > 0) {
+    for (let i = baseFrozenSegments.length; i < segments.length; i++) {
+      const p = prev.segments[i];
+      const n = segments[i];
+      if (
+        p &&
+        p.kind === n.kind &&
+        p.text === n.text &&
+        (p.kind === "markdown" || (n.kind === "code" && p.lang === n.lang && p.closed === n.closed))
+      ) {
+        segments[i] = p;
+      }
+    }
+  }
+
+  // Advance frozen boundary across any newly settled tail segments whose following
+  // segment has a terminated first line (so future appends can never alter the split).
+  let frozenCount = baseFrozenSegments.length;
+  let frozenOffset = baseOffset;
+  if (tailPositioned.length >= 2) {
+    const lastIdx = tailPositioned.length - 1;
+    const prevTail = tailPositioned[lastIdx - 1];
+    const lastTail = tailPositioned[lastIdx];
+    const lastAbsStart = baseOffset + lastTail.startOffset;
+    if (
+      (prevTail.seg.kind === "code" && prevTail.seg.closed) ||
+      source.indexOf("\n", lastAbsStart) !== -1
+    ) {
+      frozenCount = baseFrozenSegments.length + lastIdx;
+      frozenOffset = lastAbsStart;
+    } else if (lastIdx >= 2) {
+      frozenCount = baseFrozenSegments.length + lastIdx - 1;
+      frozenOffset = baseOffset + prevTail.startOffset;
+    }
+  }
+
+  return {
+    rawSource: source,
+    segments,
+    frozenCount,
+    frozenOffset,
+  };
+}
+
 /**
  * Stabilizes incomplete inline markdown syntax on the trailing line of a live
  * streaming prose segment. Completed earlier lines are left untouched.
@@ -141,18 +351,22 @@ function syncAttributes(target: Element, source: Element): void {
 }
 
 function patchChildrenSafe(target: Node, source: Node): void {
-  const incoming = Array.from(source.childNodes);
-  for (let i = 0; i < incoming.length; i++) {
-    const newChild = incoming[i];
-    const oldChild = target.childNodes[i];
+  let oldChild: ChildNode | null = target.firstChild;
+  let newChild: ChildNode | null = source.firstChild;
+  while (newChild) {
+    const nextNew: ChildNode | null = newChild.nextSibling;
     if (!oldChild) {
       target.appendChild(newChild);
+      newChild = nextNew;
       continue;
     }
+    const nextOld: ChildNode | null = oldChild.nextSibling;
     if (oldChild.nodeType === 3 && newChild.nodeType === 3) {
       if (oldChild.nodeValue !== newChild.nodeValue) {
         oldChild.nodeValue = newChild.nodeValue;
       }
+      oldChild = nextOld;
+      newChild = nextNew;
       continue;
     }
     if (
@@ -165,18 +379,40 @@ function patchChildrenSafe(target: Node, source: Node): void {
       // Never morph interactive inputs/tables that may hold user filter/sort state unless structure differs;
       // for regular prose elements, sync attributes and recurse children in-place.
       if (oldEl.tagName === "INPUT" && oldEl.classList.contains("md-table-filter")) {
+        oldChild = nextOld;
+        newChild = nextNew;
         continue;
       }
       syncAttributes(oldEl, newEl);
-      patchChildrenSafe(oldEl, newEl);
+      // Fast path for leaf elements containing a single text node (most <li>, <code>, <strong>, <p> nodes)
+      const oldFirst = oldEl.firstChild;
+      const newFirst = newEl.firstChild;
+      if (
+        oldFirst &&
+        newFirst &&
+        oldFirst === oldEl.lastChild &&
+        newFirst === newEl.lastChild &&
+        oldFirst.nodeType === 3 &&
+        newFirst.nodeType === 3
+      ) {
+        if (oldFirst.nodeValue !== newFirst.nodeValue) {
+          oldFirst.nodeValue = newFirst.nodeValue;
+        }
+      } else {
+        patchChildrenSafe(oldEl, newEl);
+      }
+      oldChild = nextOld;
+      newChild = nextNew;
       continue;
     }
     target.replaceChild(newChild, oldChild);
+    oldChild = nextOld;
+    newChild = nextNew;
   }
-  while (target.childNodes.length > incoming.length) {
-    const last = target.lastChild;
-    if (!last) break;
-    target.removeChild(last);
+  while (oldChild) {
+    const nextOld: ChildNode | null = oldChild.nextSibling;
+    target.removeChild(oldChild);
+    oldChild = nextOld;
   }
 }
 
@@ -209,16 +445,27 @@ export function proseRawNeedsDomPass(
   raw: string,
   hasMathTokens = false,
   hasLinkTokens = false,
+  linkifyFiles?: boolean,
 ): boolean {
-  return (
+  if (
     hasMathTokens ||
     hasLinkTokens ||
-    /<(?:a|input|table|img|video|audio|code)\b/i.test(raw) ||
+    /<(?:a|input|table|img|video|audio)\b/i.test(raw) ||
     (raw.includes("[!") && /<blockquote\b/i.test(raw)) ||
     raw.includes("DUETMATHTOKEN") ||
     raw.includes("DUETLINKTOKEN") ||
     raw.includes("/api/uploads/") ||
     raw.includes("/api/files/raw") ||
     /\bclass\s*=/i.test(raw)
-  );
+  ) {
+    return true;
+  }
+  if (/<code\b/i.test(raw)) {
+    // When linkifyFiles is explicitly provided, only trigger the DOM file-ref pass if a
+    // <code> span actually contains a dot (file extension); ordinary `foo`/`runId` stays on fast-path.
+    if (linkifyFiles === false) return false;
+    if (linkifyFiles === true) return /<code\b[^>]*>[^<]*\.[a-z]/i.test(raw);
+    return true;
+  }
+  return false;
 }
